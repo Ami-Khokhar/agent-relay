@@ -26,7 +26,6 @@
     if (el) return el;
     el = document.createElement("div");
     el.id = LAYER_ID;
-    el.setAttribute("aria-hidden", "true");
     el.style.cssText =
       "position:absolute;top:0;left:0;width:0;height:0;pointer-events:none;z-index:2147483000";
     document.body.appendChild(el);
@@ -58,7 +57,10 @@
     el.appendChild(button);
     var hint = document.createElement("div");
     hint.id = "__artifacts_hint";
-    if (window.innerWidth < 720) return el;
+    if (window.innerWidth < 720) {
+      document.body.appendChild(el);
+      return el;
+    }
     hint.textContent = "Click Comment, then click anything on the page";
     hint.style.cssText =
       "position:fixed;right:14px;bottom:52px;z-index:2147483001;max-width:240px;" +
@@ -114,8 +116,12 @@
   }
 
   function quoteFor(el) {
+    // Only a selection inside the clicked element describes that element, and
+    // the stored quote is compared through the same whitespace collapse.
     var selection = window.getSelection();
-    var text = selection && String(selection).trim();
+    var inside = selection && selection.rangeCount &&
+      el.contains(selection.anchorNode) && el.contains(selection.focusNode);
+    var text = inside ? String(selection).replace(/\s+/g, " ").trim() : "";
     if (text) return text.slice(0, 200);
     var own = (el.textContent || "").replace(/\s+/g, " ").trim();
     return own.slice(0, 200);
@@ -232,10 +238,11 @@
   }
 
   function post(message) {
-    message.slug = SLUG;
     // The artifact lives on its own origin, so the review page is named
-    // explicitly instead of trusting where this document came from.
-    window.parent.postMessage(message, cfg.parent || "*");
+    // explicitly; without a named parent there is nobody to trust.
+    if (!cfg.parent) return;
+    message.slug = SLUG;
+    window.parent.postMessage(message, cfg.parent);
   }
 
   function draw(comments) {
@@ -277,19 +284,22 @@
   }
 
   var marked = null;
+  var markedStyle = { outline: "", offset: "" };
 
   function mark(event) {
     if (!mode || !event.target || event.target.closest("#" + BAR_ID)) return;
-    if (marked && marked !== event.target) clearMark();
+    if (marked === event.target) return;
+    clearMark();
     marked = event.target;
+    markedStyle = { outline: marked.style.outline, offset: marked.style.outlineOffset };
     marked.style.outline = "2px solid " + RED;
     marked.style.outlineOffset = "2px";
   }
 
   function clearMark() {
     if (marked) {
-      marked.style.outline = "";
-      marked.style.outlineOffset = "";
+      marked.style.outline = markedStyle.outline;
+      marked.style.outlineOffset = markedStyle.offset;
       marked = null;
     }
   }
@@ -315,22 +325,38 @@
     post({ type: "mode", on: false });
   }
 
+  var highlightEl = null;
+  var highlightTimer = 0;
+  var highlightStyle = { outline: "", offset: "" };
+
+  function endHighlight() {
+    if (highlightTimer) {
+      window.clearTimeout(highlightTimer);
+      highlightTimer = 0;
+    }
+    if (highlightEl) {
+      highlightEl.style.outline = highlightStyle.outline;
+      highlightEl.style.outlineOffset = highlightStyle.offset;
+      highlightEl = null;
+    }
+  }
+
   function highlight(anchor) {
     var el = findElement(anchor);
     if (!el) return;
+    endHighlight();
     el.scrollIntoView({ block: "center", behavior: "smooth" });
-    var previous = el.style.outline;
+    highlightEl = el;
+    highlightStyle = { outline: el.style.outline, offset: el.style.outlineOffset };
     el.style.outline = "3px solid " + BLUE;
     el.style.outlineOffset = "2px";
-    setTimeout(function () {
-      el.style.outline = previous;
-    }, 1600);
+    highlightTimer = window.setTimeout(endHighlight, 1600);
   }
 
   window.addEventListener(
     "message",
     function (event) {
-      if (cfg.parent && event.origin !== cfg.parent) return;
+      if (!cfg.parent || event.origin !== cfg.parent || event.source !== window.parent) return;
       var data = event.data || {};
       switch (data.type) {
         case "mode":

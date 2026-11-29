@@ -519,7 +519,9 @@ fn content_route(request: &Request) -> Response {
             Err(_) => return error(400, "invalid_version", None),
         },
     };
-    let review = request.query.get("review").map(String::as_str) == Some("1");
+    // `raw` is the author's untouched bytes; only the framed page gets the overlay.
+    let is_raw = path.ends_with("/raw");
+    let review = request.query.get("review").map(String::as_str) == Some("1") && !is_raw;
     match store::read_version(slug, number) {
         Some(html) => html_response(200, store::content_page(&html, slug, number, review), Some(store::artifact_csp())),
         None => error(404, "not_found", None),
@@ -646,6 +648,7 @@ mod tests {
         }
     }
 
+    #[test]
     fn overlay_script_is_served_from_the_content_origin() {
         let response = content_route(&request("GET", "/_artifacts/overlay.js", &[]));
         assert_eq!(response.status, 200);

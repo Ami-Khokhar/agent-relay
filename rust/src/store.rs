@@ -736,7 +736,6 @@ const VERSION_HINT: &str = "<!-- injected by agent-artifacts -->";
 pub fn overlay_js() -> &'static str { OVERLAY }
 
 pub fn inject_overlay(html: &str, slug: &str, version: u64) -> String {
-    if html.contains(VERSION_HINT) { return html.to_string(); }
     let snippet = format!(
         "\n{}\n<script src=\"/_artifacts/overlay.js\" data-slug=\"{}\" data-version=\"{}\" \
          data-parent=\"{}\"></script>\n",
@@ -823,7 +822,7 @@ mod tests {
     }
 
     #[test]
-    fn overlay_is_injected_only_for_review_and_stays_idempotent() {
+    fn overlay_is_injected_only_for_review() {
         let html = "<!doctype html><html><body><p>hello</p></body></html>";
         assert_eq!(content_page(html, "demo", 3, false), html, "a bare fetch is untouched");
 
@@ -836,7 +835,6 @@ mod tests {
         assert!(page.find("overlay.js").unwrap() < page.find("</body>").unwrap());
         assert!(page.ends_with("</body></html>"));
 
-        assert_eq!(inject_overlay(&page, "demo", 3), page, "re-injection is a no-op");
         let bodyless = inject_overlay("<p>x</p>", "demo", 1);
         assert!(bodyless.starts_with("<p>x</p>"), "no body close means append");
         assert!(bodyless.contains("overlay.js"));
