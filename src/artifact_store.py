@@ -69,6 +69,14 @@ ARTIFACT_CSP = (
     "style-src 'self' 'unsafe-inline'; connect-src 'none'; "
     "frame-ancestors {origin}")
 
+# The review page is static markup with its own inline style and script. It may
+# talk to this origin's API and frame exactly one artifact on the content
+# origin; nothing else is reachable from it.
+REVIEW_CSP = (
+    "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+    "img-src 'self' data:; connect-src 'self'; frame-src {content}; "
+    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+
 VERSION_HINT = "<!-- injected by agent-artifacts -->"
 
 
@@ -723,6 +731,17 @@ def artifact_summary(artifact):
 def escape(value) -> str:
     return (str(value or "").replace("&", "&amp;").replace("<", "&lt;")
             .replace(">", "&gt;").replace('"', "&quot;"))
+
+
+def review_page(template: str, artifact) -> str:
+    """Embed the artifact's title and slug in the review page.
+
+    The slug also travels on ``<body data-slug>``; the script reads it back from
+    the URL, so the page still works when the template is opened directly.
+    """
+    return (template.replace("__TITLE__", escape(artifact["title"]))
+                    .replace("__SLUG__", escape(artifact["slug"]))
+                    .replace("__FRAME__", f"{content_base()}/a/{artifact['slug']}?review=1"))
 
 
 def index_page(artifacts) -> str:
