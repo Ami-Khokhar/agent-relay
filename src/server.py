@@ -2294,7 +2294,14 @@ def _team_reconcile_loop():
         store = TEAM_STORE
         if store is None:
             continue
-        for run in store.list_runs():
+        # Listing opens the store connection, which HTTP handler threads hold under
+        # BEGIN IMMEDIATE; a lock or I/O failure here must not end this thread.
+        try:
+            runs = store.list_runs()
+        except Exception:
+            logging.exception("team run listing failed")
+            continue
+        for run in runs:
             try:
                 _refresh_team_run(store, run["id"])
                 _wake_team(store, run["id"])

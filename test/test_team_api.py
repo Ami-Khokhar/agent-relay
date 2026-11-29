@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import sys
 import tempfile
 import threading
 import unittest
 from http.server import ThreadingHTTPServer
+from unittest import mock
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -178,6 +180,47 @@ class TeamAPI(unittest.TestCase):
         self.assertEqual(view["team"]["attempts"], [])
         status, owner_view = self.call("GET", "/v1/teams/%s" % run_id)
         self.assertEqual(len(owner_view["team"]["attempts"]), 1)
+
+
+class TeamReconcileLoop(unittest.TestCase):
+    def setUp(self):
+        self.old = {name: getattr(server, name)
+                    for name in ("TEAM_STORE", "TEAM_RECONCILER_STOP")}
+
+    def tearDown(self):
+        for name, value in self.old.items():
+            setattr(server, name, value)
+
+    def test_a_failed_run_listing_keeps_the_loop_alive(self):
+        class StopAfter:
+            def __init__(self, iterations):
+                self.iterations = iterations
+                self.calls = 0
+
+            def wait(self, _timeout):
+                self.calls += 1
+                return self.calls > self.iterations
+
+        class FlakyStore:
+            def __init__(self):
+                self.listings = 0
+                self.refreshed = []
+
+            def list_runs(self):
+                self.listings += 1
+                if self.listings == 1:
+                    raise sqlite3.OperationalError("database is locked")
+                return [{"id": "run-1"}]
+
+        store = FlakyStore()
+        server.TEAM_STORE = store
+        server.TEAM_RECONCILER_STOP = StopAfter(2)
+        with mock.patch.object(server, "_refresh_team_run",
+                               side_effect=lambda _s, run_id: store.refreshed.append(run_id)), \
+             mock.patch.object(server, "_wake_team"):
+            server._team_reconcile_loop()
+        self.assertEqual(store.listings, 2)
+        self.assertEqual(store.refreshed, ["run-1"])
 
 
 if __name__ == "__main__":
