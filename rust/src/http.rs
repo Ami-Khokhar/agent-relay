@@ -265,12 +265,85 @@ fn sessions_route(slug: &str) -> Response {
         None => error(404, "not_found", None),
     }
 }
+fn comments_route(request: &Request, slug: &str) -> Response {
+    let since = match request.query.get("since").map(String::as_str) {
+        None | Some("") => None,
+        Some(raw) => match raw.parse::<u64>() {
+            Ok(value) => Some(value),
+            Err(_) => return error(400, "invalid_since", None),
+        },
+    };
+    let open_only = matches!(request.query.get("open").map(String::as_str), Some("1" | "true"));
+    match store::list_comments(slug, since, open_only) {
+        Ok(comments) => json_response(200, &json!({"slug": slug, "comments": comments, "count": comments.len()})),
+        Err(_) => error(404, "not_found", None),
+    }
+}
+fn add_comment_route(request: &Request, slug: &str) -> Response {
+    let body = match request.json_body() { Ok(body) => body, Err(message) => return error(400, "invalid_request", Some(&message)) };
+    let text = match body.get("body") {
+        Some(Value::String(value)) => value.clone(),
+        _ => return error(400, "invalid_comment", Some("body must be a string")),
+    };
+    let to = match body.get("to") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => {
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                match item.as_str() {
+                    Some(value) => values.push(value.to_string()),
+                    None => return error(400, "invalid_comment", Some("to must be a list of handles")),
+                }
+            }
+            Some(values)
+        }
+        Some(_) => return error(400, "invalid_comment", Some("to must be a list of handles")),
+    };
+    let anchor = store::sanitize_anchor(body.get("anchor"));
+    let version = body.get("version").and_then(Value::as_u64);
+    let author = body.get("author").and_then(Value::as_str).filter(|value| !value.is_empty()).unwrap_or("owner");
+    match store::add_comment(slug, &text, author, version, anchor, to) {
+        Ok(value) => json_response(201, &value),
+        Err(message) if message == "not_found" => error(404, "not_found", None),
+        Err(message) => error(400, "invalid_comment", Some(&message)),
+    }
+}
+fn reply_route(request: &Request, id: &str) -> Response {
+    let body = match request.json_body() { Ok(body) => body, Err(message) => return error(400, "invalid_request", Some(&message)) };
+    let text = match body.get("body") {
+        Some(Value::String(value)) => value.clone(),
+        _ => return error(400, "invalid_reply", Some("body must be a string")),
+    };
+    let author = body.get("author").and_then(Value::as_str).filter(|value| !value.is_empty()).unwrap_or("agent");
+    match store::reply(id, &text, author) {
+        Ok(value) => json_response(200, &value),
+        Err(message) if message == "not_found" => error(404, "not_found", None),
+        Err(message) => error(400, "invalid_request", Some(&message)),
+    }
+}
+fn status_route(request: &Request, id: &str) -> Response {
+    let body = match request.json_body() { Ok(body) => body, Err(message) => return error(400, "invalid_request", Some(&message)) };
+    let status = body.get("status").and_then(Value::as_str).unwrap_or("");
+    let author = body.get("author").and_then(Value::as_str).filter(|value| !value.is_empty()).unwrap_or("owner");
+    match store::set_status(id, status, author) {
+        Ok(value) => json_response(200, &value),
+        Err(message) if message == "not_found" => error(404, "not_found", None),
+        Err(message) => error(400, "invalid_request", Some(&message)),
+    }
+}
+fn delete_route(slug: &str) -> Response {
+    match store::delete_artifact(slug) {
+        Ok(()) => json_response(200, &json!({"deleted": slug})),
+        Err(_) => error(404, "not_found", None),
+    }
+}
 fn api_route(request: &Request) -> Response {
     let method = request.method.as_str();
-    if !matches!(method, "GET" | "POST") { return error(501, "unsupported_method", None); }
-    if method == "POST" && request.headers.get("x-artifacts-client").map(String::as_str) != Some("1") {
+    if !matches!(method, "GET" | "POST" | "DELETE") { return error(501, "unsupported_method", None); }
+    if matches!(method, "POST" | "DELETE") && request.headers.get("x-artifacts-client").map(String::as_str) != Some("1") {
         return error(400, "missing_client_header", Some("state changing calls need the x-artifacts-client header"));
     }
+    if request.path.len() > 1 && request.path.ends_with('/') { return error(404, "not_found", None); }
     match request.path.as_str() {
         "/healthz" => json_response(200, &store::health()),
         "/" => html_response(200, store::index_page(&store::all_artifacts()), None),
@@ -281,17 +354,33 @@ fn api_route(request: &Request) -> Response {
         "/v1/publish" if method == "POST" => publish_route(request),
         "/v1/publish" => error(405, "method_not_allowed", None),
         path => {
+            if let Some(rest) = path.strip_prefix("/v1/comments/") {
+                let (id, action) = match rest.split_once('/') { Some((id, action)) => (id, action), None => (rest, "") };
+                if id.is_empty() || action.contains('/') { return error(404, "not_found", None); }
+                return match (method, action) {
+                    ("POST", "reply") => reply_route(request, id),
+                    ("POST", "status") => status_route(request, id),
+                    (_, "reply" | "status") => error(405, "method_not_allowed", None),
+                    _ => error(404, "not_found", None),
+                };
+            }
             if let Some(rest) = path.strip_prefix("/v1/artifacts/") {
                 let (slug, action) = match rest.split_once('/') { Some((slug, action)) => (slug, Some(action)), None => (rest, None) };
                 if slug.is_empty() || action.is_some_and(|tail| tail.contains('/')) { return error(404, "not_found", None); }
                 return match action {
-                    None => {
-                        if method != "GET" { return error(405, "method_not_allowed", None); }
-                        match store::load_artifact(slug) {
+                    None => match method {
+                        "GET" => match store::load_artifact(slug) {
                             Some(artifact) => json_response(200, &store::summary(&artifact)),
                             None => error(404, "not_found", None),
-                        }
-                    }
+                        },
+                        "DELETE" => delete_route(slug),
+                        _ => error(405, "method_not_allowed", None),
+                    },
+                    Some("comments") => match method {
+                        "GET" => comments_route(request, slug),
+                        "POST" => add_comment_route(request, slug),
+                        _ => error(405, "method_not_allowed", None),
+                    },
                     Some("sessions") => {
                         if method != "GET" { return error(405, "method_not_allowed", None); }
                         sessions_route(slug)
