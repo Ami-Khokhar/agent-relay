@@ -38,6 +38,7 @@ pub fn content_port() -> u16 { port_env(port() as i64 + 1, &["AGENT_ARTIFACTS_CO
 pub fn max_html() -> usize { int_env(8 * 1024 * 1024, &["AGENT_ARTIFACTS_MAX_BYTES"]) as usize }
 pub fn max_body() -> usize { int_env(16 * 1024 * 1024, &["AGENT_ARTIFACTS_MAX_BODY_BYTES"]) as usize }
 pub fn max_artifacts() -> usize { int_env(500, &["AGENT_ARTIFACTS_MAX_COUNT"]) as usize }
+pub fn lease_seconds() -> u64 { int_env(30, &["AGENT_ARTIFACTS_LEASE_SECONDS"]) as u64 }
 fn home() -> String { env_first(&["HOME"]).unwrap_or_else(|| ".".into()) }
 fn expand_tilde(raw: String) -> PathBuf {
     if raw == "~" { return PathBuf::from(home()); }
@@ -130,7 +131,7 @@ impl Artifact {
     }
 }
 static LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-struct ProcessLock(fs::File);
+pub(crate) struct ProcessLock(fs::File);
 impl Drop for ProcessLock {
     fn drop(&mut self) {
         // SAFETY: the fd is owned by `self.0` and stays open for this call; an
@@ -189,7 +190,7 @@ pub fn load_artifact(slug: &str) -> Option<Artifact> {
     let artifact: Artifact = serde_json::from_value(read_json(&artifact_path(slug))?).ok()?;
     (artifact.slug == slug).then_some(artifact)
 }
-fn save_artifact(artifact: &mut Artifact) -> std::io::Result<()> {
+pub(crate) fn save_artifact(artifact: &mut Artifact) -> std::io::Result<()> {
     artifact.updated = now_iso();
     let value = serde_json::to_value(&*artifact).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
     write_json(&artifact_path(&artifact.slug), &value)
@@ -222,7 +223,18 @@ pub fn read_version(slug: &str, number: u64) -> Option<String> {
     fs::read_to_string(version_file(slug, number)).ok()
 }
 
-fn attach(artifact: &mut Artifact, handle: &str, session: Option<&str>, cwd: Option<&str>) -> Result<Session, String> {
+/// The session a handle owns on this artifact: an explicit id wins, then the
+/// origin session, then any session for the handle.
+pub fn find_session<'a>(artifact: &'a Artifact, handle: &str, session: Option<&str>) -> Option<&'a Session> {
+    if let Some(id) = session.filter(|id| !id.trim().is_empty()) {
+        return artifact.sessions.iter().find(|record| record.id == id);
+    }
+    artifact.sessions.iter().find(|r| r.handle == handle && r.role == "origin")
+        .or_else(|| artifact.sessions.iter().find(|r| r.handle == handle))
+}
+
+/// Attach a session to an artifact. Idempotent for a handle without a session.
+pub fn attach(artifact: &mut Artifact, handle: &str, session: Option<&str>, cwd: Option<&str>, role: &str) -> Result<Session, String> {
     let handle = norm_handle(handle)?;
     if let Some(id) = session.map(str::trim).filter(|id| !id.is_empty()) {
         if let Some(record) = artifact.sessions.iter_mut().find(|r| r.id == id) {
@@ -231,7 +243,7 @@ fn attach(artifact: &mut Artifact, handle: &str, session: Option<&str>, cwd: Opt
             if let Some(cwd) = cwd { record.cwd = Some(cwd.to_string()); }
             return Ok(record.clone());
         }
-        let record = Session { id: id.to_string(), handle, cwd: cwd.map(str::to_string), role: "origin".into(), attached_at: now_iso(), last_seen: now_iso() };
+        let record = Session { id: id.to_string(), handle, cwd: cwd.map(str::to_string), role: role.into(), attached_at: now_iso(), last_seen: now_iso() };
         artifact.sessions.push(record.clone());
         return Ok(record);
     }
@@ -242,10 +254,57 @@ fn attach(artifact: &mut Artifact, handle: &str, session: Option<&str>, cwd: Opt
             return Ok(record.clone());
         }
     }
-    let record = Session { id: format!("s-{}", random_hex(4)), handle, cwd: cwd.map(str::to_string), role: "origin".into(), attached_at: now_iso(), last_seen: now_iso() };
+    let record = Session { id: format!("s-{}", random_hex(4)), handle, cwd: cwd.map(str::to_string), role: role.into(), attached_at: now_iso(), last_seen: now_iso() };
     artifact.sessions.push(record.clone());
     Ok(record)
 }
+
+#[derive(Debug)]
+pub enum SessionError { NotFound, Invalid(String) }
+
+pub fn detach(artifact: &mut Artifact, handle: Option<&str>, session: Option<&str>) -> Result<Vec<Session>, SessionError> {
+    let wanted_handle = match handle {
+        Some(value) => Some(norm_handle(value).map_err(SessionError::Invalid)?),
+        None => None,
+    };
+    let mut removed = Vec::new();
+    let mut kept = Vec::new();
+    for record in std::mem::take(&mut artifact.sessions) {
+        let matches = session.is_some_and(|id| record.id == id)
+            || wanted_handle.as_ref().is_some_and(|h| &record.handle == h);
+        if matches {
+            artifact.presence.remove(&record.handle);
+            removed.push(record);
+        } else {
+            kept.push(record);
+        }
+    }
+    artifact.sessions = kept;
+    if removed.is_empty() { return Err(SessionError::NotFound); }
+    Ok(removed)
+}
+
+pub fn heartbeat(artifact: &mut Artifact, handle: &str, session: Option<&str>, lease: Option<u64>) -> Result<Presence, String> {
+    let handle = norm_handle(handle)?;
+    let found = find_session(artifact, &handle, session).map(|record| record.id.clone());
+    let record = match found {
+        Some(id) => match artifact.sessions.iter_mut().find(|record| record.id == id) {
+            Some(record) => { record.last_seen = now_iso(); record.clone() }
+            None => attach(artifact, &handle, session, None, "attached")?,
+        },
+        None => attach(artifact, &handle, session, None, "attached")?,
+    };
+    let seconds = lease.unwrap_or_else(lease_seconds).clamp(2, 300);
+    let presence = Presence { session: record.id, lease_until: now_secs() as f64 + seconds as f64, last_seen: now_iso(), seconds };
+    artifact.presence.insert(record.handle, presence.clone());
+    Ok(presence)
+}
+
+pub fn is_live(artifact: &Artifact, handle: &str) -> bool {
+    artifact.presence.get(handle).is_some_and(|entry| entry.lease_until > now_secs() as f64)
+}
+
+pub fn artifact_handles(artifact: &Artifact) -> Vec<String> { artifact.handles() }
 
 pub struct PublishInput {
     pub html: String, pub title: Option<String>, pub slug: Option<String>, pub note: Option<String>,
@@ -286,7 +345,7 @@ pub fn publish(input: PublishInput) -> Result<Value, String> {
     artifact.versions.push(Version { n: number, created: now_iso(), bytes: data.len() as u64, sha256: sha256.clone(), note: input.note.clone(), by: handle.clone() });
     let mut session_id = None;
     if let Some(handle) = handle.as_deref() {
-        let record = attach(&mut artifact, handle, input.session.as_deref(), input.cwd.as_deref())?;
+        let record = attach(&mut artifact, handle, input.session.as_deref(), input.cwd.as_deref(), "origin")?;
         session_id = Some(record.id.clone());
         if artifact.origin.is_none() || number == 1 {
             artifact.origin = Some(json!({ "handle": record.handle, "session": record.id, "cwd": input.cwd, "at": now_iso() }));
@@ -305,11 +364,11 @@ pub fn publish(input: PublishInput) -> Result<Value, String> {
     }))
 }
 
-fn session_view(artifact: &Artifact) -> Vec<Value> {
+pub fn session_view(artifact: &Artifact) -> Vec<Value> {
     let now = now_secs() as f64;
     artifact.sessions.iter().map(|session| {
         let entry = artifact.presence.get(&session.handle);
-        let live = entry.map(|p| p.lease_until > now && p.session == session.id).unwrap_or(false);
+        let live = entry.is_some_and(|p| is_live(artifact, &session.handle) && p.session == session.id);
         let left = if live { entry.map(|p| (p.lease_until - now).max(0.0) as u64).unwrap_or(0) } else { 0 };
         json!({
             "id": session.id, "handle": session.handle, "cwd": session.cwd, "role": session.role,
@@ -369,4 +428,79 @@ pub fn index_page(artifacts: &[Artifact]) -> String {
 }
 pub fn health() -> Value {
     json!({"ok": true, "artifacts": all_artifacts().len(), "dir": state_dir().to_string_lossy()})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn artifact() -> Artifact {
+        Artifact { slug: "demo".into(), title: "Demo".into(), created: now_iso(), ..Artifact::default() }
+    }
+
+    #[test]
+    fn attach_is_idempotent_per_handle() {
+        let mut item = artifact();
+        let first = attach(&mut item, "@ann", None, Some("/tmp"), "attached").unwrap();
+        let second = attach(&mut item, "@ann", None, None, "attached").unwrap();
+        assert_eq!(first.id, second.id);
+        assert_eq!(item.sessions.len(), 1);
+        assert_eq!(item.sessions[0].cwd.as_deref(), Some("/tmp"));
+    }
+
+    #[test]
+    fn attach_rejects_a_session_owned_by_another_handle() {
+        let mut item = artifact();
+        attach(&mut item, "@ann", Some("s-1"), None, "attached").unwrap();
+        let error = attach(&mut item, "@bob", Some("s-1"), None, "attached").unwrap_err();
+        assert!(error.contains("already attached"));
+        assert_eq!(item.sessions.len(), 1);
+    }
+
+    #[test]
+    fn detach_removes_session_and_presence() {
+        let mut item = artifact();
+        attach(&mut item, "@ann", None, None, "attached").unwrap();
+        heartbeat(&mut item, "@ann", None, Some(60)).unwrap();
+        assert!(is_live(&item, "@ann"));
+        let removed = detach(&mut item, Some("@ann"), None).unwrap();
+        assert_eq!(removed.len(), 1);
+        assert!(item.sessions.is_empty());
+        assert!(!is_live(&item, "@ann"));
+        assert!(matches!(detach(&mut item, Some("@ann"), None), Err(SessionError::NotFound)));
+    }
+
+    #[test]
+    fn heartbeat_lease_expires() {
+        let mut item = artifact();
+        let presence = heartbeat(&mut item, "@ann", None, Some(2)).unwrap();
+        assert_eq!(presence.seconds, 2);
+        assert!(is_live(&item, "@ann"));
+        assert_eq!(session_view(&item)[0]["live"], true);
+        item.presence.get_mut("@ann").unwrap().lease_until = now_secs() as f64 - 1.0;
+        assert!(!is_live(&item, "@ann"));
+        assert_eq!(session_view(&item)[0]["live"], false);
+    }
+
+    #[test]
+    fn sessions_keep_the_python_json_shape_on_disk() {
+        let dir = std::env::temp_dir().join(format!("artifactd-test-{}", random_hex(6)));
+        std::env::set_var("AGENT_ARTIFACTS_DIR", &dir);
+        let mut item = artifact();
+        attach(&mut item, "@ann", Some("s-1"), Some("/work"), "origin").unwrap();
+        heartbeat(&mut item, "@ann", Some("s-1"), Some(30)).unwrap();
+        save_artifact(&mut item).unwrap();
+        let raw = fs::read_to_string(artifact_path("demo")).unwrap();
+        let value: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(value["sessions"][0]["attachedAt"], item.sessions[0].attached_at);
+        assert_eq!(value["sessions"][0]["lastSeen"], item.sessions[0].last_seen);
+        assert_eq!(value["presence"]["@ann"]["leaseUntil"], item.presence["@ann"].lease_until);
+        assert_eq!(value["presence"]["@ann"]["seconds"], 30);
+        assert_eq!(value["presence"]["@ann"]["session"], "s-1");
+        let loaded = load_artifact("demo").unwrap();
+        assert_eq!(artifact_handles(&loaded), vec!["@ann"]);
+        assert_eq!(session_view(&loaded)[0]["id"], "s-1");
+        std::env::remove_var("AGENT_ARTIFACTS_DIR");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

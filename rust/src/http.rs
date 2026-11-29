@@ -195,6 +195,67 @@ fn publish_route(request: &Request) -> Response {
     };
     match store::publish(input) { Ok(value) => json_response(201, &value), Err(message) => error(400, "invalid_publish", Some(&message)) }
 }
+fn attach_route(request: &Request, slug: &str) -> Response {
+    let body = match request.json_body() { Ok(body) => body, Err(message) => return error(400, "invalid_request", Some(&message)) };
+    let text = |key: &str| body.get(key).and_then(Value::as_str).map(str::to_string);
+    let handle = text("as").filter(|value| !value.is_empty()).or_else(|| text("handle")).unwrap_or_default();
+    let role = text("role").filter(|value| !value.is_empty()).unwrap_or_else(|| "attached".into());
+    let (_local, _process) = store::guard();
+    let mut artifact = match store::load_artifact(slug) { Some(artifact) => artifact, None => return error(404, "not_found", None) };
+    let record = match store::attach(&mut artifact, &handle, text("session").as_deref(), text("cwd").as_deref(), &role) {
+        Ok(record) => record,
+        Err(message) => return error(400, "invalid_attach", Some(&message)),
+    };
+    if let Err(message) = store::save_artifact(&mut artifact) { return error(500, "request_failed", Some(&message.to_string())); }
+    let sessions = store::session_view(&artifact);
+    json_response(201, &json!({"session": record, "sessions": sessions, "url": format!("{}/a/{}", store::public_base(), slug)}))
+}
+fn detach_route(request: &Request, slug: &str) -> Response {
+    let body = match request.json_body() { Ok(body) => body, Err(message) => return error(400, "invalid_request", Some(&message)) };
+    let text = |key: &str| body.get(key).and_then(Value::as_str).map(str::to_string);
+    let handle = text("as").filter(|value| !value.is_empty()).or_else(|| text("handle"));
+    let (_local, _process) = store::guard();
+    let mut artifact = match store::load_artifact(slug) { Some(artifact) => artifact, None => return error(404, "not_found", None) };
+    let removed = match store::detach(&mut artifact, handle.as_deref(), text("session").as_deref()) {
+        Ok(removed) => removed,
+        Err(store::SessionError::NotFound) => return error(404, "not_found", None),
+        Err(store::SessionError::Invalid(message)) => return error(400, "invalid_detach", Some(&message)),
+    };
+    if let Err(message) = store::save_artifact(&mut artifact) { return error(500, "request_failed", Some(&message.to_string())); }
+    let sessions = store::session_view(&artifact);
+    json_response(200, &json!({"detached": removed, "sessions": sessions}))
+}
+fn heartbeat_route(request: &Request, slug: &str) -> Response {
+    let body = match request.json_body() { Ok(body) => body, Err(message) => return error(400, "invalid_request", Some(&message)) };
+    let text = |key: &str| body.get(key).and_then(Value::as_str).map(str::to_string);
+    let handle = text("as").filter(|value| !value.is_empty()).or_else(|| text("handle")).unwrap_or_default();
+    let lease = match body.get("lease") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_f64() {
+            Some(number) if number.is_finite() => Some(number.max(0.0) as u64),
+            _ => return error(400, "invalid_heartbeat", Some("lease must be a number")),
+        },
+    };
+    let (_local, _process) = store::guard();
+    let mut artifact = match store::load_artifact(slug) { Some(artifact) => artifact, None => return error(404, "not_found", None) };
+    let presence = match store::heartbeat(&mut artifact, &handle, text("session").as_deref(), lease) {
+        Ok(presence) => presence,
+        Err(message) => return error(400, "invalid_heartbeat", Some(&message)),
+    };
+    if let Err(message) = store::save_artifact(&mut artifact) { return error(500, "request_failed", Some(&message.to_string())); }
+    let sessions = store::session_view(&artifact);
+    json_response(200, &json!({"presence": presence, "sessions": sessions}))
+}
+fn sessions_route(slug: &str) -> Response {
+    match store::load_artifact(slug) {
+        Some(artifact) => json_response(200, &json!({
+            "slug": slug, "sessions": store::session_view(&artifact),
+            "handles": store::artifact_handles(&artifact), "origin": artifact.origin,
+            "leaseSeconds": store::lease_seconds(),
+        })),
+        None => error(404, "not_found", None),
+    }
+}
 fn api_route(request: &Request) -> Response {
     let method = request.method.as_str();
     if !matches!(method, "GET" | "POST") { return error(501, "unsupported_method", None); }
@@ -211,12 +272,26 @@ fn api_route(request: &Request) -> Response {
         "/v1/publish" if method == "POST" => publish_route(request),
         "/v1/publish" => error(405, "method_not_allowed", None),
         path => {
-            if let Some(slug) = path.strip_prefix("/v1/artifacts/") {
-                if slug.is_empty() || slug.contains('/') { return error(404, "not_found", None); }
-                if method != "GET" { return error(405, "method_not_allowed", None); }
-                return match store::load_artifact(slug) {
-                    Some(artifact) => json_response(200, &store::summary(&artifact)),
-                    None => error(404, "not_found", None),
+            if let Some(rest) = path.strip_prefix("/v1/artifacts/") {
+                let (slug, action) = match rest.split_once('/') { Some((slug, action)) => (slug, Some(action)), None => (rest, None) };
+                if slug.is_empty() || action.is_some_and(|tail| tail.contains('/')) { return error(404, "not_found", None); }
+                return match action {
+                    None => {
+                        if method != "GET" { return error(405, "method_not_allowed", None); }
+                        match store::load_artifact(slug) {
+                            Some(artifact) => json_response(200, &store::summary(&artifact)),
+                            None => error(404, "not_found", None),
+                        }
+                    }
+                    Some("sessions") => {
+                        if method != "GET" { return error(405, "method_not_allowed", None); }
+                        sessions_route(slug)
+                    }
+                    Some("attach") if method == "POST" => attach_route(request, slug),
+                    Some("detach") if method == "POST" => detach_route(request, slug),
+                    Some("heartbeat") if method == "POST" => heartbeat_route(request, slug),
+                    Some("attach" | "detach" | "heartbeat") => error(405, "method_not_allowed", None),
+                    Some(_) => error(404, "not_found", None),
                 };
             }
             if let Some(rest) = path.strip_prefix("/a/") {
