@@ -136,7 +136,7 @@ class ArtifactTests(unittest.TestCase):
         status, html = self.service.text(f"/a/{first['slug']}", content=True)
         self.assertEqual(status, 200)
         self.assertIn("Quarterly review", html)
-        self.assertNotIn("data-slug=", html, "the overlay belongs to a later slice")
+        self.assertNotIn("overlay.js", html, "the plain page stays the stored bytes")
 
         second = self.publish(html=PAGE_V2, note="wording pass",
                               slug=first["slug"], **{"as": "@pi-deepseek"})
@@ -231,6 +231,69 @@ class ArtifactTests(unittest.TestCase):
             opener.open(self.service.base + f"/a/{artifact['slug']}", timeout=10)
         self.assertEqual(caught.exception.code, 302)
         self.assertTrue(caught.exception.headers["location"].startswith(self.service.content))
+
+    # --------------------------------------------------------------- overlay
+
+    def test_overlay_script_is_served_on_the_content_origin(self):
+        status, headers = self.service.headers("/_artifacts/overlay.js")
+        self.assertEqual(status, 200)
+        self.assertIn("javascript", headers.get("content-type") or "")
+        _, script = self.service.text("/_artifacts/overlay.js", content=True)
+        self.assertIn("postMessage", script)
+        self.assertIn('type: "pick"', script)
+        self.assertIn("anchor", script)
+        self.assertNotIn("fetch(", script, "the artifact page never writes state")
+        self.assertNotIn("<script", script)
+
+    def test_review_page_injects_the_overlay_and_the_plain_page_is_bare(self):
+        artifact = self.publish()
+        slug = artifact["slug"]
+
+        status, bare = self.service.text(f"/a/{slug}", content=True)
+        self.assertEqual(status, 200)
+        self.assertNotIn("overlay.js", bare)
+        self.assertIn("Numbers look flat.", bare)
+
+        status, review = self.service.text(f"/a/{slug}?review=1", content=True)
+        self.assertEqual(status, 200)
+        self.assertIn("Numbers look flat.", review)
+        self.assertEqual(review.count('src="/_artifacts/overlay.js"'), 1)
+        self.assertIn(f'data-slug="{slug}"', review)
+        self.assertIn('data-version="1"', review)
+        self.assertIn(f'data-parent="{self.service.base}"', review)
+        self.assertLess(review.index("/overlay.js"), review.index("</body>"))
+
+        status, raw = self.service.text(f"/a/{slug}/raw?v=1", content=True)
+        self.assertEqual(status, 200)
+        self.assertNotIn("overlay.js", raw)
+
+    def test_overlay_injection_preserves_the_body_and_never_duplicates(self):
+        artifact = self.publish()
+        slug = artifact["slug"]
+        _, first = self.service.text(f"/a/{slug}?review=1", content=True)
+
+        # Publishing the already-injected page must still yield one overlay.
+        self.publish(html=first, slug=slug)
+        _, second = self.service.text(f"/a/{slug}?review=1", content=True)
+        self.assertEqual(second.count('src="/_artifacts/overlay.js"'), 1)
+        self.assertEqual(second.count("</body>"), 1)
+        self.assertIn("Numbers look flat.", second)
+
+    def test_content_origin_rejects_writes(self):
+        artifact = self.publish()
+        request = urlrequest.Request(
+            self.service.content + f"/v1/artifacts/{artifact['slug']}/comments",
+            data=json.dumps({"body": "Tighten this"}).encode(), method="POST")
+        request.add_header("x-artifacts-client", "1")
+        request.add_header("content-type", "application/json")
+        with self.assertRaises(urlerror.HTTPError) as caught:
+            urlrequest.urlopen(request, timeout=10)
+        self.assertIn(caught.exception.code, (404, 405))
+        caught.exception.close()
+
+        _, listing = self.service.json(
+            "GET", f"/v1/artifacts/{artifact['slug']}/comments")
+        self.assertEqual(listing["count"], 0)
 
     # --------------------------------------------------------------- sessions
 

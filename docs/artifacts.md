@@ -101,6 +101,38 @@ clears both.
 `open` launches the review URL (`--raw` opens just the artifact), and `rm`
 deletes the artifact and its comments.
 
+### Element picking
+
+The review view loads the artifact with `?review=1`; that response has a small
+overlay script injected before `</body>`. The script is served from the content
+origin at `/_artifacts/overlay.js` and is dependency-free. Click **Comment**,
+hover to see the outline, and click the element to comment on.
+
+The overlay never writes state. It posts `{type: "pick", version, anchor}` to
+`window.parent` (the review page, on the API origin), which performs the comment
+`POST`. Other messages are `ready`, `mode` and `open`. The content origin is
+read-only: only `GET` is answered, so no script inside an artifact can write to
+the store even if it knows the API shape.
+
+Every comment carries an `anchor`:
+
+```json
+{"selector": "#headline", "quote": "Quarterly review", "x": 0.25, "y": 0.8}
+```
+
+- `selector` is the nearest unique element `id` (`#headline`), or a path of
+  `tag:nth-of-type(n)` steps down from `body` when no unique id exists.
+- `quote` is the selected text, or up to 200 characters of the element's own
+  text, whitespace collapsed.
+- `x` and `y` are the click position normalized to the element's box (`0` to
+  `1`), so the marker scales with the layout.
+
+A selector can drift after the page re-renders, so replay checks the quote still
+occurs inside the element; anything else is treated as a lost anchor rather than
+pinned to the wrong place. The CSP keeps `script-src 'self'` and
+`connect-src 'none'`, so the artifact cannot reach the network or the API origin
+at all.
+
 ### Addressing
 
 A comment is addressed to one or more agents. The `to` field names them
@@ -170,12 +202,16 @@ without a preflight the server never grants.
 | `DELETE /v1/artifacts/<slug>` | Deletes the artifact and its comments |
 | `GET /a/<slug>` | Review URL; redirects to the content origin |
 | `GET /a/<slug>/raw?v=<n>` | One version of the artifact, on the content origin |
+| `GET /a/<slug>?review=1` | The same page with the overlay injected |
+| `GET /_artifacts/overlay.js` | Element-picking script, on the content origin |
 | `GET /healthz` | Liveness |
 
 The index page at `/` links every artifact. Artifact responses carry
 `cache-control: no-store` and a CSP with `style-src 'self' 'unsafe-inline'` so
 self-contained pages keep their own styling, while `script-src 'self'` and
-`connect-src 'none'` still block inline and remote scripts.
+`connect-src 'none'` still block inline/remote scripts and all network calls.
+Only `?review=1` adds the overlay; the bare page and `/raw` are the stored
+bytes. The content origin answers `GET` only and rejects writes with `405`.
 
 ## State and configuration
 
