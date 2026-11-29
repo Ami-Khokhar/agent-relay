@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""agent-artifacts: a local HTTP service for publishing and reading HTML artifacts.
+
+The API origin serves the index and the JSON API. Artifact HTML is served from a
+second loopback port so untrusted HTML has a different origin. State lives in
+``~/.local/state/agent-relay/artifacts``.
+
+    python3 src/artifact_server.py
+"""
+from __future__ import annotations
+
+import json
+import re
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+import artifact_store as store
+
+LOOPBACK = ("127.0.0.1", "localhost", "::1")
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "agent-artifacts"
+
+    def log_message(self, *args):
+        pass
+
+    def _send(self, status, body, content_type="application/json", extra=None):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("content-type", content_type)
+        self.send_header("content-length", str(len(body)))
+        self.send_header("cache-control", "no-store")
+        for key, value in (extra or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, status, value):
+        self._send(status, json.dumps(value), "application/json")
+
+    def _error(self, status, code, message=None):
+        payload = {"error": code}
+        if message:
+            payload["message"] = message
+        self._json(status, payload)
+
+    def _redirect(self, location):
+        self.send_response(302)
+        self.send_header("location", location)
+        self.send_header("content-length", "0")
+        self.send_header("cache-control", "no-store")
+        self.end_headers()
+
+    def _body(self):
+        length = int(self.headers.get("content-length") or 0)
+        if length > store.MAX_BODY:
+            self.close_connection = True
+            raise ValueError("body too large")
+        if not length:
+            return {}
+        raw = self.rfile.read(length)
+        try:
+            value = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise ValueError("body must be JSON")
+        if not isinstance(value, dict):
+            raise ValueError("body must be a JSON object")
+        return value
+
+    def do_GET(self):
+        self._route("GET")
+
+    def do_POST(self):
+        self._route("POST")
+
+    def _route(self, method):
+        try:
+            if method == "POST" and self.headers.get("x-artifacts-client") != "1":
+                # A cross-origin <img>, <form> or fetch cannot set this header
+                # without a preflight we never grant, so an artifact page cannot
+                # drive the API from inside the review frame.
+                return self._error(400, "missing_client_header",
+                                   "state changing calls need the x-artifacts-client header")
+
+            parsed = urlsplit(self.path)
+            path = parsed.path
+            if path == "/healthz":
+                return self._json(200, {"ok": True, "artifacts": len(store.all_artifacts()),
+                                        "dir": str(store.state_dir())})
+            if path == "/":
+                return self._send(200, store.index_page(store.all_artifacts()),
+                                  "text/html; charset=utf-8")
+            if path == "/v1/artifacts":
+                if method == "GET":
+                    return self._json(200, {"artifacts": [
+                        store.artifact_summary(item) for item in store.all_artifacts()]})
+                return self._error(405, "method_not_allowed")
+            if path == "/v1/publish":
+                if method != "POST":
+                    return self._error(405, "method_not_allowed")
+                payload = self._body()
+                try:
+                    result = store.publish(
+                        payload.get("html"), title=payload.get("title"),
+                        slug=payload.get("slug"), note=payload.get("note"),
+                        handle=payload.get("as") or payload.get("handle"),
+                        session=payload.get("session"), cwd=payload.get("cwd"))
+                except ValueError as exc:
+                    return self._error(400, "invalid_publish", str(exc))
+                return self._json(201, result)
+            match = re.fullmatch(r"/v1/artifacts/([^/]+)", path)
+            if match:
+                if method != "GET":
+                    return self._error(405, "method_not_allowed")
+                artifact = store.load(match.group(1))
+                if artifact is None:
+                    return self._error(404, "not_found")
+                return self._json(200, store.artifact_summary(artifact))
+            match = re.fullmatch(r"/a/([^/]+)(/raw)?", path)
+            if match:
+                # The review URL is stable on the API origin; the bytes always
+                # come from the content origin, never from this one.
+                suffix = parsed.query and "?" + parsed.query or ""
+                return self._redirect(store.content_base() + path + suffix)
+            return self._error(404, "not_found")
+        except ValueError as exc:
+            return self._error(400, "invalid_request", str(exc))
+        except BrokenPipeError:
+            pass
+        except Exception as exc:  # noqa: BLE001 - never leak a stack trace
+            self._error(500, "request_failed", str(exc))
+
+
+class ContentHandler(BaseHTTPRequestHandler):
+    """Serves artifact HTML from its own origin, and nothing else."""
+
+    protocol_version = "HTTP/1.1"
+    server_version = "agent-artifacts-content"
+
+    log_message = Handler.log_message
+    _send = Handler._send
+    _json = Handler._json
+    _error = Handler._error
+
+    def do_GET(self):
+        try:
+            self._get()
+        except BrokenPipeError:
+            pass
+        except Exception as exc:  # noqa: BLE001 - answer instead of dropping the socket
+            self._error(500, "request_failed", str(exc))
+
+    def _get(self):
+        parsed = urlsplit(self.path)
+        path = parsed.path
+        query = {key: values[-1] for key, values in parse_qs(parsed.query).items()}
+        if path == "/healthz":
+            return self._send(200, "ok", "text/plain; charset=utf-8")
+        match = re.fullmatch(r"/a/([^/]+)(/raw)?", path)
+        if not match:
+            return self._error(404, "not_found")
+        slug = match.group(1)
+        artifact = store.load(slug)
+        if artifact is None:
+            return self._error(404, "not_found")
+        try:
+            number = int(query.get("v") or 0) or store.current_version(artifact)
+        except ValueError:
+            return self._error(400, "invalid_version")
+        html = store.read_version(slug, number)
+        if html is None:
+            return self._error(404, "not_found")
+        return self._send(200, html, "text/html; charset=utf-8",
+                          {"content-security-policy": store.ARTIFACT_CSP.format(
+                              origin=store.public_base())})
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if store.HOST not in LOOPBACK and store._env("AGENT_ARTIFACTS_ALLOW_REMOTE") != "1":
+        sys.exit(
+            f"agent-artifacts refuses to bind {store.HOST}: it is a local-only service with no\n"
+            "authentication. Set AGENT_ARTIFACTS_ALLOW_REMOTE=1 only if you have put an\n"
+            "authenticated proxy in front of it.")
+    store.state_dir().mkdir(parents=True, exist_ok=True)
+    server = ThreadingHTTPServer((store.HOST, store.PORT), Handler)
+    server.daemon_threads = True
+    content = ThreadingHTTPServer((store.HOST, store.CONTENT_PORT), ContentHandler)
+    content.daemon_threads = True
+    threading.Thread(target=content.serve_forever, daemon=True).start()
+    print(f"agent-artifacts listening on http://{store.HOST}:{store.PORT} "
+          f"(artifacts on http://{store.HOST}:{store.CONTENT_PORT}, "
+          f"state {store.state_dir()})", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        content.shutdown()
+        content.server_close()
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
