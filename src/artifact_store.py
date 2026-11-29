@@ -68,6 +68,28 @@ ARTIFACT_CSP = (
     "style-src 'self' 'unsafe-inline'; connect-src 'none'; "
     "frame-ancestors {origin}")
 
+VERSION_HINT = "<!-- injected by agent-artifacts -->"
+
+
+def inject_overlay(html: str, slug: str, version: int) -> str:
+    """Insert the review overlay before ``</body>`` exactly once.
+
+    Config travels on the tag, not in an inline script, so the page needs no
+    'unsafe-inline' and the artifact keeps a strict CSP.
+    """
+    if VERSION_HINT in html:
+        return html
+    snippet = (
+        f'\n{VERSION_HINT}\n<script src="/_artifacts/overlay.js" '
+        f'data-slug="{slug}" data-version="{int(version)}" '
+        f'data-parent="{public_base()}"></script>\n'
+    )
+    match = re.search(r"</body\s*>", html, re.IGNORECASE)
+    if match:
+        return html[: match.start()] + snippet + html[match.start():]
+    return html + snippet
+
+
 LOCK = threading.RLock()
 _PROCESS_LOCK_FD = None
 _PROCESS_LOCK_DEPTH = 0
@@ -235,6 +257,22 @@ def read_version(slug: str, number: int):
         return version_file(slug, number).read_text(encoding="utf-8")
     except OSError:
         return None
+
+
+def served_version(slug: str, requested=None):
+    """Return ``(html, number)`` for a served page, or ``(None, None)``.
+
+    ``requested`` is the raw ``?v=`` value: empty means the current version and
+    a non-integer raises ``ValueError`` so the route can answer 400.
+    """
+    artifact = load(slug)
+    if not artifact:
+        return None, None
+    try:
+        number = int(requested or 0) or current_version(artifact)
+    except (TypeError, ValueError):
+        raise ValueError("invalid_version") from None
+    return read_version(slug, number), number
 
 
 def public_base() -> str:
