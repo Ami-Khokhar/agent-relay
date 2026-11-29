@@ -20,11 +20,11 @@
     <div class="error-banner" id="error-banner" role="alert" hidden></div>
     <section class="run-layout" id="run-layout" hidden>
       <aside class="run-nav" aria-label="Team runs"><div class="section-heading"><span>TEAM RUNS</span><button class="icon-button" id="refresh" type="button" aria-label="Refresh runs">↻</button></div><div id="run-list" class="run-list"></div></aside>
-      <article class="run-content" id="run-content" aria-live="polite"></article>
+      <article class="run-content" id="run-content" aria-busy="false"></article>
     </section>
   </main>
   <div class="scrim" id="scrim" hidden></div>
-  <aside class="drawer" id="conversation-drawer" aria-labelledby="drawer-title" aria-hidden="true">
+  <aside class="drawer" id="conversation-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" aria-hidden="true" tabindex="-1">
     <div class="drawer-head"><div><span class="eyebrow">READ ONLY · CONVERSATION</span><h2 id="drawer-title">Thread</h2></div><button class="icon-button close-drawer" type="button" aria-label="Close conversation">×</button></div>
     <div class="drawer-body" id="drawer-body"></div>
   </aside>

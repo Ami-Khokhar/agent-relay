@@ -9,14 +9,18 @@
   const field = (obj, ...keys) => { for (const key of keys) if (obj && obj[key] !== undefined && obj[key] !== null) return obj[key]; return undefined; };
   const list = (value, keys) => arr(field(value, ...keys));
 
+  const TEAMS_PATH = '/v1/teams';
   async function request(path) {
     const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), 8000);
-    let response;
-    try { response = await fetch(path, { headers: { Authorization: `Bearer ${state.token}`, Accept: 'application/json' }, cache: 'no-store', signal: controller.signal }); }
-    catch (error) { if (error.name === 'AbortError') throw new Error('Request timed out after 8 seconds'); throw error; }
-    finally { clearTimeout(timeout); }
-    if (!response.ok) throw new Error(`${response.status} ${response.statusText || 'Request failed'}`);
-    return response.json();
+    try {
+      const response = await fetch(path, { headers: { Authorization: `Bearer ${state.token}`, Accept: 'application/json' }, cache: 'no-store', signal: controller.signal });
+      if (response.status === 401 || response.status === 403) throw new Error('Access token was rejected; reconnect with an owner token');
+      if (!response.ok) throw new Error(`${response.status} ${response.statusText || 'Request failed'}`);
+      return await response.json();
+    } catch (error) {
+      if (error.name === 'AbortError') throw new Error('Request timed out after 8 seconds');
+      throw error;
+    } finally { clearTimeout(timeout); }
   }
   function setConnection(label, connected) {
     $('#connection-status').textContent = label;
@@ -93,14 +97,13 @@
     const limits = field(run, 'limits', 'resource_limits') || {}, usage = field(run, 'usage', 'resource_usage') || {};
     const resourceSection = element('section', 'resource-section'); resourceSection.append(element('h2', '', 'Resources'));
     [['Concurrency', field(limits, 'concurrency', 'max_concurrency'), field(usage, 'concurrency', 'active')], ['Messages', field(limits, 'max_messages'), field(usage, 'messages')], ['Elapsed time', field(limits, 'elapsed_seconds', 'max_elapsed_seconds'), field(usage, 'elapsed_seconds')], ['Spend', field(limits, 'spend', 'max_spend'), field(usage, 'spend', 'estimated_spend')]].forEach(([label, cap, used]) => { const row = element('div', 'resource-row'); row.append(element('span', '', label), element('span', '', `Limit: ${text(cap, 'Unknown')} · Used: ${text(used, 'Unknown')}`)); resourceSection.append(row); });
-    columns.append(lower, resourceSection);
-    content.replaceChildren(header, columns);
+    content.replaceChildren(header, columns, lower, resourceSection);
   }
   async function selectRun(id) {
-    if (!id) return; state.selectedId = id; state.activeThread = null; renderRuns();
+    if (!id) return; state.selectedId = id; closeDrawer(); renderRuns();
     content.replaceChildren(element('p', 'loading', 'Loading team details…'));
     const version = ++state.selectionVersion;
-    try { const result = await request(`/v1/teams/${encodeURIComponent(id)}`); if (version !== state.selectionVersion || state.selectedId !== id) return; state.detail = field(result, 'team', 'run') || result; renderRun(state.detail); showError(''); }
+    try { const result = await request(`${TEAMS_PATH}/${encodeURIComponent(id)}`); if (version !== state.selectionVersion || state.selectedId !== id) return; state.detail = field(result, 'team', 'run') || result; renderRun(state.detail); showError(''); }
     catch (error) { if (version !== state.selectionVersion || state.selectedId !== id) return; content.replaceChildren(element('p', 'error-inline', `Could not load this team: ${error.message}`)); showError(`Could not load team details. ${error.message}`); }
   }
   function openThread(id, focus = true) {
@@ -116,7 +119,12 @@
     state.activeThread = thread;
     const assignment = list(run, ['assignments']).find(a => field(a, 'id') === id);
     const participant = list(run, ['participants', 'roster', 'members']).find(p => field(p, 'id', 'agentId') === id);
-    $('#drawer-title').textContent = text(field(thread, 'title', 'name'), assignment ? `Thread · ${text(field(assignment, 'text'), 'Assignment')}` : participant ? `Thread · ${text(field(participant, 'name', 'id', 'agentId'))}` : id ? `Thread · ${id}` : 'Run conversation');
+    const threadLabel = () => {
+      if (assignment) return `Thread · ${text(field(assignment, 'text'), 'Assignment')}`;
+      if (participant) return `Thread · ${text(field(participant, 'name', 'id', 'agentId'))}`;
+      return id ? `Thread · ${id}` : 'Run conversation';
+    };
+    $('#drawer-title').textContent = text(field(thread, 'title', 'name'), threadLabel());
     const body = $('#drawer-body'); body.replaceChildren();
     const messages = list(thread, ['messages', 'events']);
     const inbox = Object.values(field(run, 'inbox', 'inbox_by_participant') || {}).flat();
@@ -151,22 +159,25 @@
     });
     $('#conversation-drawer').classList.add('open'); $('#conversation-drawer').setAttribute('aria-hidden', 'false'); $('#scrim').hidden = false; if (focus) $('.close-drawer').focus();
   }
-  function closeDrawer() { $('#conversation-drawer').classList.remove('open'); $('#conversation-drawer').setAttribute('aria-hidden', 'true'); $('#scrim').hidden = true; }
+  function closeDrawer() { state.activeThread = null; state.activeThreadId = null; $('#conversation-drawer').classList.remove('open'); $('#conversation-drawer').setAttribute('aria-hidden', 'true'); $('#scrim').hidden = true; }
   async function refresh() {
-    if (state.inFlight || !state.token) return; state.inFlight = true;
+    if (state.inFlight || !state.token || document.hidden) return; state.inFlight = true;
     try {
-      const teams = unwrapTeams(await request('/v1/teams')); state.teams = teams;
+      const teams = unwrapTeams(await request(TEAMS_PATH)); state.teams = teams;
       const chosen = state.selectedId && teams.some(t => identity(t) === state.selectedId) ? state.selectedId : identity(teams[0]);
       state.lastGood = Math.floor(Date.now() / 1000); renderRuns();
       if (chosen && chosen === state.selectedId) {
         const version = state.selectionVersion;
-        const result = await request(`/v1/teams/${encodeURIComponent(chosen)}`);
+        const result = await request(`${TEAMS_PATH}/${encodeURIComponent(chosen)}`);
         if (version !== state.selectionVersion || state.selectedId !== chosen) return;
         state.detail = field(result, 'team', 'run') || result; renderRun(state.detail);
         if (state.activeThread) openThread(state.activeThreadId, false);
       } else if (chosen) await selectRun(chosen); else { state.selectedId = null; content.replaceChildren(element('p', 'empty-note', 'No team runs are available yet.')); }
       showError('');
-    } catch (error) { showError(`Refresh failed. ${error.message}`); }
+    } catch (error) {
+      showError(`Refresh failed. ${error.message}`);
+      if (/token was rejected/.test(error.message)) { clearInterval(state.timer); state.timer = null; $('#connect-panel').classList.remove('connected'); $('#token').focus(); }
+    }
     finally { state.inFlight = false; }
   }
   function connect(token) { state.token = token.trim(); if (!state.token) return; $('#connect-panel').classList.add('connected'); $('#run-layout').hidden = false; refresh(); clearInterval(state.timer); state.timer = setInterval(refresh, 15000); }

@@ -2781,7 +2781,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("content-length", "0")
             self.end_headers()
             return
-        names = {"/board": "index.html", "/board/": "index.html",
+        names = {"/board/": "index.html",
                  "/board/index.html": "index.html", "/board/board.css": "board.css",
                  "/board/board.js": "board.js"}
         name = names.get(path)
