@@ -74,10 +74,11 @@ class Artifacts:
                 stream.close()
         shutil.rmtree(self.dir, ignore_errors=True)
 
-    def json(self, method, path, payload=None, timeout=15):
+    def json(self, method, path, payload=None, timeout=15, client=True):
         data = None if payload is None else json.dumps(payload).encode()
         request = urlrequest.Request(self.base + path, data=data, method=method)
-        request.add_header("x-artifacts-client", "1")
+        if client:
+            request.add_header("x-artifacts-client", "1")
         if data is not None:
             request.add_header("content-type", "application/json")
         with urlrequest.urlopen(request, timeout=timeout) as response:
@@ -500,6 +501,24 @@ class ArtifactTests(unittest.TestCase):
             self.service.json("GET", f"/v1/artifacts/{slug}")
         self.assertEqual(caught.exception.code, 404)
         caught.exception.close()
+
+    def test_delete_without_the_client_header_is_rejected(self):
+        artifact = self.publish()
+        slug = artifact["slug"]
+
+        with self.assertRaises(urlerror.HTTPError) as caught:
+            self.service.json("DELETE", f"/v1/artifacts/{slug}", client=False)
+        self.assertEqual(caught.exception.code, 400)
+        body = json.loads(caught.exception.read().decode())
+        caught.exception.close()
+        self.assertEqual(body["error"], "missing_client_header")
+
+        status, still_there = self.service.json("GET", f"/v1/artifacts/{slug}")
+        self.assertEqual((status, still_there["slug"]), (200, slug),
+                         "a rejected DELETE leaves the artifact in place")
+
+        self.assertEqual(self.service.json("DELETE", f"/v1/artifacts/{slug}"),
+                         (200, {"deleted": slug}))
 
     # -------------------------------------------------------------- validation
 

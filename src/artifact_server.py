@@ -83,10 +83,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def _route(self, method):
         try:
-            if method == "POST" and self.headers.get("x-artifacts-client") != "1":
+            if method in ("POST", "DELETE") and self.headers.get("x-artifacts-client") != "1":
                 # A cross-origin <img>, <form> or fetch cannot set this header
                 # without a preflight we never grant, so an artifact page cannot
-                # drive the API from inside the review frame.
+                # drive the API from inside the review frame. DELETE is a state
+                # change too, so it needs the same guard.
                 return self._error(400, "missing_client_header",
                                    "state changing calls need the x-artifacts-client header")
 
