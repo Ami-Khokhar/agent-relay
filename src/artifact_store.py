@@ -23,6 +23,7 @@ from pathlib import Path
 
 SLUG_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 HANDLE_RE = re.compile(r"@[a-z0-9][a-z0-9._-]{0,39}")
+MENTION_RE = re.compile(r"(?<![\w@])@([a-z0-9](?:[a-z0-9._-]{0,38}[a-z0-9])?)", re.IGNORECASE)
 OWNER = "@owner"
 
 
@@ -57,6 +58,7 @@ MAX_HTML = _int_env(8 * 1024 * 1024, "AGENT_ARTIFACTS_MAX_BYTES")
 MAX_BODY = _int_env(16 * 1024 * 1024, "AGENT_ARTIFACTS_MAX_BODY_BYTES")
 MAX_ARTIFACTS = _int_env(500, "AGENT_ARTIFACTS_MAX_COUNT")
 LEASE_SECONDS = _int_env(30, "AGENT_ARTIFACTS_LEASE_SECONDS")
+MAX_COMMENT = _int_env(20_000, "AGENT_ARTIFACTS_MAX_COMMENT_CHARS")
 
 # Inline styles are what makes a self-contained artifact look like itself. The
 # artifact is already isolated on its own origin, so allow them while keeping
@@ -123,6 +125,16 @@ def norm_handle(value, default=OWNER):
     return text
 
 
+def mentions(text) -> list:
+    """Handles named with @ in free text, in first-seen order."""
+    seen = []
+    for match in MENTION_RE.finditer(str(text or "")):
+        handle = "@" + match.group(1).lower()
+        if handle != OWNER and handle not in seen and HANDLE_RE.fullmatch(handle):
+            seen.append(handle)
+    return seen
+
+
 def slugify(text: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")
     return slug[:48] or "artifact"
@@ -156,6 +168,12 @@ def normalize(artifact):
     artifact.setdefault("origin", None)
     artifact.setdefault("sessions", [])
     artifact.setdefault("presence", {})
+    artifact.setdefault("comments", [])
+    artifact.setdefault("nextSeq", 1 + max([c.get("seq", 0) for c in artifact["comments"]] or [0]))
+    for comment in artifact["comments"]:
+        comment.setdefault("to", [])
+        comment.setdefault("claims", {})
+        comment.setdefault("replies", [])
     return artifact
 
 
@@ -380,6 +398,169 @@ def artifact_handles(artifact) -> list:
     return handles
 
 
+def add_comment(slug, body, author="owner", version=None, anchor=None, to=None):
+    if not isinstance(body, str):
+        raise ValueError("body must be a string")
+    body = body.strip()
+    if not body:
+        raise ValueError("body is required")
+    if len(body) > MAX_COMMENT:
+        raise ValueError(f"comment is longer than {MAX_COMMENT} characters")
+    with guard():
+        artifact = load(slug)
+        if artifact is None:
+            raise KeyError(slug)
+        number = version if isinstance(version, int) and version > 0 else current_version(artifact)
+        if number not in [item["n"] for item in artifact["versions"]]:
+            number = current_version(artifact)
+        clean_anchor = None
+        if isinstance(anchor, dict):
+            clean_anchor = {
+                "selector": str(anchor.get("selector") or "")[:600],
+                "quote": str(anchor.get("quote") or "")[:300],
+                "x": anchor.get("x") if isinstance(anchor.get("x"), (int, float)) else 0.5,
+                "y": anchor.get("y") if isinstance(anchor.get("y"), (int, float)) else 0.5,
+            }
+        if isinstance(to, str):
+            to = [to]
+        if to is not None and not isinstance(to, (list, tuple)):
+            raise ValueError("to must be a list of handles")
+        targets = []
+        for value in (to or []):
+            if not isinstance(value, str):
+                raise ValueError("to must be a list of handles")
+            handle = norm_handle(value)
+            if handle != OWNER and handle not in targets:
+                targets.append(handle)
+        for handle in mentions(body):
+            if handle not in targets:
+                targets.append(handle)
+        if not targets:
+            # Unaddressed feedback belongs to the agent that published it; anyone
+            # else gets it by being named, or by asking for everything.
+            handles = artifact_handles(artifact)
+            origin_handle = (artifact.get("origin") or {}).get("handle")
+            targets = [origin_handle] if origin_handle else handles
+        comment = {
+            "id": "c" + secrets.token_hex(8),
+            "seq": artifact.get("nextSeq", 1),
+            "version": number,
+            "author": norm_handle(author, default=OWNER),
+            "body": body,
+            "anchor": clean_anchor,
+            "status": "open",
+            "created": now_iso(),
+            "to": targets,
+            "claims": {},
+            "replies": [],
+        }
+        artifact["nextSeq"] = comment["seq"] + 1
+        artifact["comments"].append(comment)
+        save(artifact)
+        return with_delivery(artifact, comment)
+
+
+def with_delivery(artifact, comment):
+    """Attach where a comment stands for each addressed agent."""
+    view = dict(comment)
+    delivery = []
+    claimed = comment.get("claims") or {}
+    if not (comment.get("to") or []):
+        for handle, claim in claimed.items():
+            delivery.append({"handle": handle, "state": "claimed", "live": is_live(artifact, handle),
+                             "session": claim.get("session"), "at": claim.get("at")})
+        view["delivery"] = delivery
+        return view
+    for handle in comment.get("to") or []:
+        claim = (comment.get("claims") or {}).get(handle)
+        if comment.get("status") == "resolved":
+            state = "resolved"
+        elif claim:
+            state = "claimed"
+        elif is_live(artifact, handle):
+            state = "queued"
+        else:
+            state = "waiting"
+        delivery.append({"handle": handle, "state": state, "live": is_live(artifact, handle),
+                         "session": (claim or {}).get("session"), "at": (claim or {}).get("at")})
+    view["delivery"] = delivery
+    return view
+
+
+def find_comment(artifact, comment_id):
+    for comment in artifact["comments"]:
+        if comment.get("id") == comment_id:
+            return comment
+    return None
+
+
+def find_artifact_for_comment(comment_id):
+    for artifact in all_artifacts():
+        comment = find_comment(artifact, comment_id)
+        if comment is not None:
+            return artifact, comment
+    return None, None
+
+
+def reply(comment_id, body, author="agent"):
+    body = (body or "").strip()
+    if not body:
+        raise ValueError("body is required")
+    if len(body) > MAX_COMMENT:
+        raise ValueError(f"reply is longer than {MAX_COMMENT} characters")
+    with guard():
+        artifact, comment = find_artifact_for_comment(comment_id)
+        if comment is None:
+            raise KeyError(comment_id)
+        item = {"id": "r" + secrets.token_hex(3), "author": norm_handle(author, default="@agent"),
+                "body": body, "created": now_iso()}
+        comment.setdefault("replies", []).append(item)
+        save(artifact)
+        return item
+
+
+def set_status(comment_id, status, author="owner"):
+    if status not in ("open", "resolved"):
+        raise ValueError("status must be open or resolved")
+    with guard():
+        artifact, comment = find_artifact_for_comment(comment_id)
+        if comment is None:
+            raise KeyError(comment_id)
+        comment["status"] = status
+        comment["resolvedBy"] = norm_handle(author, default=OWNER) if status == "resolved" else None
+        comment["resolvedAt"] = now_iso() if status == "resolved" else None
+        save(artifact)
+        return with_delivery(artifact, comment)
+
+
+def list_comments(slug, since=None, open_only=False):
+    artifact = load(slug)
+    if artifact is None:
+        raise KeyError(slug)
+    comments = artifact["comments"]
+    if isinstance(since, int):
+        comments = [item for item in comments if item.get("seq", 0) > since]
+    if open_only:
+        comments = [item for item in comments if item.get("status") != "resolved"]
+    return [with_delivery(artifact, comment) for comment in comments]
+
+
+def delete_artifact(slug):
+    with guard():
+        artifact = load(slug)
+        if artifact is None:
+            raise KeyError(slug)
+        root = state_dir() / slug
+        for child in sorted(root.rglob("*"), reverse=True):
+            if child.is_file():
+                child.unlink()
+        for child in sorted(root.rglob("*"), reverse=True):
+            if child.is_dir():
+                child.rmdir()
+        root.rmdir()
+        return True
+
+
 def session_view(artifact):
     now = time.time()
     out = []
@@ -395,6 +576,7 @@ def session_view(artifact):
 def artifact_summary(artifact):
     origin = artifact.get("origin")
     handles = artifact_handles(artifact)
+    comments = artifact.get("comments") or []
     slug = artifact["slug"]
     return {
         "slug": slug,
@@ -403,8 +585,8 @@ def artifact_summary(artifact):
         "updated": artifact["updated"],
         "currentVersion": current_version(artifact),
         "versions": artifact["versions"],
-        "openComments": 0,
-        "totalComments": 0,
+        "openComments": sum(1 for item in comments if item.get("status") != "resolved"),
+        "totalComments": len(comments),
         "url": f"{public_base()}/a/{slug}",
         "rawBase": f"{content_base()}/a/{slug}",
         "origin": origin,

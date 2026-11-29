@@ -213,6 +213,36 @@ def fmt_sessions(sessions, origin=None):
     return "\n".join(lines)
 
 
+def fmt_delivery(comment):
+    parts = []
+    for item in comment.get("delivery") or []:
+        state = item.get("state")
+        label = {"claimed": "delivered", "queued": "active, not taken yet",
+                 "waiting": "awaits that agent", "resolved": "closed"}.get(state, state)
+        parts.append(f"{item['handle']} {label}")
+    return ", ".join(parts)
+
+
+def fmt_comment(comment, index=None):
+    head = f"[{comment['id']}]"
+    if index is not None:
+        head = f"{index}. [{comment['id']}]"
+    anchor = comment.get("anchor") or {}
+    lines = [f"{head} {comment.get('author', 'owner')} · v{comment.get('version')}"
+             f" · {comment.get('created', '')} · {comment.get('status', 'open')}"]
+    to = fmt_delivery(comment)
+    if to:
+        lines.append(f"   to: {to}")
+    if anchor.get("quote"):
+        lines.append(f"   on: {anchor['quote'][:160]}")
+    if anchor.get("selector"):
+        lines.append(f"   at: {anchor['selector'][:160]}")
+    lines.append("   " + (comment.get("body") or "").replace("\n", "\n   "))
+    for reply in comment.get("replies") or []:
+        lines.append(f"   ↳ {reply.get('author')}: {reply.get('body')}")
+    return "\n".join(lines)
+
+
 def emit(value, as_json, human):
     if as_json:
         print(json.dumps(value, indent=2, ensure_ascii=False))
@@ -330,6 +360,60 @@ def cmd_sessions(args):
     emit(data, args.json, lambda d: fmt_sessions(d["sessions"], d.get("origin")))
 
 
+def cmd_comments(args):
+    ensure_server()
+    query = "?open=1" if args.open else ""
+    if args.since is not None:
+        query += ("&" if query else "?") + f"since={args.since}"
+    data = call("GET", f"/v1/artifacts/{quote(args.slug)}/comments{query}")
+    comments = data.get("comments") or []
+    emit(data, args.json, lambda d: "\n\n".join(
+        fmt_comment(comment, index + 1) for index, comment in enumerate(comments))
+        or "no comments")
+
+
+def cmd_reply(args):
+    ensure_server()
+    handle = normalize_handle(args.as_) if args.as_ else guess_handle()
+    result = call("POST", f"/v1/comments/{quote(args.comment_id)}/reply",
+                  {"body": args.body, "author": handle})
+    emit(result, args.json, lambda r: f"replied to {args.comment_id} as {handle}")
+
+
+def cmd_status(args):
+    ensure_server()
+    author = normalize_handle(args.as_) if args.as_ else guess_handle()
+    result = call("POST", f"/v1/comments/{quote(args.comment_id)}/status",
+                  {"status": args.status, "author": author})
+    emit(result, args.json, lambda r: f"{args.comment_id}: {r['status']}")
+
+
+def cmd_open(args):
+    ensure_server()
+    artifact = call("GET", "/v1/artifacts/" + quote(args.slug))
+    if args.raw:
+        url = artifact["rawBase"] + "/raw?v=" + str(artifact["currentVersion"])
+    else:
+        url = artifact["url"]
+    try:
+        if sys.platform == "darwin":
+            subprocess.run(["open", url], check=False)
+        elif os.name == "nt":
+            os.startfile(url)  # type: ignore[attr-defined]
+        else:
+            subprocess.run(["xdg-open", url], check=False)
+    except OSError as exc:
+        # The printed URL is the useful fallback on a host with no opener.
+        print(f"artifact: could not open a browser: {exc}")
+    emit({"url": url}, args.json, lambda r: r["url"])
+
+
+def cmd_rm(args):
+    ensure_server()
+    result = call("DELETE", "/v1/artifacts/" + quote(args.slug))
+    emit(result, args.json, lambda r: f"deleted {r['deleted']}")
+
+
 # --------------------------------------------------------------------- parser
 
 
@@ -377,6 +461,32 @@ def build_parser():
     sessions = add("sessions", help="who is attached and who is active")
     sessions.add_argument("slug")
     sessions.set_defaults(func=cmd_sessions)
+
+    comments = add("comments", help="read comments")
+    comments.add_argument("slug")
+    comments.add_argument("--open", action="store_true", help="only unresolved comments")
+    comments.add_argument("--since", type=int, help="only comments with a larger sequence number")
+    comments.set_defaults(func=cmd_comments)
+
+    reply = add("reply", help="reply to a comment")
+    reply.add_argument("comment_id")
+    reply.add_argument("body")
+    reply.set_defaults(func=cmd_reply)
+
+    for name, status in (("resolve", "resolved"), ("reopen", "open")):
+        command = add(name, help=f"mark a comment {status}")
+        command.add_argument("comment_id")
+        command.set_defaults(func=cmd_status, status=status)
+
+    opener = add("open", help="open the review page in a browser")
+    opener.add_argument("slug")
+    opener.add_argument("--raw", action="store_true",
+                        help="open the artifact without the review panel")
+    opener.set_defaults(func=cmd_open)
+
+    remove = add("rm", help="delete an artifact and its comments")
+    remove.add_argument("slug")
+    remove.set_defaults(func=cmd_rm)
     return parser
 
 

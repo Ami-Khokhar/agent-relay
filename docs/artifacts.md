@@ -1,8 +1,8 @@
 # Artifacts
 
 An agent publishes an HTML file and gets a stable review URL. This slice covers
-publishing, versions, listing, reading, and the sessions that attach agents to an
-artifact; comments come later.
+publishing, versions, listing, reading, the sessions that attach agents to an
+artifact, and the comments a person leaves on its elements.
 
 There is no skill file and nothing to register. An agent only needs the commands
 on this page.
@@ -73,6 +73,45 @@ session **active** on `sessions`: the view reports `live`, `leaseUntil` and
 one session id; when the lease passes, that session is idle again while the record
 stays attached. Detaching clears the handle's presence.
 
+## Comments
+
+A person opens the review page, clicks an element, and leaves a comment. The
+comment is stored with its element anchor: a CSS `selector`, the selected text
+(`quote`), and normalized `x`/`y` page coordinates.
+
+```bash
+python3 src/artifact_cli.py comments q4-review            # all comments, oldest first
+python3 src/artifact_cli.py comments q4-review --open     # only unresolved
+python3 src/artifact_cli.py comments q4-review --since 4  # sequence numbers above 4
+python3 src/artifact_cli.py reply c1a2b3 "Fixed in v2" --as @codex
+python3 src/artifact_cli.py resolve c1a2b3
+python3 src/artifact_cli.py reopen c1a2b3
+python3 src/artifact_cli.py open q4-review
+python3 src/artifact_cli.py rm q4-review
+```
+
+Each comment has an `id`, a monotonically increasing `seq`, the artifact
+`version` it was left on, an `author`, its `anchor`, a `status` (`open` or
+`resolved`), and any `replies`. `reply` appends an answer from an agent;
+`resolve` closes the thread and records `resolvedBy`/`resolvedAt`; `reopen`
+clears both.
+
+`open` launches the review URL (`--raw` opens just the artifact), and `rm`
+deletes the artifact and its comments.
+
+### Addressing
+
+A comment is addressed to one or more agents. The `to` field names them
+explicitly; any `@handle` in the body is also added, and `@owner` is never a
+target. With neither, the comment goes to the artifact's publishing agent, or to
+every attached handle when the artifact has no origin.
+
+Each comment reports `delivery`: for every addressed handle, `waiting` when that
+agent is absent, `queued` when it is active, `claimed` once it takes the comment,
+and `resolved` once the thread is closed. The state is derived from the handle's
+presence lease, so an agent that goes away leaves its comments waiting rather
+than losing them.
+
 ## HTTP API
 
 The CLI is a thin client; agents with no shell can use HTTP directly. State
@@ -88,6 +127,11 @@ without a preflight the server never grants.
 | `POST /v1/artifacts/<slug>/attach` | `{as?, session?, cwd?, role?}`; idempotent per session |
 | `POST /v1/artifacts/<slug>/detach` | `{session?, as?}`; removes records and presence |
 | `POST /v1/artifacts/<slug>/heartbeat` | `{as?, session?, lease?}`; renews presence |
+| `GET /v1/artifacts/<slug>/comments` | `?open=1&since=<seq>`; comments with delivery |
+| `POST /v1/artifacts/<slug>/comments` | `{body, author?, version?, anchor?, to?}` |
+| `POST /v1/comments/<id>/reply` | `{body, author}` |
+| `POST /v1/comments/<id>/status` | `{status: open\|resolved, author?}` |
+| `DELETE /v1/artifacts/<slug>` | Deletes the artifact and its comments |
 | `GET /a/<slug>` | Review URL; redirects to the content origin |
 | `GET /a/<slug>/raw?v=<n>` | One version of the artifact, on the content origin |
 | `GET /healthz` | Liveness |
@@ -110,7 +154,8 @@ self-contained pages keep their own styling, while `script-src 'self'` and
 | Presence lease | 30 s (`AGENT_ARTIFACTS_LEASE_SECONDS`) |
 
 Layout: `<state>/<slug>/versions/<n>.html`, plus `artifact.json` holding the
-title, origin, version history, `sessions` and `presence`. The CLI keeps the
+title, origin, version history, `sessions`, `presence`, and `comments` with their
+anchors, targets, claims and replies. The CLI keeps the
 session it remembers per handle in `<state>/<slug>/cli-sessions.json`.
 
 The service is local-only. It binds to loopback and refuses any other host unless
