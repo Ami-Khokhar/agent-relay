@@ -78,17 +78,22 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self._route("POST")
 
+    def do_DELETE(self):
+        self._route("DELETE")
+
     def _route(self, method):
         try:
-            if method == "POST" and self.headers.get("x-artifacts-client") != "1":
+            if method in ("POST", "DELETE") and self.headers.get("x-artifacts-client") != "1":
                 # A cross-origin <img>, <form> or fetch cannot set this header
                 # without a preflight we never grant, so an artifact page cannot
-                # drive the API from inside the review frame.
+                # drive the API from inside the review frame. DELETE is a state
+                # change too, so it needs the same guard.
                 return self._error(400, "missing_client_header",
                                    "state changing calls need the x-artifacts-client header")
 
             parsed = urlsplit(self.path)
             path = parsed.path
+            query = {key: values[-1] for key, values in parse_qs(parsed.query).items()}
             if path == "/healthz":
                 return self._json(200, {"ok": True, "artifacts": len(store.all_artifacts()),
                                         "dir": str(store.state_dir())})
@@ -113,6 +118,47 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     return self._error(400, "invalid_publish", str(exc))
                 return self._json(201, result)
+            match = re.fullmatch(r"/v1/artifacts/([^/]+)/comments", path)
+            if match:
+                slug = match.group(1)
+                if method == "GET":
+                    return self._comments(slug, query)
+                if method != "POST":
+                    return self._error(405, "method_not_allowed")
+                payload = self._body()
+                if not isinstance(payload.get("body"), str):
+                    return self._error(400, "invalid_comment", "body must be a string")
+                try:
+                    comment = store.add_comment(
+                        slug, payload.get("body"),
+                        author=payload.get("author") or "owner",
+                        version=payload.get("version"), anchor=payload.get("anchor"),
+                        to=payload.get("to"))
+                except KeyError:
+                    return self._error(404, "not_found")
+                except ValueError as exc:
+                    return self._error(400, "invalid_comment", str(exc))
+                return self._json(201, comment)
+            match = re.fullmatch(r"/v1/comments/([^/]+)/(reply|status)", path)
+            if match:
+                if method != "POST":
+                    return self._error(405, "method_not_allowed")
+                comment_id, action = match.group(1), match.group(2)
+                payload = self._body()
+                try:
+                    if action == "reply":
+                        if not isinstance(payload.get("body"), str):
+                            return self._error(400, "invalid_reply", "body must be a string")
+                        value = store.reply(comment_id, payload.get("body"),
+                                            author=payload.get("author") or "agent")
+                    else:
+                        value = store.set_status(comment_id, payload.get("status"),
+                                                 author=payload.get("author") or "owner")
+                except KeyError:
+                    return self._error(404, "not_found")
+                except ValueError as exc:
+                    return self._error(400, "invalid_request", str(exc))
+                return self._json(200, value)
             match = re.fullmatch(r"/v1/artifacts/([^/]+)/(attach|detach|heartbeat|sessions)", path)
             if match:
                 slug, action = match.group(1), match.group(2)
@@ -130,12 +176,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self._heartbeat(slug, payload)
             match = re.fullmatch(r"/v1/artifacts/([^/]+)", path)
             if match:
-                if method != "GET":
-                    return self._error(405, "method_not_allowed")
-                artifact = store.load(match.group(1))
+                slug = match.group(1)
+                artifact = store.load(slug)
                 if artifact is None:
                     return self._error(404, "not_found")
-                return self._json(200, store.artifact_summary(artifact))
+                if method == "GET":
+                    return self._json(200, store.artifact_summary(artifact))
+                if method == "DELETE":
+                    try:
+                        store.delete_artifact(slug)
+                    except KeyError:
+                        return self._error(404, "not_found")
+                    return self._json(200, {"deleted": slug})
+                return self._error(405, "method_not_allowed")
             match = re.fullmatch(r"/a/([^/]+)(/raw)?", path)
             if match:
                 # The review URL is stable on the API origin; the bytes always
@@ -188,6 +241,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(400, "invalid_detach", str(exc))
             store.save(artifact)
             return self._json(200, {"detached": removed, "sessions": store.session_view(artifact)})
+
+    def _comments(self, slug, query):
+        since = query.get("since")
+        try:
+            since_value = int(since) if since not in (None, "") else None
+        except ValueError:
+            return self._error(400, "invalid_since")
+        open_only = query.get("open") in ("1", "true")
+        try:
+            comments = store.list_comments(slug, since=since_value, open_only=open_only)
+        except KeyError:
+            return self._error(404, "not_found")
+        return self._json(200, {"slug": slug, "comments": comments, "count": len(comments)})
 
     def _heartbeat(self, slug, payload):
         with store.guard():
