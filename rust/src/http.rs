@@ -492,6 +492,14 @@ fn content_route(request: &Request) -> Response {
     if request.method != "GET" { return error(501, "unsupported_method", None); }
     let path = request.path.as_str();
     if path == "/healthz" { return text_response("ok"); }
+    if path == "/_artifacts/overlay.js" {
+        return Response {
+            status: 200,
+            content_type: Some("application/javascript; charset=utf-8"),
+            body: store::overlay_js().as_bytes().to_vec(),
+            headers: Vec::new(),
+        };
+    }
     let slug = match path.strip_prefix("/a/") {
         Some(rest) => match rest.split_once('/') {
             None if !rest.is_empty() => rest,
@@ -511,8 +519,9 @@ fn content_route(request: &Request) -> Response {
             Err(_) => return error(400, "invalid_version", None),
         },
     };
+    let review = request.query.get("review").map(String::as_str) == Some("1");
     match store::read_version(slug, number) {
-        Some(html) => html_response(200, html, Some(store::artifact_csp())),
+        Some(html) => html_response(200, store::content_page(&html, slug, number, review), Some(store::artifact_csp())),
         None => error(404, "not_found", None),
     }
 }
@@ -584,6 +593,14 @@ mod tests {
         }
     }
 
+    fn request(method: &str, path: &str, query: &[(&str, &str)]) -> Request {
+        Request {
+            method: method.into(), path: path.into(),
+            query: query.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect(),
+            raw_query: String::new(), headers: BTreeMap::new(), body: Vec::new(),
+        }
+    }
+
     #[test]
     fn rejects_oversized_request_line() {
         let mut raw = b"GET /".to_vec();
@@ -628,4 +645,19 @@ mod tests {
             _ => panic!("well-formed request was not accepted"),
         }
     }
+
+    fn overlay_script_is_served_from_the_content_origin() {
+        let response = content_route(&request("GET", "/_artifacts/overlay.js", &[]));
+        assert_eq!(response.status, 200);
+        assert_eq!(response.content_type, Some("application/javascript; charset=utf-8"));
+        assert_eq!(response.body, store::overlay_js().as_bytes());
+    }
+
+    #[test]
+    fn content_origin_refuses_writes() {
+        for method in ["POST", "DELETE", "PUT", "PATCH"] {
+            let response = content_route(&request(method, "/a/demo", &[]));
+            assert_eq!(response.status, 501, "{method} must be refused");
+        }
+        assert_eq!(content_route(&request("POST", "/_artifacts/overlay.js", &[])).status, 501);    }
 }

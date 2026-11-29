@@ -730,6 +730,36 @@ pub fn escape(value: &str) -> String {
     value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
+const OVERLAY: &str = include_str!("web/overlay.js");
+const VERSION_HINT: &str = "<!-- injected by agent-artifacts -->";
+
+pub fn overlay_js() -> &'static str { OVERLAY }
+
+pub fn inject_overlay(html: &str, slug: &str, version: u64) -> String {
+    if html.contains(VERSION_HINT) { return html.to_string(); }
+    let snippet = format!(
+        "\n{}\n<script src=\"/_artifacts/overlay.js\" data-slug=\"{}\" data-version=\"{}\" \
+         data-parent=\"{}\"></script>\n",
+        VERSION_HINT, escape(slug), version, escape(&public_base())
+    );
+    match html.to_ascii_lowercase().rfind("</body") {
+        Some(index) => {
+            let mut out = String::with_capacity(html.len() + snippet.len());
+            out.push_str(&html[..index]);
+            out.push_str(&snippet);
+            out.push_str(&html[index..]);
+            out
+        }
+        None => format!("{html}{snippet}"),
+    }
+}
+
+/// The raw artifact page as served on the content origin. The overlay rides
+/// along only for `?review=1`; a bare fetch stays byte-for-byte the author's HTML.
+pub fn content_page(html: &str, slug: &str, version: u64, review: bool) -> String {
+    if review { inject_overlay(html, slug, version) } else { html.to_string() }
+}
+
 const INDEX_TEMPLATE: &str = r#"<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -790,6 +820,26 @@ mod tests {
     fn ids(value: &Value) -> Vec<String> {
         value["comments"].as_array().unwrap().iter()
             .map(|c| c["id"].as_str().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn overlay_is_injected_only_for_review_and_stays_idempotent() {
+        let html = "<!doctype html><html><body><p>hello</p></body></html>";
+        assert_eq!(content_page(html, "demo", 3, false), html, "a bare fetch is untouched");
+
+        let page = content_page(html, "demo", 3, true);
+        assert!(page.contains("src=\"/_artifacts/overlay.js\""));
+        assert!(page.contains("data-slug=\"demo\""));
+        assert!(page.contains("data-version=\"3\""));
+        assert!(page.contains(&format!("data-parent=\"{}\"", public_base())));
+        assert!(page.contains("<p>hello</p>"), "the author's body survives");
+        assert!(page.find("overlay.js").unwrap() < page.find("</body>").unwrap());
+        assert!(page.ends_with("</body></html>"));
+
+        assert_eq!(inject_overlay(&page, "demo", 3), page, "re-injection is a no-op");
+        let bodyless = inject_overlay("<p>x</p>", "demo", 1);
+        assert!(bodyless.starts_with("<p>x</p>"), "no body close means append");
+        assert!(bodyless.contains("overlay.js"));
     }
 
     #[test]
