@@ -2599,6 +2599,10 @@ class Handler(BaseHTTPRequestHandler):
                 # The body is left unread, so drop the connection rather than parse it as a request.
                 self.close_connection = True
                 return self._json(403, {"error": "origin_not_allowed"})
+            if path == "/board" or path.startswith("/board/"):
+                if method == "GET":
+                    return self._board_file(path)
+                return self._json(405, {"error": "method_not_allowed"})
             principal = self._team_principal()
             owner = self._authorized()
             team_path = path == "/v1/teams" or path.startswith("/v1/teams/")
@@ -2768,6 +2772,34 @@ class Handler(BaseHTTPRequestHandler):
                 threading.Thread(target=_team_reconcile_loop, name="team-reconcile", daemon=True).start()
                 TEAM_RECONCILER_STARTED = True
             return TEAM_STORE
+
+    def _board_file(self, path):
+        if path == "/board":
+            self.send_response(301)
+            self.send_header("location", "/board/")
+            self.send_header("cache-control", "no-store")
+            self.send_header("content-length", "0")
+            self.end_headers()
+            return
+        names = {"/board": "index.html", "/board/": "index.html",
+                 "/board/index.html": "index.html", "/board/board.css": "board.css",
+                 "/board/board.js": "board.js"}
+        name = names.get(path)
+        if name is None:
+            return self._json(404, {"error": "not_found"})
+        target = Path(__file__).resolve().parent / "team_board" / name
+        try:
+            body = target.read_bytes()
+        except FileNotFoundError:
+            return self._json(404, {"error": "not_found"})
+        content_type = "text/html; charset=utf-8" if name.endswith(".html") else (
+            "text/css; charset=utf-8" if name.endswith(".css") else "text/javascript; charset=utf-8")
+        self.send_response(200)
+        self.send_header("content-type", content_type)
+        self.send_header("cache-control", "no-store")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def _team_route(self, method, path, principal, owner, query=None):
         store = self._team_store()
