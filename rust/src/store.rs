@@ -1,0 +1,349 @@
+//! Storage for agent-artifacts: state directory, JSON records, HTML versions.
+//! Layout and JSON shapes match `src/artifact_store.py` for a shared directory.
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Read;
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+fn env_first(names: &[&str]) -> Option<String> {
+    names.iter().find_map(|n| std::env::var(n).ok().filter(|v| !v.is_empty()))
+}
+fn int_env(default: i64, names: &[&str]) -> i64 {
+    match env_first(names) {
+        None => default,
+        Some(raw) => raw.trim().parse::<i64>().ok().filter(|v| *v > 0).unwrap_or_else(|| {
+            eprintln!("{} must be a positive integer", names[0]);
+            std::process::exit(2);
+        }),
+    }
+}
+pub fn host() -> String { env_first(&["AGENT_ARTIFACTS_HOST"]).unwrap_or_else(|| "127.0.0.1".into()) }
+pub fn port() -> u16 { int_env(43126, &["AGENT_ARTIFACTS_PORT"]) as u16 }
+pub fn content_port() -> u16 { int_env(port() as i64 + 1, &["AGENT_ARTIFACTS_CONTENT_PORT"]) as u16 }
+pub fn max_html() -> usize { int_env(8 * 1024 * 1024, &["AGENT_ARTIFACTS_MAX_BYTES"]) as usize }
+pub fn max_body() -> usize { int_env(16 * 1024 * 1024, &["AGENT_ARTIFACTS_MAX_BODY_BYTES"]) as usize }
+pub fn max_artifacts() -> usize { int_env(500, &["AGENT_ARTIFACTS_MAX_COUNT"]) as usize }
+fn home() -> String { env_first(&["HOME"]).unwrap_or_else(|| ".".into()) }
+fn expand_tilde(raw: String) -> PathBuf {
+    if raw == "~" { return PathBuf::from(home()); }
+    match raw.strip_prefix("~/") { Some(rest) => PathBuf::from(home()).join(rest), None => PathBuf::from(raw) }
+}
+pub fn state_dir() -> PathBuf {
+    if let Some(raw) = env_first(&["AGENT_ARTIFACTS_DIR", "A2A_ARTIFACTS_DIR"]) { return expand_tilde(raw); }
+    let base = env_first(&["XDG_STATE_HOME"]).unwrap_or_else(|| format!("{}/.local/state", home()));
+    PathBuf::from(base).join("agent-relay").join("artifacts")
+}
+fn bind_host() -> String { match host().as_str() { "0.0.0.0" | "::" => "127.0.0.1".into(), v => v.to_string() } }
+pub fn public_base() -> String { env_first(&["AGENT_ARTIFACTS_PUBLIC_URL"]).unwrap_or_else(|| format!("http://{}:{}", bind_host(), port())) }
+pub fn content_base() -> String {
+    env_first(&["AGENT_ARTIFACTS_CONTENT_URL"]).unwrap_or_else(|| format!("http://{}:{}", bind_host(), content_port()))
+}
+/// Inline styles make a self-contained artifact look like itself; scripts stay
+/// same-origin and network access is off.
+pub fn artifact_csp() -> String {
+    format!("default-src 'self' data: blob: https: http:; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+             connect-src 'none'; frame-ancestors {}", public_base())
+}
+fn now_secs() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
+pub fn now_iso() -> String {
+    let secs = now_secs();
+    let (year, month, day) = civil_from_days((secs / 86_400) as i64);
+    let rem = secs % 86_400;
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", year, month, day, rem / 3600, (rem % 3600) / 60, rem % 60)
+}
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { y + 1 } else { y }, month, day)
+}
+pub fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    if let Ok(mut file) = fs::File::open("/dev/urandom") {
+        if file.read_exact(&mut buf).is_ok() { return buf.iter().map(|b| format!("{:02x}", b)).collect(); }
+    }
+    let seed = now_secs().wrapping_mul(1_000_000_007).wrapping_add(std::process::id() as u64);
+    (0..bytes).map(|i| format!("{:02x}", (seed >> ((i % 8) * 8)) as u8)).collect()
+}
+pub fn norm_handle(value: &str) -> Result<String, String> {
+    let text = value.trim().to_lowercase();
+    if text.is_empty() { return Ok("@owner".into()); }
+    let handle = if text.starts_with('@') { text } else { format!("@{}", text) };
+    let body = &handle[1..];
+    let ok = !body.is_empty() && body.len() <= 40
+        && body.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && body.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'));
+    if ok { Ok(handle) } else { Err(format!("invalid handle: {:?} (use @name with a-z, 0-9, dot, dash)", value)) }
+}
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Version {
+    pub n: u64, pub created: String, pub bytes: u64, pub sha256: String,
+    #[serde(default)] pub note: Option<String>, #[serde(default)] pub by: Option<String>,
+}
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Session {
+    pub id: String, pub handle: String, #[serde(default)] pub cwd: Option<String>, pub role: String,
+    #[serde(rename = "attachedAt")] pub attached_at: String, #[serde(rename = "lastSeen")] pub last_seen: String,
+}
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Presence {
+    pub session: String, #[serde(rename = "leaseUntil")] pub lease_until: f64,
+    #[serde(rename = "lastSeen")] pub last_seen: String, pub seconds: u64,
+}
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Artifact {
+    pub slug: String, pub title: String, pub created: String, #[serde(default)] pub updated: String,
+    #[serde(default)] pub versions: Vec<Version>, #[serde(default)] pub origin: Option<Value>,
+    #[serde(default)] pub sessions: Vec<Session>, #[serde(default)] pub presence: BTreeMap<String, Presence>,
+}
+impl Artifact {
+    pub fn current_version(&self) -> u64 { self.versions.iter().map(|v| v.n).max().unwrap_or(0) }
+    pub fn handles(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for session in &self.sessions {
+            if !out.contains(&session.handle) { out.push(session.handle.clone()); }
+        }
+        out
+    }
+}
+static LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+struct ProcessLock(fs::File);
+impl Drop for ProcessLock {
+    fn drop(&mut self) { unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN); } }
+}
+fn process_lock() -> Option<ProcessLock> {
+    let dir = state_dir();
+    let _ = fs::create_dir_all(&dir);
+    let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(".lock")).ok()?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 { return None; }
+    Some(ProcessLock(file))
+}
+/// In-process mutex plus the cross-process advisory lock, held together.
+fn guard() -> (MutexGuard<'static, ()>, Option<ProcessLock>) {
+    let local = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    (local, process_lock())
+}
+
+fn read_json(path: &Path) -> Option<Value> {
+    fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok())
+}
+fn write_json(path: &Path, value: &Value) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = path.with_file_name(format!("{}.{}.tmp", name, std::process::id()));
+    fs::write(&tmp, format!("{}\n", serde_json::to_string_pretty(value).unwrap_or_default()))?;
+    fs::rename(tmp, path)
+}
+fn artifact_path(slug: &str) -> PathBuf { state_dir().join(slug).join("artifact.json") }
+pub fn valid_slug(slug: &str) -> bool {
+    !slug.is_empty() && slug.len() <= 64
+        && slug.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && slug.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+pub fn slugify(text: &str) -> String {
+    let mut out = String::new();
+    let mut dash = false;
+    for c in text.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() { out.push(c); dash = false; }
+        else if !dash { out.push('-'); dash = true; }
+    }
+    let trimmed: String = out.trim_matches('-').chars().take(48).collect();
+    if trimmed.is_empty() { "artifact".into() } else { trimmed }
+}
+pub fn load_artifact(slug: &str) -> Option<Artifact> {
+    if !valid_slug(slug) { return None; }
+    let artifact: Artifact = serde_json::from_value(read_json(&artifact_path(slug))?).ok()?;
+    (artifact.slug == slug).then_some(artifact)
+}
+fn save_artifact(artifact: &mut Artifact) -> std::io::Result<()> {
+    artifact.updated = now_iso();
+    let value = serde_json::to_value(&*artifact).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    write_json(&artifact_path(&artifact.slug), &value)
+}
+pub fn all_artifacts() -> Vec<Artifact> {
+    let mut out = Vec::new();
+    if let Ok(entries) = fs::read_dir(state_dir()) {
+        for entry in entries.flatten() {
+            if entry.path().is_dir() {
+                if let Some(artifact) = load_artifact(&entry.file_name().to_string_lossy()) { out.push(artifact); }
+            }
+        }
+    }
+    out.sort_by(|a, b| b.updated.cmp(&a.updated));
+    out
+}
+fn unique_slug(base: &str) -> String {
+    let taken: Vec<String> = all_artifacts().into_iter().map(|a| a.slug).collect();
+    let mut slug = base.to_string();
+    let mut n = 2;
+    while taken.contains(&slug) { slug = format!("{}-{}", base, n); n += 1; }
+    slug
+}
+pub fn version_file(slug: &str, number: u64) -> PathBuf {
+    state_dir().join(slug).join("versions").join(format!("{}.html", number))
+}
+pub fn read_version(slug: &str, number: u64) -> Option<String> {
+    let artifact = load_artifact(slug)?;
+    if !artifact.versions.iter().any(|v| v.n == number) { return None; }
+    fs::read_to_string(version_file(slug, number)).ok()
+}
+
+fn attach(artifact: &mut Artifact, handle: &str, session: Option<&str>, cwd: Option<&str>) -> Result<Session, String> {
+    let handle = norm_handle(handle)?;
+    if let Some(id) = session.map(str::trim).filter(|id| !id.is_empty()) {
+        if let Some(record) = artifact.sessions.iter_mut().find(|r| r.id == id) {
+            if record.handle != handle { return Err(format!("session {} is already attached as {}", id, record.handle)); }
+            record.last_seen = now_iso();
+            if let Some(cwd) = cwd { record.cwd = Some(cwd.to_string()); }
+            return Ok(record.clone());
+        }
+        let record = Session { id: id.to_string(), handle, cwd: cwd.map(str::to_string), role: "origin".into(), attached_at: now_iso(), last_seen: now_iso() };
+        artifact.sessions.push(record.clone());
+        return Ok(record);
+    }
+    for wanted in ["origin", "attached"] {
+        if let Some(record) = artifact.sessions.iter_mut().find(|r| r.handle == handle && r.role == wanted) {
+            record.last_seen = now_iso();
+            if let Some(cwd) = cwd { record.cwd = Some(cwd.to_string()); }
+            return Ok(record.clone());
+        }
+    }
+    let record = Session { id: format!("s-{}", random_hex(4)), handle, cwd: cwd.map(str::to_string), role: "origin".into(), attached_at: now_iso(), last_seen: now_iso() };
+    artifact.sessions.push(record.clone());
+    Ok(record)
+}
+
+pub struct PublishInput {
+    pub html: String, pub title: Option<String>, pub slug: Option<String>, pub note: Option<String>,
+    pub handle: Option<String>, pub session: Option<String>, pub cwd: Option<String>,
+}
+pub fn publish(input: PublishInput) -> Result<Value, String> {
+    if input.html.trim().is_empty() { return Err("html is required".into()); }
+    let data = input.html.as_bytes();
+    if data.len() > max_html() { return Err(format!("artifact is larger than {} bytes", max_html())); }
+    let handle = match input.handle.as_deref().filter(|h| !h.is_empty()) { Some(v) => Some(norm_handle(v)?), None => None };
+    let _guard = guard();
+    let existing = match input.slug.as_deref().filter(|s| !s.is_empty()) {
+        Some(slug) => {
+            if !valid_slug(slug) { return Err("slug must match [a-z0-9][a-z0-9-]*".into()); }
+            load_artifact(slug)
+        }
+        None => None,
+    };
+    if existing.is_none() && all_artifacts().len() >= max_artifacts() {
+        return Err(format!("artifact limit reached ({})", max_artifacts()));
+    }
+    let mut artifact = match existing {
+        Some(existing) => existing,
+        None => {
+            let name = match input.slug.clone().filter(|s| !s.is_empty()) {
+                Some(slug) => slug,
+                None => unique_slug(&slugify(input.title.as_deref().filter(|t| !t.is_empty()).unwrap_or("artifact"))),
+            };
+            Artifact {
+                title: input.title.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| name.clone()),
+                slug: name, created: now_iso(), updated: now_iso(), ..Artifact::default()
+            }
+        }
+    };
+    let number = artifact.current_version() + 1;
+    let path = version_file(&artifact.slug, number);
+    if let Some(parent) = path.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+    fs::write(&path, data).map_err(|e| e.to_string())?;
+    if let Some(title) = input.title.clone().filter(|t| !t.is_empty()) { artifact.title = title; }
+    let sha256 = Sha256::digest(data).iter().map(|b| format!("{:02x}", b)).collect::<String>();
+    artifact.versions.push(Version { n: number, created: now_iso(), bytes: data.len() as u64, sha256: sha256.clone(), note: input.note.clone(), by: handle.clone() });
+    let mut session_id = None;
+    if let Some(handle) = handle.as_deref() {
+        let record = attach(&mut artifact, handle, input.session.as_deref(), input.cwd.as_deref())?;
+        session_id = Some(record.id.clone());
+        if artifact.origin.is_none() || number == 1 {
+            artifact.origin = Some(json!({ "handle": record.handle, "session": record.id, "cwd": input.cwd, "at": now_iso() }));
+        }
+    }
+    save_artifact(&mut artifact).map_err(|e| e.to_string())?;
+    Ok(json!({
+        "slug": artifact.slug, "title": artifact.title, "version": number, "versions": artifact.versions.len(),
+        "url": format!("{}/a/{}", public_base(), artifact.slug),
+        "rawBase": format!("{}/a/{}", content_base(), artifact.slug),
+        "raw": format!("{}/a/{}/raw?v={}", content_base(), artifact.slug, number),
+        "bytes": data.len(), "sha256": sha256, "session": session_id, "origin": artifact.origin.clone(),
+    }))
+}
+
+fn session_view(artifact: &Artifact) -> Vec<Value> {
+    let now = now_secs() as f64;
+    artifact.sessions.iter().map(|session| {
+        let entry = artifact.presence.get(&session.handle);
+        let live = entry.map(|p| p.lease_until > now && p.session == session.id).unwrap_or(false);
+        let left = if live { entry.map(|p| (p.lease_until - now).max(0.0) as u64).unwrap_or(0) } else { 0 };
+        json!({
+            "id": session.id, "handle": session.handle, "cwd": session.cwd, "role": session.role,
+            "attachedAt": session.attached_at, "lastSeen": session.last_seen, "live": live,
+            "leaseUntil": entry.map(|p| p.lease_until), "leaseLeft": left,
+        })
+    }).collect()
+}
+pub fn summary(artifact: &Artifact) -> Value {
+    json!({
+        "slug": artifact.slug, "title": artifact.title, "created": artifact.created, "updated": artifact.updated,
+        "currentVersion": artifact.current_version(), "versions": artifact.versions,
+        "openComments": 0, "totalComments": 0,
+        "url": format!("{}/a/{}", public_base(), artifact.slug),
+        "rawBase": format!("{}/a/{}", content_base(), artifact.slug),
+        "origin": artifact.origin, "handles": artifact.handles(), "sessions": session_view(artifact),
+    })
+}
+pub fn escape(value: &str) -> String {
+    value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+const INDEX_TEMPLATE: &str = r#"<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Artifacts</title>
+<style>
+ :root{--bg:#f7f7f4;--fg:#161816;--muted:#5f655d;--line:#d8dbd5;--card:#fff;--accent:#2a5db0}
+ @media (prefers-color-scheme:dark){:root{--bg:#0f1110;--fg:#e9ebe5;--muted:#98a094;--line:#2a2e28;--card:#171a16;--accent:#84aaee}}
+ body{margin:0;padding:28px 16px;background:var(--bg);color:var(--fg);font:15px/1.5 ui-serif,Georgia,serif}
+ .wrap{max-width:900px;margin:0 auto} h1{font-size:1.4rem;margin:0 0 4px}
+ p.sub{color:var(--muted);font-size:.85rem;margin:0 0 22px}
+ table{border-collapse:collapse;width:100%;background:var(--card);border:1px solid var(--line);border-radius:8px;overflow:hidden;font:.9rem/1.4 ui-sans-serif,system-ui,sans-serif}
+ th,td{text-align:left;padding:9px 12px;border-bottom:1px solid var(--line)}
+ th{font-size:.72rem;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+ tr:last-child td{border-bottom:none} td.num{text-align:right;font-variant-numeric:tabular-nums}
+ .muted{color:var(--muted)} td.muted{white-space:nowrap} a{color:var(--accent)}
+</style></head><body><div class="wrap">
+<h1>Artifacts</h1>
+<p class="sub">Local pages published by coding agents. Artifacts are served from a
+separate loopback origin from this index and the API.</p>
+<table><thead><tr><th>Artifact</th><th>Version</th><th>Updated</th></tr></thead>
+<tbody>__BODY__</tbody></table></div></body></html>"#;
+
+pub fn index_page(artifacts: &[Artifact]) -> String {
+    let mut rows = String::new();
+    for artifact in artifacts {
+        rows.push_str(&format!(
+            "<tr><td><a href=\"/a/{slug}\">{title}</a></td><td class=\"num\">v{n}</td>\
+             <td class=\"muted\"><time datetime=\"{updated}\">{updated}</time></td></tr>",
+            slug = escape(&artifact.slug), title = escape(&artifact.title),
+            n = artifact.current_version(), updated = escape(&artifact.updated),
+        ));
+    }
+    if rows.is_empty() { rows.push_str("<tr><td colspan=\"3\" class=\"muted\">No artifacts yet.</td></tr>"); }
+    INDEX_TEMPLATE.replace("__BODY__", &rows)
+}
+pub fn health() -> Value {
+    json!({"ok": true, "artifacts": all_artifacts().len(), "dir": state_dir().to_string_lossy()})
+}

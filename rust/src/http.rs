@@ -1,0 +1,230 @@
+//! Minimal HTTP/1.1 server: one thread per connection, `Connection: close`,
+//! bodies framed by Content-Length. Enough for two loopback origins.
+
+use crate::store;
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
+
+pub struct Request {
+    pub method: String, pub path: String, pub query: BTreeMap<String, String>,
+    pub raw_query: String, pub headers: BTreeMap<String, String>, pub body: Vec<u8>,
+}
+impl Request {
+    fn json_body(&self) -> Result<Map<String, Value>, String> {
+        if self.body.is_empty() { return Ok(Map::new()); }
+        match serde_json::from_slice::<Value>(&self.body).map_err(|_| "body must be JSON".to_string())? {
+            Value::Object(map) => Ok(map),
+            _ => Err("body must be a JSON object".into()),
+        }
+    }
+}
+struct Response { status: u16, content_type: Option<&'static str>, body: Vec<u8>, headers: Vec<(&'static str, String)> }
+fn json_response(status: u16, value: &Value) -> Response {
+    Response { status, content_type: Some("application/json"), body: serde_json::to_vec(value).unwrap_or_default(), headers: Vec::new() }
+}
+fn error(status: u16, code: &str, message: Option<&str>) -> Response {
+    let mut payload = Map::new();
+    payload.insert("error".into(), json!(code));
+    if let Some(message) = message { payload.insert("message".into(), json!(message)); }
+    json_response(status, &Value::Object(payload))
+}
+fn html_response(status: u16, body: String, csp: Option<String>) -> Response {
+    let headers = match csp { Some(csp) => vec![("content-security-policy", csp)], None => Vec::new() };
+    Response { status, content_type: Some("text/html; charset=utf-8"), body: body.into_bytes(), headers }
+}
+fn text_response(body: &str) -> Response {
+    Response { status: 200, content_type: Some("text/plain; charset=utf-8"), body: body.as_bytes().to_vec(), headers: Vec::new() }
+}
+fn redirect(location: String) -> Response {
+    Response { status: 302, content_type: None, body: Vec::new(), headers: vec![("location", location)] }
+}
+
+fn hex(byte: u8) -> Option<u8> {
+    match byte { b'0'..=b'9' => Some(byte - b'0'), b'a'..=b'f' => Some(byte - b'a' + 10), b'A'..=b'F' => Some(byte - b'A' + 10), _ => None }
+}
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(hi * 16 + lo); i += 3; continue;
+            }
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+fn parse_query(raw: &str) -> BTreeMap<String, String> {
+    raw.split('&').filter(|pair| !pair.is_empty()).map(|pair| {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        (percent_decode(key), percent_decode(value))
+    }).collect()
+}
+
+enum Incoming { Request(Request), Reject(Response), Drop }
+fn read_line(reader: &mut impl BufRead) -> Option<String> {
+    let mut line = String::new();
+    match reader.read_line(&mut line) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(line.trim_end_matches(['\r', '\n']).to_string()),
+    }
+}
+fn read_request(stream: &mut TcpStream) -> Incoming {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(600)));
+    let Ok(clone) = stream.try_clone() else { return Incoming::Drop };
+    let mut reader = BufReader::new(clone);
+    let Some(line) = read_line(&mut reader) else { return Incoming::Drop };
+    let mut parts = line.split_whitespace();
+    let Some(method) = parts.next() else { return Incoming::Drop };
+    let Some(target) = parts.next() else { return Incoming::Reject(error(400, "invalid_request", Some("malformed request line"))) };
+    let (method, target) = (method.to_string(), target.to_string());
+    let mut headers = BTreeMap::new();
+    loop {
+        let Some(line) = read_line(&mut reader) else { return Incoming::Drop };
+        if line.is_empty() { break; }
+        if let Some((key, value)) = line.split_once(':') { headers.insert(key.trim().to_lowercase(), value.trim().to_string()); }
+    }
+    let limit = store::max_body();
+    let length = match headers.get("content-length") {
+        None => 0,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(value) if value <= limit => value,
+            Ok(_) => return Incoming::Reject(error(400, "invalid_request", Some("body too large"))),
+            Err(_) => return Incoming::Reject(error(400, "invalid_request", Some("content-length is not a number"))),
+        },
+    };
+    let mut body = Vec::new();
+    if length > 0 {
+        body.resize(length, 0);
+        if reader.read_exact(&mut body).is_err() { return Incoming::Drop; }
+    }
+    let (path, raw_query) = match target.split_once('?') {
+        Some((path, query)) => (path.to_string(), query.to_string()),
+        None => (target, String::new()),
+    };
+    Incoming::Request(Request { method, path, query: parse_query(&raw_query), raw_query, headers, body })
+}
+fn write_response(stream: &mut TcpStream, response: Response) {
+    let reason = match response.status {
+        200 => "OK", 201 => "Created", 302 => "Found", 400 => "Bad Request", 404 => "Not Found", 405 => "Method Not Allowed",
+        413 => "Payload Too Large", 431 => "Request Header Fields Too Large", 500 => "Internal Server Error", 501 => "Not Implemented", _ => "OK",
+    };
+    let mut head = format!("HTTP/1.1 {} {}\r\n", response.status, reason);
+    if let Some(content_type) = response.content_type { head.push_str(&format!("content-type: {}\r\n", content_type)); }
+    head.push_str(&format!("content-length: {}\r\ncache-control: no-store\r\nconnection: close\r\n", response.body.len()));
+    for (name, value) in &response.headers { head.push_str(&format!("{}: {}\r\n", name, value)); }
+    head.push_str("\r\n");
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(&response.body);
+    let _ = stream.flush();
+}
+
+fn publish_route(request: &Request) -> Response {
+    let body = match request.json_body() { Ok(body) => body, Err(message) => return error(400, "invalid_request", Some(&message)) };
+    let text = |key: &str| body.get(key).and_then(Value::as_str).map(str::to_string);
+    let input = store::PublishInput {
+        html: text("html").unwrap_or_default(), title: text("title"), slug: text("slug"), note: text("note"),
+        handle: text("as").or_else(|| text("handle")), session: text("session"), cwd: text("cwd"),
+    };
+    match store::publish(input) { Ok(value) => json_response(201, &value), Err(message) => error(400, "invalid_publish", Some(&message)) }
+}
+fn api_route(request: &Request) -> Response {
+    let method = request.method.as_str();
+    if !matches!(method, "GET" | "POST") { return error(501, "unsupported_method", None); }
+    if method == "POST" && request.headers.get("x-artifacts-client").map(String::as_str) != Some("1") {
+        return error(400, "missing_client_header", Some("state changing calls need the x-artifacts-client header"));
+    }
+    match request.path.as_str() {
+        "/healthz" => json_response(200, &store::health()),
+        "/" => html_response(200, store::index_page(&store::all_artifacts()), None),
+        "/v1/artifacts" if method == "GET" => json_response(200, &json!({
+            "artifacts": store::all_artifacts().iter().map(store::summary).collect::<Vec<_>>()
+        })),
+        "/v1/artifacts" => error(405, "method_not_allowed", None),
+        "/v1/publish" if method == "POST" => publish_route(request),
+        "/v1/publish" => error(405, "method_not_allowed", None),
+        path => {
+            if let Some(slug) = path.strip_prefix("/v1/artifacts/") {
+                if slug.is_empty() || slug.contains('/') { return error(404, "not_found", None); }
+                if method != "GET" { return error(405, "method_not_allowed", None); }
+                return match store::load_artifact(slug) {
+                    Some(artifact) => json_response(200, &store::summary(&artifact)),
+                    None => error(404, "not_found", None),
+                };
+            }
+            if let Some(rest) = path.strip_prefix("/a/") {
+                let valid = match rest.split_once('/') { None => !rest.is_empty(), Some((slug, tail)) => tail == "raw" && !slug.is_empty() };
+                if valid {
+                    let suffix = if request.raw_query.is_empty() { String::new() } else { format!("?{}", request.raw_query) };
+                    return redirect(format!("{}{}{}", store::content_base(), path, suffix));
+                }
+            }
+            error(404, "not_found", None)
+        }
+    }
+}
+fn content_route(request: &Request) -> Response {
+    if request.method != "GET" { return error(501, "unsupported_method", None); }
+    let path = request.path.as_str();
+    if path == "/healthz" { return text_response("ok"); }
+    let slug = match path.strip_prefix("/a/") {
+        Some(rest) => match rest.split_once('/') {
+            None if !rest.is_empty() => rest,
+            Some((slug, "raw")) if !slug.is_empty() => slug,
+            _ => return error(404, "not_found", None),
+        },
+        None => return error(404, "not_found", None),
+    };
+    let artifact = match store::load_artifact(slug) { Some(artifact) => artifact, None => return error(404, "not_found", None) };
+    let number = match request.query.get("v") {
+        None => artifact.current_version(),
+        Some(raw) if raw.trim().is_empty() => artifact.current_version(),
+        Some(raw) => match raw.trim().parse::<i64>() {
+            Ok(0) => artifact.current_version(),
+            Ok(value) if value > 0 => value as u64,
+            Ok(_) => return error(404, "not_found", None),
+            Err(_) => return error(400, "invalid_version", None),
+        },
+    };
+    match store::read_version(slug, number) {
+        Some(html) => html_response(200, html, Some(store::artifact_csp())),
+        None => error(404, "not_found", None),
+    }
+}
+
+fn accept_loop<F>(listener: TcpListener, handler: F)
+where F: Fn(&Request) -> Response + Send + Sync + Copy + 'static {
+    for stream in listener.incoming() {
+        let Ok(mut stream) = stream else { continue };
+        std::thread::spawn(move || match read_request(&mut stream) {
+            Incoming::Request(request) => write_response(&mut stream, handler(&request)),
+            Incoming::Reject(response) => write_response(&mut stream, response),
+            Incoming::Drop => {}
+        });
+    }
+}
+pub fn serve() -> std::io::Result<()> {
+    let host = store::host();
+    if !matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1")
+        && std::env::var("AGENT_ARTIFACTS_ALLOW_REMOTE").ok().as_deref() != Some("1")
+    {
+        eprintln!("agent-artifacts refuses to bind {}: it is a local-only service with no\nauthentication. \
+                   Set AGENT_ARTIFACTS_ALLOW_REMOTE=1 only if you have put an\nauthenticated proxy in front of it.", host);
+        std::process::exit(2);
+    }
+    fs::create_dir_all(store::state_dir())?;
+    let api = TcpListener::bind((host.as_str(), store::port()))?;
+    let content = TcpListener::bind((host.as_str(), store::content_port()))?;
+    println!("agent-artifacts listening on http://{}:{} (artifacts on http://{}:{}, state {})",
+        host, store::port(), host, store::content_port(), store::state_dir().to_string_lossy());
+    std::thread::spawn(move || accept_loop(content, content_route));
+    accept_loop(api, api_route);
+    Ok(())
+}
