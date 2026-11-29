@@ -230,6 +230,134 @@ class ArtifactTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 302)
         self.assertTrue(caught.exception.headers["location"].startswith(self.service.content))
 
+    # --------------------------------------------------------------- sessions
+
+    def test_publish_attaches_the_origin_session(self):
+        artifact = self.publish(**{"as": "@pi-deepseek", "session": "s-origin"})
+        self.assertEqual(artifact["session"], "s-origin")
+        _, listing = self.service.json("GET", "/v1/artifacts")
+        entry = listing["artifacts"][0]
+        self.assertEqual(entry["handles"], ["@pi-deepseek"])
+        self.assertEqual([item["id"] for item in entry["sessions"]], ["s-origin"])
+        self.assertEqual(entry["sessions"][0]["role"], "origin")
+        self.assertFalse(entry["sessions"][0]["live"])
+
+    def test_attach_is_idempotent_per_session(self):
+        artifact = self.publish(**{"as": "@pi-deepseek"})
+        path = f"/v1/artifacts/{artifact['slug']}/attach"
+        status, first = self.service.json("POST", path, {"as": "@codex", "session": "s-codex"})
+        self.assertEqual(status, 201)
+        self.assertEqual(first["session"]["handle"], "@codex")
+        self.assertEqual(len(first["sessions"]), 2)
+
+        status, again = self.service.json("POST", path, {"as": "@codex", "session": "s-codex"})
+        self.assertEqual(status, 201)
+        self.assertEqual(len(again["sessions"]), 2, "same session does not pile up")
+
+        _, reloaded = self.service.json("GET", f"/v1/artifacts/{artifact['slug']}/sessions")
+        self.assertEqual(reloaded["handles"], ["@pi-deepseek", "@codex"])
+        self.assertEqual(reloaded["origin"]["handle"], "@pi-deepseek")
+
+        with self.assertRaises(urlerror.HTTPError) as caught:
+            self.service.json("POST", path, {"as": "@other", "session": "s-codex"})
+        self.assertEqual(caught.exception.code, 400)
+        caught.exception.close()
+
+    def test_attach_without_session_reuses_the_handle_session(self):
+        artifact = self.publish(**{"as": "@pi-deepseek"})
+        path = f"/v1/artifacts/{artifact['slug']}/attach"
+        _, first = self.service.json("POST", path, {"as": "@codex"})
+        _, second = self.service.json("POST", path, {"as": "@codex"})
+        self.assertEqual(first["session"]["id"], second["session"]["id"])
+        self.assertEqual(len(second["sessions"]), 2)
+
+    def test_detach_removes_only_the_named_session(self):
+        artifact = self.publish(**{"as": "@pi-deepseek"})
+        slug = artifact["slug"]
+        self.service.json("POST", f"/v1/artifacts/{slug}/attach",
+                          {"as": "@codex", "session": "s-codex"})
+        status, result = self.service.json(
+            "POST", f"/v1/artifacts/{slug}/detach", {"session": "s-codex"})
+        self.assertEqual(status, 200)
+        self.assertEqual([item["id"] for item in result["detached"]], ["s-codex"])
+        self.assertEqual([item["handle"] for item in result["sessions"]], ["@pi-deepseek"])
+
+        with self.assertRaises(urlerror.HTTPError) as caught:
+            self.service.json("POST", f"/v1/artifacts/{slug}/detach", {"session": "s-codex"})
+        self.assertEqual(caught.exception.code, 404)
+        caught.exception.close()
+
+        with self.assertRaises(urlerror.HTTPError) as caught:
+            self.service.json("POST", f"/v1/artifacts/{slug}/detach", {})
+        self.assertEqual(caught.exception.code, 404)
+        caught.exception.close()
+
+    def test_heartbeat_marks_live_then_expires(self):
+        artifact = self.publish(**{"as": "@pi-deepseek"})
+        slug = artifact["slug"]
+        status, beat = self.service.json(
+            "POST", f"/v1/artifacts/{slug}/heartbeat",
+            {"as": "@codex", "session": "s-codex", "lease": 2})
+        self.assertEqual(status, 200)
+        self.assertEqual(beat["presence"]["session"], "s-codex")
+        self.assertEqual(beat["presence"]["seconds"], 2)
+        codex = [item for item in beat["sessions"] if item["handle"] == "@codex"][0]
+        self.assertTrue(codex["live"])
+
+        _, live = self.service.json("GET", f"/v1/artifacts/{slug}/sessions")
+        active = [item for item in live["sessions"] if item["handle"] == "@codex"][0]
+        self.assertTrue(active["live"])
+        self.assertGreater(active["leaseLeft"], 0)
+
+        time.sleep(2.2)
+        _, expired = self.service.json("GET", f"/v1/artifacts/{slug}/sessions")
+        idle = [item for item in expired["sessions"] if item["handle"] == "@codex"][0]
+        self.assertFalse(idle["live"])
+        self.assertEqual(idle["leaseLeft"], 0)
+
+    def test_cli_attaches_lists_and_detaches(self):
+        artifact = self.publish(**{"as": "@pi-deepseek"})
+        slug = artifact["slug"]
+
+        attached = json.loads(self.service.cli(
+            "attach", slug, "--as", "@codex", "--lease", "30", "--json"))
+        self.assertEqual(attached["session"]["handle"], "@codex")
+        self.assertTrue(attached["session"]["id"])
+        self.assertTrue(attached["presence"]["leaseUntil"] > time.time())
+
+        reused = json.loads(self.service.cli("attach", slug, "--as", "@codex", "--json"))
+        self.assertEqual(reused["session"]["id"], attached["session"]["id"])
+        fresh = json.loads(self.service.cli(
+            "attach", slug, "--as", "@codex", "--new", "--json"))
+        self.assertNotEqual(fresh["session"]["id"], attached["session"]["id"])
+
+        listed = json.loads(self.service.cli("sessions", slug, "--json"))
+        self.assertEqual(listed["handles"], ["@pi-deepseek", "@codex"])
+        self.assertEqual(sum(item["live"] for item in listed["sessions"]), 1)
+        self.assertEqual(len(listed["sessions"]), 3, "two sessions for @codex")
+
+        text = self.service.cli("sessions", slug)
+        self.assertIn("@codex", text)
+        self.assertIn("active", text)
+
+        detached = json.loads(self.service.cli(
+            "detach", slug, "--as", "@codex", "--session", fresh["session"]["id"], "--json"))
+        self.assertEqual([item["id"] for item in detached["detached"]], [fresh["session"]["id"]])
+
+        detached = json.loads(self.service.cli(
+            "detach", slug, "--as", "@codex", "--session", attached["session"]["id"], "--json"))
+        self.assertEqual([item["handle"] for item in detached["sessions"]], ["@pi-deepseek"])
+
+    def test_unknown_artifact_cannot_be_attached(self):
+        with self.assertRaises(urlerror.HTTPError) as caught:
+            self.service.json("POST", "/v1/artifacts/missing/attach", {"as": "@codex"})
+        self.assertEqual(caught.exception.code, 404)
+        caught.exception.close()
+        with self.assertRaises(urlerror.HTTPError) as caught:
+            self.service.json("GET", "/v1/artifacts/missing/sessions")
+        self.assertEqual(caught.exception.code, 404)
+        caught.exception.close()
+
     # -------------------------------------------------------------- validation
 
     def test_publish_and_read_reject_bad_input(self):

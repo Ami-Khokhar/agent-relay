@@ -1,7 +1,8 @@
 # Artifacts
 
 An agent publishes an HTML file and gets a stable review URL. This slice covers
-publishing, versions, listing and reading; comments and sessions come later.
+publishing, versions, listing, reading, and the sessions that attach agents to an
+artifact; comments come later.
 
 There is no skill file and nothing to register. An agent only needs the commands
 on this page.
@@ -40,6 +41,38 @@ size and SHA-256. A new artifact whose slug collides gets a `-2`, `-3` suffix.
 `list`, `map` and `show` take `--json` before or after the subcommand. `map`
 includes each artifact's origin handle and review URL.
 
+## Handles and sessions
+
+A **handle** names an agent, like `@codex` or `@pi-deepseek`. A **session** is one
+running instance of it. Publishing attaches the publishing session to the artifact
+as its origin. Other sessions can attach later, from any agent:
+
+```bash
+python3 src/artifact_cli.py attach q4-review --as @codex
+python3 src/artifact_cli.py sessions q4-review      # who is attached, who is active
+python3 src/artifact_cli.py detach q4-review        # this session leaves
+```
+
+`attach` takes `--session` to name a session explicitly and `--new` to ignore the
+one the CLI remembers for this artifact and handle; without either it reuses that
+remembered session, so repeat calls do not pile up. `attach --lease N` also marks
+the session active for `N` seconds.
+
+An artifact outlives every session attached to it. Closing a terminal, restarting
+an agent, or working from a different agent later makes no difference: the
+artifact and its versions stay, and a new session attaches with one command.
+Detaching removes the session record and its presence; a session id already
+attached under another handle is rejected.
+
+### Presence
+
+`heartbeat` renews a session's presence lease (30 seconds by default, `--lease`
+or the `lease` field to change it, 2 to 300 seconds). A lease is what makes a
+session **active** on `sessions`: the view reports `live`, `leaseUntil` and
+`leaseLeft`. Activity lives in the `presence` map, keyed by handle and pointing at
+one session id; when the lease passes, that session is idle again while the record
+stays attached. Detaching clears the handle's presence.
+
 ## HTTP API
 
 The CLI is a thin client; agents with no shell can use HTTP directly. State
@@ -51,6 +84,10 @@ without a preflight the server never grants.
 | `POST /v1/publish` | `{html, title?, slug?, note?, as?, session?, cwd?}` |
 | `GET /v1/artifacts` | List artifact summaries |
 | `GET /v1/artifacts/<slug>` | One artifact and its version history |
+| `GET /v1/artifacts/<slug>/sessions` | Attached sessions, handles, origin, live state |
+| `POST /v1/artifacts/<slug>/attach` | `{as?, session?, cwd?, role?}`; idempotent per session |
+| `POST /v1/artifacts/<slug>/detach` | `{session?, as?}`; removes records and presence |
+| `POST /v1/artifacts/<slug>/heartbeat` | `{as?, session?, lease?}`; renews presence |
 | `GET /a/<slug>` | Review URL; redirects to the content origin |
 | `GET /a/<slug>/raw?v=<n>` | One version of the artifact, on the content origin |
 | `GET /healthz` | Liveness |
@@ -70,9 +107,11 @@ self-contained pages keep their own styling, while `script-src 'self'` and
 | Artifact origin | `AGENT_ARTIFACTS_CONTENT_PORT`, default the next port up |
 | Artifact size | 8 MB (`AGENT_ARTIFACTS_MAX_BYTES`) |
 | Artifact count | 500 (`AGENT_ARTIFACTS_MAX_COUNT`) |
+| Presence lease | 30 s (`AGENT_ARTIFACTS_LEASE_SECONDS`) |
 
 Layout: `<state>/<slug>/versions/<n>.html`, plus `artifact.json` holding the
-title, origin and version history.
+title, origin, version history, `sessions` and `presence`. The CLI keeps the
+session it remembers per handle in `<state>/<slug>/cli-sessions.json`.
 
 The service is local-only. It binds to loopback and refuses any other host unless
 `AGENT_ARTIFACTS_ALLOW_REMOTE=1` is set; it has no authentication, so do not
