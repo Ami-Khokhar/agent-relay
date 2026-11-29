@@ -17,6 +17,7 @@ import re
 import secrets
 import sys
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -55,6 +56,7 @@ CONTENT_PORT = _int_env(PORT + 1, "AGENT_ARTIFACTS_CONTENT_PORT")
 MAX_HTML = _int_env(8 * 1024 * 1024, "AGENT_ARTIFACTS_MAX_BYTES")
 MAX_BODY = _int_env(16 * 1024 * 1024, "AGENT_ARTIFACTS_MAX_BODY_BYTES")
 MAX_ARTIFACTS = _int_env(500, "AGENT_ARTIFACTS_MAX_COUNT")
+LEASE_SECONDS = _int_env(30, "AGENT_ARTIFACTS_LEASE_SECONDS")
 
 # Inline styles are what makes a self-contained artifact look like itself. The
 # artifact is already isolated on its own origin, so allow them while keeping
@@ -152,6 +154,8 @@ def artifact_path(slug: str) -> Path:
 def normalize(artifact):
     """Fill fields introduced after an artifact was first written."""
     artifact.setdefault("origin", None)
+    artifact.setdefault("sessions", [])
+    artifact.setdefault("presence", {})
     return artifact
 
 
@@ -264,10 +268,11 @@ def publish(html: str, title=None, slug=None, note=None, handle=None, session=No
         })
         origin_session = None
         if clean_handle:
-            origin_session = (session or "").strip() or "s-" + secrets.token_hex(4)
+            record = attach(artifact, clean_handle, session=session, cwd=cwd, role="origin")
+            origin_session = record["id"]
             if artifact["origin"] is None or number == 1:
                 artifact["origin"] = {
-                    "handle": clean_handle, "session": origin_session,
+                    "handle": record["handle"], "session": origin_session,
                     "cwd": cwd, "at": now_iso(),
                 }
         save(artifact)
@@ -286,9 +291,110 @@ def publish(html: str, title=None, slug=None, note=None, handle=None, session=No
         }
 
 
+def attach_find(artifact, handle, session):
+    if not handle:
+        return None
+    handle = norm_handle(handle)
+    for record in artifact["sessions"]:
+        if session and record["id"] == session:
+            return record
+        if record["handle"] == handle and record["role"] == "origin":
+            return record
+    for record in artifact["sessions"]:
+        if record["handle"] == handle:
+            return record
+    return None
+
+
+def attach(artifact, handle, session=None, cwd=None, role="attached"):
+    """Attach a session to an artifact. Idempotent for a handle without a session."""
+    handle = norm_handle(handle)
+    explicit = (session or "").strip()
+    if explicit:
+        for record in artifact["sessions"]:
+            if record["id"] == explicit:
+                if record["handle"] != handle:
+                    raise ValueError(
+                        f"session {explicit} is already attached as {record['handle']}")
+                record["lastSeen"] = now_iso()
+                if cwd:
+                    record["cwd"] = cwd
+                return record
+        record = {"id": explicit, "handle": handle, "cwd": cwd, "role": role,
+                  "attachedAt": now_iso(), "lastSeen": now_iso()}
+        artifact["sessions"].append(record)
+        return record
+    for wanted in ("origin", "attached"):
+        for record in artifact["sessions"]:
+            if record["handle"] == handle and record["role"] == wanted:
+                record["lastSeen"] = now_iso()
+                if cwd:
+                    record["cwd"] = cwd
+                return record
+    record = {"id": "s-" + secrets.token_hex(4), "handle": handle, "cwd": cwd, "role": role,
+              "attachedAt": now_iso(), "lastSeen": now_iso()}
+    artifact["sessions"].append(record)
+    return record
+
+
+def detach(artifact, *, handle=None, session=None):
+    removed = []
+    keep = []
+    target_handle = norm_handle(handle) if handle else None
+    for record in artifact["sessions"]:
+        if (session and record["id"] == session) or (target_handle and record["handle"] == target_handle):
+            removed.append(record)
+            artifact["presence"].pop(record["handle"], None)
+        else:
+            keep.append(record)
+    if not removed:
+        raise KeyError(handle or session or "session")
+    artifact["sessions"] = keep
+    return removed
+
+
+def heartbeat(artifact, handle, session=None, lease=None):
+    handle = norm_handle(handle)
+    record = attach_find(artifact, handle, session)
+    if record is None:
+        record = attach(artifact, handle, session=session)
+    else:
+        record["lastSeen"] = now_iso()
+    seconds = LEASE_SECONDS if lease is None else max(2, min(int(lease), 300))
+    until = time.time() + seconds
+    artifact["presence"][handle] = {"session": record["id"], "leaseUntil": until,
+                                    "lastSeen": now_iso(), "seconds": seconds}
+    return artifact["presence"][handle]
+
+
+def is_live(artifact, handle) -> bool:
+    entry = artifact["presence"].get(handle)
+    return bool(entry) and entry.get("leaseUntil", 0) > time.time()
+
+
+def artifact_handles(artifact) -> list:
+    handles = []
+    for record in artifact["sessions"]:
+        if record["handle"] not in handles:
+            handles.append(record["handle"])
+    return handles
+
+
+def session_view(artifact):
+    now = time.time()
+    out = []
+    for record in artifact["sessions"]:
+        entry = artifact["presence"].get(record["handle"]) or {}
+        live = is_live(artifact, record["handle"]) and entry.get("session") == record["id"]
+        out.append({**record, "live": live,
+                    "leaseUntil": entry.get("leaseUntil"),
+                    "leaseLeft": max(0, int(entry.get("leaseUntil", 0) - now)) if live else 0})
+    return out
+
+
 def artifact_summary(artifact):
     origin = artifact.get("origin")
-    handles = [origin["handle"]] if origin and origin.get("handle") else []
+    handles = artifact_handles(artifact)
     slug = artifact["slug"]
     return {
         "slug": slug,
@@ -303,7 +409,7 @@ def artifact_summary(artifact):
         "rawBase": f"{content_base()}/a/{slug}",
         "origin": origin,
         "handles": handles,
-        "sessions": [],
+        "sessions": session_view(artifact),
     }
 
 
