@@ -7,7 +7,15 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
+
+const MAX_REQUEST_LINE: usize = 8 * 1024;
+const MAX_HEADER_LINE: usize = 8 * 1024;
+const MAX_HEADERS: usize = 100;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_CONNECTIONS: usize = 64;
 
 pub struct Request {
     pub method: String, pub path: String, pub query: BTreeMap<String, String>,
@@ -24,7 +32,15 @@ impl Request {
 }
 struct Response { status: u16, content_type: Option<&'static str>, body: Vec<u8>, headers: Vec<(&'static str, String)> }
 fn json_response(status: u16, value: &Value) -> Response {
-    Response { status, content_type: Some("application/json"), body: serde_json::to_vec(value).unwrap_or_default(), headers: Vec::new() }
+    match serde_json::to_vec(value) {
+        Ok(body) => Response { status, content_type: Some("application/json"), body, headers: Vec::new() },
+        Err(_) => Response {
+            status: 500,
+            content_type: Some("application/json"),
+            body: br#"{"error":"internal_error","message":"failed to serialize response"}"#.to_vec(),
+            headers: Vec::new(),
+        },
+    }
 }
 fn error(status: u16, code: &str, message: Option<&str>) -> Response {
     let mut payload = Map::new();
@@ -69,26 +85,69 @@ fn parse_query(raw: &str) -> BTreeMap<String, String> {
 }
 
 enum Incoming { Request(Request), Reject(Response), Drop }
-fn read_line(reader: &mut impl BufRead) -> Option<String> {
-    let mut line = String::new();
-    match reader.read_line(&mut line) {
-        Ok(0) | Err(_) => None,
-        Ok(_) => Some(line.trim_end_matches(['\r', '\n']).to_string()),
+enum LineRead { Line(String), TooLong, Closed }
+/// Reads one CRLF/LF-terminated line without ever buffering more than `limit`
+/// content bytes; a longer line is drained (bounded) so the peer can still read
+/// the rejection instead of seeing a reset.
+fn read_line(reader: &mut impl BufRead, limit: usize) -> LineRead {
+    let mut bytes = Vec::new();
+    let mut limited = reader.by_ref().take((limit as u64) + 1);
+    match limited.read_until(b'\n', &mut bytes) {
+        Ok(0) => LineRead::Closed,
+        Ok(_) => {
+            let ended = bytes.last() == Some(&b'\n');
+            let content = {
+                let mut end = bytes.len();
+                if ended { end -= 1; }
+                if end > 0 && bytes[end - 1] == b'\r' { end -= 1; }
+                end
+            };
+            if content > limit || (!ended && bytes.len() > limit) {
+                if !ended {
+                    let mut sink = Vec::new();
+                    let _ = reader.by_ref().take((limit as u64) + 1).read_until(b'\n', &mut sink);
+                }
+                return LineRead::TooLong;
+            }
+            match String::from_utf8(bytes) {
+                Ok(line) => LineRead::Line(line.trim_end_matches(['\r', '\n']).to_string()),
+                Err(_) => LineRead::Closed,
+            }
+        }
+        Err(_) => LineRead::Closed,
     }
 }
 fn read_request(stream: &mut TcpStream) -> Incoming {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(600)));
     let Ok(clone) = stream.try_clone() else { return Incoming::Drop };
     let mut reader = BufReader::new(clone);
-    let Some(line) = read_line(&mut reader) else { return Incoming::Drop };
+    parse_request(&mut reader)
+}
+fn parse_request(reader: &mut impl BufRead) -> Incoming {
+    let line = match read_line(reader, MAX_REQUEST_LINE) {
+        LineRead::Line(line) => line,
+        LineRead::TooLong => return Incoming::Reject(error(414, "uri_too_long", Some("request line is longer than 8 KiB"))),
+        LineRead::Closed => return Incoming::Drop,
+    };
     let mut parts = line.split_whitespace();
     let Some(method) = parts.next() else { return Incoming::Drop };
     let Some(target) = parts.next() else { return Incoming::Reject(error(400, "invalid_request", Some("malformed request line"))) };
     let (method, target) = (method.to_string(), target.to_string());
     let mut headers = BTreeMap::new();
+    let mut header_count = 0usize;
+    let mut header_bytes = 0usize;
     loop {
-        let Some(line) = read_line(&mut reader) else { return Incoming::Drop };
+        let line = match read_line(reader, MAX_HEADER_LINE) {
+            LineRead::Line(line) => line,
+            LineRead::TooLong => return Incoming::Reject(error(431, "headers_too_large", Some("a header line is longer than 8 KiB"))),
+            LineRead::Closed => return Incoming::Drop,
+        };
         if line.is_empty() { break; }
+        header_count += 1;
+        header_bytes += line.len() + 2;
+        if header_count > MAX_HEADERS || header_bytes > MAX_HEADER_BYTES {
+            return Incoming::Reject(error(431, "headers_too_large", Some("too many or too large request headers")));
+        }
         if let Some((key, value)) = line.split_once(':') { headers.insert(key.trim().to_lowercase(), value.trim().to_string()); }
     }
     let limit = store::max_body();
@@ -114,7 +173,8 @@ fn read_request(stream: &mut TcpStream) -> Incoming {
 fn write_response(stream: &mut TcpStream, response: Response) {
     let reason = match response.status {
         200 => "OK", 201 => "Created", 302 => "Found", 400 => "Bad Request", 404 => "Not Found", 405 => "Method Not Allowed",
-        413 => "Payload Too Large", 431 => "Request Header Fields Too Large", 500 => "Internal Server Error", 501 => "Not Implemented", _ => "OK",
+        413 => "Payload Too Large", 414 => "URI Too Long", 431 => "Request Header Fields Too Large", 500 => "Internal Server Error",
+        501 => "Not Implemented", 503 => "Service Unavailable", _ => "Unknown",
     };
     let mut head = format!("HTTP/1.1 {} {}\r\n", response.status, reason);
     if let Some(content_type) = response.content_type { head.push_str(&format!("content-type: {}\r\n", content_type)); }
@@ -199,15 +259,40 @@ fn content_route(request: &Request) -> Response {
     }
 }
 
+struct ConnGuard(Arc<AtomicUsize>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); }
+}
 fn accept_loop<F>(listener: TcpListener, handler: F)
 where F: Fn(&Request) -> Response + Send + Sync + Copy + 'static {
+    let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
-        let Ok(mut stream) = stream else { continue };
-        std::thread::spawn(move || match read_request(&mut stream) {
-            Incoming::Request(request) => write_response(&mut stream, handler(&request)),
-            Incoming::Reject(response) => write_response(&mut stream, response),
-            Incoming::Drop => {}
+        let mut stream = match stream {
+            Ok(stream) => stream,
+            Err(error) => {
+                eprintln!("artifactd: accept failed: {}", error);
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+        };
+        if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
+            active.fetch_sub(1, Ordering::AcqRel);
+            write_response(&mut stream, error(503, "too_many_connections", Some("connection limit reached")));
+            continue;
+        }
+        let slot = Arc::clone(&active);
+        let spawned = std::thread::Builder::new().name("artifactd-conn".into()).spawn(move || {
+            let _slot = ConnGuard(slot);
+            match read_request(&mut stream) {
+                Incoming::Request(request) => write_response(&mut stream, handler(&request)),
+                Incoming::Reject(response) => write_response(&mut stream, response),
+                Incoming::Drop => {}
+            }
         });
+        if let Err(error) = spawned {
+            active.fetch_sub(1, Ordering::AcqRel);
+            eprintln!("artifactd: cannot spawn connection thread: {}", error);
+        }
     }
 }
 pub fn serve() -> std::io::Result<()> {
@@ -227,4 +312,62 @@ pub fn serve() -> std::io::Result<()> {
     std::thread::spawn(move || accept_loop(content, content_route));
     accept_loop(api, api_route);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn rejection_status(raw: Vec<u8>) -> Option<u16> {
+        match parse_request(&mut Cursor::new(raw)) {
+            Incoming::Reject(response) => Some(response.status),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn rejects_oversized_request_line() {
+        let mut raw = b"GET /".to_vec();
+        raw.extend(std::iter::repeat(b'a').take(9 * 1024));
+        raw.extend_from_slice(b" HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert_eq!(rejection_status(raw), Some(414));
+    }
+
+    #[test]
+    fn rejects_oversized_header_line() {
+        let mut raw = b"GET / HTTP/1.1\r\nX-Big: ".to_vec();
+        raw.extend(std::iter::repeat(b'a').take(9 * 1024));
+        raw.extend_from_slice(b"\r\n\r\n");
+        assert_eq!(rejection_status(raw), Some(431));
+    }
+
+    #[test]
+    fn rejects_too_many_headers() {
+        let mut raw = b"GET / HTTP/1.1\r\n".to_vec();
+        for i in 0..=MAX_HEADERS {
+            raw.extend_from_slice(format!("X-{}: 1\r\n", i).as_bytes());
+        }
+        raw.extend_from_slice(b"\r\n");
+        assert_eq!(rejection_status(raw), Some(431));
+    }
+
+    #[test]
+    fn rejects_oversized_header_block() {
+        let mut raw = b"GET / HTTP/1.1\r\n".to_vec();
+        for i in 0..MAX_HEADERS {
+            raw.extend_from_slice(format!("X-{}: {}\r\n", i, "v".repeat(800)).as_bytes());
+        }
+        raw.extend_from_slice(b"\r\n");
+        assert_eq!(rejection_status(raw), Some(431));
+    }
+
+    #[test]
+    fn accepts_request_within_limits() {
+        let raw = b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n".to_vec();
+        match parse_request(&mut Cursor::new(raw)) {
+            Incoming::Request(request) => assert_eq!(request.path, "/healthz"),
+            _ => panic!("well-formed request was not accepted"),
+        }
+    }
 }

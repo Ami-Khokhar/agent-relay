@@ -23,8 +23,18 @@ fn int_env(default: i64, names: &[&str]) -> i64 {
     }
 }
 pub fn host() -> String { env_first(&["AGENT_ARTIFACTS_HOST"]).unwrap_or_else(|| "127.0.0.1".into()) }
-pub fn port() -> u16 { int_env(43126, &["AGENT_ARTIFACTS_PORT"]) as u16 }
-pub fn content_port() -> u16 { int_env(port() as i64 + 1, &["AGENT_ARTIFACTS_CONTENT_PORT"]) as u16 }
+fn port_env(default: i64, names: &[&str]) -> u16 {
+    let value = int_env(default, names);
+    match u16::try_from(value) {
+        Ok(port) if port > 0 => port,
+        _ => {
+            eprintln!("{} must be a port between 1 and 65535", names[0]);
+            std::process::exit(2);
+        }
+    }
+}
+pub fn port() -> u16 { port_env(43126, &["AGENT_ARTIFACTS_PORT"]) }
+pub fn content_port() -> u16 { port_env(port() as i64 + 1, &["AGENT_ARTIFACTS_CONTENT_PORT"]) }
 pub fn max_html() -> usize { int_env(8 * 1024 * 1024, &["AGENT_ARTIFACTS_MAX_BYTES"]) as usize }
 pub fn max_body() -> usize { int_env(16 * 1024 * 1024, &["AGENT_ARTIFACTS_MAX_BODY_BYTES"]) as usize }
 pub fn max_artifacts() -> usize { int_env(500, &["AGENT_ARTIFACTS_MAX_COUNT"]) as usize }
@@ -44,7 +54,9 @@ pub fn content_base() -> String {
     env_first(&["AGENT_ARTIFACTS_CONTENT_URL"]).unwrap_or_else(|| format!("http://{}:{}", bind_host(), content_port()))
 }
 /// Inline styles make a self-contained artifact look like itself; scripts stay
-/// same-origin and network access is off.
+/// same-origin. `connect-src 'none'` blocks fetch/XHR/WebSocket/EventSource, so
+/// the artifact cannot make network calls; `default-src` still permits http(s)
+/// subresources such as images.
 pub fn artifact_csp() -> String {
     format!("default-src 'self' data: blob: https: http:; script-src 'self'; style-src 'self' 'unsafe-inline'; \
              connect-src 'none'; frame-ancestors {}", public_base())
@@ -120,19 +132,29 @@ impl Artifact {
 static LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 struct ProcessLock(fs::File);
 impl Drop for ProcessLock {
-    fn drop(&mut self) { unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN); } }
+    fn drop(&mut self) {
+        // SAFETY: the fd is owned by `self.0` and stays open for this call; an
+        // unlock failure leaves nothing to recover, so the result is ignored.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN); }
+    }
 }
-fn process_lock() -> Option<ProcessLock> {
+fn process_lock() -> Result<ProcessLock, String> {
     let dir = state_dir();
-    let _ = fs::create_dir_all(&dir);
-    let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(".lock")).ok()?;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 { return None; }
-    Some(ProcessLock(file))
+    fs::create_dir_all(&dir).map_err(|e| format!("cannot create state directory {}: {}", dir.display(), e))?;
+    let path = dir.join(".lock");
+    let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)
+        .map_err(|e| format!("cannot open state lock {}: {}", path.display(), e))?;
+    // SAFETY: `file` owns a valid fd for the duration of the call; LOCK_EX does
+    // not retain any pointer to the file descriptor after returning.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(format!("cannot lock state directory {}: {}", dir.display(), std::io::Error::last_os_error()));
+    }
+    Ok(ProcessLock(file))
 }
 /// In-process mutex plus the cross-process advisory lock, held together.
-fn guard() -> (MutexGuard<'static, ()>, Option<ProcessLock>) {
+fn guard() -> Result<(MutexGuard<'static, ()>, ProcessLock), String> {
     let local = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    (local, process_lock())
+    Ok((local, process_lock()?))
 }
 
 fn read_json(path: &Path) -> Option<Value> {
@@ -142,7 +164,8 @@ fn write_json(path: &Path, value: &Value) -> std::io::Result<()> {
     if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let tmp = path.with_file_name(format!("{}.{}.tmp", name, std::process::id()));
-    fs::write(&tmp, format!("{}\n", serde_json::to_string_pretty(value).unwrap_or_default()))?;
+    let text = serde_json::to_string_pretty(value).map_err(std::io::Error::other)?;
+    fs::write(&tmp, format!("{}\n", text))?;
     fs::rename(tmp, path)
 }
 fn artifact_path(slug: &str) -> PathBuf { state_dir().join(slug).join("artifact.json") }
@@ -233,7 +256,7 @@ pub fn publish(input: PublishInput) -> Result<Value, String> {
     let data = input.html.as_bytes();
     if data.len() > max_html() { return Err(format!("artifact is larger than {} bytes", max_html())); }
     let handle = match input.handle.as_deref().filter(|h| !h.is_empty()) { Some(v) => Some(norm_handle(v)?), None => None };
-    let _guard = guard();
+    let _guard = guard()?;
     let existing = match input.slug.as_deref().filter(|s| !s.is_empty()) {
         Some(slug) => {
             if !valid_slug(slug) { return Err("slug must match [a-z0-9][a-z0-9-]*".into()); }
@@ -258,9 +281,6 @@ pub fn publish(input: PublishInput) -> Result<Value, String> {
         }
     };
     let number = artifact.current_version() + 1;
-    let path = version_file(&artifact.slug, number);
-    if let Some(parent) = path.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
-    fs::write(&path, data).map_err(|e| e.to_string())?;
     if let Some(title) = input.title.clone().filter(|t| !t.is_empty()) { artifact.title = title; }
     let sha256 = Sha256::digest(data).iter().map(|b| format!("{:02x}", b)).collect::<String>();
     artifact.versions.push(Version { n: number, created: now_iso(), bytes: data.len() as u64, sha256: sha256.clone(), note: input.note.clone(), by: handle.clone() });
@@ -272,6 +292,9 @@ pub fn publish(input: PublishInput) -> Result<Value, String> {
             artifact.origin = Some(json!({ "handle": record.handle, "session": record.id, "cwd": input.cwd, "at": now_iso() }));
         }
     }
+    let path = version_file(&artifact.slug, number);
+    if let Some(parent) = path.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+    fs::write(&path, data).map_err(|e| e.to_string())?;
     save_artifact(&mut artifact).map_err(|e| e.to_string())?;
     Ok(json!({
         "slug": artifact.slug, "title": artifact.title, "version": number, "versions": artifact.versions.len(),
