@@ -40,6 +40,7 @@ pub fn max_html() -> usize { int_env(8 * 1024 * 1024, &["AGENT_ARTIFACTS_MAX_BYT
 pub fn max_body() -> usize { int_env(16 * 1024 * 1024, &["AGENT_ARTIFACTS_MAX_BODY_BYTES"]) as usize }
 pub fn max_artifacts() -> usize { int_env(500, &["AGENT_ARTIFACTS_MAX_COUNT"]) as usize }
 pub fn lease_seconds() -> u64 { int_env(30, &["AGENT_ARTIFACTS_LEASE_SECONDS"]) as u64 }
+pub fn max_wait() -> u64 { int_env(600, &["AGENT_ARTIFACTS_MAX_WAIT_SECONDS"]) as u64 }
 pub fn max_comment() -> usize { int_env(20_000, &["AGENT_ARTIFACTS_MAX_COMMENT_CHARS"]) as usize }
 fn home() -> String { env_first(&["HOME"]).unwrap_or_else(|| ".".into()) }
 fn expand_tilde(raw: String) -> PathBuf {
@@ -158,7 +159,8 @@ pub struct Presence {
 }
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Claim {
-    #[serde(default)] pub session: Option<String>, pub at: String,
+    #[serde(default)] pub session: Option<String>, #[serde(default)] pub at: String,
+    #[serde(default)] pub until: f64,
 }
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Anchor {
@@ -432,11 +434,21 @@ pub fn add_comment(
     Ok(delivery_view(&artifact, &comment))
 }
 
-/// The comment with where it stands for each addressed agent.
+/// Whether a claim's lease still holds; an expired claim can be redelivered.
+fn claim_live(claim: &Claim, moment: f64) -> bool { claim.until > moment }
+
+/// The comment with where it stands for each addressed agent. Expired claims
+/// are left out of `claims` and `delivery`, so the next read offers the
+/// comment again instead of losing it.
 pub fn delivery_view(artifact: &Artifact, comment: &Comment) -> Value {
+    let now = now_secs() as f64;
+    let live: BTreeMap<&str, &Claim> = comment.claims.iter()
+        .filter(|(_, claim)| claim_live(claim, now))
+        .map(|(handle, claim)| (handle.as_str(), claim))
+        .collect();
     let mut delivery = Vec::new();
     if comment.to.is_empty() {
-        for (handle, claim) in &comment.claims {
+        for (handle, claim) in &live {
             delivery.push(json!({
                 "handle": handle, "state": "claimed", "live": is_live(artifact, handle),
                 "session": claim.session, "at": claim.at,
@@ -444,7 +456,7 @@ pub fn delivery_view(artifact: &Artifact, comment: &Comment) -> Value {
         }
     } else {
         for handle in &comment.to {
-            let claim = comment.claims.get(handle);
+            let claim = live.get(handle.as_str());
             let state = if comment.status == "resolved" {
                 "resolved"
             } else if claim.is_some() {
@@ -461,7 +473,10 @@ pub fn delivery_view(artifact: &Artifact, comment: &Comment) -> Value {
         }
     }
     let mut value = serde_json::to_value(comment).unwrap_or_else(|_| json!({}));
-    if let Some(map) = value.as_object_mut() { map.insert("delivery".into(), Value::Array(delivery)); }
+    if let Some(map) = value.as_object_mut() {
+        map.insert("claims".into(), serde_json::to_value(&live).unwrap_or_else(|_| json!({})));
+        map.insert("delivery".into(), Value::Array(delivery));
+    }
     value
 }
 
@@ -472,6 +487,92 @@ pub fn list_comments(slug: &str, since: Option<u64>, open_only: bool) -> Result<
         .filter(|c| !open_only || c.status != "resolved")
         .map(|c| delivery_view(&artifact, c))
         .collect())
+}
+
+/// Read an inbox without claiming: `GET .../inbox`. `all` removes both the
+/// open-only and the addressing filter, so it also shows resolved threads.
+pub fn read_inbox(slug: &str, handle: Option<&str>, since: Option<u64>, include_all: bool, wait: u64) -> Result<Value, String> {
+    let handle = match handle.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => Some(norm_handle(value)?),
+        None => None,
+    };
+    let deadline = now_secs() + wait.min(max_wait());
+    loop {
+        let artifact = load_artifact(slug).ok_or("not_found")?;
+        let comments: Vec<Value> = artifact.comments.iter()
+            .filter(|c| since.map(|value| c.seq > value).unwrap_or(true))
+            .filter(|c| include_all
+                || (c.status != "resolved" && handle.as_ref().map(|wanted| c.to.contains(wanted)).unwrap_or(true)))
+            .map(|c| delivery_view(&artifact, c))
+            .collect();
+        if !comments.is_empty() || now_secs() >= deadline {
+            return Ok(json!({"slug": slug, "handle": handle, "comments": comments, "count": comments.len()}));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
+pub struct InboxQuery {
+    pub handle: String, pub session: Option<String>, pub wait: u64, pub lease: Option<u64>,
+    pub since: Option<u64>, pub include_all: bool,
+}
+
+/// Claim the comments addressed to `handle`, long-polling while there are
+/// none: `POST .../wait`. Each claim is leased, and an expired claim is pruned
+/// and delivered again on the next read. Waiting also renews presence.
+pub fn inbox(slug: &str, query: InboxQuery) -> Result<Value, String> {
+    let handle = norm_handle(&query.handle)?;
+    let deadline = now_secs() + query.wait.min(max_wait());
+    let mut renewed: Option<u64> = None;
+    loop {
+        let mut claimed: Vec<Comment> = Vec::new();
+        let mut views: Vec<Value> = Vec::new();
+        let session_id: Option<String>;
+        let mut presence = None;
+        {
+            let _guard = guard();
+            let mut artifact = load_artifact(slug).ok_or("not_found")?;
+            let now = now_secs();
+            if renewed.map(|at| now.saturating_sub(at) > 2).unwrap_or(true) {
+                heartbeat(&mut artifact, &handle, query.session.as_deref(), query.lease)?;
+                save_artifact(&mut artifact).map_err(|e| e.to_string())?;
+                renewed = Some(now);
+            }
+            session_id = find_session(&artifact, &handle, query.session.as_deref()).map(|s| s.id.clone());
+            let seconds = query.lease.unwrap_or_else(lease_seconds).clamp(2, 300);
+            let moment = now_secs() as f64;
+            for comment in artifact.comments.iter_mut() {
+                if comment.status == "resolved" { continue; }
+                if query.since.is_some_and(|value| comment.seq <= value) { continue; }
+                comment.claims.retain(|_, claim| claim_live(claim, moment));
+                let addressed = comment.to.iter().any(|h| h == &handle);
+                // An unaddressed comment belongs to whoever is attached, so the
+                // first agent to read its inbox claims it.
+                let broadcast = comment.to.is_empty() && comment.claims.is_empty();
+                let others = query.include_all && !comment.to.is_empty() && !addressed;
+                if !(addressed || broadcast || others) { continue; }
+                if comment.claims.contains_key(&handle) { continue; }
+                comment.claims.insert(handle.clone(), Claim {
+                    session: session_id.clone(), at: now_iso(), until: moment + seconds as f64,
+                });
+                claimed.push(comment.clone());
+            }
+            if !claimed.is_empty() {
+                save_artifact(&mut artifact).map_err(|e| e.to_string())?;
+                presence = artifact.presence.get(&handle).cloned();
+                views = claimed.iter().map(|c| delivery_view(&artifact, c)).collect();
+            }
+        }
+        if !claimed.is_empty() {
+            return Ok(json!({
+                "slug": slug, "handle": handle, "comments": views, "session": session_id, "presence": presence,
+            }));
+        }
+        if now_secs() >= deadline {
+            return Ok(json!({"slug": slug, "handle": handle, "comments": [], "session": session_id, "presence": Value::Null}));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
 }
 
 pub fn find_comment<'a>(artifact: &'a Artifact, id: &str) -> Option<&'a Comment> {
@@ -515,6 +616,21 @@ pub fn set_status(comment_id: &str, status: &str, author: &str) -> Result<Value,
             comment.resolved_by = None;
             comment.resolved_at = None;
         }
+        updated = Some(comment.clone());
+    }
+    let comment = updated.ok_or("not_found")?;
+    save_artifact(&mut artifact).map_err(|e| e.to_string())?;
+    Ok(delivery_view(&artifact, &comment))
+}
+
+/// Hand a claimed comment back so it can be delivered again.
+pub fn release(comment_id: &str, handle: &str) -> Result<Value, String> {
+    let handle = norm_handle(handle)?;
+    let _guard = guard();
+    let mut artifact = artifact_of_comment(comment_id).ok_or("not_found")?;
+    let mut updated = None;
+    if let Some(comment) = artifact.comments.iter_mut().find(|c| c.id == comment_id) {
+        if comment.claims.remove(&handle).is_none() { return Err("not_found".into()); }
         updated = Some(comment.clone());
     }
     let comment = updated.ok_or("not_found")?;
@@ -667,6 +783,15 @@ mod tests {
         std::env::temp_dir().join(format!("artifactd-test-{}", random_hex(6)))
     }
 
+    fn inbox_query(handle: &str) -> InboxQuery {
+        InboxQuery { handle: handle.into(), session: None, wait: 0, lease: None, since: None, include_all: false }
+    }
+
+    fn ids(value: &Value) -> Vec<String> {
+        value["comments"].as_array().unwrap().iter()
+            .map(|c| c["id"].as_str().unwrap().to_string()).collect()
+    }
+
     #[test]
     fn attach_is_idempotent_per_handle() {
         let mut item = artifact();
@@ -713,7 +838,7 @@ mod tests {
 
     #[test]
     fn sessions_keep_the_python_json_shape_on_disk() {
-        let _env = ENV_LOCK.lock().unwrap();
+        let _env = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let dir = scratch_dir();
         std::env::set_var("AGENT_ARTIFACTS_DIR", &dir);
         let mut item = artifact();
@@ -757,7 +882,7 @@ mod tests {
 
     #[test]
     fn comments_route_fall_back_show_delivery_and_transition() {
-        let _env = ENV_LOCK.lock().unwrap();
+        let _env = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let dir = scratch_dir();
         std::env::set_var("AGENT_ARTIFACTS_DIR", &dir);
         let mut item = artifact();
@@ -821,6 +946,128 @@ mod tests {
         delete_artifact("demo").unwrap();
         assert!(load_artifact("demo").is_none());
         assert!(delete_artifact("demo").is_err());
+        std::env::remove_var("AGENT_ARTIFACTS_DIR");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn addressed_comment_waits_for_an_absent_agent_and_is_claimed_once() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = scratch_dir();
+        std::env::set_var("AGENT_ARTIFACTS_DIR", &dir);
+        let mut item = artifact();
+        attach(&mut item, "@ann", Some("s-ann"), None, "origin").unwrap();
+        save_artifact(&mut item).unwrap();
+        let comment = add_comment("demo", "@bob this is yours", "owner", None, None, None).unwrap();
+
+        // A wait for someone else returns nothing and leaves it waiting.
+        let mine = inbox("demo", inbox_query("@ann")).unwrap();
+        assert!(mine["comments"].as_array().unwrap().is_empty());
+        let listed = list_comments("demo", None, false).unwrap();
+        assert_eq!(listed[0]["delivery"][0]["state"], "waiting");
+        assert_eq!(listed[0]["delivery"][0]["live"], false);
+
+        let mut query = inbox_query("@bob");
+        query.session = Some("s-bob".into());
+        let theirs = inbox("demo", query).unwrap();
+        assert_eq!(ids(&theirs), vec![comment["id"].as_str().unwrap().to_string()]);
+        assert_eq!(theirs["session"], "s-bob");
+        assert_eq!(theirs["comments"][0]["delivery"][0]["state"], "claimed");
+        assert!(!theirs["presence"].is_null());
+        assert_eq!(inbox("demo", inbox_query("@bob")).unwrap()["comments"], json!([]),
+            "a live claim is not handed out twice");
+
+        std::env::remove_var("AGENT_ARTIFACTS_DIR");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_returns_when_a_comment_arrives() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = scratch_dir();
+        std::env::set_var("AGENT_ARTIFACTS_DIR", &dir);
+        let mut item = artifact();
+        attach(&mut item, "@ann", Some("s-ann"), None, "origin").unwrap();
+        save_artifact(&mut item).unwrap();
+
+        let waiter = std::thread::spawn(|| {
+            let mut query = inbox_query("@bob");
+            query.wait = 3;
+            inbox("demo", query).unwrap()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let comment = add_comment("demo", "@bob please look", "owner", None, None, None).unwrap();
+        let arrived = waiter.join().unwrap();
+        assert_eq!(ids(&arrived), vec![comment["id"].as_str().unwrap().to_string()]);
+
+        std::env::remove_var("AGENT_ARTIFACTS_DIR");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claim_lease_expires_and_redelivers() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = scratch_dir();
+        std::env::set_var("AGENT_ARTIFACTS_DIR", &dir);
+        let mut item = artifact();
+        attach(&mut item, "@ann", Some("s-ann"), None, "origin").unwrap();
+        save_artifact(&mut item).unwrap();
+        let comment = add_comment("demo", "@bob fix this", "owner", None, None, None).unwrap();
+
+        let mut query = inbox_query("@bob");
+        query.lease = Some(2);
+        assert_eq!(ids(&inbox("demo", query).unwrap()), vec![comment["id"].as_str().unwrap().to_string()]);
+
+        // On disk a claim carries its session, time and lease end.
+        let raw: Value = serde_json::from_str(&fs::read_to_string(artifact_path("demo")).unwrap()).unwrap();
+        let claim = &raw["comments"][0]["claims"]["@bob"];
+        assert!(claim.get("session").is_some());
+        assert!(claim.get("at").is_some());
+        assert!(claim["until"].as_f64().unwrap() > now_secs() as f64);
+
+        let mut expired = load_artifact("demo").unwrap();
+        expired.comments[0].claims.get_mut("@bob").unwrap().until = now_secs() as f64 - 1.0;
+        expired.presence.get_mut("@bob").unwrap().lease_until = now_secs() as f64 - 1.0;
+        save_artifact(&mut expired).unwrap();
+        let listed = list_comments("demo", None, false).unwrap();
+        assert_eq!(listed[0]["delivery"][0]["state"], "waiting",
+            "an expired claim is not a delivery");
+        assert!(listed[0]["claims"].as_object().unwrap().is_empty());
+
+        let mut again = inbox_query("@bob");
+        again.lease = Some(30);
+        assert_eq!(ids(&inbox("demo", again).unwrap()), vec![comment["id"].as_str().unwrap().to_string()],
+            "the comment is redeliverable once its lease passed");
+
+        std::env::remove_var("AGENT_ARTIFACTS_DIR");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_bypasses_the_open_only_inbox_filter() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = scratch_dir();
+        std::env::set_var("AGENT_ARTIFACTS_DIR", &dir);
+        let mut item = artifact();
+        attach(&mut item, "@ann", Some("s-ann"), None, "origin").unwrap();
+        save_artifact(&mut item).unwrap();
+        let mine = add_comment("demo", "Mine to keep", "owner", None, None, None).unwrap();
+        let other = add_comment("demo", "@bob yours when you can", "owner", None, None, None).unwrap();
+        set_status(mine["id"].as_str().unwrap(), "resolved", "owner").unwrap();
+
+        let open = read_inbox("demo", Some("@ann"), None, false, 0).unwrap();
+        assert!(open["comments"].as_array().unwrap().is_empty(),
+            "resolved threads and other agents' comments are filtered");
+        let everything = read_inbox("demo", Some("@ann"), None, true, 0).unwrap();
+        assert_eq!(ids(&everything), vec![
+            mine["id"].as_str().unwrap().to_string(), other["id"].as_str().unwrap().to_string(),
+        ]);
+
+        let mut query = inbox_query("@ann");
+        query.include_all = true;
+        assert_eq!(ids(&inbox("demo", query).unwrap()), vec![other["id"].as_str().unwrap().to_string()],
+            "all claims other agents' open comments, never resolved ones");
+
         std::env::remove_var("AGENT_ARTIFACTS_DIR");
         let _ = fs::remove_dir_all(&dir);
     }
