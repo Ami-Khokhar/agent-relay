@@ -730,10 +730,38 @@ pub fn escape(value: &str) -> String {
     value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
+/// The review page is static markup with its own inline style and script. It
+/// may talk to this origin's API and frame exactly one artifact on the content
+/// origin; nothing else is reachable from it.
+pub fn review_csp() -> String {
+    format!(
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; \
+         img-src 'self' data:; connect-src 'self'; frame-src {}; \
+         base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        content_base()
+    )
+}
+
+const VIEW: &str = include_str!("web/view.html");
 const OVERLAY: &str = include_str!("web/overlay.js");
 const VERSION_HINT: &str = "<!-- injected by agent-artifacts -->";
 
+/// Serializes tests that mutate process-wide env or share the state directory.
+#[cfg(test)]
+pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn overlay_js() -> &'static str { OVERLAY }
+
+/// Embed the artifact's title and slug in the review page. The stage frames the
+/// artifact page on the content origin with `?review=1`, where the overlay is
+/// injected, so artifact bytes never load from the API origin.
+pub fn view_page(artifact: &Artifact) -> String {
+    // Frame first: a hostile title can contain the other markers, so fill it
+    // last and leave its own text out of every earlier pass.
+    VIEW.replace("__FRAME__", &format!("{}/a/{}?review=1", content_base(), artifact.slug))
+        .replace("__SLUG__", &escape(&artifact.slug))
+        .replace("__TITLE__", &escape(&artifact.title))
+}
 
 pub fn inject_overlay(html: &str, slug: &str, version: u64) -> String {
     let snippet = format!(
@@ -802,8 +830,6 @@ pub fn health() -> Value {
 mod tests {
     use super::*;
 
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     fn artifact() -> Artifact {
         Artifact { slug: "demo".into(), title: "Demo".into(), created: now_iso(), ..Artifact::default() }
     }
@@ -838,6 +864,21 @@ mod tests {
         let bodyless = inject_overlay("<p>x</p>", "demo", 1);
         assert!(bodyless.starts_with("<p>x</p>"), "no body close means append");
         assert!(bodyless.contains("overlay.js"));
+    }
+
+    #[test]
+    fn review_page_embeds_title_slug_and_a_content_origin_frame() {
+        let mut item = artifact();
+        item.title = "A <b>bold</b> title".into();
+        let page = view_page(&item);
+        assert!(page.contains("<title>A &lt;b&gt;bold&lt;/b&gt; title · review</title>"));
+        assert!(page.contains("<body data-slug=\"demo\">"));
+        assert!(page.contains(&format!("src=\"{}/a/demo?review=1\"", content_base())));
+        assert!(!page.contains("__TITLE__") && !page.contains("__SLUG__") && !page.contains("__FRAME__"));
+
+        let csp = review_csp();
+        assert!(csp.contains(&format!("frame-src {};", content_base())));
+        assert!(csp.contains("frame-ancestors 'none'"));
     }
 
     #[test]
