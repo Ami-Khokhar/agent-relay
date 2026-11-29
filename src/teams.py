@@ -292,7 +292,12 @@ class TeamStore:
             if assignment["purpose"] != purpose:
                 raise TeamError(409, "purpose_mismatch", "Attempt purpose must match the lead-assigned purpose")
             required_phase = PURPOSE_PHASES[purpose]
-            if run["phase"] not in required_phase:
+            # A follow-up continues an assignment that already ran under this
+            # revision; only the first attempt faces the phase gate.
+            ran = db.execute("SELECT 1 FROM attempts WHERE run_id=? AND assignment_id=?"
+                             " AND assignment_revision=? LIMIT 1",
+                             (run_id, assignment_id, assignment_revision)).fetchone()
+            if not ran and run["phase"] not in required_phase:
                 raise TeamError(409, "phase_gate", "Run phase does not permit this assignment purpose")
             if purpose == "implementation" and not run["approved"]:
                 raise TeamError(409, "spec_not_approved", "Implementation requires an approved specification")
