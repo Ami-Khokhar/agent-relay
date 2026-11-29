@@ -58,6 +58,7 @@ MAX_HTML = _int_env(8 * 1024 * 1024, "AGENT_ARTIFACTS_MAX_BYTES")
 MAX_BODY = _int_env(16 * 1024 * 1024, "AGENT_ARTIFACTS_MAX_BODY_BYTES")
 MAX_ARTIFACTS = _int_env(500, "AGENT_ARTIFACTS_MAX_COUNT")
 LEASE_SECONDS = _int_env(30, "AGENT_ARTIFACTS_LEASE_SECONDS")
+MAX_WAIT = _int_env(600, "AGENT_ARTIFACTS_MAX_WAIT_SECONDS")
 MAX_COMMENT = _int_env(20_000, "AGENT_ARTIFACTS_MAX_COMMENT_CHARS")
 
 # Inline styles are what makes a self-contained artifact look like itself. The
@@ -371,6 +372,11 @@ def detach(artifact, *, handle=None, session=None):
     return removed
 
 
+def lease_seconds(lease=None) -> int:
+    """Clamp a requested lease, or fall back to the configured default."""
+    return LEASE_SECONDS if lease is None else max(2, min(int(lease), 300))
+
+
 def heartbeat(artifact, handle, session=None, lease=None):
     handle = norm_handle(handle)
     record = attach_find(artifact, handle, session)
@@ -378,7 +384,7 @@ def heartbeat(artifact, handle, session=None, lease=None):
         record = attach(artifact, handle, session=session)
     else:
         record["lastSeen"] = now_iso()
-    seconds = LEASE_SECONDS if lease is None else max(2, min(int(lease), 300))
+    seconds = lease_seconds(lease)
     until = time.time() + seconds
     artifact["presence"][handle] = {"session": record["id"], "leaseUntil": until,
                                     "lastSeen": now_iso(), "seconds": seconds}
@@ -460,19 +466,29 @@ def add_comment(slug, body, author="owner", version=None, anchor=None, to=None):
         return with_delivery(artifact, comment)
 
 
+def claim_live(claim, moment=None) -> bool:
+    """Whether a claim's lease still holds; an expired claim can be redelivered."""
+    if not claim:
+        return False
+    return claim.get("until", 0) > (time.time() if moment is None else moment)
+
+
 def with_delivery(artifact, comment):
     """Attach where a comment stands for each addressed agent."""
     view = dict(comment)
+    now = time.time()
+    claims = {handle: claim for handle, claim in (comment.get("claims") or {}).items()
+              if claim_live(claim, now)}
+    view["claims"] = claims
     delivery = []
-    claimed = comment.get("claims") or {}
     if not (comment.get("to") or []):
-        for handle, claim in claimed.items():
+        for handle, claim in claims.items():
             delivery.append({"handle": handle, "state": "claimed", "live": is_live(artifact, handle),
                              "session": claim.get("session"), "at": claim.get("at")})
         view["delivery"] = delivery
         return view
     for handle in comment.get("to") or []:
-        claim = (comment.get("claims") or {}).get(handle)
+        claim = claims.get(handle)
         if comment.get("status") == "resolved":
             state = "resolved"
         elif claim:
@@ -543,6 +559,63 @@ def list_comments(slug, since=None, open_only=False):
     if open_only:
         comments = [item for item in comments if item.get("status") != "resolved"]
     return [with_delivery(artifact, comment) for comment in comments]
+
+
+def inbox(slug, handle, session=None, wait=0, lease=None, include_all=False, since=None):
+    """Claim and return comments addressed to ``handle``; long-poll while empty.
+
+    Each claim is leased for ``lease`` seconds (30 by default). A claim whose
+    lease passed is ignored and pruned, so the next read redelivers the comment
+    instead of losing it. ``wait`` also renews the caller's presence, which is
+    what makes an agent "active" for mention routing.
+    """
+    handle = norm_handle(handle)
+    deadline = time.time() + max(0, min(int(wait or 0), MAX_WAIT))
+    renewed = 0.0
+    while True:
+        claimed = []
+        with guard():
+            artifact = load(slug)
+            if artifact is None:
+                raise KeyError(slug)
+            now = time.time()
+            if now - renewed > 2 or renewed == 0.0:
+                heartbeat(artifact, handle, session=session, lease=lease)
+                save(artifact)
+                renewed = now
+            session_id = (attach_find(artifact, handle, session) or {}).get("id")
+            seconds = lease_seconds(lease)
+            for comment in artifact["comments"]:
+                if comment.get("status") == "resolved":
+                    continue
+                if isinstance(since, int) and comment.get("seq", 0) <= since:
+                    continue
+                claims = comment.setdefault("claims", {})
+                for other, claim in list(claims.items()):
+                    if not claim_live(claim, now):
+                        claims.pop(other)
+                targets = comment.get("to") or []
+                addressed = handle in targets
+                # An unaddressed comment belongs to whoever is attached, so the
+                # first agent to read its inbox claims it.
+                broadcast = not targets and not claims
+                others = include_all and bool(targets) and not addressed
+                if not (addressed or broadcast or others):
+                    continue
+                if handle in claims:
+                    continue
+                claims[handle] = {"session": session_id, "at": now_iso(now),
+                                  "until": now + seconds}
+                claimed.append(with_delivery(artifact, comment))
+            if claimed:
+                save(artifact)
+                return {"slug": slug, "handle": handle, "comments": claimed,
+                        "session": session_id, "presence": artifact["presence"].get(handle)}
+        if time.time() >= deadline:
+            return {"slug": slug, "handle": handle, "comments": [],
+                    "session": (attach_find(artifact, handle, session) or {}).get("id"),
+                    "presence": None}
+        time.sleep(0.25)
 
 
 def delete_artifact(slug):

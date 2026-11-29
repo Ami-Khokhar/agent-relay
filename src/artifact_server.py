@@ -13,6 +13,7 @@ import json
 import re
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -174,6 +175,16 @@ class Handler(BaseHTTPRequestHandler):
                 if action == "detach":
                     return self._detach(slug, payload)
                 return self._heartbeat(slug, payload)
+            match = re.fullmatch(r"/v1/artifacts/([^/]+)/(inbox|wait)", path)
+            if match:
+                slug, action = match.group(1), match.group(2)
+                if action == "inbox":
+                    if method != "GET":
+                        return self._error(405, "method_not_allowed")
+                    return self._inbox(slug, query)
+                if method != "POST":
+                    return self._error(405, "method_not_allowed")
+                return self._wait(slug, self._body(), query)
             match = re.fullmatch(r"/v1/artifacts/([^/]+)", path)
             if match:
                 slug = match.group(1)
@@ -268,6 +279,59 @@ class Handler(BaseHTTPRequestHandler):
             store.save(artifact)
             return self._json(200, {"presence": presence,
                                     "sessions": store.session_view(artifact)})
+
+    def _inbox(self, slug, query):
+        """Read an inbox without claiming; only POST /wait consumes comments."""
+        handle = query.get("as") or query.get("handle")
+        try:
+            handle = store.norm_handle(handle) if handle else None
+            wait = max(0, int(query.get("wait") or 0))
+            since = int(query["since"]) if query.get("since") not in (None, "") else None
+        except (TypeError, ValueError):
+            return self._error(400, "invalid_inbox")
+        include_all = str(query.get("all", "")).lower() in ("1", "true")
+        deadline = time.time() + min(wait, store.MAX_WAIT)
+        while True:
+            artifact = store.load(slug)
+            if artifact is None:
+                return self._error(404, "not_found")
+            comments = artifact["comments"]
+            if isinstance(since, int):
+                comments = [item for item in comments if item.get("seq", 0) > since]
+            if not include_all:
+                comments = [item for item in comments if item.get("status") != "resolved"]
+                if handle:
+                    comments = [item for item in comments
+                                if handle in (item.get("to") or [])]
+            comments = [store.with_delivery(artifact, item) for item in comments]
+            if comments or time.time() >= deadline:
+                return self._json(200, {"slug": slug, "handle": handle,
+                                        "comments": comments, "count": len(comments)})
+            time.sleep(0.25)
+
+    def _wait(self, slug, payload, query):
+        def pick(name):
+            value = payload.get(name)
+            return query.get(name) if value is None else value
+
+        handle = pick("as") or pick("handle")
+        if not handle:
+            return self._error(400, "missing_handle")
+        try:
+            wait = max(0, int(pick("wait") or 0))
+            lease = int(pick("lease")) if pick("lease") is not None else None
+            since = int(pick("since")) if pick("since") not in (None, "") else None
+        except (TypeError, ValueError):
+            return self._error(400, "invalid_wait")
+        include_all = str(pick("all") or "").lower() in ("1", "true")
+        try:
+            result = store.inbox(slug, handle, session=pick("session"), wait=wait,
+                                 lease=lease, include_all=include_all, since=since)
+        except KeyError:
+            return self._error(404, "not_found")
+        except (TypeError, ValueError) as exc:
+            return self._error(400, "invalid_inbox", str(exc))
+        return self._json(200, result)
 
 
 class ContentHandler(BaseHTTPRequestHandler):
