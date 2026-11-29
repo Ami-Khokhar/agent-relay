@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from urllib import error as urlerror
@@ -520,7 +521,133 @@ class ArtifactTests(unittest.TestCase):
         self.assertEqual(self.service.json("DELETE", f"/v1/artifacts/{slug}"),
                          (200, {"deleted": slug}))
 
+    # ------------------------------------------------------------ pull delivery
+
+    def test_an_addressed_comment_waits_for_an_absent_agent(self):
+        artifact = self.publish(**{"as": "@pi-deepseek"})
+        slug = artifact["slug"]
+        comment = self.comment(slug, "@codex this is yours when you are back")
+
+        _, mine = self.service.json("POST", f"/v1/artifacts/{slug}/wait",
+                                    {"as": "@pi-deepseek"})
+        self.assertEqual(mine["comments"], [], "another agent's comment is not delivered")
+        _, listing = self.service.json("GET", f"/v1/artifacts/{slug}/comments")
+        state = listing["comments"][0]["delivery"][0]
+        self.assertEqual((state["handle"], state["state"], state["live"]),
+                         ("@codex", "waiting", False), "absent agents keep their comments queued")
+
+        _, theirs = self.service.json("POST", f"/v1/artifacts/{slug}/wait",
+                                      {"as": "@codex", "session": "s-codex"})
+        self.assertEqual([item["id"] for item in theirs["comments"]], [comment["id"]])
+        self.assertEqual(theirs["session"], "s-codex")
+        self.assertEqual(theirs["comments"][0]["delivery"][0]["state"], "claimed")
+        self.assertIsNotNone(theirs["presence"])
+
+        _, again = self.service.json("POST", f"/v1/artifacts/{slug}/wait", {"as": "@codex"})
+        self.assertEqual(again["comments"], [], "a live claim is not handed out twice")
+
+    def test_a_wait_returns_when_an_addressed_comment_arrives(self):
+        artifact = self.publish(**{"as": "@codex"})
+        slug = artifact["slug"]
+        result = {}
+
+        def waiter():
+            result["status"], result["body"] = self.service.json(
+                "POST", f"/v1/artifacts/{slug}/wait",
+                {"as": "@codex", "wait": 3}, timeout=10)
+
+        thread = threading.Thread(target=waiter)
+        thread.start()
+        time.sleep(0.5)
+        comment = self.comment(slug, "Please check the table")
+        thread.join(timeout=8)
+        self.assertFalse(thread.is_alive(), "the long poll should end on delivery")
+        self.assertEqual(result["status"], 200)
+        self.assertEqual([item["id"] for item in result["body"]["comments"]], [comment["id"]])
+
+    def test_a_claim_is_leased_and_redelivered_after_it_expires(self):
+        artifact = self.publish(**{"as": "@codex"})
+        slug = artifact["slug"]
+        comment = self.comment(slug, "Fix this")
+
+        _, first = self.service.json("POST", f"/v1/artifacts/{slug}/wait",
+                                     {"as": "@codex", "lease": 2})
+        self.assertEqual([item["id"] for item in first["comments"]], [comment["id"]])
+        time.sleep(2.2)
+        _, listing = self.service.json("GET", f"/v1/artifacts/{slug}/comments")
+        self.assertEqual(listing["comments"][0]["delivery"][0]["state"], "waiting",
+                         "an expired claim is no longer a delivery")
+
+        _, again = self.service.json("POST", f"/v1/artifacts/{slug}/wait",
+                                     {"as": "@codex", "lease": 2})
+        self.assertEqual([item["id"] for item in again["comments"]], [comment["id"]],
+                         "the comment is redeliverable once its lease passed")
+
+    def test_all_bypasses_the_open_only_inbox_filter(self):
+        artifact = self.publish(**{"as": "@pi-deepseek"})
+        slug = artifact["slug"]
+        mine = self.comment(slug, "Mine to keep")
+        other = self.comment(slug, "@codex yours when you can")
+        self.service.json("POST", f"/v1/comments/{mine['id']}/status", {"status": "resolved"})
+
+        _, open_mine = self.service.json("GET", f"/v1/artifacts/{slug}/inbox?as=@pi-deepseek")
+        self.assertEqual(open_mine["comments"], [],
+                         "resolved threads and other agents' comments are filtered")
+
+        _, everything = self.service.json("GET",
+                                          f"/v1/artifacts/{slug}/inbox?as=@pi-deepseek&all=1")
+        self.assertEqual([item["id"] for item in everything["comments"]],
+                         [mine["id"], other["id"]])
+
+        claimed = json.loads(self.service.cli(
+            "inbox", slug, "--as", "@pi-deepseek", "--all", "--json"))
+        self.assertEqual([item["id"] for item in claimed["comments"]], [other["id"]],
+                         "--all claims other agents' open comments, never resolved ones")
+
+    def test_cli_inbox_claims_and_wait_times_out_in_the_original_shapes(self):
+        path = self.write_page("report.html", PAGE)
+        artifact = json.loads(self.service.cli(
+            "publish", path, "--as", "@pi-deepseek", "--json"))
+        slug = artifact["slug"]
+        comment = self.comment(slug, "Tighten this")
+
+        claimed = json.loads(self.service.cli(
+            "inbox", slug, "--as", "@pi-deepseek", "--json"))
+        self.assertEqual(claimed["slug"], slug)
+        self.assertEqual(claimed["handle"], "@pi-deepseek")
+        self.assertEqual([item["id"] for item in claimed["comments"]], [comment["id"]])
+        self.assertIn("session", claimed)
+        self.assertIn("presence", claimed)
+        self.assertIn("no new comments for @pi-deepseek",
+                      self.service.cli("inbox", slug, "--as", "@pi-deepseek"))
+
+        waited = self.service.cli("wait", slug, "--as", "@codex", "--timeout", "1")
+        self.assertIn(f"no comments for @codex on {slug} within 1s", waited)
+
+        second = self.comment(slug, "@codex please look")
+        arrived = json.loads(self.service.cli(
+            "wait", slug, "--as", "@codex", "--timeout", "2", "--json"))
+        self.assertEqual([item["id"] for item in arrived["comments"]], [second["id"]])
+
     # -------------------------------------------------------------- validation
+
+
+    def test_a_released_claim_is_delivered_again(self):
+        artifact = self.publish(**{"as": "@pi-deepseek"})
+        slug = artifact["slug"]
+        comment = self.comment(slug, "@codex this is yours")
+        first = json.loads(self.service.cli(
+            "wait", slug, "--as", "@codex", "--timeout", "1", "--json"))
+        self.assertEqual([item["id"] for item in first["comments"]], [comment["id"]])
+        second = json.loads(self.service.cli(
+            "wait", slug, "--as", "@codex", "--timeout", "1", "--json"))
+        self.assertEqual(second["comments"], [])
+        released = json.loads(self.service.cli(
+            "release", comment["id"], "--as", "@codex", "--json"))
+        self.assertEqual(released["id"], comment["id"])
+        again = json.loads(self.service.cli(
+            "wait", slug, "--as", "@codex", "--timeout", "1", "--json"))
+        self.assertEqual([item["id"] for item in again["comments"]], [comment["id"]])
 
     def test_publish_and_read_reject_bad_input(self):
         for payload in ({"html": ""}, {"html": PAGE, "slug": "Not A Slug"},

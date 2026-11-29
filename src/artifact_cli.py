@@ -372,6 +372,64 @@ def cmd_comments(args):
         or "no comments")
 
 
+def cmd_inbox(args):
+    ensure_server()
+    handle = normalize_handle(args.as_) if args.as_ else guess_handle()
+    session = args.session or session_for(args.slug, handle)
+    deadline = time.time() + max(0, args.wait)
+    while True:
+        remaining = deadline - time.time()
+        if args.wait and remaining <= 0:
+            break
+        chunk = int(min(30, max(1, remaining))) if args.wait else 0
+        payload = {"as": handle, "session": session}
+        if args.all:
+            payload["all"] = True
+        if args.lease is not None:
+            payload["lease"] = args.lease
+        if args.since is not None:
+            payload["since"] = args.since
+        if chunk:
+            payload["wait"] = chunk
+        data = call("POST", f"/v1/artifacts/{quote(args.slug)}/wait", payload,
+                    timeout=chunk + 30)
+        comments = data.get("comments") or []
+        if comments or not args.wait or time.time() >= deadline:
+            break
+    emit(data, args.json, lambda d: "\n\n".join(
+        fmt_comment(comment, index + 1) for index, comment in enumerate(d["comments"]))
+        or f"no new comments for {handle}")
+
+
+def cmd_wait(args):
+    """Block until addressed comments arrive, in 30 second long polls."""
+    ensure_server()
+    handle = normalize_handle(args.as_) if args.as_ else guess_handle()
+    session = args.session or session_for(args.slug, handle)
+    deadline = time.time() + max(0, args.timeout)
+    while True:
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            emit({"slug": args.slug, "handle": handle, "comments": []}, args.json,
+                 lambda d: f"no comments for {handle} on {args.slug} within {args.timeout}s")
+            return
+        chunk = int(min(30, max(1, remaining)))
+        payload = {"as": handle, "session": session, "wait": chunk}
+        if args.all:
+            payload["all"] = True
+        if args.lease is not None:
+            payload["lease"] = args.lease
+        if args.since is not None:
+            payload["since"] = args.since
+        data = call("POST", f"/v1/artifacts/{quote(args.slug)}/wait", payload,
+                    timeout=chunk + 30)
+        comments = data.get("comments") or []
+        if comments:
+            emit(data, args.json, lambda d: "\n\n".join(
+                fmt_comment(comment, index + 1) for index, comment in enumerate(d["comments"])))
+            return
+
+
 def cmd_reply(args):
     ensure_server()
     handle = normalize_handle(args.as_) if args.as_ else guess_handle()
@@ -379,6 +437,13 @@ def cmd_reply(args):
                   {"body": args.body, "author": handle})
     emit(result, args.json, lambda r: f"replied to {args.comment_id} as {handle}")
 
+
+def cmd_release(args):
+    ensure_server()
+    handle = normalize_handle(args.as_) if args.as_ else guess_handle()
+    result = call("POST", f"/v1/comments/{quote(args.comment_id)}/release",
+                  {"author": handle})
+    emit(result, args.json, lambda r: f"released {args.comment_id} from {handle}")
 
 def cmd_status(args):
     ensure_server()
@@ -468,10 +533,32 @@ def build_parser():
     comments.add_argument("--since", type=int, help="only comments with a larger sequence number")
     comments.set_defaults(func=cmd_comments)
 
+    inbox_cmd = add("inbox", help="claim the comments addressed to this agent")
+    inbox_cmd.add_argument("slug")
+    inbox_cmd.add_argument("--wait", type=int, default=0, help="seconds to wait for new comments")
+    inbox_cmd.add_argument("--lease", type=int, help="claim and presence lease in seconds")
+    inbox_cmd.add_argument("--all", action="store_true",
+                           help="also take comments addressed to other agents")
+    inbox_cmd.add_argument("--since", type=int, help="only comments with a larger sequence number")
+    inbox_cmd.set_defaults(func=cmd_inbox)
+
+    wait = add("wait", help="block until addressed comments arrive")
+    wait.add_argument("slug")
+    wait.add_argument("--timeout", type=int, default=900)
+    wait.add_argument("--lease", type=int, help="claim and presence lease in seconds")
+    wait.add_argument("--all", action="store_true",
+                      help="also take comments addressed to other agents")
+    wait.add_argument("--since", type=int, help="only comments with a larger sequence number")
+    wait.set_defaults(func=cmd_wait)
+
     reply = add("reply", help="reply to a comment")
     reply.add_argument("comment_id")
     reply.add_argument("body")
     reply.set_defaults(func=cmd_reply)
+
+    release = add("release", help="hand a claimed comment back to the queue")
+    release.add_argument("comment_id")
+    release.set_defaults(func=cmd_release)
 
     for name, status in (("resolve", "resolved"), ("reopen", "open")):
         command = add(name, help=f"mark a comment {status}")
