@@ -91,6 +91,7 @@ aside{flex:0 0 45%;border-left:0;border-top:1px solid var(--line)}
       <strong>Comments</strong>
       <span class="chip" id="count">0 open</span>
       <span class="grow"></span>
+      <span class="hint" id="action-hint" role="status"></span>
       <button id="show-resolved" aria-pressed="false">Show resolved</button>
     </div>
     <div class="sessions" id="sessions"></div>
@@ -247,6 +248,8 @@ aside{flex:0 0 45%;border-left:0;border-top:1px solid var(--line)}
     document.getElementById("version-chip").textContent = "v" + state.version;
     document.getElementById("newversion").hidden = true;
     document.getElementById("version").value = String(state.version);
+    // A pick taken on the older version must not be filed against this one.
+    closeComposer();
     setFrame();
   });
   function roleOf(record) {
@@ -441,12 +444,18 @@ aside{flex:0 0 45%;border-left:0;border-top:1px solid var(--line)}
     render();
     sendToFrame();
   });
+  function setActionHint(message) {
+    var node = document.getElementById("action-hint");
+    if (node) node.textContent = message || "";
+  }
   function closeComposer() {
     composer.hidden = true;
     state.pick = null;
     state.targets.clear();
     renderTargets();
+    input.value = "";
     document.getElementById("pick-quote").textContent = "";
+    document.getElementById("send-hint").textContent = "";
   }
   document.getElementById("version").addEventListener("change", function (event) {
     state.version = Number(event.target.value) || state.version;
@@ -455,11 +464,7 @@ aside{flex:0 0 45%;border-left:0;border-top:1px solid var(--line)}
     closeComposer();
     setFrame();
   });
-  document.getElementById("cancel").addEventListener("click", function () {
-    composer.hidden = true;
-    state.pick = null;
-    input.value = "";
-  });
+  document.getElementById("cancel").addEventListener("click", closeComposer);
   input.addEventListener("input", openMentions);
   input.addEventListener("click", openMentions);
   input.addEventListener("blur", function () { window.setTimeout(closeMentions, 150); });
@@ -486,6 +491,7 @@ aside{flex:0 0 45%;border-left:0;border-top:1px solid var(--line)}
     button.disabled = true;
     var hint = document.getElementById("send-hint");
     hint.textContent = "";
+    setActionHint("");
     api(API_COMMENTS, {
       method: "POST",
       body: JSON.stringify({ body: body, author: "owner", version: state.version,
@@ -519,8 +525,8 @@ aside{flex:0 0 45%;border-left:0;border-top:1px solid var(--line)}
       api("/v1/comments/" + encodeURIComponent(id) + "/status", {
         method: "POST",
         body: JSON.stringify({ status: comment.status === "resolved" ? "open" : "resolved", author: "owner" })
-      }).then(loadComments).catch(function (error) {
-        document.getElementById("send-hint").textContent = "Failed: " + error.message;
+      }).then(function () { setActionHint(""); return loadComments(); }).catch(function (error) {
+        setActionHint("Could not change the status: " + error.message);
       });
     } else if (button.getAttribute("data-act") === "reply") {
       var text = window.prompt("Reply to this comment");
@@ -528,8 +534,8 @@ aside{flex:0 0 45%;border-left:0;border-top:1px solid var(--line)}
         api("/v1/comments/" + encodeURIComponent(id) + "/reply", {
           method: "POST",
           body: JSON.stringify({ body: text.trim(), author: "owner" })
-        }).then(loadComments).catch(function (error) {
-          document.getElementById("send-hint").textContent = "Failed: " + error.message;
+        }).then(function () { setActionHint(""); return loadComments(); }).catch(function (error) {
+          setActionHint("Could not send the reply: " + error.message);
         });
       }
     }
