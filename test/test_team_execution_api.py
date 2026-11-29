@@ -166,8 +166,11 @@ class TeamExecutionAPI(unittest.TestCase):
                 headers={'Authorization': 'Bearer ' + token})))['team']
             assignment = next(a for a in team['assignments'] if a['participant_id'] == participant)
             if participant == 'b' and 'tag b after completion' in task['input']:
-                post('/v1/teams/' + run + '/messages', {'recipientId': 'a', 'body': 'peer reply',
+                response = post('/v1/teams/' + run + '/messages', {'recipientId': 'a', 'body': 'peer reply',
                     'assignmentId': assignment['id']})
+                payload = json.load(response)
+                assert all('attempt' not in item for item in payload.get('wake', [])), \
+                    'a participant wake leaked an attempt'
             if participant == 'a' and 'peer reply' in task['input']:
                 post('/v1/teams/' + run + '/messages', {'recipientId': 'lead', 'body': 'peer result integrated',
                     'assignmentId': assignment['id']})

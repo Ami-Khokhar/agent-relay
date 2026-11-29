@@ -230,6 +230,7 @@ ACTIVE = 0
 # Team credentials are deliberately process-local capabilities. A restart invalidates them;
 # the owner can mint a replacement for one participant without exposing the owner token.
 TEAM_CREDENTIALS = {}
+TEAM_CREDENTIALS_LOCK = threading.Lock()
 TEAM_STORE = None
 TEAM_EXECUTOR = None
 TEAM_WAKER = None
@@ -2170,6 +2171,23 @@ def _team_executor(store):
     return TEAM_EXECUTOR
 
 
+def _remember_team_token(token, run_id, participant_id):
+    with TEAM_CREDENTIALS_LOCK:
+        TEAM_CREDENTIALS[hashlib.sha256(token.encode("utf-8")).hexdigest()] = (run_id, participant_id)
+
+
+def _forget_team_token(token):
+    with TEAM_CREDENTIALS_LOCK:
+        TEAM_CREDENTIALS.pop(hashlib.sha256(token.encode("utf-8")).hexdigest(), None)
+
+
+def _revoke_run_credentials(run_id):
+    with TEAM_CREDENTIALS_LOCK:
+        for key, scope in list(TEAM_CREDENTIALS.items()):
+            if scope[0] == run_id:
+                TEAM_CREDENTIALS.pop(key, None)
+
+
 def _team_waker(store):
     global TEAM_WAKER
     if TEAM_WAKER is None or TEAM_WAKER.store is not store:
@@ -2235,7 +2253,7 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
     if assignment.get("purpose") in ("prototype", "implementation") and cwd is None:
         raise TeamExecutionError(409, "worktree_provenance_missing", "Editing assignment has no recorded worktree context")
     token = secrets.token_urlsafe(32)
-    TEAM_CREDENTIALS[hashlib.sha256(token.encode("utf-8")).hexdigest()] = (run_id, participant["id"])
+    _remember_team_token(token, run_id, participant["id"])
     TEAM_DISPATCH_CONTEXT.token = token
     TEAM_DISPATCH_CONTEXT.cwd = cwd
     TEAM_DISPATCH_CONTEXT.participant_id = participant["id"]
@@ -2243,7 +2261,7 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
     try:
         attempt = _team_executor(store).dispatch(run_id, assignment_id, request_id)
     except Exception:
-        TEAM_CREDENTIALS.pop(hashlib.sha256(token.encode("utf-8")).hexdigest(), None)
+        _forget_team_token(token)
         raise
     finally:
         TEAM_DISPATCH_CONTEXT.token = TEAM_DISPATCH_CONTEXT.cwd = None
@@ -2251,7 +2269,7 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
         TEAM_DISPATCH_CONTEXT.read_only = False
     task = lookup_task(attempt.get("task_id")) if attempt.get("task_id") else None
     if not task or task.get("_team_token") != token:
-        TEAM_CREDENTIALS.pop(hashlib.sha256(token.encode("utf-8")).hexdigest(), None)
+        _forget_team_token(token)
     if attempt.get("task_id"):
         store.record_dispatch_provenance(run_id, assignment_id, assignment["revision"], source, base,
                                          branch=branch, worktree=cwd, after_seq=after_seq)
@@ -2268,7 +2286,7 @@ def _refresh_team_run(store, run_id):
                 task = lookup_task(updated.get("task_id")) if updated.get("task_id") else None
                 token = task.get("_team_token") if task else None
                 if token:
-                    TEAM_CREDENTIALS.pop(hashlib.sha256(token.encode("utf-8")).hexdigest(), None)
+                    _forget_team_token(token)
 
 
 def _team_reconcile_loop():
@@ -2276,13 +2294,12 @@ def _team_reconcile_loop():
         store = TEAM_STORE
         if store is None:
             continue
-        try:
-            for run in store.list_runs():
+        for run in store.list_runs():
+            try:
                 _refresh_team_run(store, run["id"])
                 _wake_team(store, run["id"])
-        except Exception:
-            logging.exception("team run reconciliation failed")
-            continue
+            except Exception:
+                logging.exception("team run reconciliation failed run=%s", run["id"])
 
 
 def _team_view(store, run_id, principal, owner):
@@ -2575,10 +2592,6 @@ class Handler(BaseHTTPRequestHandler):
                 # The body is left unread, so drop the connection rather than parse it as a request.
                 self.close_connection = True
                 return self._json(403, {"error": "origin_not_allowed"})
-            if path == "/board" or path.startswith("/board/"):
-                if method == "GET":
-                    return self._board_file(path)
-                return self._json(405, {"error": "method_not_allowed"})
             principal = self._team_principal()
             owner = self._authorized()
             team_path = path == "/v1/teams" or path.startswith("/v1/teams/")
@@ -2729,7 +2742,8 @@ class Handler(BaseHTTPRequestHandler):
         if scheme.lower() != "bearer" or not supplied.strip():
             return None
         key = hashlib.sha256(supplied.strip().encode("utf-8")).hexdigest()
-        return TEAM_CREDENTIALS.get(key)
+        with TEAM_CREDENTIALS_LOCK:
+            return TEAM_CREDENTIALS.get(key)
 
     def _team_store(self):
         global TEAM_STORE, TEAM_RECONCILER_STARTED, TEAM_RECOVERY_DONE
@@ -2747,34 +2761,6 @@ class Handler(BaseHTTPRequestHandler):
                 threading.Thread(target=_team_reconcile_loop, name="team-reconcile", daemon=True).start()
                 TEAM_RECONCILER_STARTED = True
             return TEAM_STORE
-
-    def _board_file(self, path):
-        if path == "/board":
-            self.send_response(301)
-            self.send_header("location", "/board/")
-            self.send_header("cache-control", "no-store")
-            self.send_header("content-length", "0")
-            self.end_headers()
-            return
-        names = {"/board": "index.html", "/board/": "index.html",
-                 "/board/index.html": "index.html", "/board/board.css": "board.css",
-                 "/board/board.js": "board.js"}
-        name = names.get(path)
-        if name is None:
-            return self._json(404, {"error": "not_found"})
-        target = Path(__file__).resolve().parent / "team_board" / name
-        try:
-            body = target.read_bytes()
-        except FileNotFoundError:
-            return self._json(404, {"error": "not_found"})
-        content_type = "text/html; charset=utf-8" if name.endswith(".html") else (
-            "text/css; charset=utf-8" if name.endswith(".css") else "text/javascript; charset=utf-8")
-        self.send_response(200)
-        self.send_header("content-type", content_type)
-        self.send_header("cache-control", "no-store")
-        self.send_header("content-length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
 
     def _team_route(self, method, path, principal, owner, query=None):
         store = self._team_store()
@@ -2850,11 +2836,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": "invalid_participant"})
             # Minting is a replacement: any earlier credential for this participant
             # stops working, so a leaked token does not outlive its rotation.
-            for key, scope in list(TEAM_CREDENTIALS.items()):
-                if scope == (run_id, participant_id):
-                    TEAM_CREDENTIALS.pop(key, None)
             token = secrets.token_urlsafe(32)
-            TEAM_CREDENTIALS[hashlib.sha256(token.encode("utf-8")).hexdigest()] = (run_id, participant_id)
+            with TEAM_CREDENTIALS_LOCK:
+                for key, scope in list(TEAM_CREDENTIALS.items()):
+                    if scope == (run_id, participant_id):
+                        TEAM_CREDENTIALS.pop(key, None)
+                TEAM_CREDENTIALS[hashlib.sha256(token.encode("utf-8")).hexdigest()] = (run_id, participant_id)
             return self._json(201, {"participantId": participant_id, "token": token})
         if action in ("attempts", "inbox", "summary", "questions", "artifacts") and method == "GET":
             view = _team_view(store, run_id, principal, owner)
@@ -2955,6 +2942,11 @@ class Handler(BaseHTTPRequestHandler):
                 store.post_message(run_id, actor, body.get("recipientId"), body.get("body"),
                                    body.get("threadId"), body.get("assignmentId"), body.get("kind", "message"))
                 wake = _wake_team(store, run_id, body.get("recipientId"))
+                if not owner:
+                    # An attempt carries the worker's prompt and result; a
+                    # participant may only see its own, as in `_team_view`.
+                    wake = [{key: value for key, value in result.items() if key != "attempt"}
+                            for result in wake]
                 return self._json(200, {"ok": True, "wake": wake,
                                         "team": _team_view(store, run_id, principal, owner)})
             elif action == "conclusions":
@@ -2974,6 +2966,7 @@ class Handler(BaseHTTPRequestHandler):
                 if body.get("summary") is not None and not isinstance(body.get("summary"), str):
                     return self._json(400, {"error": "invalid_request"})
                 store.close_run(run_id, actor, body.get("summary"))
+                _revoke_run_credentials(run_id)
             elif action == "reopen":
                 if (not isinstance(body.get("phase"), str)
                         or (body.get("summary") is not None and not isinstance(body.get("summary"), str))):

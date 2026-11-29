@@ -143,6 +143,10 @@ class TeamAPI(unittest.TestCase):
         run_id = self.create_team()
         token = self.credential(run_id)
         self.assertEqual(self.call("POST", "/v1/teams/%s/close" % run_id, body={})[0], 200)
+        # Closing revokes the run's participant credentials.
+        self.assertEqual(self.call("POST", "/v1/teams/%s/reopen" % run_id, token=token,
+                                   body={"phase": "review"})[0], 401)
+        token = self.credential(run_id)
         self.assertEqual(self.call("POST", "/v1/teams/%s/reopen" % run_id, token=token,
                                    body={"phase": "review"})[0], 403)
         self.assertEqual(self.call("POST", "/v1/teams/%s/reopen" % run_id, body={})[0], 400)
