@@ -228,9 +228,36 @@ class ArtifactTests(unittest.TestCase):
 
         opener = urlrequest.build_opener(NoRedirect)
         with self.assertRaises(urlerror.HTTPError) as caught:
-            opener.open(self.service.base + f"/a/{artifact['slug']}", timeout=10)
+            opener.open(self.service.base + f"/a/{artifact['slug']}/raw", timeout=10)
         self.assertEqual(caught.exception.code, 302)
         self.assertTrue(caught.exception.headers["location"].startswith(self.service.content))
+
+    def test_review_page_is_served_on_the_api_origin(self):
+        artifact = self.publish(**{"as": "@pi-deepseek"})
+        slug = artifact["slug"]
+        status, page = self.service.text(f"/a/{slug}")
+        self.assertEqual(status, 200)
+        self.assertIn("Quarterly review", page)
+        self.assertIn(f'data-slug="{slug}"', page)
+        self.assertIn(f'src="{self.service.content}/a/{slug}?review=1"', page)
+        self.assertIn('sandbox="allow-scripts allow-same-origin', page)
+        # The shell must not carry the artifact's own bytes.
+        self.assertNotIn("Numbers look flat.", page)
+
+    def test_review_page_csp_allows_only_its_own_inline_code(self):
+        artifact = self.publish()
+        request = urlrequest.Request(self.service.base + f"/a/{artifact['slug']}")
+        with urlrequest.urlopen(request, timeout=10) as response:
+            self.assertEqual(response.status, 200)
+            self.assertIn("text/html", response.headers["content-type"])
+            csp = response.headers["content-security-policy"]
+        self.assertTrue(csp.startswith("default-src 'none'"))
+        self.assertIn("style-src 'unsafe-inline'", csp)
+        self.assertIn("script-src 'unsafe-inline'", csp)
+        self.assertIn(f"frame-src {self.service.content}", csp)
+        self.assertIn("connect-src 'self'", csp)
+        self.assertNotIn("https:", csp)
+        self.assertNotIn("*", csp)
 
     # --------------------------------------------------------------- overlay
 

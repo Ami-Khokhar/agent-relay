@@ -22,6 +22,7 @@ import artifact_store as store
 
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
 OVERLAY_SCRIPT = Path(__file__).resolve().parent / "artifacts_web" / "overlay.js"
+REVIEW_TEMPLATE = Path(__file__).resolve().parent / "artifacts_web" / "view.html"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -207,10 +208,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(405, "method_not_allowed")
             match = re.fullmatch(r"/a/([^/]+)(/raw)?", path)
             if match:
-                # The review URL is stable on the API origin; the bytes always
-                # come from the content origin, never from this one.
-                suffix = parsed.query and "?" + parsed.query or ""
-                return self._redirect(store.content_base() + path + suffix)
+                # /a/<slug> is the review page on this origin. Its frame loads
+                # the bytes from the content origin, never from here.
+                slug, raw = match.group(1), bool(match.group(2))
+                artifact = store.load(slug)
+                if artifact is None:
+                    return self._error(404, "not_found")
+                if raw:
+                    suffix = parsed.query and "?" + parsed.query or ""
+                    return self._redirect(store.content_base() + path + suffix)
+                if method != "GET":
+                    return self._error(405, "method_not_allowed")
+                return self._view(artifact)
             return self._error(404, "not_found")
         except ValueError as exc:
             return self._error(400, "invalid_request", str(exc))
@@ -218,6 +227,17 @@ class Handler(BaseHTTPRequestHandler):
             pass
         except Exception as exc:  # noqa: BLE001 - never leak a stack trace
             self._error(500, "request_failed", str(exc))
+
+    def _view(self, artifact):
+        try:
+            template = REVIEW_TEMPLATE.read_text(encoding="utf-8")
+        except OSError:
+            return self._error(500, "view_missing")
+        page = store.review_page(template, artifact)
+        return self._send(200, page, "text/html; charset=utf-8", {
+            "content-security-policy": store.REVIEW_CSP.format(content=store.content_base()),
+            "x-frame-options": "DENY",
+        })
 
     def _sessions(self, slug):
         artifact = store.load(slug)
