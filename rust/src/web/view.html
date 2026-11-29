@@ -87,8 +87,10 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
     });
   }
   function post(message) {
-    // The frame is on the content origin, so it is named explicitly.
-    if (frame.contentWindow) frame.contentWindow.postMessage(message, contentOrigin || "*");
+    // The frame is on the content origin, so it is named explicitly; until the
+    // artifact has loaded there is no trustworthy target, so nothing is sent.
+    if (!contentOrigin || !frame.contentWindow) return;
+    frame.contentWindow.postMessage(message, contentOrigin);
   }
   function sendToFrame() {
     post({ type: "mode", on: state.mode });
@@ -357,7 +359,8 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
   frame.addEventListener("load", function () { sendToFrame(); });
   window.addEventListener("message", function (event) {
     // Only the artifact frame on the content origin may drive this page.
-    if (contentOrigin && event.origin !== contentOrigin) return;
+    if (!contentOrigin || event.origin !== contentOrigin ||
+        (frame.contentWindow && event.source !== frame.contentWindow)) return;
     if (event.source && frame.contentWindow && event.source !== frame.contentWindow) return;
     var data = event.data || {};
     if (data.slug && data.slug !== slug) return;
@@ -394,9 +397,18 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
     render();
     sendToFrame();
   });
+  function closeComposer() {
+    composer.hidden = true;
+    state.pick = null;
+    state.targets.clear();
+    renderTargets();
+    document.getElementById("pick-quote").textContent = "";
+  }
   document.getElementById("version").addEventListener("change", function (event) {
     state.version = Number(event.target.value) || state.version;
     document.getElementById("version-chip").textContent = "v" + state.version;
+    // An anchor picked on another version does not describe this one.
+    closeComposer();
     setFrame();
   });
   document.getElementById("cancel").addEventListener("click", function () {
@@ -428,11 +440,14 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
     if (!body) return;
     var button = this;
     button.disabled = true;
+    var hint = document.getElementById("send-hint");
+    hint.textContent = "";
     api(API_COMMENTS, {
       method: "POST",
       body: JSON.stringify({ body: body, author: "owner", version: state.version,
                              anchor: state.pick, to: Array.from(state.targets) })
     }).then(function () {
+      hint.textContent = "";
       input.value = "";
       composer.hidden = true;
       state.pick = null;
@@ -460,14 +475,18 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
       api("/v1/comments/" + encodeURIComponent(id) + "/status", {
         method: "POST",
         body: JSON.stringify({ status: comment.status === "resolved" ? "open" : "resolved", author: "owner" })
-      }).then(loadComments);
+      }).then(loadComments).catch(function (error) {
+        document.getElementById("send-hint").textContent = "Failed: " + error.message;
+      });
     } else if (button.getAttribute("data-act") === "reply") {
       var text = window.prompt("Reply to this comment");
       if (text && text.trim()) {
         api("/v1/comments/" + encodeURIComponent(id) + "/reply", {
           method: "POST",
           body: JSON.stringify({ body: text.trim(), author: "owner" })
-        }).then(loadComments);
+        }).then(loadComments).catch(function (error) {
+          document.getElementById("send-hint").textContent = "Failed: " + error.message;
+        });
       }
     }
   });
