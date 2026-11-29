@@ -358,6 +358,149 @@ class ArtifactTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 404)
         caught.exception.close()
 
+    # ---------------------------------------------------------------- comments
+
+    def comment(self, slug, body="Tighten this", **extra):
+        status, comment = self.service.json(
+            "POST", f"/v1/artifacts/{slug}/comments", {"body": body, **extra})
+        self.assertEqual(status, 201, comment)
+        return comment
+
+    def test_comment_keeps_element_anchor_and_goes_to_the_publisher(self):
+        artifact = self.publish(**{"as": "@pi-deepseek"})
+        anchor = {"selector": "#headline", "quote": "Quarterly review", "x": 0.25, "y": 0.8}
+        comment = self.comment(artifact["slug"], anchor=anchor)
+        self.assertEqual(comment["version"], 1)
+        self.assertEqual(comment["seq"], 1)
+        self.assertEqual(comment["status"], "open")
+        self.assertEqual(comment["author"], "@owner")
+        self.assertEqual(comment["anchor"], anchor)
+        self.assertEqual(comment["to"], ["@pi-deepseek"])
+        self.assertEqual(comment["delivery"][0]["state"], "waiting")
+        self.assertFalse(comment["delivery"][0]["live"])
+
+        _, listing = self.service.json("GET", f"/v1/artifacts/{artifact['slug']}/comments")
+        self.assertEqual(listing["count"], 1)
+        self.assertEqual(listing["comments"][0], comment)
+
+        second = self.comment(artifact["slug"], "Second note", version=99)
+        self.assertEqual(second["version"], 1, "an unknown version falls back to current")
+        self.assertEqual(second["seq"], 2)
+        _, listing = self.service.json("GET", f"/v1/artifacts/{artifact['slug']}/comments?since=1")
+        self.assertEqual([item["id"] for item in listing["comments"]], [second["id"]])
+
+        _, summary = self.service.json("GET", f"/v1/artifacts/{artifact['slug']}")
+        self.assertEqual(summary["openComments"], 2)
+        self.assertEqual(summary["totalComments"], 2)
+
+        with self.assertRaises(urlerror.HTTPError) as caught:
+            self.service.json("POST", "/v1/artifacts/missing/comments", {"body": "hi"})
+        self.assertEqual(caught.exception.code, 404)
+        caught.exception.close()
+        with self.assertRaises(urlerror.HTTPError) as caught:
+            self.service.json("POST", f"/v1/artifacts/{artifact['slug']}/comments", {"body": " "})
+        self.assertEqual(caught.exception.code, 400)
+        caught.exception.close()
+
+    def test_mentions_route_to_named_agents_and_show_live_delivery(self):
+        artifact = self.publish(**{"as": "@pi-deepseek"})
+        slug = artifact["slug"]
+        self.service.json("POST", f"/v1/artifacts/{slug}/heartbeat",
+                          {"as": "@codex", "session": "s-codex", "lease": 30})
+
+        named = self.comment(slug, "Please look at @Codex, not @owner")
+        self.assertEqual(named["to"], ["@codex"])
+        self.assertEqual(named["delivery"][0]["state"], "queued")
+        self.assertTrue(named["delivery"][0]["live"])
+
+        explicit = self.comment(slug, "loop in @codex",
+                                to=["@other", "@other", "@codex"])
+        self.assertEqual(explicit["to"], ["@other", "@codex"])
+        states = {item["handle"]: item["state"] for item in explicit["delivery"]}
+        self.assertEqual(states, {"@other": "waiting", "@codex": "queued"})
+
+    def test_reply_and_status_transitions(self):
+        artifact = self.publish(**{"as": "@pi-deepseek"})
+        slug = artifact["slug"]
+        comment = self.comment(slug)
+
+        status, reply = self.service.json(
+            "POST", f"/v1/comments/{comment['id']}/reply",
+            {"body": "Done in v2", "author": "@pi-deepseek"})
+        self.assertEqual(status, 200)
+        self.assertEqual(reply["author"], "@pi-deepseek")
+        self.assertTrue(reply["id"].startswith("r"))
+
+        status, resolved = self.service.json(
+            "POST", f"/v1/comments/{comment['id']}/status",
+            {"status": "resolved", "author": "@owner"})
+        self.assertEqual(status, 200)
+        self.assertEqual(resolved["status"], "resolved")
+        self.assertEqual(resolved["resolvedBy"], "@owner")
+        self.assertEqual(resolved["delivery"][0]["state"], "resolved")
+        self.assertEqual(resolved["replies"][0]["body"], "Done in v2")
+
+        _, opened = self.service.json("GET", f"/v1/artifacts/{slug}/comments?open=1")
+        self.assertEqual(opened["comments"], [])
+
+        status, reopened = self.service.json(
+            "POST", f"/v1/comments/{comment['id']}/status", {"status": "open"})
+        self.assertEqual(status, 200)
+        self.assertEqual(reopened["status"], "open")
+        self.assertIsNone(reopened["resolvedBy"])
+        self.assertIsNone(reopened["resolvedAt"])
+
+        for path, payload, code in (
+                (f"/v1/comments/{comment['id']}/reply", {"body": ""}, 400),
+                (f"/v1/comments/{comment['id']}/status", {"status": "closed"}, 400),
+                ("/v1/comments/missing/reply", {"body": "hi"}, 404),
+                ("/v1/comments/missing/status", {"status": "resolved"}, 404),
+                (f"/v1/comments/{comment['id']}/release", {"author": "@nobody"}, 404)):
+            with self.assertRaises(urlerror.HTTPError) as caught:
+                self.service.json("POST", path, payload)
+            self.assertEqual(caught.exception.code, code, path)
+            caught.exception.close()
+
+    def test_cli_comments_replies_resolves_and_removes(self):
+        path = self.write_page("report.html", PAGE)
+        artifact = json.loads(self.service.cli(
+            "publish", path, "--title", "Quarterly review", "--as", "@pi-deepseek", "--json"))
+        slug = artifact["slug"]
+        anchor = {"selector": "#headline", "quote": "Quarterly review"}
+        comment = self.comment(slug, "Tighten this", anchor=anchor)
+        second = self.comment(slug, "And this", anchor={"selector": ".lead"})
+
+        human = self.service.cli("comments", slug)
+        self.assertIn(f"[{comment['id']}]", human)
+        self.assertIn("on: Quarterly review", human)
+        self.assertIn("at: #headline", human)
+        self.assertIn("Tighten this", human)
+
+        listed = json.loads(self.service.cli("comments", slug, "--json"))
+        self.assertEqual(listed["count"], 2)
+        self.assertEqual(listed["comments"][0]["anchor"],
+                         {**anchor, "x": 0.5, "y": 0.5})
+        since = json.loads(self.service.cli("comments", slug, "--since", "1", "--json"))
+        self.assertEqual([item["id"] for item in since["comments"]], [second["id"]])
+
+        replied = json.loads(self.service.cli(
+            "reply", comment["id"], "Done in v2", "--as", "@pi-deepseek", "--json"))
+        self.assertEqual(replied["body"], "Done in v2")
+        self.assertEqual(replied["author"], "@pi-deepseek")
+
+        resolved = json.loads(self.service.cli(
+            "resolve", comment["id"], "--as", "@owner", "--json"))
+        self.assertEqual(resolved["status"], "resolved")
+        self.assertEqual(self.service.cli("reopen", comment["id"]).strip(),
+                         f"{comment['id']}: open")
+
+        removed = json.loads(self.service.cli("rm", slug, "--json"))
+        self.assertEqual(removed, {"deleted": slug})
+        with self.assertRaises(urlerror.HTTPError) as caught:
+            self.service.json("GET", f"/v1/artifacts/{slug}")
+        self.assertEqual(caught.exception.code, 404)
+        caught.exception.close()
+
     # -------------------------------------------------------------- validation
 
     def test_publish_and_read_reject_bad_input(self):
