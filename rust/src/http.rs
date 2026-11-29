@@ -200,7 +200,10 @@ fn attach_route(request: &Request, slug: &str) -> Response {
     let text = |key: &str| body.get(key).and_then(Value::as_str).map(str::to_string);
     let handle = text("as").filter(|value| !value.is_empty()).or_else(|| text("handle")).unwrap_or_default();
     let role = text("role").filter(|value| !value.is_empty()).unwrap_or_else(|| "attached".into());
-    let (_local, _process) = store::guard();
+    let _guard = match store::guard() {
+        Ok(guard) => guard,
+        Err(message) => return error(500, "request_failed", Some(&message)),
+    };
     let mut artifact = match store::load_artifact(slug) { Some(artifact) => artifact, None => return error(404, "not_found", None) };
     let record = match store::attach(&mut artifact, &handle, text("session").as_deref(), text("cwd").as_deref(), &role) {
         Ok(record) => record,
@@ -214,7 +217,10 @@ fn detach_route(request: &Request, slug: &str) -> Response {
     let body = match request.json_body() { Ok(body) => body, Err(message) => return error(400, "invalid_request", Some(&message)) };
     let text = |key: &str| body.get(key).and_then(Value::as_str).map(str::to_string);
     let handle = text("as").filter(|value| !value.is_empty()).or_else(|| text("handle"));
-    let (_local, _process) = store::guard();
+    let _guard = match store::guard() {
+        Ok(guard) => guard,
+        Err(message) => return error(500, "request_failed", Some(&message)),
+    };
     let mut artifact = match store::load_artifact(slug) { Some(artifact) => artifact, None => return error(404, "not_found", None) };
     let removed = match store::detach(&mut artifact, handle.as_deref(), text("session").as_deref()) {
         Ok(removed) => removed,
@@ -236,7 +242,10 @@ fn heartbeat_route(request: &Request, slug: &str) -> Response {
             _ => return error(400, "invalid_heartbeat", Some("lease must be a number")),
         },
     };
-    let (_local, _process) = store::guard();
+    let _guard = match store::guard() {
+        Ok(guard) => guard,
+        Err(message) => return error(500, "request_failed", Some(&message)),
+    };
     let mut artifact = match store::load_artifact(slug) { Some(artifact) => artifact, None => return error(404, "not_found", None) };
     let presence = match store::heartbeat(&mut artifact, &handle, text("session").as_deref(), lease) {
         Ok(presence) => presence,

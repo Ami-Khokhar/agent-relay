@@ -153,7 +153,7 @@ fn process_lock() -> Result<ProcessLock, String> {
     Ok(ProcessLock(file))
 }
 /// In-process mutex plus the cross-process advisory lock, held together.
-fn guard() -> Result<(MutexGuard<'static, ()>, ProcessLock), String> {
+pub(crate) fn guard() -> Result<(MutexGuard<'static, ()>, ProcessLock), String> {
     let local = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     Ok((local, process_lock()?))
 }
