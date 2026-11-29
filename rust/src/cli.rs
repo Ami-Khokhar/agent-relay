@@ -55,9 +55,7 @@ pub fn guess_session() -> Option<String> {
     ])
 }
 
-/// Reuse one CLI session per artifact and handle. The write commands that call
-/// this arrive in the next slice; read commands only need the environment guess.
-#[allow(dead_code)]
+/// Reuse one CLI session per artifact and handle so repeated calls do not pile up.
 pub fn session_for(slug: &str, handle: &str, new: bool) -> String {
     if let Some(session) = guess_session() {
         if handle == guess_handle() { return session; }
