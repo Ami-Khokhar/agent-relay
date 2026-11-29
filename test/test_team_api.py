@@ -182,6 +182,17 @@ class TeamAPI(unittest.TestCase):
         self.assertEqual(len(owner_view["team"]["attempts"]), 1)
 
 
+    def test_board_static_allowlist_is_same_origin_read_only_and_not_cached(self):
+        status, page = self.call("GET", "/board/")
+        self.assertEqual(status, 200)
+        self.assertIn(b"kept in memory only", page)
+        self.assertEqual(self.last_headers.get("cache-control"), "no-store")
+        self.assertEqual(self.call("GET", "/board/", token=None,
+                                   origin="https://other.example")[0], 403)
+        self.assertEqual(self.call("GET", "/board/secret.json")[0], 404)
+        self.assertEqual(self.call("POST", "/board/")[0], 405)
+
+
 class TeamReconcileLoop(unittest.TestCase):
     def setUp(self):
         self.old = {name: getattr(server, name)
@@ -221,7 +232,6 @@ class TeamReconcileLoop(unittest.TestCase):
             server._team_reconcile_loop()
         self.assertEqual(store.listings, 2)
         self.assertEqual(store.refreshed, ["run-1"])
-
 
 if __name__ == "__main__":
     unittest.main()
