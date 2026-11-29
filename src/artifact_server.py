@@ -15,11 +15,13 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import artifact_store as store
 
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
+OVERLAY_SCRIPT = Path(__file__).resolve().parent / "artifacts_web" / "overlay.js"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -338,7 +340,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class ContentHandler(BaseHTTPRequestHandler):
-    """Serves artifact HTML from its own origin, and nothing else."""
+    """Serves artifact HTML and the overlay from the content origin.
+
+    Reads only: the artifact page never writes state from this origin. The
+    overlay posts messages to the review page, which performs the API call.
+    """
 
     protocol_version = "HTTP/1.1"
     server_version = "agent-artifacts-content"
@@ -356,26 +362,41 @@ class ContentHandler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001 - answer instead of dropping the socket
             self._error(500, "request_failed", str(exc))
 
+    def do_POST(self):
+        self._error(405, "method_not_allowed")
+
+    def do_PUT(self):
+        self._error(405, "method_not_allowed")
+
+    def do_DELETE(self):
+        self._error(405, "method_not_allowed")
+
     def _get(self):
         parsed = urlsplit(self.path)
         path = parsed.path
         query = {key: values[-1] for key, values in parse_qs(parsed.query).items()}
         if path == "/healthz":
             return self._send(200, "ok", "text/plain; charset=utf-8")
+        if path == "/_artifacts/overlay.js":
+            try:
+                script = OVERLAY_SCRIPT.read_bytes()
+            except OSError:
+                return self._error(404, "not_found")
+            return self._send(200, script, "application/javascript; charset=utf-8",
+                              {"x-content-type-options": "nosniff"})
         match = re.fullmatch(r"/a/([^/]+)(/raw)?", path)
         if not match:
             return self._error(404, "not_found")
         slug = match.group(1)
-        artifact = store.load(slug)
-        if artifact is None:
-            return self._error(404, "not_found")
         try:
-            number = int(query.get("v") or 0) or store.current_version(artifact)
+            html, number = store.served_version(slug, query.get("v"))
         except ValueError:
             return self._error(400, "invalid_version")
-        html = store.read_version(slug, number)
         if html is None:
             return self._error(404, "not_found")
+        # The bare page is the stored bytes; review=1 is the review view.
+        if not match.group(2) and query.get("review") == "1":
+            html = store.inject_overlay(html, slug, number)
         return self._send(200, html, "text/html; charset=utf-8",
                           {"content-security-policy": store.ARTIFACT_CSP.format(
                               origin=store.public_base())})
