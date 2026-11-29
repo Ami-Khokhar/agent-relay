@@ -140,7 +140,7 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     return self._error(400, "invalid_comment", str(exc))
                 return self._json(201, comment)
-            match = re.fullmatch(r"/v1/comments/([^/]+)/(reply|status)", path)
+            match = re.fullmatch(r"/v1/comments/([^/]+)/(reply|status|release)", path)
             if match:
                 if method != "POST":
                     return self._error(405, "method_not_allowed")
@@ -152,6 +152,9 @@ class Handler(BaseHTTPRequestHandler):
                             return self._error(400, "invalid_reply", "body must be a string")
                         value = store.reply(comment_id, payload.get("body"),
                                             author=payload.get("author") or "agent")
+                    elif action == "release":
+                        value = store.release(comment_id,
+                                              payload.get("author") or payload.get("as"))
                     else:
                         value = store.set_status(comment_id, payload.get("status"),
                                                  author=payload.get("author") or "owner")

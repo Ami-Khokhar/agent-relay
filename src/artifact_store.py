@@ -549,6 +549,20 @@ def set_status(comment_id, status, author="owner"):
         return with_delivery(artifact, comment)
 
 
+def release(comment_id, handle):
+    """Hand a claimed comment back so another agent can pick it up."""
+    handle = norm_handle(handle)
+    with guard():
+        artifact, comment = find_artifact_for_comment(comment_id)
+        if comment is None:
+            raise KeyError(comment_id)
+        claims = comment.get("claims") or {}
+        if handle not in claims:
+            raise KeyError(handle)
+        claims.pop(handle, None)
+        save(artifact)
+        return with_delivery(artifact, comment)
+
 def list_comments(slug, since=None, open_only=False):
     artifact = load(slug)
     if artifact is None:

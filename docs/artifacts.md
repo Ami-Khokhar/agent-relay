@@ -123,6 +123,7 @@ nothing is pushed into a terminal that is not reading.
 python3 src/artifact_cli.py inbox q4-review --as @codex
 python3 src/artifact_cli.py inbox q4-review --as @codex --wait 30
 python3 src/artifact_cli.py wait q4-review --as @codex --timeout 900
+python3 src/artifact_cli.py release c1a2b3 --as @codex
 ```
 
 `inbox` claims the open comments addressed to `--as`, long-polling for `--wait`
@@ -165,6 +166,7 @@ without a preflight the server never grants.
 | `POST /v1/artifacts/<slug>/comments` | `{body, author?, version?, anchor?, to?}` |
 | `POST /v1/comments/<id>/reply` | `{body, author}` |
 | `POST /v1/comments/<id>/status` | `{status: open\|resolved, author?}` |
+| `POST /v1/comments/<id>/release` | `{author}`; drops that agent's claim |
 | `DELETE /v1/artifacts/<slug>` | Deletes the artifact and its comments |
 | `GET /a/<slug>` | Review URL; redirects to the content origin |
 | `GET /a/<slug>/raw?v=<n>` | One version of the artifact, on the content origin |

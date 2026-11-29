@@ -631,6 +631,24 @@ class ArtifactTests(unittest.TestCase):
 
     # -------------------------------------------------------------- validation
 
+
+    def test_a_released_claim_is_delivered_again(self):
+        artifact = self.publish(**{"as": "@pi-deepseek"})
+        slug = artifact["slug"]
+        comment = self.comment(slug, "@codex this is yours")
+        first = json.loads(self.service.cli(
+            "wait", slug, "--as", "@codex", "--timeout", "1", "--json"))
+        self.assertEqual([item["id"] for item in first["comments"]], [comment["id"]])
+        second = json.loads(self.service.cli(
+            "wait", slug, "--as", "@codex", "--timeout", "1", "--json"))
+        self.assertEqual(second["comments"], [])
+        released = json.loads(self.service.cli(
+            "release", comment["id"], "--as", "@codex", "--json"))
+        self.assertEqual(released["id"], comment["id"])
+        again = json.loads(self.service.cli(
+            "wait", slug, "--as", "@codex", "--timeout", "1", "--json"))
+        self.assertEqual([item["id"] for item in again["comments"]], [comment["id"]])
+
     def test_publish_and_read_reject_bad_input(self):
         for payload in ({"html": ""}, {"html": PAGE, "slug": "Not A Slug"},
                         {"html": PAGE, "as": "bad handle!"}):
