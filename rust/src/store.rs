@@ -10,6 +10,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
+pub const OWNER: &str = "@owner";
 fn env_first(names: &[&str]) -> Option<String> {
     names.iter().find_map(|n| std::env::var(n).ok().filter(|v| !v.is_empty()))
 }
@@ -39,6 +40,7 @@ pub fn max_html() -> usize { int_env(8 * 1024 * 1024, &["AGENT_ARTIFACTS_MAX_BYT
 pub fn max_body() -> usize { int_env(16 * 1024 * 1024, &["AGENT_ARTIFACTS_MAX_BODY_BYTES"]) as usize }
 pub fn max_artifacts() -> usize { int_env(500, &["AGENT_ARTIFACTS_MAX_COUNT"]) as usize }
 pub fn lease_seconds() -> u64 { int_env(30, &["AGENT_ARTIFACTS_LEASE_SECONDS"]) as u64 }
+pub fn max_comment() -> usize { int_env(20_000, &["AGENT_ARTIFACTS_MAX_COMMENT_CHARS"]) as usize }
 fn home() -> String { env_first(&["HOME"]).unwrap_or_else(|| ".".into()) }
 fn expand_tilde(raw: String) -> PathBuf {
     if raw == "~" { return PathBuf::from(home()); }
@@ -99,6 +101,46 @@ pub fn norm_handle(value: &str) -> Result<String, String> {
         && body.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'));
     if ok { Ok(handle) } else { Err(format!("invalid handle: {:?} (use @name with a-z, 0-9, dot, dash)", value)) }
 }
+/// Handles named with @ in free text, in first-seen order. A handle must start
+/// and end alphanumeric, so sentence punctuation and possessives stop it.
+pub fn mentions(text: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        if chars[index] != '@' {
+            index += 1;
+            continue;
+        }
+        let previous_is_word = index > 0
+            && (chars[index - 1].is_alphanumeric() || matches!(chars[index - 1], '_' | '@'));
+        let mut scan_end = index + 1;
+        while scan_end < chars.len() {
+            let c = chars[scan_end];
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                scan_end += 1;
+            } else {
+                break;
+            }
+        }
+        if !previous_is_word && scan_end > index + 1 {
+            let mut end = scan_end.min(index + 41);
+            while end > index + 2 && !chars[end - 1].is_ascii_alphanumeric() {
+                end -= 1;
+            }
+            let starts_ok = chars[index + 1].is_ascii_alphanumeric();
+            if starts_ok && chars[end - 1].is_ascii_alphanumeric() {
+                let body: String = chars[index + 1..end].iter().collect::<String>().to_lowercase();
+                let candidate = format!("@{}", body);
+                if candidate != OWNER && norm_handle(&candidate).is_ok() && !found.contains(&candidate) {
+                    found.push(candidate);
+                }
+            }
+        }
+        index = scan_end.max(index + 1);
+    }
+    found
+}
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Version {
     pub n: u64, pub created: String, pub bytes: u64, pub sha256: String,
@@ -115,10 +157,35 @@ pub struct Presence {
     #[serde(rename = "lastSeen")] pub last_seen: String, pub seconds: u64,
 }
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Claim {
+    #[serde(default)] pub session: Option<String>, pub at: String,
+}
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Anchor {
+    #[serde(default)] pub selector: String, #[serde(default)] pub quote: String,
+    #[serde(default)] pub x: f64, #[serde(default)] pub y: f64,
+}
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Reply {
+    pub id: String, pub author: String, pub body: String, pub created: String,
+}
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Comment {
+    pub id: String, pub seq: u64, pub version: u64, pub author: String, pub body: String,
+    #[serde(default)] pub anchor: Option<Anchor>, pub status: String, pub created: String,
+    #[serde(default)] pub to: Vec<String>, #[serde(default)] pub claims: BTreeMap<String, Claim>,
+    #[serde(default)] pub replies: Vec<Reply>,
+    #[serde(default, rename = "resolvedBy", skip_serializing_if = "Option::is_none")] pub resolved_by: Option<String>,
+    #[serde(default, rename = "resolvedAt", skip_serializing_if = "Option::is_none")] pub resolved_at: Option<String>,
+}
+fn default_next_seq() -> u64 { 1 }
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Artifact {
     pub slug: String, pub title: String, pub created: String, #[serde(default)] pub updated: String,
     #[serde(default)] pub versions: Vec<Version>, #[serde(default)] pub origin: Option<Value>,
     #[serde(default)] pub sessions: Vec<Session>, #[serde(default)] pub presence: BTreeMap<String, Presence>,
+    #[serde(default)] pub comments: Vec<Comment>,
+    #[serde(default = "default_next_seq", rename = "nextSeq")] pub next_seq: u64,
 }
 impl Artifact {
     pub fn current_version(&self) -> u64 { self.versions.iter().map(|v| v.n).max().unwrap_or(0) }
@@ -306,6 +373,161 @@ pub fn is_live(artifact: &Artifact, handle: &str) -> bool {
 
 pub fn artifact_handles(artifact: &Artifact) -> Vec<String> { artifact.handles() }
 
+/// Keep only the parts of an element anchor the review page understands.
+pub fn sanitize_anchor(value: Option<&Value>) -> Option<Anchor> {
+    let value = value?.as_object()?;
+    let text = |key: &str, limit: usize| {
+        value.get(key).and_then(Value::as_str).unwrap_or("").chars().take(limit).collect::<String>()
+    };
+    let fraction = |key: &str| value.get(key).and_then(Value::as_f64).filter(|n| n.is_finite()).unwrap_or(0.5);
+    Some(Anchor { selector: text("selector", 600), quote: text("quote", 300), x: fraction("x"), y: fraction("y") })
+}
+
+pub fn add_comment(
+    slug: &str, body: &str, author: &str, version: Option<u64>, anchor: Option<Anchor>, to: Option<Vec<String>>,
+) -> Result<Value, String> {
+    let body = body.trim();
+    if body.is_empty() { return Err("body is required".into()); }
+    if body.chars().count() > max_comment() { return Err(format!("comment is longer than {} characters", max_comment())); }
+    let _guard = guard();
+    let mut artifact = load_artifact(slug).ok_or("not_found")?;
+    let number = match version {
+        Some(value) if artifact.versions.iter().any(|v| v.n == value) => value,
+        _ => artifact.current_version(),
+    };
+    let mut targets: Vec<String> = Vec::new();
+    for value in to.unwrap_or_default() {
+        let handle = norm_handle(&value)?;
+        if handle != OWNER && !targets.contains(&handle) { targets.push(handle); }
+    }
+    for handle in mentions(body) {
+        if !targets.contains(&handle) { targets.push(handle); }
+    }
+    if targets.is_empty() {
+        // Unaddressed feedback belongs to the agent that published it.
+        let origin = artifact.origin.as_ref().and_then(|origin| origin.get("handle")).and_then(Value::as_str);
+        targets = match origin {
+            Some(handle) => vec![handle.to_string()],
+            None => artifact.handles(),
+        };
+    }
+    let comment = Comment {
+        id: format!("c{}", random_hex(8)),
+        seq: artifact.next_seq.max(1),
+        version: number,
+        author: norm_handle(author)?,
+        body: body.to_string(),
+        anchor,
+        status: "open".into(),
+        created: now_iso(),
+        to: targets,
+        claims: BTreeMap::new(),
+        replies: Vec::new(),
+        resolved_by: None,
+        resolved_at: None,
+    };
+    artifact.next_seq = comment.seq + 1;
+    artifact.comments.push(comment.clone());
+    save_artifact(&mut artifact).map_err(|e| e.to_string())?;
+    Ok(delivery_view(&artifact, &comment))
+}
+
+/// The comment with where it stands for each addressed agent.
+pub fn delivery_view(artifact: &Artifact, comment: &Comment) -> Value {
+    let mut delivery = Vec::new();
+    if comment.to.is_empty() {
+        for (handle, claim) in &comment.claims {
+            delivery.push(json!({
+                "handle": handle, "state": "claimed", "live": is_live(artifact, handle),
+                "session": claim.session, "at": claim.at,
+            }));
+        }
+    } else {
+        for handle in &comment.to {
+            let claim = comment.claims.get(handle);
+            let state = if comment.status == "resolved" {
+                "resolved"
+            } else if claim.is_some() {
+                "claimed"
+            } else if is_live(artifact, handle) {
+                "queued"
+            } else {
+                "waiting"
+            };
+            delivery.push(json!({
+                "handle": handle, "state": state, "live": is_live(artifact, handle),
+                "session": claim.and_then(|c| c.session.clone()), "at": claim.map(|c| c.at.clone()),
+            }));
+        }
+    }
+    let mut value = serde_json::to_value(comment).unwrap_or_else(|_| json!({}));
+    if let Some(map) = value.as_object_mut() { map.insert("delivery".into(), Value::Array(delivery)); }
+    value
+}
+
+pub fn list_comments(slug: &str, since: Option<u64>, open_only: bool) -> Result<Vec<Value>, String> {
+    let artifact = load_artifact(slug).ok_or("not_found")?;
+    Ok(artifact.comments.iter()
+        .filter(|c| since.map(|value| c.seq > value).unwrap_or(true))
+        .filter(|c| !open_only || c.status != "resolved")
+        .map(|c| delivery_view(&artifact, c))
+        .collect())
+}
+
+pub fn find_comment<'a>(artifact: &'a Artifact, id: &str) -> Option<&'a Comment> {
+    artifact.comments.iter().find(|c| c.id == id)
+}
+
+pub fn artifact_of_comment(id: &str) -> Option<Artifact> {
+    all_artifacts().into_iter().find(|artifact| find_comment(artifact, id).is_some())
+}
+
+pub fn reply(comment_id: &str, body: &str, author: &str) -> Result<Value, String> {
+    let body = body.trim();
+    if body.is_empty() { return Err("body is required".into()); }
+    if body.chars().count() > max_comment() { return Err(format!("reply is longer than {} characters", max_comment())); }
+    let _guard = guard();
+    let mut artifact = artifact_of_comment(comment_id).ok_or("not_found")?;
+    let item = Reply {
+        id: format!("r{}", random_hex(3)),
+        author: norm_handle(author).unwrap_or_else(|_| "@agent".into()),
+        body: body.to_string(),
+        created: now_iso(),
+    };
+    if let Some(comment) = artifact.comments.iter_mut().find(|c| c.id == comment_id) {
+        comment.replies.push(item.clone());
+    }
+    save_artifact(&mut artifact).map_err(|e| e.to_string())?;
+    Ok(serde_json::to_value(item).unwrap_or_else(|_| json!({})))
+}
+
+pub fn set_status(comment_id: &str, status: &str, author: &str) -> Result<Value, String> {
+    if status != "open" && status != "resolved" { return Err("status must be open or resolved".into()); }
+    let _guard = guard();
+    let mut artifact = artifact_of_comment(comment_id).ok_or("not_found")?;
+    let mut updated = None;
+    if let Some(comment) = artifact.comments.iter_mut().find(|c| c.id == comment_id) {
+        comment.status = status.to_string();
+        if status == "resolved" {
+            comment.resolved_by = Some(norm_handle(author).unwrap_or_else(|_| OWNER.into()));
+            comment.resolved_at = Some(now_iso());
+        } else {
+            comment.resolved_by = None;
+            comment.resolved_at = None;
+        }
+        updated = Some(comment.clone());
+    }
+    let comment = updated.ok_or("not_found")?;
+    save_artifact(&mut artifact).map_err(|e| e.to_string())?;
+    Ok(delivery_view(&artifact, &comment))
+}
+
+pub fn delete_artifact(slug: &str) -> Result<(), String> {
+    let _guard = guard();
+    if load_artifact(slug).is_none() { return Err("not_found".into()); }
+    fs::remove_dir_all(state_dir().join(slug)).map_err(|e| e.to_string())
+}
+
 pub struct PublishInput {
     pub html: String, pub title: Option<String>, pub slug: Option<String>, pub note: Option<String>,
     pub handle: Option<String>, pub session: Option<String>, pub cwd: Option<String>,
@@ -378,10 +600,11 @@ pub fn session_view(artifact: &Artifact) -> Vec<Value> {
     }).collect()
 }
 pub fn summary(artifact: &Artifact) -> Value {
+    let open = artifact.comments.iter().filter(|c| c.status != "resolved").count();
     json!({
         "slug": artifact.slug, "title": artifact.title, "created": artifact.created, "updated": artifact.updated,
         "currentVersion": artifact.current_version(), "versions": artifact.versions,
-        "openComments": 0, "totalComments": 0,
+        "openComments": open, "totalComments": artifact.comments.len(),
         "url": format!("{}/a/{}", public_base(), artifact.slug),
         "rawBase": format!("{}/a/{}", content_base(), artifact.slug),
         "origin": artifact.origin, "handles": artifact.handles(), "sessions": session_view(artifact),
@@ -434,8 +657,14 @@ pub fn health() -> Value {
 mod tests {
     use super::*;
 
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn artifact() -> Artifact {
         Artifact { slug: "demo".into(), title: "Demo".into(), created: now_iso(), ..Artifact::default() }
+    }
+
+    fn scratch_dir() -> PathBuf {
+        std::env::temp_dir().join(format!("artifactd-test-{}", random_hex(6)))
     }
 
     #[test]
@@ -484,7 +713,8 @@ mod tests {
 
     #[test]
     fn sessions_keep_the_python_json_shape_on_disk() {
-        let dir = std::env::temp_dir().join(format!("artifactd-test-{}", random_hex(6)));
+        let _env = ENV_LOCK.lock().unwrap();
+        let dir = scratch_dir();
         std::env::set_var("AGENT_ARTIFACTS_DIR", &dir);
         let mut item = artifact();
         attach(&mut item, "@ann", Some("s-1"), Some("/work"), "origin").unwrap();
@@ -500,6 +730,97 @@ mod tests {
         let loaded = load_artifact("demo").unwrap();
         assert_eq!(artifact_handles(&loaded), vec!["@ann"]);
         assert_eq!(session_view(&loaded)[0]["id"], "s-1");
+        std::env::remove_var("AGENT_ARTIFACTS_DIR");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mentions_ignore_trailing_punctuation_and_embedded_at() {
+        assert_eq!(mentions("cc @Alice. Thanks"), vec!["@alice"]);
+        assert_eq!(mentions("@bob, @carol's"), vec!["@bob", "@carol"]);
+        assert_eq!(mentions("@bob.com!"), vec!["@bob.com"]);
+        assert_eq!(mentions("@owner @OWNER"), Vec::<String>::new());
+        assert!(mentions("mail a@bob and @@carol").is_empty());
+    }
+
+    #[test]
+    fn anchor_keeps_bounded_fields_and_defaults_fractions() {
+        let clean = sanitize_anchor(Some(&json!({"selector": "#headline", "quote": "Review", "x": 0.25, "y": 0.8}))).unwrap();
+        assert_eq!((clean.selector.as_str(), clean.quote.as_str(), clean.x, clean.y), ("#headline", "Review", 0.25, 0.8));
+        let long = sanitize_anchor(Some(&json!({"selector": "x".repeat(700), "quote": "y".repeat(400)}))).unwrap();
+        assert_eq!((long.selector.len(), long.quote.len()), (600, 300));
+        let bare = sanitize_anchor(Some(&json!({}))).unwrap();
+        assert_eq!((bare.x, bare.y), (0.5, 0.5));
+        assert!(sanitize_anchor(None).is_none());
+        assert!(sanitize_anchor(Some(&json!("anchor"))).is_none());
+    }
+
+    #[test]
+    fn comments_route_fall_back_show_delivery_and_transition() {
+        let _env = ENV_LOCK.lock().unwrap();
+        let dir = scratch_dir();
+        std::env::set_var("AGENT_ARTIFACTS_DIR", &dir);
+        let mut item = artifact();
+        attach(&mut item, "@ann", Some("s-1"), None, "origin").unwrap();
+        save_artifact(&mut item).unwrap();
+
+        // No address and no mention: the publisher who owns the artifact.
+        let first = add_comment("demo", "Tighten this", "owner", None,
+            sanitize_anchor(Some(&json!({"selector": "#headline", "quote": "Review", "x": 0.25, "y": 0.8}))), None).unwrap();
+        assert_eq!(first["to"], json!(["@ann"]));
+        assert_eq!(first["anchor"], json!({"selector": "#headline", "quote": "Review", "x": 0.25, "y": 0.8}));
+        assert_eq!(first["delivery"][0]["state"], "waiting");
+        assert_eq!(first["delivery"][0]["live"], false);
+
+        // A trailing full stop is not part of the handle.
+        let second = add_comment("demo", "cc @bob. Thanks", "owner", None, None, None).unwrap();
+        assert_eq!(second["to"], json!(["@bob"]));
+        assert_eq!(second["seq"], 2);
+
+        // Explicit targets come first, deduplicated, then mentions fill in.
+        let third = add_comment("demo", "loop in @bob", "owner", None, None,
+            Some(vec!["@other".into(), "@other".into(), "@bob".into()])).unwrap();
+        assert_eq!(third["to"], json!(["@other", "@bob"]));
+
+        let mut stored = load_artifact("demo").unwrap();
+        heartbeat(&mut stored, "@bob", None, Some(30)).unwrap();
+        save_artifact(&mut stored).unwrap();
+        let listed = list_comments("demo", None, false).unwrap();
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed[2]["delivery"][1]["state"], "queued");
+        assert_eq!(listed[2]["delivery"][1]["live"], true);
+
+        let id = third["id"].as_str().unwrap().to_string();
+        let item = reply(&id, "Done in v2", "@bob").unwrap();
+        assert_eq!(item["author"], "@bob");
+        let resolved = set_status(&id, "resolved", "owner").unwrap();
+        assert_eq!(resolved["status"], "resolved");
+        assert_eq!(resolved["resolvedBy"], "@owner");
+        assert_eq!(resolved["delivery"][1]["state"], "resolved");
+        assert_eq!(resolved["replies"][0]["body"], "Done in v2");
+        assert_eq!(list_comments("demo", None, true).unwrap().len(), 2);
+
+        let reopened = set_status(&id, "open", "owner").unwrap();
+        assert!(reopened.get("resolvedBy").is_none());
+        assert!(set_status(&id, "closed", "owner").is_err());
+        assert!(reply("missing", "hi", "@bob").is_err());
+
+        let since = list_comments("demo", Some(2), false).unwrap();
+        assert_eq!(since.len(), 1);
+        assert_eq!(since[0]["id"], id.as_str());
+
+        let raw: Value = serde_json::from_str(&fs::read_to_string(artifact_path("demo")).unwrap()).unwrap();
+        let stored_comment = &raw["comments"][0];
+        for key in ["id", "seq", "version", "author", "body", "anchor", "status", "created", "to", "claims", "replies"] {
+            assert!(stored_comment.get(key).is_some(), "missing {key}");
+        }
+        assert!(stored_comment.get("delivery").is_none());
+        assert_eq!(raw["nextSeq"], 4);
+        assert_eq!(summary(&load_artifact("demo").unwrap())["totalComments"], 3);
+
+        delete_artifact("demo").unwrap();
+        assert!(load_artifact("demo").is_none());
+        assert!(delete_artifact("demo").is_err());
         std::env::remove_var("AGENT_ARTIFACTS_DIR");
         let _ = fs::remove_dir_all(&dir);
     }
