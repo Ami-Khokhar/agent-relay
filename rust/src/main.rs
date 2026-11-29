@@ -24,10 +24,19 @@ fn usage() -> String {
         "",
         "Commands:",
         "  serve                         run the artifact server",
+        "  publish <file|-> [--title T] [--slug S] [--note N] [--new-session]",
+        "  attach <slug> [--new-session]",
+        "  detach <slug> [--session ID]",
         "  list | map | show <slug>",
         "  sessions <slug>",
         "  inbox <slug> [--wait S] [--all]",
+        "  wait <slug> [--timeout S] [--lease S] [--all]",
         "  comments <slug> [--open] [--since N]",
+        "  reply <comment-id> <body>",
+        "  status <comment-id> <open|resolved>",
+        "  release <comment-id>",
+        "  open <slug> [--raw]",
+        "  rm <slug>",
         "",
         "Options: --as @handle, --session ID, --json (before or after the command)",
     ]
@@ -56,7 +65,7 @@ fn parse_args(argv: &[String]) -> Args {
                 if arg == "--as" { args.as_handle = argv.get(index).cloned(); }
                 else { args.session = argv.get(index).cloned(); }
             }
-            "--open" | "--all" => {
+            "--open" | "--all" | "--raw" | "--new-session" | "--new" => {
                 args.flags.insert(arg.trim_start_matches('-').to_string(), "1".into());
             }
             value if value.starts_with("--") => {
@@ -77,6 +86,14 @@ fn flag(args: &Args, key: &str) -> Option<String> {
 
 fn slug(args: &Args) -> String {
     args.positional.first().cloned().unwrap_or_default()
+}
+
+fn new_session(args: &Args) -> bool {
+    args.flags.contains_key("new-session") || args.flags.contains_key("new")
+}
+
+fn cwd() -> String {
+    std::env::current_dir().map(|path| path.to_string_lossy().to_string()).unwrap_or_default()
 }
 
 /// Agents write `--json` before the command as often as after it.
@@ -153,6 +170,131 @@ fn main() {
             let human = fmt_comments(&value);
             emit(value, human);
         }
+        "publish" => {
+            let file = args.positional.first().cloned().unwrap_or_default();
+            let html = if file == "-" {
+                std::io::read_to_string(std::io::stdin()).unwrap_or_else(|error| fatal(format!("cannot read stdin ({})", error)))
+            } else {
+                std::fs::read_to_string(&file).unwrap_or_else(|error| fatal(format!("no such file: {} ({})", file, error)))
+            };
+            ensure_server();
+            let artifact_slug = flag(&args, "slug").unwrap_or_default();
+            let session = args.session.clone().unwrap_or_else(|| {
+                if artifact_slug.is_empty() {
+                    guess_session().unwrap_or_else(|| format!("s-{}", store::random_hex(4)))
+                } else {
+                    session_for(&artifact_slug, &handle, new_session(&args))
+                }
+            });
+            let mut body = json!({ "html": html, "as": handle, "session": session, "cwd": cwd() });
+            for key in ["title", "slug", "note"] {
+                if let Some(value) = flag(&args, key) { body[key] = json!(value); }
+            }
+            let value = call("POST", "/v1/publish", Some(&body.to_string()), Duration::from_secs(90));
+            emit(value.clone(), format!(
+                "published v{} · {} · as {}\nreview: {}\nraw:    {}\nopen it, comment on elements, then run:\n  artifactd wait {} --timeout 900 --as {} --json",
+                int_of(&value, "version"), str_of(&value, "slug"), handle,
+                str_of(&value, "url"), str_of(&value, "raw"), str_of(&value, "slug"), handle));
+        }
+        "attach" => {
+            ensure_server();
+            let slug = slug(&args);
+            let session = args.session.clone().unwrap_or_else(|| session_for(&slug, &handle, new_session(&args)));
+            let body = json!({ "as": handle, "session": session, "cwd": cwd() });
+            let value = call("POST", &format!("/v1/artifacts/{}/attach", slug), Some(&body.to_string()), TIMEOUT);
+            let sessions: Vec<Value> = value.get("sessions").and_then(Value::as_array).cloned().unwrap_or_default();
+            let id = value.get("session").map(|record| str_of(record, "id")).unwrap_or_default();
+            emit(value.clone(), format!("attached {} as {}\n{}\n\nreview: {}",
+                handle, id, fmt_sessions(&sessions, None), str_of(&value, "url")));
+        }
+        "detach" => {
+            ensure_server();
+            let slug = slug(&args);
+            let listed = call("GET", &format!("/v1/artifacts/{}/sessions", slug), None, TIMEOUT);
+            let sessions: Vec<Value> = listed.get("sessions").and_then(Value::as_array).cloned().unwrap_or_default();
+            let session = match args.session.clone() {
+                Some(id) => id,
+                None => {
+                    let matching = |live: bool| sessions.iter().find(|record| {
+                        str_of(record, "handle") == handle
+                            && record.get("live").and_then(Value::as_bool).unwrap_or(false) == live
+                    }).map(|record| str_of(record, "id"));
+                    matching(true).or_else(|| matching(false))
+                        .unwrap_or_else(|| fatal(format!("no session for {} on {}", handle, slug)))
+                }
+            };
+            let body = json!({ "session": session });
+            let value = call("POST", &format!("/v1/artifacts/{}/detach", slug), Some(&body.to_string()), TIMEOUT);
+            emit(value, format!("detached {}", session));
+        }
+        "wait" => {
+            ensure_server();
+            let slug = slug(&args);
+            let total = flag(&args, "timeout").and_then(|value| value.parse::<u64>().ok()).unwrap_or(900);
+            let lease = flag(&args, "lease").and_then(|value| value.parse::<u64>().ok());
+            let session = args.session.clone().unwrap_or_else(|| session_for(&slug, &handle, false));
+            let deadline = Instant::now().checked_add(Duration::from_secs(total)).unwrap_or_else(Instant::now);
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    emit(json!({ "slug": slug, "handle": handle, "comments": [] }),
+                         format!("no comments for {} on {} within {}s", handle, slug, total));
+                    std::process::exit(1);
+                }
+                let chunk = remaining.as_secs().clamp(1, 30);
+                let mut body = json!({ "as": handle, "session": session, "wait": chunk });
+                if args.flags.contains_key("all") { body["all"] = json!(true); }
+                if let Some(lease) = lease { body["lease"] = json!(lease); }
+                let value = call("POST", &format!("/v1/artifacts/{}/wait", slug),
+                                 Some(&body.to_string()), Duration::from_secs(chunk + 30));
+                if value.get("comments").and_then(Value::as_array).is_some_and(|list| !list.is_empty()) {
+                    emit(value.clone(), fmt_inbox(&value, &handle));
+                    break;
+                }
+            }
+        }
+        "reply" => {
+            ensure_server();
+            let id = args.positional.first().cloned().unwrap_or_default();
+            let text = args.positional.get(1).cloned().unwrap_or_default();
+            let body = json!({ "body": text, "author": handle });
+            let value = call("POST", &format!("/v1/comments/{}/reply", id), Some(&body.to_string()), TIMEOUT);
+            emit(value, format!("replied to {} as {}", id, handle));
+        }
+        "status" => {
+            ensure_server();
+            let id = args.positional.first().cloned().unwrap_or_default();
+            let state = args.positional.get(1).cloned().unwrap_or_default();
+            let body = json!({ "status": state, "author": handle });
+            let value = call("POST", &format!("/v1/comments/{}/status", id), Some(&body.to_string()), TIMEOUT);
+            emit(value, format!("{}: {}", id, state));
+        }
+        "release" => {
+            ensure_server();
+            let id = args.positional.first().cloned().unwrap_or_default();
+            let body = json!({ "author": handle });
+            let value = call("POST", &format!("/v1/comments/{}/release", id), Some(&body.to_string()), TIMEOUT);
+            emit(value, format!("released {} from {}", id, handle));
+        }
+        "open" => {
+            ensure_server();
+            let slug = slug(&args);
+            let value = call("GET", &format!("/v1/artifacts/{}", slug), None, TIMEOUT);
+            let url = if args.flags.contains_key("raw") {
+                format!("{}/raw?v={}", str_of(&value, "rawBase"), int_of(&value, "currentVersion"))
+            } else {
+                str_of(&value, "url")
+            };
+            let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+            let _ = std::process::Command::new(opener).arg(&url).spawn();
+            emit(json!({ "url": url.clone() }), url);
+        }
+        "rm" => {
+            ensure_server();
+            let slug = slug(&args);
+            let value = call("DELETE", &format!("/v1/artifacts/{}", slug), None, TIMEOUT);
+            emit(value.clone(), format!("deleted {}", str_of(&value, "deleted")));
+        }
         "inbox" => {
             ensure_server();
             let slug = slug(&args);
@@ -206,8 +348,45 @@ mod tests {
         assert_eq!(flag(&args, "since").as_deref(), Some("4"));
         assert_eq!(command_index(&argv(&["--json", "list"])), (Some(1), true));
         assert_eq!(command_index(&argv(&["list", "--json"])), (Some(0), false));
-        for command in ["list", "map", "show", "sessions", "inbox", "comments"] {
+        for command in ["publish", "attach", "detach", "list", "map", "show", "sessions",
+                        "inbox", "wait", "comments", "reply", "status", "release", "open", "rm"] {
             assert!(usage().contains(command));
         }
+    }
+
+    #[test]
+    fn parses_write_command_flags() {
+        let publish = parse_args(&argv(&[
+            "page.html", "--title", "Q4 review", "--slug", "q4-review", "--note", "why",
+            "--new-session", "--json",
+        ]));
+        assert!(publish.json);
+        assert_eq!(publish.positional, vec!["page.html".to_string()]);
+        assert_eq!(flag(&publish, "title").as_deref(), Some("Q4 review"));
+        assert_eq!(flag(&publish, "slug").as_deref(), Some("q4-review"));
+        assert_eq!(flag(&publish, "note").as_deref(), Some("why"));
+        assert!(publish.flags.contains_key("new-session"));
+
+        let wait = parse_args(&argv(&[
+            "q4-review", "--timeout", "12", "--lease", "45", "--all", "--session", "s-9",
+        ]));
+        assert_eq!(wait.positional, vec!["q4-review".to_string()]);
+        assert_eq!(flag(&wait, "timeout").as_deref(), Some("12"));
+        assert_eq!(flag(&wait, "lease").as_deref(), Some("45"));
+        assert_eq!(wait.session.as_deref(), Some("s-9"));
+        assert!(wait.flags.contains_key("all"));
+
+        let open = parse_args(&argv(&["q4-review", "--raw"]));
+        assert!(open.flags.contains_key("raw"));
+
+        let alias = parse_args(&argv(&["q4-review", "--new"]));
+        assert!(new_session(&alias));
+
+        let reply = parse_args(&argv(&["c-1", "fixed it", "--as", "@codex"]));
+        assert_eq!(reply.positional, vec!["c-1".to_string(), "fixed it".to_string()]);
+        assert_eq!(reply.as_handle.as_deref(), Some("@codex"));
+
+        let status = parse_args(&argv(&["c-1", "resolved"]));
+        assert_eq!(status.positional, vec!["c-1".to_string(), "resolved".to_string()]);
     }
 }
