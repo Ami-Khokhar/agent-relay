@@ -28,9 +28,9 @@ class TeamExecutor:
     """Coordinate persistent attempts while treating Relay tasks as a boundary.
 
     Store protocol: ``get_run``, ``prepare_attempt``, ``record_attempt_submission``,
-    ``record_attempt_result``, and ``list_attempts``. Preparation must atomically
-    check active capacity and dependency revisions, and durably store request ID
-    and assignment revision before returning.
+    ``record_attempt_result``, ``list_attempts``, and ``mark_interrupted``. Preparation
+    must atomically check active capacity and dependency revisions, and durably store
+    request ID and assignment revision before returning.
     """
 
     def __init__(self, store, create_task, lookup_task, clock=time.time):
@@ -50,8 +50,8 @@ class TeamExecutor:
         assignment = next((item for item in run["assignments"] if item["id"] == assignment_id), None)
         if assignment is None:
             raise TeamExecutionError(404, "assignment_not_found", "Assignment was not found")
-        prior = next((item for item in self.store.list_attempts(run_id)
-                      if item.get("request_id") == request_id), None)
+        attempts = self.store.list_attempts(run_id)
+        prior = next((item for item in attempts if item.get("request_id") == request_id), None)
         if prior is not None:
             if (prior.get("assignment_id") != assignment_id
                     or prior.get("assignment_revision") != assignment["revision"]):
@@ -66,7 +66,13 @@ class TeamExecutor:
         if run["closed"]:
             raise TeamExecutionError(409, "run_closed", "Closed team runs cannot dispatch work")
         purpose = assignment.get("purpose", "implementation")
-        if run["phase"] not in PURPOSE_PHASES.get(purpose, ()):
+        # The phase gate guards new work. A follow-up returns a worker to an
+        # assignment that already ran under this revision, which is what a peer
+        # tag needs after the run moved on.
+        follow_up = any(item.get("assignment_id") == assignment_id
+                        and item.get("assignment_revision") == assignment["revision"]
+                        for item in attempts)
+        if not follow_up and run["phase"] not in PURPOSE_PHASES.get(purpose, ()):
             raise TeamExecutionError(409, "phase_gate", "Run phase does not permit this assignment purpose")
         if purpose == "implementation" and not run["approved"]:
             raise TeamExecutionError(409, "spec_not_approved", "Implementation requires an approved specification")

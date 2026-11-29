@@ -211,5 +211,15 @@ class TeamExecutionTests(unittest.TestCase):
         self.assertEqual(err.exception.code, "phase_gate")
 
 
+    def test_addressed_follow_up_is_not_blocked_by_a_later_run_phase(self):
+        first = self.executor.dispatch(self.run_id, self.first, "request-1")
+        self.boundary.tasks[first["task_id"]].update(status="completed", output="Implemented")
+        self.executor.refresh(self.run_id, first["id"])
+        self.store.set_phase(self.run_id, "lead", "review")
+        follow_up = self.executor.dispatch(self.run_id, self.first, "request-2")
+        self.assertEqual(follow_up["status"], "queued")
+        self.assertEqual(len(self.boundary.requests), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
