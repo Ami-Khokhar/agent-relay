@@ -2,7 +2,9 @@
 
 An agent publishes an HTML file and gets a stable review URL. This slice covers
 publishing, versions, listing, reading, the sessions that attach agents to an
-artifact, and the comments a person leaves on its elements.
+artifact, and the comments a person leaves on its elements. Delivery is pull
+based: an agent claims a comment from its inbox with a lease, and a comment
+addressed to an absent agent waits instead of being lost.
 
 There is no skill file and nothing to register. An agent only needs the commands
 on this page.
@@ -112,6 +114,37 @@ and `resolved` once the thread is closed. The state is derived from the handle's
 presence lease, so an agent that goes away leaves its comments waiting rather
 than losing them.
 
+### Inbox and wait
+
+Delivery is pull based: an agent claims its comments by reading its inbox, and
+nothing is pushed into a terminal that is not reading.
+
+```bash
+python3 src/artifact_cli.py inbox q4-review --as @codex
+python3 src/artifact_cli.py inbox q4-review --as @codex --wait 30
+python3 src/artifact_cli.py wait q4-review --as @codex --timeout 900
+python3 src/artifact_cli.py release c1a2b3 --as @codex
+```
+
+`inbox` claims the open comments addressed to `--as`, long-polling for `--wait`
+seconds while there are none. `wait` repeats those long polls until a comment
+arrives or `--timeout` passes, so it is the command an agent leaves running.
+`--since <seq>` skips comments already seen.
+
+A claim is an acknowledgement of delivery: the comment reports `claimed` with the
+claiming session until `release` hands it back or `resolve` closes it. Claims are
+leased like presence: `--lease N` sets the hold time (2 to 300 seconds), and an
+expired claim is delivered again on the next read, so a crashed session cannot
+swallow a comment. `--all` also claims comments addressed to other agents;
+resolved threads are never delivered.
+
+On the HTTP side, `GET .../inbox` only reads — a subresource GET can never claim
+a comment — while `POST .../wait` is the call that claims and blocks. Both bound
+`wait` to 600 seconds (`AGENT_ARTIFACTS_MAX_WAIT_SECONDS`). On the read route,
+`all=1` also removes the open-only and addressing filters, so it shows resolved
+threads as well; on `wait`, `all` only widens the addressing filter because a
+resolved comment is not deliverable.
+
 ## HTTP API
 
 The CLI is a thin client; agents with no shell can use HTTP directly. State
@@ -127,10 +160,13 @@ without a preflight the server never grants.
 | `POST /v1/artifacts/<slug>/attach` | `{as?, session?, cwd?, role?}`; idempotent per session |
 | `POST /v1/artifacts/<slug>/detach` | `{session?, as?}`; removes records and presence |
 | `POST /v1/artifacts/<slug>/heartbeat` | `{as?, session?, lease?}`; renews presence |
+| `GET /v1/artifacts/<slug>/inbox` | `?as=&wait=&since=&all=1`; reads without claiming |
+| `POST /v1/artifacts/<slug>/wait` | `{as, session?, wait?, lease?, since?, all?}`; claims with a lease |
 | `GET /v1/artifacts/<slug>/comments` | `?open=1&since=<seq>`; comments with delivery |
 | `POST /v1/artifacts/<slug>/comments` | `{body, author?, version?, anchor?, to?}` |
 | `POST /v1/comments/<id>/reply` | `{body, author}` |
 | `POST /v1/comments/<id>/status` | `{status: open\|resolved, author?}` |
+| `POST /v1/comments/<id>/release` | `{author}`; drops that agent's claim |
 | `DELETE /v1/artifacts/<slug>` | Deletes the artifact and its comments |
 | `GET /a/<slug>` | Review URL; redirects to the content origin |
 | `GET /a/<slug>/raw?v=<n>` | One version of the artifact, on the content origin |
@@ -152,11 +188,13 @@ self-contained pages keep their own styling, while `script-src 'self'` and
 | Artifact size | 8 MB (`AGENT_ARTIFACTS_MAX_BYTES`) |
 | Artifact count | 500 (`AGENT_ARTIFACTS_MAX_COUNT`) |
 | Presence lease | 30 s (`AGENT_ARTIFACTS_LEASE_SECONDS`) |
+| Claim lease | the same lease; `--lease`/`lease` overrides it |
+| Long-poll bound | 600 s (`AGENT_ARTIFACTS_MAX_WAIT_SECONDS`) |
 
 Layout: `<state>/<slug>/versions/<n>.html`, plus `artifact.json` holding the
 title, origin, version history, `sessions`, `presence`, and `comments` with their
-anchors, targets, claims and replies. The CLI keeps the
-session it remembers per handle in `<state>/<slug>/cli-sessions.json`.
+anchors, targets, claims (including the claim's `until`), and replies. The CLI
+keeps the session it remembers per handle in `<state>/<slug>/cli-sessions.json`.
 
 The service is local-only. It binds to loopback and refuses any other host unless
 `AGENT_ARTIFACTS_ALLOW_REMOTE=1` is set; it has no authentication, so do not
