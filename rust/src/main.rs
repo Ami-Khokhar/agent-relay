@@ -181,7 +181,11 @@ fn main() {
             let artifact_slug = flag(&args, "slug").unwrap_or_default();
             let session = args.session.clone().unwrap_or_else(|| {
                 if artifact_slug.is_empty() {
-                    guess_session().unwrap_or_else(|| format!("s-{}", store::random_hex(4)))
+                    // Reuse the ambient session only for the caller's own handle,
+                    // as `session_for` does; otherwise the session would be
+                    // attached under a different participant.
+                    let ambient = if handle == guess_handle() { guess_session() } else { None };
+                    ambient.unwrap_or_else(|| format!("s-{}", store::random_hex(4)))
                 } else {
                     session_for(&artifact_slug, &handle, new_session(&args))
                 }
@@ -239,7 +243,7 @@ fn main() {
                 if remaining.is_zero() {
                     emit(json!({ "slug": slug, "handle": handle, "comments": [] }),
                          format!("no comments for {} on {} within {}s", handle, slug, total));
-                    std::process::exit(1);
+                    break;
                 }
                 let chunk = remaining.as_secs().clamp(1, 30);
                 let mut body = json!({ "as": handle, "session": session, "wait": chunk });
@@ -256,7 +260,7 @@ fn main() {
         "reply" => {
             ensure_server();
             let id = args.positional.first().cloned().unwrap_or_default();
-            let text = args.positional.get(1).cloned().unwrap_or_default();
+            let text = args.positional.iter().skip(1).cloned().collect::<Vec<_>>().join(" ");
             let body = json!({ "body": text, "author": handle });
             let value = call("POST", &format!("/v1/comments/{}/reply", id), Some(&body.to_string()), TIMEOUT);
             emit(value, format!("replied to {} as {}", id, handle));
