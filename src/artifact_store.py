@@ -23,7 +23,7 @@ from pathlib import Path
 
 SLUG_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 HANDLE_RE = re.compile(r"@[a-z0-9][a-z0-9._-]{0,39}")
-MENTION_RE = re.compile(r"(?<![\w@])@([a-z0-9][a-z0-9._-]{0,39})", re.IGNORECASE)
+MENTION_RE = re.compile(r"(?<![\w@])@([a-z0-9](?:[a-z0-9._-]{0,38}[a-z0-9])?)", re.IGNORECASE)
 OWNER = "@owner"
 
 
@@ -399,7 +399,9 @@ def artifact_handles(artifact) -> list:
 
 
 def add_comment(slug, body, author="owner", version=None, anchor=None, to=None):
-    body = (body or "").strip()
+    if not isinstance(body, str):
+        raise ValueError("body must be a string")
+    body = body.strip()
     if not body:
         raise ValueError("body is required")
     if len(body) > MAX_COMMENT:
@@ -419,8 +421,14 @@ def add_comment(slug, body, author="owner", version=None, anchor=None, to=None):
                 "x": anchor.get("x") if isinstance(anchor.get("x"), (int, float)) else 0.5,
                 "y": anchor.get("y") if isinstance(anchor.get("y"), (int, float)) else 0.5,
             }
+        if isinstance(to, str):
+            to = [to]
+        if to is not None and not isinstance(to, (list, tuple)):
+            raise ValueError("to must be a list of handles")
         targets = []
         for value in (to or []):
+            if not isinstance(value, str):
+                raise ValueError("to must be a list of handles")
             handle = norm_handle(value)
             if handle != OWNER and handle not in targets:
                 targets.append(handle)
@@ -434,7 +442,7 @@ def add_comment(slug, body, author="owner", version=None, anchor=None, to=None):
             origin_handle = (artifact.get("origin") or {}).get("handle")
             targets = [origin_handle] if origin_handle else handles
         comment = {
-            "id": "c" + secrets.token_hex(3),
+            "id": "c" + secrets.token_hex(8),
             "seq": artifact.get("nextSeq", 1),
             "version": number,
             "author": norm_handle(author, default=OWNER),
@@ -509,20 +517,6 @@ def reply(comment_id, body, author="agent"):
         comment.setdefault("replies", []).append(item)
         save(artifact)
         return item
-
-
-def release(comment_id, handle):
-    """Hand a claimed comment back so another agent can pick it up."""
-    handle = norm_handle(handle)
-    with guard():
-        artifact, comment = find_artifact_for_comment(comment_id)
-        if comment is None:
-            raise KeyError(comment_id)
-        if handle not in (comment.get("claims") or {}):
-            raise KeyError(handle)
-        comment["claims"].pop(handle, None)
-        save(artifact)
-        return with_delivery(artifact, comment)
 
 
 def set_status(comment_id, status, author="owner"):

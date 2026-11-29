@@ -126,6 +126,8 @@ class Handler(BaseHTTPRequestHandler):
                 if method != "POST":
                     return self._error(405, "method_not_allowed")
                 payload = self._body()
+                if not isinstance(payload.get("body"), str):
+                    return self._error(400, "invalid_comment", "body must be a string")
                 try:
                     comment = store.add_comment(
                         slug, payload.get("body"),
@@ -137,7 +139,7 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     return self._error(400, "invalid_comment", str(exc))
                 return self._json(201, comment)
-            match = re.fullmatch(r"/v1/comments/([^/]+)/(reply|release|status)", path)
+            match = re.fullmatch(r"/v1/comments/([^/]+)/(reply|status)", path)
             if match:
                 if method != "POST":
                     return self._error(405, "method_not_allowed")
@@ -145,11 +147,10 @@ class Handler(BaseHTTPRequestHandler):
                 payload = self._body()
                 try:
                     if action == "reply":
+                        if not isinstance(payload.get("body"), str):
+                            return self._error(400, "invalid_reply", "body must be a string")
                         value = store.reply(comment_id, payload.get("body"),
                                             author=payload.get("author") or "agent")
-                    elif action == "release":
-                        value = store.release(comment_id,
-                                              payload.get("author") or payload.get("as"))
                     else:
                         value = store.set_status(comment_id, payload.get("status"),
                                                  author=payload.get("author") or "owner")
@@ -182,7 +183,10 @@ class Handler(BaseHTTPRequestHandler):
                 if method == "GET":
                     return self._json(200, store.artifact_summary(artifact))
                 if method == "DELETE":
-                    store.delete_artifact(slug)
+                    try:
+                        store.delete_artifact(slug)
+                    except KeyError:
+                        return self._error(404, "not_found")
                     return self._json(200, {"deleted": slug})
                 return self._error(405, "method_not_allowed")
             match = re.fullmatch(r"/a/([^/]+)(/raw)?", path)

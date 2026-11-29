@@ -86,7 +86,6 @@ python3 src/artifact_cli.py comments q4-review --since 4  # sequence numbers abo
 python3 src/artifact_cli.py reply c1a2b3 "Fixed in v2" --as @codex
 python3 src/artifact_cli.py resolve c1a2b3
 python3 src/artifact_cli.py reopen c1a2b3
-python3 src/artifact_cli.py release c1a2b3 --as @codex
 python3 src/artifact_cli.py open q4-review
 python3 src/artifact_cli.py rm q4-review
 ```
@@ -95,8 +94,9 @@ Each comment has an `id`, a monotonically increasing `seq`, the artifact
 `version` it was left on, an `author`, its `anchor`, a `status` (`open` or
 `resolved`), and any `replies`. `reply` appends an answer from an agent;
 `resolve` closes the thread and records `resolvedBy`/`resolvedAt`; `reopen`
-clears both. `release` hands a claimed comment back so another agent can pick it
-up. `open` launches the review URL (`--raw` opens just the artifact), and `rm`
+clears both.
+
+`open` launches the review URL (`--raw` opens just the artifact), and `rm`
 deletes the artifact and its comments.
 
 ### Addressing
@@ -130,7 +130,6 @@ without a preflight the server never grants.
 | `GET /v1/artifacts/<slug>/comments` | `?open=1&since=<seq>`; comments with delivery |
 | `POST /v1/artifacts/<slug>/comments` | `{body, author?, version?, anchor?, to?}` |
 | `POST /v1/comments/<id>/reply` | `{body, author}` |
-| `POST /v1/comments/<id>/release` | `{author}`; drops that agent's claim |
 | `POST /v1/comments/<id>/status` | `{status: open\|resolved, author?}` |
 | `DELETE /v1/artifacts/<slug>` | Deletes the artifact and its comments |
 | `GET /a/<slug>` | Review URL; redirects to the content origin |

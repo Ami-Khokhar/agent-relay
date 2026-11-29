@@ -544,6 +544,24 @@ class ArtifactTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 404)
         caught.exception.close()
 
+    def test_comment_post_without_the_client_header_is_rejected(self):
+        artifact = self.publish()
+        slug = artifact["slug"]
+        request = urlrequest.Request(self.service.base + f"/v1/artifacts/{slug}/comments",
+                                     data=json.dumps({"body": "hi"}).encode(), method="POST")
+        request.add_header("content-type", "application/json")
+        with self.assertRaises(urlerror.HTTPError) as caught:
+            urlrequest.urlopen(request, timeout=10)
+        self.assertEqual(caught.exception.code, 400)
+        caught.exception.close()
+        _, listing = self.service.json("GET", f"/v1/artifacts/{slug}/comments")
+        self.assertEqual(listing["count"], 0)
+
+    def test_mention_stops_at_sentence_punctuation(self):
+        artifact = self.publish(**{"as": "@pi-deepseek"})
+        comment = self.comment(artifact["slug"], "cc @alice. Thanks")
+        self.assertEqual(comment["to"], ["@alice"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -380,14 +380,6 @@ def cmd_reply(args):
     emit(result, args.json, lambda r: f"replied to {args.comment_id} as {handle}")
 
 
-def cmd_release(args):
-    ensure_server()
-    handle = normalize_handle(args.as_) if args.as_ else guess_handle()
-    result = call("POST", f"/v1/comments/{quote(args.comment_id)}/release",
-                  {"author": handle})
-    emit(result, args.json, lambda r: f"released {args.comment_id} from {handle}")
-
-
 def cmd_status(args):
     ensure_server()
     author = normalize_handle(args.as_) if args.as_ else guess_handle()
@@ -403,12 +395,16 @@ def cmd_open(args):
         url = artifact["rawBase"] + "/raw?v=" + str(artifact["currentVersion"])
     else:
         url = artifact["url"]
-    if sys.platform == "darwin":
-        subprocess.run(["open", url], check=False)
-    elif os.name == "nt":
-        os.startfile(url)  # type: ignore[attr-defined]
-    else:
-        subprocess.run(["xdg-open", url], check=False)
+    try:
+        if sys.platform == "darwin":
+            subprocess.run(["open", url], check=False)
+        elif os.name == "nt":
+            os.startfile(url)  # type: ignore[attr-defined]
+        else:
+            subprocess.run(["xdg-open", url], check=False)
+    except OSError as exc:
+        # The printed URL is the useful fallback on a host with no opener.
+        print(f"artifact: could not open a browser: {exc}")
     emit({"url": url}, args.json, lambda r: r["url"])
 
 
@@ -476,10 +472,6 @@ def build_parser():
     reply.add_argument("comment_id")
     reply.add_argument("body")
     reply.set_defaults(func=cmd_reply)
-
-    release = add("release", help="hand a claimed comment back to the queue")
-    release.add_argument("comment_id")
-    release.set_defaults(func=cmd_release)
 
     for name, status in (("resolve", "resolved"), ("reopen", "open")):
         command = add(name, help=f"mark a comment {status}")
