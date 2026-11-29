@@ -113,6 +113,21 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     return self._error(400, "invalid_publish", str(exc))
                 return self._json(201, result)
+            match = re.fullmatch(r"/v1/artifacts/([^/]+)/(attach|detach|heartbeat|sessions)", path)
+            if match:
+                slug, action = match.group(1), match.group(2)
+                if action == "sessions":
+                    if method != "GET":
+                        return self._error(405, "method_not_allowed")
+                    return self._sessions(slug)
+                if method != "POST":
+                    return self._error(405, "method_not_allowed")
+                payload = self._body()
+                if action == "attach":
+                    return self._attach(slug, payload)
+                if action == "detach":
+                    return self._detach(slug, payload)
+                return self._heartbeat(slug, payload)
             match = re.fullmatch(r"/v1/artifacts/([^/]+)", path)
             if match:
                 if method != "GET":
@@ -134,6 +149,59 @@ class Handler(BaseHTTPRequestHandler):
             pass
         except Exception as exc:  # noqa: BLE001 - never leak a stack trace
             self._error(500, "request_failed", str(exc))
+
+    def _sessions(self, slug):
+        artifact = store.load(slug)
+        if artifact is None:
+            return self._error(404, "not_found")
+        return self._json(200, {"slug": slug, "sessions": store.session_view(artifact),
+                                "handles": store.artifact_handles(artifact),
+                                "origin": artifact.get("origin"),
+                                "leaseSeconds": store.LEASE_SECONDS})
+
+    def _attach(self, slug, payload):
+        with store.guard():
+            artifact = store.load(slug)
+            if artifact is None:
+                return self._error(404, "not_found")
+            try:
+                record = store.attach(artifact, payload.get("as") or payload.get("handle"),
+                                      session=payload.get("session"), cwd=payload.get("cwd"),
+                                      role=payload.get("role") or "attached")
+            except ValueError as exc:
+                return self._error(400, "invalid_attach", str(exc))
+            store.save(artifact)
+            return self._json(201, {"session": record, "sessions": store.session_view(artifact),
+                                    "url": f"{store.public_base()}/a/{slug}"})
+
+    def _detach(self, slug, payload):
+        with store.guard():
+            artifact = store.load(slug)
+            if artifact is None:
+                return self._error(404, "not_found")
+            try:
+                removed = store.detach(artifact, session=payload.get("session"),
+                                       handle=payload.get("as") or payload.get("handle"))
+            except KeyError:
+                return self._error(404, "not_found")
+            except ValueError as exc:
+                return self._error(400, "invalid_detach", str(exc))
+            store.save(artifact)
+            return self._json(200, {"detached": removed, "sessions": store.session_view(artifact)})
+
+    def _heartbeat(self, slug, payload):
+        with store.guard():
+            artifact = store.load(slug)
+            if artifact is None:
+                return self._error(404, "not_found")
+            try:
+                presence = store.heartbeat(artifact, payload.get("as") or payload.get("handle"),
+                                           session=payload.get("session"), lease=payload.get("lease"))
+            except (TypeError, ValueError) as exc:
+                return self._error(400, "invalid_heartbeat", str(exc))
+            store.save(artifact)
+            return self._json(200, {"presence": presence,
+                                    "sessions": store.session_view(artifact)})
 
 
 class ContentHandler(BaseHTTPRequestHandler):

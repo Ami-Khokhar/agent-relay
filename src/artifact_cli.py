@@ -4,7 +4,8 @@
 Publish an HTML file, get a review URL, and inspect what has been published.
 
     python3 src/artifact_cli.py publish report.html --title "Q4 review"
-    python3 src/artifact_cli.py list
+    python3 src/artifact_cli.py attach q4-review --as @codex
+    python3 src/artifact_cli.py sessions q4-review
     python3 src/artifact_cli.py show q4-review
 
 The CLI starts the server on demand when the URL is loopback. Every command
@@ -170,6 +171,48 @@ def ensure_server(allow_start=True):
 # ------------------------------------------------------------------- printing
 
 
+def session_for(slug: str, handle: str, new: bool = False) -> str:
+    """Reuse one CLI session per artifact and handle so repeat calls do not pile up.
+
+    The agent's own session id is only used for the handle this process derives
+    for itself. Naming another agent with ``--as`` must never borrow it.
+    """
+    env_session = guess_session()
+    if env_session and handle == guess_handle():
+        return env_session
+    if new:
+        return "s-" + secrets.token_hex(4)
+    cache = state_root() / slug / "cli-sessions.json"
+    try:
+        with open(cache, "r", encoding="utf-8") as handle_file:
+            data = json.load(handle_file)
+    except (OSError, ValueError):
+        data = {}
+    if isinstance(data.get(handle), str) and data[handle]:
+        return data[handle]
+    session = "s-" + secrets.token_hex(4)
+    data[handle] = session
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        with open(cache, "w", encoding="utf-8") as handle_file:
+            json.dump(data, handle_file, indent=2)
+    except OSError:
+        pass
+    return session
+
+
+def fmt_sessions(sessions, origin=None):
+    if not sessions:
+        return "no sessions attached"
+    lines = []
+    for record in sessions:
+        mark = "active" if record.get("live") else "idle"
+        role = " (origin)" if origin and origin.get("session") == record.get("id") else ""
+        lines.append(f"{record['handle']:<18} {record['id']:<14} {mark:<7}{role}"
+                     f" attached {record.get('attachedAt', '')}")
+    return "\n".join(lines)
+
+
 def emit(value, as_json, human):
     if as_json:
         print(json.dumps(value, indent=2, ensure_ascii=False))
@@ -187,7 +230,13 @@ def cmd_publish(args):
     html = path.read_text(encoding="utf-8", errors="replace")
     ensure_server()
     handle = normalize_handle(args.as_) if args.as_ else guess_handle()
-    session = args.session or guess_session() or "s-" + secrets.token_hex(4)
+    if args.session:
+        session = args.session
+    elif args.slug:
+        session = session_for(args.slug, handle)
+    else:
+        env_session = guess_session() if handle == guess_handle() else ""
+        session = env_session or "s-" + secrets.token_hex(4)
     payload = {"html": html, "as": handle, "session": session, "cwd": os.getcwd()}
     if args.title:
         payload["title"] = args.title
@@ -236,6 +285,51 @@ def cmd_show(args):
            for v in a["versions"]]))
 
 
+def cmd_attach(args):
+    ensure_server()
+    handle = normalize_handle(args.as_) if args.as_ else guess_handle()
+    session = args.session or session_for(args.slug, handle, new=args.new)
+    result = call("POST", f"/v1/artifacts/{quote(args.slug)}/attach",
+                  {"as": handle, "session": session, "cwd": os.getcwd()})
+    if args.lease is not None:
+        beat = call("POST", f"/v1/artifacts/{quote(args.slug)}/heartbeat",
+                    {"as": handle, "session": session, "lease": args.lease})
+        result["presence"] = beat["presence"]
+        result["sessions"] = beat["sessions"]
+    emit(result, args.json, lambda r: (
+        f"attached {handle} as {r['session']['id']}\n"
+        + fmt_sessions(r["sessions"])
+        + f"\n\nreview: {r['url']}"))
+
+
+def cmd_detach(args):
+    ensure_server()
+    artifact = call("GET", f"/v1/artifacts/{quote(args.slug)}/sessions")
+    sessions = artifact.get("sessions") or []
+    handle = normalize_handle(args.as_) if args.as_ else guess_handle()
+    session = args.session
+    if not session:
+        for record in sessions:
+            if record["handle"] == handle and record.get("live"):
+                session = record["id"]
+                break
+    if not session:
+        for record in sessions:
+            if record["handle"] == handle:
+                session = record["id"]
+                break
+    if not session:
+        raise SystemExit(f"artifact: no session for {handle} on {args.slug}")
+    result = call("POST", f"/v1/artifacts/{quote(args.slug)}/detach", {"session": session})
+    emit(result, args.json, lambda r: f"detached {session}")
+
+
+def cmd_sessions(args):
+    ensure_server()
+    data = call("GET", f"/v1/artifacts/{quote(args.slug)}/sessions")
+    emit(data, args.json, lambda d: fmt_sessions(d["sessions"], d.get("origin")))
+
+
 # --------------------------------------------------------------------- parser
 
 
@@ -269,6 +363,20 @@ def build_parser():
     show = add("show", help="show one artifact and its versions")
     show.add_argument("slug")
     show.set_defaults(func=cmd_show)
+
+    attach = add("attach", help="attach this session to an existing artifact")
+    attach.add_argument("slug")
+    attach.add_argument("--new", action="store_true", help="do not reuse a remembered session")
+    attach.add_argument("--lease", type=int, help="also mark this session active for N seconds")
+    attach.set_defaults(func=cmd_attach)
+
+    detach = add("detach", help="detach a session from an artifact")
+    detach.add_argument("slug")
+    detach.set_defaults(func=cmd_detach)
+
+    sessions = add("sessions", help="who is attached and who is active")
+    sessions.add_argument("slug")
+    sessions.set_defaults(func=cmd_sessions)
     return parser
 
 
