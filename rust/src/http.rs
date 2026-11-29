@@ -413,6 +413,11 @@ fn delete_route(slug: &str) -> Response {
         Err(_) => error(404, "not_found", None),
     }
 }
+fn review_response(artifact: &store::Artifact) -> Response {
+    let mut response = html_response(200, store::view_page(artifact), Some(store::review_csp()));
+    response.headers.push(("x-frame-options", "DENY".into()));
+    response
+}
 fn api_route(request: &Request) -> Response {
     let method = request.method.as_str();
     if !matches!(method, "GET" | "POST" | "DELETE") { return error(501, "unsupported_method", None); }
@@ -478,11 +483,23 @@ fn api_route(request: &Request) -> Response {
                 };
             }
             if let Some(rest) = path.strip_prefix("/a/") {
-                let valid = match rest.split_once('/') { None => !rest.is_empty(), Some((slug, tail)) => tail == "raw" && !slug.is_empty() };
-                if valid {
+                let (slug, raw) = match rest.split_once('/') {
+                    None => (rest, false),
+                    Some((slug, "raw")) => (slug, true),
+                    Some(_) => return error(404, "not_found", None),
+                };
+                if slug.is_empty() { return error(404, "not_found", None); }
+                let artifact = match store::load_artifact(slug) {
+                    Some(artifact) => artifact,
+                    None => return error(404, "not_found", None),
+                };
+                // Raw bytes live on the content origin; this origin only frames them.
+                if raw {
                     let suffix = if request.raw_query.is_empty() { String::new() } else { format!("?{}", request.raw_query) };
                     return redirect(format!("{}{}{}", store::content_base(), path, suffix));
                 }
+                if method != "GET" { return error(405, "method_not_allowed", None); }
+                return review_response(&artifact);
             }
             error(404, "not_found", None)
         }
@@ -662,5 +679,45 @@ mod tests {
             let response = content_route(&request(method, "/a/demo", &[]));
             assert_eq!(response.status, 501, "{method} must be refused");
         }
-        assert_eq!(content_route(&request("POST", "/_artifacts/overlay.js", &[])).status, 501);    }
+        assert_eq!(content_route(&request("POST", "/_artifacts/overlay.js", &[])).status, 501);
+    }
+
+    #[test]
+    fn api_origin_serves_the_review_page_and_redirects_raw() {
+        let _env = store::ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = std::env::temp_dir().join(format!("artifactd-http-test-{}", store::random_hex(6)));
+        std::env::set_var("AGENT_ARTIFACTS_DIR", &dir);
+        store::publish(store::PublishInput {
+            html: "<h1>hi</h1>".into(), title: Some("Demo & Co".into()), slug: Some("demo".into()),
+            note: None, handle: None, session: None, cwd: None,
+        }).unwrap();
+
+        let response = api_route(&request("GET", "/a/demo", &[]));
+        assert_eq!(response.status, 200);
+        assert_eq!(response.content_type, Some("text/html; charset=utf-8"));
+        let header = |name: &str| response.headers.iter().find(|(key, _)| *key == name).map(|(_, value)| value.as_str());
+        assert_eq!(header("x-frame-options"), Some("DENY"));
+        let csp = header("content-security-policy").unwrap();
+        assert!(csp.contains(&format!("frame-src {};", store::content_base())));
+        assert!(csp.contains("frame-ancestors 'none'"));
+        let body = String::from_utf8(response.body).unwrap();
+        assert!(body.contains("<title>Demo &amp; Co · review</title>"), "title is embedded and escaped");
+        assert!(body.contains("<body data-slug=\"demo\">"), "slug is embedded");
+        assert!(body.contains(&format!("src=\"{}/a/demo?review=1\"", store::content_base())),
+                "the stage frames the content origin with review=1");
+
+        let raw = api_route(&request("GET", "/a/demo/raw", &[]));
+        assert_eq!(raw.status, 302);
+        let location = raw.headers.iter().find(|(key, _)| *key == "location").map(|(_, value)| value.as_str());
+        let expected = format!("{}/a/demo/raw", store::content_base());
+        assert_eq!(location, Some(expected.as_str()));
+
+        let mut post = request("POST", "/a/demo", &[]);
+        post.headers.insert("x-artifacts-client".into(), "1".into());
+        assert_eq!(api_route(&post).status, 405);
+        assert_eq!(api_route(&request("GET", "/a/missing", &[])).status, 404);
+
+        std::env::remove_var("AGENT_ARTIFACTS_DIR");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
