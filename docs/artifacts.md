@@ -177,6 +177,32 @@ a comment — while `POST .../wait` is the call that claims and blocks. Both bou
 threads as well; on `wait`, `all` only widens the addressing filter because a
 resolved comment is not deliverable.
 
+## The review page
+
+`publish` prints a review URL such as `http://127.0.0.1:43126/a/q4-review`. That
+URL is on the API origin and is the page a person opens; it is a shell, not the
+artifact bytes.
+
+- The **stage** frames the artifact from the content origin at
+  `/a/<slug>?review=1`, which is the only request served with the overlay.
+  Version history is a picker; a newer version announces itself instead of
+  reloading the frame and losing the reader's scroll. **Artifact only** hides
+  the review panel; Escape brings it back.
+- The **sessions** strip lists attached handles, marks the live ones, and names
+  the publishing session. **Comment mode** turns element picking on.
+- The **comment list** shows open threads, their anchor quote, replies, and the
+  delivery state of each addressed agent. **Show resolved** includes closed
+  threads; **Resolve**/**Reopen** toggles one.
+- The **composer** opens when an element is picked. It accepts `@handle`
+  mentions, suggests handles as you type, and can address one agent or everyone
+  attached. **Add comment** posts to this origin's API.
+
+The page is dependency-free inline HTML/CSS/JS and only calls the API origin it
+was served from. Its CSP is `default-src 'none'` with inline style and script
+allowed, `connect-src 'self'`, and `frame-src` limited to the content origin, so
+it has no external sources. The framed artifact stays sandboxed and read-only;
+it cannot write state from the content origin.
+
 ## HTTP API
 
 The CLI is a thin client; agents with no shell can use HTTP directly. State
@@ -200,9 +226,9 @@ without a preflight the server never grants.
 | `POST /v1/comments/<id>/status` | `{status: open\|resolved, author?}` |
 | `POST /v1/comments/<id>/release` | `{author}`; drops that agent's claim |
 | `DELETE /v1/artifacts/<slug>` | Deletes the artifact and its comments |
-| `GET /a/<slug>` | Review URL; redirects to the content origin |
-| `GET /a/<slug>/raw?v=<n>` | One version of the artifact, on the content origin |
-| `GET /a/<slug>?review=1` | The same page with the overlay injected |
+| `GET /a/<slug>` | Review page, served on the API origin |
+| `GET /a/<slug>/raw?v=<n>` | Redirects to one version on the content origin |
+| `GET /a/<slug>?review=1` | On the content origin, the page with the overlay |
 | `GET /_artifacts/overlay.js` | Element-picking script, on the content origin |
 | `GET /healthz` | Liveness |
 
