@@ -24,7 +24,7 @@ class TeamAPI(unittest.TestCase):
         self.old = {name: getattr(server, name) for name in
                     ("TOKEN", "STATE_DIR", "TEAM_STORE", "TEAM_EXECUTOR", "TEAM_WAKER",
                      "TEAM_CREDENTIALS", "TEAM_RECONCILER_STARTED", "TEAM_RECOVERY_DONE",
-                     "AGENTS", "ALLOWED_ORIGINS")}
+                     "AGENTS", "REGISTRY_ROLES", "ALLOWED_ORIGINS")}
         server.TOKEN = "owner-secret"
         server.STATE_DIR = self.tmp.name
         server.TEAM_STORE = TeamStore(os.path.join(self.tmp.name, "teams.sqlite3"))
@@ -34,6 +34,7 @@ class TeamAPI(unittest.TestCase):
         server.TEAM_RECOVERY_DONE = True
         server.TEAM_CREDENTIALS = {}
         server.AGENTS = {"worker-config": {"id": "worker-config", "type": "codex", "model": "m"}}
+        server.REGISTRY_ROLES = {}
         server.ALLOWED_ORIGINS = set()
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
@@ -199,6 +200,52 @@ class TeamAPI(unittest.TestCase):
         self.assertEqual(err.exception.code, "run_closed")
         provision.assert_not_called()
 
+    def test_team_creation_honours_declared_roles_and_reports_capability(self):
+        server.AGENTS["worker-config"].update({
+            "communication": "push", "roles": ["reviewer"],
+            "_roles": [{"id": "reviewer", "description": "Reviews.",
+                        "instructions": "Review the change.", "delivery": "prepend",
+                        "inputHeader": None}],
+            "_role": {"id": "reviewer", "description": "Reviews.",
+                      "instructions": "Review the change.", "delivery": "prepend",
+                      "inputHeader": None},
+        })
+        server.REGISTRY_ROLES = {"reviewer": server.AGENTS["worker-config"]["_role"]}
+        status, created = self.call("POST", "/v1/teams", body={
+            "objective": "Review", "participants": [{"id": "r", "agentId": "worker-config",
+                                                     "role": "reviewer"}]})
+        self.assertEqual(status, 201, created)
+        run_id = created["team"]["id"]
+        status, unsupported = self.call("POST", "/v1/teams", body={
+            "objective": "Review", "participants": [{"id": "w", "agentId": "worker-config",
+                                                     "role": "implementer"}]})
+        self.assertEqual((status, unsupported["error"]), (400, "role_not_supported"))
+        _, view = self.call("GET", f"/v1/teams/{run_id}")
+        participant = next(p for p in view["team"]["participants"] if p["id"] == "r")
+        self.assertEqual(participant["communication"], "push")
+        self.assertEqual(participant["roles"], ["reviewer"])
+        self.assertFalse(participant["roleUnresolved"])
+
+    def test_team_creation_refuses_an_unknown_role_when_the_registry_defines_roles(self):
+        role = {"id": "reviewer", "description": "Reviews.",
+                "instructions": "Review the change.", "delivery": "prepend", "inputHeader": None}
+        server.REGISTRY_ROLES = {"reviewer": role}
+        status, refused = self.call("POST", "/v1/teams", body={
+            "objective": "Review", "participants": [{"id": "r", "agentId": "worker-config",
+                                                     "role": "worker"}]})
+        self.assertEqual((status, refused["error"]), (400, "unknown_role"))
+
+    def test_legacy_participant_role_without_registry_instructions_is_marked_unresolved(self):
+        _, created = self.call("POST", "/v1/teams", body={
+            "objective": "Legacy", "participants": [{"id": "w", "agentId": "worker-config",
+                                                     "role": "worker"}]})
+        run_id = created["team"]["id"]
+        _, view = self.call("GET", f"/v1/teams/{run_id}")
+        participant = next(p for p in view["team"]["participants"] if p["id"] == "w")
+        self.assertTrue(participant["roleUnresolved"])
+        self.assertEqual(participant["roles"], [])
+        self.assertEqual(participant["communication"], "poll")
+
     def test_dispatch_to_none_participant_is_refused_before_provisioning(self):
         server.AGENTS["worker-config"]["communication"] = "none"
         _, created = self.call("POST", "/v1/teams", body={
@@ -215,6 +262,17 @@ class TeamAPI(unittest.TestCase):
         self.assertIn("worker-config", refused["message"])
         provision.assert_not_called()
         self.assertEqual(server.TEAM_STORE.list_attempts(run_id), [])
+
+    def test_board_assets_show_roster_capability_and_read_only_peer_sections(self):
+        status, script = self.call("GET", "/board/board.js")
+        self.assertEqual(status, 200)
+        text = script.decode() if isinstance(script, bytes) else script
+        self.assertIn("communication", text)
+        self.assertIn("roles", text)
+        self.assertIn("Peer questions and requests", text)
+        self.assertIn("Blocked handoffs", text)
+        self.assertNotIn("post_team_message", text)
+        self.assertNotIn("assign_team_work", text)
 
     def test_board_static_allowlist_is_same_origin_read_only_and_not_cached(self):
         status, page = self.call("GET", "/board/")

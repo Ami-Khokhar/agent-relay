@@ -76,17 +76,31 @@ class RolesTests(unittest.TestCase):
         self.assertNotIn("role", task)
         self.assertNotIn("rolePromptSha256", task)
 
-    def test_the_listing_shows_the_role_so_a_caller_can_choose_by_role(self):
+    def test_the_listing_shows_the_roles_so_a_caller_can_choose_by_role(self):
         relay = self.start([fake(role="reviewer"),
                             {"id": "other", "command": PYTHON, "args": PRINT_ARGV}])
         _, payload = relay.request("GET", "/v1/agents")
         by_id = {entry["id"]: entry for entry in payload["agents"]}
+        self.assertEqual(by_id["fake"]["roles"], ["reviewer"])
         self.assertEqual(by_id["fake"]["role"], "reviewer")
         self.assertEqual(by_id["fake"]["roleDescription"], "Reviews a diff; never edits.")
-        self.assertNotIn("role", by_id["other"])
+        self.assertNotIn("roles", by_id["other"])
         self.assertNotIn(REVIEWER, json.dumps(payload))
         self.assertEqual(relay.request("GET", "/healthz")[1]["limits"]["maxRolePromptBytes"],
                          server.MAX_ROLE_PROMPT)
+
+    def test_an_agent_can_declare_multiple_roles_and_the_first_is_the_direct_task_default(self):
+        relay = self.start([fake(roles=["reviewer", "implementer"])],
+                           {"reviewer": ROLES["reviewer"],
+                            "implementer": ROLES["implementer"]})
+        _, payload = relay.request("GET", "/v1/agents")
+        entry = payload["agents"][0]
+        self.assertEqual(entry["roles"], ["reviewer", "implementer"])
+        self.assertEqual(entry["role"], "reviewer")
+        task = relay.run_task(agentId="fake", input="check the diff")
+        self.assertEqual(json.loads(task["output"]),
+                         [f"{REVIEWER}\n\nReview this work:\n\ncheck the diff"])
+        self.assertEqual(task["role"], "reviewer")
 
     def test_the_listing_shows_the_communication_capability_and_its_default(self):
         relay = self.start([
@@ -221,6 +235,47 @@ class RoleRegistryTests(unittest.TestCase):
         self.assertEqual(agents["pushy"]["communication"], "push")
         self.assertEqual(agents["silent"]["communication"], "none")
 
+    def test_an_agent_can_declare_role_lists_and_keeps_the_single_role_alias(self):
+        agents = self.load(registry([
+            fake(roles=["reviewer", "implementer"]),
+            fake(id="aliased", role="implementer"),
+        ]))
+        self.assertEqual(agents["fake"]["roles"], ["reviewer", "implementer"])
+        self.assertEqual(agents["aliased"]["roles"], ["implementer"])
+        self.assertEqual(agents["fake"]["_role"]["id"], "reviewer")
+
+    def test_a_team_adapter_role_override_is_delivered_as_the_adapter_role_field(self):
+        agents = self.load(registry(
+            [{"id": "wrapped", "type": "stdio", "command": PYTHON, "args": [],
+              "roles": ["reviewer"]}],
+            {"reviewer": {"description": "Reviews.", "prompt": REVIEWER,
+                          "delivery": "adapter"}}))
+        agent = agents["wrapped"]
+        role = agent["_role"]
+        task = {"id": "task-1", "sessionId": "s", "input": "do the work",
+                "timeoutMs": 1000, "_team_role": role, "_team_role_precomposed": False}
+        self.assertEqual(server.adapter_request(task, agent)["role"],
+                         {"id": "reviewer", "instructions": REVIEWER})
+        self.assertEqual(server._composed_input(agent, "do the work", role, False), "do the work")
+
+    def test_invalid_role_lists_are_rejected_at_load_and_name_the_agent(self):
+        cases = [
+            (fake(id="broken", roles="reviewer"), "non-empty array"),
+            (fake(id="broken", roles=[]), "non-empty array"),
+            (fake(id="broken", roles=[1]), "non-empty array"),
+            (fake(id="broken", roles=["reviewer", "reviewer"]), "duplicate role reviewer"),
+            (fake(id="broken", roles=["auditor"]), "defines no role auditor"),
+            (fake(id="broken", roles=["reviewer"], role="implementer"), "not both"),
+        ]
+        for agent, fragment in cases:
+            with self.subTest(fragment=fragment):
+                with self.assertRaises(ValueError) as caught:
+                    self.load(registry([agent]))
+                message = str(caught.exception)
+                self.assertIn("Invalid roles", message)
+                self.assertIn("broken", message)
+                self.assertIn(fragment, message)
+
     def test_invalid_communication_is_rejected_at_load_and_names_the_agent(self):
         for value in ("mcp", "", 1, None, ["poll"]):
             with self.subTest(value=value):
@@ -281,28 +336,32 @@ class RoleRegistryTests(unittest.TestCase):
             agents = self.load(example)
         except ValueError as exc:
             self.fail("Fix the README.md Worker roles registry so it loads: %s" % exc)
-        roles = [agent.get("role") for agent in agents.values()]
-        self.assertTrue(all(roles), "Every README.md Worker roles agent must name a role.")
-        self.assertEqual(sorted(roles), ["implementer", "reviewer"],
-                         "README.md must show exactly one implementer and one reviewer.")
-        by_role = {agent["role"]: agent for agent in agents.values()}
-        args = by_role["implementer"].get("args", [])
-        self.assertNotEqual(args, by_role["reviewer"].get("args", []),
+        roles = [agent["roles"] for agent in agents.values()]
+        self.assertTrue(all(roles), "Every README.md Worker roles agent must name roles.")
+        self.assertIn(["reviewer"], roles, "README.md must show a reviewer worker.")
+        self.assertIn(["reviewer", "implementer"], roles,
+                      "README.md must show an agent that can play more than one role.")
+        by_id = {agent["id"]: agent for agent in agents.values()}
+        reviewer_args = by_id["pi-reviewer"].get("args", [])
+        implementer_args = by_id["pi-implementer"].get("args", [])
+        self.assertNotEqual(implementer_args, reviewer_args,
                             "README.md role workers must illustrate distinct model arguments.")
-        self.assertIn("--model", args, "README.md implementer needs an explicit --model argument.")
-        model_index = args.index("--model") + 1
-        self.assertLess(model_index, len(args), "Give README.md --model a value.")
-        self.assertTrue(args[model_index].strip(), "Give README.md --model a non-empty value.")
+        self.assertIn("--model", implementer_args,
+                      "README.md implementer needs an explicit --model argument.")
+        model_index = implementer_args.index("--model") + 1
+        self.assertLess(model_index, len(implementer_args), "Give README.md --model a value.")
+        self.assertTrue(implementer_args[model_index].strip(),
+                        "Give README.md --model a non-empty value.")
 
     def test_the_shipped_example_loads_where_it_is_and_after_a_copy(self):
         """A user or setup.sh copies the example to the per-user config dir, so the copy must load."""
-        expected = {a["role"] for a in server.load_registry(EXAMPLE_REGISTRY).values() if a.get("role")}
+        expected = {tuple(a["roles"]) for a in server.load_registry(EXAMPLE_REGISTRY).values() if a.get("roles")}
         self.assertTrue(expected, "config/agents.example.json should show role workers")
         directory = tempfile.mkdtemp(prefix="agent-relay-example-")
         self.addCleanup(shutil.rmtree, directory, True)
         copied = os.path.join(directory, "agents.json")
         shutil.copy(EXAMPLE_REGISTRY, copied)
         agents = server.load_registry(copied)
-        self.assertEqual({a["role"] for a in agents.values() if a.get("role")}, expected)
+        self.assertEqual({tuple(a["roles"]) for a in agents.values() if a.get("roles")}, expected)
         for agent in agents.values():
-            self.assertTrue(not agent.get("role") or agent["_role"]["instructions"].strip())
+            self.assertTrue(not agent.get("roles") or agent["_role"]["instructions"].strip())

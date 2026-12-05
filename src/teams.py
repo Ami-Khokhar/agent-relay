@@ -60,6 +60,7 @@ class TeamStore:
                     request_id TEXT NOT NULL, prompt TEXT NOT NULL, purpose TEXT NOT NULL,
                     status TEXT NOT NULL, task_id TEXT, result TEXT,
                     communication TEXT NOT NULL DEFAULT 'poll', degraded INTEGER NOT NULL DEFAULT 0,
+                    role_unresolved INTEGER NOT NULL DEFAULT 0,
                     created REAL NOT NULL, updated REAL NOT NULL, UNIQUE(run_id,request_id));
                 CREATE TABLE IF NOT EXISTS deliveries(event_id TEXT NOT NULL, recipient TEXT NOT NULL,
                     acknowledged REAL, PRIMARY KEY(event_id,recipient));
@@ -104,6 +105,8 @@ class TeamStore:
                 db.execute("ALTER TABLE attempts ADD COLUMN communication TEXT NOT NULL DEFAULT 'poll'")
             if "degraded" not in dcolumns:
                 db.execute("ALTER TABLE attempts ADD COLUMN degraded INTEGER NOT NULL DEFAULT 0")
+            if "role_unresolved" not in dcolumns:
+                db.execute("ALTER TABLE attempts ADD COLUMN role_unresolved INTEGER NOT NULL DEFAULT 0")
             dcolumns = {r[1] for r in db.execute("PRAGMA table_info(dispatch_provenance)")}
             if "after_seq" not in dcolumns:
                 db.execute("ALTER TABLE dispatch_provenance ADD COLUMN after_seq INTEGER NOT NULL DEFAULT 0")
@@ -312,7 +315,7 @@ class TeamStore:
 
     def prepare_attempt(self, run_id, assignment_id, request_id, prompt, assignment_revision,
                         purpose="implementation", expected_spec_hash=None,
-                        communication="poll", degraded=False):
+                        communication="poll", degraded=False, role_unresolved=False):
         """Persist a dispatch intent before any external task submission."""
         if not isinstance(request_id, str) or not request_id.strip() or not isinstance(prompt, str) or not prompt.strip():
             raise TeamError(400, "invalid_attempt", "Request ID and prompt are required")
@@ -326,6 +329,8 @@ class TeamStore:
             raise TeamError(400, "invalid_communication", "Unsupported communication capability")
         if not isinstance(degraded, bool):
             raise TeamError(400, "invalid_attempt", "Degraded flag must be a boolean")
+        if not isinstance(role_unresolved, bool):
+            raise TeamError(400, "invalid_attempt", "Role unresolved flag must be a boolean")
         self._require_ids(run_id=run_id, assignment_id=assignment_id)
         with self._db() as db:
             run = self._run(db, run_id)
@@ -333,8 +338,10 @@ class TeamStore:
             if existing:
                 old = dict(existing)
                 if (old["assignment_id"], old["assignment_revision"], old["prompt"], old["purpose"],
-                        old["communication"], bool(old["degraded"])) != (
-                        assignment_id, assignment_revision, prompt, purpose, communication, degraded):
+                        old["communication"], bool(old["degraded"]),
+                        bool(old["role_unresolved"])) != (
+                        assignment_id, assignment_revision, prompt, purpose, communication, degraded,
+                        role_unresolved):
                     raise TeamError(409, "request_id_conflict", "Request ID was already used for a different attempt")
                 old["newly_created"] = False
                 return self._present_attempt(old)
@@ -343,10 +350,11 @@ class TeamStore:
                                           purpose, expected_spec_hash, communication)
             now, attempt_id = _now(), _id()
             db.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,"
-                       "prompt,purpose,status,task_id,result,communication,degraded,created,updated) "
-                       "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       "prompt,purpose,status,task_id,result,communication,degraded,role_unresolved,"
+                       "created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                        (attempt_id, run_id, assignment_id, assignment_revision, request_id, prompt,
-                        purpose, "preparing", None, None, communication, int(degraded), now, now))
+                        purpose, "preparing", None, None, communication, int(degraded),
+                        int(role_unresolved), now, now))
             attempt = dict(db.execute("SELECT * FROM attempts WHERE id=?", (attempt_id,)).fetchone())
             self._attempt_event(db, run_id, attempt, "preparing")
             attempt["newly_created"] = True
@@ -550,7 +558,30 @@ class TeamStore:
             attempt["result"] = json.loads(attempt["result"])
         if "degraded" in attempt:
             attempt["degraded"] = bool(attempt["degraded"])
+        if "role_unresolved" in attempt:
+            attempt["roleUnresolved"] = bool(attempt.pop("role_unresolved"))
         return attempt
+
+    def record_wake_blocked(self, run_id, participant_id, assignment_id, event_id, reason):
+        """Record once that an unread message cannot wake this participant."""
+        self._require_ids(run_id=run_id, participant_id=participant_id,
+                          assignment_id=assignment_id, event_id=event_id)
+        if not isinstance(reason, str) or not reason.strip():
+            raise TeamError(400, "invalid_reason", "A wake-block reason is required")
+        with self._db() as db:
+            run = self._run(db, run_id)
+            if run["closed"]:
+                return False
+            existing = db.execute(
+                "SELECT 1 FROM events WHERE run_id=? AND kind='wake_blocked' AND body LIKE ?",
+                (run_id, f'%"{event_id}"%')).fetchone()
+            if existing:
+                return False
+            self._event(db, run_id, "wake_blocked", "relay", json.dumps({
+                "participantId": participant_id, "assignmentId": assignment_id,
+                "eventId": event_id, "reason": reason.strip(),
+            }))
+            return True
 
     def post_message(self, run_id, actor, recipient_id, body, thread_id=None, assignment_id=None, kind="message"):
         self._require_ids(run_id=run_id, actor=actor, recipient_id=recipient_id)

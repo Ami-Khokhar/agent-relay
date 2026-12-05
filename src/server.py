@@ -225,6 +225,7 @@ LOCK = threading.RLock()
 REGISTRY_PATH = ""
 TASK_CONDITION = threading.Condition(LOCK)
 AGENTS = {}
+REGISTRY_ROLES = {}
 TASKS = {}
 REQUEST_IDS = {}
 QUEUE = []
@@ -582,7 +583,7 @@ def _load_roles(config, base_dir):
     return roles
 
 
-def load_registry(path):
+def load_registry(path, with_roles=False):
     with open(path, "r", encoding="utf-8") as handle:
         config = json.load(handle)
     if not isinstance(config, dict) or not isinstance(config.get("agents"), list):
@@ -670,15 +671,29 @@ def load_registry(path):
                                      "non-blank string")
             metadata["tags"] = [item.strip() for item in tags]
         role = raw.get("role")
-        if role is not None:
-            if not isinstance(role, str):
-                raise ValueError(f"Invalid role: agent {agent_id}: role must be a string")
-            if role not in roles:
-                raise ValueError(f"Invalid role: agent {agent_id}: the registry defines no role "
-                                 f"{role} (defined: {', '.join(sorted(roles)) or 'none'})")
-            if roles[role]["delivery"] == "adapter" and agent_type == "command":
+        declared_roles = raw.get("roles")
+        if role is not None and declared_roles is not None:
+            raise ValueError(f"Invalid roles: agent {agent_id}: set roles or role, not both")
+        if declared_roles is None:
+            if role is not None and not isinstance(role, str):
+                raise ValueError(f"Invalid roles: agent {agent_id}: role must be a string")
+            declared_roles = [] if role is None else [role]
+        else:
+            if (not isinstance(declared_roles, list) or not declared_roles
+                    or not all(isinstance(item, str) for item in declared_roles)):
+                raise ValueError(f"Invalid roles: agent {agent_id}: roles must be a non-empty "
+                                 "array of role ids")
+            if len(set(declared_roles)) != len(declared_roles):
+                duplicate = next(item for item in declared_roles
+                                 if declared_roles.count(item) > 1)
+                raise ValueError(f"Invalid roles: agent {agent_id}: duplicate role {duplicate}")
+        for role_id in declared_roles:
+            if role_id not in roles:
+                raise ValueError(f"Invalid roles: agent {agent_id}: the registry defines no role "
+                                 f"{role_id} (defined: {', '.join(sorted(roles)) or 'none'})")
+            if roles[role_id]["delivery"] == "adapter" and agent_type == "command":
                 raise ValueError(
-                    f"Invalid role: agent {agent_id}: role {role} asks for \"delivery\": "
+                    f"Invalid roles: agent {agent_id}: role {role_id} asks for \"delivery\": "
                     "\"adapter\", and a command agent receives its input on the command line")
         caps = raw.get("capabilities")
         if caps is not None and (not isinstance(caps, dict)
@@ -693,19 +708,25 @@ def load_registry(path):
         merged = {"newTasks": True, "nativeSessions": False, "streaming": False}
         if isinstance(caps, dict):
             merged.update(caps)
-        agents[agent_id] = {**raw, **metadata, "type": agent_type, "args": raw.get("args", []),
-                            "communication": communication,
-                            "capabilities": merged, "_role": roles.get(role) if role else None}
-    return agents
+        entry = {**raw, **metadata, "type": agent_type, "args": raw.get("args", []),
+                 "communication": communication,
+                 "capabilities": merged,
+                 "_roles": [roles[role_id] for role_id in declared_roles],
+                 "_role": roles[declared_roles[0]] if declared_roles else None}
+        entry.pop("role", None)
+        entry["roles"] = declared_roles
+        agents[agent_id] = entry
+    return (agents, roles) if with_roles else agents
 
 
 def reload_registry():
     """Reload the registry from disk. Raises on an invalid file; callers keep the old one."""
-    global AGENTS, REGISTRY_PATH
+    global AGENTS, REGISTRY_ROLES, REGISTRY_PATH
     path = config_path()
-    agents = load_registry(str(path))
+    agents, roles = load_registry(str(path), with_roles=True)
     with LOCK:
         AGENTS = agents
+        REGISTRY_ROLES = roles
         REGISTRY_PATH = str(path)
     return path
 
@@ -761,7 +782,7 @@ def adapter_request(task, agent=None):
             "timeoutMs": task["timeoutMs"],
         },
     }
-    role = (agent or {}).get("_role")
+    role = _task_role(agent, task)
     if role is not None and role["delivery"] == "adapter":
         document["role"] = {"id": role["id"], "instructions": role["instructions"]}
     return document
@@ -1154,39 +1175,54 @@ def active_role(agent):
     return agent.get("_role")
 
 
-def _composed_input(agent, text):
+_ROLE_UNSET = object()
+
+
+def _task_role(agent, task):
+    """The role in force for one task, including a team dispatch override."""
+    if task is not None and "_team_role" in task:
+        return task["_team_role"]
+    return active_role(agent)
+
+
+def _composed_input(agent, text, role=_ROLE_UNSET, precomposed=False):
     """The task text as the agent receives it: the role's instructions, then the caller's input.
 
     A ``delivery: adapter`` role travels as its own field instead, so nothing is composed here.
+    A team dispatch composes its participant role itself, so ``precomposed`` leaves the text alone.
     """
-    role = active_role(agent)
-    if role is None or role["delivery"] != "prepend":
+    if role is _ROLE_UNSET:
+        role = active_role(agent)
+    if precomposed or role is None or role["delivery"] != "prepend":
         return text
     header = f"{role['inputHeader']}\n\n" if role.get("inputHeader") else ""
     return f"{role['instructions']}\n\n{header}{text}"
 
 
-def _role_overflow(agent, task_input):
+def _role_overflow(agent, task_input, role=_ROLE_UNSET, precomposed=False):
     """Why a command agent's composed input does not fit on its command line, or None.
 
     The instructions and the caller's input share the last argument, so they share its budget. This
     runs at submission and again at dispatch, where a reload may have made the instructions longer.
     """
-    if agent["type"] != "command" or active_role(agent) is None:
+    if role is _ROLE_UNSET:
+        role = active_role(agent)
+    if agent["type"] != "command" or role is None:
         return None
-    prompt_size = len(_composed_input(agent, "").encode("utf-8"))
-    size = len(_composed_input(agent, task_input).encode("utf-8"))
+    prompt_size = len(_composed_input(agent, "", role, precomposed).encode("utf-8"))
+    size = len(_composed_input(agent, task_input, role, precomposed).encode("utf-8"))
     if size <= MAX_COMMAND_INPUT:
         return None
     return ("role_input_too_large",
-            f"agent {agent['id']} carries role {active_role(agent)['id']} and takes its input on its "
+            f"agent {agent['id']} carries role {role['id']} and takes its input on its "
             f"command line: {prompt_size} bytes of instructions plus this input need {size} bytes, "
             f"over AGENT_RELAY_MAX_COMMAND_INPUT_BYTES ({MAX_COMMAND_INPUT})")
 
 
-def _role_sha(agent):
+def _role_sha(agent, role=_ROLE_UNSET):
     """The first 12 hex characters of the instructions in force, so a caller can tell them apart."""
-    role = active_role(agent)
+    if role is _ROLE_UNSET:
+        role = active_role(agent)
     return hashlib.sha256(role["instructions"].encode("utf-8")).hexdigest()[:12] if role else None
 
 
@@ -1195,7 +1231,9 @@ def _run_command(agent, task):
     env["A2A_TASK_ID"] = task["id"]
     env["A2A_SESSION_ID"] = task["sessionId"]
     try:
-        proc = _spawn(agent, task, [*_agent_argv(agent, task), _composed_input(agent, task["input"])],
+        proc = _spawn(agent, task, [*_agent_argv(agent, task),
+                                    _composed_input(agent, task["input"], _task_role(agent, task),
+                                                    bool(task.get("_team_role_precomposed")))],
                       env, subprocess.DEVNULL)
     except OSError as exc:
         _finish(task, "failed", error=exc.strerror or str(exc))
@@ -1547,9 +1585,9 @@ def _drain():
                 continue
             task["_extra_args"], task["_sandbox"] = extra_args, sandbox
             # The record names what runs: a reload may have replaced the instructions since submission.
-            role = active_role(agent)
+            role = _task_role(agent, task)
             if role is not None:
-                task["role"], task["rolePromptSha256"] = role["id"], _role_sha(agent)
+                task["role"], task["rolePromptSha256"] = role["id"], _role_sha(agent, role)
             ACTIVE += 1
             task["_counted"] = True
             task["_adapter"] = agent["type"]
@@ -1789,13 +1827,15 @@ def _dispatch_plan(agent, task):
     # A task accepted under a role must not run silently without its instructions, and the role's
     # instructions were reloaded with this entry, so they may now be longer than the input was
     # accepted against.
-    if task.get("role") and active_role(agent) is None:
+    role = _task_role(agent, task)
+    if "_team_role" not in task and task.get("role") and role is None:
         return None, False, ("role_removed",
                              f"agent {agent['id']} carried role {task['role']} when this task was "
                              "accepted and no longer does, so it would run without that role's "
                              "instructions: restore the role and reload, or submit the task again")
     if agent["type"] == "command":
-        overflow = _role_overflow(agent, task["input"])
+        overflow = _role_overflow(agent, task["input"], role,
+                                  bool(task.get("_team_role_precomposed")))
         if overflow:
             return None, False, overflow
     if not task.get("readOnly"):
@@ -1872,10 +1912,11 @@ def _agent_listing(tags=None):
             entry["delegateTo"] = agent["delegateTo"]
         if agent.get("options"):
             entry["options"] = {name: list(values) for name, values in agent["options"].items()}
-        role = active_role(agent)
-        if role is not None:
-            entry["role"] = role["id"]
-            entry["roleDescription"] = role["description"]
+        agent_roles = agent.get("roles") or []
+        if agent_roles:
+            entry["roles"] = list(agent_roles)
+            entry["role"] = agent_roles[0]
+            entry["roleDescription"] = agent["_roles"][0]["description"]
         if _read_only_refusal(agent) is None:
             entry["readOnly"] = "supported"
             entry["readOnlySandboxed"] = bool(agent["readOnly"].get("sandbox"))
@@ -2190,11 +2231,44 @@ def _communication_for(agent_id):
     return agent.get("communication", "poll") if agent is not None else None
 
 
+def _team_role_for(agent_id, role_id, allow_unresolved=True):
+    """Resolve a team participant's role from the agent and the top-level registry map.
+
+    Returns ``{"role": role or None, "unresolved": bool}`` or ``{"error": (code, message)}``.
+    A role an agent does not declare is refused; a role missing from a registry that defines
+    none is an explicit legacy fallback rather than an invented instruction set.
+    """
+    agent = AGENTS.get(agent_id)
+    if agent is None:
+        return {"error": ("agent_not_configured",
+                          "Assignment participant has no configured agent")}
+    if not isinstance(role_id, str) or not role_id.strip():
+        return {"error": ("invalid_role", "Participant role must be a nonempty string")}
+    declared = agent.get("roles") or []
+    if declared and role_id not in declared:
+        return {"error": ("role_not_supported",
+                          f"Participant role {role_id} is not one agent {agent_id} declares "
+                          f"({', '.join(declared)})")}
+    role = REGISTRY_ROLES.get(role_id)
+    if role is None:
+        if allow_unresolved:
+            return {"role": None, "unresolved": True}
+        return {"error": ("unknown_role",
+                          f"The registry defines no role {role_id} "
+                          f"({', '.join(sorted(REGISTRY_ROLES)) or 'none'})")}
+    if role["delivery"] == "adapter" and agent["type"] == "command":
+        return {"error": ("role_delivery_unsupported",
+                          f"Role {role_id} uses adapter delivery, and command agent {agent_id} "
+                          "receives its input on the command line")}
+    return {"role": role, "unresolved": False}
+
+
 def _team_executor(store):
     global TEAM_EXECUTOR
     if TEAM_EXECUTOR is None or TEAM_EXECUTOR.store is not store:
         TEAM_EXECUTOR = TeamExecutor(store, _team_create_child, lookup_task,
-                                     communication_for=_communication_for)
+                                     communication_for=_communication_for,
+                                     role_for=_team_role_for)
     return TEAM_EXECUTOR
 
 
@@ -2219,7 +2293,8 @@ def _team_waker(store):
     global TEAM_WAKER
     if TEAM_WAKER is None or TEAM_WAKER.store is not store:
         TEAM_WAKER = TeamWake(store, lambda run_id, assignment_id, request_id, provenance:
-                              _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance))
+                              _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance),
+                              communication_for=_communication_for)
     return TEAM_WAKER
 
 
@@ -2235,12 +2310,15 @@ def _wake_team(store, run_id, participant_id=None):
 def _team_create_child(request):
     """Submit using the per-call participant capability and optional owned worktree."""
     task_request = dict(request)
+    role = task_request.pop("_team_role", _ROLE_UNSET)
+    precomposed = bool(task_request.pop("_team_role_precomposed", False))
     if getattr(TEAM_DISPATCH_CONTEXT, "read_only", False):
         task_request["readOnly"] = True
     return _create_task(task_request, _internal=True,
                         _team_token=TEAM_DISPATCH_CONTEXT.token,
                         _team_cwd=TEAM_DISPATCH_CONTEXT.cwd,
-                        _team_participant=TEAM_DISPATCH_CONTEXT.participant_id)
+                        _team_participant=TEAM_DISPATCH_CONTEXT.participant_id,
+                        _team_role=role, _team_precomposed=precomposed)
 
 
 def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance=None):
@@ -2350,6 +2428,16 @@ def _team_reconcile_loop():
 
 def _team_view(store, run_id, principal, owner):
     view = store.main_view(run_id)
+    for participant in view.get("participants", []):
+        if participant.get("role") == "lead":
+            continue
+        agent = AGENTS.get(participant.get("agentId"))
+        if agent is None:
+            continue
+        participant["communication"] = agent.get("communication", "poll")
+        participant["roles"] = list(agent.get("roles") or [])
+        resolution = _team_role_for(participant["agentId"], participant.get("role"))
+        participant["roleUnresolved"] = bool(resolution.get("unresolved"))
     inbox = view.pop("inbox", {})
     if owner:
         view["inbox"] = inbox
@@ -2371,12 +2459,14 @@ def _team_view(store, run_id, principal, owner):
     return view
 
 
-def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _team_participant=None):
+def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _team_participant=None,
+                 _team_role=_ROLE_UNSET, _team_precomposed=False):
     """Validate one task request and enqueue it. Returns ``(status, body)``.
 
     Called by ``POST /v1/tasks``, so every task request is validated in one place.
     The ``_internal`` path is accepted only from the workflow engine (see
-    ``_internal_create_task``); nothing a caller sends reaches it.
+    ``_internal_create_task``); nothing a caller sends reaches it. A team dispatch may override
+    the agent's default role with the participant's registry role.
     """
     if not isinstance(request, dict):
         return 400, {"error": "invalid_request"}
@@ -2387,6 +2477,8 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
     agent = AGENTS.get(request.get("agentId"))
     if agent is None:
         return 404, {"error": "unknown_agent"}
+    role = active_role(agent) if _team_role is _ROLE_UNSET else _team_role
+    precomposed = bool(_team_precomposed)
     input_text = request.get("input")
     if not _valid(input_text, MAX_BODY):
         return 400, {"error": "input_required"}
@@ -2443,7 +2535,7 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
     no_cwd = _cwd_required(agent, task_cwd) if read_only else None
     if no_cwd:
         return 400, {"error": "cwd_required", "message": no_cwd}
-    bad_input = _input_refusal(agent, _composed_input(agent, input_text)) if read_only else None
+    bad_input = _input_refusal(agent, _composed_input(agent, input_text, role, precomposed)) if read_only else None
     if bad_input:
         return 400, {"error": "invalid_input", "message": bad_input}
     if agent["type"] == "command" and len(input_text.encode("utf-8")) > MAX_COMMAND_INPUT:
@@ -2451,7 +2543,7 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
     # A role's instructions share the command line with the caller's input, so a registry that
     # declares a long one can make an otherwise acceptable input too large. Refuse it here, so the
     # caller sees why instead of a task that dies at spawn.
-    overflow = _role_overflow(agent, input_text)
+    overflow = _role_overflow(agent, input_text, role, precomposed)
     if overflow:
         return 413, {"error": overflow[0], "message": overflow[1]}
     if timeout_ms is not None:
@@ -2527,12 +2619,14 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
             task["_team_token"] = _team_token
             task["_team_id"] = request.get("sessionId")
             task["_team_participant_id"] = _team_participant
-        role = active_role(agent)
+        if _team_role is not _ROLE_UNSET:
+            task["_team_role"] = role
+            task["_team_role_precomposed"] = precomposed
         if role is not None:
             # The prompt text itself is never stored on the task: inputChars and the digest tell a
             # caller which instructions are in force without echoing them into every poll.
             task["role"] = role["id"]
-            task["rolePromptSha256"] = _role_sha(agent)
+            task["rolePromptSha256"] = _role_sha(agent, role)
         if request_key:
             task["requestId"] = request_id
             task["_request_key"] = request_key
@@ -2877,8 +2971,17 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(400, {"error": "duplicate_participant", "participantId": participant_id})
                 seen.add(participant_id)
                 agent = AGENTS[agent_id]
+                agent_roles = agent.get("roles") or []
+                role = item.get("role", agent_roles[0] if agent_roles else "worker")
+                if not isinstance(role, str) or not role.strip() or role == "lead":
+                    return self._json(400, {"error": "invalid_role"})
+                resolution = _team_role_for(agent_id, role,
+                                            allow_unresolved=not REGISTRY_ROLES)
+                if resolution.get("error"):
+                    code, message = resolution["error"]
+                    return self._json(400, {"error": code, "message": message})
                 normalized.append({"id": participant_id, "agentId": agent_id,
-                                   "role": item.get("role", "worker"),
+                                   "role": role,
                                    "harness": agent.get("type"), "model": agent.get("model")})
             try:
                 run = store.create_run(body["objective"], "lead", normalized, body.get("limits"))
@@ -3353,7 +3456,7 @@ def _reload_signal(_signum, _frame):
 
 
 def main():
-    global AGENTS, REGISTRY_PATH, REVISION, TOKEN
+    global AGENTS, REGISTRY_ROLES, REGISTRY_PATH, REVISION, TOKEN
     if not is_loopback(HOST) and not ALLOW_NON_LOOPBACK:
         _log(f"error: refusing to listen on non-loopback address {HOST}: the relay has no TLS and "
              "is a single-user local service. Put it behind an authenticated HTTPS proxy and set "
@@ -3361,7 +3464,7 @@ def main():
         return 1
     path = config_path()
     try:
-        AGENTS = load_registry(str(path))
+        AGENTS, REGISTRY_ROLES = load_registry(str(path), with_roles=True)
         REGISTRY_PATH = str(path)
     except (OSError, ValueError) as exc:
         _log(f"Configuration error: {exc}", err=True)

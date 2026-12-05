@@ -13,6 +13,7 @@ EXPECTED_REJECTIONS = frozenset({
     "assignment_active", "phase_gate", "spec_not_approved", "concurrency_limit",
     "agent_not_configured", "run_closed", "time_limit", "dependency_not_ready",
     "worktree_provenance_missing", "source_repo_not_allowed", "communication_none",
+    "role_not_supported", "unknown_role", "role_delivery_unsupported",
 })
 
 
@@ -24,9 +25,10 @@ class TeamWake:
     contains credentials and is recovered from the TeamStore after restart.
     """
 
-    def __init__(self, store, dispatch):
+    def __init__(self, store, dispatch, communication_for=None):
         self.store = store
         self.dispatch = dispatch
+        self.communication_for = communication_for or (lambda _agent_id: "poll")
 
     def wake(self, run_id, participant_id=None):
         run = self.store.get_run(run_id)
@@ -37,7 +39,8 @@ class TeamWake:
         if maximum is not None and time.time() - started >= maximum:
             return [self._skipped("time_limit")]
         assignments = {a["participant_id"]: a for a in run.get("assignments", [])}
-        participants = {p["id"] for p in run.get("participants", []) if p["role"] != "lead"}
+        participant_rows = {p["id"]: p for p in run.get("participants", []) if p["role"] != "lead"}
+        participants = set(participant_rows)
         if participant_id is not None:
             participants &= {participant_id}
         results = []
@@ -54,9 +57,19 @@ class TeamWake:
             if provenance is None:
                 continue
             inbox = self.store.list_inbox(run_id, recipient, unread_only=True)
-            for event in inbox:
-                if event["kind"] not in DISCUSSION_KINDS or event["seq"] <= provenance["after_seq"]:
-                    continue
+            new_events = [event for event in inbox
+                          if event["kind"] in DISCUSSION_KINDS
+                          and event["seq"] > provenance["after_seq"]]
+            if not new_events:
+                continue
+            if self.communication_for(participant_rows[recipient].get("agentId")) == "none":
+                event = new_events[0]
+                self.store.record_wake_blocked(run_id, recipient, assignment["id"],
+                                               event["id"], "communication_none")
+                results.append(self._result(event, assignment, "skipped",
+                                            "communication_none", None))
+                continue
+            for event in new_events:
                 request_id = self._request_id(run_id, assignment["id"], revision, event["id"])
                 existing = by_request.get(request_id)
                 if existing:
