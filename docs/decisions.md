@@ -318,3 +318,11 @@ overrides; migration fills missing defaults in old runs. Consequence: autonomous
 peer exchanges are bounded even when a caller supplies no limits, and restart or
 concurrent delivery cannot silently start duplicate editors. Conclusions marked
 as needing the lead enter the lead inbox without autonomously waking its harness.
+
+## A prefilled feedback link must fit GitHub's 8192-character URL limit
+
+The first entry here derived the field caps' consequence from the encoder alone ("under 26 kB, which browsers and GitHub carry") without checking GitHub. GitHub answers `414` once a prefilled URL reaches 8192 characters — measured against the `issues/new` endpoint at the published maxima, and confirmed independently with 8191 passing and 8192 failing — while the previous maximum encoded to 24,427 characters, so the largest accepted draft produced a link that could not open and the tool gave no warning. The ceiling is now a fixed `MAX_FORM_URL = 8000` and the narrative field cap is 300 (the version stays 80): the largest accepted draft encodes to 7627 characters, so the field caps remain the only length bound, every accepted draft opens, and `LIMIT`/`VERSION_LIMIT` cannot grow without the guard test failing. This supersedes the "under 26 kB, which browsers and GitHub carry" clause of "Feedback drafts have one length bound: the published field caps".
+
+## A Bearer value is refused by shape, not by length alone
+
+Narrowing the Bearer pattern to 16+ token characters stopped a prose mention ("Bearer auth") being refused, but it also let short or punctuation-bearing credentials ("Authorization: Bearer abc123", a 12-character custom token) through into a public issue draft. A Bearer value is now refused when it is at least 16 token characters or when its token-shaped run contains a digit or symbol; a short all-letter value cannot be told apart from the surrounding sentence and is not caught. The relay's own `token_urlsafe(32)` is caught by both rules. Consequence: the DESIGN.md promise is narrower than "any credential-shaped prose is rejected", and a documented limitation accompanies the threshold rather than a general promise.

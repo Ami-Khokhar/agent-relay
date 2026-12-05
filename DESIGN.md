@@ -95,11 +95,14 @@ the public draft and submits in their own GitHub session. Inputs are bounded and
 allowlisted category, operation, OS family, version, concrete blocked action, and workaround
 actually used. Version accepts bounded SemVer, a 7-40 character hexadecimal revision, or `unknown`;
 all free text rejects credential-shaped values and control/bidirectional characters. Missing either
-evidence field yields no draft. Each narrative field is capped at 1000 characters and the version
+evidence field yields no draft. Each narrative field is capped at 300 characters and the version
 at 80, and `urlencode` writes each UTF-8 byte as `%XX`, so one code point costs at most 12 URL
-characters: the largest accepted draft — every field at its limit, every code point astral — yields
-a prefilled link under 26 kB, which browsers and GitHub carry. Those field caps are the only length
-bound, so no draft that satisfies them can be refused as too long. The drafting module has no
+characters: the largest accepted draft — every field at its limit, every code point astral —
+encodes to 7627 characters, under the 8000-character ceiling the module records and well under the
+8192 at which GitHub answers 414. Those field caps are the only length bound, so no draft that
+satisfies them is refused as too long and every link opens. A Bearer value is refused when it is at
+least 16 characters or when its token-shaped run contains a digit or symbol; a short all-letter
+token is indistinguishable from the surrounding prose and is not caught. The drafting module has no
 command-line entry point: README, this document and the skill name the MCP `prepare_feedback` tool
 as the interface, and the CLI that briefly existed was retired rather than documented twice.
 Prompts, outputs, paths, environment values, and task IDs are not accepted as fields. Known

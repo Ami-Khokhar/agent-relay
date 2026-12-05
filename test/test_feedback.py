@@ -76,6 +76,12 @@ class FeedbackTests(unittest.TestCase):
             prepare_feedback("incorrect_behavior", "mcp", "Linux", "0.3.0",
                              "the client sends Bearer " + "A" * 16 + " and the relay rejects it",
                              "Used the HTTP API")
+        # Short values that carry a digit or symbol are still refused rather than read as prose.
+        for value in ("Bearer abc123", "Bearer abc-def"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "credential-like"):
+                prepare_feedback("incorrect_behavior", "mcp", "Linux", "0.3.0",
+                                 "the client sends " + value + " and the relay rejects it",
+                                 "Used the HTTP API")
 
     def test_mcp_rejects_credentials_without_returning_a_draft(self):
         handle = mcp_server.create_http_handler("http://127.0.0.1:1", timeout=1)
@@ -109,35 +115,35 @@ class FeedbackTests(unittest.TestCase):
         draft = prepare_feedback("other", "other", "Other", "0.3.0", "a" * feedback.LIMIT,
                                  "b" * feedback.LIMIT)
         self.assertIn("formUrl", draft)
-        with self.assertRaisesRegex(ValueError, "1000 characters"):
+        with self.assertRaisesRegex(ValueError, f"{feedback.LIMIT} characters"):
             prepare_feedback("other", "other", "Other", "0.3.0", "a" * (feedback.LIMIT + 1), "b")
-        with self.assertRaisesRegex(ValueError, "1000 characters"):
+        with self.assertRaisesRegex(ValueError, f"{feedback.LIMIT} characters"):
             prepare_feedback("other", "other", "Other", "0.3.0", "a", "b" * (feedback.LIMIT + 1))
 
     def test_max_length_non_ascii_fields_are_usable_and_one_character_more_is_refused(self):
         # A published maximum must not be refused because its text cost more URL characters:
-        # 1000 CJK code points encode to 9 URL characters each and 1000 astral emoji to 12.
+        # LIMIT CJK code points encode to 9 URL characters each and LIMIT astral emoji to 12.
         for name, text in (("cjk", "\u6f22"), ("emoji", "\U0001F600")):
             with self.subTest(field=name):
                 draft = prepare_feedback("other", "other", "Other", "0.3.0",
                                          text * feedback.LIMIT, text * feedback.LIMIT)
                 self.assertIn("formUrl", draft)
                 self.assertIn(text * feedback.LIMIT, draft["body"])
-                with self.assertRaisesRegex(ValueError, "1000 characters"):
+                with self.assertRaisesRegex(ValueError, f"{feedback.LIMIT} characters"):
                     prepare_feedback("other", "other", "Other", "0.3.0",
                                      text * (feedback.LIMIT + 1), text * feedback.LIMIT)
 
-    def test_published_limits_bound_the_prefilled_url(self):
-        # Each code point costs at most 12 URL characters ("%XX" per UTF-8 byte, four bytes for
-        # an astral code point), so the field limits bound the link: 12 * (2 * LIMIT +
-        # VERSION_LIMIT) plus the fixed template, repository and title overhead (about 1 kB).
-        # Keep this derivation in step with the limits instead of capping the URL, which is what
-        # made the two bounds contradict each other.
-        ceiling = 12 * (2 * feedback.LIMIT + feedback.VERSION_LIMIT) + 1024
+    def test_the_largest_accepted_draft_fits_the_documented_url_ceiling(self):
+        # GitHub answers 414 once a prefilled URL reaches 8192 characters, so the field caps
+        # are derived from a fixed ceiling: the worst accepted draft (both narrative fields
+        # and the version at their limits, every code point astral) encodes to 7627.
+        # Raising LIMIT or VERSION_LIMIT past that derivation fails here; a ceiling computed
+        # from the constants under test would move with them and could never fail.
+        self.assertEqual(feedback.MAX_FORM_URL, 8000)
         astral = "\U0001F600" * feedback.LIMIT
         version = "v0.0.0-" + "a" * 71 + "+b"
         draft = prepare_feedback("other", "other", "Other", version, astral, astral)
-        self.assertLessEqual(len(draft["formUrl"]), ceiling)
+        self.assertLessEqual(len(draft["formUrl"]), 8000)
 
     def test_version_limit_is_reachable(self):
         at_limit = "v0.0.0-" + "a" * 71 + "+b"
