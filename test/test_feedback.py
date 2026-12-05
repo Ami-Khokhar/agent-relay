@@ -134,16 +134,16 @@ class FeedbackTests(unittest.TestCase):
                                      text * (feedback.LIMIT + 1), text * feedback.LIMIT)
 
     def test_the_largest_accepted_draft_fits_the_documented_url_ceiling(self):
-        # GitHub answers 414 once a prefilled URL reaches 8192 characters, so the field caps
-        # are derived from a fixed ceiling: the worst accepted draft (both narrative fields
-        # and the version at their limits, every code point astral) encodes to 7627.
-        # Raising LIMIT or VERSION_LIMIT past that derivation fails here; a ceiling computed
-        # from the constants under test would move with them and could never fail.
-        self.assertEqual(feedback.MAX_FORM_URL, 8000)
+        # GitHub's prefilled issues/new page stopped answering 200 between 6828 and 6838
+        # characters, so the field caps are derived from a fixed 6800 ceiling. The worst
+        # accepted draft (both narrative fields and the version at their limits, every code
+        # point astral) encodes to 6667. Raising LIMIT or VERSION_LIMIT past that derivation
+        # fails here; a ceiling computed from the constants under test could never fail.
+        self.assertEqual(feedback.MAX_FORM_URL, 6800)
         astral = "\U0001F600" * feedback.LIMIT
         version = "v0.0.0-" + "a" * 71 + "+b"
         draft = prepare_feedback("other", "other", "Other", version, astral, astral)
-        self.assertLessEqual(len(draft["formUrl"]), 8000)
+        self.assertLessEqual(len(draft["formUrl"]), 6800)
 
     def test_version_limit_is_reachable(self):
         at_limit = "v0.0.0-" + "a" * 71 + "+b"
