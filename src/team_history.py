@@ -154,8 +154,13 @@ def export_run_history(store, run_id, history_repo, git_path):
         committed = set()
         if head.returncode == 0:
             committed = set(_git(git_path, repo, "ls-tree", "-r", "--name-only", "HEAD", "--", prefix).splitlines())
-        obsolete = sorted(committed - set(paths))
-        allowed = set(paths) | set(obsolete)
+        # `git rm` only removes index entries. A retry after a failed commit may
+        # already have the deletion staged, so separate "still in the index"
+        # (remove now) from "already staged for deletion" (leave it staged).
+        indexed = set(_git(git_path, repo, "ls-files", "--", prefix).splitlines())
+        obsolete = sorted(committed - indexed - set(paths))
+        remove = sorted((committed & indexed) - set(paths))
+        allowed = set(paths) | set(obsolete) | set(remove)
         try:
             staged = team_git.run(git_path, repo, "diff", "--cached", "--name-only", "-z",
                                   timeout=_GIT_TIMEOUT)
@@ -167,8 +172,8 @@ def export_run_history(store, run_id, history_repo, git_path):
             raise TeamHistoryError("history repository has staged files outside this export: {}".format(", ".join(unexpected)))
         if paths:
             _git(git_path, repo, "add", "--", *paths)
-        if obsolete:
-            _git(git_path, repo, "rm", "--quiet", "--", *obsolete)
+        if remove:
+            _git(git_path, repo, "rm", "--quiet", "--", *remove)
         try:
             diff = team_git.run(git_path, repo, "diff", "--cached", "--quiet",
                                 timeout=_GIT_TIMEOUT, allow=(0, 1))
