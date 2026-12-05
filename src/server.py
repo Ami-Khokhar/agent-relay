@@ -2233,10 +2233,22 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
     agent = AGENTS.get(participant.get("agentId"))
     if agent is None:
         raise TeamExecutionError(409, "agent_not_configured", "Assignment participant has no configured agent")
+    executor = _team_executor(store)
+    # Admission comes before provisioning: a refused dispatch must not add a
+    # branch or worktree the user never asked for.
+    existing = executor.admit(run_id, assignment_id, request_id)
     cwd = None
     branch = None
     source, base = None, None
-    if provenance:
+    if existing is not None:
+        # A retry reuses the recorded context; it must not be rewritten as
+        # "no worktree" just because provisioning was skipped.
+        recorded = prior_provenance or provenance
+        if recorded:
+            source, base = recorded.get("source_repo"), recorded.get("base_commit")
+            if prior_provenance is not None:
+                branch, cwd = prior_provenance.get("branch"), prior_provenance.get("worktree")
+    if existing is None and provenance:
         source, base = provenance.get("source_repo"), provenance.get("base_commit")
         if source and base:
             roots = [os.path.realpath(root) for root in (agent.get("allowedRoots") or []) if isinstance(root, str)]
@@ -2250,7 +2262,7 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
             except WorktreeError as exc:
                 raise TeamExecutionError(400, "worktree_failed", str(exc)) from exc
             cwd, branch = worktree["cwd"], worktree["branch"]
-    if assignment.get("purpose") in ("prototype", "implementation") and cwd is None:
+    if existing is None and assignment.get("purpose") in ("prototype", "implementation") and cwd is None:
         raise TeamExecutionError(409, "worktree_provenance_missing", "Editing assignment has no recorded worktree context")
     token = secrets.token_urlsafe(32)
     _remember_team_token(token, run_id, participant["id"])
@@ -2259,7 +2271,7 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
     TEAM_DISPATCH_CONTEXT.participant_id = participant["id"]
     TEAM_DISPATCH_CONTEXT.read_only = assignment.get("purpose") in ("research", "review")
     try:
-        attempt = _team_executor(store).dispatch(run_id, assignment_id, request_id)
+        attempt = executor.dispatch(run_id, assignment_id, request_id)
     except Exception:
         _forget_team_token(token)
         raise
