@@ -88,6 +88,19 @@ class RolesTests(unittest.TestCase):
         self.assertEqual(relay.request("GET", "/healthz")[1]["limits"]["maxRolePromptBytes"],
                          server.MAX_ROLE_PROMPT)
 
+    def test_the_listing_shows_the_communication_capability_and_its_default(self):
+        relay = self.start([
+            fake(),
+            fake(id="pushy", communication="push"),
+            fake(id="silent", communication="none"),
+        ])
+        _, payload = relay.request("GET", "/v1/agents")
+        by_id = {entry["id"]: entry for entry in payload["agents"]}
+        self.assertEqual(by_id["fake"]["communication"], "poll")
+        self.assertEqual(by_id["pushy"]["communication"], "push")
+        self.assertEqual(by_id["silent"]["communication"], "none")
+        self.assertNotIn(REVIEWER, json.dumps(payload))
+
     def test_the_command_line_budget_counts_the_instructions(self):
         relay = self.start([fake(role="reviewer")],
                            {"reviewer": {"description": "d", "prompt": "r" * 200}},
@@ -197,6 +210,26 @@ class RoleRegistryTests(unittest.TestCase):
 
     def test_a_registry_without_roles_still_loads(self):
         self.assertIsNone(self.load({"agents": [fake()]})["fake"]["_role"])
+
+    def test_communication_defaults_to_poll_and_accepts_the_declared_values(self):
+        agents = self.load({"agents": [
+            fake(),
+            fake(id="pushy", communication="push"),
+            fake(id="silent", communication="none"),
+        ]})
+        self.assertEqual(agents["fake"]["communication"], "poll")
+        self.assertEqual(agents["pushy"]["communication"], "push")
+        self.assertEqual(agents["silent"]["communication"], "none")
+
+    def test_invalid_communication_is_rejected_at_load_and_names_the_agent(self):
+        for value in ("mcp", "", 1, None, ["poll"]):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError) as caught:
+                    self.load({"agents": [fake(id="broken", communication=value)]})
+                message = str(caught.exception)
+                self.assertIn("Invalid communication", message)
+                self.assertIn("broken", message)
+                self.assertIn("push, poll, none", message)
 
     def test_every_role_problem_is_a_registry_error_that_names_the_role(self):
         def one(**spec):

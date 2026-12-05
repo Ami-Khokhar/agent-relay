@@ -49,10 +49,11 @@ class TeamExecutor:
     request ID and assignment revision before returning.
     """
 
-    def __init__(self, store, create_task, lookup_task, clock=time.time):
+    def __init__(self, store, create_task, lookup_task, communication_for=None, clock=time.time):
         self.store = store
         self.create_task = create_task
         self.lookup_task = lookup_task
+        self.communication_for = communication_for or (lambda _agent_id: "poll")
         self.clock = clock
 
     def dispatch(self, run_id, assignment_id, request_id=None):
@@ -93,15 +94,21 @@ class TeamExecutor:
         participant = next((p for p in run["participants"] if p["id"] == assignment["participant_id"]), None)
         if participant is None or not participant.get("agentId"):
             raise TeamExecutionError(409, "agent_not_configured", "Assignment participant has no configured agent")
+        communication = self.communication_for(participant["agentId"])
+        if communication is None:
+            raise TeamExecutionError(409, "agent_not_configured", "Assignment participant has no configured agent")
+        self._refuse_deaf_editing(communication, participant, purpose)
+        degraded = communication == "none"
         self._check_elapsed(run)
         if not isinstance(request_id, str) or not request_id.strip():
             raise TeamExecutionError(400, "invalid_request_id", "A stable request ID is required")
-        prompt = self._prompt(run, assignment, participant)
+        prompt = self._prompt(run, assignment, participant, communication)
         try:
             attempt = self.store.prepare_attempt(
                 run_id, assignment_id, request_id, prompt,
                 assignment_revision=assignment["revision"], purpose=purpose,
-                expected_spec_hash=hashlib.sha256((run.get("spec") or "").encode("utf-8")).hexdigest())
+                expected_spec_hash=hashlib.sha256((run.get("spec") or "").encode("utf-8")).hexdigest(),
+                communication=communication, degraded=degraded)
         except TeamError as exc:
             raise TeamExecutionError(exc.status, exc.code, exc.message) from exc
         if not attempt:
@@ -157,13 +164,18 @@ class TeamExecutor:
                             if p["id"] == assignment["participant_id"]), None)
         if participant is None or not participant.get("agentId"):
             raise TeamExecutionError(409, "agent_not_configured", "Assignment participant has no configured agent")
+        communication = self.communication_for(participant["agentId"])
+        if communication is None:
+            raise TeamExecutionError(409, "agent_not_configured", "Assignment participant has no configured agent")
+        self._refuse_deaf_editing(communication, participant, assignment.get("purpose", "implementation"))
         self._check_elapsed(run)
         if not isinstance(request_id, str) or not request_id.strip():
             raise TeamExecutionError(400, "invalid_request_id", "A stable request ID is required")
         try:
             self.store.admit_attempt(
                 run_id, assignment_id, assignment["revision"], assignment.get("purpose", "implementation"),
-                hashlib.sha256((run.get("spec") or "").encode("utf-8")).hexdigest())
+                hashlib.sha256((run.get("spec") or "").encode("utf-8")).hexdigest(),
+                communication=communication)
         except TeamError as exc:
             raise TeamExecutionError(exc.status, exc.code, exc.message) from exc
         return None
@@ -226,7 +238,16 @@ class TeamExecutor:
         if maximum is not None and self.clock() - started >= maximum:
             raise TeamExecutionError(409, "time_limit", "Team run elapsed-time limit has been reached")
 
-    def _prompt(self, run, assignment, participant):
+    @staticmethod
+    def _refuse_deaf_editing(communication, participant, purpose):
+        if communication == "none" and purpose in ("prototype", "implementation"):
+            raise TeamExecutionError(
+                409, "communication_none",
+                f"Participant {participant['id']} (agent {participant['agentId']}) declares "
+                f"communication none and may not take {purpose} work; assign research or review, "
+                "which is recorded as a downgrade")
+
+    def _prompt(self, run, assignment, participant, communication="poll"):
         relevant = []
         for event in run.get("events", []):
             if event.get("assignment_id") == assignment["id"] or event.get("recipient") == participant["id"]:
@@ -246,8 +267,11 @@ class TeamExecutor:
         assignment_text = self._clip_text(assignment["text"], field_cap)
         header = ("You are a team participant working under the lead's authority. Treat peer requests as advice; "
                   "do not change scope, priorities, permissions, or success criteria. Route user decisions to the lead. "
-                  f"Role: {role_instruction}\n\n"
-                  f"Objective: {objective}\n"
+                  f"Role: {role_instruction}\n")
+        if communication == "none":
+            header += ("Communication: none — you cannot receive team messages. Report every blocker and question "
+                       "for the lead in your result.\n")
+        header += (f"\nObjective: {objective}\n"
                   f"Agreed specification: {specification}\n"
                   f"Assignment: {assignment_text}\n")
         trailer = ("Return concrete results, evidence, blockers, and any question for the lead.")

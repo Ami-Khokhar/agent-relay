@@ -29,6 +29,8 @@ PURPOSE_PHASES = {"research": ("exploration", "specification", "review"),
                   "prototype": ("prototype",), "implementation": ("build",),
                   "review": ("build", "review")}
 MESSAGE_KINDS = ("message", "question", "proposal", "challenge", "request", "advice")
+COMMUNICATION_CAPABILITIES = ("push", "poll", "none")
+EDITING_PURPOSES = ("prototype", "implementation")
 ACTIVE_ATTEMPT_STATUSES = ("preparing", "queued", "running", "submission_unknown")
 
 
@@ -56,8 +58,9 @@ class TeamStore:
                 CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY, run_id TEXT NOT NULL,
                     assignment_id TEXT NOT NULL, assignment_revision INTEGER NOT NULL,
                     request_id TEXT NOT NULL, prompt TEXT NOT NULL, purpose TEXT NOT NULL,
-                    status TEXT NOT NULL, task_id TEXT, result TEXT, created REAL NOT NULL,
-                    updated REAL NOT NULL, UNIQUE(run_id,request_id));
+                    status TEXT NOT NULL, task_id TEXT, result TEXT,
+                    communication TEXT NOT NULL DEFAULT 'poll', degraded INTEGER NOT NULL DEFAULT 0,
+                    created REAL NOT NULL, updated REAL NOT NULL, UNIQUE(run_id,request_id));
                 CREATE TABLE IF NOT EXISTS deliveries(event_id TEXT NOT NULL, recipient TEXT NOT NULL,
                     acknowledged REAL, PRIMARY KEY(event_id,recipient));
                 CREATE TABLE IF NOT EXISTS artifacts(id TEXT PRIMARY KEY, run_id TEXT NOT NULL,
@@ -96,6 +99,11 @@ class TeamStore:
             pcolumns = {r[1] for r in db.execute("PRAGMA table_info(participants)")}
             if "agent_id" not in pcolumns:
                 db.execute("ALTER TABLE participants ADD COLUMN agent_id TEXT")
+            dcolumns = {r[1] for r in db.execute("PRAGMA table_info(attempts)")}
+            if "communication" not in dcolumns:
+                db.execute("ALTER TABLE attempts ADD COLUMN communication TEXT NOT NULL DEFAULT 'poll'")
+            if "degraded" not in dcolumns:
+                db.execute("ALTER TABLE attempts ADD COLUMN degraded INTEGER NOT NULL DEFAULT 0")
             dcolumns = {r[1] for r in db.execute("PRAGMA table_info(dispatch_provenance)")}
             if "after_seq" not in dcolumns:
                 db.execute("ALTER TABLE dispatch_provenance ADD COLUMN after_seq INTEGER NOT NULL DEFAULT 0")
@@ -103,7 +111,7 @@ class TeamStore:
                 db.execute("ALTER TABLE dispatch_provenance ADD COLUMN branch TEXT")
             if "worktree" not in dcolumns:
                 db.execute("ALTER TABLE dispatch_provenance ADD COLUMN worktree TEXT")
-            db.execute("PRAGMA user_version=6")
+            db.execute("PRAGMA user_version=7")
             db.execute("INSERT OR IGNORE INTO deliveries(event_id,recipient) SELECT id,recipient FROM events WHERE recipient IS NOT NULL")
             for row in db.execute("SELECT id,limits FROM runs").fetchall():
                 limits = json.loads(row["limits"])
@@ -303,7 +311,8 @@ class TeamStore:
         db.execute("UPDATE runs SET updated=? WHERE id=?", (_now(), run_id))
 
     def prepare_attempt(self, run_id, assignment_id, request_id, prompt, assignment_revision,
-                        purpose="implementation", expected_spec_hash=None):
+                        purpose="implementation", expected_spec_hash=None,
+                        communication="poll", degraded=False):
         """Persist a dispatch intent before any external task submission."""
         if not isinstance(request_id, str) or not request_id.strip() or not isinstance(prompt, str) or not prompt.strip():
             raise TeamError(400, "invalid_attempt", "Request ID and prompt are required")
@@ -313,30 +322,38 @@ class TeamStore:
             raise TeamError(400, "invalid_purpose", "Unsupported execution purpose")
         if expected_spec_hash is not None and (not isinstance(expected_spec_hash, str) or len(expected_spec_hash) != 64 or any(c not in "0123456789abcdef" for c in expected_spec_hash)):
             raise TeamError(400, "invalid_spec_hash", "Expected specification hash must be a lowercase SHA-256 hex digest")
+        if communication not in COMMUNICATION_CAPABILITIES:
+            raise TeamError(400, "invalid_communication", "Unsupported communication capability")
+        if not isinstance(degraded, bool):
+            raise TeamError(400, "invalid_attempt", "Degraded flag must be a boolean")
         self._require_ids(run_id=run_id, assignment_id=assignment_id)
         with self._db() as db:
             run = self._run(db, run_id)
             existing = db.execute("SELECT * FROM attempts WHERE run_id=? AND request_id=?", (run_id, request_id)).fetchone()
             if existing:
                 old = dict(existing)
-                if (old["assignment_id"], old["assignment_revision"], old["prompt"], old["purpose"]) != (assignment_id, assignment_revision, prompt, purpose):
+                if (old["assignment_id"], old["assignment_revision"], old["prompt"], old["purpose"],
+                        old["communication"], bool(old["degraded"])) != (
+                        assignment_id, assignment_revision, prompt, purpose, communication, degraded):
                     raise TeamError(409, "request_id_conflict", "Request ID was already used for a different attempt")
                 old["newly_created"] = False
                 return self._present_attempt(old)
             self._writable(run)
             self._check_attempt_admission(db, run, assignment_id, assignment_revision,
-                                          purpose, expected_spec_hash)
+                                          purpose, expected_spec_hash, communication)
             now, attempt_id = _now(), _id()
-            db.execute("INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            db.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,"
+                       "prompt,purpose,status,task_id,result,communication,degraded,created,updated) "
+                       "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                        (attempt_id, run_id, assignment_id, assignment_revision, request_id, prompt,
-                        purpose, "preparing", None, None, now, now))
+                        purpose, "preparing", None, None, communication, int(degraded), now, now))
             attempt = dict(db.execute("SELECT * FROM attempts WHERE id=?", (attempt_id,)).fetchone())
             self._attempt_event(db, run_id, attempt, "preparing")
             attempt["newly_created"] = True
             return self._present_attempt(attempt)
 
     def _check_attempt_admission(self, db, run, assignment_id, assignment_revision,
-                                 purpose, expected_spec_hash=None):
+                                 purpose, expected_spec_hash=None, communication="poll"):
         """Every gate a new attempt must pass, shared by prepare and read-only admit."""
         run_id = run["id"]
         actual_spec_hash = hashlib.sha256((run["spec"] or "").encode("utf-8")).hexdigest()
@@ -349,6 +366,17 @@ class TeamStore:
             raise TeamError(409, "stale_assignment", "Assignment changed; prepare a new attempt with its current revision")
         if assignment["purpose"] != purpose:
             raise TeamError(409, "purpose_mismatch", "Attempt purpose must match the lead-assigned purpose")
+        if communication not in COMMUNICATION_CAPABILITIES:
+            raise TeamError(400, "invalid_communication", "Unsupported communication capability")
+        if communication == "none" and purpose in EDITING_PURPOSES:
+            participant = db.execute("SELECT agent_id FROM participants WHERE run_id=? AND id=?",
+                                     (run_id, assignment["participant_id"])).fetchone()
+            agent_id = participant["agent_id"] if participant else "unknown"
+            raise TeamError(
+                409, "communication_none",
+                f"Participant {assignment['participant_id']} (agent {agent_id}) declares "
+                f"communication none and may not take {purpose} work; assign research or review, "
+                "which is recorded as a downgrade")
         # A follow-up continues an assignment that already ran under this
         # revision; only the first attempt faces the phase gate.
         if purpose not in PURPOSE_PHASES:
@@ -377,7 +405,7 @@ class TeamStore:
                 raise TeamError(409, "concurrency_limit", "Team run active attempt limit has been reached")
 
     def admit_attempt(self, run_id, assignment_id, assignment_revision, purpose="implementation",
-                      expected_spec_hash=None):
+                      expected_spec_hash=None, communication="poll"):
         """Run every prepare-attempt gate without persisting an attempt.
 
         Dispatch uses this before provisioning a worktree, so a refused attempt
@@ -386,11 +414,13 @@ class TeamStore:
         self._require_ids(run_id=run_id, assignment_id=assignment_id)
         if purpose not in PURPOSE_PHASES:
             raise TeamError(400, "invalid_purpose", "Unsupported execution purpose")
+        if communication not in COMMUNICATION_CAPABILITIES:
+            raise TeamError(400, "invalid_communication", "Unsupported communication capability")
         with self._db(write=False) as db:
             run = self._run(db, run_id)
             self._writable(run)
             self._check_attempt_admission(db, run, assignment_id, assignment_revision,
-                                          purpose, expected_spec_hash)
+                                          purpose, expected_spec_hash, communication)
             return True
 
     def record_attempt_submission(self, run_id, attempt_id, task_id, status):
@@ -518,6 +548,8 @@ class TeamStore:
     def _present_attempt(attempt):
         if attempt.get("result") is not None:
             attempt["result"] = json.loads(attempt["result"])
+        if "degraded" in attempt:
+            attempt["degraded"] = bool(attempt["degraded"])
         return attempt
 
     def post_message(self, run_id, actor, recipient_id, body, thread_id=None, assignment_id=None, kind="message"):

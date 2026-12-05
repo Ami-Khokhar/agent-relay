@@ -65,6 +65,7 @@ TASK_FIELDS = {"agentId", "input", "sessionId", "requestId", "timeoutMs", "cwd",
 # A role is a named bundle of instructions the owner attaches to a worker in the registry.
 ROLE_FIELDS = {"description", "prompt", "promptFile", "delivery", "inputHeader"}
 ROLE_DELIVERIES = ("prepend", "adapter")
+COMMUNICATION_CAPABILITIES = ("push", "poll", "none")
 STATUSES = {"queued", "running", "completed", "failed", "timed_out", "cancelled"}
 # On POSIX each adapter runs in its own process group so cancellation reaches descendants.
 PROCESS_GROUPS = os.name == "posix"
@@ -645,6 +646,11 @@ def load_registry(path):
         if delegate_to is not None and (not isinstance(delegate_to, list) or not all(
                 isinstance(item, str) for item in delegate_to)):
             raise ValueError(f"Invalid delegateTo: {agent_id}")
+        communication = raw.get("communication", "poll")
+        if not isinstance(communication, str) or communication not in COMMUNICATION_CAPABILITIES:
+            raise ValueError(
+                f"Invalid communication: agent {agent_id}: {communication!r} is not one of "
+                f"{', '.join(COMMUNICATION_CAPABILITIES)} (default: poll)")
         # Discovery metadata: the listing returns it, no execution path reads it. Both fields
         # are stored trimmed, so the listed value is exactly the value that was validated.
         metadata = {}
@@ -689,6 +695,7 @@ def load_registry(path):
         if isinstance(caps, dict):
             merged.update(caps)
         agents[agent_id] = {**raw, **metadata, "type": agent_type, "args": raw.get("args", []),
+                            "communication": communication,
                             "capabilities": merged, "_role": roles.get(role) if role else None}
     return agents
 
@@ -1845,6 +1852,7 @@ def _agent_listing(tags=None):
             "id": agent["id"],
             "name": agent.get("name") or agent["id"],
             "adapter": agent["type"],
+            "communication": agent.get("communication", "poll"),
             "timeoutMs": agent.get("timeoutMs") or TIMEOUT_MS,
             "capabilities": {
                 **agent["capabilities"],
@@ -2177,10 +2185,17 @@ def _internal_create_task(request):
     return _create_task(request, _internal=True)
 
 
+def _communication_for(agent_id):
+    """The declared capability of a registered agent, or None when it is not loaded."""
+    agent = AGENTS.get(agent_id)
+    return agent.get("communication", "poll") if agent is not None else None
+
+
 def _team_executor(store):
     global TEAM_EXECUTOR
     if TEAM_EXECUTOR is None or TEAM_EXECUTOR.store is not store:
-        TEAM_EXECUTOR = TeamExecutor(store, _team_create_child, lookup_task)
+        TEAM_EXECUTOR = TeamExecutor(store, _team_create_child, lookup_task,
+                                     communication_for=_communication_for)
     return TEAM_EXECUTOR
 
 
@@ -2956,6 +2971,16 @@ class Handler(BaseHTTPRequestHandler):
                 if assignment is None:
                     return self._json(404, {"error": "assignment_not_found"})
                 editing = assignment.get("purpose") in ("prototype", "implementation")
+                participant = next((item for item in run["participants"]
+                                    if item["id"] == assignment["participant_id"]), None)
+                agent_id = participant.get("agentId") if participant else None
+                if editing and agent_id and _communication_for(agent_id) == "none":
+                    return self._json(409, {
+                        "error": "communication_none",
+                        "message": f"Participant {assignment['participant_id']} (agent {agent_id}) "
+                                   f"declares communication none and may not take "
+                                   f"{assignment['purpose']} work; assign research or review, "
+                                   "which is recorded as a downgrade"})
                 if editing and (body.get("sourceRepo") is None or body.get("baseCommit") is None):
                     return self._json(400, {"error": "worktree_required",
                                             "message": "Editing assignments require sourceRepo and baseCommit"})
