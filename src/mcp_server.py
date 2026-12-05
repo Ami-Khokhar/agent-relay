@@ -21,7 +21,7 @@ from pathlib import Path
 from urllib import request as urlrequest
 from urllib.parse import quote, urlencode, urlsplit
 import release_discovery
-from feedback import prepare_feedback
+from feedback import LIMIT, VERSION_LIMIT, prepare_feedback
 from workflows import STEP_ID_RE
 
 STATUSES = ("queued", "running", "completed", "failed", "timed_out", "cancelled")
@@ -288,12 +288,12 @@ TOOLS = [
                 "category": {"type": "string", "enum": ["crash", "incorrect_behavior", "unavailable", "other"]},
                 "operation": {"type": "string", "enum": ["start", "delegate", "wait", "cancel", "workflow", "mcp", "other"]},
                 "system": {"type": "string", "enum": ["Linux", "macOS", "Windows", "Other"]},
-                "version": {"type": "string", "minLength": 1, "maxLength": 80,
+                "version": {"type": "string", "minLength": 1, "maxLength": VERSION_LIMIT,
                     "pattern": "^(unknown|[0-9A-Fa-f]{7,40}|v?(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?)$",
                     "description": "SemVer, a 7-40 character hex revision, or unknown."},
-                "blockedAction": {"type": "string", "minLength": 1, "maxLength": 1000,
+                "blockedAction": {"type": "string", "minLength": 1, "maxLength": LIMIT,
                     "description": "Concrete action genuinely blocked by agent-relay itself. Required evidence; never infer from a normal error."},
-                "workaround": {"type": "string", "minLength": 1, "maxLength": 1000,
+                "workaround": {"type": "string", "minLength": 1, "maxLength": LIMIT,
                     "description": "Concrete workaround actually used so the work resumed. Required evidence; never invent one."}}},
         "annotations": {"readOnlyHint": True, "openWorldHint": False},
     },
@@ -340,7 +340,7 @@ TOOLS = [
                 "taskId": {"type": "string", "minLength": 1, "maxLength": 128,
                            "description": "Task ID returned by delegate."},
                 "maxWaitMs": {"type": "integer", "minimum": 1,
-                              "description": "Maximum time to wait, in milliseconds, before returning the current status. Omit it to return the current status at once with no wait. A value above the relay's limit (A2A_RELAY_MAX_WAIT_MS, default 600000) is clamped to that limit: the result then carries waitMs (the wait used) and waitClamped: true. A wait whose reply the client's read times out returns error relay_timeout at once and is never re-issued, so one call waits at most this maxWaitMs plus a few seconds of transport grace. Use about 110000 or less where a tool call longer than 120 s moves to the background."},
+                              "description": "Maximum time to wait, in milliseconds, before returning the current status. Omit it to return the current status at once with no wait. A value above the relay's limit (A2A_RELAY_MAX_WAIT_MS, default 600000) is clamped to that limit: the result then carries waitMs (the wait used) and waitClamped: true. A wait whose reply the client's read times out returns error relay_timeout at once and is never re-issued, so one call is bounded by its maxWaitMs plus the larger of the client's request timeout (A2A_RELAY_HTTP_TIMEOUT_MS, default 10 s) and 5 s, rather than twice that. Use about 110000 or less where a tool call longer than 120 s moves to the background."},
             },
         },
         "annotations": {"readOnlyHint": True, "openWorldHint": True},
@@ -693,20 +693,38 @@ RELAY_TIMEOUT = "relay_timeout"
 RELAY_UNREACHABLE = "relay_unreachable"
 
 
+def _submission_error(exc, payload):
+    """A failed submission with no task ID: say the task may exist and how to find it.
+
+    A POST whose reply times out cannot be told apart from one the relay accepted, and
+    submission is idempotent only when the caller reuses its requestId, so the plain
+    transport error would invite a duplicate submit. Name what to check first.
+    """
+    if (exc.data or {}).get("error") != RELAY_TIMEOUT:
+        return exc
+    names = [name for name in ("requestId", "sessionId") if payload.get(name)]
+    lookup = " or ".join(names) if names else "sessionId or requestId"
+    message = (f"{exc.message}. The relay may already have accepted the submission; check "
+               f"list_tasks by {lookup} before resubmitting")
+    return RelayError(None, dict(exc.data or {}, message=message), message)
+
+
 def _transport_error(exc, timeout):
     """RelayError for a request that produced no response, named by what the failure proves.
 
     ``relay_unreachable`` is a refused connection: no byte was sent, so the relay is absent
-    and a retry after an autostart is the same request. ``relay_timeout`` is a read that ran
-    out of time after the request was sent: the relay is there, the wait is already spent,
-    and re-issuing it would double the bound the caller asked for. Every other failure may
-    have delivered the request (a reset, say), so it keeps the generic code and is never
-    retried either.
+    and a retry after an autostart is the same request. ``relay_timeout`` means no response
+    arrived within the caller's transport budget. urllib reports a connect timeout and a read
+    timeout identically, so this covers both: the request may never have been sent, and only
+    the refused-connection case proves that nothing reached the relay. A connect timeout is
+    therefore treated conservatively as a timeout and is not retried either. Every other
+    failure may have delivered the request (a reset, say), so it keeps the generic code and
+    is never retried either.
     """
     reason = getattr(exc, "reason", exc)
     if isinstance(reason, (socket.timeout, TimeoutError)):
-        message = (f"the client's read timed out after {timeout:g} s waiting for the relay's "
-                   f"response; the wait was not re-issued")
+        message = (f"no response from the relay within {timeout:g} s; "
+                   "the request was not re-issued")
         return RelayError(None, {"error": RELAY_TIMEOUT, "message": message}, message)
     if isinstance(reason, ConnectionRefusedError):
         return RelayError(None, {"error": RELAY_UNREACHABLE, "message": str(reason)}, str(reason))
@@ -912,7 +930,7 @@ def create_http_handler(base_url=None, timeout=None):
                 if not args.get("blockedAction") or not args.get("workaround"):
                     _invalid("a concrete blocked action and workaround actually used are required")
                 for key in ("category", "operation", "system", "version", "blockedAction", "workaround"):
-                    _non_empty(args, key, 80 if key == "version" else 1000)
+                    _non_empty(args, key, VERSION_LIMIT if key == "version" else LIMIT)
                 try:
                     value = prepare_feedback(args["category"], args["operation"], args["system"],
                                              args["version"], args["blockedAction"], args["workaround"])
@@ -962,7 +980,7 @@ def create_http_handler(base_url=None, timeout=None):
                                            timeout=max(timeout, wait_ms / 1000.0 + 5) if wait_ms else timeout)
                 except RelayError as exc:
                     if not wait_ms:
-                        raise
+                        raise _submission_error(exc, payload)
                     if _refuses_wait_field(exc):
                         del payload["waitMs"]  # a relay from before this field: no pre-check, still waits
                         # Its long poll still refuses a wait above its limit, so clamp to /healthz's.
@@ -972,7 +990,7 @@ def create_http_handler(base_url=None, timeout=None):
                     else:
                         limit = _relay_wait_limit(base_url, exc, wait_ms)
                         if limit is None:
-                            raise
+                            raise _submission_error(exc, payload)
                         wait_ms, clamped = limit, True
                         payload["waitMs"] = limit
                     # Nothing was created, so the retry cannot duplicate the task, even with a

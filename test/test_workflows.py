@@ -1250,9 +1250,16 @@ class WorkflowTests(unittest.TestCase):
         with open(first_release, "w", encoding="utf-8") as handle:
             handle.write("go")
         self.assertEqual(wait(relay, held["id"])["status"], "completed")
+        # The evicted run is journal-only, so resume has no previous object to continue: it
+        # must still publish its run-level movement to completion, or the feed would silently
+        # miss a run it restarted. A live previous run suppresses that event instead.
+        cursor = feed(relay, gone["sessionId"])[-1]["seq"]
         status, resumed = relay.request("POST", f"/v1/workflows/{gone['id']}/resume")
         self.assertEqual(status, 202, resumed)
         self.assertEqual(wait(relay, gone["id"])["status"], "completed")
+        self.assertIn((None, "queued", "completed"),
+                      [(event["stepId"], event["oldStatus"], event["newStatus"])
+                       for event in feed(relay, gone["sessionId"], cursor)])
         self.assertEqual(relay.request("GET", f"/v1/workflows/{held['id']}")[0], 404)
         self.assertEqual(relay.request("GET", f"/v1/workflows/{held_again['id']}")[0], 200)
         _, bounded = relay.request("GET", "/v1/workflows?limit=10")
@@ -1526,6 +1533,19 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(status, 200, again)
             self.assertEqual(again["id"], submitted["id"])
             self.assertEqual(again["status"], "completed")
+
+            # Evict the resumed run again. Its requestId memory now digests the journaled
+            # document that resume rebuilt the run from, so a replay of the original document
+            # must still answer it rather than 409 idempotency_conflict and new work.
+            status, second_evictor = relay.request("POST", "/v1/workflows", {
+                "steps": [{"id": "b", "agentId": "echo", "input": "evict again"}]})
+            self.assertEqual(status, 202, second_evictor)
+            self.assertEqual(relay.request("GET", f"/v1/workflows/{submitted['id']}")[0], 404)
+            self.assertEqual(wait(relay, second_evictor["id"])["status"], "completed")
+            status, evicted_view = relay.request("POST", "/v1/workflows", spec)
+            self.assertEqual(status, 200, evicted_view)
+            self.assertEqual(evicted_view["id"], submitted["id"])
+            self.assertEqual(evicted_view["status"], "completed")
         finally:
             with open(release, "w", encoding="utf-8") as handle:
                 handle.write("finish")
