@@ -305,6 +305,13 @@ class TeamExecutionTests(unittest.TestCase):
         reviewed = executor.dispatch(self.run_id, review, "push-review")
         self.assertEqual((reviewed["communication"], reviewed["degraded"]), ("push", False))
 
+    def test_recorded_attempt_is_returned_after_the_capability_turns_none(self):
+        first = self.executor.dispatch(self.run_id, self.first, "request-replay")
+        later = self.executor_with({"configured-worker": "none"})
+        replay = later.dispatch(self.run_id, self.first, "request-replay")
+        self.assertEqual(replay["id"], first["id"])
+        self.assertEqual(len(self.boundary.requests), 1)
+
     def test_admission_refuses_none_implementation_before_any_side_effect(self):
         executor = self.executor_with({"configured-worker": "none"})
         with self.assertRaises(TeamExecutionError) as err:
