@@ -664,6 +664,24 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(skipped["attempts"], 0)
         self.assertEqual(skipped["attemptTimes"], [])
 
+    def test_a_foreach_attempt_refused_after_some_items_counts_no_attempt(self):
+        # attempts/attemptTimes count only an attempt whose every task was submitted. A later
+        # item refused after earlier items were submitted aborts them and leaves both at zero,
+        # which is what the docs say; the step still reports the attempt's window.
+        relay = self.start(echo(), env={"A2A_RELAY_MAX_COMMAND_INPUT_BYTES": "8"})
+        workflow = run(relay, {"steps": [
+            {"id": "fan", "agentId": "echo", "input": "{{item}}",
+             "foreach": ["short", "a-very-long-item"]},
+        ]})
+        self.assertEqual(workflow["status"], "failed")
+        fan = steps_of(workflow)["fan"]
+        self.assertEqual(fan["status"], "failed")
+        self.assertIn("command_input_too_large", fan["error"])
+        self.assertIsNotNone(fan["startedAt"])
+        self.assertIsNotNone(fan["finishedAt"])
+        self.assertEqual(fan["attempts"], 0)
+        self.assertEqual(fan["attemptTimes"], [])
+
     # --------------------------------------------------------------------- loops
 
     def test_repeats_a_step_until_its_output_matches(self):
@@ -1362,6 +1380,14 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(status, 400, body)
         self.assertEqual(body["error"], "invalid_input")
         self.assertIn("steps[0].input", body["message"])
+        # A foreach item is spliced into the task input verbatim, so it needs the same check.
+        status, body = relay.request(
+            "POST", "/v1/workflows",
+            '{"steps": [{"id": "a", "agentId": "echo", "input": "{{item}}",'
+            ' "foreach": ["ok", "\\ud800"]}]}')
+        self.assertEqual(status, 400, body)
+        self.assertEqual(body["error"], "invalid_foreach")
+        self.assertIn("steps[0].foreach", body["message"])
         for cwd in ('"/tmp/a\\u0000b"', '"/tmp/\\ud800"'):
             status, body = relay.request(
                 "POST", "/v1/workflows",
@@ -1636,6 +1662,24 @@ class WorkflowTests(unittest.TestCase):
         ]})
         self.assertEqual(status, 400)
         self.assertEqual(body["error"], "cwd_not_allowed")
+
+    def test_accepts_a_step_cwd_named_with_filesystem_bytes(self):
+        if os.name != "posix":
+            self.skipTest("surrogateescape directory names are POSIX-only")
+        raw = os.path.join(os.fsencode(self.data), b"raw-\xff")
+        try:
+            os.mkdir(raw)
+        except OSError:
+            # APFS and other filesystems that reject non-UTF-8 names cannot exercise this.
+            self.skipTest("the filesystem rejects a non-UTF-8 directory name")
+        cwd = os.fsdecode(raw)
+        relay = self.start({"id": "rooted", "command": PYTHON, "args": ["-c", ECHO],
+                            "allowedRoots": [self.data]})
+        workflow = run(relay, {"steps": [
+            {"id": "a", "agentId": "rooted", "input": "x", "cwd": cwd},
+        ]})
+        self.assertEqual(workflow["status"], "completed")
+        self.assertEqual(steps_of(workflow)["a"]["output"], "x")
 
     # ------------------------------------------------------- the admission line
 
