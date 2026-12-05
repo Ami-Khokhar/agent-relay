@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
 from team_worktrees import WorktreeError, provision_edit_worktree
@@ -97,6 +98,20 @@ class TeamWorktreeTests(unittest.TestCase):
         self.git_run(first["cwd"], "checkout", "--quiet", "--detach", self.base)
         with self.assertRaisesRegex(WorktreeError, "detached HEAD"):
             self.provision("worker")
+
+    def test_orphaned_branch_from_a_failed_provision_is_reused(self):
+        run_key = hashlib.sha256(b"run-1").hexdigest()[:20]
+        worker_key = hashlib.sha256(b"worker").hexdigest()[:20]
+        branch = "relay/team/{}/{}".format(run_key, worker_key)
+        self.git_run(self.source, "branch", branch, self.base)
+        result = self.provision("worker")
+        self.assertEqual(result["branch"], branch)
+        self.assertEqual(self.git_run(result["cwd"], "rev-parse", "HEAD"), self.base)
+
+    def test_chmod_failure_is_a_worktree_error(self):
+        with mock.patch("team_worktrees.os.chmod", side_effect=OSError(1, "operation not permitted")):
+            with self.assertRaisesRegex(WorktreeError, "real directory"):
+                self.provision("worker")
 
     def test_worktree_creation_does_not_run_checkout_hooks(self):
         marker = self.root / "hook-ran"

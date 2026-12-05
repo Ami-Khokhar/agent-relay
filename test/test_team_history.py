@@ -105,6 +105,29 @@ class TeamHistoryTests(unittest.TestCase):
             export_run_history(self.store, run["id"], link, self.git)
         self.assertFalse((self.root / "elsewhere").exists())
 
+    def test_symlinked_run_directory_is_refused_before_creating_its_target(self):
+        run = self.store.create_run("Build", "lead", [])
+        export_run_history(self.store, run["id"], self.repo, self.git)
+        run_dir = self.repo / "runs" / run["id"]
+        shutil.rmtree(run_dir)
+        planted = self.root / "planted"
+        run_dir.symlink_to(planted)
+        with self.assertRaisesRegex(TeamHistoryError, "symlink"):
+            export_run_history(self.store, run["id"], self.repo, self.git)
+        self.assertFalse(planted.exists())
+
+    def test_remote_is_refused_before_permissions_change(self):
+        run = self.store.create_run("Build", "lead", [])
+        self.repo.mkdir()
+        subprocess.check_call([self.git, "-C", str(self.repo), "init", "--quiet"])
+        subprocess.check_call([self.git, "-C", str(self.repo), "remote", "add", "origin",
+                               "https://example.invalid/history.git"])
+        os.chmod(self.repo, 0o755)
+        before = os.stat(self.repo).st_mode & 0o777
+        with self.assertRaisesRegex(TeamHistoryError, "remotes"):
+            export_run_history(self.store, run["id"], self.repo, self.git)
+        self.assertEqual(os.stat(self.repo).st_mode & 0o777, before)
+
     def test_commit_does_not_run_repository_hooks(self):
         run = self.store.create_run("Build", "lead", [])
         export_run_history(self.store, run["id"], self.repo, self.git)

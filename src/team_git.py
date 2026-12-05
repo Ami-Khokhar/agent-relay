@@ -42,9 +42,14 @@ def executable(git_path):
 
 def environment():
     """The minimal environment a trusted Git call receives."""
-    return {"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0",
-            "HOME": os.environ.get("HOME", "/")}
+    if os.name == "nt":  # pragma: no cover - exercised on Windows
+        env = {name: os.environ[name] for name in
+               ("SystemRoot", "windir", "TEMP", "TMP", "USERPROFILE") if os.environ.get(name)}
+    else:
+        env = {"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", "/")}
+    env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_TERMINAL_PROMPT": "0"})
+    return env
 
 
 def _label(args):
