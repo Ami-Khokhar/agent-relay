@@ -274,6 +274,9 @@ aside{flex:0 0 45%;border-left:0;border-top:1px solid var(--line)}
       document.getElementById("pick-hint").textContent =
         "The picked element belongs to another version; this comment will not be anchored";
     }
+    // The stale-version badges depend on state.version, not only on the
+    // comment payload, so repaint now rather than at the next comment change.
+    render();
     setFrame();
   }
   document.getElementById("newversion").addEventListener("click", function () {
@@ -428,9 +431,13 @@ aside{flex:0 0 45%;border-left:0;border-top:1px solid var(--line)}
     document.getElementById("only").setAttribute("aria-pressed", String(state.only));
     document.getElementById("only").textContent = state.only ? "Back to review" : "Artifact only";
     document.querySelector("aside").hidden = state.only;
-    ["mode", "version", "version-label", "version-chip", "newversion"].forEach(function (id) {
+    ["mode", "version", "version-label", "version-chip"].forEach(function (id) {
       document.getElementById(id).hidden = state.only;
     });
+    // The "Show vN" button has its own condition; entering and leaving
+    // artifact-only mode must not resurrect it when no newer version exists.
+    document.getElementById("newversion").hidden = state.only || !state.artifact ||
+      state.version >= state.artifact.currentVersion;
     composer.hidden = true;
     state.pick = null;
     setFrame();

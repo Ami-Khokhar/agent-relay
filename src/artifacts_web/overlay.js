@@ -254,7 +254,9 @@
   }
 
   var lastDraw = "";
+  var lastComments = [];
   function draw(comments) {
+    lastComments = comments;
     var signature;
     try { signature = JSON.stringify(comments); } catch (error) { signature = ""; }
     // Rebuilding the layer drops a text selection and can swallow a click on a
@@ -393,6 +395,12 @@
     false
   );
 
+  // Re-place blobs after a resize or reflow; the parent no longer re-sends
+  // identical comments, so this is the only path that refreshes coordinates.
+  window.addEventListener("resize", function () {
+    lastDraw = "";
+    draw(lastComments);
+  });
   document.addEventListener("click", onClick, true);
   bar();
   setBar();
