@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
 from relay_helpers import (MCP_SERVER, PYTHON, ROOT, McpClient, send_json, start_http_server,
                            stop_http_server, newer_version)
+from test_artifacts import PAGE, Artifacts
 import mcp_server
 import workflows
 
@@ -194,7 +195,9 @@ class McpHandlerTests(unittest.TestCase):
                               "dispatch_team_assignment", "get_team_inbox", "wait_team_messages", "ack_team_delivery",
                               "get_team_attempts", "set_team_summary", "get_team_summary",
                               "get_team_questions", "ask_team_user_question", "answer_team_user_question",
-                              "get_team_artifacts", "add_team_artifact", "export_team_history"])
+                              "get_team_artifacts", "add_team_artifact", "export_team_history",
+                              "publish_artifact", "list_artifacts", "get_artifact",
+                              "artifact_inbox", "reply_to_comment", "resolve_comment"])
             agents = handle({"method": "tools/call", "params": {"name": "list_agents", "arguments": {}}})
             self.assertEqual(agents["structuredContent"]["agents"][0]["id"], "fake")
             submitted = handle({"method": "tools/call", "params": {
@@ -1243,6 +1246,131 @@ class McpHandlerTests(unittest.TestCase):
         self.assertIn("run still fails", tools["run_workflow"]["description"])
         self.assertIn("list_agents", step["properties"]["agentId"]["description"])
         self.assertIn("{{id.output}}", step["properties"]["id"]["description"])
+
+class ArtifactToolTests(unittest.TestCase):
+    """The artifact tools against a real, throwaway artifact service."""
+
+    def setUp(self):
+        self.service = Artifacts()
+        self.handle = mcp_server.create_http_handler(
+            "http://127.0.0.1:1", timeout=5, artifacts_url=self.service.base)
+
+    def tearDown(self):
+        self.service.stop()
+
+    def call(self, name, **arguments):
+        return self.handle({"method": "tools/call", "params": {
+            "name": name, "arguments": arguments}})["structuredContent"]
+
+    def publish(self, **arguments):
+        result = self.call("publish_artifact", **arguments)
+        self.assertEqual(result["version"], 1)
+        return result
+
+    def comment(self, slug, body="The number on line 3 is stale.", to=("@codex",)):
+        payload = {"body": body, "author": "owner", "to": list(to)}
+        status, comment = self.service.json(
+            "POST", f"/v1/artifacts/{slug}/comments", payload)
+        self.assertEqual(status, 201, comment)
+        return comment
+
+    def test_tools_list_includes_each_artifact_tool_with_a_typed_schema(self):
+        tools = {tool["name"]: tool for tool in self.handle({"method": "tools/list"})["tools"]}
+        for name in ("publish_artifact", "list_artifacts", "get_artifact",
+                     "artifact_inbox", "reply_to_comment", "resolve_comment"):
+            self.assertIn(name, tools)
+            schema = tools[name]["inputSchema"]
+            self.assertEqual(schema["type"], "object")
+            self.assertIn("properties", schema)
+        self.assertEqual(tools["artifact_inbox"]["inputSchema"]["properties"]["waitMs"]["type"],
+                         "integer")
+        self.assertEqual(tools["get_artifact"]["inputSchema"]["properties"]["view"]["enum"],
+                         ["summary"])
+
+    def test_round_trip_from_mcp_only(self):
+        published = self.publish(html=PAGE, title="Quarterly review", slug="q4-review",
+                                 note="first draft")
+        self.assertEqual(published["slug"], "q4-review")
+
+        listed = self.call("list_artifacts")
+        self.assertEqual([item["slug"] for item in listed["artifacts"]], ["q4-review"])
+
+        comment = self.comment("q4-review")
+
+        full = self.call("get_artifact", slug="q4-review")
+        self.assertEqual(full["commentCount"], 1)
+        self.assertEqual(full["comments"][0]["body"], "The number on line 3 is stale.")
+        self.assertEqual(full["comments"][0]["id"], comment["id"])
+
+        summary = self.call("get_artifact", slug="q4-review", view="summary")
+        self.assertEqual(summary["commentCount"], 1)
+        self.assertNotIn("body", summary["comments"][0])
+        self.assertEqual(summary["comments"][0]["id"], comment["id"])
+
+        with unittest.mock.patch.dict(os.environ, {"AGENT_ARTIFACTS_AS": "@codex"}):
+            inbox = self.call("artifact_inbox", slug="q4-review")
+            self.assertEqual([item["id"] for item in inbox["comments"]], [comment["id"]])
+            self.assertEqual(inbox["handle"], "@codex")
+
+            replied = self.call("reply_to_comment", commentId=comment["id"],
+                                body="Fixed in the next version.")
+            self.assertEqual(replied["body"], "Fixed in the next version.")
+            self.assertEqual(replied["author"], "@codex")
+
+        resolved = self.call("resolve_comment", commentId=comment["id"])
+        self.assertEqual(resolved["status"], "resolved")
+
+        after = self.call("artifact_inbox", slug="q4-review", handle="@codex")
+        self.assertEqual(after["comments"], [])
+
+    def test_publish_file_reads_html_from_disk(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "page.html")
+            with open(path, "w", encoding="utf-8") as saved:
+                saved.write(PAGE)
+            result = self.publish(file=path, slug="from-file")
+        self.assertEqual(result["slug"], "from-file")
+        self.assertEqual(result["bytes"], len(PAGE.encode("utf-8")))
+
+    def test_publish_refuses_both_or_neither_source(self):
+        for arguments in ({}, {"html": PAGE, "file": "/tmp/page.html"}):
+            with self.subTest(arguments=arguments):
+                with self.assertRaises(mcp_server.RpcError) as raised:
+                    self.call("publish_artifact", **arguments)
+                self.assertEqual(raised.exception.code, -32602)
+                self.assertIn("exactly one of file or html", raised.exception.message)
+
+    def test_artifact_inbox_clamps_a_wait_above_the_server_limit(self):
+        self.publish(html=PAGE, slug="clamped")
+        comment = self.comment("clamped")
+        # The comment is already there, so the clamped wait returns immediately.
+        result = self.call("artifact_inbox", slug="clamped", handle="@codex", waitMs=900_001)
+        self.assertEqual(result["waitMs"], 600_000)
+        self.assertIs(result["waitClamped"], True)
+        self.assertEqual([item["id"] for item in result["comments"]], [comment["id"]])
+
+    def test_artifact_requests_never_carry_the_relay_owner_token(self):
+        seen = []
+
+        def handler(request):
+            seen.append(request.headers.get("authorization"))
+            send_json(request, 200, {"artifacts": []})
+
+        server, port = start_http_server(handler)
+        try:
+            token_patch = unittest.mock.patch.dict(os.environ, {"AGENT_RELAY_TOKEN": "owner-secret"})
+            token_patch.start()
+            try:
+                handle = mcp_server.create_http_handler(
+                    "http://127.0.0.1:1", timeout=5, artifacts_url=f"http://127.0.0.1:{port}")
+                handle({"method": "tools/call", "params": {
+                    "name": "list_artifacts", "arguments": {}}})
+            finally:
+                token_patch.stop()
+        finally:
+            stop_http_server(server)
+        self.assertEqual(seen, [None])
+
 
 class McpNoticeIsolationTests(unittest.TestCase):
     def test_default_initialization_cannot_consume_the_developers_notice_cache(self):

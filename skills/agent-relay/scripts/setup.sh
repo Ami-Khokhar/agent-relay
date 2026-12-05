@@ -100,6 +100,21 @@ fi
 
 MCP_CMD="$PYTHON $SRC/src/mcp_server.py"
 
+# Artifacts are an HTTP surface, not an MCP server, so they get a URL block
+# beside the MCP registration instead of a client entry. A checkout without the
+# service still says where its state lives instead of omitting the feature.
+if [ -f "$SRC/src/artifact_server.py" ]; then
+  ARTIFACTS_BLOCK="Artifacts (HTML review pages; no MCP registration):
+  URL: http://127.0.0.1:43126   content: http://127.0.0.1:43127
+  state: ${XDG_STATE_HOME:-$HOME/.local/state}/agent-relay/artifacts
+  start now: $PYTHON $SRC/src/artifact_server.py
+  keep it running: bash $SRC/scripts/install-service.sh"
+else
+  ARTIFACTS_BLOCK="Artifacts (HTML review pages; no MCP registration):
+  not in this checkout ($SRC/src/artifact_server.py is missing); refresh it to add them.
+  state: ${XDG_STATE_HOME:-$HOME/.local/state}/agent-relay/artifacts"
+fi
+
 cat <<EOF
 
 Next steps:
@@ -125,6 +140,11 @@ Register the MCP server (absolute paths; HTTP starts on demand):
   Pi / generic JSON:
     { "mcpServers": { "agent-relay": { "command": "$PYTHON",
       "args": ["$SRC/src/mcp_server.py"], "env": { "A2A_RELAY_URL": "http://127.0.0.1:43124" } } } }
+  omp (~/.omp/agent/mcp.json):
+    { "mcpServers": { "agent-relay": { "command": "$PYTHON",
+      "args": ["$SRC/src/mcp_server.py"], "env": { "A2A_RELAY_URL": "http://127.0.0.1:43124" } } } }
+
+$ARTIFACTS_BLOCK
 
 Verify:
   curl -sS http://127.0.0.1:43124/healthz

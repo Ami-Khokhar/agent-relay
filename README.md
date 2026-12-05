@@ -43,21 +43,31 @@ env = { A2A_RELAY_URL = "http://127.0.0.1:43124" }
 ```
 
 ```json
+// omp: ~/.omp/agent/mcp.json
+{ "mcpServers": { "agent-relay": {
+  "command": "python3",
+  "args": ["/abs/path/to/agent-relay/src/mcp_server.py"],
+  "env": { "A2A_RELAY_URL": "http://127.0.0.1:43124" }
+} } }
+```
+
+```json
 // OpenCode: opencode.json
 { "mcp": { "agent-relay": { "type": "local",
   "command": ["python3", "/abs/path/to/agent-relay/src/mcp_server.py"],
   "environment": { "A2A_RELAY_URL": "http://127.0.0.1:43124" }, "enabled": true } } }
 ```
 
-To keep the HTTP service up across reboots, install it as a per-user service:
+To keep the HTTP services up across reboots, install them as per-user services:
 
 ```bash
-bash scripts/install-service.sh          # launchd on macOS, systemd --user on Linux; also installs the metadata-only release-check timer
-bash scripts/install-service.sh --no-update-timer   # the service only, no scheduled release check
+bash scripts/install-service.sh          # launchd on macOS, systemd --user on Linux; installs the relay and artifact services and the metadata-only release-check timer
+bash scripts/install-service.sh --no-update-timer   # the services only, no scheduled release check
+bash scripts/install-service.sh --doctor  # report whether the artifact ports (43126/43127) answer
 bash scripts/install-service.sh --uninstall
 ```
 
-The installer writes an `agent-relay` command into `~/.local/bin`. If that directory is not on your `PATH` (the macOS default), it prints the `export PATH="$HOME/.local/bin:$PATH"` line to add. In one call, `agent-relay info` prints the relay URL the service was installed with, the artifact release page, the token path and the checkout the relay runs from. `--uninstall` removes the wrapper it installed and leaves a file it did not write. The command does not start the MCP server, so the registration blocks above keep their absolute `src/mcp_server.py` paths.
+The installer supervises the relay and, when the checkout contains `src/artifact_server.py`, the artifact service beside it (API on 43126, artifact content on 43127). A checkout without the artifact service prints where artifacts live and how to start them instead of omitting them. The installer writes an `agent-relay` command into `~/.local/bin`. If that directory is not on your `PATH` (the macOS default), it prints the `export PATH="$HOME/.local/bin:$PATH"` line to add. In one call, `agent-relay info` prints the relay URL the service was installed with, the artifact release page, the token path and the checkout the relay runs from. `--uninstall` removes the wrapper and services it installed and leaves a file it did not write. The command does not start the MCP server, so the registration blocks above keep their absolute `src/mcp_server.py` paths.
 
 The default install schedules a release check that runs the checkout's
 `src/release_discovery.py`, so a checkout missing that file is rejected before
@@ -85,7 +95,7 @@ Run `python3 src/release_discovery.py` to compare the installed version with pub
 
 `python3 src/safe_update.py inspect 1.2.3` resolves one exact stable release identity from the canonical GitHub releases API: the tagged release, the immutable 40-hex commit peeled from `refs/tags/` (lightweight or annotated; `target_commitish` is never proof), the `agent-relay-manifest.json` asset and its sha256 digest, and the release/asset timestamps. It then validates the manifest (`agent-relay.update/v1`), which binds the repository, version/tag and commit plus a path/mode/SHA256 inventory of every tracked file. Anything noncanonical — a different repository, a draft or prerelease, a redirect to another host, a missing or mutated manifest — is refused; no release matches is a clear refusal. The manifest asset is requested with `Accept: application/octet-stream`; GitHub answers that with one redirect to a signed canonical download host, which alone may be followed — metadata endpoints follow no redirect at all. `inspect` is metadata only: it writes nothing and runs nothing.
 
-`python3 src/safe_update.py approve 1.2.3` requires a real interactive terminal and asks you to type the exact version and the full 40-character commit. On a match it records a private device-local consent file (mode 0600, owned by you, under a lock file, bound to the canonical installation realpath, a locally generated device id, the full identity digest, a fresh nonce, and a 15-minute expiry). `python3 src/safe_update.py consume 1.2.3` validates that record — rejecting expired, future, replayed, mutated, wrong-device or changed-path consent — and burns it. Nothing is installed, activated or restarted by any safe-update command; the manifest digest authenticates content only because canonical GitHub maintainers publish it over HTTPS, not through a separate signature. Later stages of the update work will consume the consent through the same CLI.
+`python3 src/safe_update.py approve 1.2.3` requires a real interactive terminal and asks you to type the exact version and the full 40-character commit. On a match it records a private device-local consent file (mode 0600, owned by you, under a lock file, bound to the canonical installation realpath, a locally generated device id, the full identity digest, a fresh nonce, and a 15-minute expiry). `python3 src/safe_update.py consume 1.2.3` validates that record — rejecting expired, future, replayed, mutated, wrong-device or changed-path consent — and burns it. `inspect`, `approve`, `consume` and `stage` install, activate and restart nothing; `activate` is the only safe-update command that swaps the checkout's source and restarts the per-user service, and `recover` rolls a failed activation back through the same boundaries. The manifest digest authenticates content only because canonical GitHub maintainers publish it over HTTPS, not through a separate signature. Later stages of the update work will consume the consent through the same CLI.
 
 The whole flow — staging, the drain rehearsal, the prepared transaction, exact activation, rollback and recovery — is documented with exact commands in `docs/safe-updater.md`, together with the supported checkout and service layout. Its acceptance suite (`test/test_safe_update_acceptance.py`) runs the real CLI, the real relay HTTP server and the real workflow engine inside temporary HOME, state and install trees, faking only the canonical GitHub HTTPS transport, the git process boundary, the TTY and the service-manager restart. That is implementation verification on isolated synthetic boundaries: it publishes no release, performs no live install and changes no host service, and it is not deployment evidence — an owner deploys by running the commands above on their own device.
 

@@ -49,7 +49,10 @@ class _ResponseMixin:
         for key, value in headers.items():
             self.send_header(key, value)
         self.end_headers()
-        self.wfile.write(body)
+        # A HEAD response carries the same headers and content-length but no body.
+        if not getattr(self, "_head_only", False):
+            self.wfile.write(body)
+        self._head_only = False
 
     def _json(self, status, value, extra=None):
         self._send(status, json.dumps(value), "application/json", extra)
@@ -63,6 +66,10 @@ class _ResponseMixin:
 
 class Handler(_ResponseMixin, BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+
+    def do_HEAD(self):
+        self._head_only = True
+        self.do_GET()
     server_version = "agent-artifacts"
 
     def _body(self):
@@ -431,6 +438,10 @@ class Handler(_ResponseMixin, BaseHTTPRequestHandler):
 
 
 class ContentHandler(_ResponseMixin, BaseHTTPRequestHandler):
+
+    def do_HEAD(self):
+        self._head_only = True
+        self.do_GET()
     """Serves artifact HTML and the overlay from the content origin.
 
     Reads only: the artifact page never writes state from this origin. The
