@@ -4,13 +4,13 @@ import unicodedata
 from urllib.parse import urlencode
 
 REPOSITORY = "https://github.com/Ami-Khokhar/agent-relay/issues/new"
-# GitHub's prefilled issues/new page stopped answering 200 at a measured total URL length
-# between 6828 and 6838 characters (2026-12-05, this repository's endpoint; wider front-end
-# limits of 8192 do not protect this route). The field caps below are derived from a fixed
-# 6800 ceiling: the worst accepted draft encodes to 6667 characters, so the link always
+# This repository's prefilled issues/new page stopped answering 200 at a measured total URL
+# length between 6828 and 6900 characters, depending on the content (2026-12-05; wider
+# front-end limits of 8192 do not protect this route). The field caps below are derived from a
+# fixed 6500 ceiling: the worst accepted draft encodes to 6427 characters, so the link always
 # opens and no draft is refused as too long.
-MAX_FORM_URL = 6800
-LIMIT = 260
+MAX_FORM_URL = 6500
+LIMIT = 250
 VERSION_LIMIT = 80
 _CATEGORIES = {"crash", "incorrect_behavior", "unavailable", "other"}
 _OPERATIONS = {"start", "delegate", "wait", "cancel", "workflow", "mcp", "other"}
@@ -72,9 +72,9 @@ def prepare_feedback(category, operation, system, version, blocked_action="", wo
             "\n\nReview all public contents in GitHub before clicking Submit.\n")
     # There is no second length bound: the per-field limits above already cap this draft, and
     # urlencode writes each UTF-8 byte as "%XX", so one code point costs at most 12 URL
-    # characters. With LIMIT 260 and VERSION_LIMIT 80 the largest accepted draft (both
+    # characters. With LIMIT 250 and VERSION_LIMIT 80 the largest accepted draft (both
     # narrative fields and the version at their limits, every code point astral) encodes to
-    # 6667 characters, under MAX_FORM_URL and under the ~6838 measured failing length.
+    # 6427 characters, under MAX_FORM_URL and well under the ~6828 measured failing length.
     # A second bound is what made #123's two bounds contradict each other.
     form_url = REPOSITORY + "?" + urlencode({"title": title, "body": body})
     return {"title": title, "body": body, "formUrl": form_url}
