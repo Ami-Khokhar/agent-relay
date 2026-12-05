@@ -23,7 +23,7 @@ class TeamExecutionAPI(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.old = {name: getattr(server, name) for name in
                     ("TOKEN", "STATE_DIR", "TEAM_STORE", "TEAM_EXECUTOR", "TEAM_CREDENTIALS",
-                     "TEAM_WAKER",
+                     "TEAM_WAKER", "PORT",
                      "TEAM_RECONCILER_STARTED", "TEAM_RECOVERY_DONE", "AGENTS", "ALLOWED_ORIGINS",
                      "TASKS", "QUEUE", "REQUEST_IDS")}
         server.TOKEN = "owner-secret"
@@ -41,6 +41,7 @@ class TeamExecutionAPI(unittest.TestCase):
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
         self.base = "http://127.0.0.1:%s" % self.httpd.server_port
+        server.PORT = self.httpd.server_port
 
     def tearDown(self):
         self.httpd.shutdown()
@@ -80,10 +81,10 @@ class TeamExecutionAPI(unittest.TestCase):
                     data = json.dumps(body).encode()
                 return urllib.request.urlopen(urllib.request.Request(base + path, data=data,
                     method=method, headers=headers))
-            team = json.load(call('GET', '/v1/teams/' + run))['team']
-            assignment = next(a for a in team['assignments'] if a['participant_id'] != 'lead')
+            team = json.load(call('GET', '/v1/teams/' + run + '/inbox?unreadOnly=true'))
+            assignment = next(e for e in team['events'] if e['kind'] == 'assignment')
             call('POST', '/v1/teams/' + run + '/messages', {'recipientId': 'lead',
-                'body': 'worker result', 'assignmentId': assignment['id']})
+                'body': 'worker result', 'assignmentId': assignment['assignment_id']})
             try:
                 call('POST', '/v1/teams/' + run + '/assignments',
                      {'participantId': 'worker', 'assignment': 'steal'})
@@ -134,6 +135,95 @@ class TeamExecutionAPI(unittest.TestCase):
         _, unread = self.call("GET", f"/v1/teams/{run_id}/inbox?unreadOnly=true")
         self.assertNotIn(event["id"], [item["id"] for item in unread["events"]])
 
+    def test_team_task_gets_private_mcp_config_and_read_only_message_scope(self):
+        script = textwrap.dedent("""\
+            import json, os, stat, urllib.request, urllib.error
+            path = os.environ['AGENT_RELAY_MCP_CONFIG']
+            mode = oct(stat.S_IMODE(os.stat(path).st_mode))
+            text = open(path, encoding='utf-8').read()
+            cfg = json.loads(text)['mcpServers']['agent-relay']
+            env = cfg['env']
+            base, token = env['AGENT_RELAY_URL'], env['AGENT_RELAY_TEAM_TOKEN']
+            run, participant = env['AGENT_RELAY_TEAM_ID'], env['AGENT_RELAY_TEAM_PARTICIPANT_ID']
+            def call(method, target, body=None):
+                data = json.dumps(body).encode() if body is not None else None
+                headers = {'Authorization': 'Bearer ' + token}
+                if data is not None: headers['Content-Type'] = 'application/json'
+                request = urllib.request.Request(base + target, data=data, method=method, headers=headers)
+                try:
+                    with urllib.request.urlopen(request, timeout=5) as response:
+                        return response.status, json.load(response)
+                except urllib.error.HTTPError as error:
+                    return error.code, json.load(error)
+            inbox_code, inbox = call('GET', '/v1/teams/' + run + '/inbox?unreadOnly=true')
+            assignment = next(e for e in inbox['events'] if e['kind'] == 'assignment')
+            post_code, _ = call('POST', '/v1/teams/' + run + '/messages', {
+                'recipientId': 'lead', 'body': 'worker mcp result',
+                'assignmentId': assignment['assignment_id']})
+            team_code, _ = call('GET', '/v1/teams/' + run)
+            assign_code, _ = call('POST', '/v1/teams/' + run + '/assignments',
+                                  {'participantId': participant, 'assignment': 'steal'})
+            attempts_code, _ = call('GET', '/v1/teams/' + run + '/attempts')
+            questions_code, _ = call('POST', '/v1/teams/' + run + '/questions',
+                                     {'question': 'can I?'})
+            close_code, _ = call('POST', '/v1/teams/' + run + '/close', {})
+            conclusion_code, _ = call('POST', '/v1/teams/' + run + '/conclusions',
+                                      {'threadId': 'x', 'summary': 's', 'rationale': 'r'})
+            task_code, _ = call('GET', '/v1/tasks/not-a-task')
+            print(json.dumps({'protocolVersion': 'relay.adapter/v1', 'status': 'completed',
+                'output': json.dumps({'mode': mode, 'owner_token': 'owner-secret' in text,
+                    'inbox': inbox_code, 'post': post_code, 'team': team_code,
+                    'assign': assign_code, 'attempts': attempts_code,
+                    'questions': questions_code, 'close': close_code,
+                    'conclusions': conclusion_code, 'tasks': task_code})}))
+        """)
+        server.AGENTS = {"worker": {"id": "worker", "type": "stdio", "command": sys.executable,
+                                     "args": ["-c", script],
+                                     "env": {"AGENT_RELAY_TOKEN": "owner-secret"},
+                                     "inheritEnv": False, "timeoutMs": 10000,
+                                     "readOnly": {"args": ["--read-only"]}}}
+        _, created = self.call("POST", "/v1/teams", body={
+            "objective": "mcp", "participants": [{"id": "worker", "agentId": "worker"}]})
+        run_id = created["team"]["id"]
+        _, assigned = self.call("POST", f"/v1/teams/{run_id}/assignments", body={
+            "participantId": "worker", "assignment": "research", "purpose": "research"})
+        assignment_id = assigned["team"]["assignments"][0]["id"]
+        _, dispatched = self.call("POST", f"/v1/teams/{run_id}/dispatch", body={
+            "assignmentId": assignment_id, "requestId": "mcp-dispatch"})
+        task = server._wait_for_terminal(dispatched["attempt"]["task_id"], 5000)
+        self.assertEqual(task["status"], "completed", task)
+        result = json.loads(task["output"])
+        self.assertEqual(result["mode"], "0o600")
+        self.assertFalse(result["owner_token"])
+        self.assertEqual((result["inbox"], result["post"]), (200, 200))
+        for key in ("team", "assign", "attempts", "questions", "close", "conclusions", "tasks"):
+            self.assertEqual(result[key], 403, key)
+        mcp_dir = server.STATE_DIR / "mcp"
+        self.assertEqual(list(mcp_dir.glob("*.json")), [])
+
+    def test_communication_none_team_task_gets_no_mcp_config(self):
+        script = textwrap.dedent("""\
+            import json, os
+            print(json.dumps({'protocolVersion': 'relay.adapter/v1', 'status': 'completed',
+                'output': json.dumps({'config': os.environ.get('AGENT_RELAY_MCP_CONFIG')})}))
+        """)
+        server.AGENTS = {"worker": {"id": "worker", "type": "stdio", "command": sys.executable,
+                                     "args": ["-c", script], "inheritEnv": False, "timeoutMs": 10000,
+                                     "communication": "none",
+                                     "readOnly": {"args": ["--read-only"]}}}
+        _, created = self.call("POST", "/v1/teams", body={
+            "objective": "no mcp", "participants": [{"id": "worker", "agentId": "worker"}]})
+        run_id = created["team"]["id"]
+        _, assigned = self.call("POST", f"/v1/teams/{run_id}/assignments", body={
+            "participantId": "worker", "assignment": "research", "purpose": "research"})
+        assignment_id = assigned["team"]["assignments"][0]["id"]
+        _, dispatched = self.call("POST", f"/v1/teams/{run_id}/dispatch", body={
+            "assignmentId": assignment_id, "requestId": "none-mcp"})
+        task = server._wait_for_terminal(dispatched["attempt"]["task_id"], 5000)
+        self.assertEqual(task["status"], "completed", task)
+        self.assertIsNone(json.loads(task["output"])["config"])
+        self.assertEqual(list((server.STATE_DIR / "mcp").glob("*.json")), [])
+
     def test_owner_summary_question_artifact_and_history_routes(self):
         code, created = self.call("POST", "/v1/teams", body={"objective": "x", "participants": []})
         run_id = created["team"]["id"]
@@ -162,24 +252,20 @@ class TeamExecutionAPI(unittest.TestCase):
                 data = json.dumps(body).encode()
                 return urllib.request.urlopen(urllib.request.Request(base + path, data=data, method='POST',
                     headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'}))
-            team = json.load(urllib.request.urlopen(urllib.request.Request(base + '/v1/teams/' + run,
-                headers={'Authorization': 'Bearer ' + token})))['team']
-            assignment = next(a for a in team['assignments'] if a['participant_id'] == participant)
+            def inbox():
+                return json.load(urllib.request.urlopen(urllib.request.Request(
+                    base + '/v1/teams/' + run + '/inbox?unreadOnly=true',
+                    headers={'Authorization': 'Bearer ' + token})))['events']
+            assignment = next(e for e in inbox() if e['kind'] == 'assignment')
             if participant == 'b' and 'tag b after completion' in task['input']:
                 response = post('/v1/teams/' + run + '/messages', {'recipientId': 'a', 'body': 'peer reply',
-                    'assignmentId': assignment['id']})
+                    'assignmentId': assignment['assignment_id']})
                 payload = json.load(response)
                 assert all('attempt' not in item for item in payload.get('wake', [])), \
                     'a participant wake leaked an attempt'
             if participant == 'a' and 'peer reply' in task['input']:
                 post('/v1/teams/' + run + '/messages', {'recipientId': 'lead', 'body': 'peer result integrated',
-                    'assignmentId': assignment['id']})
-                latest = json.load(urllib.request.urlopen(urllib.request.Request(base + '/v1/teams/' + run,
-                    headers={'Authorization': 'Bearer ' + token})))['team']
-                reply = next(e for e in latest['events'] if e['body'] == 'peer reply')
-                post('/v1/teams/' + run + '/conclusions', {'threadId': reply['thread_id'],
-                    'summary': 'Peer result verified', 'rationale': 'The reply addresses the assigned review.',
-                    'action': 'Integrate the result', 'needsLead': True})
+                    'assignmentId': assignment['assignment_id']})
             print(json.dumps({'protocolVersion': 'relay.adapter/v1', 'status': 'completed',
                               'output': participant + ' completed'}))
         """ % self.base)
@@ -226,10 +312,7 @@ class TeamExecutionAPI(unittest.TestCase):
         run = server.TEAM_STORE.get_run(run_id)
         self.assertIn("peer reply", [event["body"] for event in run["events"]])
         self.assertIn("peer result integrated", [event["body"] for event in run["events"]])
-        conclusion = next(event for event in run["events"] if event["kind"] == "conclusion")
-        self.assertIn("Peer result verified", conclusion["body"])
-        _, lead_inbox = self.call("GET", f"/v1/teams/{run_id}/inbox")
-        self.assertIn(conclusion["id"], [event["id"] for event in lead_inbox["events"]])
+        self.assertFalse([event for event in run["events"] if event["kind"] == "conclusion"])
         self.assertEqual(len([item for item in attempts if item["request_id"].startswith("wake:")]), 2)
 
 
