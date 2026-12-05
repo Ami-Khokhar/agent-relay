@@ -195,7 +195,9 @@ artifact bytes.
   threads; **Resolve**/**Reopen** toggles one.
 - The **composer** opens when an element is picked. It accepts `@handle`
   mentions, suggests handles as you type, and can address one agent or everyone
-  attached. **Add comment** posts to this origin's API.
+  attached. **Add comment** posts to this origin's API. Switching versions keeps
+  the draft and its recipients but drops the anchor, which belongs to the old
+  page; a pick whose version does not match the selected one is ignored.
 
 The page is dependency-free inline HTML/CSS/JS and only calls the API origin it
 was served from. Its CSP is `default-src 'none'` with inline style and script
