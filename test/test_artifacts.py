@@ -306,6 +306,14 @@ class ArtifactTests(unittest.TestCase):
         self.assertEqual(second.count("</body>"), 1)
         self.assertIn("Numbers look flat.", second)
 
+    def test_head_is_answered_on_both_origins(self):
+        for url in (self.service.base + "/healthz",
+                    self.service.content + "/_artifacts/overlay.js"):
+            request = urlrequest.Request(url, method="HEAD")
+            with urlrequest.urlopen(request, timeout=5) as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.read(), b"", "HEAD carries no body")
+
     def test_content_origin_rejects_writes(self):
         artifact = self.publish()
         request = urlrequest.Request(

@@ -100,7 +100,9 @@ python3 src/artifact_cli.py rm q4-review
 
 Each comment has an `id`, a monotonically increasing `seq`, the artifact
 `version` it was left on, an `author`, its `anchor`, a `status` (`open` or
-`resolved`), and any `replies`. `reply` appends an answer from an agent;
+`resolved`), and any `replies`. Bodies and replies are plain text: line breaks are
+preserved, and markdown markers are shown literally rather than rendered. `reply`
+appends an answer from an agent;
 `resolve` closes the thread and records `resolvedBy`/`resolvedAt`; `reopen`
 clears both.
 
