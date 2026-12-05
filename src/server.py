@@ -32,6 +32,7 @@ from urllib import request as urlrequest
 from urllib.parse import parse_qs, urlsplit
 
 import pressure
+import principals as principals_config
 import update_transaction
 from teams import TeamError
 from team_execution import TeamExecutionError, TeamExecutor
@@ -1888,14 +1889,15 @@ def _delegation_error(parent, agent):
     return None
 
 
-def _list_tasks(session_id=None, status=None, limit=100):
+def _list_tasks(session_id=None, status=None, limit=100, principal=None):
     # One lock hold covers the filter, the order and every render: the listing then describes the
     # tasks as they were at one instant, and no render walks a dict a writer is still updating
     # (every write to a live task dict holds LOCK — see visible and docs/decisions.md).
     with LOCK:
         tasks = [task for task in TASKS.values()
                  if (session_id is None or task.get("sessionId") == session_id)
-                 and (status is None or task["status"] == status)]
+                 and (status is None or task["status"] == status)
+                 and (principal is None or task.get("principal") == principal)]
         tasks.sort(key=lambda task: task.get("createdAt") or "", reverse=True)
         return [visible(task) for task in tasks[:limit]]
 
@@ -2332,7 +2334,8 @@ def _team_view(store, run_id, principal, owner):
     return view
 
 
-def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _team_participant=None):
+def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _team_participant=None,
+                  _principal=None):
     """Validate one task request and enqueue it. Returns ``(status, body)``.
 
     Called by ``POST /v1/tasks``, so every task request is validated in one place.
@@ -2348,6 +2351,11 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
     agent = AGENTS.get(request.get("agentId"))
     if agent is None:
         return 404, {"error": "unknown_agent"}
+    if _principal is not None and not principals_config.allows_agent(_principal, agent["id"]):
+        # The grant is the whole authority a remote key carries: name an agent outside it and
+        # nothing is created, rather than creating a task no key was allowed to ask for.
+        return 403, {"error": "agent_not_allowed",
+                     "message": f"this key may not use agent {agent['id']}"}
     input_text = request.get("input")
     if not _valid(input_text, MAX_BODY):
         return 400, {"error": "input_required"}
@@ -2419,7 +2427,9 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
         return 400, {
             "error": "invalid_timeout",
             "message": f"timeoutMs exceeds A2A_RELAY_MAX_TIMEOUT_MS ({MAX_TIMEOUT_MS})"}
-    request_key = None if request_id is None else f"{agent['id']}\0{request_id}"
+    # Scoped by submitter: a repeated requestId from another key must not replay this task.
+    owner_id = "" if _principal is None else _principal["id"]
+    request_key = None if request_id is None else f"{agent['id']}\0{owner_id}\0{request_id}"
     with LOCK:
         prior = REQUEST_IDS.get(request_key) if request_key else None
         if prior is not None:
@@ -2488,6 +2498,8 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
             # caller which instructions are in force without echoing them into every poll.
             task["role"] = role["id"]
             task["rolePromptSha256"] = _role_sha(agent)
+        if _principal is not None:
+            task["principal"] = _principal["id"]
         if request_key:
             task["requestId"] = request_id
             task["_request_key"] = request_key
@@ -2555,21 +2567,31 @@ WORKFLOW_ENGINE = WorkflowEngine(
 MCP_PATH = "/mcp"
 MCP_HANDLERS = {}
 MCP_HANDLERS_LOCK = threading.Lock()
+PRINCIPALS = {}
 
 
-def mcp_handler(base_url):
+def load_principals(path=None):
+    """The remote keys, reloaded whole. A broken file refuses every key (see principals.py)."""
+    global PRINCIPALS
+    PRINCIPALS = principals_config.load(path)
+    return PRINCIPALS
+
+
+def mcp_handler(base_url, token=None):
     """The stdio tool table, served over HTTP.
 
     ``mcp_server.create_http_handler`` maps tool arguments onto ``/v1`` calls. Serving that same
     map at ``/mcp`` keeps one description of every tool instead of a second copy in this file.
-    The handler is built once per base URL and reused, so a request costs no re-import.
+    The handler is built once per base URL and credential and reused: a principal's own key
+    travels on the loopback call, so ``/v1`` sees one identity and never a header it must trust.
     """
+    key = (base_url, token)
     with MCP_HANDLERS_LOCK:
-        handler = MCP_HANDLERS.get(base_url)
+        handler = MCP_HANDLERS.get(key)
         if handler is None:
             import mcp_server
-            handler = mcp_server.create_http_handler(base_url=base_url)
-            MCP_HANDLERS[base_url] = handler
+            handler = mcp_server.create_http_handler(base_url=base_url, token=token)
+            MCP_HANDLERS[key] = handler
         return handler
 
 
@@ -2593,6 +2615,31 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("content-length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _owned(self, task):
+        """The task when this caller may see it. A principal sees only what it submitted."""
+        if self.client is None:
+            return task
+        if task is not None and task.get("principal") == self.client["id"]:
+            return task
+        return None
+
+    def _principal_refusal(self, name):
+        """Why this principal may not call ``name`` now, or ``None`` when it may."""
+        client = self.client
+        if client is None:
+            return None
+        if not principals_config.allows_tool(client, name):
+            return {"code": -32602, "message": f"tool_not_allowed: {name}"}
+        if name == "delegate":
+            with LOCK:
+                running = sum(1 for task in TASKS.values()
+                              if task.get("principal") == client["id"]
+                              and task["status"] in ("queued", "running"))
+            if running >= client["maxConcurrent"]:
+                return {"code": -32000,
+                        "message": f"principal_budget: {client['maxConcurrent']} active"}
+        return None
 
     def _mcp(self):
         """Answer one JSON-RPC request over Streamable HTTP, with the stdio tool table."""
@@ -2623,7 +2670,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("content-length", "0")
             self.end_headers()
             return
-        handler = mcp_handler("http://127.0.0.1:%d" % self.server.server_address[1])
+        if rpc["method"] == "tools/call":
+            refusal = self._principal_refusal((rpc.get("params") or {}).get("name"))
+            if refusal is not None:
+                return self._json(200, {"jsonrpc": "2.0", "id": rpc["id"], "error": refusal},
+                                  headers={"cache-control": "no-store"})
+        header = self.headers.get("authorization") or ""
+        token = header.partition(" ")[2].strip() if self.client is not None else None
+        handler = mcp_handler("http://127.0.0.1:%d" % self.server.server_address[1], token)
         try:
             result = handler(rpc)
         except Exception as exc:  # noqa: BLE001 - reported as a JSON-RPC error, never a crash
@@ -2634,6 +2688,10 @@ class Handler(BaseHTTPRequestHandler):
                 error = {"code": -32603, "message": str(exc)}
             response = {"jsonrpc": "2.0", "id": rpc["id"], "error": error}
         else:
+            if self.client is not None and rpc["method"] == "tools/list":
+                result = {**result,
+                          "tools": [tool for tool in result["tools"]
+                                    if principals_config.allows_tool(self.client, tool["name"])]}
             response = {"jsonrpc": "2.0", "id": rpc["id"], "result": result}
         return self._json(200, response, headers={"cache-control": "no-store"})
 
@@ -2669,23 +2727,26 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(405, {"error": "method_not_allowed"})
             principal = self._team_principal()
             owner = self._authorized()
+            self.client = None if owner else principals_config.resolve(
+                PRINCIPALS, self.headers.get("authorization"))
             if path == MCP_PATH:
                 if method != "POST":
                     return self._json(405, {"error": "method_not_allowed"},
                                       headers={"allow": "POST"})
-                if not owner:
+                if not owner and self.client is None:
                     self.close_connection = True
                     return self._json(401, {"error": "unauthorized",
                                             "message": unauthorized_message()},
                                       headers={"www-authenticate": "Bearer"})
                 return self._mcp()
             team_path = path == "/v1/teams" or path.startswith("/v1/teams/")
-            if path.startswith("/v1/") and not owner and principal is None:
+            if path.startswith("/v1/") and not owner and principal is None and self.client is None:
                 self.close_connection = True
                 return self._json(401, {"error": "unauthorized",
                                         "message": unauthorized_message()},
                                   headers={"www-authenticate": "Bearer"})
-            if path.startswith("/v1/") and not owner and (not team_path or principal is None):
+            if (path.startswith("/v1/") and not owner and self.client is None
+                    and (not team_path or principal is None)):
                 return self._json(403, {"error": "forbidden"})
             if path.startswith("/v1/"):
                 with LOCK:
@@ -2709,8 +2770,11 @@ class Handler(BaseHTTPRequestHandler):
                     # Re-read the query with blank values kept, so "?tag=" names a tag no
                     # agent can carry instead of silently dropping the filter.
                     tags = parse_qs(parsed.query, keep_blank_values=True).get("tag")
-                    return self._json(200, {"agents": _agent_listing(tags),
-                                            "revision": REVISION})
+                    agents = _agent_listing(tags)
+                    if self.client is not None:
+                        allowed = set(self.client["agents"])
+                        agents = [agent for agent in agents if agent["id"] in allowed]
+                    return self._json(200, {"agents": agents, "revision": REVISION})
                 return self._json(405, {"error": "method_not_allowed"})
             if path == "/v1/tasks":
                 if method == "POST":
@@ -2807,7 +2871,7 @@ class Handler(BaseHTTPRequestHandler):
                 if method == "GET":
                     return self._get_task(task_id, query)
                 if method == "DELETE":
-                    return self._cancel(TASKS.get(task_id))
+                    return self._cancel(self._owned(TASKS.get(task_id)))
                 return self._json(405, {"error": "method_not_allowed"})
             return self._json(404, {"error": "not_found"})
         except Exception as exc:  # noqa: BLE001 - never leak a stack trace to the client
@@ -3098,7 +3162,7 @@ class Handler(BaseHTTPRequestHandler):
         error, payload = self._read_json_body()
         if error:
             return self._json(error, payload)
-        status, body = _create_task(payload)
+        status, body = _create_task(payload, _principal=self.client)
         wait_ms = payload.get("waitMs")
         if status == 202 and wait_ms:
             # _create_task validated the wait before it created the task, so a submission that
@@ -3171,7 +3235,10 @@ class Handler(BaseHTTPRequestHandler):
             if not _is_valid_wait(wait_ms):
                 return self._json(400, _invalid_wait())
             task = _wait_for_terminal(task_id, wait_ms)
+        task = self._owned(task)
         if task is None:
+            # A principal's miss and another principal's task answer the same way, so the
+            # response never confirms that a task it may not read exists.
             return self._json(404, {"error": "unknown_task"})
         result = visible(task, include_input == "true")
         if wait_ms is not None and result["status"] in ("queued", "running"):
@@ -3199,7 +3266,8 @@ class Handler(BaseHTTPRequestHandler):
             if limit <= 0:
                 return self._json(400, {"error": "invalid_limit"})
         limit = min(limit, MAX_TASKS)
-        return self._json(200, {"tasks": _list_tasks(session_id, status, limit)})
+        owner = None if self.client is None else self.client["id"]
+        return self._json(200, {"tasks": _list_tasks(session_id, status, limit, owner)})
 
     def _submit_workflow(self):
         error, spec = self._read_json_body()
@@ -3342,9 +3410,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(403, {"error": "forbidden"})
         try:
             path = reload_registry()
+            keys = load_principals()
         except (OSError, ValueError) as exc:
             return self._json(400, {"error": "configuration_error", "message": str(exc)})
-        return self._json(200, {"ok": True, "agents": len(AGENTS), "registry": str(path)})
+        return self._json(200, {"ok": True, "agents": len(AGENTS), "registry": str(path),
+                                "principals": len(keys)})
 
     def _cancel(self, task):
         if task is None:
@@ -3393,6 +3463,12 @@ def main():
         REGISTRY_PATH = str(path)
     except (OSError, ValueError) as exc:
         _log(f"Configuration error: {exc}", err=True)
+        return 1
+    try:
+        load_principals()
+    except (OSError, ValueError) as exc:
+        # A broken principals file closes the remote door instead of opening it to everyone.
+        _log(f"Principals configuration error: {exc}", err=True)
         return 1
     REVISION = deployed_revision(CHECKOUT_ROOT)
     _load_update_barrier()

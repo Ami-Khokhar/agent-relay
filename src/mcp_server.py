@@ -714,12 +714,14 @@ def _transport_error(exc, timeout):
     return RelayError(None, {"error": "relay_request_failed", "message": message}, message)
 
 
-def _http_request(base_url, path, method="GET", body=None, timeout=10.0):
+def _http_request(base_url, path, method="GET", body=None, timeout=10.0, token_override=None):
     from urllib import error as urlerror
 
     data = None
     headers = {}
-    token = _token_for_path(path)
+    # A caller that already holds a credential passes it here: the client's own key reaches the
+    # relay unchanged, so the endpoint the relay serves never forges an identity.
+    token = token_override if token_override is not None else _token_for_path(path)
     if token:
         parsed = urlsplit(base_url)
         if parsed.scheme != "https" and not _loopback(base_url):
@@ -829,7 +831,7 @@ def _retry_after_autostart(exc):
     return exc.status is None and (exc.data or {}).get("error") == RELAY_UNREACHABLE
 
 
-def _relay_request(base_url, path, method="GET", body=None, timeout=10.0):
+def _relay_request(base_url, path, method="GET", body=None, timeout=10.0, token_override=None):
     """Issue a relay request, starting the HTTP service on demand for loopback URLs.
 
     Only a refused connection is retried, and only after an autostart: no byte was sent, so
@@ -838,18 +840,27 @@ def _relay_request(base_url, path, method="GET", body=None, timeout=10.0):
     wait is spent and a POST may already be submitted — so it is raised as it is.
     """
     try:
-        return _http_request(base_url, path, method=method, body=body, timeout=timeout)
+        return _http_request(base_url, path, method=method, body=body, timeout=timeout,
+                             **({"token_override": token_override}
+                                if token_override is not None else {}))
     except RelayError as exc:
         if not _retry_after_autostart(exc):
             raise
         if not _maybe_start_relay(base_url):
             raise
-        return _http_request(base_url, path, method=method, body=body, timeout=timeout)
+        return _http_request(base_url, path, method=method, body=body, timeout=timeout,
+                             **({"token_override": token_override}
+                                if token_override is not None else {}))
 
 
-def create_http_handler(base_url=None, timeout=None):
+def create_http_handler(base_url=None, timeout=None, token=None):
     base_url = base_url if base_url is not None else RELAY_URL
     timeout = timeout if timeout is not None else REQUEST_TIMEOUT_MS / 1000.0
+
+    def relay(path, method="GET", body=None, timeout=10.0):
+        """This handler's relay call, carrying the credential the handler was built with."""
+        return _relay_request(base_url, path, method=method, body=body, timeout=timeout,
+                              **({"token_override": token} if token is not None else {}))
 
     def handle(rpc):
         method = rpc.get("method")
@@ -920,7 +931,7 @@ def create_http_handler(base_url=None, timeout=None):
                     _invalid(str(exc))
             elif name == "list_agents":
                 _arguments_for(rpc, [])
-                value = _relay_request(base_url, "/v1/agents", timeout=timeout)
+                value = relay("/v1/agents", timeout=timeout)
             elif name == "delegate":
                 args = _arguments_for(rpc, ["agentId", "input", "sessionId", "requestId",
                                             "timeoutMs", "cwd", "options", "readOnly", "waitMs"])
@@ -958,7 +969,7 @@ def create_http_handler(base_url=None, timeout=None):
                 try:
                     # The relay now long-polls the submission itself when waitMs is set, so the
                     # POST can hold for the whole wait, like the follow-up long poll below.
-                    value = _relay_request(base_url, "/v1/tasks", method="POST", body=payload,
+                    value = relay("/v1/tasks", method="POST", body=payload,
                                            timeout=max(timeout, wait_ms / 1000.0 + 5) if wait_ms else timeout)
                 except RelayError as exc:
                     if not wait_ms:
@@ -978,7 +989,7 @@ def create_http_handler(base_url=None, timeout=None):
                     # Nothing was created, so the retry cannot duplicate the task, even with a
                     # requestId. The relay blocks this POST for the clamped wait, so the retry
                     # needs the same budget the first attempt got, not the plain timeout.
-                    value = _relay_request(base_url, "/v1/tasks", method="POST", body=payload,
+                    value = relay("/v1/tasks", method="POST", body=payload,
                                            timeout=max(timeout, wait_ms / 1000.0 + 5))
                 # A submission that waited answers with waitExpired when the wait ran out (a
                 # 202 carries none): long-polling again would double the caller's wait budget.
@@ -1026,18 +1037,18 @@ def create_http_handler(base_url=None, timeout=None):
                 max_wait = args.get("maxWaitMs")
                 if max_wait is None:
                     # No wait was asked for, so read the current state and return at once.
-                    value = _relay_request(base_url, task_path, timeout=timeout)
+                    value = relay(task_path, timeout=timeout)
                 else:
                     if not _is_positive_int(max_wait):
                         _invalid("maxWaitMs must be a positive integer")
                     try:
-                        value = _relay_request(base_url, f"{task_path}?waitMs={max_wait}",
+                        value = relay(f"{task_path}?waitMs={max_wait}",
                                                timeout=max(timeout, max_wait / 1000.0 + 5))
                     except RelayError as exc:
                         limit = _relay_wait_limit(base_url, exc, max_wait)
                         if limit is None:
                             raise
-                        value = _relay_request(base_url, f"{task_path}?waitMs={limit}",
+                        value = relay(f"{task_path}?waitMs={limit}",
                                                timeout=max(timeout, limit / 1000.0 + 5))
                         value.update(waitMs=limit, waitClamped=True)
             elif name == "get_task":
@@ -1048,7 +1059,7 @@ def create_http_handler(base_url=None, timeout=None):
                 path = "/v1/tasks/" + quote(args["taskId"], safe="")
                 if args.get("includeInput"):
                     path += "?includeInput=true"
-                value = _relay_request(base_url, path, timeout=timeout)
+                value = relay(path, timeout=timeout)
             elif name == "list_tasks":
                 args = _arguments_for(rpc, ["sessionId", "status", "limit"])
                 params = {}
@@ -1064,18 +1075,18 @@ def create_http_handler(base_url=None, timeout=None):
                         _invalid("limit must be a positive integer")
                     params["limit"] = args["limit"]
                 path = "/v1/tasks" + (f"?{urlencode(params)}" if params else "")
-                value = _relay_request(base_url, path, timeout=timeout)
+                value = relay(path, timeout=timeout)
             elif name == "cancel_task":
                 args = _arguments_for(rpc, ["taskId"])
                 _non_empty(args, "taskId", 128)
-                value = _relay_request(base_url, "/v1/tasks/" + quote(args["taskId"], safe=""),
+                value = relay("/v1/tasks/" + quote(args["taskId"], safe=""),
                                        method="DELETE", timeout=timeout)
             elif name == "run_workflow":
                 args = _arguments_for(rpc, ["spec", "specPath", "waitMs"])
                 if "waitMs" in args and not _is_positive_int(args["waitMs"]):
                     _invalid("waitMs must be a positive integer")
                 spec = _workflow_spec(args)
-                value = _relay_request(base_url, "/v1/workflows", method="POST", body=spec,
+                value = relay("/v1/workflows", method="POST", body=spec,
                                        timeout=timeout)
                 wait_ms = args.get("waitMs")
                 if wait_ms and value.get("status") in ("queued", "running"):
@@ -1116,21 +1127,21 @@ def create_http_handler(base_url=None, timeout=None):
                 params = urlencode({"sessionId": args["sessionId"], "after": after})
                 if max_wait is None:
                     # No wait was asked for, so read the feed as it stands and return at once.
-                    value = _relay_request(base_url, f"/v1/workflows/events?{params}",
+                    value = relay(f"/v1/workflows/events?{params}",
                                            timeout=timeout)
                 else:
                     if not _is_positive_int(max_wait):
                         _invalid("maxWaitMs must be a positive integer")
                     path = f"/v1/workflows/events?{params}&waitMs={max_wait}"
                     try:
-                        value = _relay_request(base_url, path,
+                        value = relay(path,
                                                timeout=max(timeout, max_wait / 1000.0 + 5))
                     except RelayError as exc:
                         limit = _relay_wait_limit(base_url, exc, max_wait)
                         if limit is None:
                             raise
                         path = f"/v1/workflows/events?{params}&waitMs={limit}"
-                        value = _relay_request(base_url, path,
+                        value = relay(path,
                                                timeout=max(timeout, limit / 1000.0 + 5))
                         value.update(waitMs=limit, waitClamped=True)
             elif name == "list_workflows":
@@ -1148,7 +1159,7 @@ def create_http_handler(base_url=None, timeout=None):
                         _invalid("limit must be a positive integer")
                     params["limit"] = args["limit"]
                 path = "/v1/workflows" + (f"?{urlencode(params)}" if params else "")
-                value = _relay_request(base_url, path, timeout=timeout)
+                value = relay(path, timeout=timeout)
             elif name == "cancel_workflow":
                 args = _arguments_for(rpc, ["workflowId"])
                 _non_empty(args, "workflowId", 128)
@@ -1182,10 +1193,10 @@ def create_http_handler(base_url=None, timeout=None):
                             or any(not isinstance(item, dict) for item in participants)):
                         _invalid("participants must be a non-empty array of participant objects")
                     body = {key: args[key] for key in ("objective", "participants", "limits") if key in args}
-                    value = _relay_request(base_url, "/v1/teams", method="POST", body=body, timeout=timeout)
+                    value = relay("/v1/teams", method="POST", body=body, timeout=timeout)
                 elif name == "list_teams":
                     _arguments_for(rpc, [])
-                    value = _relay_request(base_url, "/v1/teams", timeout=timeout)
+                    value = relay("/v1/teams", timeout=timeout)
                 else:
                     route_args = {
                         "get_team": (["teamId"], "", "GET", ()),
@@ -1226,7 +1237,7 @@ def create_http_handler(base_url=None, timeout=None):
                                 break
                             request_timeout = timeout if max_wait is None else min(timeout, max(0.001, remaining))
                             attempted = True
-                            value = _relay_request(base_url, team_path, timeout=request_timeout)
+                            value = relay(team_path, timeout=request_timeout)
                             events = value.get("events")
                             if not isinstance(events, list) or events or max_wait is None:
                                 break
@@ -1252,17 +1263,17 @@ def create_http_handler(base_url=None, timeout=None):
                             if not isinstance(args["unreadOnly"], bool):
                                 _invalid("unreadOnly must be a boolean")
                             query = "?" + urlencode({"unreadOnly": str(args["unreadOnly"]).lower()})
-                        value = _relay_request(base_url, team_path + suffix + query, timeout=timeout)
+                        value = relay(team_path + suffix + query, timeout=timeout)
                     else:
                         body = {key: value for key, value in args.items() if key != "teamId"}
                         if name == "answer_team_user_question":
                             suffix += "/" + quote(args["questionId"], safe="")
                             body = {"answer": args["answer"]}
-                        value = _relay_request(base_url, team_path + suffix, method=verb,
+                        value = relay(team_path + suffix, method=verb,
                                                body=body, timeout=timeout)
             elif name == "get_pressure":
                 _arguments_for(rpc, [])
-                value = _relay_request(base_url, "/v1/pressure", timeout=timeout)
+                value = relay("/v1/pressure", timeout=timeout)
             else:
                 raise RpcError(-32602, f"Unknown tool: {name or ''}")
         except RpcError:
