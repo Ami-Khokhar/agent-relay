@@ -56,6 +56,7 @@ class ArtifactWebTests(unittest.TestCase):
         self.assertIn("initialFrameSrc !== base + \"?review=1\"", view,
                       "the first paint uses the markup frame instead of navigating twice")
         self.assertIn('"version-chip", "newversion"', view)
+        self.assertIn("badge.hidden = state.only || !newer", view)
 
     def test_frame_data_is_not_interpolated_into_a_selector(self):
         view = asset("view.html")

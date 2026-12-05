@@ -249,7 +249,8 @@ aside{flex:0 0 45%;border-left:0;border-top:1px solid var(--line)}
       document.getElementById("version-chip").textContent = "v" + state.version;
       var newer = state.version < data.currentVersion;
       var badge = document.getElementById("newversion");
-      badge.hidden = !newer;
+      // A poll must not resurrect the version control in "Artifact only" mode.
+      badge.hidden = state.only || !newer;
       badge.textContent = "Show v" + data.currentVersion;
       // A poll must never reset the reviewer's scroll, so the stage reloads only
       // on first paint; a newer version waits behind the Show vN button.
