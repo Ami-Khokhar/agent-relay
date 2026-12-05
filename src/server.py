@@ -2521,10 +2521,14 @@ def _team_view(store, run_id, principal, owner):
         participant_id = principal[1]
         view["inbox"] = {participant_id: inbox.get(participant_id, [])}
         view["events"] = [event for event in view["events"]
-                           if event.get("actor") in (participant_id, "lead")
-                           or event.get("recipient") == participant_id]
+                           if (event.get("recipient") in (None, participant_id)
+                               or event.get("actor") == participant_id)
+                           and (event.get("actor") in (participant_id, "lead")
+                                or event.get("recipient") == participant_id)]
         # An assignment carries the task text for one worker and an attempt carries
-        # its prompt and result, so a participant sees only its own.
+        # its prompt and result, so a participant sees only its own. The lead's
+        # assignment event repeats that text, so the event filter drops the ones
+        # addressed to another participant.
         mine = {assignment["id"] for assignment in view["assignments"]
                 if assignment.get("participant_id") == participant_id}
         view["assignments"] = [assignment for assignment in view["assignments"]
