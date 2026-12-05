@@ -10,8 +10,7 @@ import os
 import time
 import uuid
 
-from teams import (ACTIVE_ATTEMPT_STATUSES, COMMUNICATION_CAPABILITIES, EDITING_PURPOSES,
-                   PURPOSE_PHASES, TeamError)
+from teams import ACTIVE_ATTEMPT_STATUSES, EDITING_PURPOSES, PURPOSE_PHASES, TeamError
 
 
 class TeamExecutionError(Exception):
