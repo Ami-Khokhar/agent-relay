@@ -161,7 +161,7 @@ class TeamExecutionAPI(unittest.TestCase):
             post_code, _ = call('POST', '/v1/teams/' + run + '/messages', {
                 'recipientId': 'lead', 'body': 'worker mcp result',
                 'assignmentId': assignment['assignment_id']})
-            team_code, _ = call('GET', '/v1/teams/' + run)
+            team_code, team_view = call('GET', '/v1/teams/' + run)
             assign_code, _ = call('POST', '/v1/teams/' + run + '/assignments',
                                   {'participantId': participant, 'assignment': 'steal'})
             attempts_code, _ = call('GET', '/v1/teams/' + run + '/attempts')
@@ -174,6 +174,8 @@ class TeamExecutionAPI(unittest.TestCase):
             print(json.dumps({'protocolVersion': 'relay.adapter/v1', 'status': 'completed',
                 'output': json.dumps({'mode': mode, 'owner_token': 'owner-secret' in text,
                     'inbox': inbox_code, 'post': post_code, 'team': team_code,
+                    'team_inbox': sorted(team_view['team']['inbox']),
+                    'team_provenance': 'provenance' in team_view['team'],
                     'assign': assign_code, 'attempts': attempts_code,
                     'questions': questions_code, 'close': close_code,
                     'conclusions': conclusion_code, 'tasks': task_code})}))
@@ -196,8 +198,12 @@ class TeamExecutionAPI(unittest.TestCase):
         result = json.loads(task["output"])
         self.assertEqual(result["mode"], "0o600")
         self.assertFalse(result["owner_token"])
-        self.assertEqual((result["inbox"], result["post"]), (200, 200))
-        for key in ("team", "assign", "attempts", "questions", "close", "conclusions", "tasks"):
+        self.assertEqual((result["inbox"], result["post"], result["team"]), (200, 200, 200))
+        # The single team read is the already-filtered participant view: its own inbox only,
+        # and no dispatch provenance, which carries host paths for every assignment.
+        self.assertEqual(result["team_inbox"], ["worker"])
+        self.assertFalse(result["team_provenance"])
+        for key in ("assign", "attempts", "questions", "close", "conclusions", "tasks"):
             self.assertEqual(result[key], 403, key)
         mcp_dir = server.STATE_DIR / "mcp"
         self.assertEqual(list(mcp_dir.glob("*.json")), [])

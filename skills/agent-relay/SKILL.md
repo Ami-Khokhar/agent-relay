@@ -355,8 +355,9 @@ connecting to the relay's TCP port, so the agent cannot call the relay — a tea
 communicable participant capability may reach only the team-message surface on that port, and
 every file/git write deny still applies; and the
 `AGENT_RELAY_TOKEN` / `A2A_RELAY_TOKEN` variables, which a sandboxed task never receives. A
-sandboxed task therefore cannot delegate through the relay. A read-only team task reaches only team
-messages, its inbox, and acknowledgment, so it also cannot delegate or assign work.
+sandboxed task therefore cannot delegate through the relay. A read-only team task reaches only its
+own team view, team messages, its inbox, and acknowledgment, so it also cannot delegate or assign
+work.
 
 The git lookup fails closed: if a `.git` file or directory (or a directory with `HEAD`, `objects`
 and `refs`, as a bare repository has) exists at or above the `cwd` and git cannot say where the
