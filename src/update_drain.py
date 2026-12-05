@@ -209,16 +209,18 @@ def acquire_drain(base_url, transaction_id, *, token, revision=None,
                 time.sleep(POLL_S)
                 continue
             if exc.code == "drain_unreachable":
-                # The acquire may have been applied before the transport died;
-                # repeating the same transactionId recovers its capability.
+                # The acquire may have been applied before the transport died.
+                # Only that call's own requestId gets the capability back, and
+                # a new process never presents it, so a repeat only inspects.
                 raise DrainError("drain_unreachable",
                                  "%s; if the acquire reached the relay its hold stands — "
-                                 "repeat the acquire with --transaction-id %s to receive "
-                                 "that capability again (a replay is marked reacquired and "
-                                 "is never released here), or run `python3 src/safe_update.py "
-                                 "recover-abort %s` if it prepared an activation. A hold "
-                                 "whose owning process is gone and which has no prepared "
-                                 "record ends only when the relay restarts"
+                                 "repeating the acquire with --transaction-id %s only "
+                                 "inspects that hold (it is answered as reacquired, without "
+                                 "its capability, and is never released here), or run "
+                                 "`python3 src/safe_update.py recover-abort %s` if it "
+                                 "prepared an activation. A hold whose owning process is "
+                                 "gone and which has no prepared record ends only when the "
+                                 "relay restarts"
                                  % (exc, transaction_id, transaction_id))
             raise
         if status == 200:

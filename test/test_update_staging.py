@@ -241,6 +241,18 @@ class InspectTest(_Case):
             self.assertIn(update_staging.SINGLE_ORIGIN, message)
             self.assertNotIn("no error output", message)
 
+    def test_a_newline_in_another_config_value_cannot_fabricate_an_origin(self):
+        # Splitting `git config --list` output on newlines let a value shape
+        # itself into a fake remote.origin.url line, so a checkout with no
+        # origin passed. The NUL-separated read keeps it one value.
+        with _Fixture() as fixture:
+            _run_git(fixture.repo, "remote", "remove", "origin")
+            _run_git(fixture.repo, "config", "local.decoy",
+                     "x\nremote.origin.url=" + update_staging.SINGLE_ORIGIN)
+            with self.assertRaises(update_staging.StagingError) as caught:
+                update_staging.inspect_checkout(fixture.repo, git=update_staging.default_git())
+            self.assertIn("no origin remote", str(caught.exception))
+
     def test_tracked_path_is_read_whole_from_the_index(self):
         # `ls-files -s` is '<mode> <object> <stage>\t<path>': the path after the
         # tab is the real one, even when it contains a tab itself.

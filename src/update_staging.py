@@ -146,19 +146,29 @@ class Git:
         """Read the repository config BEFORE any command that could execute a
         checkout filter, and refuse the definitions that can redirect git to
         code: filters, custom hook paths, config includes, per-URL rewrites and
-        submodule definitions. Returns the inspected ``key=value`` lines, so a
-        caller that needs one key reads it from this same, already-gated read."""
-        lines = self.run("config", "--local", "--list", cwd=cwd).splitlines()
+        submodule definitions. Returns the inspected ``(key, value)`` pairs, so
+        a caller that needs one key reads it from this same, already-gated read.
+
+        ``-z`` separates records with NUL and the key from its value with a
+        newline, so a value that itself contains a newline — including one
+        shaped like another config line — cannot fabricate a record.
+        """
+        records = self.run("config", "--local", "--list", "-z", cwd=cwd).split("\0")
+        pairs = []
         offending = set()
-        for line in lines:
-            key = line.split("=", 1)[0].lower()
+        for record in records:
+            if not record:
+                continue
+            key, _, value = record.partition("\n")
+            key = key.lower()
+            pairs.append((key, value))
             if key.split(".", 1)[0] in ("filter", "include", "includeif", "submodule", "url") \
                     or key == "core.hookspath":
                 offending.add(key)
         if offending:
             raise StagingError("repository configuration defines %s; refusing git "
                                "that may execute code" % ", ".join(sorted(offending)))
-        return lines
+        return pairs
 
 
 def _plain_private_dir(root, label):
@@ -243,9 +253,8 @@ def inspect_checkout(root, *, git):
         raise StagingError("git reports a linked worktree, not the main checkout; refusing")
     config = git.config_guard(cwd=resolved)
     origins = []
-    for line in config:
-        key, _, value = line.partition("=")
-        if key.lower() == "remote.origin.url":
+    for key, value in config:
+        if key == "remote.origin.url":
             origins.append(value)
     if not origins:
         raise StagingError("checkout has no origin remote; a source checkout must fetch "

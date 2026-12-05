@@ -123,6 +123,31 @@ class InstallerPutsTheCommandOnPathTests(unittest.TestCase):
             self.assertIn(f"left {command}", result.stdout)
 
 
+    def test_install_refuses_to_replace_a_foreign_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = os.path.join(os.path.realpath(tmp), "checkout")
+            _fake_checkout(checkout)
+            env = _installer_env(tmp, checkout)
+            command = os.path.join(tmp, ".local", "bin", "agent-relay")
+            os.makedirs(os.path.dirname(command))
+            with open(command, "w", encoding="utf-8") as handle:
+                handle.write("#!/bin/sh\necho not the installer\n")
+            os.chmod(command, 0o755)
+            with open(command, encoding="utf-8") as handle:
+                foreign = handle.read()
+
+            result = subprocess.run(
+                ["bash", INSTALL_SERVICE, "--no-update-timer"], env=env,
+                cwd=ROOT, capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(result.returncode, 0,
+                                "install must not report success over a foreign file")
+            self.assertIn("refusing to replace it", result.stderr)
+            self.assertIn(command, result.stderr)
+            with open(command, encoding="utf-8") as handle:
+                self.assertEqual(handle.read(), foreign,
+                                 "a foreign command is never truncated or replaced")
+
+
 class InfoTests(unittest.TestCase):
     """agent-relay info names the four facts in one call."""
 

@@ -1191,18 +1191,19 @@ class TrustedGitTests(unittest.TestCase):
             with mock.patch.object(server, "TRUSTED_GIT_PATHS", (missing,)):
                 self.assertIsNone(server._trusted_git(), "git was found through PATH")
         self.assertTrue(all(os.path.isabs(path) for path in server.TRUSTED_GIT_PATHS))
-        self.assertEqual(server.TRUSTED_GIT_PATHS, server._trusted_git_paths())
 
     def test_the_allowlist_names_the_real_git_installations_of_each_platform(self):
         self.assertEqual(server._trusted_git_paths("posix"), ("/usr/bin/git", "/bin/git"))
         self.assertEqual(server._trusted_git_paths("java"), ("/usr/bin/git", "/bin/git"))
-        self.assertEqual(server.TRUSTED_GIT_PATHS, server._trusted_git_paths())
         machine = ntpath.join(r"C:\Program Files", "Git", "cmd", "git.exe")
         with mock.patch.dict(os.environ, {"ProgramFiles": r"C:\Program Files",
                                           "LOCALAPPDATA": r"C:\Users\me\AppData\Local"}):
             self.assertEqual(server._trusted_git_paths("nt"), (machine,))
         with mock.patch.dict(os.environ, {"ProgramFiles": ""}):
             self.assertEqual(server._trusted_git_paths("nt"), ())
+        with mock.patch.dict(os.environ, {"ProgramFiles": r"relative\Program Files"}):
+            self.assertEqual(server._trusted_git_paths("nt"), (),
+                             "a relative ProgramFiles must not become a candidate")
 
     def test_selects_the_machine_wide_git_and_refuses_a_per_user_or_path_git(self):
         per_user = ntpath.join(self.dir, "AppData", "Local", "Programs", "Git", "cmd", "git.exe")

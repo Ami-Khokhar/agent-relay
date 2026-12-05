@@ -23,6 +23,7 @@ reports the exact prior revision.
 
 import argparse
 import http.client
+import math
 import os
 import sys
 import time
@@ -200,7 +201,12 @@ def _stage_receipt(tag, install_dir, state_dir):
     # with a missing or non-numeric createdAt sorts oldest, never newest.
     def _created_at(pair):
         value = pair[1].get("createdAt")
-        return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            return 0
+        try:
+            return value if math.isfinite(value) else 0
+        except (OverflowError, ValueError):  # an integer too large for a float
+            return 0
 
     stored, receipt = max(matches, key=_created_at)
     try:
@@ -386,7 +392,8 @@ def _release_drain_after_failure(base_url, transaction_id, token, acquired):
                 "stands with its existing transaction")
     revision, capability = acquired.get("revision"), acquired.get("capability")
     if not revision or not capability:
-        return "the drain was never acquired"
+        return ("the acquire answer named no releasable capability, so the hold was not "
+                "released and still stands")
     try:
         update_drain.release_drain(base_url, transaction_id, token=token,
                                    revision=revision, capability=capability)
@@ -455,16 +462,20 @@ def cmd_activate(transaction_id, install_dir, *, base_url=None, inspect=None,
     authenticated endpoint carrying the exact full commit plus the barrier's
     transaction ownership — never a mere ok:true or an open port.
 
-    Any failed or uncertain step leaves the transaction durably recorded
-    (``recovery_required``), the admission barrier retained and external
-    state preserved, and is then recovered automatically to the exact prior
-    revision the journal names: the rollback restores the source, restarts
-    the same inspected service boundary only when needed, and holds the
-    barrier until the authenticated endpoint again reports the exact prior
-    revision. A rollback step that itself fails keeps the recovery_required
-    record, its barrier and an actionable remedy: the operator finishes it
-    with ``recover``. A step that failed before the first effect still leaves
-    the prepared transaction recoverable through recover-abort.
+    A failed or uncertain step *before* the journal is durably finalized to
+    ``activated`` leaves the transaction recorded as ``recovery_required``,
+    the admission barrier retained and external state preserved, and is then
+    recovered automatically to the exact prior revision the journal names:
+    the rollback restores the source, restarts the same inspected service
+    boundary only when needed, and holds the barrier until the authenticated
+    endpoint again reports the exact prior revision. A failure of the barrier
+    refresh after that finalize is not rolled back: the activation stands,
+    the record stays ``activated`` and ``recover`` retries the refresh and
+    expunges the record only once admission is verifiably open. A rollback
+    step that itself fails keeps the recovery_required record, its barrier
+    and an actionable remedy: the operator finishes it with ``recover``. A
+    step that failed before the first effect still leaves the prepared
+    transaction recoverable through recover-abort.
     """
     state_dir = _state_dir()
     resolved = Path(install_dir).resolve()
@@ -824,7 +835,7 @@ def cmd_recover(transaction_id, *, base_url=None, inspect=None, restart=None,
         # recover-abort owns this phase and rebuilds a missing barrier itself
         raise UpdateError("the transaction is in phase %r; recover recovers only a "
                           "failed activation (recovery_required), recover-abort aborts "
-                          "a prepared one." % record["phase"])
+                          "a prepared or draining one." % record["phase"])
     if record["phase"] not in update_transaction.TERMINAL_PHASES:
         # an interrupted activation: the journal and its barrier are two
         # writes, so a crash between them leaves a live record with no
@@ -967,7 +978,12 @@ def _restore_barrier(transaction_id, *, state_dir, base_url, token):
     rebuilt; a barrier already on disk is left exactly as it is, and one naming
     another transaction refuses rather than being overwritten.
     """
-    if update_transaction.read_barrier(state_dir=state_dir) is not None:
+    barrier = update_transaction.read_barrier(state_dir=state_dir)
+    if barrier is not None:
+        if barrier.get("transactionId") != transaction_id:
+            raise UpdateError(
+                "an admission barrier naming %s is present; refusing to overwrite "
+                "another transaction's barrier" % barrier.get("transactionId"))
         return False
     if update_transaction.restore_barrier(transaction_id, state_dir=state_dir) is None:
         return False
@@ -1079,7 +1095,8 @@ def cmd_recover_abort(transaction_id, *, base_url=None):
         update_transaction.clear_transaction(transaction_id, state_dir=state_dir)
         print("Transaction %s aborted; the relay hold ended without an explicit release, so "
               "admission reopens after the proof only. A relay that already read this barrier "
-              "keeps refusing until it is restarted. Nothing was ever activated."
+              "keeps refusing until it is restarted or its barrier is refreshed through the "
+              "authenticated update-state endpoint. Nothing was ever activated."
               % transaction_id)
         return 0
     try:
@@ -1092,7 +1109,8 @@ def cmd_recover_abort(transaction_id, *, base_url=None):
     update_transaction.clear_transaction(transaction_id, state_dir=state_dir)
     print("Transaction %s aborted; the drain was released with its capability and admission "
           "reopens. A relay that already read this barrier keeps refusing until it is "
-          "restarted. Nothing was ever activated." % transaction_id)
+          "restarted or its barrier is refreshed through the authenticated update-state "
+          "endpoint. Nothing was ever activated." % transaction_id)
     return 0
 
 
@@ -1165,7 +1183,9 @@ def main(argv=None):
     recover = subcommands.add_parser(
         "recover", help="recover a failed activation (recovery_required) to the exact, "
         "journaled prior revision through the same restricted source/service "
-        "boundary; anything uncertain stays recovery_required with its barrier closed")
+        "boundary; also finishes a terminal record — retry the pending barrier "
+        "refresh of an activated one, and release and prove a rolled_back one's "
+        "drain — while anything uncertain stays recovery_required with its barrier closed")
     recover.add_argument("transaction_id", metavar="TRANSACTION-ID",
                          help="the failed transaction to roll back")
     recover.add_argument("--base-url", default=None,

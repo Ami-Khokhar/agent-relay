@@ -54,7 +54,6 @@ class _FakeResponse:
         self.url, self.body, self.code = url, body, code
         self.msg = "OK" if code == 200 else "Found"
         self.headers = headers or {}
-        self.closed = False
 
     def geturl(self):
         return self.url
@@ -66,7 +65,7 @@ class _FakeResponse:
         return self.body
 
     def close(self):
-        self.closed = True
+        pass
 
     def __enter__(self):
         return self
@@ -294,6 +293,7 @@ class ApprovalTest(unittest.TestCase):
         with self.assertRaises(identity.UpdateError):
             identity.consume_consent(resolved_identity(), state_dir=link, now=NOW + 10)
 
+    @unittest.skipUnless(os.name == "posix", "directory modes are POSIX-only")
     def test_loose_state_directory_is_tightened_before_consent(self):
         self.state.mkdir()
         os.chmod(self.state, 0o777)
@@ -303,6 +303,7 @@ class ApprovalTest(unittest.TestCase):
                          "a pre-existing shared state directory must be tightened")
         self.assertTrue((self.state / "consent.json").is_file())
 
+    @unittest.skipUnless(os.name == "posix", "directory modes are POSIX-only")
     def test_state_directory_that_cannot_be_tightened_is_refused(self):
         self.state.mkdir()
         os.chmod(self.state, 0o777)
@@ -321,6 +322,17 @@ class ApprovalTest(unittest.TestCase):
         with patch.object(identity.sys, "stdin", _Stream(True)), \
                 patch.object(identity.sys, "stdout", _Stream(False)):
             self.assertFalse(identity._StdTerminal().is_tty())
+
+    def test_std_terminal_refuses_instead_of_raising_when_a_stream_is_missing(self):
+        # pythonw and detached streams leave sys.stdin or sys.stdout as None;
+        # that is a non-interactive start, not an AttributeError.
+        for missing in ("stdin", "stdout"):
+            with self.subTest(missing=missing):
+                streams = {"stdin": _Stream(True), "stdout": _Stream(True)}
+                streams[missing] = None
+                with patch.object(identity.sys, "stdin", streams["stdin"]), \
+                        patch.object(identity.sys, "stdout", streams["stdout"]):
+                    self.assertFalse(identity._StdTerminal().is_tty())
 
     def test_nonexistent_consent_is_refused(self):
         self.state.mkdir()

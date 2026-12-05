@@ -416,6 +416,23 @@ class TransactionJournalTest(_Case):
         self.assertEqual(update_transaction.read_barrier(state_dir=self.state)["transactionId"],
                          "txn-other", "a fail-closed signal is never overwritten")
 
+    def test_recover_refuses_a_foreign_barrier_instead_of_overwriting_it(self):
+        """The recover path reads the barrier before any rebuild; another
+        transaction's barrier is a fail-closed refusal, not a name to replace."""
+        update_transaction.begin_transaction(self.fixture.begin_receipt(), state_dir=self.state)
+        barrier_path = self.state / "update" / update_transaction.BARRIER_NAME
+        other = json.loads(barrier_path.read_text())
+        other["transactionId"] = "txn-other"
+        barrier_path.write_text(json.dumps(other))
+        os.chmod(str(barrier_path), 0o600)
+        with self.assertRaises(identity.UpdateError) as caught:
+            safe_update._restore_barrier(TXN, state_dir=self.state,
+                                         base_url="http://127.0.0.1:1", token=TOKEN)
+        self.assertIn("refusing to overwrite another transaction's barrier",
+                      str(caught.exception))
+        self.assertEqual(update_transaction.read_barrier(state_dir=self.state)["transactionId"],
+                         "txn-other")
+
     def test_clear_expunges_a_terminal_record_with_its_leftover_barrier(self):
         """Guard (#324): a crash between the terminal write and the unlink left
         the barrier behind; clearing the record it named must open admission."""

@@ -150,10 +150,13 @@ Admission is then reopened on the live relay.
   finishes or retries it, idempotently, without repeating a service action. A
   barrier refresh that fails after that finalize is not rolled back: the
   activation stands and `recover` retries the refresh and expunges the record.
-- **A prepared transaction you change your mind about** is ended by
+- **A prepared or draining transaction you change your mind about** is ended by
   `recover-abort`, which re-proves the unchanged external state, the exact
   starting revision, the owned drain and quiescence before releasing and
-  expunging; any failed proof leaves admission closed for manual recovery.
+  expunging; any failed proof leaves admission closed for manual recovery. A
+  relay that already read the barrier at startup keeps refusing admission
+  until it is restarted or the barrier is refreshed through the authenticated
+  update-state endpoint, even after the abort's record is expunged.
 - **A crash mid-activation** leaves the journal and barrier on disk: a
   restarted relay boots inside the barrier and refuses admission naming the
   transaction, and `recover` finishes the rollback to the journaled prior
@@ -162,8 +165,8 @@ Admission is then reopened on the live relay.
   terminal write of a live predecessor — keeps admission closed on the record
   alone, and the command that owns the phase repairs it: `recover` rebuilds the
   barrier from the record, records `recovery_required` and rolls an interrupted
-  activation back, while a `prepared` record is rebuilt and then ended by
-  `recover-abort`. Both say they rebuilt it.
+  activation back, while a `prepared` or `draining` record is rebuilt and then
+  ended by `recover-abort`. Both say they rebuilt it.
 - **A relay that will not reopen admission** after a durable terminal record
   is named by the error with the exact remedy (`fix the relay and run
   safe_update recover <transaction-id>`); nothing is ever reopened on a guess.

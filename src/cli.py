@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """agent-relay command-line entry point.
 
-Installed on PATH by scripts/install-service.sh (the wrapper execs this file
-with the checkout's python). Each subcommand answers a question a person asks
-after installing the relay; the HTTP API itself stays in src/server.py.
+Installed into ~/.local/bin by scripts/install-service.sh (add that directory
+to PATH to run it by name); the wrapper execs this file with the checkout's
+python. Each subcommand answers a question a person asks after installing the
+relay; the HTTP API itself stays in src/server.py.
 """
 import sys
 from pathlib import Path

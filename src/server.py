@@ -76,20 +76,22 @@ SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 GIT_TIMEOUT_S = 5
 
 
-def _trusted_git_paths(platform=None):
-    """The absolute paths of the real git installations the relay may run, for this platform.
+def _trusted_git_paths(os_name=None):
+    """The absolute paths of the real git installations the relay may run, for this OS.
 
     It never searches PATH. On POSIX these are the system directories, which a task running as the
     relay's user cannot replace. On Windows it is the machine-wide Git for Windows installation,
     whose directory the relay's own tasks cannot write; a per-user install lives under the user's
     profile, where a task could plant a git, so it is refused like any other location and needs
-    AGENT_RELAY_GIT. An unset ProgramFiles leaves the list empty, which reports an unknown revision.
+    AGENT_RELAY_GIT. ProgramFiles must be an absolute path: a relative value would resolve a
+    candidate against the relay's working directory, which a task may be able to write. An unset
+    or relative ProgramFiles leaves the list empty, which reports an unknown revision.
     Windows paths are built with ntpath so the list names them the same on any host.
     """
-    if (os.name if platform is None else platform) != "nt":
+    if (os.name if os_name is None else os_name) != "nt":
         return ("/usr/bin/git", "/bin/git")
     programs = os.environ.get("ProgramFiles")
-    if not programs:
+    if not programs or not ntpath.isabs(programs):
         return ()
     return (ntpath.join(programs, "Git", "cmd", "git.exe"),)
 
