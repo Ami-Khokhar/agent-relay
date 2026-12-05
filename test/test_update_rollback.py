@@ -51,7 +51,6 @@ class _RollbackCase(_Case):
         self.probe_raises = None
         self._fault_patchers = []
         self._patch(safe_update, "_authenticated_get", self._fake_auth_get)
-        self._patch(safe_update, "_refresh_barrier", self._refresh)
         self._patch(update_drain, "release_drain", self._fake_release)
 
     def _fake_release(self, _base, transaction_id, *, token=None, revision=None,
@@ -66,12 +65,6 @@ class _RollbackCase(_Case):
         if not self.drain_held:
             raise update_drain.DrainError("drain_not_held", "no drain")
         return super()._fake_drain_status(*args, **kwargs)
-
-    def _refresh(self, _base, _token):
-        self.refresh_calls += 1
-        if self.refresh_raises is not None:
-            raise self.refresh_raises
-        return {"admissionClosed": False}
 
     def _fake_auth_get(self, _base, _token, path):
         self.calls.append(("get", path))
@@ -200,8 +193,10 @@ class AutomaticRollbackTest(_RollbackCase):
         self.assertConverged(restarts=1)
         self.assertEqual(_run_git("-C", str(self.repo), "cat-file", "-p", "HEAD"),
                          old_tree, "the exact prior tree was restored")
-        self.assertEqual(self.calls[-1][0], "release",
-                         "the finish releases the hold, then re-opens the relay's barrier")
+        release = self.calls.index(("release", TXN))
+        refresh = self.calls.index(("request", "POST", safe_update.BARRIER_PATH))
+        self.assertLess(release, refresh,
+                        "the finish releases the hold, then re-opens the relay's barrier")
 
     def test_a_health_check_that_fails_keeps_the_whole_failed_state(self):
         self.health_broken = True

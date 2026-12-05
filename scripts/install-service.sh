@@ -1,22 +1,30 @@
 #!/usr/bin/env bash
-# Install agent-relay's HTTP service as a per-user service.
+# Install agent-relay's HTTP services as per-user services.
 #
-# macOS: ~/Library/LaunchAgents/com.agent-relay.plist (launchd)
-# Linux: ~/.config/systemd/user/agent-relay.service (systemd --user)
+# The relay and (when the checkout has one) the artifact service are installed
+# and supervised together.
+#
+# macOS: ~/Library/LaunchAgents/com.agent-relay.plist,
+#        ~/Library/LaunchAgents/com.agent-relay.artifacts.plist (launchd)
+# Linux: ~/.config/systemd/user/agent-relay.service,
+#        ~/.config/systemd/user/agent-relay-artifacts.service (systemd --user)
 #
 # Usage:
-#   scripts/install-service.sh            install and start the service, and a
+#   scripts/install-service.sh            install and start the services, and a
 #                                   scheduled metadata-only release check every
 #                                   6 hours; it never installs or restarts
 #   scripts/install-service.sh --no-update-timer
-#                                   install the service only and remove a
+#                                   install the services only and remove a
 #                                   release-check timer left by an earlier
 #                                   install; update the checkout yourself with
 #                                   scripts/update.sh
 #   scripts/install-service.sh --with-update-timer
 #                                   accepted for old callers; the timer is now
 #                                   the default
-#   scripts/install-service.sh --uninstall   (removes the service and the
+#   scripts/install-service.sh --doctor
+#                                   report whether the artifact ports answer;
+#                                   read-only, changes nothing
+#   scripts/install-service.sh --uninstall   (removes the services and the
 #                                   release-check timer if one is installed)
 #
 # Env:
@@ -24,15 +32,21 @@
 #   AGENT_RELAY_PYTHON   python interpreter (default: the python3 on PATH)
 #   A2A_AGENTS_FILE      registry path (default: the checkout's config/agents.json)
 #   A2A_RELAY_PORT       listen port (default 43124)
+#   AGENT_ARTIFACTS_PORT artifact API port (default 43126)
+#   AGENT_ARTIFACTS_CONTENT_PORT
+#                        artifact content port (default: the API port + 1)
 #   AGENT_RELAY_PATH     extra PATH entries for the service (colon separated)
 #   AGENT_RELAY_UPDATE_INTERVAL_SECS  release-check timer period (default 21600 = 6 h)
 set -euo pipefail
 
 TARGET_DIR="${AGENT_RELAY_DIR:-$HOME/.local/share/agent-relay}"
 UPDATE_LABEL="com.agent-relay.update"
+ARTIFACTS_LABEL="com.agent-relay.artifacts"
 UPDATE_INTERVAL="${AGENT_RELAY_UPDATE_INTERVAL_SECS:-21600}"
 PYTHON="${AGENT_RELAY_PYTHON:-$(command -v python3 || true)}"
 PORT="${A2A_RELAY_PORT:-${AGENT_RELAY_PORT:-43124}}"
+ARTIFACT_PORT="${AGENT_ARTIFACTS_PORT:-43126}"
+ARTIFACT_CONTENT_PORT="${AGENT_ARTIFACTS_CONTENT_PORT:-$((ARTIFACT_PORT + 1))}"
 LABEL="com.agent-relay"
 LOG_DIR="$HOME/.local/state/agent-relay"
 BIN_DIR="$HOME/.local/bin"
@@ -40,14 +54,55 @@ COMMAND="$BIN_DIR/agent-relay"
 
 WITH_UPDATE_TIMER=1
 UNINSTALL=0
+DOCTOR=0
 for arg in "$@"; do
   case "$arg" in
     --with-update-timer) ;;
     --no-update-timer) WITH_UPDATE_TIMER=0 ;;
     --uninstall) UNINSTALL=1 ;;
+    --doctor) DOCTOR=1 ;;
     *) echo "warning: unknown argument: $arg" >&2 ;;
   esac
 done
+
+# One loopback TCP probe, bounded so a doctor run never hangs. Exit 0 only
+# when something accepts the connection.
+probe_tcp() {
+  "$PYTHON" - "$1" <<'PY_PROBE'
+import socket
+import sys
+try:
+    socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=0.5).close()
+except OSError:
+    raise SystemExit(1)
+PY_PROBE
+}
+
+report_artifact_port() {
+  if probe_tcp "$2"; then
+    echo "$1: http://127.0.0.1:$2 answers"
+  else
+    echo "$1: http://127.0.0.1:$2 does not answer"
+  fi
+}
+
+# A doctor run is read-only: report the artifact ports before the ownership
+# rule or the checkout layout can refuse the run.
+if [ "$DOCTOR" = "1" ]; then
+  if [ -z "$PYTHON" ] || [ ! -x "$PYTHON" ]; then
+    echo "error: python3 not found; set AGENT_RELAY_PYTHON to an absolute path" >&2
+    exit 1
+  fi
+  echo "checkout: $TARGET_DIR"
+  if [ -f "$TARGET_DIR/src/artifact_server.py" ]; then
+    report_artifact_port "artifact API" "$ARTIFACT_PORT"
+    report_artifact_port "artifact content" "$ARTIFACT_CONTENT_PORT"
+  else
+    echo "artifact service: not present in $TARGET_DIR; refresh the checkout"
+  fi
+  echo "artifact state: ${XDG_STATE_HOME:-$HOME/.local/state}/agent-relay/artifacts"
+  exit 0
+fi
 
 # Install and uninstall apply one ownership rule: a file this installer did
 # not write is never replaced or removed. Refuse before touching the service,
@@ -107,6 +162,14 @@ if [ "$UNINSTALL" = "1" ]; then
     else
       echo "relay service not installed ($PLIST was already absent)"
     fi
+    ARTIFACTS_PLIST="$HOME/Library/LaunchAgents/$ARTIFACTS_LABEL.plist"
+    launchctl unload "$ARTIFACTS_PLIST" 2>/dev/null || true
+    if [ -f "$ARTIFACTS_PLIST" ]; then
+      rm -f "$ARTIFACTS_PLIST"
+      echo "removed $ARTIFACTS_PLIST"
+    else
+      echo "artifact service not installed ($ARTIFACTS_PLIST was already absent)"
+    fi
     UPDATE_PLIST="$HOME/Library/LaunchAgents/$UPDATE_LABEL.plist"
     REMOVED_UPDATE_TIMER=0
     if launchctl bootout "gui/$(id -u)/$UPDATE_LABEL" 2>/dev/null; then
@@ -129,6 +192,11 @@ if [ "$UNINSTALL" = "1" ]; then
     rm -f "$UNIT"
     systemctl --user daemon-reload 2>/dev/null || true
     echo "removed $UNIT"
+    ARTIFACT_UNIT="$HOME/.config/systemd/user/agent-relay-artifacts.service"
+    systemctl --user disable --now agent-relay-artifacts.service 2>/dev/null || true
+    rm -f "$ARTIFACT_UNIT"
+    systemctl --user daemon-reload 2>/dev/null || true
+    echo "removed $ARTIFACT_UNIT"
     systemctl --user disable --now agent-relay-update.timer 2>/dev/null || true
     rm -f "$HOME/.config/systemd/user/agent-relay-update.service" \
           "$HOME/.config/systemd/user/agent-relay-update.timer"
@@ -142,6 +210,7 @@ if [ -z "$PYTHON" ] || [ ! -x "$PYTHON" ]; then
   echo "error: python3 not found; set AGENT_RELAY_PYTHON to an absolute path" >&2
   exit 1
 fi
+
 if [ ! -f "$TARGET_DIR/src/server.py" ]; then
   echo "error: $TARGET_DIR does not look like an agent-relay checkout" >&2
   echo "       set AGENT_RELAY_DIR to an existing checkout containing src/server.py" >&2
@@ -240,6 +309,77 @@ UNIT_EOF
   echo "log: journalctl --user -u agent-relay -f"
 fi
 
+# The artifact service is the project's review surface. Install and supervise it
+# beside the relay when this checkout has it; when it does not, say where the
+# state lives and how to start it instead of silently omitting half the product.
+if [ -f "$TARGET_DIR/src/artifact_server.py" ]; then
+  if [ "$(uname -s)" = "Darwin" ]; then
+    ARTIFACTS_PLIST="$HOME/Library/LaunchAgents/$ARTIFACTS_LABEL.plist"
+    mkdir -p "$(dirname "$ARTIFACTS_PLIST")"
+    cat > "$ARTIFACTS_PLIST" <<PLIST_EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$ARTIFACTS_LABEL</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$PYTHON</string>
+    <string>$TARGET_DIR/src/artifact_server.py</string>
+  </array>
+  <key>WorkingDirectory</key><string>$TARGET_DIR</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>$SERVICE_PATH</string>
+    <key>AGENT_ARTIFACTS_PORT</key><string>$ARTIFACT_PORT</string>
+    <key>AGENT_ARTIFACTS_CONTENT_PORT</key><string>$ARTIFACT_CONTENT_PORT</string>
+  </dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>$LOG_DIR/artifacts.log</string>
+  <key>StandardErrorPath</key><string>$LOG_DIR/artifacts.log</string>
+</dict>
+</plist>
+PLIST_EOF
+    launchctl unload "$ARTIFACTS_PLIST" 2>/dev/null || true
+    launchctl load "$ARTIFACTS_PLIST"
+    echo "installed and started $ARTIFACTS_PLIST"
+    echo "artifact log: $LOG_DIR/artifacts.log"
+  else
+    ARTIFACT_UNIT="$HOME/.config/systemd/user/agent-relay-artifacts.service"
+    mkdir -p "$(dirname "$ARTIFACT_UNIT")"
+    cat > "$ARTIFACT_UNIT" <<UNIT_EOF
+[Unit]
+Description=agent-relay local artifact service
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=$TARGET_DIR
+Environment=PATH=$SERVICE_PATH
+Environment=AGENT_ARTIFACTS_PORT=$ARTIFACT_PORT
+Environment=AGENT_ARTIFACTS_CONTENT_PORT=$ARTIFACT_CONTENT_PORT
+ExecStart=$PYTHON $TARGET_DIR/src/artifact_server.py
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+UNIT_EOF
+    systemctl --user daemon-reload
+    systemctl --user enable --now agent-relay-artifacts.service
+    echo "installed and started $ARTIFACT_UNIT"
+    echo "artifact log: journalctl --user -u agent-relay-artifacts -f"
+  fi
+  echo "artifacts: http://127.0.0.1:$ARTIFACT_PORT (content: http://127.0.0.1:$ARTIFACT_CONTENT_PORT)"
+  echo "artifact state: ${XDG_STATE_HOME:-$HOME/.local/state}/agent-relay/artifacts"
+else
+  echo "artifacts: not installed; this checkout has no src/artifact_server.py"
+  echo "  artifacts live in ${XDG_STATE_HOME:-$HOME/.local/state}/agent-relay/artifacts"
+  echo "  refresh $TARGET_DIR to add the service, or start it yourself:"
+  echo "  $PYTHON $TARGET_DIR/src/artifact_server.py"
+fi
+
 # The agent-relay command goes in the per-user bin directory. That directory is
 # not on the default macOS login PATH, so say how to add it instead of assuming
 # it is there.
@@ -272,6 +412,9 @@ else
 fi
 
 echo "verify: curl -sS http://127.0.0.1:$PORT/healthz"
+if [ -f "$TARGET_DIR/src/artifact_server.py" ]; then
+  echo "verify artifacts: curl -sS http://127.0.0.1:$ARTIFACT_PORT/healthz"
+fi
 
 # Scheduled release metadata check (on unless --no-update-timer). The check can
 # run from a source checkout or packaged install and never changes installed files.

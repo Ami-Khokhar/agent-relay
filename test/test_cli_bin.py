@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -18,6 +19,7 @@ CLI = os.path.join(ROOT, "src", "cli.py")
 def _fake_checkout(checkout):
     """A checkout whose src/ is complete enough for the command to run."""
     shutil.copytree(os.path.join(ROOT, "src"), os.path.join(checkout, "src"))
+    shutil.copytree(os.path.join(ROOT, "config"), os.path.join(checkout, "config"))
 
 
 def _installer_env(tmp, checkout):
@@ -26,6 +28,21 @@ def _installer_env(tmp, checkout):
     os.makedirs(stubs)
     for name, body in (("uname", "echo Darwin\n"),
                        ("launchctl", "exit 0\n")):
+        stub = os.path.join(stubs, name)
+        with open(stub, "w", encoding="utf-8") as handle:
+            handle.write(f"#!/bin/sh\n{body}")
+        os.chmod(stub, 0o755)
+    return {**os.environ, "HOME": tmp, "AGENT_RELAY_DIR": checkout,
+            "AGENT_RELAY_PYTHON": PYTHON,
+            "PATH": f"{stubs}:{os.environ['PATH']}"}
+
+
+def _linux_installer_env(tmp, checkout):
+    """Stub uname and systemctl for the systemd --user install path."""
+    stubs = os.path.join(tmp, "stubs")
+    os.makedirs(stubs)
+    for name, body in (("uname", "echo Linux\n"),
+                       ("systemctl", "exit 0\n")):
         stub = os.path.join(stubs, name)
         with open(stub, "w", encoding="utf-8") as handle:
             handle.write(f"#!/bin/sh\n{body}")
@@ -146,6 +163,111 @@ class InstallerPutsTheCommandOnPathTests(unittest.TestCase):
             with open(command, encoding="utf-8") as handle:
                 self.assertEqual(handle.read(), foreign,
                                  "a foreign command is never truncated or replaced")
+
+
+class ArtifactServiceInstallTests(unittest.TestCase):
+    """The installer supervises the artifact service beside the relay."""
+
+    def test_launchd_installs_and_uninstalls_the_artifact_job(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = os.path.join(os.path.realpath(tmp), "checkout")
+            _fake_checkout(checkout)
+            env = _installer_env(tmp, checkout)
+            result = subprocess.run(
+                ["bash", INSTALL_SERVICE, "--no-update-timer"], env=env,
+                cwd=ROOT, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            plist = os.path.join(tmp, "Library", "LaunchAgents",
+                                 "com.agent-relay.artifacts.plist")
+            self.assertTrue(os.path.exists(plist))
+            with open(plist, encoding="utf-8") as handle:
+                body = handle.read()
+            self.assertIn(os.path.join(checkout, "src", "artifact_server.py"), body)
+            self.assertIn("<string>43126</string>", body)
+            self.assertIn("<string>43127</string>", body)
+            self.assertIn("artifacts: http://127.0.0.1:43126", result.stdout)
+
+            result = subprocess.run(
+                ["bash", INSTALL_SERVICE, "--uninstall"], env=env,
+                cwd=ROOT, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(os.path.exists(plist))
+            self.assertIn(f"removed {plist}", result.stdout)
+
+    def test_systemd_installs_and_uninstalls_the_artifact_unit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = os.path.join(os.path.realpath(tmp), "checkout")
+            _fake_checkout(checkout)
+            env = _linux_installer_env(tmp, checkout)
+            result = subprocess.run(
+                ["bash", INSTALL_SERVICE, "--no-update-timer"], env=env,
+                cwd=ROOT, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            unit = os.path.join(tmp, ".config", "systemd", "user",
+                                "agent-relay-artifacts.service")
+            self.assertTrue(os.path.exists(unit))
+            with open(unit, encoding="utf-8") as handle:
+                body = handle.read()
+            self.assertIn(os.path.join(checkout, "src", "artifact_server.py"), body)
+            self.assertIn("AGENT_ARTIFACTS_PORT=43126", body)
+            self.assertIn("AGENT_ARTIFACTS_CONTENT_PORT=43127", body)
+            self.assertIn("artifacts: http://127.0.0.1:43126", result.stdout)
+
+            result = subprocess.run(
+                ["bash", INSTALL_SERVICE, "--uninstall"], env=env,
+                cwd=ROOT, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(os.path.exists(unit))
+            self.assertIn(f"removed {unit}", result.stdout)
+
+    def test_doctor_reports_whether_the_artifact_ports_answer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = os.path.join(os.path.realpath(tmp), "checkout")
+            _fake_checkout(checkout)
+            env = _installer_env(tmp, checkout)
+            listeners, ports = [], []
+            try:
+                for _ in range(2):
+                    listener = socket.socket()
+                    listener.bind(("127.0.0.1", 0))
+                    listener.listen(1)
+                    listeners.append(listener)
+                    ports.append(listener.getsockname()[1])
+                env["AGENT_ARTIFACTS_PORT"] = str(ports[0])
+                env["AGENT_ARTIFACTS_CONTENT_PORT"] = str(ports[1])
+                result = subprocess.run(
+                    ["bash", INSTALL_SERVICE, "--doctor"], env=env,
+                    cwd=ROOT, capture_output=True, text=True, timeout=30)
+            finally:
+                for listener in listeners:
+                    listener.close()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"artifact API: http://127.0.0.1:{ports[0]} answers", result.stdout)
+            self.assertIn(f"artifact content: http://127.0.0.1:{ports[1]} answers",
+                          result.stdout)
+            self.assertIn("artifact state:", result.stdout)
+
+
+class SetupPrintsArtifactsTests(unittest.TestCase):
+    """skills/agent-relay/scripts/setup.sh names the artifact URL beside MCP."""
+
+    def test_setup_prints_the_artifact_url_and_start_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = os.path.join(os.path.realpath(tmp), "checkout")
+            _fake_checkout(checkout)
+            env = {**os.environ, "HOME": tmp, "AGENT_RELAY_SOURCE": checkout}
+            result = subprocess.run(
+                ["bash", os.path.join(ROOT, "skills", "agent-relay", "scripts",
+                                      "setup.sh")],
+                env=env, cwd=tmp, capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("Register the MCP server", result.stdout)
+            self.assertIn("Artifacts (HTML review pages; no MCP registration):",
+                          result.stdout)
+            self.assertIn("http://127.0.0.1:43126", result.stdout)
+            self.assertIn("http://127.0.0.1:43127", result.stdout)
+            self.assertIn(os.path.join(checkout, "src", "artifact_server.py"),
+                          result.stdout)
 
 
 class InfoTests(unittest.TestCase):
