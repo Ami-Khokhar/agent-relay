@@ -48,6 +48,8 @@ class ArtifactWebTests(unittest.TestCase):
         handler = handler.split("});", 1)[0]
         self.assertNotIn("closeComposer", handler, "a version switch keeps the draft")
         self.assertIn('if (option.handle !== "@owner")', view)
+        self.assertIn("Status changed, but refreshing the comments failed", view)
+        self.assertIn("Reply sent, but refreshing the comments failed", view)
 
     def test_polls_skip_unchanged_comments_and_versions(self):
         view = asset("view.html")
