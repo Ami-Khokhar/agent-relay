@@ -557,7 +557,7 @@ TOOLS.extend([
     {"name": "get_team_artifacts", "description": "Read the artifacts recorded for a team run.",
      "inputSchema": {"type": "object", "required": ["teamId"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}}},
      "annotations": {"readOnlyHint": True, "openWorldHint": False}},
-    {"name": "add_team_artifact", "description": "Record a team artifact by kind, title, and URI. Only the lead may add artifacts.",
+    {"name": "add_team_artifact", "description": "Record a team artifact by kind, title, and URI. Any participant may add an artifact.",
      "inputSchema": {"type": "object", "required": ["teamId", "kind", "title", "uri"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "kind": {"type": "string", "minLength": 1}, "title": {"type": "string", "minLength": 1}, "uri": {"type": "string", "minLength": 1}}},
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "export_team_history", "description": "Export the durable team run history to its configured local Git history. Only the lead may export.",

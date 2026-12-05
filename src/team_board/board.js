@@ -40,7 +40,7 @@
     closeDrawer();
     state.token = '';
     clearInterval(state.timer); state.timer = null;
-    $('#connect-panel').classList.add('connected');
+    $('#connect-panel').classList.remove('connected');
     $('#token').focus();
   }
   function setConnection(label, connected) {
@@ -187,7 +187,13 @@
     const wasOpen = drawer.classList.contains('open');
     state.activeThread = null; state.activeThreadId = null;
     drawer.classList.remove('open'); drawer.setAttribute('aria-hidden', 'true'); $('#scrim').hidden = true; setBackgroundInert(false);
-    if (wasOpen && state.opener && document.contains(state.opener)) state.opener.focus();
+    if (wasOpen) {
+      if (state.opener && document.contains(state.opener)) state.opener.focus();
+      else {
+        const fallback = listEl.querySelector('.run-item.selected') || $('#run-content');
+        if (fallback) fallback.focus();
+      }
+    }
     state.opener = null;
   }
   function trapDrawerFocus(event) {
