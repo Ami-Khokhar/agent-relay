@@ -687,7 +687,8 @@ def inbox(slug, handle, session=None, wait=0, lease=None, include_all=False, sin
             now = time.time()
             if renewed is None or now - renewed > 2:
                 heartbeat(artifact, handle, session=session, lease=lease)
-                save(artifact)
+                # Polling renews presence, not the artifact's content time.
+                save(artifact, touch=False)
                 renewed = now
             session_id = (attach_find(artifact, handle, session) or {}).get("id")
             seconds = lease_seconds(lease)

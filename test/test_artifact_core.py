@@ -202,12 +202,16 @@ class ArtifactCoreTests(unittest.TestCase):
 
     def test_a_wait_timeout_reports_the_renewed_presence(self):
         artifact = self.publish()
+        _, before = self.service.json("GET", f"/v1/artifacts/{artifact['slug']}")
+        time.sleep(1.1)
         _, body = self.service.json(
             "POST", f"/v1/artifacts/{artifact['slug']}/wait",
             {"as": "@codex", "wait": 1}, timeout=10)
         self.assertEqual(body["comments"], [])
         self.assertIsNotNone(body["presence"])
         self.assertEqual(body["presence"]["session"], body["session"])
+        _, after = self.service.json("GET", f"/v1/artifacts/{artifact['slug']}")
+        self.assertEqual(after["updated"], before["updated"])
 
     def test_all_never_steals_a_live_claim(self):
         artifact = self.publish(**{"as": "@pi-deepseek"})
