@@ -497,9 +497,9 @@ TOOLS.extend([
     {"name": "create_team", "description": "Create a durable team run with an objective and configured participants. This creates coordination records only; it does not dispatch agents.",
      "inputSchema": {"type": "object", "required": ["objective", "participants"], "additionalProperties": False,
                      "properties": {"objective": {"type": "string", "minLength": 1},
-                                    "participants": {"type": "array", "minItems": 1, "items": {"type": "object", "required": ["id"], "additionalProperties": False, "properties": {"id": {"type": "string", "minLength": 1}, "agentId": {"type": "string", "description": "Registered relay agent ID; defaults to id."}, "role": {"type": "string"}, "harness": {"type": "string"}, "model": {"type": "string"}}}},
+                                    "participants": {"type": "array", "minItems": 1, "items": {"type": "object", "required": ["id"], "additionalProperties": False, "properties": {"id": {"type": "string", "minLength": 1}, "agentId": {"type": "string", "description": "Registered relay agent ID; defaults to id."}, "role": {"type": "string"}}}},
                                     "limits": {"type": "object"}}},
-     "annotations": {"readOnlyHint": False, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "list_teams", "description": "List durable team runs using the owner credential. Participant credentials cannot list runs.",
      "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
      "annotations": {"readOnlyHint": True, "openWorldHint": False}},
@@ -508,25 +508,25 @@ TOOLS.extend([
      "annotations": {"readOnlyHint": True, "openWorldHint": False}},
     {"name": "assign_team_work", "description": "Create or revise an assignment. Assignment and scope changes are lead-only.",
      "inputSchema": {"type": "object", "required": ["teamId", "participantId", "assignment"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "participantId": {"type": "string", "minLength": 1}, "assignment": {"type": "string", "minLength": 1}, "dependencies": {"type": "array", "items": {"type": "string"}}, "purpose": {"type": "string", "enum": ["research", "prototype", "implementation", "review"]}}},
-     "annotations": {"readOnlyHint": False, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "post_team_message", "description": "Post an addressed team message relevant to an assignment. A peer message is advice or a request, not authority to change another assignment.",
      "inputSchema": {"type": "object", "required": ["teamId", "recipientId", "body"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "recipientId": {"type": "string", "minLength": 1}, "body": {"type": "string", "minLength": 1}, "threadId": {"type": "string"}, "assignmentId": {"type": "string"}, "kind": {"type": "string"}}},
-     "annotations": {"readOnlyHint": False, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "conclude_team_discussion", "description": "Record a discussion conclusion and rationale, including action and whether the lead must decide a scope question.",
      "inputSchema": {"type": "object", "required": ["teamId", "threadId", "summary", "rationale"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "threadId": {"type": "string", "minLength": 1}, "summary": {"type": "string", "minLength": 1}, "rationale": {"type": "string", "minLength": 1}, "action": {"type": "string"}, "needsLead": {"type": "boolean"}}},
-     "annotations": {"readOnlyHint": False, "openWorldHint": False}},
-    {"name": "set_team_phase", "description": "Record the discovery, prototype, specification, build, or review phase. Approval fields require the lead.",
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
+    {"name": "set_team_phase", "description": "Record the exploration, prototype, specification, build, or review phase. Only the lead may change the phase or approve a specification.",
      "inputSchema": {"type": "object", "required": ["teamId", "phase"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "phase": {"type": "string", "enum": ["exploration", "prototype", "specification", "build", "review"]}, "spec": {"type": "string"}, "approved": {"type": "boolean"}}},
-     "annotations": {"readOnlyHint": False, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "close_team", "description": "Close a team run and stop new autonomous team activity. A follow-up must explicitly reopen work.",
      "inputSchema": {"type": "object", "required": ["teamId"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "summary": {"type": "string"}}},
-     "annotations": {"readOnlyHint": False, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "reopen_team", "description": "Reopen a closed team run for an explicitly requested follow-up. Only the lead may reopen, and the working phase must be named.",
      "inputSchema": {"type": "object", "required": ["teamId", "phase"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "phase": {"type": "string", "enum": ["exploration", "prototype", "specification", "build", "review"]}, "summary": {"type": "string"}}},
-     "annotations": {"readOnlyHint": False, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "dispatch_team_assignment", "description": "Dispatch an assigned team task to its configured worker. Editing work requires an allowed source repository and base commit.",
      "inputSchema": {"type": "object", "required": ["teamId", "assignmentId"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "assignmentId": {"type": "string", "minLength": 1}, "requestId": {"type": "string"}, "sourceRepo": {"type": "string"}, "baseCommit": {"type": "string"}}},
-     "annotations": {"readOnlyHint": False, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "get_team_inbox", "description": "Read messages addressed to the authenticated lead or participant. The unreadOnly filter is optional.",
      "inputSchema": {"type": "object", "required": ["teamId"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "unreadOnly": {"type": "boolean"}}},
      "annotations": {"readOnlyHint": True, "openWorldHint": False}},
@@ -535,34 +535,34 @@ TOOLS.extend([
      "annotations": {"readOnlyHint": True, "openWorldHint": False}},
     {"name": "ack_team_delivery", "description": "Acknowledge receipt of an addressed team event as the authenticated participant.",
      "inputSchema": {"type": "object", "required": ["teamId", "eventId"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "eventId": {"type": "string", "minLength": 1}}},
-     "annotations": {"readOnlyHint": False, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "get_team_attempts", "description": "Read recorded execution attempts for a team run.",
      "inputSchema": {"type": "object", "required": ["teamId"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}}},
      "annotations": {"readOnlyHint": True, "openWorldHint": False}},
     {"name": "set_team_summary", "description": "Record the lead-authored summary shown on the team board.",
      "inputSchema": {"type": "object", "required": ["teamId", "summary"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "summary": {"type": "string"}}},
-     "annotations": {"readOnlyHint": False, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "get_team_summary", "description": "Read the current lead-authored team summary.",
      "inputSchema": {"type": "object", "required": ["teamId"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}}},
      "annotations": {"readOnlyHint": True, "openWorldHint": False}},
     {"name": "get_team_questions", "description": "Read questions awaiting user input, routed through the lead.",
      "inputSchema": {"type": "object", "required": ["teamId"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}}},
      "annotations": {"readOnlyHint": True, "openWorldHint": False}},
-    {"name": "ask_team_user_question", "description": "Record a question for the user to be routed through the lead.",
+    {"name": "ask_team_user_question", "description": "Record a question for the user. Only the lead may ask it; workers raise questions to the lead with post_team_message.",
      "inputSchema": {"type": "object", "required": ["teamId", "question"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "question": {"type": "string", "minLength": 1}}},
-     "annotations": {"readOnlyHint": False, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "answer_team_user_question", "description": "Resolve a recorded user question. Only the lead may answer it.",
      "inputSchema": {"type": "object", "required": ["teamId", "questionId", "answer"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "questionId": {"type": "string", "minLength": 1}, "answer": {"type": "string"}}},
-     "annotations": {"readOnlyHint": False, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "get_team_artifacts", "description": "Read the artifacts recorded for a team run.",
      "inputSchema": {"type": "object", "required": ["teamId"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}}},
      "annotations": {"readOnlyHint": True, "openWorldHint": False}},
-    {"name": "add_team_artifact", "description": "Record a team artifact by kind, title, and URI. Only the lead may add artifacts.",
+    {"name": "add_team_artifact", "description": "Record a team artifact by kind, title, and URI. Any participant may add an artifact.",
      "inputSchema": {"type": "object", "required": ["teamId", "kind", "title", "uri"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "kind": {"type": "string", "minLength": 1}, "title": {"type": "string", "minLength": 1}, "uri": {"type": "string", "minLength": 1}}},
-     "annotations": {"readOnlyHint": False, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "export_team_history", "description": "Export the durable team run history to its configured local Git history. Only the lead may export.",
      "inputSchema": {"type": "object", "required": ["teamId"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}}},
-     "annotations": {"readOnlyHint": False, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
 ])
 
 
@@ -1224,7 +1224,7 @@ def create_http_handler(base_url=None, timeout=None):
                             if attempted and max_wait is not None and remaining <= 0:
                                 value.update(waitExpired=True, waitedMs=round((time.monotonic() - started) * 1000))
                                 break
-                            request_timeout = timeout if max_wait is None else min(timeout, max(0.001, remaining))
+                            request_timeout = timeout if max_wait is None else min(timeout, max(0.25, remaining))
                             attempted = True
                             value = _relay_request(base_url, team_path, timeout=request_timeout)
                             events = value.get("events")
@@ -1246,7 +1246,6 @@ def create_http_handler(base_url=None, timeout=None):
                     team_path = "/v1/teams/" + quote(args["teamId"], safe="")
                     if name in ("get_team", "get_team_inbox", "get_team_attempts", "get_team_summary",
                                 "get_team_questions", "get_team_artifacts"):
-                        suffix = "" if name == "get_team" else suffix
                         query = ""
                         if name == "get_team_inbox" and args.get("unreadOnly") is not None:
                             if not isinstance(args["unreadOnly"], bool):

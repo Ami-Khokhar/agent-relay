@@ -1,7 +1,8 @@
 (() => {
   const $ = (selector, root = document) => root.querySelector(selector);
-  const state = { token: '', teams: [], selectedId: null, detail: null, activeThread: null, activeThreadId: null, timer: null, inFlight: false, lastGood: 0, selectionVersion: 0 };
-  const listEl = $('#run-list'), content = $('#run-content'), errorEl = $('#error-banner');
+  const state = { token: '', teams: [], teamsSnapshot: '', selectedId: null, detail: null, detailSnapshot: '', activeThread: null, activeThreadId: null, timer: null, inFlight: false, lastGood: 0, selectionVersion: 0, opener: null };
+  const listEl = $('#run-list'), content = $('#run-content'), errorEl = $('#error-banner'), statusEl = $('#board-status');
+  const drawer = $('#conversation-drawer');
   const text = (value, fallback = '—') => value === null || value === undefined || value === '' ? fallback : String(value);
   const arr = value => Array.isArray(value) ? value : [];
   const date = value => { if (value === null || value === undefined || value === '') return 'Unknown'; const d = new Date(typeof value === 'number' ? value * 1000 : value); return Number.isNaN(+d) ? text(value) : d.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }); };
@@ -10,17 +11,37 @@
   const list = (value, keys) => arr(field(value, ...keys));
 
   const TEAMS_PATH = '/v1/teams';
+  const POLL_MS = 15000;
+  const REQUEST_TIMEOUT_MS = 8000;
+  class AuthError extends Error {
+    constructor() { super('Access token was rejected; reconnect with an owner token'); this.name = 'AuthError'; }
+  }
+  function snapshot(value) { try { return JSON.stringify(value); } catch (_) { return null; } }
   async function request(path) {
-    const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), 8000);
+    const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     try {
       const response = await fetch(path, { headers: { Authorization: `Bearer ${state.token}`, Accept: 'application/json' }, cache: 'no-store', signal: controller.signal });
-      if (response.status === 401 || response.status === 403) throw new Error('Access token was rejected; reconnect with an owner token');
+      if (response.status === 401 || response.status === 403) throw new AuthError();
       if (!response.ok) throw new Error(`${response.status} ${response.statusText || 'Request failed'}`);
       return await response.json();
     } catch (error) {
-      if (error.name === 'AbortError') throw new Error('Request timed out after 8 seconds');
+      if (error.name === 'AbortError') throw new Error('Request timed out');
       throw error;
     } finally { clearTimeout(timeout); }
+  }
+  function setBusy(busy, message) {
+    content.setAttribute('aria-busy', busy ? 'true' : 'false');
+    if (statusEl && message) statusEl.textContent = message;
+  }
+  function setBackgroundInert(value) {
+    [document.querySelector('main'), document.querySelector('header')].forEach(node => { if (node) node.inert = value; });
+  }
+  function authFailed() {
+    closeDrawer();
+    state.token = '';
+    clearInterval(state.timer); state.timer = null;
+    $('#connect-panel').classList.remove('connected');
+    $('#token').focus();
   }
   function setConnection(label, connected) {
     $('#connection-status').textContent = label;
@@ -102,9 +123,10 @@
   async function selectRun(id) {
     if (!id) return; state.selectedId = id; closeDrawer(); renderRuns();
     content.replaceChildren(element('p', 'loading', 'Loading team details…'));
+    setBusy(true, 'Loading team details…');
     const version = ++state.selectionVersion;
-    try { const result = await request(`${TEAMS_PATH}/${encodeURIComponent(id)}`); if (version !== state.selectionVersion || state.selectedId !== id) return; state.detail = field(result, 'team', 'run') || result; renderRun(state.detail); showError(''); }
-    catch (error) { if (version !== state.selectionVersion || state.selectedId !== id) return; content.replaceChildren(element('p', 'error-inline', `Could not load this team: ${error.message}`)); showError(`Could not load team details. ${error.message}`); }
+    try { const result = await request(`${TEAMS_PATH}/${encodeURIComponent(id)}`); if (version !== state.selectionVersion || state.selectedId !== id) return; state.detail = field(result, 'team', 'run') || result; state.detailSnapshot = snapshot(state.detail); renderRun(state.detail); setBusy(false, 'Team details loaded'); showError(''); }
+    catch (error) { if (version !== state.selectionVersion || state.selectedId !== id) return; setBusy(false, 'Could not load team details'); content.replaceChildren(element('p', 'error-inline', `Could not load this team: ${error.message}`)); showError(`Could not load team details. ${error.message}`); }
   }
   function openThread(id, focus = true) {
     state.activeThreadId = id || null;
@@ -157,32 +179,63 @@
       if (result !== undefined && result !== null) item.append(element('p', 'message-text', typeof result === 'string' ? result : JSON.stringify(result, null, 2)));
       body.append(item);
     });
-    $('#conversation-drawer').classList.add('open'); $('#conversation-drawer').setAttribute('aria-hidden', 'false'); $('#scrim').hidden = false; if (focus) $('.close-drawer').focus();
+    if (!drawer.classList.contains('open')) state.opener = document.activeElement;
+    drawer.classList.add('open'); drawer.setAttribute('aria-hidden', 'false'); $('#scrim').hidden = false; setBackgroundInert(true);
+    if (focus) $('.close-drawer').focus();
   }
-  function closeDrawer() { state.activeThread = null; state.activeThreadId = null; $('#conversation-drawer').classList.remove('open'); $('#conversation-drawer').setAttribute('aria-hidden', 'true'); $('#scrim').hidden = true; }
+  function closeDrawer() {
+    const wasOpen = drawer.classList.contains('open');
+    state.activeThread = null; state.activeThreadId = null;
+    drawer.classList.remove('open'); drawer.setAttribute('aria-hidden', 'true'); $('#scrim').hidden = true; setBackgroundInert(false);
+    if (wasOpen) {
+      if (state.opener && document.contains(state.opener)) state.opener.focus();
+      else {
+        const fallback = listEl.querySelector('.run-item.selected') || $('#run-content');
+        if (fallback) fallback.focus();
+      }
+    }
+    state.opener = null;
+  }
+  function trapDrawerFocus(event) {
+    if (event.key !== 'Tab' || !drawer.classList.contains('open')) return;
+    const focusable = [...drawer.querySelectorAll('a[href],button:not([disabled]),[tabindex]:not([tabindex="-1"]),input,select,textarea')]
+      .filter(node => node.offsetParent !== null);
+    if (!focusable.length) return;
+    const first = focusable[0], last = focusable[focusable.length - 1];
+    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+  }
   async function refresh() {
     if (state.inFlight || !state.token || document.hidden) return; state.inFlight = true;
+    setBusy(true);
     try {
       const teams = unwrapTeams(await request(TEAMS_PATH)); state.teams = teams;
+      const teamsSnapshot = snapshot(teams);
+      if (teamsSnapshot !== state.teamsSnapshot) { state.teamsSnapshot = teamsSnapshot; renderRuns(); }
       const chosen = state.selectedId && teams.some(t => identity(t) === state.selectedId) ? state.selectedId : identity(teams[0]);
-      state.lastGood = Math.floor(Date.now() / 1000); renderRuns();
+      state.lastGood = Math.floor(Date.now() / 1000);
       if (chosen && chosen === state.selectedId) {
         const version = state.selectionVersion;
         const result = await request(`${TEAMS_PATH}/${encodeURIComponent(chosen)}`);
         if (version !== state.selectionVersion || state.selectedId !== chosen) return;
-        state.detail = field(result, 'team', 'run') || result; renderRun(state.detail);
-        if (state.activeThread) openThread(state.activeThreadId, false);
+        const detail = field(result, 'team', 'run') || result;
+        if (snapshot(detail) !== state.detailSnapshot) {
+          state.detail = detail; state.detailSnapshot = snapshot(detail); renderRun(state.detail);
+          if (state.activeThread) openThread(state.activeThreadId, false);
+        }
       } else if (chosen) await selectRun(chosen); else { state.selectedId = null; content.replaceChildren(element('p', 'empty-note', 'No team runs are available yet.')); }
       showError('');
     } catch (error) {
       showError(`Refresh failed. ${error.message}`);
-      if (/token was rejected/.test(error.message)) { clearInterval(state.timer); state.timer = null; $('#connect-panel').classList.remove('connected'); $('#token').focus(); }
+      if (error instanceof AuthError) authFailed();
     }
-    finally { state.inFlight = false; }
+    finally { state.inFlight = false; setBusy(false); }
   }
-  function connect(token) { state.token = token.trim(); if (!state.token) return; $('#connect-panel').classList.add('connected'); $('#run-layout').hidden = false; refresh(); clearInterval(state.timer); state.timer = setInterval(refresh, 15000); }
+  function connect(token) { state.token = token.trim(); if (!state.token) return; $('#connect-panel').classList.add('connected'); $('#run-layout').hidden = false; refresh(); clearInterval(state.timer); state.timer = setInterval(refresh, POLL_MS); }
   $('#connect-form').addEventListener('submit', e => { e.preventDefault(); connect($('#token').value); });
   $('#connect-toggle').addEventListener('click', () => { $('#connect-panel').classList.toggle('connected'); $('#token').focus(); });
   $('#refresh').addEventListener('click', refresh); $('.close-drawer').addEventListener('click', closeDrawer); $('#scrim').addEventListener('click', closeDrawer);
   document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDrawer(); });
+  drawer.addEventListener('keydown', trapDrawerFocus);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 })();
