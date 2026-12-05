@@ -782,11 +782,11 @@ def _write_team_mcp_config(task):
         },
     }
     data = json.dumps(document).encode("utf-8")
+    task["_mcp_config_path"] = str(path)
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, "wb") as handle:
         handle.write(data)
     os.chmod(path, 0o600)
-    task["_mcp_config_path"] = str(path)
     return path
 
 
