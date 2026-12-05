@@ -547,11 +547,16 @@ class ArtifactTests(unittest.TestCase):
                 (f"/v1/comments/{comment['id']}/status", {"status": "closed"}, 400),
                 ("/v1/comments/missing/reply", {"body": "hi"}, 404),
                 ("/v1/comments/missing/status", {"status": "resolved"}, 404),
-                (f"/v1/comments/{comment['id']}/release", {"author": "@nobody"}, 404)):
+                (f"/v1/comments/{comment['id']}/release", {}, 400)):
             with self.assertRaises(urlerror.HTTPError) as caught:
                 self.service.json("POST", path, payload)
             self.assertEqual(caught.exception.code, code, path)
             caught.exception.close()
+        # `release` is safe to retry: no claim for the handle is a no-op.
+        status, released = self.service.json(
+            "POST", f"/v1/comments/{comment['id']}/release", {"author": "@nobody"})
+        self.assertEqual(status, 200)
+        self.assertEqual(released["id"], comment["id"])
 
     def test_cli_comments_replies_resolves_and_removes(self):
         path = self.write_page("report.html", PAGE)
