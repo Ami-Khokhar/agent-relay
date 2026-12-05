@@ -49,9 +49,9 @@ loopback.
 | --- | --- | --- |
 | MCP tool table and dispatch | `src/mcp_server.py` | exists, stdio only |
 | Streamable HTTP transport at `/mcp` | `src/server.py` handler, reusing the tool table | new |
-| Request auth | `_authorized` at `src/server.py:2742` | extend with principals |
-| Task store | `TASKS` dict and `LOCK`, `src/server.py:222-226` | extend with 4 fields |
-| Status set | `STATUSES`, `src/server.py:66` | extend with 3 statuses |
+| Request auth | `_authorized` at `src/server.py:2773` | extend with principals |
+| Task store | `TASKS` dict and `LOCK`, `src/server.py:224-228` | extend with 4 fields |
+| Status set | `STATUSES`, `src/server.py:68` | extend with 3 statuses |
 | Agent invocation | `_run_task` and the adapter paths | unchanged |
 | Session resume | registry `resume` field, new | new |
 | Approval journal | `STATE_DIR/remote/approvals.jsonl` | new |
@@ -66,13 +66,15 @@ safe without owner authority:
 | Tool | Principal behaviour |
 | --- | --- |
 | `list_agents` | filtered to the principal's `agents` |
-| `delegate` | agent must be allowlisted, task lands in `pending_approval` |
+| `delegate` | agent must be allowlisted and match the grant; a read-only grant queues at once, a writable grant lands in `pending_approval` on its first run |
 | `get_task` | only a task this principal submitted, else `task_not_visible` |
 | `wait_task` | same visibility rule, bounded wait as today |
 | `cancel_task` | only this principal's own tasks |
 
-Not exposed to principals: `run_workflow`, `cancel_workflow`, `resume_workflow`,
-`prepare_feedback`, `check_updates`, `get_pressure`, and every team tool.
+The five tools above are the complete allowlist. Everything else is refused with
+`tool_not_allowed`, including `run_workflow`, `cancel_workflow`, `resume_workflow`,
+`prepare_feedback`, `check_updates`, `get_pressure`, `list_tasks`, `get_workflow`,
+`wait_workflow_events`, `list_workflows` and every team tool.
 
 `delegate` accepts two new optional fields:
 
@@ -103,22 +105,25 @@ Principal record, at `~/.config/agent-relay/principals.json`, mode 0600, hashed 
 ]}
 ```
 
-It follows `TEAM_CREDENTIALS` (`src/server.py:2174`), which already stores tokens hashed and
-never in clear text.
+It follows `TEAM_CREDENTIALS` (`src/server.py:234`, hashed at `src/server.py:2189`), which
+already stores tokens hashed and never in clear text.
 
 Task fields added: `principal`, `approval` (`pending` or `approved` or `denied`), `question`,
 `replyTo`. Statuses added: `pending_approval`, `needs_input`, `denied`. The task store is
 memory only, so the approval journal is the durable record. `src/mcp_server.py` keeps its own
 `STATUSES` tuple for reply validation and must gain the same three, or a status filter will
-quietly drop them. It is append-only JSONL, replayed
-at startup, and a `pending_approval` entry replayed after a restart stays pending rather than
-starting work.
+quietly drop them. The approval journal is append-only JSONL, replayed at startup, and a
+`pending_approval` entry replayed after a restart stays pending rather than starting work.
 
 ## Flows
 
 **Submit.** `delegate` from a principal: check principal, tool, agent, budget and `requestId`
-scope, create the task in `pending_approval`, append the journal record, notify, return
-`{taskId, status: "pending_approval"}`. No process starts.
+scope, then branch on the grant. A read-only grant covers agents that all declare `readOnly`,
+so the task is submitted with `readOnly: true` and queues at once. A writable grant creates
+the task in `pending_approval` until the owner approves that grant's first run. In both cases
+the journal record is appended, the owner is notified, and the reply is `{taskId, status}`,
+with `status` `queued` or `pending_approval`. A queued task starts its process at once; a
+`pending_approval` one starts nothing until the owner approves.
 
 **Approve.** `relay approve <taskId>` from the owner, or the button on `/board/`. The task
 moves to `queued` and the normal dispatch path runs. `relay deny <taskId> [reason]` moves it
@@ -132,8 +137,10 @@ running.
 submits again with `replyTo` and the same agent, and the new task resumes the harness session.
 The task does not resume. The session does.
 
-**Restart.** The journal replays. Pending approvals stay pending. Running tasks are marked
-interrupted exactly as they are today.
+**Restart.** The journal replays. Pending approvals stay pending. Task records do not survive:
+`TASKS` is a memory dict and tasks are never replayed, so `get_task` on a former task answers
+`unknown_task` and a cloud client must resubmit. The principal's submissions are on record in
+the journal, so a resubmission is attributable.
 
 ## Session resume
 
@@ -153,8 +160,10 @@ args, with `{sessionId}` substituted, and otherwise the normal command. An agent
 - The edge publishes `/mcp` and nothing else, by path rule.
 - Anthropic publishes connector IP ranges, so the edge can allowlist them as a second gate.
 - Default deny: no agent, no tool, no submission without a grant.
-- Every submission starts no process until the owner approves it. This is the control the
-  token cannot replace.
+- A read-only grant runs unattended, and the first run under a writable grant waits for one
+  owner approval. The grant check enforces this: it submits `readOnly: true` on every read-only
+  submission, and an agent with no usable `readOnly` profile is refused when the grant is made.
+  The sandbox is a second layer for profiles that set `sandbox: true`, on macOS only.
 - Per-principal concurrency share and hourly budget, separate from `MAX_TASKS`.
 - `cwd` is visible to the principal that submitted the task. Say so in the docs; a hidden
   working directory is not a security boundary.
@@ -165,8 +174,8 @@ args, with `{sessionId}` substituted, and otherwise the normal command. An agent
 | Failure | Behaviour |
 | --- | --- |
 | Mac asleep or tunnel down | edge returns a connection error, the vendor client sees a failed tool call |
-| relay restarted | approvals replay, running tasks interrupted |
-| token leaked | limited to one principal's agents and tools, and every submission still needs approval |
+| relay restarted | approvals replay, task records are lost and `get_task` answers `unknown_task`, so the cloud client resubmits |
+| token leaked | limited to one principal's agents and tools; a writable grant needs one more approval, a read-only grant runs within its budget and leaves a journal record |
 | cloud agent polls hard | `wait_task` costs one call per bound, the hourly budget caps the rest |
 | vendor changes its requirements | the contract is MCP over HTTP, so a new client is a config change, not code |
 
@@ -186,7 +195,10 @@ args, with `{sessionId}` substituted, and otherwise the normal command. An agent
 
 - A principal reaches `list_agents` and sees only its agents.
 - A principal submitting an agent outside its list gets `agent_not_allowed` and no task.
-- A pending task starts no process, and approving it does.
+- A first task under a writable grant starts no process until approved, and a task under a
+  read-only grant runs without one.
+- A read-only submission reaches the agent with `readOnly: true`, and a grant naming an agent
+  with no usable `readOnly` profile is refused.
 - A denied task never starts and reports the reason.
 - A second principal gets `task_not_visible` for the first principal's taskId.
 - Reusing a `requestId` across principals creates two tasks, not one.

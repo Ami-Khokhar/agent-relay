@@ -347,7 +347,9 @@ process exits. The relay already injects `A2A_SESSION_ID` into each task, and bo
 Claude resume a session by id, so the registry gains an optional `resume` field whose args
 carry `{sessionId}` and the follow-up runs `codex exec resume <id>` or its equivalent. A
 `replyTo` submission inherits the parent's `sessionId` and `agentId` and continues the same
-harness session. #446 records a resident adapter as a non-goal because task-as-process is
+harness session. This supersedes the native-continuity clause of "Session replacement is
+explicit and editing workers have separate worktrees" for agents that declare `resume`. #446
+records a resident adapter as a non-goal because task-as-process is
 load-bearing for cancellation, timeout, the pressure guard and the concurrency cap; resume
 keeps all four. Consequence: continuity is the harness's, not the relay's, so an agent with no
 `resume` behaves exactly as it does today and a session the harness cannot resume is lost
@@ -359,13 +361,17 @@ An approval gate on every submission would make a cloud agent useless, since dot
 scheduled runs work while nobody is looking. Instead the grant on the key decides: a principal
 whose agent list holds only agents that declare `readOnly` runs unattended, and a principal
 holding a writable agent needs one approval on the first run under that grant, after which it
-stands until it is withdrawn. This leans on enforcement that already exists, since a read-only
-profile runs under `sandbox-exec` on macOS and the relay protects git metadata and refuses a
-writable run for a read-only profile. A key cannot judge what a call contains, and a cloud
-agent's context can be poisoned by anything it read, so every submission is written to a log
+stands until it is withdrawn. The grant check is what enforces this: because the relay applies
+a read-only profile only when the caller asks for it, every submission under a read-only grant
+is submitted with `readOnly: true`, and an agent with no usable `readOnly` profile is refused
+when the grant is created. The sandbox is a second layer, not the rule: a profile that sets
+`sandbox: true` runs under `sandbox-exec` on macOS only, and an args-only profile is weaker.
+A key cannot judge what a call contains, and a cloud agent's context can be poisoned by
+anything it read, so every submission is written to a log
 that records principal, agent, prompt, decision and task id. Consequence: the reviewer the gate
 would have provided becomes a record read afterwards, revoking a key takes effect on its next
 request, and widening a grant is the only action that needs a person.
+
 ## A prefilled feedback link must fit the measured URL ceiling of the issue page
 
 The first entry here derived the field caps' consequence from the encoder alone ("under 26 kB, which browsers and GitHub carry") without checking GitHub. Opening this repository's prefilled `issues/new` link answered `200` at a total URL length of 6838 characters and `500` from 6900 — the boundary moves with the content between about 6828 and 6900, and the independent 8191-passes/8192-fails measurement of a different prefilled form (and the `414` seen above that) does not protect this route — while the previous maximum encoded to 24,427 characters, so the largest accepted draft produced a link that could not open and the tool gave no warning. The ceiling is now a fixed `MAX_FORM_URL = 6500` and the narrative field cap is 250 (the version stays 80): the largest accepted draft encodes to 6427 characters, so the field caps remain the only length bound, every accepted draft opens, and `LIMIT`/`VERSION_LIMIT` cannot grow without the guard test failing. This supersedes the "under 26 kB, which browsers and GitHub carry" clause of "Feedback drafts have one length bound: the published field caps".
