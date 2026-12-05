@@ -43,6 +43,15 @@ env = { A2A_RELAY_URL = "http://127.0.0.1:43124" }
 ```
 
 ```json
+// omp: ~/.omp/agent/mcp.json
+{ "mcpServers": { "agent-relay": {
+  "command": "python3",
+  "args": ["/abs/path/to/agent-relay/src/mcp_server.py"],
+  "env": { "A2A_RELAY_URL": "http://127.0.0.1:43124" }
+} } }
+```
+
+```json
 // OpenCode: opencode.json
 { "mcp": { "agent-relay": { "type": "local",
   "command": ["python3", "/abs/path/to/agent-relay/src/mcp_server.py"],

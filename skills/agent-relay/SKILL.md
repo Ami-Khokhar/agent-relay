@@ -219,7 +219,8 @@ claude mcp add --scope user agent-relay \
 ```
 
 Codex uses `[mcp_servers.agent-relay]` in `~/.codex/config.toml`; OpenCode uses an
-`"mcp"` entry in `opencode.json`. See the README for both.
+`"mcp"` entry in `opencode.json`; omp uses the generic JSON block at
+`~/.omp/agent/mcp.json`. See the README for all three.
 
 ## 4. Verify
 

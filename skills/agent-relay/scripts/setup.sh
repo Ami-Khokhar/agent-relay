@@ -125,6 +125,9 @@ Register the MCP server (absolute paths; HTTP starts on demand):
   Pi / generic JSON:
     { "mcpServers": { "agent-relay": { "command": "$PYTHON",
       "args": ["$SRC/src/mcp_server.py"], "env": { "A2A_RELAY_URL": "http://127.0.0.1:43124" } } } }
+  omp (~/.omp/agent/mcp.json):
+    { "mcpServers": { "agent-relay": { "command": "$PYTHON",
+      "args": ["$SRC/src/mcp_server.py"], "env": { "A2A_RELAY_URL": "http://127.0.0.1:43124" } } } }
 
 Verify:
   curl -sS http://127.0.0.1:43124/healthz

@@ -178,7 +178,7 @@ fn parse_request(reader: &mut impl BufRead) -> Incoming {
     };
     Incoming::Request(Request { method, path, query: parse_query(&raw_query), raw_query, headers, body })
 }
-fn write_response(stream: &mut TcpStream, response: Response) {
+fn write_response(stream: &mut TcpStream, response: Response, head_only: bool) {
     let reason = match response.status {
         200 => "OK", 201 => "Created", 302 => "Found", 400 => "Bad Request", 404 => "Not Found", 405 => "Method Not Allowed",
         413 => "Payload Too Large", 414 => "URI Too Long", 431 => "Request Header Fields Too Large", 500 => "Internal Server Error",
@@ -190,7 +190,7 @@ fn write_response(stream: &mut TcpStream, response: Response) {
     for (name, value) in &response.headers { head.push_str(&format!("{}: {}\r\n", name, value)); }
     head.push_str("\r\n");
     let _ = stream.write_all(head.as_bytes());
-    let _ = stream.write_all(&response.body);
+    if !head_only { let _ = stream.write_all(&response.body); }
     let _ = stream.flush();
 }
 
@@ -460,7 +460,8 @@ fn review_response(artifact: &store::Artifact) -> Response {
     response
 }
 fn api_route(request: &Request) -> Response {
-    let method = request.method.as_str();
+    // HEAD is answered like GET; the connection layer drops the body.
+    let method = if request.method == "HEAD" { "GET" } else { request.method.as_str() };
     if !matches!(method, "GET" | "POST" | "DELETE") { return error(501, "unsupported_method", None); }
     if matches!(method, "POST" | "DELETE") && request.headers.get("x-artifacts-client").map(String::as_str) != Some("1") {
         return error(400, "missing_client_header", Some("state changing calls need the x-artifacts-client header"));
@@ -549,7 +550,7 @@ fn api_route(request: &Request) -> Response {
     }
 }
 fn content_route(request: &Request) -> Response {
-    if request.method != "GET" { return error(501, "unsupported_method", None); }
+    if request.method != "GET" && request.method != "HEAD" { return error(501, "unsupported_method", None); }
     let path = request.path.as_str();
     if path == "/healthz" { return text_response("ok"); }
     if path == "/_artifacts/overlay.js" {
@@ -606,7 +607,7 @@ where F: Fn(&Request) -> Response + Send + Sync + Copy + 'static {
         if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
             active.fetch_sub(1, Ordering::AcqRel);
             let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-            write_response(&mut stream, error(503, "too_many_connections", Some("connection limit reached")));
+            write_response(&mut stream, error(503, "too_many_connections", Some("connection limit reached")), false);
             continue;
         }
         let slot = Arc::clone(&active);
@@ -615,8 +616,11 @@ where F: Fn(&Request) -> Response + Send + Sync + Copy + 'static {
             // A peer that stops reading must not pin this worker forever.
             let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
             match read_request(&mut stream) {
-                Incoming::Request(request) => write_response(&mut stream, handler(&request)),
-                Incoming::Reject(response) => write_response(&mut stream, response),
+                Incoming::Request(request) => {
+                    let head_only = request.method == "HEAD";
+                    write_response(&mut stream, handler(&request), head_only)
+                }
+                Incoming::Reject(response) => write_response(&mut stream, response, false),
                 Incoming::Drop => {}
             }
         });
@@ -757,6 +761,21 @@ mod tests {
         assert_eq!(response.status, 201);
         let body: Value = serde_json::from_slice(&response.body).unwrap();
         assert_eq!(body["version"], 1);
+        std::env::remove_var("AGENT_ARTIFACTS_DIR");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn head_is_answered_like_get() {
+        let _env = store::ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = std::env::temp_dir().join(format!("artifactd-http-head-{}", store::random_hex(6)));
+        std::env::set_var("AGENT_ARTIFACTS_DIR", &dir);
+        store::publish(store::PublishInput {
+            html: "<p>x</p>".into(), title: Some("Demo".into()), slug: Some("demo".into()),
+            note: None, handle: None, session: None, cwd: None,
+        }).unwrap();
+        assert_eq!(api_route(&request("HEAD", "/healthz", &[])).status, 200);
+        assert_eq!(content_route(&request("HEAD", "/a/demo", &[])).status, 200);
         std::env::remove_var("AGENT_ARTIFACTS_DIR");
         let _ = fs::remove_dir_all(&dir);
     }

@@ -90,6 +90,9 @@ def guess_agent() -> str:
     explicit = os.environ.get("AI_AGENT") or os.environ.get("AGENT_NAME")
     if explicit:
         return explicit.lower()
+    if os.environ.get("OMPCODE"):
+        # omp exports Claude Code's compatibility marker too; check it first.
+        return "omp"
     if os.environ.get("CLAUDECODE") or os.environ.get("CLAUDE_CODE_ENTRYPOINT"):
         return "claude"
     if os.environ.get("CODEX_SANDBOX") or os.environ.get("CODEX_HOME"):
