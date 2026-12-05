@@ -112,15 +112,24 @@ class TeamMcpTests(unittest.TestCase):
         state_dir = tempfile.TemporaryDirectory(prefix="team-mcp-state-")
         self.addCleanup(state_dir.cleanup)
         try:
-            relay = Relay({"id": "fake", "command": sys.executable,
-                           "args": ["-c", "print('unused')"]},
-                          env={"AGENT_RELAY_STATE_DIR": state_dir.name})
+            relay = Relay([
+                {"id": "fake", "command": sys.executable,
+                 "args": ["-c", "print('unused')"], "communication": "push"},
+                {"id": "silent", "command": sys.executable,
+                 "args": ["-c", "print('unused')"], "communication": "none"},
+                {"id": "default", "command": sys.executable, "args": ["-c", "print('unused')"]},
+            ], env={"AGENT_RELAY_STATE_DIR": state_dir.name})
         except PermissionError as error:
             state_dir.cleanup()
             self.skipTest(f"sandbox does not permit local HTTP sockets: {error}")
         self.addCleanup(relay.close)
         handle = mcp_server.create_http_handler(relay.base, timeout=3)
         with patch.dict(os.environ, {"AGENT_RELAY_TOKEN": "relay-test-token"}):
+            listing = handle({"method": "tools/call", "params": {"name": "list_agents", "arguments": {}}})
+            by_id = {entry["id"]: entry for entry in listing["structuredContent"]["agents"]}
+            self.assertEqual(by_id["fake"]["communication"], "push")
+            self.assertEqual(by_id["silent"]["communication"], "none")
+            self.assertEqual(by_id["default"]["communication"], "poll")
             created = handle({"method": "tools/call", "params": {"name": "create_team", "arguments": {
                 "objective": "Run a durable discussion",
                 "participants": [{"id": "worker-one", "agentId": "fake", "role": "implementer"}],

@@ -56,6 +56,11 @@ class TeamExecutionTests(unittest.TestCase):
         self.store.set_phase(self.run_id, "lead", "build")
         self.first = self.store.assign(self.run_id, "lead", "worker", "Implement the accepted change")
 
+    def executor_with(self, capabilities):
+        return TeamExecutor(self.store, self.boundary.create, self.boundary.lookup,
+                            communication_for=lambda agent_id: capabilities.get(agent_id, "poll"),
+                            clock=lambda: self.clock[0])
+
     def test_dispatch_persists_before_submission_and_reuses_request_id(self):
         result = self.executor.dispatch(self.run_id, self.first, "request-1")
         self.assertEqual(result["status"], "queued")
@@ -260,6 +265,53 @@ class TeamExecutionTests(unittest.TestCase):
         follow_up = self.executor.dispatch(self.run_id, self.first, "request-2")
         self.assertEqual(follow_up["status"], "queued")
         self.assertEqual(len(self.boundary.requests), 2)
+
+    def test_none_participant_cannot_take_implementation_or_prototype_work(self):
+        executor = self.executor_with({"configured-reviewer": "none"})
+        implementation = self.store.assign(self.run_id, "lead", "reviewer", "Implement the change")
+        with self.assertRaises(TeamExecutionError) as err:
+            executor.dispatch(self.run_id, implementation, "none-implementation")
+        self.assertEqual((err.exception.status, err.exception.code), (409, "communication_none"))
+        self.assertIn("reviewer", err.exception.message)
+        self.assertIn("configured-reviewer", err.exception.message)
+        self.store.set_phase(self.run_id, "lead", "prototype")
+        prototype = self.store.assign(self.run_id, "lead", "reviewer", "Prototype the change",
+                                      purpose="prototype")
+        with self.assertRaises(TeamExecutionError) as err:
+            executor.dispatch(self.run_id, prototype, "none-prototype")
+        self.assertEqual(err.exception.code, "communication_none")
+        self.assertEqual(self.store.list_attempts(self.run_id), [])
+        self.assertEqual(self.boundary.requests, [])
+
+    def test_none_participant_takes_review_and_research_as_recorded_downgrades(self):
+        executor = self.executor_with({"configured-reviewer": "none", "configured-worker": "none"})
+        review = self.store.assign(self.run_id, "lead", "reviewer", "Review the change", purpose="review")
+        attempt = executor.dispatch(self.run_id, review, "none-review")
+        self.assertEqual((attempt["communication"], attempt["degraded"]), ("none", True))
+        self.assertIn("cannot receive team messages", self.boundary.requests[-1]["input"])
+        self.assertIn("blocker", self.boundary.requests[-1]["input"])
+        self.store.set_phase(self.run_id, "lead", "review")
+        research = self.store.assign(self.run_id, "lead", "worker", "Inspect the existing behavior",
+                                     purpose="research")
+        attempt = executor.dispatch(self.run_id, research, "none-research")
+        self.assertEqual((attempt["communication"], attempt["degraded"]), ("none", True))
+        self.assertEqual(len(self.boundary.requests), 2)
+
+    def test_push_and_poll_participants_dispatch_without_a_downgrade(self):
+        executor = self.executor_with({"configured-reviewer": "push", "configured-worker": "poll"})
+        implementation = executor.dispatch(self.run_id, self.first, "poll-implementation")
+        self.assertEqual((implementation["communication"], implementation["degraded"]), ("poll", False))
+        review = self.store.assign(self.run_id, "lead", "reviewer", "Review the change", purpose="review")
+        reviewed = executor.dispatch(self.run_id, review, "push-review")
+        self.assertEqual((reviewed["communication"], reviewed["degraded"]), ("push", False))
+
+    def test_admission_refuses_none_implementation_before_any_side_effect(self):
+        executor = self.executor_with({"configured-worker": "none"})
+        with self.assertRaises(TeamExecutionError) as err:
+            executor.admit(self.run_id, self.first, "admit-none")
+        self.assertEqual((err.exception.status, err.exception.code), (409, "communication_none"))
+        self.assertEqual(self.store.list_attempts(self.run_id), [])
+        self.assertEqual(self.boundary.requests, [])
 
 
 if __name__ == "__main__":

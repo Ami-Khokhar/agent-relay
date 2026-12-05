@@ -199,6 +199,28 @@ class TeamAPI(unittest.TestCase):
         self.assertEqual(err.exception.code, "run_closed")
         provision.assert_not_called()
 
+    def test_dispatch_to_none_participant_is_refused_before_provisioning(self):
+        server.AGENTS["worker-config"]["communication"] = "none"
+        _, created = self.call("POST", "/v1/teams", body={
+            "objective": "edit", "participants": [{"id": "worker", "agentId": "worker-config"}]})
+        run_id = created["team"]["id"]
+        _, assigned = self.call("POST", f"/v1/teams/{run_id}/assignments", body={
+            "participantId": "worker", "assignment": "implement"})
+        assignment_id = assigned["team"]["assignments"][0]["id"]
+        status, refused = self.call("POST", f"/v1/teams/{run_id}/dispatch", body={
+            "assignmentId": assignment_id, "requestId": "request-none"})
+        self.assertEqual((status, refused["error"]), (409, "communication_none"))
+        self.assertIn("worker-config", refused["message"])
+        with mock.patch.object(server, "provision_edit_worktree") as provision:
+            with self.assertRaises(server.TeamExecutionError) as err:
+                server._team_dispatch_callback(server.TEAM_STORE, run_id, assignment_id,
+                                               "request-none")
+        self.assertEqual((err.exception.status, err.exception.code), (409, "communication_none"))
+        self.assertIn("worker", err.exception.message)
+        self.assertIn("worker-config", err.exception.message)
+        provision.assert_not_called()
+        self.assertEqual(server.TEAM_STORE.list_attempts(run_id), [])
+
     def test_board_static_allowlist_is_same_origin_read_only_and_not_cached(self):
         status, page = self.call("GET", "/board/")
         self.assertEqual(status, 200)
