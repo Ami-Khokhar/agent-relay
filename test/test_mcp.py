@@ -388,7 +388,7 @@ class McpHandlerTests(unittest.TestCase):
         finally:
             upstream.close()
 
-    def test_the_get_workflow_description_names_every_step_field_the_run_view_carries(self):
+    def test_the_get_workflow_description_names_the_step_timing_and_result_fields(self):
         tool = next(tool for tool in mcp_server.TOOLS if tool["name"] == "get_workflow")
         for field in ("status", "attempts", "startedAt", "finishedAt", "attemptTimes",
                       "output", "error"):
@@ -909,7 +909,28 @@ class McpHandlerTests(unittest.TestCase):
         self.assertLess(elapsed, 0.2 + 5 + 1.5)
         self.assertTrue(result["isError"])
         self.assertEqual(result["structuredContent"]["error"], "relay_timeout")
-        self.assertIn("timed out", result["structuredContent"]["message"])
+        self.assertIn("no response from the relay", result["structuredContent"]["message"])
+        self.assertIn("not re-issued", result["structuredContent"]["message"])
+
+    def test_a_delegate_submission_that_times_out_warns_against_resubmitting(self):
+        # The POST may already have created a task, and an ID-less error would invite a
+        # duplicate submit. The message must name the lookup and its selectors.
+        silent = SilentUpstream()
+        try:
+            with unittest.mock.patch.dict(os.environ, {
+                    "A2A_RELAY_AUTOSTART": "0", "AGENT_RELAY_AUTOSTART": "0"}):
+                handle = mcp_server.create_http_handler(silent.url, timeout=0.2)
+                result = handle({"method": "tools/call", "params": {
+                    "name": "delegate", "arguments": {
+                        "agentId": "fake", "input": "work",
+                        "sessionId": "s-timeout", "requestId": "r-timeout"}}})
+        finally:
+            silent.close()
+        self.assertTrue(result["isError"])
+        self.assertEqual(result["structuredContent"]["error"], "relay_timeout")
+        message = result["structuredContent"]["message"]
+        for text in ("may already have accepted", "list_tasks", "requestId", "sessionId"):
+            self.assertIn(text, message)
 
     def test_a_refused_connection_still_starts_the_relay_once(self):
         probe = socket.socket()

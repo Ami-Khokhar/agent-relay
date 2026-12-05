@@ -28,6 +28,8 @@ def _now():
 PURPOSE_PHASES = {"research": ("exploration", "specification", "review"),
                   "prototype": ("prototype",), "implementation": ("build",),
                   "review": ("build", "review")}
+MESSAGE_KINDS = ("message", "question", "proposal", "challenge", "request", "advice")
+ACTIVE_ATTEMPT_STATUSES = ("preparing", "queued", "running", "submission_unknown")
 
 
 class TeamStore:
@@ -40,7 +42,8 @@ class TeamStore:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, objective TEXT NOT NULL,
                     lead TEXT NOT NULL, phase TEXT NOT NULL, spec TEXT, approved INTEGER NOT NULL,
-                    closed INTEGER NOT NULL, limits TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL);
+                    closed INTEGER NOT NULL, limits TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL,
+                    window_started REAL);
                 CREATE TABLE IF NOT EXISTS participants(run_id TEXT NOT NULL, id TEXT NOT NULL,
                     role TEXT NOT NULL, harness TEXT, model TEXT, agent_id TEXT, PRIMARY KEY(run_id,id));
                 CREATE TABLE IF NOT EXISTS assignments(id TEXT PRIMARY KEY, run_id TEXT NOT NULL,
@@ -74,6 +77,22 @@ class TeamStore:
                 db.execute("ALTER TABLE assignments ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
             if "dependency_revisions" not in columns:
                 db.execute("ALTER TABLE assignments ADD COLUMN dependency_revisions TEXT NOT NULL DEFAULT '{}'")
+                # Legacy rows already had dependencies; pin their revisions now or every
+                # upgraded assignment is rejected as dependency_not_ready until re-assigned.
+                for legacy in db.execute("SELECT id, dependencies FROM assignments").fetchall():
+                    dependencies = json.loads(legacy["dependencies"])
+                    revisions = {}
+                    for dep in dependencies:
+                        row = db.execute("SELECT revision FROM assignments WHERE id=?", (dep,)).fetchone()
+                        if row:
+                            revisions[dep] = row[0]
+                    if revisions:
+                        db.execute("UPDATE assignments SET dependency_revisions=? WHERE id=?",
+                                   (json.dumps(revisions), legacy["id"]))
+            rcolumns = {r[1] for r in db.execute("PRAGMA table_info(runs)")}
+            if "window_started" not in rcolumns:
+                db.execute("ALTER TABLE runs ADD COLUMN window_started REAL")
+            db.execute("UPDATE runs SET window_started=created WHERE window_started IS NULL")
             pcolumns = {r[1] for r in db.execute("PRAGMA table_info(participants)")}
             if "agent_id" not in pcolumns:
                 db.execute("ALTER TABLE participants ADD COLUMN agent_id TEXT")
@@ -86,19 +105,21 @@ class TeamStore:
                 db.execute("ALTER TABLE dispatch_provenance ADD COLUMN worktree TEXT")
             db.execute("PRAGMA user_version=6")
             db.execute("INSERT OR IGNORE INTO deliveries(event_id,recipient) SELECT id,recipient FROM events WHERE recipient IS NOT NULL")
-            for row in db.execute("SELECT id,limits FROM runs"):
+            for row in db.execute("SELECT id,limits FROM runs").fetchall():
                 limits = json.loads(row["limits"])
                 merged = dict(self.DEFAULT_LIMITS, **limits)
                 if merged != limits:
                     db.execute("UPDATE runs SET limits=? WHERE id=?", (json.dumps(merged), row["id"]))
 
     @contextmanager
-    def _db(self):
+    def _db(self, write=True):
         db = sqlite3.connect(self.path, timeout=10)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         try:
-            db.execute("BEGIN IMMEDIATE")
+            # A read-only transaction takes a deferred lock, so board polling does
+            # not serialize with writers through a RESERVED lock it never needs.
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield db
             db.commit()
         except Exception:
@@ -125,13 +146,16 @@ class TeamStore:
         if run["closed"]:
             raise TeamError(409, "run_closed", "Closed team runs cannot be changed")
         limits = json.loads(run["limits"])
-        elapsed = _now() - run["created"]
+        started = run["window_started"] if run["window_started"] is not None else run["created"]
+        elapsed = _now() - started
         if limits.get("max_elapsed_seconds") is not None and elapsed >= limits["max_elapsed_seconds"]:
             raise TeamError(409, "time_limit", "Team run elapsed-time limit has been reached")
 
     def _check_messages(self, db, run):
         limit = json.loads(run["limits"]).get("max_messages")
-        count = db.execute("SELECT count(*) FROM events WHERE run_id=? AND kind IN ('message','question','proposal','challenge','request','advice')", (run["id"],)).fetchone()[0]
+        placeholders = ",".join("?" for _ in MESSAGE_KINDS)
+        count = db.execute("SELECT count(*) FROM events WHERE run_id=? AND kind IN ({})".format(placeholders),
+                           (run["id"], *MESSAGE_KINDS)).fetchone()[0]
         if limit is not None and count >= limit:
             raise TeamError(409, "message_limit", "Team run message limit has been reached")
 
@@ -169,7 +193,8 @@ class TeamStore:
         limits = dict(self.DEFAULT_LIMITS, **limits)
         run_id, now = _id(), _now()
         with self._db() as db:
-            db.execute("INSERT INTO runs VALUES(?,?,?,?,?,?,?,?,?,?)", (run_id, objective.strip(), lead, "exploration", None, 0, 0, json.dumps(limits), now, now))
+            db.execute("INSERT INTO runs(id,objective,lead,phase,spec,approved,closed,limits,created,updated,window_started) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                       (run_id, objective.strip(), lead, "exploration", None, 0, 0, json.dumps(limits), now, now, now))
             db.execute("INSERT INTO participants VALUES(?,?,?,?,?,?)", (run_id, lead, "lead", None, None, None))
             for p in roster:
                 role = p.get("role", "worker")
@@ -180,26 +205,29 @@ class TeamStore:
         return self.get_run(run_id)
 
     def list_runs(self):
-        with self._db() as db:
-            ids = [r[0] for r in db.execute("SELECT id FROM runs ORDER BY created,id")]
-        return [self.get_run(i) for i in ids]
+        with self._db(write=False) as db:
+            return [self._run_view(db, row[0])
+                    for row in db.execute("SELECT id FROM runs ORDER BY created,id").fetchall()]
 
     def get_run(self, run_id):
         self._require_ids(run_id=run_id)
-        with self._db() as db:
-            r = dict(self._run(db, run_id))
-            r["limits"] = json.loads(r["limits"])
-            r["approved"] = bool(r["approved"]); r["closed"] = bool(r["closed"])
-            r["participants"] = [dict(p) for p in db.execute("SELECT * FROM participants WHERE run_id=? ORDER BY id", (run_id,))]
-            for participant in r["participants"]:
-                participant["agentId"] = participant.pop("agent_id")
-            r["assignments"] = [dict(a, dependencies=json.loads(a["dependencies"]), dependency_revisions=json.loads(a["dependency_revisions"])) for a in db.execute("SELECT * FROM assignments WHERE run_id=? ORDER BY updated,id", (run_id,))]
-            r["events"] = [dict(e) for e in db.execute("SELECT * FROM events WHERE run_id=? ORDER BY seq", (run_id,))]
-            r["artifacts"] = [dict(a) for a in db.execute("SELECT * FROM artifacts WHERE run_id=? ORDER BY created,id", (run_id,))]
-            r["provenance"] = [dict(p) for p in db.execute(
-                "SELECT * FROM dispatch_provenance WHERE run_id=? ORDER BY created,assignment_id,assignment_revision",
-                (run_id,))]
-            return r
+        with self._db(write=False) as db:
+            return self._run_view(db, run_id)
+
+    def _run_view(self, db, run_id):
+        r = dict(self._run(db, run_id))
+        r["limits"] = json.loads(r["limits"])
+        r["approved"] = bool(r["approved"]); r["closed"] = bool(r["closed"])
+        r["participants"] = [dict(p) for p in db.execute("SELECT * FROM participants WHERE run_id=? ORDER BY id", (run_id,))]
+        for participant in r["participants"]:
+            participant["agentId"] = participant.pop("agent_id")
+        r["assignments"] = [dict(a, dependencies=json.loads(a["dependencies"]), dependency_revisions=json.loads(a["dependency_revisions"])) for a in db.execute("SELECT * FROM assignments WHERE run_id=? ORDER BY updated,id", (run_id,))]
+        r["events"] = [dict(e) for e in db.execute("SELECT * FROM events WHERE run_id=? ORDER BY seq", (run_id,))]
+        r["artifacts"] = [dict(a) for a in db.execute("SELECT * FROM artifacts WHERE run_id=? ORDER BY created,id", (run_id,))]
+        r["provenance"] = [dict(p) for p in db.execute(
+            "SELECT * FROM dispatch_provenance WHERE run_id=? ORDER BY created,assignment_id,assignment_revision",
+            (run_id,))]
+        return r
 
     def assign(self, run_id, actor, participant_id, assignment, dependencies=None, purpose="implementation"):
         self._require_ids(run_id=run_id, actor=actor, participant_id=participant_id)
@@ -246,6 +274,21 @@ class TeamStore:
         return dict(row)
 
     @staticmethod
+    def _has_attempt(db, run_id, assignment_id, assignment_revision):
+        return db.execute("SELECT 1 FROM attempts WHERE run_id=? AND assignment_id=?"
+                          " AND assignment_revision=? LIMIT 1",
+                          (run_id, assignment_id, assignment_revision)).fetchone() is not None
+
+    def has_attempt(self, run_id, assignment_id, assignment_revision):
+        """Whether this assignment revision has ever been prepared in the run."""
+        self._require_ids(run_id=run_id, assignment_id=assignment_id)
+        if not isinstance(assignment_revision, int) or isinstance(assignment_revision, bool) or assignment_revision < 1:
+            raise TeamError(400, "invalid_assignment", "Assignment revision must be a positive integer")
+        with self._db(write=False) as db:
+            self._run(db, run_id)
+            return self._has_attempt(db, run_id, assignment_id, assignment_revision)
+
+    @staticmethod
     def _require_ids(**ids):
         if any(not isinstance(value, str) or not value.strip() for value in ids.values()):
             raise TeamError(400, "invalid_id", "Run, actor, participant, assignment, and thread IDs must be nonempty strings")
@@ -281,40 +324,8 @@ class TeamStore:
                 old["newly_created"] = False
                 return self._present_attempt(old)
             self._writable(run)
-            actual_spec_hash = hashlib.sha256((run["spec"] or "").encode("utf-8")).hexdigest()
-            if expected_spec_hash is not None and actual_spec_hash != expected_spec_hash:
-                raise TeamError(409, "stale_spec", "Specification changed while preparing the execution attempt")
-            assignment = db.execute("SELECT * FROM assignments WHERE run_id=? AND id=?", (run_id, assignment_id)).fetchone()
-            if not assignment:
-                raise TeamError(404, "assignment_not_found", "Assignment was not found in this run")
-            if assignment["revision"] != assignment_revision:
-                raise TeamError(409, "stale_assignment", "Assignment changed; prepare a new attempt with its current revision")
-            if assignment["purpose"] != purpose:
-                raise TeamError(409, "purpose_mismatch", "Attempt purpose must match the lead-assigned purpose")
-            required_phase = PURPOSE_PHASES[purpose]
-            # A follow-up continues an assignment that already ran under this
-            # revision; only the first attempt faces the phase gate.
-            ran = db.execute("SELECT 1 FROM attempts WHERE run_id=? AND assignment_id=?"
-                             " AND assignment_revision=? LIMIT 1",
-                             (run_id, assignment_id, assignment_revision)).fetchone()
-            if not ran and run["phase"] not in required_phase:
-                raise TeamError(409, "phase_gate", "Run phase does not permit this assignment purpose")
-            if purpose == "implementation" and not run["approved"]:
-                raise TeamError(409, "spec_not_approved", "Implementation requires an approved specification")
-            dependencies = json.loads(assignment["dependencies"])
-            dependency_revisions = json.loads(assignment["dependency_revisions"])
-            for dep in dependencies:
-                prior = db.execute("SELECT a.revision, t.assignment_revision, t.status FROM assignments a LEFT JOIN attempts t ON t.assignment_id=a.id AND t.assignment_revision=a.revision WHERE a.run_id=? AND a.id=? ORDER BY t.updated DESC LIMIT 1", (run_id, dep)).fetchone()
-                if not prior or prior["revision"] != dependency_revisions.get(dep) or prior["status"] != "completed":
-                    raise TeamError(409, "dependency_not_ready", "Assignment dependencies must complete before dispatch")
-            active_assignment = db.execute("SELECT 1 FROM attempts WHERE run_id=? AND assignment_id=? AND status IN ('preparing','queued','running','submission_unknown') LIMIT 1", (run_id, assignment_id)).fetchone()
-            if active_assignment:
-                raise TeamError(409, "assignment_active", "This assignment already has an active execution")
-            cap = json.loads(run["limits"]).get("max_concurrency")
-            if cap is not None:
-                active = db.execute("SELECT count(*) FROM attempts WHERE run_id=? AND status IN ('preparing','queued','running','submission_unknown')", (run_id,)).fetchone()[0]
-                if active >= cap:
-                    raise TeamError(409, "concurrency_limit", "Team run active attempt limit has been reached")
+            self._check_attempt_admission(db, run, assignment_id, assignment_revision,
+                                          purpose, expected_spec_hash)
             now, attempt_id = _now(), _id()
             db.execute("INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                        (attempt_id, run_id, assignment_id, assignment_revision, request_id, prompt,
@@ -323,6 +334,64 @@ class TeamStore:
             self._attempt_event(db, run_id, attempt, "preparing")
             attempt["newly_created"] = True
             return self._present_attempt(attempt)
+
+    def _check_attempt_admission(self, db, run, assignment_id, assignment_revision,
+                                 purpose, expected_spec_hash=None):
+        """Every gate a new attempt must pass, shared by prepare and read-only admit."""
+        run_id = run["id"]
+        actual_spec_hash = hashlib.sha256((run["spec"] or "").encode("utf-8")).hexdigest()
+        if expected_spec_hash is not None and actual_spec_hash != expected_spec_hash:
+            raise TeamError(409, "stale_spec", "Specification changed while preparing the execution attempt")
+        assignment = db.execute("SELECT * FROM assignments WHERE run_id=? AND id=?", (run_id, assignment_id)).fetchone()
+        if not assignment:
+            raise TeamError(404, "assignment_not_found", "Assignment was not found in this run")
+        if assignment["revision"] != assignment_revision:
+            raise TeamError(409, "stale_assignment", "Assignment changed; prepare a new attempt with its current revision")
+        if assignment["purpose"] != purpose:
+            raise TeamError(409, "purpose_mismatch", "Attempt purpose must match the lead-assigned purpose")
+        # A follow-up continues an assignment that already ran under this
+        # revision; only the first attempt faces the phase gate.
+        if purpose not in PURPOSE_PHASES:
+            raise TeamError(400, "invalid_purpose", "Unsupported execution purpose")
+        if not self._has_attempt(db, run_id, assignment_id, assignment_revision) and run["phase"] not in PURPOSE_PHASES[purpose]:
+            raise TeamError(409, "phase_gate", "Run phase does not permit this assignment purpose")
+        if purpose == "implementation" and not run["approved"]:
+            raise TeamError(409, "spec_not_approved", "Implementation requires an approved specification")
+        dependency_revisions = json.loads(assignment["dependency_revisions"])
+        for dep in json.loads(assignment["dependencies"]):
+            prior = db.execute("SELECT a.revision, t.assignment_revision, t.status FROM assignments a LEFT JOIN attempts t ON t.assignment_id=a.id AND t.assignment_revision=a.revision WHERE a.run_id=? AND a.id=? ORDER BY t.updated DESC LIMIT 1", (run_id, dep)).fetchone()
+            if not prior or prior["revision"] != dependency_revisions.get(dep) or prior["status"] != "completed":
+                raise TeamError(409, "dependency_not_ready", "Assignment dependencies must complete before dispatch")
+        active_placeholders = ",".join("?" for _ in ACTIVE_ATTEMPT_STATUSES)
+        active_assignment = db.execute(
+            "SELECT 1 FROM attempts WHERE run_id=? AND assignment_id=? AND status IN ({}) LIMIT 1".format(active_placeholders),
+            (run_id, assignment_id, *ACTIVE_ATTEMPT_STATUSES)).fetchone()
+        if active_assignment:
+            raise TeamError(409, "assignment_active", "This assignment already has an active execution")
+        cap = json.loads(run["limits"]).get("max_concurrency")
+        if cap is not None:
+            active = db.execute(
+                "SELECT count(*) FROM attempts WHERE run_id=? AND status IN ({})".format(active_placeholders),
+                (run_id, *ACTIVE_ATTEMPT_STATUSES)).fetchone()[0]
+            if active >= cap:
+                raise TeamError(409, "concurrency_limit", "Team run active attempt limit has been reached")
+
+    def admit_attempt(self, run_id, assignment_id, assignment_revision, purpose="implementation",
+                      expected_spec_hash=None):
+        """Run every prepare-attempt gate without persisting an attempt.
+
+        Dispatch uses this before provisioning a worktree, so a refused attempt
+        leaves no branch or checkout behind.
+        """
+        self._require_ids(run_id=run_id, assignment_id=assignment_id)
+        if purpose not in PURPOSE_PHASES:
+            raise TeamError(400, "invalid_purpose", "Unsupported execution purpose")
+        with self._db(write=False) as db:
+            run = self._run(db, run_id)
+            self._writable(run)
+            self._check_attempt_admission(db, run, assignment_id, assignment_revision,
+                                          purpose, expected_spec_hash)
+            return True
 
     def record_attempt_submission(self, run_id, attempt_id, task_id, status):
         if status not in ("queued", "running", "submission_unknown") or (task_id is not None and (not isinstance(task_id, str) or not task_id.strip())):
@@ -339,7 +408,15 @@ class TeamStore:
                            (attempt["status"] == "submission_unknown" and status in ("queued", "running", "submission_unknown")))
                 if not allowed or (attempt["task_id"] is not None and attempt["task_id"] != task_id):
                     raise TeamError(409, "attempt_submitted", "Attempt submission was already recorded")
-            db.execute("UPDATE attempts SET task_id=?,status=?,updated=? WHERE id=?", (task_id, status, _now(), attempt_id))
+            if attempt["status"] == "submission_unknown":
+                # The unknown-submission payload belongs to a prior outcome; it
+                # must not keep reading as this now-active attempt's result.
+                db.execute("UPDATE attempts SET task_id=?,status=?,result=NULL,updated=? WHERE id=?",
+                           (task_id, status, _now(), attempt_id))
+                attempt.update(result=None)
+            else:
+                db.execute("UPDATE attempts SET task_id=?,status=?,updated=? WHERE id=?",
+                           (task_id, status, _now(), attempt_id))
             attempt.update(task_id=task_id, status=status)
             self._attempt_event(db, run_id, attempt, status)
             return self._present_attempt(attempt)
@@ -348,7 +425,10 @@ class TeamStore:
         if status not in ("completed", "failed", "cancelled", "interrupted", "timed_out", "submission_unknown"):
             raise TeamError(400, "invalid_result", "Unsupported attempt result status")
         self._require_ids(run_id=run_id, attempt_id=attempt_id)
-        serialized = json.dumps(result, ensure_ascii=False)
+        try:
+            serialized = json.dumps(result, ensure_ascii=False)
+        except (TypeError, ValueError) as exc:
+            raise TeamError(400, "invalid_result", "Attempt result must be JSON-serializable") from exc
         if len(serialized.encode("utf-8")) > 32768:
             raise TeamError(413, "result_too_large", "Attempt result exceeds 32 KiB")
         with self._db() as db:
@@ -370,7 +450,7 @@ class TeamStore:
 
     def list_attempts(self, run_id):
         self._require_ids(run_id=run_id)
-        with self._db() as db:
+        with self._db(write=False) as db:
             self._run(db, run_id)
             return [self._present_attempt(dict(row)) for row in db.execute("SELECT * FROM attempts WHERE run_id=? ORDER BY created,id", (run_id,))]
 
@@ -429,7 +509,7 @@ class TeamStore:
         self._require_ids(run_id=run_id, assignment_id=assignment_id)
         if not isinstance(assignment_revision, int) or isinstance(assignment_revision, bool) or assignment_revision < 1:
             raise TeamError(400, "invalid_provenance", "Assignment revision must be a positive integer")
-        with self._db() as db:
+        with self._db(write=False) as db:
             self._run(db, run_id)
             row = db.execute("SELECT * FROM dispatch_provenance WHERE run_id=? AND assignment_id=? AND assignment_revision=?", (run_id, assignment_id, assignment_revision)).fetchone()
             return dict(row) if row else None
@@ -446,10 +526,10 @@ class TeamStore:
             self._require_ids(thread_id=thread_id)
         if assignment_id is not None:
             self._require_ids(assignment_id=assignment_id)
-        if not isinstance(body, str) or not body.strip() or kind not in ("message", "question", "proposal", "challenge", "request", "advice"):
+        if not isinstance(body, str) or not body.strip() or kind not in MESSAGE_KINDS:
             raise TeamError(400, "invalid_message", "Message body and supported kind are required")
         with self._db() as db:
-            run = self._run(db, run_id); self._writable(run); role = self._actor(db, run, actor)
+            run = self._run(db, run_id); self._writable(run); self._actor(db, run, actor)
             self._check_messages(db, run)
             if not db.execute("SELECT 1 FROM participants WHERE run_id=? AND id=?", (run_id, recipient_id)).fetchone():
                 raise TeamError(400, "invalid_recipient", "Recipient must be a participant in this run")
@@ -475,7 +555,7 @@ class TeamStore:
         if not isinstance(summary, str) or not summary.strip() or not isinstance(rationale, str) or not rationale.strip() or (action is not None and not isinstance(action, str)) or not isinstance(needs_lead, bool):
             raise TeamError(400, "invalid_conclusion", "Conclusion summary and rationale are required")
         with self._db() as db:
-            run = self._run(db, run_id); self._writable(run); role = self._actor(db, run, actor)
+            run = self._run(db, run_id); self._writable(run); self._actor(db, run, actor)
             if not db.execute("SELECT 1 FROM events WHERE run_id=? AND (id=? OR thread_id=?)", (run_id, thread_id, thread_id)).fetchone():
                 raise TeamError(404, "thread_not_found", "Thread was not found in this run")
             if actor != run["lead"] and not db.execute("SELECT 1 FROM events WHERE run_id=? AND thread_id=? AND (actor=? OR recipient=?)", (run_id, thread_id, actor, actor)).fetchone():
@@ -531,7 +611,8 @@ class TeamStore:
                 raise TeamError(409, "run_open", "Only a closed run can be reopened")
             if phase == "build" and not run["approved"]:
                 raise TeamError(409, "spec_not_approved", "Build requires an approved specification")
-            db.execute("UPDATE runs SET closed=0,phase=?,updated=? WHERE id=?", (phase, _now(), run_id))
+            db.execute("UPDATE runs SET closed=0,phase=?,window_started=?,updated=? WHERE id=?",
+                       (phase, _now(), _now(), run_id))
             self._event(db, run_id, "reopened", actor, json.dumps({"phase": phase, "summary": summary}))
         return self.get_run(run_id)
 
@@ -539,7 +620,7 @@ class TeamStore:
         self._require_ids(run_id=run_id, recipient=recipient)
         if not isinstance(unread_only, bool):
             raise TeamError(400, "invalid_inbox", "unread_only must be a boolean")
-        with self._db() as db:
+        with self._db(write=False) as db:
             run = self._run(db, run_id)
             self._actor(db, run, recipient)
             query = "SELECT e.*,d.acknowledged FROM deliveries d JOIN events e ON e.id=d.event_id WHERE e.run_id=? AND d.recipient=?"
@@ -616,7 +697,7 @@ class TeamStore:
         answered = {e["thread_id"] for e in events if e["kind"] == "user_answer"}
         run["questions"] = [{**e, "pending": True} for e in events
                             if e["kind"] == "user_question" and e["id"] not in answered]
-        with self._db() as db:
+        with self._db(write=False) as db:
             run["attempts"] = [self._present_attempt(dict(row)) for row in db.execute(
                 "SELECT * FROM attempts WHERE run_id=? ORDER BY created,id", (run_id,))]
             inbox = {p["id"]: [] for p in run["participants"]}

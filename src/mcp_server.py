@@ -21,7 +21,7 @@ from pathlib import Path
 from urllib import request as urlrequest
 from urllib.parse import quote, urlencode, urlsplit
 import release_discovery
-from feedback import prepare_feedback
+from feedback import LIMIT, VERSION_LIMIT, prepare_feedback
 from workflows import STEP_ID_RE
 
 STATUSES = ("queued", "running", "completed", "failed", "timed_out", "cancelled")
@@ -288,12 +288,12 @@ TOOLS = [
                 "category": {"type": "string", "enum": ["crash", "incorrect_behavior", "unavailable", "other"]},
                 "operation": {"type": "string", "enum": ["start", "delegate", "wait", "cancel", "workflow", "mcp", "other"]},
                 "system": {"type": "string", "enum": ["Linux", "macOS", "Windows", "Other"]},
-                "version": {"type": "string", "minLength": 1, "maxLength": 80,
+                "version": {"type": "string", "minLength": 1, "maxLength": VERSION_LIMIT,
                     "pattern": "^(unknown|[0-9A-Fa-f]{7,40}|v?(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?(\\+[0-9A-Za-z-]+(\\.[0-9A-Za-z-]+)*)?)$",
                     "description": "SemVer, a 7-40 character hex revision, or unknown."},
-                "blockedAction": {"type": "string", "minLength": 1, "maxLength": 1000,
+                "blockedAction": {"type": "string", "minLength": 1, "maxLength": LIMIT,
                     "description": "Concrete action genuinely blocked by agent-relay itself. Required evidence; never infer from a normal error."},
-                "workaround": {"type": "string", "minLength": 1, "maxLength": 1000,
+                "workaround": {"type": "string", "minLength": 1, "maxLength": LIMIT,
                     "description": "Concrete workaround actually used so the work resumed. Required evidence; never invent one."}}},
         "annotations": {"readOnlyHint": True, "openWorldHint": False},
     },
@@ -340,7 +340,7 @@ TOOLS = [
                 "taskId": {"type": "string", "minLength": 1, "maxLength": 128,
                            "description": "Task ID returned by delegate."},
                 "maxWaitMs": {"type": "integer", "minimum": 1,
-                              "description": "Maximum time to wait, in milliseconds, before returning the current status. Omit it to return the current status at once with no wait. A value above the relay's limit (A2A_RELAY_MAX_WAIT_MS, default 600000) is clamped to that limit: the result then carries waitMs (the wait used) and waitClamped: true. A wait whose reply the client's read times out returns error relay_timeout at once and is never re-issued, so one call waits at most this maxWaitMs plus a few seconds of transport grace. Use about 110000 or less where a tool call longer than 120 s moves to the background."},
+                              "description": "Maximum time to wait, in milliseconds, before returning the current status. Omit it to return the current status at once with no wait. A value above the relay's limit (A2A_RELAY_MAX_WAIT_MS, default 600000) is clamped to that limit: the result then carries waitMs (the wait used) and waitClamped: true. A wait whose reply the client's read times out returns error relay_timeout at once and is never re-issued, so one call is bounded by its maxWaitMs plus the larger of the client's request timeout (A2A_RELAY_HTTP_TIMEOUT_MS, default 10 s) and 5 s, rather than twice that. Use about 110000 or less where a tool call longer than 120 s moves to the background."},
             },
         },
         "annotations": {"readOnlyHint": True, "openWorldHint": True},
@@ -409,7 +409,7 @@ TOOLS = [
     },
     {
         "name": "get_workflow",
-        "description": "Get a workflow run with every step: its status, attempts, startedAt and finishedAt, attemptTimes (one {startedAt, finishedAt} window per submitted attempt), output, and error. A failed step's error is the short cause — the last non-empty lines of its task error and output, with agent_quota in front for diagnostic usage/rate-limit reports, quota exceeded/reached, too many requests or HTTP 429 — and errorDetail (this detailed view only) keeps the failing child task's error: its stderr when it printed some, otherwise the relay's or adapter's message for that failure (for example Agent exited with N, Adapter exited with N or unknown_agent), and a timed-out task's is the timeout message followed by the bounded tail of both captured streams; on a foreach step only the first failing item, and taskIds plus get_task reach each child's full error. Classification uses only the task error before tail truncation, with HTTP, status, error or code context required for 429; stdout-only limit text does not set the label, except on a timed-out task whose error merges both streams. errorDetail is absent when no task ran. Pass view: \"summary\" to leave out the spec and every full output: each step then carries outputChars and firstLine (at most 200 characters, with a trailing … when truncated) instead, so an orchestrator can see which step finished without paying for the transcripts. Pass step to get that one step alone, with its full output and errorDetail. Pass maxWaitMs to long-poll until the run is terminal or the wait elapses; a result that is still running then carries waitExpired: true, and you call get_workflow again with the same workflowId. A run that has left the relay's memory but still has a journal on disk returns unknown_workflow with a message: continue it with resume_workflow.",
+        "description": "Get a workflow run with every step: its status, attempts, startedAt and finishedAt, attemptTimes (one {startedAt, finishedAt} window per submitted attempt), output, and error. A failed step's error is the short cause — the last non-empty lines of its task error and output, with agent_quota in front for diagnostic usage/rate-limit reports, quota exceeded/reached, too many requests or HTTP 429 — and errorDetail (this detailed view only) keeps the failing child task's error: its stderr when it printed some, otherwise the relay's or adapter's message for that failure (for example Agent exited with N or Adapter exited with N), and a timed-out task's is the timeout message followed by the bounded tail of both captured streams; on a foreach step only the first failing item, and taskIds plus get_task reach each child's full error. Classification uses only the task error before tail truncation, with HTTP, status, error or code context required for 429; stdout-only limit text does not set the label, except on a timed-out task whose error merges both streams. errorDetail is absent when no child task failed (a step that failed before starting one, or that detected the failure itself, such as output_matched_fail_pattern). Pass view: \"summary\" to leave out the spec and every full output: each step then carries outputChars and firstLine (at most 200 characters, with a trailing … when truncated) instead, so an orchestrator can see which step finished without paying for the transcripts. Pass step to get that one step alone, with its full output and errorDetail. Pass maxWaitMs to long-poll until the run is terminal or the wait elapses; a result that is still running then carries waitExpired: true, and you call get_workflow again with the same workflowId. A run that has left the relay's memory but still has a journal on disk returns unknown_workflow with a message: continue it with resume_workflow.",
         "inputSchema": {
             "type": "object", "required": ["workflowId"], "additionalProperties": False,
             "properties": {
@@ -497,9 +497,9 @@ TOOLS.extend([
     {"name": "create_team", "description": "Create a durable team run with an objective and configured participants. This creates coordination records only; it does not dispatch agents.",
      "inputSchema": {"type": "object", "required": ["objective", "participants"], "additionalProperties": False,
                      "properties": {"objective": {"type": "string", "minLength": 1},
-                                    "participants": {"type": "array", "minItems": 1, "items": {"type": "object", "required": ["id"], "additionalProperties": False, "properties": {"id": {"type": "string", "minLength": 1}, "agentId": {"type": "string", "description": "Registered relay agent ID; defaults to id."}, "role": {"type": "string"}, "harness": {"type": "string"}, "model": {"type": "string"}}}},
+                                    "participants": {"type": "array", "minItems": 1, "items": {"type": "object", "required": ["id"], "additionalProperties": False, "properties": {"id": {"type": "string", "minLength": 1}, "agentId": {"type": "string", "description": "Registered relay agent ID; defaults to id."}, "role": {"type": "string"}}}},
                                     "limits": {"type": "object"}}},
-     "annotations": {"readOnlyHint": False, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "list_teams", "description": "List durable team runs using the owner credential. Participant credentials cannot list runs.",
      "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
      "annotations": {"readOnlyHint": True, "openWorldHint": False}},
@@ -508,25 +508,25 @@ TOOLS.extend([
      "annotations": {"readOnlyHint": True, "openWorldHint": False}},
     {"name": "assign_team_work", "description": "Create or revise an assignment. Assignment and scope changes are lead-only.",
      "inputSchema": {"type": "object", "required": ["teamId", "participantId", "assignment"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "participantId": {"type": "string", "minLength": 1}, "assignment": {"type": "string", "minLength": 1}, "dependencies": {"type": "array", "items": {"type": "string"}}, "purpose": {"type": "string", "enum": ["research", "prototype", "implementation", "review"]}}},
-     "annotations": {"readOnlyHint": False, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "post_team_message", "description": "Post an addressed team message relevant to an assignment. A peer message is advice or a request, not authority to change another assignment.",
      "inputSchema": {"type": "object", "required": ["teamId", "recipientId", "body"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "recipientId": {"type": "string", "minLength": 1}, "body": {"type": "string", "minLength": 1}, "threadId": {"type": "string"}, "assignmentId": {"type": "string"}, "kind": {"type": "string"}}},
-     "annotations": {"readOnlyHint": False, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "conclude_team_discussion", "description": "Record a discussion conclusion and rationale, including action and whether the lead must decide a scope question.",
      "inputSchema": {"type": "object", "required": ["teamId", "threadId", "summary", "rationale"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "threadId": {"type": "string", "minLength": 1}, "summary": {"type": "string", "minLength": 1}, "rationale": {"type": "string", "minLength": 1}, "action": {"type": "string"}, "needsLead": {"type": "boolean"}}},
-     "annotations": {"readOnlyHint": False, "openWorldHint": False}},
-    {"name": "set_team_phase", "description": "Record the discovery, prototype, specification, build, or review phase. Approval fields require the lead.",
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
+    {"name": "set_team_phase", "description": "Record the exploration, prototype, specification, build, or review phase. Only the lead may change the phase or approve a specification.",
      "inputSchema": {"type": "object", "required": ["teamId", "phase"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "phase": {"type": "string", "enum": ["exploration", "prototype", "specification", "build", "review"]}, "spec": {"type": "string"}, "approved": {"type": "boolean"}}},
-     "annotations": {"readOnlyHint": False, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "close_team", "description": "Close a team run and stop new autonomous team activity. A follow-up must explicitly reopen work.",
      "inputSchema": {"type": "object", "required": ["teamId"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "summary": {"type": "string"}}},
-     "annotations": {"readOnlyHint": False, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "reopen_team", "description": "Reopen a closed team run for an explicitly requested follow-up. Only the lead may reopen, and the working phase must be named.",
      "inputSchema": {"type": "object", "required": ["teamId", "phase"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "phase": {"type": "string", "enum": ["exploration", "prototype", "specification", "build", "review"]}, "summary": {"type": "string"}}},
-     "annotations": {"readOnlyHint": False, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "dispatch_team_assignment", "description": "Dispatch an assigned team task to its configured worker. Editing work requires an allowed source repository and base commit.",
      "inputSchema": {"type": "object", "required": ["teamId", "assignmentId"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "assignmentId": {"type": "string", "minLength": 1}, "requestId": {"type": "string"}, "sourceRepo": {"type": "string"}, "baseCommit": {"type": "string"}}},
-     "annotations": {"readOnlyHint": False, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "get_team_inbox", "description": "Read messages addressed to the authenticated lead or participant. The unreadOnly filter is optional.",
      "inputSchema": {"type": "object", "required": ["teamId"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "unreadOnly": {"type": "boolean"}}},
      "annotations": {"readOnlyHint": True, "openWorldHint": False}},
@@ -535,34 +535,34 @@ TOOLS.extend([
      "annotations": {"readOnlyHint": True, "openWorldHint": False}},
     {"name": "ack_team_delivery", "description": "Acknowledge receipt of an addressed team event as the authenticated participant.",
      "inputSchema": {"type": "object", "required": ["teamId", "eventId"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "eventId": {"type": "string", "minLength": 1}}},
-     "annotations": {"readOnlyHint": False, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "get_team_attempts", "description": "Read recorded execution attempts for a team run.",
      "inputSchema": {"type": "object", "required": ["teamId"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}}},
      "annotations": {"readOnlyHint": True, "openWorldHint": False}},
     {"name": "set_team_summary", "description": "Record the lead-authored summary shown on the team board.",
      "inputSchema": {"type": "object", "required": ["teamId", "summary"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "summary": {"type": "string"}}},
-     "annotations": {"readOnlyHint": False, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "get_team_summary", "description": "Read the current lead-authored team summary.",
      "inputSchema": {"type": "object", "required": ["teamId"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}}},
      "annotations": {"readOnlyHint": True, "openWorldHint": False}},
     {"name": "get_team_questions", "description": "Read questions awaiting user input, routed through the lead.",
      "inputSchema": {"type": "object", "required": ["teamId"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}}},
      "annotations": {"readOnlyHint": True, "openWorldHint": False}},
-    {"name": "ask_team_user_question", "description": "Record a question for the user to be routed through the lead.",
+    {"name": "ask_team_user_question", "description": "Record a question for the user. Only the lead may ask it; workers raise questions to the lead with post_team_message.",
      "inputSchema": {"type": "object", "required": ["teamId", "question"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "question": {"type": "string", "minLength": 1}}},
-     "annotations": {"readOnlyHint": False, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "answer_team_user_question", "description": "Resolve a recorded user question. Only the lead may answer it.",
      "inputSchema": {"type": "object", "required": ["teamId", "questionId", "answer"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "questionId": {"type": "string", "minLength": 1}, "answer": {"type": "string"}}},
-     "annotations": {"readOnlyHint": False, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "get_team_artifacts", "description": "Read the artifacts recorded for a team run.",
      "inputSchema": {"type": "object", "required": ["teamId"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}}},
      "annotations": {"readOnlyHint": True, "openWorldHint": False}},
-    {"name": "add_team_artifact", "description": "Record a team artifact by kind, title, and URI. Only the lead may add artifacts.",
+    {"name": "add_team_artifact", "description": "Record a team artifact by kind, title, and URI. Any participant may add an artifact.",
      "inputSchema": {"type": "object", "required": ["teamId", "kind", "title", "uri"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "kind": {"type": "string", "minLength": 1}, "title": {"type": "string", "minLength": 1}, "uri": {"type": "string", "minLength": 1}}},
-     "annotations": {"readOnlyHint": False, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "export_team_history", "description": "Export the durable team run history to its configured local Git history. Only the lead may export.",
      "inputSchema": {"type": "object", "required": ["teamId"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}}},
-     "annotations": {"readOnlyHint": False, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
 ])
 
 
@@ -693,20 +693,38 @@ RELAY_TIMEOUT = "relay_timeout"
 RELAY_UNREACHABLE = "relay_unreachable"
 
 
+def _submission_error(exc, payload):
+    """A failed submission with no task ID: say the task may exist and how to find it.
+
+    A POST whose reply times out cannot be told apart from one the relay accepted, and
+    submission is idempotent only when the caller reuses its requestId, so the plain
+    transport error would invite a duplicate submit. Name what to check first.
+    """
+    if (exc.data or {}).get("error") != RELAY_TIMEOUT:
+        return exc
+    names = [name for name in ("requestId", "sessionId") if payload.get(name)]
+    lookup = " or ".join(names) if names else "sessionId or requestId"
+    message = (f"{exc.message}. The relay may already have accepted the submission; check "
+               f"list_tasks by {lookup} before resubmitting")
+    return RelayError(None, dict(exc.data or {}, message=message), message)
+
+
 def _transport_error(exc, timeout):
     """RelayError for a request that produced no response, named by what the failure proves.
 
     ``relay_unreachable`` is a refused connection: no byte was sent, so the relay is absent
-    and a retry after an autostart is the same request. ``relay_timeout`` is a read that ran
-    out of time after the request was sent: the relay is there, the wait is already spent,
-    and re-issuing it would double the bound the caller asked for. Every other failure may
-    have delivered the request (a reset, say), so it keeps the generic code and is never
-    retried either.
+    and a retry after an autostart is the same request. ``relay_timeout`` means no response
+    arrived within the caller's transport budget. urllib reports a connect timeout and a read
+    timeout identically, so this covers both: the request may never have been sent, and only
+    the refused-connection case proves that nothing reached the relay. A connect timeout is
+    therefore treated conservatively as a timeout and is not retried either. Every other
+    failure may have delivered the request (a reset, say), so it keeps the generic code and
+    is never retried either.
     """
     reason = getattr(exc, "reason", exc)
     if isinstance(reason, (socket.timeout, TimeoutError)):
-        message = (f"the client's read timed out after {timeout:g} s waiting for the relay's "
-                   f"response; the wait was not re-issued")
+        message = (f"no response from the relay within {timeout:g} s; "
+                   "the request was not re-issued")
         return RelayError(None, {"error": RELAY_TIMEOUT, "message": message}, message)
     if isinstance(reason, ConnectionRefusedError):
         return RelayError(None, {"error": RELAY_UNREACHABLE, "message": str(reason)}, str(reason))
@@ -912,7 +930,7 @@ def create_http_handler(base_url=None, timeout=None):
                 if not args.get("blockedAction") or not args.get("workaround"):
                     _invalid("a concrete blocked action and workaround actually used are required")
                 for key in ("category", "operation", "system", "version", "blockedAction", "workaround"):
-                    _non_empty(args, key, 80 if key == "version" else 1000)
+                    _non_empty(args, key, VERSION_LIMIT if key == "version" else LIMIT)
                 try:
                     value = prepare_feedback(args["category"], args["operation"], args["system"],
                                              args["version"], args["blockedAction"], args["workaround"])
@@ -962,7 +980,7 @@ def create_http_handler(base_url=None, timeout=None):
                                            timeout=max(timeout, wait_ms / 1000.0 + 5) if wait_ms else timeout)
                 except RelayError as exc:
                     if not wait_ms:
-                        raise
+                        raise _submission_error(exc, payload)
                     if _refuses_wait_field(exc):
                         del payload["waitMs"]  # a relay from before this field: no pre-check, still waits
                         # Its long poll still refuses a wait above its limit, so clamp to /healthz's.
@@ -972,7 +990,7 @@ def create_http_handler(base_url=None, timeout=None):
                     else:
                         limit = _relay_wait_limit(base_url, exc, wait_ms)
                         if limit is None:
-                            raise
+                            raise _submission_error(exc, payload)
                         wait_ms, clamped = limit, True
                         payload["waitMs"] = limit
                     # Nothing was created, so the retry cannot duplicate the task, even with a
@@ -1224,7 +1242,7 @@ def create_http_handler(base_url=None, timeout=None):
                             if attempted and max_wait is not None and remaining <= 0:
                                 value.update(waitExpired=True, waitedMs=round((time.monotonic() - started) * 1000))
                                 break
-                            request_timeout = timeout if max_wait is None else min(timeout, max(0.001, remaining))
+                            request_timeout = timeout if max_wait is None else min(timeout, max(0.25, remaining))
                             attempted = True
                             value = _relay_request(base_url, team_path, timeout=request_timeout)
                             events = value.get("events")
@@ -1246,7 +1264,6 @@ def create_http_handler(base_url=None, timeout=None):
                     team_path = "/v1/teams/" + quote(args["teamId"], safe="")
                     if name in ("get_team", "get_team_inbox", "get_team_attempts", "get_team_summary",
                                 "get_team_questions", "get_team_artifacts"):
-                        suffix = "" if name == "get_team" else suffix
                         query = ""
                         if name == "get_team_inbox" and args.get("unreadOnly") is not None:
                             if not isinstance(args["unreadOnly"], bool):

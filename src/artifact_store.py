@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 SLUG_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
-HANDLE_RE = re.compile(r"@[a-z0-9][a-z0-9._-]{0,39}")
+HANDLE_RE = re.compile(r"@[a-z0-9](?:[a-z0-9._-]{0,38}[a-z0-9])?")
 MENTION_RE = re.compile(r"(?<![\w@])@([a-z0-9](?:[a-z0-9._-]{0,38}[a-z0-9])?)", re.IGNORECASE)
 OWNER = "@owner"
 
@@ -63,11 +63,12 @@ MAX_COMMENT = _int_env(20_000, "AGENT_ARTIFACTS_MAX_COMMENT_CHARS")
 
 # Inline styles are what makes a self-contained artifact look like itself. The
 # artifact is already isolated on its own origin, so allow them while keeping
-# scripts same-origin and network access off.
+# scripts same-origin and every network path off: `default-src` has no remote
+# schemes, so images, stylesheets, media and beacons cannot leave the machine.
 ARTIFACT_CSP = (
-    "default-src 'self' data: blob: https: http:; script-src 'self'; "
+    "default-src 'self' data: blob:; script-src 'self'; "
     "style-src 'self' 'unsafe-inline'; connect-src 'none'; "
-    "frame-ancestors {origin}")
+    "form-action 'none'; frame-ancestors {origin}")
 
 # The review page is static markup with its own inline style and script. It may
 # talk to this origin's API and frame exactly one artifact on the content
@@ -111,8 +112,13 @@ def _process_lock():
     if _PROCESS_LOCK_DEPTH == 0:
         directory = state_dir()
         directory.mkdir(parents=True, exist_ok=True)
-        _PROCESS_LOCK_FD = open(directory / ".lock", "a+")
-        fcntl.flock(_PROCESS_LOCK_FD, fcntl.LOCK_EX)
+        handle = open(directory / ".lock", "a+")
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        except BaseException:
+            handle.close()
+            raise
+        _PROCESS_LOCK_FD = handle
     _PROCESS_LOCK_DEPTH += 1
     try:
         yield
@@ -199,6 +205,16 @@ def normalize(artifact):
     artifact.setdefault("origin", None)
     artifact.setdefault("sessions", [])
     artifact.setdefault("presence", {})
+    origin = artifact.get("origin") or {}
+    if origin.get("handle") and origin.get("session"):
+        if not any(record.get("id") == origin["session"] for record in artifact["sessions"]):
+            # Older records predate ``sessions``; keep their origin handle routable.
+            artifact["sessions"].insert(0, {
+                "id": origin["session"], "handle": origin["handle"],
+                "cwd": origin.get("cwd"), "role": "origin",
+                "attachedAt": origin.get("at") or artifact.get("created") or now_iso(),
+                "lastSeen": origin.get("at") or artifact.get("created") or now_iso(),
+            })
     artifact.setdefault("comments", [])
     artifact.setdefault("nextSeq", 1 + max([c.get("seq", 0) for c in artifact["comments"]] or [0]))
     for comment in artifact["comments"]:
@@ -214,11 +230,15 @@ def load(slug: str):
     artifact = read_json(artifact_path(slug))
     if not isinstance(artifact, dict) or artifact.get("slug") != slug:
         return None
+    if not isinstance(artifact.get("versions"), list) or not artifact["versions"]:
+        return None
     return normalize(artifact)
 
 
-def save(artifact) -> None:
-    artifact["updated"] = now_iso()
+def save(artifact, touch=True) -> None:
+    """Persist an artifact; presence-only updates leave ``updated`` alone."""
+    if touch:
+        artifact["updated"] = now_iso()
     write_json(artifact_path(artifact["slug"]), artifact)
 
 
@@ -231,8 +251,11 @@ def all_artifacts():
         if not child.is_dir():
             continue
         data = read_json(child / "artifact.json")
-        if isinstance(data, dict) and data.get("slug") == child.name:
-            items.append(normalize(data))
+        if not isinstance(data, dict) or data.get("slug") != child.name:
+            continue
+        if not isinstance(data.get("versions"), list) or not data["versions"]:
+            continue
+        items.append(normalize(data))
     items.sort(key=lambda item: item.get("updated") or "", reverse=True)
     return items
 
@@ -252,7 +275,7 @@ def version_file(slug: str, number: int) -> Path:
 
 
 def current_version(artifact) -> int:
-    return max(item["n"] for item in artifact["versions"])
+    return max((item.get("n", 0) for item in artifact.get("versions") or []), default=0)
 
 
 def read_version(slug: str, number: int):
@@ -284,20 +307,30 @@ def served_version(slug: str, requested=None):
     return read_version(slug, number), number
 
 
-def public_base() -> str:
+def _url_host() -> str:
     host = "127.0.0.1" if HOST in ("0.0.0.0", "::") else HOST
-    return _env("AGENT_ARTIFACTS_PUBLIC_URL", default=f"http://{host}:{PORT}")
+    # IPv6 literals are only valid in a URL when bracketed.
+    return f"[{host}]" if ":" in host else host
+
+
+def allow_remote() -> bool:
+    return _env("AGENT_ARTIFACTS_ALLOW_REMOTE") == "1"
+
+
+def public_base() -> str:
+    return _env("AGENT_ARTIFACTS_PUBLIC_URL", default=f"http://{_url_host()}:{PORT}")
 
 
 def content_base() -> str:
-    host = "127.0.0.1" if HOST in ("0.0.0.0", "::") else HOST
-    return _env("AGENT_ARTIFACTS_CONTENT_URL", default=f"http://{host}:{CONTENT_PORT}")
+    return _env("AGENT_ARTIFACTS_CONTENT_URL", default=f"http://{_url_host()}:{CONTENT_PORT}")
 
 
 def publish(html: str, title=None, slug=None, note=None, handle=None, session=None, cwd=None):
     """Publish HTML as a new artifact, or a new version when ``slug`` exists."""
     if not isinstance(html, str) or not html.strip():
         raise ValueError("html is required")
+    if slug is not None and not isinstance(slug, str):
+        raise ValueError("slug must be a string")
     data = html.encode("utf-8")
     if len(data) > MAX_HTML:
         raise ValueError(f"artifact is larger than {MAX_HTML} bytes")
@@ -323,14 +356,6 @@ def publish(html: str, title=None, slug=None, note=None, handle=None, session=No
         target.write_text(html, encoding="utf-8")
         if title:
             artifact["title"] = title
-        artifact["versions"].append({
-            "n": number,
-            "created": now_iso(),
-            "bytes": len(data),
-            "sha256": hashlib.sha256(data).hexdigest(),
-            "note": note,
-            "by": clean_handle,
-        })
         origin_session = None
         if clean_handle:
             record = attach(artifact, clean_handle, session=session, cwd=cwd, role="origin")
@@ -340,6 +365,17 @@ def publish(html: str, title=None, slug=None, note=None, handle=None, session=No
                     "handle": record["handle"], "session": origin_session,
                     "cwd": cwd, "at": now_iso(),
                 }
+        artifact["versions"].append({
+            "n": number,
+            "created": now_iso(),
+            "bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "note": note,
+            "by": clean_handle,
+            # v2+ can publish from a new session; record it so callers that wait
+            # on the returned id are waiting on an attached session.
+            "session": origin_session,
+        })
         save(artifact)
         return {
             "slug": artifact["slug"],
@@ -360,9 +396,13 @@ def attach_find(artifact, handle, session):
     if not handle:
         return None
     handle = norm_handle(handle)
+    if session:
+        for record in artifact["sessions"]:
+            if record["id"] == session:
+                # An explicit session only matches the handle that owns it.
+                return record if record["handle"] == handle else None
+        return None
     for record in artifact["sessions"]:
-        if session and record["id"] == session:
-            return record
         if record["handle"] == handle and record["role"] == "origin":
             return record
     for record in artifact["sessions"]:
@@ -409,7 +449,9 @@ def detach(artifact, *, handle=None, session=None):
     for record in artifact["sessions"]:
         if (session and record["id"] == session) or (target_handle and record["handle"] == target_handle):
             removed.append(record)
-            artifact["presence"].pop(record["handle"], None)
+            entry = artifact["presence"].get(record["handle"]) or {}
+            if target_handle or entry.get("session") == record["id"]:
+                artifact["presence"].pop(record["handle"], None)
         else:
             keep.append(record)
     if not removed:
@@ -565,7 +607,9 @@ def find_artifact_for_comment(comment_id):
 
 
 def reply(comment_id, body, author="agent"):
-    body = (body or "").strip()
+    if not isinstance(body, str):
+        raise ValueError("body must be a string")
+    body = body.strip()
     if not body:
         raise ValueError("body is required")
     if len(body) > MAX_COMMENT:
@@ -603,11 +647,13 @@ def release(comment_id, handle):
         if comment is None:
             raise KeyError(comment_id)
         claims = comment.get("claims") or {}
-        if handle not in claims:
-            raise KeyError(handle)
-        claims.pop(handle, None)
+        if claims.pop(handle, None) is None:
+            # The lease may already have expired and been pruned: releasing
+            # twice is a no-op, not a 404 for a comment that still exists.
+            return with_delivery(artifact, comment)
         save(artifact)
         return with_delivery(artifact, comment)
+
 
 def list_comments(slug, since=None, open_only=False):
     artifact = load(slug)
@@ -631,7 +677,7 @@ def inbox(slug, handle, session=None, wait=0, lease=None, include_all=False, sin
     """
     handle = norm_handle(handle)
     deadline = time.time() + max(0, min(int(wait or 0), MAX_WAIT))
-    renewed = 0.0
+    renewed = None
     while True:
         claimed = []
         with guard():
@@ -639,9 +685,10 @@ def inbox(slug, handle, session=None, wait=0, lease=None, include_all=False, sin
             if artifact is None:
                 raise KeyError(slug)
             now = time.time()
-            if now - renewed > 2 or renewed == 0.0:
+            if renewed is None or now - renewed > 2:
                 heartbeat(artifact, handle, session=session, lease=lease)
-                save(artifact)
+                # Polling renews presence, not the artifact's content time.
+                save(artifact, touch=False)
                 renewed = now
             session_id = (attach_find(artifact, handle, session) or {}).get("id")
             seconds = lease_seconds(lease)
@@ -659,7 +706,9 @@ def inbox(slug, handle, session=None, wait=0, lease=None, include_all=False, sin
                 # An unaddressed comment belongs to whoever is attached, so the
                 # first agent to read its inbox claims it.
                 broadcast = not targets and not claims
-                others = include_all and bool(targets) and not addressed
+                # Never widen onto a live claim: that would deliver the same
+                # work to two agents.
+                others = include_all and bool(targets) and not addressed and not claims
                 if not (addressed or broadcast or others):
                     continue
                 if handle in claims:
@@ -672,9 +721,11 @@ def inbox(slug, handle, session=None, wait=0, lease=None, include_all=False, sin
                 return {"slug": slug, "handle": handle, "comments": claimed,
                         "session": session_id, "presence": artifact["presence"].get(handle)}
         if time.time() >= deadline:
+            # The heartbeat above just went out, so report the live presence
+            # instead of claiming the waiter is absent.
             return {"slug": slug, "handle": handle, "comments": [],
                     "session": (attach_find(artifact, handle, session) or {}).get("id"),
-                    "presence": None}
+                    "presence": artifact["presence"].get(handle)}
         time.sleep(0.25)
 
 
@@ -739,9 +790,11 @@ def review_page(template: str, artifact) -> str:
     The slug also travels on ``<body data-slug>``; the script reads it back from
     the URL, so the page still works when the template is opened directly.
     """
-    return (template.replace("__TITLE__", escape(artifact["title"]))
+    # Frame first, title last: a title that literally contains another marker
+    # must not have that marker expanded by a later pass.
+    return (template.replace("__FRAME__", f"{content_base()}/a/{artifact['slug']}?review=1")
                     .replace("__SLUG__", escape(artifact["slug"]))
-                    .replace("__FRAME__", f"{content_base()}/a/{artifact['slug']}?review=1"))
+                    .replace("__TITLE__", escape(artifact["title"])))
 
 
 def index_page(artifacts) -> str:

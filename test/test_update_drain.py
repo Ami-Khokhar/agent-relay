@@ -11,6 +11,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -225,6 +226,15 @@ class DrainTests(unittest.TestCase):
         self.assertIs(acquired["createdHere"], True,
                       "this acquire call created the hold, whatever the last answer says")
         self.assertEqual(acquired["transactionId"], "txn-lost")
+        # A repeat that names another revision is refused, and the hold stays.
+        with self.assertRaises(update_drain.DrainError) as mismatch:
+            update_drain.acquire_drain(relay.base, "txn-lost", token=TOKEN,
+                                       revision="0" * 40, wait_s=0)
+        self.assertEqual((mismatch.exception.code, mismatch.exception.status),
+                         ("revision_mismatch", 409))
+        self.assertTrue(update_drain.drain_status(
+            relay.base, "txn-lost", token=TOKEN, revision=acquired["revision"],
+            capability=acquired["capability"])["held"])
         # That very hold closed admission, and only its release reopens it.
         self.assertEqual(relay.submit(agentId="slow", input="0.05")[0], 503)
         update_drain.release_drain(relay.base, "txn-lost", token=TOKEN,
@@ -254,6 +264,8 @@ class DrainTests(unittest.TestCase):
                 update_drain.acquire_drain(relay.base, "txn-dark", token=TOKEN, wait_s=0.3)
         self.assertEqual(unreachable.exception.code, "drain_unreachable")
         self.assertIn("--transaction-id txn-dark", str(unreachable.exception))
+        self.assertIn("ends only when the relay restarts", str(unreachable.exception),
+                      "it names the one ending left when the owner process is gone")
         # The abandoned hold is still there. A later call that did not create it
         # is shown the hold but never its capability: releasing is the creating
         # call's act, and the holder's name is public in the 409.
@@ -816,6 +828,60 @@ class DrainTests(unittest.TestCase):
                              "the newest succeeded stage wins, not the last name")
             self.assertEqual(chosen["stage"], newer["stage"])
             self.assertEqual(stored, fixture.identity())
+
+    def test_a_tampered_stage_receipt_is_never_chosen(self):
+        """A receipt whose tag, identity digest or source root does not match
+        the request is skipped, never used as proof of this install's stage."""
+        with staging_fixture._Fixture() as fixture:
+            state = Path(fixture.tmp.name) / "agent-relay"
+            staged = self._real_stage(fixture, state, staging_fixture.NOW + 10)
+            receipt_path = Path(staged["stage"]) / update_staging.STAGE_RECEIPT_NAME
+            original = json.loads(receipt_path.read_text())
+
+            def wrong_tag(body):
+                body["identity"]["tag"] = "9.9.9"
+
+            def wrong_digest(body):
+                body["identityDigest"] = "0" * 64
+
+            def wrong_root(body):
+                body["sourceRoot"] = "/somewhere/else"
+
+            for label, mutate in (("tag", wrong_tag), ("identityDigest", wrong_digest),
+                                  ("sourceRoot", wrong_root)):
+                with self.subTest(field=label):
+                    body = json.loads(json.dumps(original))
+                    mutate(body)
+                    receipt_path.write_text(json.dumps(body, indent=1))
+                    with self.assertRaises(safe_update.UpdateError) as refused:
+                        safe_update._stage_receipt(staging_fixture.TAG, str(fixture.repo),
+                                                   state)
+                    self.assertIn("no verified stage", str(refused.exception))
+            receipt_path.write_text(json.dumps(original, indent=1))
+            chosen, _stored = safe_update._stage_receipt(
+                staging_fixture.TAG, str(fixture.repo), state)
+            self.assertEqual(chosen["createdAt"], staged["createdAt"],
+                             "the intact receipt is still the one chosen")
+
+    def test_a_damaged_receipt_time_never_wins_the_newest_stage(self):
+        """Infinity and NaN are accepted by Python's json but are not JSON
+        numbers. A damaged receipt carrying one must not outrank a real stage."""
+        with staging_fixture._Fixture() as fixture:
+            state = Path(fixture.tmp.name) / "agent-relay"
+            older = self._real_stage(fixture, state, staging_fixture.NOW + 10)
+            newer = self._real_stage(fixture, state, staging_fixture.NOW + 20)
+            receipt_path = Path(newer["stage"]) / update_staging.STAGE_RECEIPT_NAME
+            original = receipt_path.read_text()
+            for token in ("Infinity", "-Infinity", "NaN", "1e999", "1" * 400):
+                with self.subTest(token=token):
+                    receipt_path.write_text(re.sub(
+                        r'"createdAt": [0-9.eE+-]+',
+                        '"createdAt": %s' % token, original, count=1))
+                    chosen, _stored = safe_update._stage_receipt(
+                        staging_fixture.TAG, str(fixture.repo), state)
+                    self.assertEqual(chosen["createdAt"], older["createdAt"],
+                                     "a non-finite time never outranks a real stage")
+            receipt_path.write_text(original)
 
     def test_drain_cli_refuses_a_failed_stage_before_acquiring(self):
         """The stage check failing is not a rehearsal: no hold is taken, so

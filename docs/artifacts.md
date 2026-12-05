@@ -17,7 +17,10 @@ python3 src/artifact_cli.py publish report.html --title "Q4 review"
 ```
 
 The CLI starts the server on demand when the URL is loopback, so the `publish`
-line above is usually enough. The server prints both origins at startup:
+line above is usually enough. Without `AGENT_ARTIFACTS_URL` it talks to
+`AGENT_ARTIFACTS_HOST`:`AGENT_ARTIFACTS_PORT` (loopback `43126` by default), so
+setting only the port keeps the client and the server pointed at each other;
+a URL without a port is filled in with the same default. The server prints both origins at startup:
 
 - **API origin** — index page, JSON API, and review URLs.
 - **Content origin** — artifact HTML only, on a second loopback port.
@@ -45,8 +48,10 @@ includes each artifact's origin handle and review URL.
 
 ## Handles and sessions
 
-A **handle** names an agent, like `@codex` or `@pi-deepseek`. A **session** is one
-running instance of it. Publishing attaches the publishing session to the artifact
+A **handle** names an agent, like `@codex` or `@pi-deepseek`. It must start and
+end with a letter or digit, so the same text is reachable as an `@mention`; a
+handle ending in `.` or `-` is rejected. A **session** is one running instance of
+it. Publishing attaches the publishing session to the artifact
 as its origin. Other sessions can attach later, from any agent:
 
 ```bash
@@ -73,7 +78,8 @@ or the `lease` field to change it, 2 to 300 seconds). A lease is what makes a
 session **active** on `sessions`: the view reports `live`, `leaseUntil` and
 `leaseLeft`. Activity lives in the `presence` map, keyed by handle and pointing at
 one session id; when the lease passes, that session is idle again while the record
-stays attached. Detaching clears the handle's presence.
+stays attached. Detaching a session clears that session's presence, not another
+session of the same handle.
 
 ## Comments
 
@@ -160,22 +166,26 @@ python3 src/artifact_cli.py release c1a2b3 --as @codex
 
 `inbox` claims the open comments addressed to `--as`, long-polling for `--wait`
 seconds while there are none. `wait` repeats those long polls until a comment
-arrives or `--timeout` passes, so it is the command an agent leaves running.
-`--since <seq>` skips comments already seen.
+arrives or `--timeout` passes, so it is the command an agent leaves running; a
+zero timeout still performs one immediate poll. `--since <seq>` skips comments
+already seen. Negative waits are clamped to zero.
 
 A claim is an acknowledgement of delivery: the comment reports `claimed` with the
 claiming session until `release` hands it back or `resolve` closes it. Claims are
 leased like presence: `--lease N` sets the hold time (2 to 300 seconds), and an
 expired claim is delivered again on the next read, so a crashed session cannot
-swallow a comment. `--all` also claims comments addressed to other agents;
-resolved threads are never delivered.
+swallow a comment. `release` is retry-safe (an already-expired claim is a
+no-op; no handle is a `400`), and `--all` only takes other agents' *unclaimed*
+comments, never one a live agent holds. Resolved threads are never delivered.
 
 On the HTTP side, `GET .../inbox` only reads — a subresource GET can never claim
 a comment — while `POST .../wait` is the call that claims and blocks. Both bound
-`wait` to 600 seconds (`AGENT_ARTIFACTS_MAX_WAIT_SECONDS`). On the read route,
-`all=1` also removes the open-only and addressing filters, so it shows resolved
-threads as well; on `wait`, `all` only widens the addressing filter because a
-resolved comment is not deliverable.
+`wait` to 600 seconds (`AGENT_ARTIFACTS_MAX_WAIT_SECONDS`); a waiting `GET` also
+needs `x-artifacts-client: 1` so an artifact `<img>` cannot pin handler threads,
+while a plain read needs none. A timed-out wait reports the presence it just
+renewed. On the read route `all=1` also removes the open-only and addressing
+filters; on `wait`, `all` only widens addressing because a resolved comment is
+not deliverable.
 
 ## The review page
 
@@ -195,7 +205,9 @@ artifact bytes.
   threads; **Resolve**/**Reopen** toggles one.
 - The **composer** opens when an element is picked. It accepts `@handle`
   mentions, suggests handles as you type, and can address one agent or everyone
-  attached. **Add comment** posts to this origin's API.
+  attached. **Add comment** posts to this origin's API. Switching versions keeps
+  the draft and its recipients but drops the anchor, which belongs to the old
+  page; a pick whose version does not match the selected one is ignored.
 
 The page is dependency-free inline HTML/CSS/JS and only calls the API origin it
 was served from. Its CSP is `default-src 'none'` with inline style and script
@@ -215,7 +227,7 @@ without a preflight the server never grants.
 | `GET /v1/artifacts` | List artifact summaries |
 | `GET /v1/artifacts/<slug>` | One artifact and its version history |
 | `GET /v1/artifacts/<slug>/sessions` | Attached sessions, handles, origin, live state |
-| `POST /v1/artifacts/<slug>/attach` | `{as?, session?, cwd?, role?}`; idempotent per session |
+| `POST /v1/artifacts/<slug>/attach` | `{as?, session?, cwd?}`; idempotent per session; role is server-assigned |
 | `POST /v1/artifacts/<slug>/detach` | `{session?, as?}`; removes records and presence |
 | `POST /v1/artifacts/<slug>/heartbeat` | `{as?, session?, lease?}`; renews presence |
 | `GET /v1/artifacts/<slug>/inbox` | `?as=&wait=&since=&all=1`; reads without claiming |
@@ -224,7 +236,7 @@ without a preflight the server never grants.
 | `POST /v1/artifacts/<slug>/comments` | `{body, author?, version?, anchor?, to?}` |
 | `POST /v1/comments/<id>/reply` | `{body, author}` |
 | `POST /v1/comments/<id>/status` | `{status: open\|resolved, author?}` |
-| `POST /v1/comments/<id>/release` | `{author}`; drops that agent's claim |
+| `POST /v1/comments/<id>/release` | `{author}`; drops that agent's claim, retry-safe |
 | `DELETE /v1/artifacts/<slug>` | Deletes the artifact and its comments |
 | `GET /a/<slug>` | Review page, served on the API origin |
 | `GET /a/<slug>/raw?v=<n>` | Redirects to one version on the content origin |
@@ -234,8 +246,10 @@ without a preflight the server never grants.
 
 The index page at `/` links every artifact. Artifact responses carry
 `cache-control: no-store` and a CSP with `style-src 'self' 'unsafe-inline'` so
-self-contained pages keep their own styling, while `script-src 'self'` and
-`connect-src 'none'` still block inline/remote scripts and all network calls.
+self-contained pages keep their own styling, while `script-src 'self'`,
+`default-src` without remote schemes, `connect-src 'none'` and
+`form-action 'none'` block inline/remote scripts, remote images or stylesheets,
+and every network call or form post.
 Only `?review=1` adds the overlay; the bare page and `/raw` are the stored
 bytes. The content origin answers `GET` only and rejects writes with `405`.
 
@@ -258,7 +272,8 @@ title, origin, version history, `sessions`, `presence`, and `comments` with thei
 anchors, targets, claims (including the claim's `until`), and replies. The CLI
 keeps the session it remembers per handle in `<state>/<slug>/cli-sessions.json`.
 
-The service is local-only. It binds to loopback and refuses any other host unless
+The service is local-only. It binds to loopback, refuses a non-loopback `Host`
+header (DNS rebinding), and refuses any other bind host unless
 `AGENT_ARTIFACTS_ALLOW_REMOTE=1` is set; it has no authentication, so do not
 expose it through a tunnel or port forward. Publishing copies the file into the
 state directory, so do not publish anything with a secret in it.

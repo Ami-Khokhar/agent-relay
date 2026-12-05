@@ -76,20 +76,22 @@ SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 GIT_TIMEOUT_S = 5
 
 
-def _trusted_git_paths(platform=None):
-    """The absolute paths of the real git installations the relay may run, for this platform.
+def _trusted_git_paths(os_name=None):
+    """The absolute paths of the real git installations the relay may run, for this OS.
 
     It never searches PATH. On POSIX these are the system directories, which a task running as the
     relay's user cannot replace. On Windows it is the machine-wide Git for Windows installation,
     whose directory the relay's own tasks cannot write; a per-user install lives under the user's
     profile, where a task could plant a git, so it is refused like any other location and needs
-    AGENT_RELAY_GIT. An unset ProgramFiles leaves the list empty, which reports an unknown revision.
+    AGENT_RELAY_GIT. ProgramFiles must be an absolute path: a relative value would resolve a
+    candidate against the relay's working directory, which a task may be able to write. An unset
+    or relative ProgramFiles leaves the list empty, which reports an unknown revision.
     Windows paths are built with ntpath so the list names them the same on any host.
     """
-    if (os.name if platform is None else platform) != "nt":
+    if (os.name if os_name is None else os_name) != "nt":
         return ("/usr/bin/git", "/bin/git")
     programs = os.environ.get("ProgramFiles")
-    if not programs:
+    if not programs or not ntpath.isabs(programs):
         return ()
     return (ntpath.join(programs, "Git", "cmd", "git.exe"),)
 
@@ -347,11 +349,12 @@ def visible(task, include_input=False):
     """The task as clients see it. The prompt is left out unless asked for: callers already
     hold it, and echoing it on every poll fills their context. inputChars is always there.
 
-    Rendered while LOCK is held, because every write to a live task dict holds it: the worker
-    side stamps _deadline/startedAt as a task starts and finishedAt/output as it finishes, and a
-    render that walked the dict outside the lock could raise "dictionary changed size during
-    iteration" and turn an ordinary poll into a 500. LOCK is reentrant, so a caller that already
-    holds it stays correct, and the body then describes one snapshot no writer can half-update.
+    Rendered while LOCK is held, because every write to a live task dict holds it: the dispatch
+    side stamps _deadline/startedAt before the worker thread exists, the worker side stamps
+    finishedAt/output as it finishes, and a render that walked the dict outside the lock could
+    raise "dictionary changed size during iteration" and turn an ordinary poll into a 500.
+    LOCK is reentrant, so a caller that already holds it stays correct, and the body then
+    describes one snapshot no writer can half-update.
     See "Every write to a live task dict holds LOCK" in docs/decisions.md.
     """
     with LOCK:
@@ -653,10 +656,13 @@ def load_registry(path):
             metadata["model"] = model.strip()
         tags = raw.get("tags")
         if tags is not None:
-            if not isinstance(tags, list) or not all(
-                    isinstance(item, str) and item.strip() for item in tags):
+            if not isinstance(tags, list):
                 raise ValueError(f"Invalid tags: agent {agent_id}: tags must be an array of "
                                  "non-blank strings")
+            for index, item in enumerate(tags):
+                if not isinstance(item, str) or not item.strip():
+                    raise ValueError(f"Invalid tags: agent {agent_id}: tags[{index}] must be a "
+                                     "non-blank string")
             metadata["tags"] = [item.strip() for item in tags]
         role = raw.get("role")
         if role is not None:
@@ -1638,9 +1644,11 @@ def _valid(value, limit=128):
 def _encodable(text):
     """True when ``text`` survives a UTF-8 encode.
 
-    ``json.loads`` accepts an escape such as ``"\\ud800"`` and hands back a lone surrogate, and a
-    path built the same way reaches ``os.path``. Encoding those raises ``UnicodeEncodeError``,
-    which would surface as a 500, so callers refuse them as malformed input first.
+    ``json.loads`` accepts an escape such as ``"\\ud800"`` and hands back a lone surrogate.
+    Encoding that for the input size check raises ``UnicodeEncodeError``, which would surface as
+    a 500, so the input check refuses it as malformed input first. Paths use ``os.fsencode``
+    separately, because the filesystem codec accepts the ``surrogateescape`` form of a real
+    non-UTF-8 name.
     """
     try:
         text.encode("utf-8")
@@ -1666,10 +1674,15 @@ def _resolve_task_cwd(agent, requested):
         return None, None
     if not isinstance(requested, str) or not requested:
         return None, "invalid_cwd"
-    # os.path.realpath rejects a NUL and cannot encode a lone surrogate, so refuse both here: a
-    # ValueError out of realpath would reach the handler's blanket except and answer 500.
-    if "\0" in requested or not _encodable(requested):
-        return None, "invalid_cwd"
+    # os.path.realpath rejects a NUL and needs filesystem bytes, so refuse both here: a ValueError
+    # or UnicodeEncodeError out of realpath would reach the handler's blanket except and answer
+    # 500. os.fsencode accepts the surrogateescape form of a non-UTF-8 name, which stat resolves.
+    if "\0" in requested:
+        return None, "malformed_cwd"
+    try:
+        os.fsencode(requested)
+    except UnicodeEncodeError:
+        return None, "malformed_cwd"
     candidate = os.path.realpath(requested)
     roots = list(agent.get("allowedRoots") or [])
     if agent.get("cwd"):
@@ -2233,10 +2246,22 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
     agent = AGENTS.get(participant.get("agentId"))
     if agent is None:
         raise TeamExecutionError(409, "agent_not_configured", "Assignment participant has no configured agent")
+    executor = _team_executor(store)
+    # Admission comes before provisioning: a refused dispatch must not add a
+    # branch or worktree the user never asked for.
+    existing = executor.admit(run_id, assignment_id, request_id)
     cwd = None
     branch = None
     source, base = None, None
-    if provenance:
+    if existing is not None:
+        # A retry reuses the recorded context; it must not be rewritten as
+        # "no worktree" just because provisioning was skipped.
+        recorded = prior_provenance or provenance
+        if recorded:
+            source, base = recorded.get("source_repo"), recorded.get("base_commit")
+            if prior_provenance is not None:
+                branch, cwd = prior_provenance.get("branch"), prior_provenance.get("worktree")
+    if existing is None and provenance:
         source, base = provenance.get("source_repo"), provenance.get("base_commit")
         if source and base:
             roots = [os.path.realpath(root) for root in (agent.get("allowedRoots") or []) if isinstance(root, str)]
@@ -2250,7 +2275,7 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
             except WorktreeError as exc:
                 raise TeamExecutionError(400, "worktree_failed", str(exc)) from exc
             cwd, branch = worktree["cwd"], worktree["branch"]
-    if assignment.get("purpose") in ("prototype", "implementation") and cwd is None:
+    if existing is None and assignment.get("purpose") in ("prototype", "implementation") and cwd is None:
         raise TeamExecutionError(409, "worktree_provenance_missing", "Editing assignment has no recorded worktree context")
     token = secrets.token_urlsafe(32)
     _remember_team_token(token, run_id, participant["id"])
@@ -2259,7 +2284,7 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
     TEAM_DISPATCH_CONTEXT.participant_id = participant["id"]
     TEAM_DISPATCH_CONTEXT.read_only = assignment.get("purpose") in ("research", "review")
     try:
-        attempt = _team_executor(store).dispatch(run_id, assignment_id, request_id)
+        attempt = executor.dispatch(run_id, assignment_id, request_id)
     except Exception:
         _forget_team_token(token)
         raise
@@ -2390,9 +2415,15 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
         cwd_agent = {**agent, "allowedRoots": [*(agent.get("allowedRoots") or []), _team_cwd]}
     task_cwd, cwd_error = _resolve_task_cwd(cwd_agent, requested_cwd)
     if cwd_error:
-        message = (f"cwd is not inside an allowed root for agent {agent['id']}"
-                   if cwd_error == "cwd_not_allowed"
-                   else f"cwd is not a directory: {request.get('cwd')}")
+        if cwd_error == "cwd_not_allowed":
+            message = f"cwd is not inside an allowed root for agent {agent['id']}"
+        elif cwd_error == "malformed_cwd":
+            # No directory can be created from a NUL or an unpaired surrogate, so naming the
+            # directory as missing sends the caller down a path that cannot work.
+            message = "cwd must be a UTF-8 path without NUL bytes or unpaired surrogates"
+            cwd_error = "invalid_cwd"
+        else:
+            message = f"cwd is not a directory: {request.get('cwd')}"
         return 400, {"error": cwd_error, "message": message}
     # Without a cwd the sandbox would have no tree to protect, so the run would not be read-only.
     no_cwd = _cwd_required(agent, task_cwd) if read_only else None
@@ -3056,7 +3087,9 @@ class Handler(BaseHTTPRequestHandler):
         every caller that asks for a document sends exactly one response. Pass
         ``document=False`` for a route that takes no document (``_kill_workflows`` and
         ``_resume_workflow``): the body is read and dropped, so only its framing matters and
-        any valid JSON is accepted, with ``None`` returned in place of the payload.
+        any valid JSON is accepted, with ``None`` returned in place of the payload. Those two
+        callers discard every failure tuple, so a malformed or oversized body is answered with
+        the route's own response rather than this one.
         """
         if document:
             content_type = (self.headers.get("content-type") or "").split(";")[0].strip().lower()

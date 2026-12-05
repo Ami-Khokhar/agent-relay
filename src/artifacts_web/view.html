@@ -119,6 +119,9 @@ aside{flex:0 0 45%;border-left:0;border-top:1px solid var(--line)}
                 version: 0, mode: false, only: false, showResolved: false, pick: null };
   var contentOrigin = "";
   var frame = document.getElementById("frame");
+  var initialFrameSrc = frame.getAttribute("src");
+  var lastCommentsSignature = "";
+  var versionsSignature = "";
   var list = document.getElementById("list");
   var composer = document.getElementById("composer");
   var input = document.getElementById("input");
@@ -207,6 +210,12 @@ aside{flex:0 0 45%;border-left:0;border-top:1px solid var(--line)}
   function loadComments() {
     return api(API_COMMENTS).then(function (data) {
       state.comments = data.comments || [];
+      var signature;
+      try { signature = JSON.stringify(state.comments); } catch (error) { signature = ""; }
+      // A 2.5 s poll must not rebuild the list (and lose a text selection) when
+      // nothing changed, nor re-post the same comments to the overlay.
+      if (signature === lastCommentsSignature) return;
+      lastCommentsSignature = signature;
       render();
       sendToFrame();
     });
@@ -225,32 +234,54 @@ aside{flex:0 0 45%;border-left:0;border-top:1px solid var(--line)}
       }
       document.getElementById("title").textContent = data.title;
       var select = document.getElementById("version");
-      select.innerHTML = "";
-      data.versions.slice().reverse().forEach(function (version) {
-        var option = document.createElement("option");
-        option.value = String(version.n);
-        option.textContent = "v" + version.n + " · " + when(version.created);
-        select.appendChild(option);
-      });
+      var signature = data.versions.map(function (version) { return version.n; }).join(",");
+      if (signature !== versionsSignature) {
+        versionsSignature = signature;
+        select.innerHTML = "";
+        data.versions.slice().reverse().forEach(function (version) {
+          var option = document.createElement("option");
+          option.value = String(version.n);
+          option.textContent = "v" + version.n + " · " + when(version.created);
+          select.appendChild(option);
+        });
+      }
       select.value = String(state.version);
       document.getElementById("version-chip").textContent = "v" + state.version;
       var newer = state.version < data.currentVersion;
       var badge = document.getElementById("newversion");
-      badge.hidden = !newer;
+      // A poll must not resurrect the version control in "Artifact only" mode.
+      badge.hidden = state.only || !newer;
       badge.textContent = "Show v" + data.currentVersion;
       // A poll must never reset the reviewer's scroll, so the stage reloads only
       // on first paint; a newer version waits behind the Show vN button.
-      if (initial !== false) setFrame();
+      if (initial !== false) {
+        // The markup already frames the current version. Assigning src again
+        // would fetch and execute the artifact twice on every page open.
+        var base = data.rawBase || "";
+        if (!base || initialFrameSrc !== base + "?review=1") setFrame();
+      }
     });
   }
-  document.getElementById("newversion").addEventListener("click", function () {
-    state.version = state.artifact.currentVersion;
+  function switchVersion(next) {
+    state.version = next;
     document.getElementById("version-chip").textContent = "v" + state.version;
-    document.getElementById("newversion").hidden = true;
     document.getElementById("version").value = String(state.version);
-    // A pick taken on the older version must not be filed against this one.
-    closeComposer();
+    // The draft and its recipients are not version-specific; only the anchor
+    // describes the page the reviewer was reading. Drop just the anchor.
+    if (state.pick) {
+      state.pick = null;
+      document.getElementById("pick-quote").textContent = "";
+      document.getElementById("pick-hint").textContent =
+        "The picked element belongs to another version; this comment will not be anchored";
+    }
+    // The stale-version badges depend on state.version, not only on the
+    // comment payload, so repaint now rather than at the next comment change.
+    render();
     setFrame();
+  }
+  document.getElementById("newversion").addEventListener("click", function () {
+    document.getElementById("newversion").hidden = true;
+    switchVersion(state.artifact.currentVersion);
   });
   function roleOf(record) {
     var origin = state.artifact && state.artifact.origin;
@@ -373,15 +404,19 @@ aside{flex:0 0 45%;border-left:0;border-top:1px solid var(--line)}
   function pickMention(index) {
     var option = mentionState.options[index];
     closeMentions();
-    if (!option || option.handle === "@owner") return;
+    if (!option) return;
     var caret = input.selectionStart == null ? input.value.length : input.selectionStart;
     var before = input.value.slice(0, mentionState.start);
     var after = input.value.slice(caret);
     input.value = before + option.handle + " " + after;
     var position = (before + option.handle + " ").length;
     input.setSelectionRange(position, position);
-    state.targets.add(option.handle);
-    renderTargets();
+    // @owner is the reviewer, never a routing target: complete the token but
+    // do not address the comment to it.
+    if (option.handle !== "@owner") {
+      state.targets.add(option.handle);
+      renderTargets();
+    }
     input.focus();
   }
   function setFrame() {
@@ -399,6 +434,10 @@ aside{flex:0 0 45%;border-left:0;border-top:1px solid var(--line)}
     ["mode", "version", "version-label", "version-chip"].forEach(function (id) {
       document.getElementById(id).hidden = state.only;
     });
+    // The "Show vN" button has its own condition; entering and leaving
+    // artifact-only mode must not resurrect it when no newer version exists.
+    document.getElementById("newversion").hidden = state.only || !state.artifact ||
+      state.version >= state.artifact.currentVersion;
     composer.hidden = true;
     state.pick = null;
     setFrame();
@@ -414,6 +453,9 @@ aside{flex:0 0 45%;border-left:0;border-top:1px solid var(--line)}
     if (data.type === "ready") {
       sendToFrame();
     } else if (data.type === "pick") {
+      // A pick queued from the outgoing document must not be filed against the
+      // version the reviewer switched to.
+      if (data.version !== state.version) return;
       state.mode = false;
       document.getElementById("mode").setAttribute("aria-pressed", "false");
       state.pick = data.anchor || {};
@@ -425,7 +467,13 @@ aside{flex:0 0 45%;border-left:0;border-top:1px solid var(--line)}
       state.mode = !!data.on;
       document.getElementById("mode").setAttribute("aria-pressed", String(state.mode));
     } else if (data.type === "open") {
-      var node = list.querySelector('[data-id="' + data.id + '"]');
+      var node = null;
+      for (var index = 0; index < list.children.length; index += 1) {
+        if (list.children[index].getAttribute("data-id") === String(data.id)) {
+          node = list.children[index];
+          break;
+        }
+      }
       if (node) node.scrollIntoView({ block: "center", behavior: "smooth" });
     }
   });
@@ -458,11 +506,7 @@ aside{flex:0 0 45%;border-left:0;border-top:1px solid var(--line)}
     document.getElementById("send-hint").textContent = "";
   }
   document.getElementById("version").addEventListener("change", function (event) {
-    state.version = Number(event.target.value) || state.version;
-    document.getElementById("version-chip").textContent = "v" + state.version;
-    // An anchor picked on another version does not describe this one.
-    closeComposer();
-    setFrame();
+    switchVersion(Number(event.target.value) || state.version);
   });
   document.getElementById("cancel").addEventListener("click", closeComposer);
   input.addEventListener("input", openMentions);
@@ -503,7 +547,9 @@ aside{flex:0 0 45%;border-left:0;border-top:1px solid var(--line)}
       state.pick = null;
       state.targets.clear();
       renderTargets();
-      return loadComments();
+      return loadComments().catch(function (error) {
+        setActionHint("Comment added, but refreshing the list failed: " + error.message);
+      });
     }).catch(function (error) {
       document.getElementById("send-hint").textContent = "Failed: " + error.message;
     }).then(function () { button.disabled = false; });
@@ -525,7 +571,13 @@ aside{flex:0 0 45%;border-left:0;border-top:1px solid var(--line)}
       api("/v1/comments/" + encodeURIComponent(id) + "/status", {
         method: "POST",
         body: JSON.stringify({ status: comment.status === "resolved" ? "open" : "resolved", author: "owner" })
-      }).then(function () { setActionHint(""); return loadComments(); }).catch(function (error) {
+      }).then(function () {
+        setActionHint("");
+        // The POST already succeeded; a failed reload is not a failed status.
+        return loadComments().catch(function (error) {
+          setActionHint("Status changed, but refreshing the comments failed: " + error.message);
+        });
+      }).catch(function (error) {
         setActionHint("Could not change the status: " + error.message);
       });
     } else if (button.getAttribute("data-act") === "reply") {
@@ -534,7 +586,13 @@ aside{flex:0 0 45%;border-left:0;border-top:1px solid var(--line)}
         api("/v1/comments/" + encodeURIComponent(id) + "/reply", {
           method: "POST",
           body: JSON.stringify({ body: text.trim(), author: "owner" })
-        }).then(function () { setActionHint(""); return loadComments(); }).catch(function (error) {
+        }).then(function () {
+          setActionHint("");
+          // The reply was stored; only the reload failed.
+          return loadComments().catch(function (error) {
+            setActionHint("Reply sent, but refreshing the comments failed: " + error.message);
+          });
+        }).catch(function (error) {
           setActionHint("Could not send the reply: " + error.message);
         });
       }

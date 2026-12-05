@@ -664,6 +664,24 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(skipped["attempts"], 0)
         self.assertEqual(skipped["attemptTimes"], [])
 
+    def test_a_foreach_attempt_refused_after_some_items_counts_no_attempt(self):
+        # attempts/attemptTimes count only an attempt whose every task was submitted. A later
+        # item refused after earlier items were submitted aborts them and leaves both at zero,
+        # which is what the docs say; the step still reports the attempt's window.
+        relay = self.start(echo(), env={"A2A_RELAY_MAX_COMMAND_INPUT_BYTES": "8"})
+        workflow = run(relay, {"steps": [
+            {"id": "fan", "agentId": "echo", "input": "{{item}}",
+             "foreach": ["short", "a-very-long-item"]},
+        ]})
+        self.assertEqual(workflow["status"], "failed")
+        fan = steps_of(workflow)["fan"]
+        self.assertEqual(fan["status"], "failed")
+        self.assertIn("command_input_too_large", fan["error"])
+        self.assertIsNotNone(fan["startedAt"])
+        self.assertIsNotNone(fan["finishedAt"])
+        self.assertEqual(fan["attempts"], 0)
+        self.assertEqual(fan["attemptTimes"], [])
+
     # --------------------------------------------------------------------- loops
 
     def test_repeats_a_step_until_its_output_matches(self):
@@ -1232,9 +1250,16 @@ class WorkflowTests(unittest.TestCase):
         with open(first_release, "w", encoding="utf-8") as handle:
             handle.write("go")
         self.assertEqual(wait(relay, held["id"])["status"], "completed")
+        # The evicted run is journal-only, so resume has no previous object to continue: it
+        # must still publish its run-level movement to completion, or the feed would silently
+        # miss a run it restarted. A live previous run suppresses that event instead.
+        cursor = feed(relay, gone["sessionId"])[-1]["seq"]
         status, resumed = relay.request("POST", f"/v1/workflows/{gone['id']}/resume")
         self.assertEqual(status, 202, resumed)
         self.assertEqual(wait(relay, gone["id"])["status"], "completed")
+        self.assertIn((None, "queued", "completed"),
+                      [(event["stepId"], event["oldStatus"], event["newStatus"])
+                       for event in feed(relay, gone["sessionId"], cursor)])
         self.assertEqual(relay.request("GET", f"/v1/workflows/{held['id']}")[0], 404)
         self.assertEqual(relay.request("GET", f"/v1/workflows/{held_again['id']}")[0], 200)
         _, bounded = relay.request("GET", "/v1/workflows?limit=10")
@@ -1362,6 +1387,14 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(status, 400, body)
         self.assertEqual(body["error"], "invalid_input")
         self.assertIn("steps[0].input", body["message"])
+        # A foreach item is spliced into the task input verbatim, so it needs the same check.
+        status, body = relay.request(
+            "POST", "/v1/workflows",
+            '{"steps": [{"id": "a", "agentId": "echo", "input": "{{item}}",'
+            ' "foreach": ["ok", "\\ud800"]}]}')
+        self.assertEqual(status, 400, body)
+        self.assertEqual(body["error"], "invalid_foreach")
+        self.assertIn("steps[0].foreach", body["message"])
         for cwd in ('"/tmp/a\\u0000b"', '"/tmp/\\ud800"'):
             status, body = relay.request(
                 "POST", "/v1/workflows",
@@ -1500,6 +1533,19 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(status, 200, again)
             self.assertEqual(again["id"], submitted["id"])
             self.assertEqual(again["status"], "completed")
+
+            # Evict the resumed run again. Its requestId memory now digests the journaled
+            # document that resume rebuilt the run from, so a replay of the original document
+            # must still answer it rather than 409 idempotency_conflict and new work.
+            status, second_evictor = relay.request("POST", "/v1/workflows", {
+                "steps": [{"id": "b", "agentId": "echo", "input": "evict again"}]})
+            self.assertEqual(status, 202, second_evictor)
+            self.assertEqual(relay.request("GET", f"/v1/workflows/{submitted['id']}")[0], 404)
+            self.assertEqual(wait(relay, second_evictor["id"])["status"], "completed")
+            status, evicted_view = relay.request("POST", "/v1/workflows", spec)
+            self.assertEqual(status, 200, evicted_view)
+            self.assertEqual(evicted_view["id"], submitted["id"])
+            self.assertEqual(evicted_view["status"], "completed")
         finally:
             with open(release, "w", encoding="utf-8") as handle:
                 handle.write("finish")
@@ -1636,6 +1682,24 @@ class WorkflowTests(unittest.TestCase):
         ]})
         self.assertEqual(status, 400)
         self.assertEqual(body["error"], "cwd_not_allowed")
+
+    def test_accepts_a_step_cwd_named_with_filesystem_bytes(self):
+        if os.name != "posix":
+            self.skipTest("surrogateescape directory names are POSIX-only")
+        raw = os.path.join(os.fsencode(self.data), b"raw-\xff")
+        try:
+            os.mkdir(raw)
+        except OSError:
+            # APFS and other filesystems that reject non-UTF-8 names cannot exercise this.
+            self.skipTest("the filesystem rejects a non-UTF-8 directory name")
+        cwd = os.fsdecode(raw)
+        relay = self.start({"id": "rooted", "command": PYTHON, "args": ["-c", ECHO],
+                            "allowedRoots": [self.data]})
+        workflow = run(relay, {"steps": [
+            {"id": "a", "agentId": "rooted", "input": "x", "cwd": cwd},
+        ]})
+        self.assertEqual(workflow["status"], "completed")
+        self.assertEqual(steps_of(workflow)["a"]["output"], "x")
 
     # ------------------------------------------------------- the admission line
 

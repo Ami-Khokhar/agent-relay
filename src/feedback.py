@@ -4,7 +4,12 @@ import unicodedata
 from urllib.parse import urlencode
 
 REPOSITORY = "https://github.com/Ami-Khokhar/agent-relay/issues/new"
-LIMIT = 1000
+# This repository's prefilled issues/new page stopped answering 200 at a measured total URL
+# length between 6828 and 6900 characters, depending on the content (2026-12-05; wider
+# front-end limits of 8192 do not protect this route). The field caps below are derived from a
+# fixed 6500-character ceiling: the worst accepted draft encodes to 6427 characters, so the
+# link always opens and no draft is refused as too long.
+LIMIT = 250
 VERSION_LIMIT = 80
 _CATEGORIES = {"crash", "incorrect_behavior", "unavailable", "other"}
 _OPERATIONS = {"start", "delegate", "wait", "cancel", "workflow", "mcp", "other"}
@@ -17,7 +22,14 @@ _SECRET = re.compile(r"(?i)(?:\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|"
                      r"API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY|AUTH[_-]?KEY)"
                      r"[A-Z0-9_-]*\b\s*[:=]\s*[^,;\s]+|"
                      r"gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
-                     r"sk-[A-Za-z0-9_-]{20,}|Bearer\s+[A-Za-z0-9._~+/=-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,})")
+                     r"sk-[A-Za-z0-9_-]{20,}|"
+                     # A Bearer value is refused when it is at least 16 characters, or when the
+                     # run after the scheme holds a digit or symbol. A short value of letters
+                     # only ("Bearer auth" in prose) is indistinguishable from the sentence, so
+                     # it is not caught; see the feedback section of DESIGN.md.
+                     r"Bearer\s+(?:[A-Za-z0-9._~+/=-]{16,}|"
+                     r"(?=[A-Za-z0-9._~+/=-]*[0-9])[A-Za-z0-9._~+/=-]{6,})|"
+                     r"xox[baprs]-[A-Za-z0-9-]{10,})")
 
 
 def _field(value, name, choices=None, required=True, limit=LIMIT):
@@ -59,8 +71,9 @@ def prepare_feedback(category, operation, system, version, blocked_action="", wo
             "\n\nReview all public contents in GitHub before clicking Submit.\n")
     # There is no second length bound: the per-field limits above already cap this draft, and
     # urlencode writes each UTF-8 byte as "%XX", so one code point costs at most 12 URL
-    # characters and the largest accepted draft (both narrative fields and the version at their
-    # limits, every code point astral) yields a prefilled link of about 25 kB, which browsers
-    # and GitHub carry. A lower cap here is what made #123's two bounds contradict each other.
+    # characters. With LIMIT 250 and VERSION_LIMIT 80 the largest accepted draft (both
+    # narrative fields and the version at their limits, every code point astral) encodes to
+    # 6427 characters, under the 6500 ceiling and well under the ~6828 measured failing length.
+    # A second bound is what made #123's two bounds contradict each other.
     form_url = REPOSITORY + "?" + urlencode({"title": title, "body": body})
     return {"title": title, "body": body, "formUrl": form_url}
