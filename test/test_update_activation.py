@@ -33,6 +33,7 @@ import update_drain
 import update_service
 import update_staging
 import update_transaction
+from relay_helpers import Relay, TOKEN
 
 TAG = "0.5.0"
 NOW = 1_770_000_000.0
@@ -167,9 +168,12 @@ class _Case(unittest.TestCase):
         self.addCleanup(self.fixture.__exit__, None, None, None)
         self.state, self.repo = self.fixture.state, self.fixture.repo
         self.calls, self.restart_commands = [], []
+        self.refresh_calls, self.refresh_raises = 0, None
         self._patch(update_drain, "drain_status", self._fake_drain_status)
         self._patch(update_drain, "_server_revision", lambda _base: self.fixture.old)
-        self._patch(safe_update, "_refresh_barrier", lambda _b, _t: {"admissionClosed": False})
+        # Fake only the HTTP transport: the production _refresh_barrier wrapper
+        # runs and its POST is observable in self.calls.
+        self._patch(update_drain, "_request", self._fake_request)
         self.home_patch = patch.dict(os.environ, {"HOME": str(self.fixture.home), "XDG_CONFIG_HOME": ""})
         self.home_patch.start()
         self.addCleanup(self.home_patch.stop)
@@ -191,6 +195,20 @@ class _Case(unittest.TestCase):
             raise update_drain.DrainError("revision_mismatch", "refused")
         return {"quiesced": self.quiesced, "active": 0, "queued": 0, "workflows": 0,
                 "transactionId": transaction_id, "revision": revision}
+
+    def _fake_request(self, method, _base, path, *, token=None, body=None, query=None,
+                      timeout=None):
+        """The HTTP boundary: the state route's answer, read from the same
+        private files the real relay re-reads, so the production
+        ``_refresh_barrier`` wrapper and its POST are exercised."""
+        if method == "POST" and path == safe_update.BARRIER_PATH:
+            self.calls.append(("request", method, path))
+            self.refresh_calls += 1
+            if self.refresh_raises is not None:
+                raise self.refresh_raises
+            barrier = update_transaction.read_barrier(state_dir=self.state)
+            return 200, {"admissionClosed": barrier is not None, "barrier": barrier}
+        raise AssertionError("unexpected relay request %s %s" % (method, path))
 
     def fake_inspect(self, _root):
         self.calls.append(("inspect", _root))
@@ -651,8 +669,13 @@ class ActivationFlowTest(_Case):
         kinds = [call[0] for call in self.calls]
         self.assertLess(kinds.index("restart"), kinds.index("get"),
                         "the relay is verified only after the boundary acted")
-        self.assertEqual(kinds[-1], "get", "the last probe is the authenticated barrier")
-        self.assertEqual(self.calls[-1][1], safe_update.BARRIER_PATH)
+        self.assertIn(("request", "POST", safe_update.BARRIER_PATH), self.calls,
+                      "the real refresh wrapper POSTs the state route after activation")
+        self.assertEqual(self.calls[-1], ("request", "POST", safe_update.BARRIER_PATH),
+                         "the last boundary call is the barrier refresh")
+        self.assertEqual(self.calls[-2], ("get", safe_update.BARRIER_PATH),
+                         "the barrier is verified before it is refreshed")
+        self.assertEqual(self.refresh_calls, 1)
         for argv in self.restart_commands:
             self.assertNotIn("git pull", argv)
             self.assertNotIn("/usr/bin/sudo", argv)
@@ -770,6 +793,40 @@ class ActivationFlowTest(_Case):
                       "the refusal names the command that finishes the failed activation")
         record = update_transaction.recover_transaction(state_dir=self.state)
         self.assertEqual(record["phase"], "recovery_required")
+
+
+class BarrierRouteTest(unittest.TestCase):
+    """The production refresh wrapper drives the real relay state route (#211)."""
+
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.state = Path(self.tempdir.name) / "state"
+        self.state.mkdir()
+        self.relay = Relay(
+            {"id": "noop", "name": "Noop", "command": sys.executable,
+             "args": ["-c", "print('noop')"]},
+            env={"AGENT_RELAY_STATE_DIR": str(self.state)})
+        self.addCleanup(self.relay.close)
+
+    def _write_corrupt_barrier(self):
+        directory = self.state / "update"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        path = directory / "admission-barrier.json"
+        path.write_text("{not a barrier")
+        os.chmod(path, 0o600)
+
+    def test_the_state_route_refreshes_admission_through_the_production_wrapper(self):
+        opened = safe_update._refresh_barrier(self.relay.base, TOKEN)
+        self.assertFalse(opened["admissionClosed"], "a clean state reports admission open")
+        self._write_corrupt_barrier()
+        closed = safe_update._refresh_barrier(self.relay.base, TOKEN)
+        self.assertTrue(closed["admissionClosed"],
+                        "the POST re-reads the private barrier and fails closed when corrupt")
+        (self.state / "update" / "admission-barrier.json").unlink()
+        reopened = safe_update._refresh_barrier(self.relay.base, TOKEN)
+        self.assertFalse(reopened["admissionClosed"],
+                         "the same POST reopens admission once the barrier is removed")
 
 
 if __name__ == "__main__":
