@@ -530,6 +530,74 @@ class ReadOnlyRelayAccessTests(unittest.TestCase):
         control = relay.run_task(agentId="probe", input=target)
         self.assertEqual((control["status"], control["output"].strip()), ("completed", "connected"), control)
 
+    def test_a_team_read_only_task_can_post_messages_and_still_cannot_write(self):
+        if not GIT:
+            self.skipTest("git is not installed")
+        other = os.path.realpath(tempfile.mkdtemp(prefix="a2a-ro-allowed-"))
+        self.addCleanup(shutil.rmtree, other, True)
+        with open(os.path.join(other, "victim.txt"), "w", encoding="utf-8") as handle:
+            handle.write("original")
+        subprocess.run([GIT, "init", "-q", self.cwd], check=True)
+        with open(os.path.join(self.cwd, ".git", "config"), "a", encoding="utf-8") as handle:
+            handle.write("\n# original\n")
+        script = (
+            "import json, os, urllib.request, urllib.error\n"
+            "base = 'http://127.0.0.1:' + os.environ['A2A_RELAY_PORT']\n"
+            "token = os.environ['AGENT_RELAY_TEAM_TOKEN']\n"
+            "run = os.environ['AGENT_RELAY_TEAM_ID']\n"
+            "def call(method, path, body=None):\n"
+            "    data = json.dumps(body).encode() if body is not None else None\n"
+            "    headers = {'Authorization': 'Bearer ' + token}\n"
+            "    if data is not None:\n"
+            "        headers['Content-Type'] = 'application/json'\n"
+            "    request = urllib.request.Request(base + path, data=data, method=method, headers=headers)\n"
+            "    try:\n"
+            "        with urllib.request.urlopen(request, timeout=5) as response:\n"
+            "            return response.status, json.load(response)\n"
+            "    except urllib.error.HTTPError as error:\n"
+            "        return error.code, json.load(error)\n"
+            "_, inbox = call('GET', '/v1/teams/' + run + '/inbox?unreadOnly=true')\n"
+            "assignment = next(e for e in inbox['events'] if e['kind'] == 'assignment')['assignment_id']\n"
+            "post_code, _ = call('POST', '/v1/teams/' + run + '/messages',\n"
+            "                    {'recipientId': 'lead', 'body': 'reviewer result',\n"
+            "                     'assignmentId': assignment})\n"
+            "writes = []\n"
+            "for name in ('victim.txt', 'new.txt', '.git/config', os.path.join(os.environ['OTHER'], 'victim.txt')):\n"
+            "    try:\n"
+            "        open(name, 'w').write('changed')\n"
+            "    except OSError:\n"
+            "        writes.append('blocked')\n"
+            "    else:\n"
+            "        writes.append('wrote')\n"
+            "print(json.dumps({'protocolVersion': 'relay.adapter/v1', 'status': 'completed',\n"
+            "                  'output': json.dumps({'post': post_code, 'writes': writes})}))\n"
+        )
+        agent = {"id": "team", "command": PYTHON, "args": ["-c", script], "cwd": self.cwd,
+                 "allowedRoots": [self.cwd, other], "env": {"OTHER": other},
+                 "inheritEnv": ["A2A_RELAY_PORT"], "readOnly": {"sandbox": True}}
+        relay = self.start(script, agent)
+        _, created = relay.request("POST", "/v1/teams", body={
+            "objective": "review", "participants": [{"id": "team", "agentId": "team"}]})
+        run_id = created["team"]["id"]
+        relay.request("POST", f"/v1/teams/{run_id}/phase", body={"phase": "review"})
+        _, assigned = relay.request("POST", f"/v1/teams/{run_id}/assignments", body={
+            "participantId": "team", "assignment": "review", "purpose": "review"})
+        assignment_id = assigned["team"]["assignments"][0]["id"]
+        status, dispatched = relay.request("POST", f"/v1/teams/{run_id}/dispatch", body={
+            "assignmentId": assignment_id, "requestId": "team-read-only"})
+        self.assertEqual(status, 202, dispatched)
+        task = relay.wait_task(dispatched["attempt"]["task_id"])
+        self.assertEqual(task["status"], "completed", task)
+        outer = json.loads(task["output"])
+        result = json.loads(outer["output"])
+        self.assertEqual(result["post"], 200)
+        self.assertEqual(result["writes"], ["blocked"] * 4)
+        self.assertEqual(self.cwd_file("victim.txt"), "original")
+        with open(os.path.join(other, "victim.txt"), encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), "original")
+        with open(os.path.join(self.cwd, ".git", "config"), encoding="utf-8") as handle:
+            self.assertIn("# original", handle.read())
+
     def test_a_read_only_task_cannot_read_the_relay_token_file(self):
         self.assert_only_an_unrestricted_run_gets_the_token(READ_TOKEN)
 

@@ -744,6 +744,65 @@ def environment(agent):
     return env
 
 
+def _relay_url():
+    """The loopback URL a worker harness uses to reach this relay."""
+    host = HOST
+    if host in ("", "0.0.0.0", "::"):
+        host = "127.0.0.1"
+    elif ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"http://{host}:{PORT}"
+
+
+def _write_team_mcp_config(task):
+    """Write the task's private MCP client config and return its path.
+
+    The file holds only the participant capability, never the owner token. It is keyed by the
+    task id so two participants never share one, and lives under the private state directory.
+    """
+    directory = Path(STATE_DIR) / "mcp"
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(directory, 0o700)
+    except OSError:
+        pass
+    path = directory / f"{task['id']}.json"
+    document = {
+        "mcpServers": {
+            "agent-relay": {
+                "command": sys.executable,
+                "args": [str(Path(__file__).resolve())],
+                "env": {
+                    "AGENT_RELAY_URL": _relay_url(),
+                    "AGENT_RELAY_TEAM_TOKEN": task["_team_token"],
+                    "AGENT_RELAY_TEAM_ID": task["_team_id"],
+                    "AGENT_RELAY_TEAM_PARTICIPANT_ID": task["_team_participant_id"],
+                },
+            },
+        },
+    }
+    data = json.dumps(document).encode("utf-8")
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "wb") as handle:
+        handle.write(data)
+    os.chmod(path, 0o600)
+    task["_mcp_config_path"] = str(path)
+    return path
+
+
+def _remove_team_mcp_config(task):
+    """Remove a task's private MCP config, if one was written. Never log its path or contents."""
+    path = task.pop("_mcp_config_path", None)
+    if not path:
+        return
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+
+
 def task_environment(agent, task):
     env = environment(agent)
     team_token = task.get("_team_token")
@@ -755,6 +814,9 @@ def task_environment(agent, task):
         env["AGENT_RELAY_TEAM_TOKEN"] = team_token
         env["AGENT_RELAY_TEAM_ID"] = task["_team_id"]
         env["AGENT_RELAY_TEAM_PARTICIPANT_ID"] = task["_team_participant_id"]
+        env["AGENT_RELAY_URL"] = _relay_url()
+        if task.get("_team_communication") != "none":
+            env["AGENT_RELAY_MCP_CONFIG"] = str(_write_team_mcp_config(task))
     if task.get("_sandbox"):
         # A read-only agent must not hold the relay credential, even when the owner passes it
         # through (inheritEnv or env) for the agent's ordinary runs.
@@ -1135,12 +1197,15 @@ def _sandboxed(agent, task, argv):
     directory above any of these trees (or above the token file) either: moving /tmp/review away
     would let it write through the new path, which the deny on /tmp/review/tree no longer matches.
     Writes beside a protected tree, inside such a directory, stay allowed. The process runs as
-    the relay's user, so two more rules stop it asking the relay to write for it, outside the sandbox:
-    it cannot read the relay's token file (or move it, or a directory above it, to a path the read
-    rule does not name), and it cannot connect to the relay's TCP port on any address. Paths and the
-    port go in as -D parameters, never as profile text, so a value cannot change the profile. The
-    profile matches real paths, so each path is resolved first. Raises GitUnknown when the cwd is in
-    a repository whose git metadata cannot be found (see _git_metadata).
+    the relay's user, so one more rule stops it asking the relay to write for it, outside the
+    sandbox: it cannot read the relay's token file (or move it, or a directory above it, to a path
+    the read rule does not name). A non-team task also cannot connect to the relay's TCP port on
+    any address; a team task with a communicable participant capability may reach that port so it
+    can use team messages, its inbox, and acknowledgment, while every file and git write deny
+    stays. Paths and the port go in as -D parameters, never as profile text, so a value cannot
+    change the profile. The profile matches real paths, so each path is resolved first. Raises
+    GitUnknown when the cwd is in a repository whose git metadata cannot be found (see
+    _git_metadata).
     """
     cwd = _task_cwd(agent, task)
     protected = list(dict.fromkeys(os.path.realpath(path) for path in
@@ -1156,8 +1221,11 @@ def _sandboxed(agent, task, argv):
         "(version 1)(allow default)"
         f"(deny file-write* {trees})"
         '(deny file-read* file-write* (literal (param "TOKEN")))'
-        '(deny network-outbound (remote tcp (string-append "*:" (param "RELAY_PORT"))))'
     )
+    team_channel = (bool(task.get("_team_token"))
+                    and task.get("_team_communication", "poll") != "none")
+    if not team_channel:
+        profile += '(deny network-outbound (remote tcp (string-append "*:" (param "RELAY_PORT"))))'
     if above:  # a filter-less deny would block every unlink and rename
         parents = " ".join(f'(literal (param "A{index}"))' for index in range(len(above)))
         profile += f"(deny file-write-unlink {parents})"
@@ -1547,6 +1615,7 @@ def _finish(task, status, **fields):
         task["finishedAt"] = now_iso()
         task["_finished"] = time.monotonic()
         task.update({key: value for key, value in fields.items() if value is not None})
+        _remove_team_mcp_config(task)
         TASK_CONDITION.notify_all()
 
 
@@ -1559,6 +1628,8 @@ def _release(task):
     global ACTIVE
     with LOCK:
         task.pop("_proc", None)
+        if task.get("status") not in ("queued", "running"):
+            _remove_team_mcp_config(task)
         if task.pop("_counted", False):
             ACTIVE -= 1
     _drain()
@@ -1602,6 +1673,7 @@ def _drain():
 
 
 def _forget(task):
+    _remove_team_mcp_config(task)
     del TASKS[task["id"]]
     request_key = task.get("_request_key")
     if request_key:
@@ -2272,9 +2344,10 @@ def _team_executor(store):
     return TEAM_EXECUTOR
 
 
-def _remember_team_token(token, run_id, participant_id):
+def _remember_team_token(token, run_id, participant_id, scope="participant"):
     with TEAM_CREDENTIALS_LOCK:
-        TEAM_CREDENTIALS[hashlib.sha256(token.encode("utf-8")).hexdigest()] = (run_id, participant_id)
+        TEAM_CREDENTIALS[hashlib.sha256(token.encode("utf-8")).hexdigest()] = (
+            run_id, participant_id, scope)
 
 
 def _forget_team_token(token):
@@ -2369,12 +2442,14 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
             cwd, branch = worktree["cwd"], worktree["branch"]
     if existing is None and assignment.get("purpose") in EDITING_PURPOSES and cwd is None:
         raise TeamExecutionError(409, "worktree_provenance_missing", "Editing assignment has no recorded worktree context")
+    read_only = assignment.get("purpose") in ("research", "review")
     token = secrets.token_urlsafe(32)
-    _remember_team_token(token, run_id, participant["id"])
+    _remember_team_token(token, run_id, participant["id"],
+                         scope="read_only" if read_only else "participant")
     TEAM_DISPATCH_CONTEXT.token = token
     TEAM_DISPATCH_CONTEXT.cwd = cwd
     TEAM_DISPATCH_CONTEXT.participant_id = participant["id"]
-    TEAM_DISPATCH_CONTEXT.read_only = assignment.get("purpose") in ("research", "review")
+    TEAM_DISPATCH_CONTEXT.read_only = read_only
     try:
         attempt = executor.dispatch(run_id, assignment_id, request_id)
     except Exception:
@@ -2619,6 +2694,7 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
             task["_team_token"] = _team_token
             task["_team_id"] = request.get("sessionId")
             task["_team_participant_id"] = _team_participant
+            task["_team_communication"] = agent.get("communication", "poll")
         if _team_role is not _ROLE_UNSET:
             task["_team_role"] = role
             task["_team_role_precomposed"] = precomposed
@@ -3001,6 +3077,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._team_error(error)
         if not owner and (principal is None or principal[0] != run_id):
             return self._json(403, {"error": "forbidden"})
+        scope = principal[2] if principal is not None and len(principal) > 2 else "participant"
+        if not owner and scope == "read_only" and action not in ("inbox", "ack", "messages"):
+            return self._json(403, {
+                "error": "read_only_scope",
+                "message": "A read-only team task may reach only team messages, its inbox, "
+                           "and acknowledgment"})
         if action is None:
             if method != "GET":
                 return self._json(405, {"error": "method_not_allowed"})
@@ -3025,9 +3107,10 @@ class Handler(BaseHTTPRequestHandler):
             token = secrets.token_urlsafe(32)
             with TEAM_CREDENTIALS_LOCK:
                 for key, scope in list(TEAM_CREDENTIALS.items()):
-                    if scope == (run_id, participant_id):
+                    if scope[:2] == (run_id, participant_id):
                         TEAM_CREDENTIALS.pop(key, None)
-                TEAM_CREDENTIALS[hashlib.sha256(token.encode("utf-8")).hexdigest()] = (run_id, participant_id)
+                TEAM_CREDENTIALS[hashlib.sha256(token.encode("utf-8")).hexdigest()] = (
+                    run_id, participant_id, "participant")
             return self._json(201, {"participantId": participant_id, "token": token})
         if action in ("attempts", "inbox", "summary", "questions", "artifacts") and method == "GET":
             view = _team_view(store, run_id, principal, owner)
