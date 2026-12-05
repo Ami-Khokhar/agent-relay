@@ -20,7 +20,7 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
 .who{font-size:11px;color:var(--muted)}.quote{font-size:12px;color:var(--muted);border-left:2px solid var(--line);padding-left:7px;margin:5px 0;max-height:3.6em;overflow:hidden}.body{margin:4px 0;white-space:pre-wrap;overflow-wrap:anywhere}
 .replies .reply{margin:6px 0 0 0;padding-left:8px;border-left:2px solid var(--line);font-size:13px}.actions{display:flex;gap:6px;margin-top:7px}.actions button{font-size:11px;padding:2px 8px}
 .composer{border-top:1px solid var(--line);padding:10px 12px;background:var(--card);position:relative}.composer textarea{width:100%;min-height:64px;resize:vertical;font:inherit;font-size:13px;padding:7px 8px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--fg)}.composer .row{display:flex;align-items:center;gap:8px;margin-top:7px}
-.hint{font-size:11px;color:var(--muted)}.badge-stale{font-size:10px;color:var(--accent2);border:1px solid var(--accent2);border-radius:999px;padding:0 6px}#newversion{background:var(--accent);border-color:var(--accent);color:#fff}
+.hint{font-size:11px;color:var(--muted)}#action-hint{flex:1 1 0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:right}.badge-stale{font-size:10px;color:var(--accent2);border:1px solid var(--accent2);border-radius:999px;padding:0 6px}#newversion{background:var(--accent);border-color:var(--accent);color:#fff}
 .sessions{display:flex;flex-wrap:wrap;gap:6px;padding:8px 12px;border-bottom:1px solid var(--line);align-items:center}.sessions .who{font-size:10px;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);width:100%}.agent{font-size:11px;border:1px solid var(--line);border-radius:999px;padding:1px 8px;color:var(--muted);white-space:nowrap}
 .agent.live{color:var(--ok);border-color:var(--ok)}.agent.origin{font-weight:650}.targets{display:flex;flex-wrap:wrap;gap:5px;margin-top:8px;align-items:center}
 .targets button{font-size:11px;padding:2px 9px;border-radius:999px}.targets button[aria-pressed="true"]{background:var(--accent);border-color:var(--accent);color:#fff}.delivery{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px}
@@ -108,10 +108,14 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
   function commentPath(comment) {
     return comment.version === state.version ? "" : '<span class="badge-stale">v' + comment.version + "</span>";
   }
+  var rendered = "";
   function render() {
     var open = state.comments.filter(function (c) { return c.status !== "resolved"; }).length;
     document.getElementById("count").textContent = open + " open";
     var nodes = visible();
+    var signature = JSON.stringify(nodes) + "|" + state.showResolved + "|v" + state.version;
+    if (signature === rendered) return;
+    rendered = signature;
     if (!nodes.length) {
       list.innerHTML = '<div class="empty">No comments yet. Turn on comment mode and click an element in the artifact.</div>';
       return;
@@ -162,9 +166,13 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
   }
   function loadComments() {
     return api(API_COMMENTS).then(function (data) {
+      var next = JSON.stringify(data.comments || []);
+      var changed = next !== JSON.stringify(state.comments);
       state.comments = data.comments || [];
       render();
-      sendToFrame();
+      // Re-posting the whole set makes the overlay redraw every blob; only do
+      // it when the payload actually changed.
+      if (changed) sendToFrame();
     });
   }
   function loadArtifact(initial) {
@@ -181,13 +189,20 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
       }
       document.getElementById("title").textContent = data.title;
       var select = document.getElementById("version");
-      select.innerHTML = "";
-      data.versions.slice().reverse().forEach(function (version) {
-        var option = document.createElement("option");
-        option.value = String(version.n);
-        option.textContent = "v" + version.n + " · " + when(version.created);
-        select.appendChild(option);
-      });
+      var options = data.versions.slice().reverse();
+      var signature = JSON.stringify(options.map(function (version) { return [version.n, version.created]; }));
+      // Rebuilding the select closes an open dropdown mid-selection, so only
+      // touch it when the version set really changed.
+      if (select.getAttribute("data-signature") !== signature) {
+        select.innerHTML = "";
+        options.forEach(function (version) {
+          var option = document.createElement("option");
+          option.value = String(version.n);
+          option.textContent = "v" + version.n + " · " + when(version.created);
+          select.appendChild(option);
+        });
+        select.setAttribute("data-signature", signature);
+      }
       select.value = String(state.version);
       document.getElementById("version-chip").textContent = "v" + state.version;
       var newer = state.version < data.currentVersion;
@@ -206,6 +221,7 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
     document.getElementById("version").value = String(state.version);
     // A pick taken on the older version must not be filed against this one.
     closeComposer();
+    render();
     setFrame();
   });
   function roleOf(record) {
@@ -355,8 +371,7 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
     ["mode", "version", "version-label", "version-chip"].forEach(function (id) {
       document.getElementById(id).hidden = state.only;
     });
-    composer.hidden = true;
-    state.pick = null;
+    closeComposer();
     setFrame();
   }
   frame.addEventListener("load", function () { sendToFrame(); });
@@ -364,12 +379,14 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
     // Only the artifact frame on the content origin may drive this page.
     if (!contentOrigin || event.origin !== contentOrigin ||
         (frame.contentWindow && event.source !== frame.contentWindow)) return;
-    if (event.source && frame.contentWindow && event.source !== frame.contentWindow) return;
     var data = event.data || {};
     if (data.slug && data.slug !== slug) return;
     if (data.type === "ready") {
       sendToFrame();
     } else if (data.type === "pick") {
+      // A pick carries the version it was taken on; never file it against a
+      // different version the reviewer has since switched to.
+      if (typeof data.version === "number" && data.version !== state.version) return;
       state.mode = false;
       document.getElementById("mode").setAttribute("aria-pressed", "false");
       state.pick = data.anchor || {};
@@ -381,7 +398,10 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
       state.mode = !!data.on;
       document.getElementById("mode").setAttribute("aria-pressed", String(state.mode));
     } else if (data.type === "open") {
-      var node = list.querySelector('[data-id="' + data.id + '"]');
+      var node = null;
+      Array.prototype.forEach.call(list.children, function (item) {
+        if (item.getAttribute("data-id") === String(data.id)) node = item;
+      });
       if (node) node.scrollIntoView({ block: "center", behavior: "smooth" });
     }
   });
@@ -402,13 +422,16 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
   });
   function setActionHint(message) {
     var node = document.getElementById("action-hint");
-    if (node) node.textContent = message || "";
+    if (!node) return;
+    node.textContent = message || "";
+    node.title = message || "";
   }
   function closeComposer() {
     composer.hidden = true;
     state.pick = null;
     state.targets.clear();
     renderTargets();
+    closeMentions();
     input.value = "";
     document.getElementById("pick-quote").textContent = "";
     document.getElementById("send-hint").textContent = "";
@@ -418,6 +441,7 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
     document.getElementById("version-chip").textContent = "v" + state.version;
     // An anchor picked on another version does not describe this one.
     closeComposer();
+    render();
     setFrame();
   });
   document.getElementById("cancel").addEventListener("click", closeComposer);
@@ -459,9 +483,11 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
       state.pick = null;
       state.targets.clear();
       renderTargets();
-      return loadComments();
-    }).catch(function (error) {
-      document.getElementById("send-hint").textContent = "Failed: " + error.message;
+      // The comment is created; a failed refresh must not invite a duplicate
+      // send, so keep that failure out of the composer error path.
+      loadComments().catch(function () {});
+    }, function (error) {
+      hint.textContent = "Failed: " + error.message;
     }).then(function () { button.disabled = false; });
   });
   list.addEventListener("click", function (event) {
@@ -481,7 +507,11 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
       api("/v1/comments/" + encodeURIComponent(id) + "/status", {
         method: "POST",
         body: JSON.stringify({ status: comment.status === "resolved" ? "open" : "resolved", author: "owner" })
-      }).then(function () { setActionHint(""); return loadComments(); }).catch(function (error) {
+      }).then(function () {
+        setActionHint("");
+        // A failed refresh is not a failed write; the poll retries.
+        loadComments().catch(function () {});
+      }, function (error) {
         setActionHint("Could not change the status: " + error.message);
       });
     } else if (button.getAttribute("data-act") === "reply") {
@@ -490,7 +520,10 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
         api("/v1/comments/" + encodeURIComponent(id) + "/reply", {
           method: "POST",
           body: JSON.stringify({ body: text.trim(), author: "owner" })
-        }).then(function () { setActionHint(""); return loadComments(); }).catch(function (error) {
+        }).then(function () {
+          setActionHint("");
+          loadComments().catch(function () {});
+        }, function (error) {
           setActionHint("Could not send the reply: " + error.message);
         });
       }

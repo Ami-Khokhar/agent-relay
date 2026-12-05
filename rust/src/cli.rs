@@ -3,7 +3,7 @@
 use crate::store;
 use serde_json::{json, Map, Value};
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -40,11 +40,18 @@ pub fn guess_model() -> String {
 
 pub fn guess_handle() -> String {
     if let Some(value) = env_first(&["AGENT_ARTIFACTS_AS"]) {
-        return store::norm_handle(&value).unwrap_or_else(|_| "@agent".into());
+        // An explicit identity is authoritative: a bad value must not silently
+        // route this agent's comments to some other handle.
+        return store::norm_handle(&value).unwrap_or_else(|message| fatal(message));
     }
-    let agent = clean(&guess_agent());
+    let agent = {
+        let name = clean(&guess_agent());
+        if name.is_empty() { "agent".to_string() } else { name }
+    };
     let family = guess_model().split('-').next().map(clean).unwrap_or_default();
     let handle = if !family.is_empty() && family != agent { format!("{}-{}", agent, family) } else { agent };
+    // `norm_handle("")` means @owner; an unnamed agent must never publish as
+    // the human owner.
     store::norm_handle(&handle).unwrap_or_else(|_| "@agent".into())
 }
 
@@ -62,6 +69,7 @@ pub fn session_for(slug: &str, handle: &str, new: bool) -> String {
     }
     if new { return format!("s-{}", store::random_hex(4)); }
     let path = store::state_dir().join(slug).join("cli-sessions.json");
+    let _guard = store::guard().unwrap_or_else(|message| fatal(message));
     let mut cache: Map<String, Value> = std::fs::read_to_string(&path).ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .and_then(|value| value.as_object().cloned()).unwrap_or_default();
@@ -70,8 +78,9 @@ pub fn session_for(slug: &str, handle: &str, new: bool) -> String {
     }
     let session = format!("s-{}", store::random_hex(4));
     cache.insert(handle.into(), json!(session));
-    if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
-    let _ = std::fs::write(&path, serde_json::to_string_pretty(&cache).unwrap_or_default());
+    if let Err(error) = store::write_json(&path, &Value::Object(cache)) {
+        eprintln!("artifact: cannot save the session cache {}: {}", path.display(), error);
+    }
     session
 }
 
@@ -100,7 +109,18 @@ fn parse_response(raw: &[u8]) -> ClientResponse {
 
 pub fn request(base: &str, method: &str, path: &str, body: Option<&str>, timeout: Duration) -> std::io::Result<ClientResponse> {
     let address = base.trim_start_matches("http://").trim_end_matches('/');
-    let mut stream = TcpStream::connect(address)?;
+    // The CLI's own timeout must cover connecting too, or an unreachable
+    // non-loopback host hangs on the OS connect timeout. Try every resolved
+    // address, as the Python client does, so localhost may be ::1 or 127.0.0.1.
+    let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, "no address");
+    let mut connected = None;
+    for socket in address.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&socket, timeout) {
+            Ok(stream) => { connected = Some(stream); break; }
+            Err(error) => last = error,
+        }
+    }
+    let mut stream = connected.ok_or(last)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     let payload = body.unwrap_or("");
@@ -126,7 +146,8 @@ fn url_authority(base: &str) -> (String, String) {
     let authority = base.trim_start_matches("http://").trim_end_matches('/').split('/').next().unwrap_or("");
     if let Some(rest) = authority.strip_prefix('[') {
         if let Some((host, tail)) = rest.split_once(']') {
-            return (host.into(), tail.trim_start_matches(':').to_string());
+            let port = tail.trim_start_matches(':');
+            return (host.into(), if port.is_empty() { store::port().to_string() } else { port.to_string() });
         }
     }
     match authority.rsplit_once(':') {
@@ -170,11 +191,12 @@ pub fn ensure_server() {
         if healthy(&base, Duration::from_millis(400)) { return; }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let tail = log.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
     let hint = if tail.contains("Address already in use") {
         format!("\nport {} is taken; set AGENT_ARTIFACTS_PORT or AGENT_ARTIFACTS_URL", port)
     } else { String::new() };
-    fatal(format!("server did not start{}{}", hint, tail));
+    fatal(format!("server did not start{}\n{}", hint, tail));
 }
 
 fn decode(response: &ClientResponse) -> Value {
@@ -191,17 +213,11 @@ fn error_message(response: &ClientResponse) -> String {
 
 pub fn call(method: &str, path: &str, body: Option<&str>, timeout: Duration) -> Value {
     match request(&base_url(), method, path, body, timeout) {
-        Ok(response) if response.status < 400 => decode(&response),
-        Ok(response) => fatal(error_message(&response)),
-        Err(error) => fatal(format!("cannot reach {} ({})", base_url(), error)),
-    }
-}
-
-/// A read that tolerates a missing artifact: the inbox treats 404 as empty.
-pub fn call_allowing_404(path: &str, timeout: Duration) -> Value {
-    match request(&base_url(), "GET", path, None, timeout) {
-        Ok(response) if response.status == 404 => json!({}),
-        Ok(response) if response.status < 400 => decode(&response),
+        Ok(response) if response.status == 0 =>
+            fatal(format!("malformed response from {}", base_url())),
+        Ok(response) if response.status < 400 => serde_json::from_str(&response.body).unwrap_or_else(|_| {
+            fatal(format!("malformed JSON response from {} ({} {})", base_url(), response.status, response.body))
+        }),
         Ok(response) => fatal(error_message(&response)),
         Err(error) => fatal(format!("cannot reach {} ({})", base_url(), error)),
     }
@@ -331,7 +347,7 @@ pub fn fmt_show(value: &Value) -> String {
     }).unwrap_or_default();
     let handles = joins(value.get("handles").and_then(Value::as_array), ", ");
     format!(
-        "{}  ({})  v{}\nreview: {}\nsessions: {}\nversions:\n{}\ncomments: {}",
+        "{}  ({})  v{}\nreview: {}\nhandles: {}\nversions:\n{}\ncomments: {}",
         str_of(value, "title"), str_of(value, "slug"), int_of(value, "currentVersion"),
         str_of(value, "url"), if handles.is_empty() { "none".to_string() } else { handles },
         versions, int_of(value, "totalComments")
@@ -383,6 +399,6 @@ mod tests {
             "url": "http://127.0.0.1:43126/a/q4-review", "handles": [], "totalComments": 3,
             "versions": [{"n": 1, "created": "now", "bytes": 42, "sha256": "abcdef0123456789"}]});
         let text = fmt_show(&detail);
-        assert!(text.contains("sessions: none") && text.contains("abcdef012345") && text.contains("comments: 3"));
+        assert!(text.contains("handles: none") && text.contains("abcdef012345") && text.contains("comments: 3"));
     }
 }
