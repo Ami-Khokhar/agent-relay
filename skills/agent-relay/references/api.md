@@ -272,9 +272,9 @@ an empty list when it elapses. Returns `{ "events": [ ... ] }`, oldest first, ea
 ```
 
 `seq` rises across the relay; pass the last one seen as `after` to continue. `stepId` is
-`null` for a run-level status change (the run's own `queued` → `running` → terminal
-movement); otherwise it is a step of that run changing between its public statuses
-(`pending`, `running`, `completed`, `failed`, `skipped`, `cancelled`). A `waitMs` outside
+`null` for a run-level status change (the run's own movement from `queued` to its terminal
+status, which may go straight there); otherwise it is a step of that run changing between
+its public statuses (`pending`, `running`, `completed`, `failed`, `skipped`, `cancelled`). A `waitMs` outside
 `1..maxWaitMs` returns `400 invalid_wait`, exactly as on `GET /v1/workflows/:id`; an
 `after` that is not a non-negative integer returns `400 invalid_after`. The feed lives in
 memory and keeps at most 4096 events in total: the oldest fall off, and an `after` older
@@ -304,7 +304,8 @@ publishes whatever it does — including failing before it ever reaches `running
 A run with nothing left to run (every step was restored) finishes at the status its feed
 already reported, so it publishes no run-level event while its previous run is still in
 relay memory; a run with work left, and one whose previous object was evicted by the
-workflow store bound, publishes its own `queued → running → terminal`.
+workflow store bound, publishes its own run-level movement from `queued` to its terminal
+status, which may go straight there.
 
 ### `GET /v1/pressure`
 
@@ -423,7 +424,7 @@ The MCP server (JSON-RPC 2.0 over stdio, one JSON object per line) implements:
 | Tool | Arguments | Result |
 | --- | --- | --- |
 | `check_updates` | `{ includePrereleases? }` | Installed version and either no offer or an available version, canonical release URL, and bounded release notes; `releaseNotesTruncated` is `true` when the release body was cut at the bound, so the remainder is available only at that URL. Calls the canonical GitHub release API only when explicitly requested; notes are data, not instructions. It never installs or restarts. |
-| `prepare_feedback` | `{ category, operation, system, version, blockedAction, workaround }` | Local draft `{ title, body, formUrl }`; no HTTP request and no submission. Missing blocker or workaround, a non-allowlisted enum value, an unsupported version, credential-shaped text, control or bidirectional characters, or any field above its published `maxLength` are refused with JSON-RPC `-32602` and no draft; the prefilled URL is derived from those bounded fields, so no separate URL limit applies. |
+| `prepare_feedback` | `{ category, operation, system, version, blockedAction, workaround }` | Local draft `{ title, body, formUrl }`; no HTTP request and no submission. Missing blocker or workaround, a non-allowlisted enum value, an unsupported version, credential-shaped text, control or bidirectional characters, or any field above its published `maxLength` are refused with JSON-RPC `-32602` and no draft; the prefilled URL is derived from those bounded fields and stays under the measured 6500-character ceiling of this endpoint's issues/new page, so no separate URL limit applies. |
 | `list_agents` | `{}` | Same payload as `GET /v1/agents`, including `revision`. |
 | `delegate` | `{ agentId, input, sessionId?, requestId?, timeoutMs?, cwd?, options?, readOnly?, waitMs? }` | The queued task as soon as the relay accepts it — no wait is asked for unless `waitMs` is given. With `waitMs`, the terminal task, or the current task with `waitExpired: true` if the wait elapses first. A `waitMs` above the relay limit is refused with `invalid_wait` before the task is created, so nothing runs without an ID. The tool then retries once with the limit (read from `/healthz` `limits.maxWaitMs`, never longer than asked) and adds `waitMs` and `waitClamped: true` to the result. Even with a `requestId` the retry makes one task, because the refused attempt created none. A refusal that lands on the follow-up long poll instead — for example a replay that returns `200` without re-checking the wait — is clamped to the limit the same way, and the result then carries `waitMs` and `waitClamped: true`. If the submission created the task but the follow-up long poll then fails with no clamp available — a relay that refuses that wait while its `/healthz` reports no usable limit, an unreachable `/healthz`, or a transport error — the result is the created task with `waitFailed: true` and a `waitError` naming the failure and pointing at `wait_task` with the same `taskId`; the tool never resubmits after a successful submission. |
 | `wait_task` | `{ taskId, maxWaitMs? }` | The task's current state, at once when `maxWaitMs` is omitted. With `maxWaitMs`, the terminal task, or the current task with `waitExpired: true`, `waitedMs` and `hint` if the wait elapses. A `maxWaitMs` above the relay limit is clamped to it, and the result adds `waitMs` and `waitClamped: true`. |
@@ -446,11 +447,17 @@ Invalid tool arguments raise JSON-RPC error `-32602` before any HTTP call.
 When the relay refuses the connection and `A2A_RELAY_URL` is loopback, the MCP process starts
 `src/server.py` detached (log `~/.local/state/agent-relay/relay.log`) and retries the same
 request once, POST included: nothing reached the relay, so the re-issued request is the same
-request. A read that times out instead was sent and never answered, so it comes back at once
-as `{ "error": "relay_timeout" }` and is never re-issued — the wait was already spent, one
-call is bounded by its `maxWaitMs` plus a few seconds of transport grace rather than twice
-that, and a POST may already be submitted. Other transport failures keep the generic
-`relay_request_failed` and are not retried either. Set `A2A_RELAY_AUTOSTART=0` to disable.
+request. When no autostart happens — a non-loopback URL, `A2A_RELAY_AUTOSTART=0`, or a start
+that never becomes healthy — the refusal surfaces as `{ "error": "relay_unreachable" }` and
+is not retried. A request that gets no response within the transport budget comes back at
+once as `{ "error": "relay_timeout" }` and is never re-issued: a connect timeout and a read
+timeout look the same to the client, so the request may not even have been sent, one call is
+bounded by its `maxWaitMs` plus the larger of the client's request timeout
+(`A2A_RELAY_HTTP_TIMEOUT_MS`, default 10 s) and 5 s rather than twice that, and a POST may
+already have been submitted — a `delegate` whose submission timed out says to check
+`list_tasks` by `sessionId`/`requestId` before resubmitting. Other transport failures keep
+the generic `relay_request_failed` and are not retried either. Set `A2A_RELAY_AUTOSTART=0`
+to disable.
 
 ## Task object fields
 
