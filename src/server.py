@@ -840,7 +840,8 @@ def adapter_request(task, agent=None):
         "task": {
             "id": task["id"],
             "sessionId": task["sessionId"],
-            "input": _composed_input(agent, task["input"]),
+            "input": _composed_input(agent, task["input"], _task_role(agent, task),
+                                     bool(task.get("_team_role_precomposed"))),
             "timeoutMs": task["timeoutMs"],
         },
     }
@@ -3078,11 +3079,16 @@ class Handler(BaseHTTPRequestHandler):
         if not owner and (principal is None or principal[0] != run_id):
             return self._json(403, {"error": "forbidden"})
         scope = principal[2] if principal is not None and len(principal) > 2 else "participant"
-        if not owner and scope == "read_only" and action not in ("inbox", "ack", "messages"):
+        # The dispatch prompt tells a clipped participant to re-read its assignment through
+        # get_team, which is a plain GET on this route; _team_view already narrows that view to
+        # the participant's own assignments, attempts, events and inbox.
+        if (not owner and scope == "read_only"
+                and action not in ("inbox", "ack", "messages")
+                and not (action is None and method == "GET")):
             return self._json(403, {
                 "error": "read_only_scope",
-                "message": "A read-only team task may reach only team messages, its inbox, "
-                           "and acknowledgment"})
+                "message": "A read-only team task may reach only its own team view, team "
+                           "messages, its inbox, and acknowledgment"})
         if action is None:
             if method != "GET":
                 return self._json(405, {"error": "method_not_allowed"})

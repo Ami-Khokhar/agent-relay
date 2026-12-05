@@ -258,6 +258,23 @@ class RoleRegistryTests(unittest.TestCase):
                          {"id": "reviewer", "instructions": REVIEWER})
         self.assertEqual(server._composed_input(agent, "do the work", role, False), "do the work")
 
+    def test_a_team_task_composes_the_participant_role_and_never_the_default_role(self):
+        agents = self.load(registry(
+            [{"id": "wrapped", "type": "stdio", "command": PYTHON, "args": [],
+              "roles": ["implementer", "reviewer"]}]))
+        agent = agents["wrapped"]
+        self.assertEqual(agent["_role"]["id"], "implementer")
+        reviewer = agent["_roles"][1]
+        self.assertEqual(reviewer["id"], "reviewer")
+        task = {"id": "task-1", "sessionId": "s", "input": "do the work", "timeoutMs": 1000,
+                "_team_role": reviewer, "_team_role_precomposed": False}
+        document = server.adapter_request(task, agent)
+        self.assertEqual(document["task"]["input"],
+                         server._composed_input(agent, "do the work", reviewer, False))
+        self.assertNotIn(IMPLEMENTER, document["task"]["input"])
+        unresolved = dict(task, _team_role=None)
+        self.assertEqual(server.adapter_request(unresolved, agent)["task"]["input"], "do the work")
+
     def test_invalid_role_lists_are_rejected_at_load_and_name_the_agent(self):
         cases = [
             (fake(id="broken", roles="reviewer"), "non-empty array"),
