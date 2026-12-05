@@ -238,6 +238,34 @@ class TeamTests(unittest.TestCase):
     self.assertEqual(store.list_inbox("legacy-run", "worker")[0]["id"], "legacy-event")
     self.assertEqual(run["limits"], {"max_messages": 8, "max_concurrency": 4, "max_elapsed_seconds": 3600})
 
+ def test_reopen_refreshes_the_elapsed_time_window(self):
+    store = TeamStore(self.path())
+    rid = store.create_run("goal", "lead", [{"id": "worker"}], {"max_elapsed_seconds": 10})["id"]
+    created = store.get_run(rid)["created"]
+    store.close_run(rid, "lead", "Delivered")
+    with mock.patch("teams._now", return_value=created + 100):
+        reopened = store.reopen_run(rid, "lead", "exploration")
+    self.assertEqual(reopened["window_started"], created + 100)
+    with mock.patch("teams._now", return_value=created + 105):
+        store.assign(rid, "lead", "worker", "follow up")
+    self.assertEqual(len(store.get_run(rid)["assignments"]), 1)
+
+ def test_schema_upgrade_pins_legacy_dependency_revisions(self):
+    path = self.path()
+    db = sqlite3.connect(path)
+    db.executescript("""
+        CREATE TABLE runs(id TEXT PRIMARY KEY, objective TEXT NOT NULL, lead TEXT NOT NULL, phase TEXT NOT NULL,
+            spec TEXT, approved INTEGER NOT NULL, closed INTEGER NOT NULL, limits TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL);
+        CREATE TABLE assignments(id TEXT PRIMARY KEY, run_id TEXT NOT NULL, participant_id TEXT NOT NULL, text TEXT NOT NULL, dependencies TEXT NOT NULL, updated REAL NOT NULL);
+        INSERT INTO runs VALUES('legacy-run','goal','lead','build',NULL,1,0,'{}',1,1);
+        INSERT INTO assignments VALUES('dep','legacy-run','worker','prepare','[]',1);
+        INSERT INTO assignments VALUES('use','legacy-run','worker','consume','["dep"]',2);
+    """)
+    db.commit()
+    db.close()
+    assignments = {a["id"]: a for a in TeamStore(path).get_run("legacy-run")["assignments"]}
+    self.assertEqual(assignments["use"]["dependency_revisions"], {"dep": 1})
+
  def test_omitted_limits_receive_bounded_defaults(self):
     store = TeamStore(self.path())
     rid = store.create_run("goal", "lead", [{"id": "worker"}])["id"]

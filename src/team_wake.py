@@ -1,10 +1,19 @@
 """Bounded automatic wakes for workers with previously dispatched assignments."""
 import hashlib
+import logging
 import time
 
+from team_execution import ACTIVE
+from teams import MESSAGE_KINDS
 
-DISCUSSION_KINDS = {"message", "question", "proposal", "challenge", "request", "advice"}
-ACTIVE = {"preparing", "queued", "running", "submission_unknown"}
+DISCUSSION_KINDS = set(MESSAGE_KINDS)
+# A refusal that repeats until the run or assignment changes must not read as an
+# unexpected failure, and it must not stop later recipients from being woken.
+EXPECTED_REJECTIONS = frozenset({
+    "assignment_active", "phase_gate", "spec_not_approved", "concurrency_limit",
+    "agent_not_configured", "run_closed", "time_limit", "dependency_not_ready",
+    "worktree_provenance_missing", "source_repo_not_allowed",
+})
 
 
 class TeamWake:
@@ -22,10 +31,11 @@ class TeamWake:
     def wake(self, run_id, participant_id=None):
         run = self.store.get_run(run_id)
         if run["closed"]:
-            return [{"status": "skipped", "reason": "run_closed"}]
+            return [self._skipped("run_closed")]
         maximum = run.get("limits", {}).get("max_elapsed_seconds")
-        if maximum is not None and time.time() - run["created"] >= maximum:
-            return [{"status": "skipped", "reason": "time_limit"}]
+        started = run.get("window_started") or run["created"]
+        if maximum is not None and time.time() - started >= maximum:
+            return [self._skipped("time_limit")]
         assignments = {a["participant_id"]: a for a in run.get("assignments", [])}
         participants = {p["id"] for p in run.get("participants", []) if p["role"] != "lead"}
         if participant_id is not None:
@@ -60,13 +70,22 @@ class TeamWake:
                     attempt = self.dispatch(run_id, assignment["id"], request_id, provenance)
                 except Exception as exc:
                     code = getattr(exc, "code", "dispatch_failed")
-                    status = "skipped" if code == "assignment_active" else "failed"
-                    results.append(self._result(event, assignment, status, code, None))
-                    return results
+                    if code in EXPECTED_REJECTIONS:
+                        results.append(self._result(event, assignment, "skipped", code, None))
+                    else:
+                        logging.exception("unexpected team wake failure run=%s assignment=%s",
+                                          run_id, assignment["id"])
+                        results.append(self._result(event, assignment, "failed", code, None))
+                    break
                 results.append(self._result(event, assignment, "dispatched", None, attempt))
                 # A single inbound message can create at most one new attempt per call.
                 return results
         return results
+
+    @staticmethod
+    def _skipped(reason):
+        return {"event_id": None, "assignment_id": None, "status": "skipped",
+                "reason": reason, "attempt": None}
 
     @staticmethod
     def _request_id(run_id, assignment_id, revision, event_id):

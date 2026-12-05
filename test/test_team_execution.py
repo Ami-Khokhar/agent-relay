@@ -5,6 +5,7 @@ import hashlib
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
 
@@ -210,6 +211,46 @@ class TeamExecutionTests(unittest.TestCase):
             self.executor.dispatch(self.run_id, implementation, "implementation-1")
         self.assertEqual(err.exception.code, "phase_gate")
 
+
+    def test_refusal_with_a_success_status_is_not_reported_as_accepted(self):
+        self.executor.create_task = lambda request: (202, {"error": "not_created"})
+        with self.assertRaises(TeamExecutionError) as err:
+            self.executor.dispatch(self.run_id, self.first, "request-refused")
+        self.assertEqual((err.exception.status, err.exception.code), (502, "not_created"))
+        self.assertEqual(self.store.list_attempts(self.run_id)[0]["status"], "failed")
+        self.executor.create_task = lambda request: (503, {"error": "busy"})
+        with self.assertRaises(TeamExecutionError) as err:
+            self.executor.dispatch(self.run_id, self.first, "request-busy")
+        self.assertEqual(err.exception.status, 503)
+
+    def test_clipped_event_body_requests_full_context(self):
+        self.store.post_message(self.run_id, "lead", "worker", "x" * 6000, assignment_id=self.first)
+        self.executor.dispatch(self.run_id, self.first, "clip-1")
+        prompt = self.boundary.requests[-1]["input"]
+        self.assertIn("[truncated]", prompt)
+        self.assertIn("retrieve the complete agreed", prompt)
+
+    def test_prompt_stays_under_the_command_input_cap(self):
+        for index in range(40):
+            self.store.post_message(self.run_id, "lead", "worker", f"Message {index}: " + "m" * 3000,
+                                    assignment_id=self.first)
+        prior = self.executor.dispatch(self.run_id, self.first, "history")
+        self.boundary.tasks[prior["task_id"]].update(status="completed", output="r" * 12000)
+        self.executor.refresh(self.run_id, prior["id"])
+        with mock.patch.dict(os.environ, {"AGENT_RELAY_MAX_COMMAND_INPUT_BYTES": "8192"}):
+            self.executor.dispatch(self.run_id, self.first, "bounded")
+        prompt = self.boundary.requests[-1]["input"]
+        self.assertLessEqual(len(prompt.encode("utf-8")), 8192)
+        self.assertIn("older events omitted:", prompt)
+        self.assertIn("retrieve the complete agreed", prompt)
+
+    def test_reopened_run_dispatches_inside_the_refreshed_window(self):
+        self.store.close_run(self.run_id, "lead", "Delivered")
+        with mock.patch("teams._now", return_value=self.created + 100):
+            self.store.reopen_run(self.run_id, "lead", "build")
+        self.clock[0] = self.created + 105
+        result = self.executor.dispatch(self.run_id, self.first, "reopen-1")
+        self.assertEqual(result["status"], "queued")
 
     def test_addressed_follow_up_is_not_blocked_by_a_later_run_phase(self):
         first = self.executor.dispatch(self.run_id, self.first, "request-1")

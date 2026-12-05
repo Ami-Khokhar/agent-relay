@@ -182,6 +182,23 @@ class TeamAPI(unittest.TestCase):
         self.assertEqual(len(owner_view["team"]["attempts"]), 1)
 
 
+    def test_refused_dispatch_is_rejected_before_provisioning_a_worktree(self):
+        _, created = self.call("POST", "/v1/teams", body={
+            "objective": "edit", "participants": [{"id": "worker", "agentId": "worker-config"}]})
+        run_id = created["team"]["id"]
+        _, assigned = self.call("POST", f"/v1/teams/{run_id}/assignments", body={
+            "participantId": "worker", "assignment": "implement"})
+        assignment_id = assigned["team"]["assignments"][0]["id"]
+        self.call("POST", f"/v1/teams/{run_id}/close", body={})
+        provenance = {"source_repo": os.path.abspath(self.tmp.name),
+                      "base_commit": "a" * 40, "after_seq": 0}
+        with mock.patch.object(server, "provision_edit_worktree") as provision:
+            with self.assertRaises(server.TeamExecutionError) as err:
+                server._team_dispatch_callback(server.TEAM_STORE, run_id, assignment_id,
+                                               "request-1", provenance)
+        self.assertEqual(err.exception.code, "run_closed")
+        provision.assert_not_called()
+
     def test_board_static_allowlist_is_same_origin_read_only_and_not_cached(self):
         status, page = self.call("GET", "/board/")
         self.assertEqual(status, 200)

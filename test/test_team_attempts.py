@@ -106,6 +106,21 @@ class AttemptTests(unittest.TestCase):
         self.store.record_attempt_result(self.run_id, dep_attempt["id"], "completed", {"artifact": "input"})
         self.assertEqual(self.prepare("ready", revision=2)["status"], "preparing")
 
+    def test_non_json_serializable_result_is_a_client_error(self):
+        attempt = self.prepare()
+        with self.assertRaises(TeamError) as err:
+            self.store.record_attempt_result(self.run_id, attempt["id"], "completed", {"bytes": b"x"})
+        self.assertEqual((err.exception.status, err.exception.code), (400, "invalid_result"))
+        self.assertEqual(self.store.list_attempts(self.run_id)[0]["status"], "preparing")
+
+    def test_leaving_submission_unknown_clears_the_stale_result(self):
+        attempt = self.prepare()
+        self.store.record_attempt_result(self.run_id, attempt["id"], "submission_unknown", {"error": "lost"})
+        queued = self.store.record_attempt_submission(self.run_id, attempt["id"], "task-1", "queued")
+        self.assertEqual(queued["status"], "queued")
+        self.assertIsNone(queued["result"])
+        self.assertIsNone(self.store.list_attempts(self.run_id)[0]["result"])
+
     def test_submission_status_and_ids_are_validated(self):
         attempt = self.prepare()
         for method in (

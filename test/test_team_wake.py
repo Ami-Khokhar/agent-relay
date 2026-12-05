@@ -7,7 +7,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
-from team_execution import TeamExecutor
+from team_execution import TeamExecutionError, TeamExecutor
 from team_wake import TeamWake
 from teams import TeamError, TeamStore
 
@@ -127,12 +127,55 @@ class TeamWakeTests(unittest.TestCase):
         self.assertEqual(len(successes), 1)
         self.assertEqual(errors, ["assignment_active"])
 
+    def test_expected_rejection_does_not_starve_later_participants(self):
+        run = self.store.create_run("goal", "lead", [
+            {"id": "a", "agentId": "configured-a"}, {"id": "b", "agentId": "configured-b"}],
+            {"max_concurrency": 2})["id"]
+        self.store.set_phase(run, "lead", "specification", "criteria", approved=True)
+        self.store.set_phase(run, "lead", "build")
+        assignments = {p: self.store.assign(run, "lead", p, "work") for p in ("a", "b")}
+        executor = self.executor()
+        for participant in ("a", "b"):
+            attempt = executor.dispatch(run, assignments[participant], "initial-" + participant)
+            self.store.record_attempt_result(run, attempt["id"], "completed", {})
+        after_seq = max(event["seq"] for event in self.store.get_run(run)["events"])
+        for participant in ("a", "b"):
+            self.store.record_dispatch_provenance(run, assignments[participant], 1, after_seq=after_seq)
+        for participant in ("a", "b"):
+            self.store.post_message(run, "lead", participant, "follow-up", kind="question")
+
+        def dispatch(run_id, assignment_id, request_id, provenance):
+            if assignment_id == assignments["a"]:
+                raise TeamExecutionError(409, "phase_gate", "blocked")
+            return executor.dispatch(run_id, assignment_id, request_id)
+
+        results = TeamWake(self.store, dispatch).wake(run)
+        self.assertEqual([(item["assignment_id"], item["status"], item["reason"]) for item in results],
+                         [(assignments["a"], "skipped", "phase_gate"),
+                          (assignments["b"], "dispatched", None)])
+        self.assertEqual(len(self.children), 3)
+
+    def test_unexpected_wake_exception_is_logged_and_reported_failed(self):
+        self.record_prior_dispatch()
+        self.message()
+
+        def broken(*_args):
+            raise RuntimeError("bug")
+
+        with self.assertLogs(level="ERROR") as logs:
+            results = TeamWake(self.store, broken).wake(self.run_id, "worker")
+        self.assertEqual(results[0]["status"], "failed")
+        self.assertEqual(results[0]["reason"], "dispatch_failed")
+        self.assertIn("unexpected team wake failure", "\n".join(logs.output))
+
     def test_closed_or_expired_runs_do_not_wake(self):
         self.record_prior_dispatch()
         self.message()
         wake = TeamWake(self.store, lambda *args: self.fail("closed run dispatched"))
         self.store.close_run(self.run_id, "lead")
-        self.assertEqual(wake.wake(self.run_id)[0]["reason"], "run_closed")
+        result = wake.wake(self.run_id)[0]
+        self.assertEqual(result["reason"], "run_closed")
+        self.assertEqual(set(result), {"event_id", "assignment_id", "status", "reason", "attempt"})
 
     def test_elapsed_run_limit_stops_wake(self):
         self.record_prior_dispatch()
