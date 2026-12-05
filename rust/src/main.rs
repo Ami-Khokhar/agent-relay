@@ -390,6 +390,8 @@ mod tests {
         assert_eq!(command_index(&argv(&["--as", "@codex", "list"])), (Some(2), false));
         assert_eq!(command_index(&argv(&["--session", "s-1", "inbox", "demo"])), (Some(2), false));
         assert_eq!(command_index(&argv(&["--json", "--since", "4", "comments", "demo"])), (Some(3), true));
+        assert_eq!(command_index(&argv(&["--json", "--since"])), (None, true));
+        assert_eq!(command_index(&argv(&["--since"])), (None, false));
         for command in ["publish", "attach", "detach", "list", "map", "show", "sessions",
                         "inbox", "wait", "comments", "reply", "status", "release", "open", "rm"] {
             assert!(usage().contains(command));
