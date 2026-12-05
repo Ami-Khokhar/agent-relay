@@ -35,6 +35,8 @@ PYTHON="${AGENT_RELAY_PYTHON:-$(command -v python3 || true)}"
 PORT="${A2A_RELAY_PORT:-${AGENT_RELAY_PORT:-43124}}"
 LABEL="com.agent-relay"
 LOG_DIR="$HOME/.local/state/agent-relay"
+BIN_DIR="$HOME/.local/bin"
+COMMAND="$BIN_DIR/agent-relay"
 
 WITH_UPDATE_TIMER=1
 UNINSTALL=0
@@ -46,6 +48,31 @@ for arg in "$@"; do
     *) echo "warning: unknown argument: $arg" >&2 ;;
   esac
 done
+
+# Install and uninstall apply one ownership rule: a file this installer did
+# not write is never replaced or removed. Refuse before touching the service,
+# so a foreign agent-relay program is neither destroyed nor reported installed.
+if [ "$UNINSTALL" = "0" ]; then
+  if [ -L "$COMMAND" ]; then
+    echo "error: $COMMAND is a symlink, not the installer's wrapper; refusing to replace it" >&2
+    exit 1
+  elif [ -e "$COMMAND" ]; then
+    FIRST_LINE="$(sed -n '1p' "$COMMAND" 2>/dev/null || true)"
+    SECOND_LINE="$(sed -n '2p' "$COMMAND" 2>/dev/null || true)"
+    case "$SECOND_LINE" in
+      "# installed by agent-relay scripts/install-service.sh"|exec\ *src/cli.py*)
+        if [ "$FIRST_LINE" != "#!/bin/sh" ]; then
+          echo "error: $COMMAND exists and was not written by this installer; refusing to replace it" >&2
+          exit 1
+        fi
+        ;;
+      *)
+        echo "error: $COMMAND exists and was not written by this installer; refusing to replace it" >&2
+        exit 1
+        ;;
+    esac
+  fi
+fi
 
 if [ "$UNINSTALL" = "1" ]; then
   # Remove only the wrapper this installer writes. A file the user or another
@@ -230,8 +257,11 @@ if [ -f "$TARGET_DIR/src/cli.py" ]; then
   chmod +x "$BIN_DIR/agent-relay"
   echo "command installed: $BIN_DIR/agent-relay (run 'agent-relay info' for the"
   echo "relay URL, artifact page, token path and checkout in use)"
-  case ":$PATH:" in
-    *":$BIN_DIR:"*) ;;
+  # PATH is optional in the installer's environment: read it with a default
+  # under `set -u`, and keep the directory literal so glob characters in HOME
+  # cannot change the match.
+  case ":${PATH:-}:" in
+    *":${BIN_DIR}:"*) ;;
     *)
       echo "warning: $BIN_DIR is not on your PATH; add it with:"
       printf '  export PATH="%s:$PATH"\n' "$BIN_DIR"
