@@ -168,6 +168,24 @@ class TeamWakeTests(unittest.TestCase):
         self.assertEqual(results[0]["reason"], "dispatch_failed")
         self.assertIn("unexpected team wake failure", "\n".join(logs.output))
 
+    def test_none_communication_rejection_is_skipped_not_reported_failed(self):
+        self.record_prior_dispatch()
+        self.message()
+
+        def create_task(_body):
+            self.fail("a participant that declares communication none must not be dispatched")
+
+        executor = TeamExecutor(self.store, create_task, lambda task_id: None,
+                                communication_for=lambda agent_id: "none")
+        def dispatch(run_id, assignment_id, request_id, provenance):
+            return executor.dispatch(run_id, assignment_id, request_id)
+
+        with mock.patch("team_wake.logging.exception") as unexpected:
+            results = TeamWake(self.store, dispatch).wake(self.run_id, "worker")
+        unexpected.assert_not_called()
+        self.assertEqual([(item["status"], item["reason"]) for item in results],
+                         [("skipped", "communication_none")])
+
     def test_closed_or_expired_runs_do_not_wake(self):
         self.record_prior_dispatch()
         self.message()

@@ -12,7 +12,7 @@ DISCUSSION_KINDS = set(MESSAGE_KINDS)
 EXPECTED_REJECTIONS = frozenset({
     "assignment_active", "phase_gate", "spec_not_approved", "concurrency_limit",
     "agent_not_configured", "run_closed", "time_limit", "dependency_not_ready",
-    "worktree_provenance_missing", "source_repo_not_allowed",
+    "worktree_provenance_missing", "source_repo_not_allowed", "communication_none",
 })
 
 

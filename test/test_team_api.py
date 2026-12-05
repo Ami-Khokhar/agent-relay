@@ -207,17 +207,12 @@ class TeamAPI(unittest.TestCase):
         _, assigned = self.call("POST", f"/v1/teams/{run_id}/assignments", body={
             "participantId": "worker", "assignment": "implement"})
         assignment_id = assigned["team"]["assignments"][0]["id"]
-        status, refused = self.call("POST", f"/v1/teams/{run_id}/dispatch", body={
-            "assignmentId": assignment_id, "requestId": "request-none"})
+        with mock.patch.object(server, "provision_edit_worktree") as provision:
+            status, refused = self.call("POST", f"/v1/teams/{run_id}/dispatch", body={
+                "assignmentId": assignment_id, "requestId": "request-none",
+                "sourceRepo": os.path.abspath(self.tmp.name), "baseCommit": "a" * 40})
         self.assertEqual((status, refused["error"]), (409, "communication_none"))
         self.assertIn("worker-config", refused["message"])
-        with mock.patch.object(server, "provision_edit_worktree") as provision:
-            with self.assertRaises(server.TeamExecutionError) as err:
-                server._team_dispatch_callback(server.TEAM_STORE, run_id, assignment_id,
-                                               "request-none")
-        self.assertEqual((err.exception.status, err.exception.code), (409, "communication_none"))
-        self.assertIn("worker", err.exception.message)
-        self.assertIn("worker-config", err.exception.message)
         provision.assert_not_called()
         self.assertEqual(server.TEAM_STORE.list_attempts(run_id), [])
 

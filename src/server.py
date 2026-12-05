@@ -2970,16 +2970,6 @@ class Handler(BaseHTTPRequestHandler):
                 if assignment is None:
                     return self._json(404, {"error": "assignment_not_found"})
                 editing = assignment.get("purpose") in EDITING_PURPOSES
-                participant = next((item for item in run["participants"]
-                                    if item["id"] == assignment["participant_id"]), None)
-                agent_id = participant.get("agentId") if participant else None
-                if editing and agent_id and _communication_for(agent_id) == "none":
-                    return self._json(409, {
-                        "error": "communication_none",
-                        "message": f"Participant {assignment['participant_id']} (agent {agent_id}) "
-                                   f"declares communication none and may not take "
-                                   f"{assignment['purpose']} work; assign research or review, "
-                                   "which is recorded as a downgrade"})
                 if editing and (body.get("sourceRepo") is None or body.get("baseCommit") is None):
                     return self._json(400, {"error": "worktree_required",
                                             "message": "Editing assignments require sourceRepo and baseCommit"})
