@@ -33,6 +33,25 @@ HANDLE_OK = re.compile(r"@[a-z0-9](?:[a-z0-9._-]{0,38}[a-z0-9])?")
 # ---------------------------------------------------------------- environment
 
 
+LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
+
+
+def default_port() -> int:
+    """The configured API port, validated once with a message that names it."""
+    raw = os.environ.get("AGENT_ARTIFACTS_PORT")
+    if not raw:
+        return 43126
+    try:
+        port = int(raw)
+    except ValueError:
+        raise SystemExit(f"artifact: AGENT_ARTIFACTS_PORT={raw!r} is not a port; "
+                         "set a number like 43126") from None
+    if not 1 <= port <= 65535:
+        raise SystemExit(f"artifact: AGENT_ARTIFACTS_PORT={raw!r} is out of range; "
+                         "set a number between 1 and 65535")
+    return port
+
+
 def base_url() -> str:
     """The effective API URL: fill in the default port and reject a bad one."""
     raw = os.environ.get("AGENT_ARTIFACTS_URL")
@@ -44,7 +63,11 @@ def base_url() -> str:
             raise SystemExit("artifact: AGENT_ARTIFACTS_URL has an invalid port") from None
         host = parsed.hostname or "127.0.0.1"
         if port is None:
-            port = int(os.environ.get("AGENT_ARTIFACTS_PORT") or 43126)
+            # A non-loopback https URL keeps its scheme default; only the local
+            # service (or plain http) needs the agent-artifacts port filled in.
+            if host not in LOOPBACK_HOSTS and (parsed.scheme or "http") != "http":
+                return raw.rstrip("/")
+            port = default_port()
         netloc = f"[{host}]" if ":" in host else host
         return f"{parsed.scheme or 'http'}://{netloc}:{port}{parsed.path}".rstrip("/")
     host = os.environ.get("AGENT_ARTIFACTS_HOST") or "127.0.0.1"
@@ -52,8 +75,7 @@ def base_url() -> str:
         host = "127.0.0.1"
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
-    port = os.environ.get("AGENT_ARTIFACTS_PORT") or "43126"
-    return f"http://{host}:{port}"
+    return f"http://{host}:{default_port()}"
 
 
 def state_root() -> Path:
@@ -210,7 +232,11 @@ def session_for(slug: str, handle: str, new: bool = False) -> str:
     for itself. Naming another agent with ``--as`` must never borrow it.
     """
     if new:
-        return "s-" + secrets.token_hex(4)
+        # Remember the fresh session so a later wait/detach follows it instead
+        # of the stale origin record.
+        session = "s-" + secrets.token_hex(4)
+        _remember_session(slug, handle, session)
+        return session
     env_session = guess_session()
     if env_session and handle == guess_handle():
         return env_session
@@ -218,6 +244,11 @@ def session_for(slug: str, handle: str, new: bool = False) -> str:
     if remembered:
         return remembered
     session = "s-" + secrets.token_hex(4)
+    _remember_session(slug, handle, session)
+    return session
+
+
+def _remember_session(slug: str, handle: str, session: str) -> None:
     cache = state_root() / slug / "cli-sessions.json"
     try:
         with open(cache, "r", encoding="utf-8") as handle_file:
@@ -233,7 +264,6 @@ def session_for(slug: str, handle: str, new: bool = False) -> str:
             json.dump(data, handle_file, indent=2)
     except OSError:
         pass
-    return session
 
 
 def fmt_sessions(sessions, origin=None):
@@ -372,13 +402,15 @@ def cmd_detach(args):
     artifact = call("GET", f"/v1/artifacts/{quote(args.slug)}/sessions")
     sessions = artifact.get("sessions") or []
     handle = normalize_handle(args.as_) if args.as_ else guess_handle()
+    origin_id = (artifact.get("origin") or {}).get("session")
     session = args.session
     if not session:
         remembered = remembered_session(args.slug, handle)
-        if any(record["id"] == remembered for record in sessions):
+        # A remembered origin record is the publisher's; detaching it by a
+        # plain `detach` would remove the wrong session.
+        if remembered and remembered != origin_id and any(record["id"] == remembered for record in sessions):
             session = remembered
     if not session:
-        origin_id = (artifact.get("origin") or {}).get("session")
         candidates = [record for record in sessions if record["handle"] == handle]
         # A plain attach owns a non-origin record; detaching the origin by
         # accident would detach the publisher. Prefer non-origin, then live.

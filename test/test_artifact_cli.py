@@ -5,6 +5,7 @@ and the handle grammar from #412/#420.
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
@@ -51,10 +52,16 @@ class ArtifactCliTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"AGENT_ARTIFACTS_URL": "http://127.0.0.1:abc"}):
             with self.assertRaises(SystemExit):
                 artifact_cli.base_url()
+        with mock.patch.dict(os.environ, {"AGENT_ARTIFACTS_URL": "https://artifacts.example.com"}):
+            self.assertEqual(artifact_cli.base_url(), "https://artifacts.example.com")
+        with mock.patch.dict(os.environ, {"AGENT_ARTIFACTS_URL": "",
+                                          "AGENT_ARTIFACTS_PORT": "abc"}):
+            with self.assertRaises(SystemExit):
+                artifact_cli.base_url()
 
     def test_open_failure_is_written_to_stderr_with_json_output(self):
         args = SimpleNamespace(slug="demo", raw=False, json=True)
-        out, err = __import__("io").StringIO(), __import__("io").StringIO()
+        out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(artifact_cli, "ensure_server"), \
                 mock.patch.object(artifact_cli, "call",
                                   return_value={"url": "http://127.0.0.1/a/demo"}), \
@@ -101,6 +108,17 @@ class ArtifactCliTests(unittest.TestCase):
         attached = json.loads(self.service.cli(
             "attach", slug, "--as", "@codex", "--json"))
         self.assertEqual(attached["session"]["role"], "attached")
+        detached = json.loads(self.service.cli("detach", slug, "--as", "@codex", "--json"))
+        self.assertEqual([item["id"] for item in detached["detached"]],
+                         [attached["session"]["id"]])
+        self.assertEqual([item["id"] for item in detached["sessions"]],
+                         [artifact["session"]], "the publishing session survives")
+
+    def test_attach_new_is_remembered_for_a_later_detach(self):
+        artifact = self.publish(**{"as": "@codex"})
+        slug = artifact["slug"]
+        attached = json.loads(self.service.cli("attach", slug, "--as", "@codex", "--new", "--json"))
+        self.assertNotEqual(attached["session"]["id"], artifact["session"])
         detached = json.loads(self.service.cli("detach", slug, "--as", "@codex", "--json"))
         self.assertEqual([item["id"] for item in detached["detached"]],
                          [attached["session"]["id"]])
