@@ -604,7 +604,10 @@ class ReleaseDiscoveryTests(unittest.TestCase):
             directory.mkdir(mode=0o700)
             decoy = Path(temp) / "elsewhere"
             decoy.write_text("untouched")
-            (directory / "release-notices.lock").symlink_to(decoy)
+            try:
+                (directory / "release-notices.lock").symlink_to(decoy)
+            except OSError as exc:
+                self.skipTest("this host cannot create a symlink: %s" % exc)
             offer = {"version": "0.4.0", "url": discovery.RELEASE_URL + "0.4.0",
                      "notes": "notes", "checkedAt": time.time()}
             with self.assertRaisesRegex(discovery.DiscoveryError, "lock"):

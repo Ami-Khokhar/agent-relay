@@ -10,6 +10,7 @@ until an immutable 40-hex-character commit is reached.
 
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -18,7 +19,7 @@ import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, Request
 
 import release_discovery
 
@@ -83,8 +84,21 @@ def no_duplicate_keys(pairs):
 
 
 def strict_json(raw, description):
+    # Python's json accepts Infinity, -Infinity and NaN, which are not JSON
+    # numbers. A damaged receipt could otherwise carry an infinite createdAt
+    # and always win a max() over its siblings, so every parse refuses them.
+    def reject_constant(token):
+        raise UpdateError("%s contains the non-JSON number %s" % (description, token))
+
+    def finite_float(token):
+        value = float(token)
+        if not math.isfinite(value):
+            raise UpdateError("%s contains the non-finite number %s" % (description, token))
+        return value
+
     try:
-        data = json.loads(raw.decode("utf-8"), object_pairs_hook=no_duplicate_keys)
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=no_duplicate_keys,
+                          parse_constant=reject_constant, parse_float=finite_float)
     except (UnicodeDecodeError, ValueError) as exc:
         raise UpdateError("%s is not valid JSON" % description) from exc
     if not isinstance(data, dict):
@@ -390,7 +404,8 @@ class _StdTerminal:
         # platform guard here: the contract really is an interactive stdin
         # *and* stdout, and a POSIX-only term would treat a real Windows
         # console as non-interactive and always refuse approval.
-        return sys.stdin.isatty() and sys.stdout.isatty()
+        return bool(sys.stdin and sys.stdout
+                    and sys.stdin.isatty() and sys.stdout.isatty())
 
     def prompt(self, message):
         print(message, end="", flush=True)
