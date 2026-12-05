@@ -2523,10 +2523,12 @@ def _team_view(store, run_id, principal, owner):
         view["events"] = [event for event in view["events"]
                            if event.get("actor") in (participant_id, "lead")
                            or event.get("recipient") == participant_id]
-        # An attempt carries the full prompt and result of one worker, so a
-        # participant sees only the attempts for its own assignments.
+        # An assignment carries the task text for one worker and an attempt carries
+        # its prompt and result, so a participant sees only its own.
         mine = {assignment["id"] for assignment in view["assignments"]
                 if assignment.get("participant_id") == participant_id}
+        view["assignments"] = [assignment for assignment in view["assignments"]
+                               if assignment["id"] in mine]
         view["attempts"] = [attempt for attempt in view.get("attempts", [])
                             if attempt.get("assignment_id") in mine]
         # Dispatch provenance carries host paths for every assignment; only the
