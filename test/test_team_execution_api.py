@@ -10,6 +10,7 @@ import time
 import textwrap
 import unittest
 from http.server import ThreadingHTTPServer
+from unittest import mock
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -223,6 +224,39 @@ class TeamExecutionAPI(unittest.TestCase):
         self.assertEqual(task["status"], "completed", task)
         self.assertIsNone(json.loads(task["output"])["config"])
         self.assertEqual(list((server.STATE_DIR / "mcp").glob("*.json")), [])
+
+    def test_editing_dispatch_replay_returns_the_attempt_after_capability_turns_none(self):
+        script = ("import json, sys\n"
+                  "sys.stdin.read()\n"
+                  "print(json.dumps({'protocolVersion': 'relay.adapter/v1', 'status': 'completed',"
+                  " 'output': 'ok'}))\n")
+        server.AGENTS = {"worker": {
+            "id": "worker", "type": "stdio", "command": sys.executable,
+            "args": ["-c", script], "cwd": self.tmp.name,
+            "allowedRoots": [self.tmp.name], "inheritEnv": False,
+            "timeoutMs": 10000, "communication": "poll"}}
+        _, created = self.call("POST", "/v1/teams", body={
+            "objective": "edit", "participants": [{"id": "worker", "agentId": "worker"}]})
+        run_id = created["team"]["id"]
+        self.assertEqual(self.call("POST", f"/v1/teams/{run_id}/phase", body={
+            "phase": "specification", "spec": "acceptance", "approved": True})[0], 200)
+        self.assertEqual(self.call("POST", f"/v1/teams/{run_id}/phase", body={
+            "phase": "build"})[0], 200)
+        _, assigned = self.call("POST", f"/v1/teams/{run_id}/assignments", body={
+            "participantId": "worker", "assignment": "implement"})
+        assignment_id = assigned["team"]["assignments"][0]["id"]
+        body = {"assignmentId": assignment_id, "requestId": "replay-edit",
+                "sourceRepo": self.tmp.name, "baseCommit": "a" * 40}
+        with mock.patch.object(server, "provision_edit_worktree",
+                               return_value={"cwd": self.tmp.name, "branch": "relay/test"}) as provision:
+            status, first = self.call("POST", f"/v1/teams/{run_id}/dispatch", body=body)
+            self.assertEqual(status, 202, first)
+            attempt_id = first["attempt"]["id"]
+            server.AGENTS["worker"]["communication"] = "none"
+            status, replay = self.call("POST", f"/v1/teams/{run_id}/dispatch", body=body)
+        self.assertIn(status, (200, 202), replay)
+        self.assertEqual(replay["attempt"]["id"], attempt_id)
+        self.assertEqual(provision.call_count, 1)
 
     def test_owner_summary_question_artifact_and_history_routes(self):
         code, created = self.call("POST", "/v1/teams", body={"objective": "x", "participants": []})

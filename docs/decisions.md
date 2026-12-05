@@ -1,5 +1,9 @@
 # Decisions
 
+## Communication capability is declared, recorded, and refused rather than silently degraded
+
+Each registry agent declares `communication` as `push`, `poll`, or `none`, defaulting to `poll`; `GET /v1/agents` and MCP `list_agents` report the effective value, and role instructions never appear in that listing. A `none` participant may not take `implementation` or `prototype` assignments: dispatch refuses with HTTP `409 communication_none` before an attempt or task exists. `research` and `review` may run on it only as a recorded downgrade, with the attempt carrying `communication: none` and `degraded: true`; an attempt whose registry role cannot be resolved carries `roleUnresolved: true`. The same effective values are persisted on attempts, and an idempotent replay of the same request ID returns the recorded attempt even if the agent's capability changed since the first dispatch. Consequence: the owner can see a mailbox participant before assigning it editing work, and an old attempt is never rewritten or replayed under a new capability.
+
 ## A worker's MCP channel is a per-task file, and a read-only team token reaches only the message surface
 
 A worker harness should be able to use the relay's MCP tools with only the environment the relay injects. The relay therefore writes a private `0600` client config under its state directory for each spawned team task whose participant can communicate, keyed by task id, containing the participant token, relay URL, team id, and participant id, and injects its path as `AGENT_RELAY_MCP_CONFIG`. It never writes the owner token, never logs the file or its contents, removes it after the worker exits and on eviction, and writes no file for a `communication: none` participant. Claude Code loads the file with `--mcp-config`; Codex and pi expose no verified file flag, so their documented registration uses `codex mcp add` and `pi mcp add` with the same values.

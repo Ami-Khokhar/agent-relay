@@ -353,6 +353,14 @@ class RoleRegistryTests(unittest.TestCase):
         self.assertTrue(implementer_args[model_index].strip(),
                         "Give README.md --model a non-empty value.")
 
+    def test_shipped_example_keeps_general_workers_on_poll_and_shows_none(self):
+        agents = server.load_registry(EXAMPLE_REGISTRY)
+        for agent_id in ("claude", "codex", "pi", "opencode", "wrapped", "hosted"):
+            self.assertEqual(agents[agent_id]["communication"], "poll", agent_id)
+        self.assertEqual(agents["pi-deaf"]["communication"], "none")
+        self.assertEqual(agents["pi-reviewer"]["communication"], "push")
+        self.assertIn("pi-deaf", agents)
+
     def test_the_shipped_example_loads_where_it_is_and_after_a_copy(self):
         """A user or setup.sh copies the example to the per-user config dir, so the copy must load."""
         expected = {tuple(a["roles"]) for a in server.load_registry(EXAMPLE_REGISTRY).values() if a.get("roles")}
