@@ -98,8 +98,8 @@ pub fn content_base() -> String {
 /// fetch/XHR/WebSocket/EventSource, and `default-src` permits no remote
 /// subresources, so an untrusted artifact cannot beacon out to the network.
 pub fn artifact_csp() -> String {
-    format!("default-src 'self' data: blob: https: http:; script-src 'self'; style-src 'self' 'unsafe-inline'; \
-             connect-src 'none'; frame-ancestors {}", public_base())
+    format!("default-src 'self' data: blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+             connect-src 'none'; form-action 'none'; frame-ancestors {}", public_base())
 }
 fn now_secs() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 pub fn now_iso() -> String {

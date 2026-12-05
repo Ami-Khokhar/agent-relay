@@ -94,22 +94,11 @@ fn flag(args: &Args, key: &str) -> Option<String> {
 
 fn slug(args: &Args) -> String {
     match args.positional.first() {
-        Some(value) if !value.trim().is_empty() => value.clone(),
-        _ => fatal("missing <slug>".into()),
+        Some(value) if store::valid_slug(value) => value.clone(),
+        Some(value) if value.trim().is_empty() => fatal("missing <slug>".into()),
+        Some(value) => fatal(format!("invalid <slug> {:?}: use a-z, 0-9, dash", value)),
+        None => fatal("missing <slug>".into()),
     }
-}
-
-/// Percent-encode a value used as one path segment, leaving `@` for handles.
-fn segment(value: &str) -> String {
-    let mut out = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'@') {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{:02X}", byte));
-        }
-    }
-    out
 }
 
 fn new_session(args: &Args) -> bool {
@@ -127,10 +116,9 @@ fn command_index(argv: &[String]) -> (Option<usize>, bool) {
     while index < argv.len() {
         let value = argv[index].as_str();
         match value {
-            "--json" => index += 1,
-            "--as" | "--session" => index += 2,
-            other if other.starts_with('-') => index += 1,
-            other => return (Some(index), leading_json || other == ""),
+            "--json" | "--open" | "--all" | "--raw" | "--new-session" | "--new" => index += 1,
+            other if other.starts_with('-') => index += 2,
+            _ => return (Some(index), leading_json),
         }
     }
     (None, leading_json)
@@ -182,20 +170,20 @@ fn main() {
         }
         "show" => {
             ensure_server();
-            let value = get(&format!("/v1/artifacts/{}", segment(&slug(&args))));
+            let value = get(&format!("/v1/artifacts/{}", slug(&args)));
             let human = fmt_show(&value);
             emit(value, human);
         }
         "sessions" => {
             ensure_server();
-            let value = get(&format!("/v1/artifacts/{}/sessions", segment(&slug(&args))));
+            let value = get(&format!("/v1/artifacts/{}/sessions", slug(&args)));
             let sessions = value.get("sessions").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
             let human = fmt_sessions(&sessions, value.get("origin"));
             emit(value, human);
         }
         "comments" => {
             ensure_server();
-            let mut path = format!("/v1/artifacts/{}/comments", segment(&slug(&args)));
+            let mut path = format!("/v1/artifacts/{}/comments", slug(&args));
             let mut query: Vec<String> = Vec::new();
             if args.flags.contains_key("open") { query.push("open=1".into()); }
             if let Some(since) = flag(&args, "since") {
@@ -242,7 +230,7 @@ fn main() {
             let slug = slug(&args);
             let session = args.session.clone().unwrap_or_else(|| session_for(&slug, &handle, new_session(&args)));
             let body = json!({ "as": handle, "session": session, "cwd": cwd() });
-            let value = call("POST", &format!("/v1/artifacts/{}/attach", segment(&slug)), Some(&body.to_string()), TIMEOUT);
+            let value = call("POST", &format!("/v1/artifacts/{}/attach", slug), Some(&body.to_string()), TIMEOUT);
             let sessions = value.get("sessions").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
             let id = value.get("session").map(|record| str_of(record, "id")).unwrap_or_default();
             emit(value.clone(), format!("attached {} as {}\n{}\n\nreview: {}",
@@ -251,7 +239,7 @@ fn main() {
         "detach" => {
             ensure_server();
             let slug = slug(&args);
-            let listed = call("GET", &format!("/v1/artifacts/{}/sessions", segment(&slug)), None, TIMEOUT);
+            let listed = call("GET", &format!("/v1/artifacts/{}/sessions", slug), None, TIMEOUT);
             let sessions = listed.get("sessions").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
             let session = match args.session.clone() {
                 Some(id) => id,
@@ -265,7 +253,7 @@ fn main() {
                 }
             };
             let body = json!({ "session": session });
-            let value = call("POST", &format!("/v1/artifacts/{}/detach", segment(&slug)), Some(&body.to_string()), TIMEOUT);
+            let value = call("POST", &format!("/v1/artifacts/{}/detach", slug), Some(&body.to_string()), TIMEOUT);
             emit(value, format!("detached {}", session));
         }
         "wait" => {
@@ -292,7 +280,7 @@ fn main() {
                 let mut body = json!({ "as": handle, "session": session, "wait": chunk });
                 if args.flags.contains_key("all") { body["all"] = json!(true); }
                 if let Some(lease) = lease { body["lease"] = json!(lease); }
-                let value = call("POST", &format!("/v1/artifacts/{}/wait", segment(&slug)),
+                let value = call("POST", &format!("/v1/artifacts/{}/wait", slug),
                                  Some(&body.to_string()), Duration::from_secs(chunk + 30));
                 if value.get("comments").and_then(Value::as_array).is_some_and(|list| !list.is_empty()) {
                     emit(value.clone(), fmt_inbox(&value, &handle));
@@ -305,7 +293,7 @@ fn main() {
             let id = args.positional.first().cloned().unwrap_or_default();
             let text = args.positional.iter().skip(1).cloned().collect::<Vec<_>>().join(" ");
             let body = json!({ "body": text, "author": handle });
-            let value = call("POST", &format!("/v1/comments/{}/reply", segment(&id)), Some(&body.to_string()), TIMEOUT);
+            let value = call("POST", &format!("/v1/comments/{}/reply", id), Some(&body.to_string()), TIMEOUT);
             emit(value, format!("replied to {} as {}", id, handle));
         }
         "status" => {
@@ -313,20 +301,20 @@ fn main() {
             let id = args.positional.first().cloned().unwrap_or_default();
             let state = args.positional.get(1).cloned().unwrap_or_default();
             let body = json!({ "status": state, "author": handle });
-            let value = call("POST", &format!("/v1/comments/{}/status", segment(&id)), Some(&body.to_string()), TIMEOUT);
+            let value = call("POST", &format!("/v1/comments/{}/status", id), Some(&body.to_string()), TIMEOUT);
             emit(value, format!("{}: {}", id, state));
         }
         "release" => {
             ensure_server();
             let id = args.positional.first().cloned().unwrap_or_default();
             let body = json!({ "author": handle });
-            let value = call("POST", &format!("/v1/comments/{}/release", segment(&id)), Some(&body.to_string()), TIMEOUT);
+            let value = call("POST", &format!("/v1/comments/{}/release", id), Some(&body.to_string()), TIMEOUT);
             emit(value, format!("released {} from {}", id, handle));
         }
         "open" => {
             ensure_server();
             let slug = slug(&args);
-            let value = call("GET", &format!("/v1/artifacts/{}", segment(&slug)), None, TIMEOUT);
+            let value = call("GET", &format!("/v1/artifacts/{}", slug), None, TIMEOUT);
             let url = if args.flags.contains_key("raw") {
                 format!("{}/raw?v={}", str_of(&value, "rawBase"), int_of(&value, "currentVersion"))
             } else {
@@ -339,7 +327,7 @@ fn main() {
         "rm" => {
             ensure_server();
             let slug = slug(&args);
-            let value = call("DELETE", &format!("/v1/artifacts/{}", segment(&slug)), None, TIMEOUT);
+            let value = call("DELETE", &format!("/v1/artifacts/{}", slug), None, TIMEOUT);
             emit(value.clone(), format!("deleted {}", str_of(&value, "deleted")));
         }
         "inbox" => {
@@ -355,7 +343,7 @@ fn main() {
             loop {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 let chunk = if total == 0 { 0 } else { remaining.as_secs().clamp(1, 30) };
-                let mut path = format!("/v1/artifacts/{}/inbox?as={}", segment(&slug), segment(&handle));
+                let mut path = format!("/v1/artifacts/{}/inbox?as={}", slug, handle);
                 if include_all { path.push_str("&all=1"); }
                 if chunk > 0 { path.push_str(&format!("&wait={}", chunk)); }
                 let value = call("GET", &path, None, Duration::from_secs(chunk + 30));

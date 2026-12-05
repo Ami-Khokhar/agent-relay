@@ -317,7 +317,8 @@ fn inbox_route(request: &Request, slug: &str) -> Response {
     match store::read_inbox(slug, handle, since, include_all, wait) {
         Ok(value) => json_response(200, &value),
         Err(message) if message == "not_found" => error(404, "not_found", None),
-        Err(message) => error(400, "invalid_inbox", Some(&message)),
+        Err(message) if message.starts_with("invalid handle") => error(400, "invalid_inbox", Some(&message)),
+        Err(message) => error(500, "request_failed", Some(&message)),
     }
 }
 fn wait_route(request: &Request, slug: &str) -> Response {
@@ -358,7 +359,8 @@ fn wait_route(request: &Request, slug: &str) -> Response {
     match store::inbox(slug, query) {
         Ok(value) => json_response(200, &value),
         Err(message) if message == "not_found" => error(404, "not_found", None),
-        Err(message) => error(400, "invalid_inbox", Some(&message)),
+        Err(message) if message.starts_with("invalid handle") => error(400, "invalid_inbox", Some(&message)),
+        Err(message) => error(500, "request_failed", Some(&message)),
     }
 }
 fn release_route(request: &Request, id: &str) -> Response {
@@ -394,13 +396,9 @@ fn add_comment_route(request: &Request, slug: &str) -> Response {
         Some(_) => return error(400, "invalid_comment", Some("to must be a list of handles")),
     };
     let anchor = store::sanitize_anchor(body.get("anchor"));
-    let version = match body.get("version") {
-        None | Some(Value::Null) => None,
-        Some(value) => match value.as_u64() {
-            Some(number) => Some(number),
-            None => return error(400, "invalid_comment", Some("version must be a positive integer")),
-        },
-    };
+    // Parity with the Python store: only a positive JSON integer pins a
+    // version; anything else falls back to the artifact's current version.
+    let version = body.get("version").and_then(Value::as_u64);
     let author = match body.get("author") {
         None | Some(Value::Null) => "owner",
         Some(Value::String(value)) if !value.trim().is_empty() => value.as_str(),
@@ -638,6 +636,10 @@ pub fn serve() -> std::io::Result<()> {
         std::process::exit(2);
     }
     fs::create_dir_all(store::state_dir())?;
+    // Read every request bound before accepting traffic so a malformed value
+    // exits at startup instead of killing a connection thread later.
+    let _ = (store::max_html(), store::max_body(), store::max_artifacts(),
+             store::max_comment(), store::max_wait(), store::lease_seconds());
     let api = TcpListener::bind((host.as_str(), store::port()))?;
     let content = TcpListener::bind((host.as_str(), store::content_port()))?;
     println!("agent-artifacts listening on http://{}:{} (artifacts on http://{}:{}, state {})",
@@ -735,6 +737,26 @@ mod tests {
         let raw = content_route(&request("GET", "/a/raw/raw", &[("review", "1")]));
         assert_eq!(raw.status, 200);
         assert_eq!(String::from_utf8(raw.body).unwrap(), "<h1>raw slug</h1>");
+        std::env::remove_var("AGENT_ARTIFACTS_DIR");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_non_integer_comment_version_falls_back_to_current() {
+        let _env = store::ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = std::env::temp_dir().join(format!("artifactd-http-version-{}", store::random_hex(6)));
+        std::env::set_var("AGENT_ARTIFACTS_DIR", &dir);
+        store::publish(store::PublishInput {
+            html: "<p>x</p>".into(), title: Some("Demo".into()), slug: Some("demo".into()),
+            note: None, handle: None, session: None, cwd: None,
+        }).unwrap();
+        let mut post = request("POST", "/v1/artifacts/demo/comments", &[]);
+        post.headers.insert("x-artifacts-client".into(), "1".into());
+        post.body = br#"{"body":"hi","author":"owner","version":"2"}"#.to_vec();
+        let response = add_comment_route(&post, "demo");
+        assert_eq!(response.status, 201);
+        let body: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["version"], 1);
         std::env::remove_var("AGENT_ARTIFACTS_DIR");
         let _ = fs::remove_dir_all(&dir);
     }

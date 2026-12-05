@@ -113,7 +113,7 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
     var open = state.comments.filter(function (c) { return c.status !== "resolved"; }).length;
     document.getElementById("count").textContent = open + " open";
     var nodes = visible();
-    var signature = JSON.stringify(nodes) + "|" + state.showResolved;
+    var signature = JSON.stringify(nodes) + "|" + state.showResolved + "|v" + state.version;
     if (signature === rendered) return;
     rendered = signature;
     if (!nodes.length) {
@@ -221,6 +221,7 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
     document.getElementById("version").value = String(state.version);
     // A pick taken on the older version must not be filed against this one.
     closeComposer();
+    render();
     setFrame();
   });
   function roleOf(record) {
@@ -440,6 +441,7 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
     document.getElementById("version-chip").textContent = "v" + state.version;
     // An anchor picked on another version does not describe this one.
     closeComposer();
+    render();
     setFrame();
   });
   document.getElementById("cancel").addEventListener("click", closeComposer);
