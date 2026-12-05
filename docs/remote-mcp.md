@@ -112,8 +112,9 @@ Task fields added: `principal`, `approval` (`pending` or `approved` or `denied`)
 `replyTo`. Statuses added: `pending_approval`, `needs_input`, `denied`. The task store is
 memory only, so the approval journal is the durable record. `src/mcp_server.py` keeps its own
 `STATUSES` tuple for reply validation and must gain the same three, or a status filter will
-quietly drop them. The approval journal is append-only JSONL, replayed at startup, and a
-`pending_approval` entry replayed after a restart stays pending rather than starting work.
+quietly drop them. The approval journal at `STATE_DIR/remote/approvals.jsonl` is append-only
+JSONL. It is replayed at startup for approvals, not for tasks: a grant approval it records
+survives a restart, while the task records that pointed at it do not.
 
 ## Flows
 
@@ -126,8 +127,10 @@ with `status` `queued` or `pending_approval`. A queued task starts its process a
 `pending_approval` one starts nothing until the owner approves.
 
 **Approve.** `relay approve <taskId>` from the owner, or the button on `/board/`. The task
-moves to `queued` and the normal dispatch path runs. `relay deny <taskId> [reason]` moves it
-to `denied` with the reason in `error`.
+moves to `queued` and the normal dispatch path runs. A taskId the relay no longer holds, since
+the task store does not survive a restart, answers `unknown_task`. Approving a grant's first
+run also writes the grant's standing approval to the journal, which is what survives.
+`relay deny <taskId> [reason]` moves it to `denied` with the reason in `error`.
 
 **Poll.** `get_task` returns the state and, when terminal, `output` and `error`. `wait_task`
 holds up to `maxWaitMs`, clamped as today, and returns `waitExpired` when the work is still
@@ -137,10 +140,16 @@ running.
 submits again with `replyTo` and the same agent, and the new task resumes the harness session.
 The task does not resume. The session does.
 
-**Restart.** The journal replays. Pending approvals stay pending. Task records do not survive:
-`TASKS` is a memory dict and tasks are never replayed, so `get_task` on a former task answers
-`unknown_task` and a cloud client must resubmit. The principal's submissions are on record in
-the journal, so a resubmission is attributable.
+**Restart.** The journal replays for approvals only. The durable record of a grant's standing
+approval is `STATE_DIR/remote/approvals.jsonl`, which survives a restart: the replay rebuilds
+the set of grants that have been approved, and a grant with no approval record still needs one.
+Task records do not survive: `TASKS` is a memory dict and tasks are never replayed, so
+`get_task` answers `unknown_task` on a former task. That includes a task that was in
+`pending_approval`: there is no task left for `relay approve <taskId>` to move, so that task's
+approval is unactionable and the cloud client resubmits. If the grant's approval stands the
+resubmission queues at once; if it was never approved the resubmission lands in
+`pending_approval` again. The principal's submissions are on record in the journal, so a
+resubmission is attributable.
 
 ## Session resume
 
@@ -203,7 +212,12 @@ args, with `{sessionId}` substituted, and otherwise the normal command. An agent
 - A second principal gets `task_not_visible` for the first principal's taskId.
 - Reusing a `requestId` across principals creates two tasks, not one.
 - A task ending in `needs_input` takes a `replyTo` submission with the same `sessionId`.
-- A restart with a pending approval leaves it pending.
+- A restart loses a task in `pending_approval`, so `relay approve` on its taskId answers
+  `unknown_task` and a resubmission under the same unapproved grant lands in `pending_approval`
+  again.
+- After the first run under a writable grant is approved, a second submission under that grant
+  queues at once, and after the approval is withdrawn the next submission is `pending_approval`
+  again.
 - Rotating a principal token takes effect without a restart.
 - The stdio path still passes its existing tests.
 
