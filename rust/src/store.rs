@@ -34,14 +34,50 @@ fn port_env(default: i64, names: &[&str]) -> u16 {
         }
     }
 }
-pub fn port() -> u16 { port_env(43126, &["AGENT_ARTIFACTS_PORT"]) }
-pub fn content_port() -> u16 { port_env(port() as i64 + 1, &["AGENT_ARTIFACTS_CONTENT_PORT"]) }
-pub fn max_html() -> usize { int_env(8 * 1024 * 1024, &["AGENT_ARTIFACTS_MAX_BYTES"]) as usize }
-pub fn max_body() -> usize { int_env(16 * 1024 * 1024, &["AGENT_ARTIFACTS_MAX_BODY_BYTES"]) as usize }
-pub fn max_artifacts() -> usize { int_env(500, &["AGENT_ARTIFACTS_MAX_COUNT"]) as usize }
-pub fn lease_seconds() -> u64 { int_env(30, &["AGENT_ARTIFACTS_LEASE_SECONDS"]) as u64 }
-pub fn max_wait() -> u64 { int_env(600, &["AGENT_ARTIFACTS_MAX_WAIT_SECONDS"]) as u64 }
-pub fn max_comment() -> usize { int_env(20_000, &["AGENT_ARTIFACTS_MAX_COMMENT_CHARS"]) as usize }
+// Configuration that bounds a request is read once: a malformed value should
+// fail at startup, not kill an already-running server on its first request.
+pub fn port() -> u16 {
+    static VALUE: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| port_env(43126, &["AGENT_ARTIFACTS_PORT"]))
+}
+pub fn content_port() -> u16 {
+    static VALUE: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| {
+        let base = port();
+        let default = match base.checked_add(1) {
+            Some(next) => next as i64,
+            None => {
+                eprintln!("AGENT_ARTIFACTS_CONTENT_PORT must be set when AGENT_ARTIFACTS_PORT is 65535");
+                std::process::exit(2);
+            }
+        };
+        port_env(default, &["AGENT_ARTIFACTS_CONTENT_PORT"])
+    })
+}
+pub fn max_html() -> usize {
+    static VALUE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| int_env(8 * 1024 * 1024, &["AGENT_ARTIFACTS_MAX_BYTES"]) as usize)
+}
+pub fn max_body() -> usize {
+    static VALUE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| int_env(16 * 1024 * 1024, &["AGENT_ARTIFACTS_MAX_BODY_BYTES"]) as usize)
+}
+pub fn max_artifacts() -> usize {
+    static VALUE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| int_env(500, &["AGENT_ARTIFACTS_MAX_COUNT"]) as usize)
+}
+pub fn lease_seconds() -> u64 {
+    static VALUE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| (int_env(30, &["AGENT_ARTIFACTS_LEASE_SECONDS"]) as u64).clamp(2, 300))
+}
+pub fn max_wait() -> u64 {
+    static VALUE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| int_env(600, &["AGENT_ARTIFACTS_MAX_WAIT_SECONDS"]) as u64)
+}
+pub fn max_comment() -> usize {
+    static VALUE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| int_env(20_000, &["AGENT_ARTIFACTS_MAX_COMMENT_CHARS"]) as usize)
+}
 fn home() -> String { env_first(&["HOME"]).unwrap_or_else(|| ".".into()) }
 fn expand_tilde(raw: String) -> PathBuf {
     if raw == "~" { return PathBuf::from(home()); }
@@ -58,12 +94,12 @@ pub fn content_base() -> String {
     env_first(&["AGENT_ARTIFACTS_CONTENT_URL"]).unwrap_or_else(|| format!("http://{}:{}", bind_host(), content_port()))
 }
 /// Inline styles make a self-contained artifact look like itself; scripts stay
-/// same-origin. `connect-src 'none'` blocks fetch/XHR/WebSocket/EventSource, so
-/// the artifact cannot make network calls; `default-src` still permits http(s)
-/// subresources such as images.
+/// same-origin. Network access is off: `connect-src 'none'` blocks
+/// fetch/XHR/WebSocket/EventSource, and `default-src` permits no remote
+/// subresources, so an untrusted artifact cannot beacon out to the network.
 pub fn artifact_csp() -> String {
-    format!("default-src 'self' data: blob: https: http:; script-src 'self'; style-src 'self' 'unsafe-inline'; \
-             connect-src 'none'; frame-ancestors {}", public_base())
+    format!("default-src 'self' data: blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+             connect-src 'none'; form-action 'none'; frame-ancestors {}", public_base())
 }
 fn now_secs() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
 pub fn now_iso() -> String {
@@ -177,8 +213,8 @@ pub struct Comment {
     #[serde(default)] pub anchor: Option<Anchor>, pub status: String, pub created: String,
     #[serde(default)] pub to: Vec<String>, #[serde(default)] pub claims: BTreeMap<String, Claim>,
     #[serde(default)] pub replies: Vec<Reply>,
-    #[serde(default, rename = "resolvedBy", skip_serializing_if = "Option::is_none")] pub resolved_by: Option<String>,
-    #[serde(default, rename = "resolvedAt", skip_serializing_if = "Option::is_none")] pub resolved_at: Option<String>,
+    #[serde(default, rename = "resolvedBy")] pub resolved_by: Option<String>,
+    #[serde(default, rename = "resolvedAt")] pub resolved_at: Option<String>,
 }
 fn default_next_seq() -> u64 { 1 }
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -230,7 +266,7 @@ pub(crate) fn guard() -> Result<(MutexGuard<'static, ()>, ProcessLock), String> 
 fn read_json(path: &Path) -> Option<Value> {
     fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok())
 }
-fn write_json(path: &Path, value: &Value) -> std::io::Result<()> {
+pub(crate) fn write_json(path: &Path, value: &Value) -> std::io::Result<()> {
     if let Some(parent) = path.parent() { fs::create_dir_all(parent)?; }
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let tmp = path.with_file_name(format!("{}.{}.tmp", name, std::process::id()));
@@ -256,7 +292,15 @@ pub fn slugify(text: &str) -> String {
 }
 pub fn load_artifact(slug: &str) -> Option<Artifact> {
     if !valid_slug(slug) { return None; }
-    let artifact: Artifact = serde_json::from_value(read_json(&artifact_path(slug))?).ok()?;
+    let path = artifact_path(slug);
+    let value = match read_json(&path) {
+        Some(value) => value,
+        None => {
+            if path.exists() { eprintln!("artifactd: cannot read {}", path.display()); }
+            return None;
+        }
+    };
+    let artifact: Artifact = serde_json::from_value(value).ok()?;
     (artifact.slug == slug).then_some(artifact)
 }
 pub(crate) fn save_artifact(artifact: &mut Artifact) -> std::io::Result<()> {
@@ -296,7 +340,7 @@ pub fn read_version(slug: &str, number: u64) -> Option<String> {
 /// origin session, then any session for the handle.
 pub fn find_session<'a>(artifact: &'a Artifact, handle: &str, session: Option<&str>) -> Option<&'a Session> {
     if let Some(id) = session.filter(|id| !id.trim().is_empty()) {
-        return artifact.sessions.iter().find(|record| record.id == id);
+        return artifact.sessions.iter().find(|record| record.id == id && record.handle == handle);
     }
     artifact.sessions.iter().find(|r| r.handle == handle && r.role == "origin")
         .or_else(|| artifact.sessions.iter().find(|r| r.handle == handle))
@@ -332,17 +376,23 @@ pub fn attach(artifact: &mut Artifact, handle: &str, session: Option<&str>, cwd:
 pub enum SessionError { NotFound, Invalid(String) }
 
 pub fn detach(artifact: &mut Artifact, handle: Option<&str>, session: Option<&str>) -> Result<Vec<Session>, SessionError> {
-    let wanted_handle = match handle {
+    let wanted_handle = match handle.filter(|value| !value.trim().is_empty()) {
         Some(value) => Some(norm_handle(value).map_err(SessionError::Invalid)?),
         None => None,
     };
+    let wanted_session = session.filter(|value| !value.trim().is_empty());
     let mut removed = Vec::new();
     let mut kept = Vec::new();
     for record in std::mem::take(&mut artifact.sessions) {
-        let matches = session.is_some_and(|id| record.id == id)
+        let matches = wanted_session.is_some_and(|id| record.id == id)
             || wanted_handle.as_ref().is_some_and(|h| &record.handle == h);
         if matches {
-            artifact.presence.remove(&record.handle);
+            // Presence belongs to one session; dropping another session of the
+            // same handle must not make a live sibling look idle.
+            let owned = artifact.presence.get(&record.handle).is_some_and(|entry| entry.session == record.id);
+            if wanted_handle.is_some() || owned {
+                artifact.presence.remove(&record.handle);
+            }
             removed.push(record);
         } else {
             kept.push(record);
@@ -391,7 +441,7 @@ pub fn add_comment(
     let body = body.trim();
     if body.is_empty() { return Err("body is required".into()); }
     if body.chars().count() > max_comment() { return Err(format!("comment is longer than {} characters", max_comment())); }
-    let _guard = guard();
+    let _guard = guard()?;
     let mut artifact = load_artifact(slug).ok_or("not_found")?;
     let number = match version {
         Some(value) if artifact.versions.iter().any(|v| v.n == value) => value,
@@ -415,7 +465,7 @@ pub fn add_comment(
     }
     let comment = Comment {
         id: format!("c{}", random_hex(8)),
-        seq: artifact.next_seq.max(1),
+        seq: artifact.next_seq.max(1).max(artifact.comments.iter().map(|c| c.seq).max().unwrap_or(0) + 1),
         version: number,
         author: norm_handle(author)?,
         body: body.to_string(),
@@ -497,14 +547,24 @@ pub fn read_inbox(slug: &str, handle: Option<&str>, since: Option<u64>, include_
         None => None,
     };
     let deadline = now_secs() + wait.min(max_wait());
+    let mut cached: Option<((Option<std::time::SystemTime>, u64), Vec<Value>)> = None;
     loop {
-        let artifact = load_artifact(slug).ok_or("not_found")?;
-        let comments: Vec<Value> = artifact.comments.iter()
-            .filter(|c| since.map(|value| c.seq > value).unwrap_or(true))
-            .filter(|c| include_all
-                || (c.status != "resolved" && handle.as_ref().map(|wanted| c.to.contains(wanted)).unwrap_or(true)))
-            .map(|c| delivery_view(&artifact, c))
-            .collect();
+        let path = artifact_path(slug);
+        let stamp = fs::metadata(&path).map(|meta| (meta.modified().ok(), meta.len())).unwrap_or((None, 0));
+        let comments = match &cached {
+            Some((cached_stamp, comments)) if *cached_stamp == stamp => comments.clone(),
+            _ => {
+                let artifact = load_artifact(slug).ok_or("not_found")?;
+                let comments: Vec<Value> = artifact.comments.iter()
+                    .filter(|c| since.map(|value| c.seq > value).unwrap_or(true))
+                    .filter(|c| include_all
+                        || (c.status != "resolved" && handle.as_ref().map(|wanted| c.to.contains(wanted)).unwrap_or(true)))
+                    .map(|c| delivery_view(&artifact, c))
+                    .collect();
+                cached = Some((stamp, comments.clone()));
+                comments
+            }
+        };
         if !comments.is_empty() || now_secs() >= deadline {
             return Ok(json!({"slug": slug, "handle": handle, "comments": comments, "count": comments.len()}));
         }
@@ -528,23 +588,25 @@ pub fn inbox(slug: &str, query: InboxQuery) -> Result<Value, String> {
         let mut claimed: Vec<Comment> = Vec::new();
         let mut views: Vec<Value> = Vec::new();
         let session_id: Option<String>;
-        let mut presence = None;
+        let presence: Option<Presence>;
         {
-            let _guard = guard();
+            let _guard = guard()?;
             let mut artifact = load_artifact(slug).ok_or("not_found")?;
             let now = now_secs();
-            if renewed.map(|at| now.saturating_sub(at) > 2).unwrap_or(true) {
+            let seconds = query.lease.unwrap_or_else(lease_seconds).clamp(2, 300);
+            let renew_every = (seconds / 3).max(1);
+            if renewed.map(|at| now.saturating_sub(at) >= renew_every).unwrap_or(true) {
                 heartbeat(&mut artifact, &handle, query.session.as_deref(), query.lease)?;
                 save_artifact(&mut artifact).map_err(|e| e.to_string())?;
                 renewed = Some(now);
             }
             session_id = find_session(&artifact, &handle, query.session.as_deref()).map(|s| s.id.clone());
-            let seconds = query.lease.unwrap_or_else(lease_seconds).clamp(2, 300);
+            presence = artifact.presence.get(&handle).cloned();
             let moment = now_secs() as f64;
             for comment in artifact.comments.iter_mut() {
                 if comment.status == "resolved" { continue; }
-                if query.since.is_some_and(|value| comment.seq <= value) { continue; }
                 comment.claims.retain(|_, claim| claim_live(claim, moment));
+                if query.since.is_some_and(|value| comment.seq <= value) { continue; }
                 let addressed = comment.to.iter().any(|h| h == &handle);
                 // An unaddressed comment belongs to whoever is attached, so the
                 // first agent to read its inbox claims it.
@@ -559,7 +621,6 @@ pub fn inbox(slug: &str, query: InboxQuery) -> Result<Value, String> {
             }
             if !claimed.is_empty() {
                 save_artifact(&mut artifact).map_err(|e| e.to_string())?;
-                presence = artifact.presence.get(&handle).cloned();
                 views = claimed.iter().map(|c| delivery_view(&artifact, c)).collect();
             }
         }
@@ -569,7 +630,7 @@ pub fn inbox(slug: &str, query: InboxQuery) -> Result<Value, String> {
             }));
         }
         if now_secs() >= deadline {
-            return Ok(json!({"slug": slug, "handle": handle, "comments": [], "session": session_id, "presence": Value::Null}));
+            return Ok(json!({"slug": slug, "handle": handle, "comments": [], "session": session_id, "presence": presence}));
         }
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
@@ -587,11 +648,11 @@ pub fn reply(comment_id: &str, body: &str, author: &str) -> Result<Value, String
     let body = body.trim();
     if body.is_empty() { return Err("body is required".into()); }
     if body.chars().count() > max_comment() { return Err(format!("reply is longer than {} characters", max_comment())); }
-    let _guard = guard();
+    let _guard = guard()?;
     let mut artifact = artifact_of_comment(comment_id).ok_or("not_found")?;
     let item = Reply {
         id: format!("r{}", random_hex(3)),
-        author: norm_handle(author).unwrap_or_else(|_| "@agent".into()),
+        author: norm_handle(author)?,
         body: body.to_string(),
         created: now_iso(),
     };
@@ -604,13 +665,13 @@ pub fn reply(comment_id: &str, body: &str, author: &str) -> Result<Value, String
 
 pub fn set_status(comment_id: &str, status: &str, author: &str) -> Result<Value, String> {
     if status != "open" && status != "resolved" { return Err("status must be open or resolved".into()); }
-    let _guard = guard();
+    let _guard = guard()?;
     let mut artifact = artifact_of_comment(comment_id).ok_or("not_found")?;
     let mut updated = None;
     if let Some(comment) = artifact.comments.iter_mut().find(|c| c.id == comment_id) {
         comment.status = status.to_string();
         if status == "resolved" {
-            comment.resolved_by = Some(norm_handle(author).unwrap_or_else(|_| OWNER.into()));
+            comment.resolved_by = Some(norm_handle(author)?);
             comment.resolved_at = Some(now_iso());
         } else {
             comment.resolved_by = None;
@@ -626,7 +687,7 @@ pub fn set_status(comment_id: &str, status: &str, author: &str) -> Result<Value,
 /// Hand a claimed comment back so it can be delivered again.
 pub fn release(comment_id: &str, handle: &str) -> Result<Value, String> {
     let handle = norm_handle(handle)?;
-    let _guard = guard();
+    let _guard = guard()?;
     let mut artifact = artifact_of_comment(comment_id).ok_or("not_found")?;
     let mut updated = None;
     if let Some(comment) = artifact.comments.iter_mut().find(|c| c.id == comment_id) {
@@ -639,7 +700,7 @@ pub fn release(comment_id: &str, handle: &str) -> Result<Value, String> {
 }
 
 pub fn delete_artifact(slug: &str) -> Result<(), String> {
-    let _guard = guard();
+    let _guard = guard()?;
     if load_artifact(slug).is_none() { return Err("not_found".into()); }
     fs::remove_dir_all(state_dir().join(slug)).map_err(|e| e.to_string())
 }
@@ -673,7 +734,8 @@ pub fn publish(input: PublishInput) -> Result<Value, String> {
             };
             Artifact {
                 title: input.title.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| name.clone()),
-                slug: name, created: now_iso(), updated: now_iso(), ..Artifact::default()
+                slug: name, created: now_iso(), updated: now_iso(),
+                next_seq: 1, ..Artifact::default()
             }
         }
     };
@@ -706,7 +768,7 @@ pub fn session_view(artifact: &Artifact) -> Vec<Value> {
     let now = now_secs() as f64;
     artifact.sessions.iter().map(|session| {
         let entry = artifact.presence.get(&session.handle);
-        let live = entry.is_some_and(|p| is_live(artifact, &session.handle) && p.session == session.id);
+        let live = entry.is_some_and(|p| p.lease_until > now && p.session == session.id);
         let left = if live { entry.map(|p| (p.lease_until - now).max(0.0) as u64).unwrap_or(0) } else { 0 };
         json!({
             "id": session.id, "handle": session.handle, "cwd": session.cwd, "role": session.role,
@@ -764,6 +826,10 @@ pub fn view_page(artifact: &Artifact) -> String {
 }
 
 pub fn inject_overlay(html: &str, slug: &str, version: u64) -> String {
+    // Publishing a page that was fetched with ?review=1 is supported; without
+    // this guard the second render would add a second overlay and its
+    // duplicate ready/pick listeners.
+    if html.contains(VERSION_HINT) { return html.to_string(); }
     let snippet = format!(
         "\n{}\n<script src=\"/_artifacts/overlay.js\" data-slug=\"{}\" data-version=\"{}\" \
          data-parent=\"{}\"></script>\n",
@@ -864,6 +930,12 @@ mod tests {
         let bodyless = inject_overlay("<p>x</p>", "demo", 1);
         assert!(bodyless.starts_with("<p>x</p>"), "no body close means append");
         assert!(bodyless.contains("overlay.js"));
+
+        // Re-publishing a page fetched with ?review=1 must not add a second
+        // overlay (parity with the Python reference).
+        let once = content_page(html, "demo", 1, true);
+        let twice = inject_overlay(&once, "demo", 1);
+        assert_eq!(twice.matches("overlay.js").count(), 1);
     }
 
     #[test]
@@ -1015,7 +1087,10 @@ mod tests {
         assert_eq!(list_comments("demo", None, true).unwrap().len(), 2);
 
         let reopened = set_status(&id, "open", "owner").unwrap();
-        assert!(reopened.get("resolvedBy").is_none());
+        // The Python reference writes the keys as null on reopen, and parity
+        // consumers read them directly.
+        assert_eq!(reopened.get("resolvedBy"), Some(&Value::Null));
+        assert_eq!(reopened.get("resolvedAt"), Some(&Value::Null));
         assert!(set_status(&id, "closed", "owner").is_err());
         assert!(reply("missing", "hi", "@bob").is_err());
 
@@ -1130,6 +1205,41 @@ mod tests {
 
         std::env::remove_var("AGENT_ARTIFACTS_DIR");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_hands_a_claim_back_and_a_missing_claim_is_not_found() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = scratch_dir();
+        std::env::set_var("AGENT_ARTIFACTS_DIR", &dir);
+        let mut item = artifact();
+        attach(&mut item, "@ann", Some("s-ann"), None, "origin").unwrap();
+        save_artifact(&mut item).unwrap();
+        let comment = add_comment("demo", "@bob fix this", "owner", None, None, None).unwrap();
+        let id = comment["id"].as_str().unwrap().to_string();
+        let mut query = inbox_query("@bob");
+        query.lease = Some(30);
+        assert_eq!(ids(&inbox("demo", query).unwrap()), vec![id.clone()]);
+        let released = release(&id, "@bob").unwrap();
+        assert_eq!(released["delivery"][0]["state"], "queued");
+        assert!(release(&id, "@bob").is_err(), "no claim left to release");
+        let mut again = inbox_query("@bob");
+        again.lease = Some(30);
+        assert_eq!(ids(&inbox("demo", again).unwrap()), vec![id.clone()],
+            "a released claim is delivered again");
+        std::env::remove_var("AGENT_ARTIFACTS_DIR");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detaching_one_session_keeps_a_live_sibling_of_the_same_handle() {
+        let mut item = artifact();
+        attach(&mut item, "@ann", Some("s-1"), None, "attached").unwrap();
+        attach(&mut item, "@ann", Some("s-2"), None, "attached").unwrap();
+        heartbeat(&mut item, "@ann", Some("s-2"), Some(30)).unwrap();
+        detach(&mut item, None, Some("s-1")).unwrap();
+        assert_eq!(item.presence.get("@ann").map(|p| p.session.as_str()), Some("s-2"));
+        assert!(is_live(&item, "@ann"));
     }
 
     #[test]

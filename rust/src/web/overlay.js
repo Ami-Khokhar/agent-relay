@@ -55,12 +55,12 @@
       post({ type: "mode", on: mode });
     });
     el.appendChild(button);
-    var hint = document.createElement("div");
-    hint.id = "__artifacts_hint";
     if (window.innerWidth < 720) {
       document.body.appendChild(el);
       return el;
     }
+    const hint = document.createElement("div");
+    hint.id = "__artifacts_hint";
     hint.textContent = "Click Comment, then click anything on the page";
     hint.style.cssText =
       "position:fixed;right:14px;bottom:52px;z-index:2147483001;max-width:240px;" +
@@ -118,10 +118,10 @@
   function quoteFor(el) {
     // Only a selection inside the clicked element describes that element, and
     // the stored quote is compared through the same whitespace collapse.
-    var selection = window.getSelection();
-    var inside = selection && selection.rangeCount &&
+    const selection = window.getSelection();
+    const inside = selection && selection.rangeCount &&
       el.contains(selection.anchorNode) && el.contains(selection.focusNode);
-    var text = inside ? String(selection).replace(/\s+/g, " ").trim() : "";
+    const text = inside ? String(selection).replace(/\s+/g, " ").trim() : "";
     if (text) return text.slice(0, 200);
     var own = (el.textContent || "").replace(/\s+/g, " ").trim();
     return own.slice(0, 200);
@@ -237,12 +237,17 @@
     return blob;
   }
 
+  // `data-parent` may carry a trailing slash or a path; postMessage compares
+  // origins, so normalize once and fail closed when no parent is named.
+  const parentOrigin = (function () {
+    if (!cfg.parent) return "";
+    try { return new URL(cfg.parent).origin; } catch (error) { return ""; }
+  })();
+
   function post(message) {
-    // The artifact lives on its own origin, so the review page is named
-    // explicitly; without a named parent there is nobody to trust.
-    if (!cfg.parent) return;
+    if (!parentOrigin) return;
     message.slug = SLUG;
-    window.parent.postMessage(message, cfg.parent);
+    window.parent.postMessage(message, parentOrigin);
   }
 
   function draw(comments) {
@@ -283,12 +288,15 @@
     setBar();
   }
 
-  var marked = null;
-  var markedStyle = { outline: "", offset: "" };
+  let marked = null;
+  let markedStyle = { outline: "", offset: "" };
 
   function mark(event) {
     if (!mode || !event.target || event.target.closest("#" + BAR_ID)) return;
     if (marked === event.target) return;
+    // A pending focus highlight owns the inline outline; end it before taking
+    // the mark snapshot or the two features restore each other's value.
+    if (highlightEl === event.target) endHighlight();
     clearMark();
     marked = event.target;
     markedStyle = { outline: marked.style.outline, offset: marked.style.outlineOffset };
@@ -325,9 +333,9 @@
     post({ type: "mode", on: false });
   }
 
-  var highlightEl = null;
-  var highlightTimer = 0;
-  var highlightStyle = { outline: "", offset: "" };
+  let highlightEl = null;
+  let highlightTimer = 0;
+  let highlightStyle = { outline: "", offset: "" };
 
   function endHighlight() {
     if (highlightTimer) {
@@ -344,6 +352,9 @@
   function highlight(anchor) {
     var el = findElement(anchor);
     if (!el) return;
+    // The same element may be marked red by pick mode; clear that snapshot
+    // before saving what to restore.
+    if (marked === el) clearMark();
     endHighlight();
     el.scrollIntoView({ block: "center", behavior: "smooth" });
     highlightEl = el;
@@ -356,7 +367,7 @@
   window.addEventListener(
     "message",
     function (event) {
-      if (!cfg.parent || event.origin !== cfg.parent || event.source !== window.parent) return;
+      if (!parentOrigin || event.origin !== parentOrigin || event.source !== window.parent) return;
       var data = event.data || {};
       switch (data.type) {
         case "mode":
