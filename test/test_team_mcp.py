@@ -247,6 +247,20 @@ class TeamMcpTests(unittest.TestCase):
         with self.assertRaises(mcp_server.RpcError):
             self.call("wait_team_messages", {"teamId": "team-1", "maxWaitMs": 30001})
 
+    def test_team_write_tools_declare_non_destructive_annotations(self):
+        tools = {tool["name"]: tool for tool in mcp_server.TOOLS}
+        for name in ("create_team", "assign_team_work", "post_team_message",
+                     "conclude_team_discussion", "set_team_phase", "close_team", "reopen_team",
+                     "dispatch_team_assignment", "ack_team_delivery", "set_team_summary",
+                     "ask_team_user_question", "answer_team_user_question",
+                     "add_team_artifact", "export_team_history"):
+            self.assertIs(tools[name]["annotations"].get("destructiveHint"), False, name)
+
+    def test_create_team_schema_derives_harness_and_model(self):
+        tool = next(item for item in mcp_server.TOOLS if item["name"] == "create_team")
+        properties = tool["inputSchema"]["properties"]["participants"]["items"]["properties"]
+        self.assertEqual(set(properties), {"id", "agentId", "role"})
+
     def test_unknown_team_arguments_are_rejected_before_request(self):
         with self.assertRaises(mcp_server.RpcError):
             self.call("create_team", {"objective": "x", "participants": [{"id": "lead"}], "token": "leak"})
