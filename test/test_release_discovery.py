@@ -418,6 +418,10 @@ class ReleaseDiscoveryTests(unittest.TestCase):
                 offer["notesTruncated"] = "yes"
                 path.write_text(json.dumps({"offer": offer, "notifiedVersion": None}))
                 self.assertIsNone(discovery.cached_notice("0.3.0"))
+                # Clear the invalid flag so the permission case below is rejected by the mode
+                # check alone, not by the field validation that already made the cache unusable.
+                offer.pop("notesTruncated")
+                path.write_text(json.dumps({"offer": offer, "notifiedVersion": None}))
                 if os.name == "posix":
                     os.chmod(path, 0o644)
                     self.assertIsNone(discovery.cached_notice("0.3.0"))
