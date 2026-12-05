@@ -135,12 +135,24 @@ class TeamAPI(unittest.TestCase):
         self.assertEqual(self.call("GET", "/v1/teams", token="owner-secret")[1]["teams"][0]["id"], first)
 
     def test_a_read_only_credential_reaches_its_own_team_view_and_nothing_else(self):
-        run_id = self.create_team()
+        status, created = self.call("POST", "/v1/teams", body={
+            "objective": "Review this change",
+            "participants": [{"id": "reviewer-a", "agentId": "worker-config", "role": "reviewer"},
+                             {"id": "implementer-b", "agentId": "worker-config"}]})
+        self.assertEqual(status, 201, created)
+        run_id = created["team"]["id"]
+        for participant_id, assignment in (("reviewer-a", "review it"),
+                                           ("implementer-b", "edit it")):
+            self.assertEqual(self.call("POST", "/v1/teams/%s/assignments" % run_id, body={
+                "participantId": participant_id, "assignment": assignment})[0], 200)
         server._remember_team_token("read-only-token", run_id, "reviewer-a", scope="read_only")
         status, view = self.call("GET", "/v1/teams/%s" % run_id, token="read-only-token")
         self.assertEqual(status, 200, view)
         self.assertEqual(set(view["team"]["inbox"]), {"reviewer-a"})
         self.assertNotIn("provenance", view["team"])
+        # Another worker's assignment text stays out of the participant's view.
+        self.assertEqual([assignment["participant_id"] for assignment in view["team"]["assignments"]],
+                         ["reviewer-a"])
         self.assertEqual(self.call("GET", "/v1/teams/%s/summary" % run_id,
                                    token="read-only-token")[1]["error"], "read_only_scope")
         self.assertEqual(self.call("POST", "/v1/teams/%s/assignments" % run_id,
