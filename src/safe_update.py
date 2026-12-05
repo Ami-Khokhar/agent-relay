@@ -7,11 +7,14 @@ interactive, private, 15-minute device-local consent record, and ``stage``
 builds an isolated private repository holding the exact approved commit —
 only for a positively identified clean canonical source checkout, only
 while the recorded consent is still valid, and never by executing any
-staged content. Nothing is installed, activated or restarted by these
-commands. This issue adds ``activate``, the first activation consumer: it
-walks a prepared transaction through its journaled phases, swaps the verified
-source with trusted hook- and filter-disabled git, restarts only a positively
-validated per-user launchd/systemd service, and verifies the restarted relay
+staged content. Those inspection, approval, consumption and staging
+commands install, activate and restart nothing. ``activate`` is the only
+command that swaps the checkout's source and restarts the per-user
+service; ``recover`` rolls a failed activation back through the same
+boundaries. ``activate`` walks a prepared transaction through its journaled
+phases, swaps the verified source with trusted hook- and filter-disabled
+git, restarts only a positively validated per-user launchd/systemd service,
+and verifies the restarted relay
 through an authenticated endpoint carrying the exact full commit plus the
 transaction's own barrier ownership. A failed or interrupted activation is
 recovered to the exact prior revision, automatically at first and explicitly
@@ -451,7 +454,7 @@ def cmd_activate(transaction_id, install_dir, *, base_url=None, inspect=None,
                  restart=None, deadline_s=None):
     """Activate the exact staged revision through the restricted service boundary.
 
-    Everything is proven again before one durable effect: the hashed external
+    Everything is proven again before the first effect: the hashed external
     references are unchanged, the relay still runs the exact starting revision
     and this transaction's drain is held and quiesced, the stage still
     verifies, the checkout is the prepared original, and the per-user service
@@ -474,8 +477,10 @@ def cmd_activate(transaction_id, install_dir, *, base_url=None, inspect=None,
     expunges the record only once admission is verifiably open. A rollback
     step that itself fails keeps the recovery_required record, its barrier
     and an actionable remedy: the operator finishes it with ``recover``. A
-    step that failed before the first effect still leaves the prepared
-    transaction recoverable through recover-abort.
+    refusal proven before the journal leaves ``prepared`` — the checks above,
+    made while the transaction is still ``prepared`` — leaves it ``prepared``
+    for ``recover-abort``; once the journal advances, every failure is
+    recorded as ``recovery_required`` and is recovered with ``recover``.
     """
     state_dir = _state_dir()
     resolved = Path(install_dir).resolve()
