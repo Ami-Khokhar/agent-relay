@@ -197,6 +197,8 @@ def remembered_session(slug: str, handle: str) -> str:
             data = json.load(handle_file)
     except (OSError, ValueError):
         return ""
+    if not isinstance(data, dict):
+        return ""
     value = data.get(handle)
     return value if isinstance(value, str) else ""
 
