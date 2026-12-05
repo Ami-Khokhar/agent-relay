@@ -17,11 +17,11 @@ _GIT_TIMEOUT = 15
 _RUN_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
-def _git(git_path, repo, *args, allow=(0,)):
+def _git(git_path, repo, *args):
     if team_git.executable(git_path) is None:
         raise TeamHistoryError("git_path must be an absolute path to an executable git")
     try:
-        result = team_git.run(git_path, repo, *args, timeout=_GIT_TIMEOUT, allow=allow)
+        result = team_git.run(git_path, repo, *args, timeout=_GIT_TIMEOUT)
     except team_git.GitCommandError as exc:
         if exc.code is None:
             raise TeamHistoryError("git history operation failed: {}".format(exc.detail)) from exc
@@ -38,6 +38,19 @@ def _repo_lock(repo):
             yield
     except team_git.LockTimeout as exc:
         raise TeamHistoryError(str(exc)) from exc
+
+
+def _destination(repo, relative):
+    """Resolve an export path without creating anything through a planted symlink."""
+    candidate = repo
+    for part in Path(relative).parts:
+        candidate = candidate / part
+        if candidate.is_symlink():
+            raise TeamHistoryError("history export destination is a symlink: {}".format(relative))
+    destination = repo / relative
+    if not destination.resolve().is_relative_to(repo):
+        raise TeamHistoryError("history export path escapes the repository: {}".format(relative))
+    return destination
 
 
 def _decision(event):
@@ -111,14 +124,11 @@ def export_run_history(store, run_id, history_repo, git_path):
             _git(git_path, repo, "init", "--quiet")
         if _git(git_path, repo, "remote"):
             raise TeamHistoryError("history repository has configured remotes; refusing export")
+        # Only tighten permissions after this is known to be our dedicated repo.
         os.chmod(repo, 0o700)
         for relative, content in files.items():
-            destination = repo / relative
+            destination = _destination(repo, relative)
             destination.parent.mkdir(parents=True, exist_ok=True)
-            if destination.is_symlink():
-                raise TeamHistoryError("history export destination is a symlink: {}".format(relative))
-            if not destination.parent.resolve().is_relative_to(repo):
-                raise TeamHistoryError("history export path escapes the repository: {}".format(relative))
             if destination.exists() and destination.read_bytes() == content:
                 continue
             fd, temp_name = tempfile.mkstemp(prefix=".history-", dir=str(destination.parent))
@@ -133,9 +143,9 @@ def export_run_history(store, run_id, history_repo, git_path):
                     os.unlink(temp_name)
         paths = sorted(files)
         prefix = "runs/{}/".format(run_id)
-        # Refuse any staged content this export will not write. Committed files
-        # under this run may legitimately be staged for deletion by a retry;
-        # a hand-staged or foreign file is not generated content.
+        # Refuse any staged content this export will not write or delete. The
+        # allowlist is exactly the generated paths plus the committed paths this
+        # run will remove, never every committed path under the prefix.
         try:
             head = team_git.run(git_path, repo, "rev-parse", "--verify", "--quiet", "HEAD",
                                 timeout=_GIT_TIMEOUT, allow=(0, 1))
@@ -144,8 +154,13 @@ def export_run_history(store, run_id, history_repo, git_path):
         committed = set()
         if head.returncode == 0:
             committed = set(_git(git_path, repo, "ls-tree", "-r", "--name-only", "HEAD", "--", prefix).splitlines())
-        generated = set(paths)
-        allowed = generated | (committed - generated)
+        # `git rm` only removes index entries. A retry after a failed commit may
+        # already have the deletion staged, so separate "still in the index"
+        # (remove now) from "already staged for deletion" (leave it staged).
+        indexed = set(_git(git_path, repo, "ls-files", "--", prefix).splitlines())
+        obsolete = sorted(committed - indexed - set(paths))
+        remove = sorted((committed & indexed) - set(paths))
+        allowed = set(paths) | set(obsolete) | set(remove)
         try:
             staged = team_git.run(git_path, repo, "diff", "--cached", "--name-only", "-z",
                                   timeout=_GIT_TIMEOUT)
@@ -157,10 +172,8 @@ def export_run_history(store, run_id, history_repo, git_path):
             raise TeamHistoryError("history repository has staged files outside this export: {}".format(", ".join(unexpected)))
         if paths:
             _git(git_path, repo, "add", "--", *paths)
-        prior = _git(git_path, repo, "ls-files", "--", prefix).splitlines()
-        obsolete = sorted(set(prior) - set(paths))
-        if obsolete:
-            _git(git_path, repo, "rm", "--quiet", "--", *obsolete)
+        if remove:
+            _git(git_path, repo, "rm", "--quiet", "--", *remove)
         try:
             diff = team_git.run(git_path, repo, "diff", "--cached", "--quiet",
                                 timeout=_GIT_TIMEOUT, allow=(0, 1))

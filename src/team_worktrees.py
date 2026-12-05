@@ -118,7 +118,10 @@ def provision_edit_worktree(source_repo, state_dir, run_id, participant_id, base
             raise WorktreeError("{} must be a real directory: {}".format(label, exc)) from exc
         if not path.is_dir():
             raise WorktreeError("{} must be a real directory".format(label))
-        os.chmod(path, 0o700)
+        try:
+            os.chmod(path, 0o700)
+        except OSError as exc:
+            raise WorktreeError("{} must be a real directory: {}".format(label, exc)) from exc
     if any(hooks_path.iterdir()):
         raise WorktreeError("hook suppression path must be an empty directory")
     target = _owned_path(state, run_id, participant_id)
@@ -145,9 +148,25 @@ def provision_edit_worktree(source_repo, state_dir, run_id, participant_id, base
             rc, _ = _git(git_path, source, "show-ref", "--verify", "--quiet", "refs/heads/" + branch,
                          allow=(0, 1), hooks_path=hooks_path)
             if rc == 0:
-                raise WorktreeError("expected branch already exists without its owned worktree")
-            _git(git_path, source, "worktree", "add", "--quiet", "-b", branch, str(target), base,
-                 hooks_path=hooks_path)
-            os.chmod(target, 0o700)
+                # A failed `worktree add -b` can leave the branch ref behind. Reuse
+                # it only when no worktree holds it and it still descends from the
+                # requested base; otherwise the leftover needs human inspection.
+                _, listing = _git(git_path, source, "worktree", "list", "--porcelain",
+                                  hooks_path=hooks_path)
+                if "branch refs/heads/" + branch in listing.splitlines():
+                    raise WorktreeError("expected branch is already checked out elsewhere")
+                ancestor, _ = _git(git_path, source, "merge-base", "--is-ancestor", base,
+                                   "refs/heads/" + branch, allow=(0, 1), hooks_path=hooks_path)
+                if ancestor != 0:
+                    raise WorktreeError("expected branch already exists without its owned worktree")
+                _git(git_path, source, "worktree", "add", "--quiet", str(target), branch,
+                     hooks_path=hooks_path)
+            else:
+                _git(git_path, source, "worktree", "add", "--quiet", "-b", branch, str(target), base,
+                     hooks_path=hooks_path)
+            try:
+                os.chmod(target, 0o700)
+            except OSError as exc:
+                raise WorktreeError("owned worktree must be a real directory: {}".format(exc)) from exc
             _verify_existing(git_path, target, common, branch, base, hooks_path)
     return {"cwd": str(target), "branch": branch, "base_revision": base}
