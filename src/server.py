@@ -62,11 +62,14 @@ TOKEN_ENV = ("AGENT_RELAY_TOKEN", "A2A_RELAY_TOKEN")
 AGENT_ID_RE = re.compile(r"[A-Za-z0-9_.~-]+")
 ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 TASK_FIELDS = {"agentId", "input", "sessionId", "requestId", "timeoutMs", "cwd", "parentTaskId",
-               "waitMs", "options", "readOnly"}
+               "waitMs", "options", "readOnly", "replyTo"}
 # A role is a named bundle of instructions the owner attaches to a worker in the registry.
 ROLE_FIELDS = {"description", "prompt", "promptFile", "delivery", "inputHeader"}
 ROLE_DELIVERIES = ("prepend", "adapter")
-STATUSES = {"queued", "running", "completed", "failed", "timed_out", "cancelled"}
+# pending_approval and needs_input are waiting states: nothing runs until a person answers, or
+# until the cloud agent answers the question the worker asked.
+STATUSES = {"queued", "running", "completed", "failed", "timed_out", "cancelled",
+            "pending_approval", "needs_input", "denied"}
 # On POSIX each adapter runs in its own process group so cancellation reaches descendants.
 PROCESS_GROUPS = os.name == "posix"
 # Seconds to wait for adapter pipes to drain after the adapter process has exited.
@@ -580,6 +583,26 @@ def _load_roles(config, base_dir):
     return roles
 
 
+def _check_resume(agent_id, agent_type, spec):
+    """Raise unless ``spec`` can continue a harness session: the args carry its id."""
+    def bad(problem):
+        return ValueError(f"Invalid resume: agent {agent_id}: {problem}")
+
+    if agent_type != "command":
+        raise bad("resume needs a command agent: a stdio or http agent is resumed by its caller")
+    if not isinstance(spec, dict):
+        raise bad("resume must be an object with args")
+    unknown = set(spec) - {"args"}
+    if unknown:
+        raise bad(f"resume has an unknown field {sorted(unknown)[0]} (allowed: args)")
+    args = spec.get("args")
+    if (not isinstance(args, list) or not args
+            or not all(isinstance(item, str) and item for item in args)):
+        raise bad("resume.args must be a non-empty array of non-empty strings")
+    if not any("{sessionId}" in item for item in args):
+        raise bad("resume.args must place {sessionId} somewhere, or the session is never named")
+
+
 def load_registry(path):
     with open(path, "r", encoding="utf-8") as handle:
         config = json.load(handle)
@@ -639,6 +662,8 @@ def load_registry(path):
             if agent_type == "http":
                 raise ValueError(f"Invalid readOnly: agent {agent_id}: readOnly needs a command or stdio agent")
             _check_read_only(agent_id, agent_type, raw["readOnly"])
+        if raw.get("resume") is not None:
+            _check_resume(agent_id, agent_type, raw["resume"])
         delegate_to = raw.get("delegateTo")
         if delegate_to is not None and (not isinstance(delegate_to, list) or not all(
                 isinstance(item, str) for item in delegate_to)):
@@ -1134,8 +1159,15 @@ def _sandboxed(agent, task, argv):
 
 
 def _agent_argv(agent, task):
-    """The command line without the task input: the agent's args, then the args its options map to."""
-    return [agent["command"], *agent["args"], *task["_extra_args"]]
+    """The command line without the task input: the agent's args, then the args its options map to.
+
+    A reply that continues a session uses the agent's declared resume args instead, so the harness
+    picks its own conversation up rather than starting a new one.
+    """
+    args = task.get("_resume_args")
+    if args is None:
+        args = agent["args"]
+    return [agent["command"], *args, *task["_extra_args"]]
 
 
 def active_role(agent):
@@ -1249,7 +1281,7 @@ def _run_stdio(agent, task):
                 error=f"Adapter stdin failed: {stdin_error}" if stdin_error else "Adapter returned invalid JSON")
         return
     if (not isinstance(response, dict) or response.get("protocolVersion") != ADAPTER_PROTOCOL
-            or response.get("status") not in ("completed", "failed")):
+            or response.get("status") not in ("completed", "failed", "needs_input")):
         _finish(task, "failed", error="Adapter returned an invalid relay.adapter/v1 response")
         return
     if "output" in response and not isinstance(response["output"], str):
@@ -1260,6 +1292,13 @@ def _run_stdio(agent, task):
         return
     if response["status"] == "failed" and not response.get("error"):
         _finish(task, "failed", error="Adapter reported failure without an error")
+        return
+    if response["status"] == "needs_input":
+        if not isinstance(response.get("question"), str) or not response["question"].strip():
+            _finish(task, "failed", error="Adapter asked for input without a question")
+            return
+        _finish(task, "needs_input", output=response.get("output", ""),
+                question=response["question"].strip())
         return
     _finish(task, response["status"], output=response.get("output", ""), error=response.get("error"))
 
@@ -1454,7 +1493,7 @@ def _run_http(agent, task):
         _finish(task, "failed", error="HTTP adapter returned invalid JSON")
         return
     if (not isinstance(value, dict) or value.get("protocolVersion") != ADAPTER_PROTOCOL
-            or value.get("status") not in ("completed", "failed")):
+            or value.get("status") not in ("completed", "failed", "needs_input")):
         _finish(task, "failed", error="HTTP adapter returned an invalid relay.adapter/v1 response")
         return
     if "output" in value and not isinstance(value["output"], str):
@@ -1466,9 +1505,17 @@ def _run_http(agent, task):
     if value["status"] == "failed" and not value.get("error"):
         _finish(task, "failed", error="Adapter reported failure without an error")
         return
+    if value["status"] == "needs_input" and (
+            not isinstance(value.get("question"), str) or not value["question"].strip()):
+        _finish(task, "failed", error="HTTP adapter asked for input without a question")
+        return
     if not ok:
         _finish(task, "failed", error=value.get("error") or f"HTTP agent returned {code}",
                 output=value.get("output", ""))
+        return
+    if value["status"] == "needs_input":
+        _finish(task, "needs_input", output=value.get("output", ""),
+                question=value["question"].strip())
         return
     _finish(task, value["status"], output=value.get("output", ""), error=value.get("error"))
 
@@ -2376,6 +2423,29 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
     parent_id = request.get("parentTaskId")
     if parent_id is not None and not _valid(parent_id):
         return 400, {"error": "invalid_parent_task_id"}
+    reply_to = request.get("replyTo")
+    if reply_to is not None and not _valid(reply_to):
+        return 400, {"error": "invalid_reply_to"}
+    resume_args = None
+    if reply_to is not None:
+        with LOCK:
+            parent = TASKS.get(reply_to)
+        if parent is None or (_principal is not None
+                              and parent.get("principal") != _principal["id"]):
+            return 404, {"error": "unknown_task"}
+        if parent["status"] != "needs_input":
+            # A reply continues work that stopped to ask, never a task that is still running.
+            return 409, {"error": "parent_not_waiting_for_input",
+                         "message": f"task {reply_to} is {parent['status']}, not needs_input"}
+        # The reply may name another agent, but it continues this session either way.
+        agent = AGENTS.get(request.get("agentId") or parent["agentId"])
+        if agent is None:
+            return 404, {"error": "unknown_agent"}
+        if session_id is None:
+            session_id = parent["sessionId"]
+        if agent.get("resume") is not None:
+            resume_args = [part.replace("{sessionId}", parent["sessionId"])
+                           for part in agent["resume"]["args"]]
     options, _, option_error = _resolve_options(agent, request.get("options"))
     if option_error:
         return 400, {"error": option_error[0], "message": option_error[1]}
@@ -2500,6 +2570,10 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
             task["rolePromptSha256"] = _role_sha(agent)
         if _principal is not None:
             task["principal"] = _principal["id"]
+        if reply_to is not None:
+            task["replyTo"] = reply_to
+        if resume_args is not None:
+            task["_resume_args"] = resume_args
         if request_key:
             task["requestId"] = request_id
             task["_request_key"] = request_key
@@ -2507,6 +2581,13 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
             task["_requested_timeout_ms"] = timeout_ms
             task["_requested_cwd"] = request.get("cwd")
             REQUEST_IDS[request_key] = task
+        if _principal is not None and needs_approval(_principal, agent):
+            # The plan is knowable here, so the record is complete before the answer goes out;
+            # nothing is queued, and approving is what puts it in the queue.
+            task["status"] = "pending_approval"
+            task["approval"] = "pending"
+            TASKS[task["id"]] = task
+            return 202, visible(task)
         TASKS[task["id"]] = task
         QUEUE.append(task)
     return 202, visible(task)
@@ -2568,6 +2649,71 @@ MCP_PATH = "/mcp"
 MCP_HANDLERS = {}
 MCP_HANDLERS_LOCK = threading.Lock()
 PRINCIPALS = {}
+APPROVALS = {}
+APPROVALS_LOCK = threading.Lock()
+
+
+def approvals_path():
+    explicit = _env("AGENT_RELAY_APPROVALS_FILE", "A2A_RELAY_APPROVALS_FILE")
+    return Path(explicit) if explicit else STATE_DIR / "remote" / "approvals.jsonl"
+
+
+def _approval_key(principal_id, agent_id):
+    return f"{principal_id}\0{agent_id}"
+
+
+def load_approvals(path=None):
+    """Replay the standing grants. A grant is one approval of one agent for one key, and it
+    outlives the process because the record is appended before the answer is sent."""
+    global APPROVALS
+    path = Path(path) if path is not None else approvals_path()
+    standing = {}
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(record, dict) or record.get("decision") != "approve":
+                    continue
+                principal_id, agent_id = record.get("principal"), record.get("agent")
+                if isinstance(principal_id, str) and isinstance(agent_id, str):
+                    standing[_approval_key(principal_id, agent_id)] = record.get("at") or ""
+    except FileNotFoundError:
+        standing = {}
+    except OSError as exc:
+        raise ValueError(f"cannot read {path}: {exc}") from exc
+    APPROVALS = standing
+    return APPROVALS
+
+
+def record_approval(principal_id, agent_id, task_id, decision, reason=None):
+    """Append one decision and keep the standing grant in memory. Approval is the durable fact."""
+    path = approvals_path()
+    record = {"at": now_iso(), "principal": principal_id, "agent": agent_id,
+              "taskId": task_id, "decision": decision}
+    if reason:
+        record["reason"] = reason
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with APPROVALS_LOCK:
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record) + "\n")
+        if decision == "approve":
+            APPROVALS[_approval_key(principal_id, agent_id)] = record["at"]
+
+
+def needs_approval(principal, agent):
+    """A writable agent needs one approval per key. A read-only profile needs none: the relay
+    already refuses that agent a write, so unattended use cannot change a file."""
+    if principal is None:
+        return False
+    if agent.get("readOnly") is not None:
+        return False
+    return _approval_key(principal["id"], agent["id"]) not in APPROVALS
 
 
 def load_principals(path=None):
@@ -2801,6 +2947,10 @@ class Handler(BaseHTTPRequestHandler):
                 if method == "GET":
                     return self._workflow_events(query)
                 return self._json(405, {"error": "method_not_allowed"})
+            if path == "/v1/admin/approvals":
+                if method == "POST":
+                    return self._answer_approval()
+                return self._json(405, {"error": "method_not_allowed"})
             if path == "/v1/admin/reload":
                 if method == "POST":
                     return self._reload()
@@ -2876,6 +3026,49 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(404, {"error": "not_found"})
         except Exception as exc:  # noqa: BLE001 - never leak a stack trace to the client
             self._json(500, {"error": "request_failed", "message": str(exc)})
+
+    def _answer_approval(self):
+        """Approve or deny one pending submission. Owner token and loopback only."""
+        if not self._authorized() or not is_loopback(self.client_address[0]):
+            return self._json(403, {"error": "forbidden"})
+        error, payload = self._read_json_body()
+        if error:
+            return self._json(error, payload)
+        task_id = payload.get("taskId")
+        decision = payload.get("decision")
+        reason = payload.get("reason")
+        if not isinstance(task_id, str) or not task_id:
+            return self._json(400, {"error": "invalid_task_id"})
+        if decision not in ("approve", "deny"):
+            return self._json(400, {"error": "invalid_decision",
+                                    "message": "decision must be approve or deny"})
+        if reason is not None and (not isinstance(reason, str) or not _valid(reason, MAX_BODY)):
+            return self._json(400, {"error": "invalid_reason"})
+        with LOCK:
+            task = TASKS.get(task_id)
+            if task is None:
+                return self._json(404, {"error": "unknown_task"})
+            if task["status"] != "pending_approval":
+                return self._json(409, {"error": "not_pending_approval",
+                                        "message": f"task {task_id} is {task['status']}"})
+            principal_id = task.get("principal")
+            if decision == "approve":
+                task["approval"] = "approved"
+                task["status"] = "queued"
+                QUEUE.append(task)
+            else:
+                task["approval"] = "denied"
+                task["status"] = "denied"
+                task["finishedAt"] = now_iso()
+                task["error"] = reason or "denied by the owner"
+                TASK_CONDITION.notify_all()
+            if principal_id is not None:
+                record_approval(principal_id, task["agentId"], task_id, decision, reason)
+            # The answer describes the decision, not the dispatch that follows it.
+            result = visible(task)
+        if decision == "approve":
+            _drain()
+        self._json(200, result)
 
     def _authorized(self):
         if not TOKEN:
@@ -3411,6 +3604,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             path = reload_registry()
             keys = load_principals()
+            load_approvals()
         except (OSError, ValueError) as exc:
             return self._json(400, {"error": "configuration_error", "message": str(exc)})
         return self._json(200, {"ok": True, "agents": len(AGENTS), "registry": str(path),
@@ -3466,8 +3660,10 @@ def main():
         return 1
     try:
         load_principals()
+        load_approvals()
     except (OSError, ValueError) as exc:
-        # A broken principals file closes the remote door instead of opening it to everyone.
+        # A broken principals or approvals file closes the remote door instead of opening it
+        # to everyone, and a corrupt grant record never becomes a standing yes.
         _log(f"Principals configuration error: {exc}", err=True)
         return 1
     REVISION = deployed_revision(CHECKOUT_ROOT)

@@ -24,7 +24,8 @@ import release_discovery
 from feedback import prepare_feedback
 from workflows import STEP_ID_RE
 
-STATUSES = ("queued", "running", "completed", "failed", "timed_out", "cancelled")
+STATUSES = ("queued", "running", "completed", "failed", "timed_out", "cancelled",
+            "pending_approval", "needs_input", "denied")
 WORKFLOW_STATUSES = ("queued", "running", "completed", "failed", "cancelled")
 FALSE_VALUES = ("0", "false", "no", "off")
 SOURCE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -305,7 +306,7 @@ TOOLS = [
     },
     {
         "name": "delegate",
-        "description": "Send a new task to another coding agent (pi, Codex, OpenCode, Claude Code). Use for delegation, orchestration, fan-out, and second opinions. When called from an agent the relay itself started, the relay enforces its delegation policy (allowed targets, no cycles, depth and task budgets) and may refuse the task. The call returns as soon as the relay queues the task and never waits on its own; read it later with get_task or list_tasks, cancel it with cancel_task, or block on it by passing waitMs or calling wait_task with a maxWaitMs. Returns the task object (the existing task when requestId matches an earlier submission). Task objects leave out `input` and carry `inputChars` (its length) instead; get_task with includeInput returns it.",
+        "description": "Send a new task to another coding agent (pi, Codex, OpenCode, Claude Code). Pass replyTo with a task id that ended in needs_input to continue that session instead of starting a new one. A task can also end in pending_approval (the owner has not approved this key for that writable agent yet) or denied. Use for delegation, orchestration, fan-out, and second opinions. When called from an agent the relay itself started, the relay enforces its delegation policy (allowed targets, no cycles, depth and task budgets) and may refuse the task. The call returns as soon as the relay queues the task and never waits on its own; read it later with get_task or list_tasks, cancel it with cancel_task, or block on it by passing waitMs or calling wait_task with a maxWaitMs. Returns the task object (the existing task when requestId matches an earlier submission). Task objects leave out `input` and carry `inputChars` (its length) instead; get_task with includeInput returns it.",
         "inputSchema": {
             "type": "object", "required": ["agentId", "input"], "additionalProperties": False,
             "properties": {
@@ -934,8 +935,14 @@ def create_http_handler(base_url=None, timeout=None, token=None):
                 value = relay("/v1/agents", timeout=timeout)
             elif name == "delegate":
                 args = _arguments_for(rpc, ["agentId", "input", "sessionId", "requestId",
-                                            "timeoutMs", "cwd", "options", "readOnly", "waitMs"])
-                _non_empty(args, "agentId", 128)
+                                            "timeoutMs", "cwd", "options", "readOnly", "waitMs",
+                                            "replyTo"])
+                # A reply continues the session of a task that ended in needs_input, so the
+                # caller names that task instead of repeating the agent and the session.
+                if "replyTo" in args:
+                    _non_empty(args, "replyTo", 128)
+                else:
+                    _non_empty(args, "agentId", 128)
                 _non_empty(args, "input")
                 if "sessionId" in args:
                     _non_empty(args, "sessionId", 128)
@@ -951,7 +958,11 @@ def create_http_handler(base_url=None, timeout=None, token=None):
                     _invalid("readOnly must be true or false")
                 if "waitMs" in args and not _is_positive_int(args["waitMs"]):
                     _invalid("waitMs must be a positive integer")
-                payload = {"agentId": args["agentId"], "input": args["input"]}
+                payload = {"input": args["input"]}
+                if "agentId" in args:
+                    payload["agentId"] = args["agentId"]
+                if "replyTo" in args:
+                    payload["replyTo"] = args["replyTo"]
                 for key in ("sessionId", "requestId", "timeoutMs", "cwd", "options", "readOnly"):
                     if key in args:
                         payload[key] = args[key]

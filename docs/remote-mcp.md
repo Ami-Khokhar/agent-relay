@@ -1,7 +1,8 @@
 # Remote MCP access for cloud agents
 
-Status: design agreed, nothing built. Supersedes the option list in issue #447. The
-communication question in #446 stays open and is out of scope here.
+Status: built through phase 4 in `src/server.py`, `src/mcp_server.py` and `src/principals.py`.
+Retention and the endpoint choice are still open. Supersedes the option list in issue #447.
+The communication question in #446 stays open and is out of scope here.
 
 ## Goal
 
@@ -120,9 +121,11 @@ starting work.
 scope, create the task in `pending_approval`, append the journal record, notify, return
 `{taskId, status: "pending_approval"}`. No process starts.
 
-**Approve.** `relay approve <taskId>` from the owner, or the button on `/board/`. The task
-moves to `queued` and the normal dispatch path runs. `relay deny <taskId> [reason]` moves it
-to `denied` with the reason in `error`.
+**Approve.** `agent-relay approve <taskId>` from the owner. The task moves to `queued` and the
+normal dispatch path runs. `agent-relay deny <taskId> [reason]` moves it to `denied` with the
+reason in `error`. Approval is recorded per key and agent, so the grant then stands and later
+submissions from that key run unattended; a key whose agents all carry a `readOnly` profile
+never reaches this step.
 
 **Poll.** `get_task` returns the state and, when terminal, `output` and `error`. `wait_task`
 holds up to `maxWaitMs`, clamped as today, and returns `waitExpired` when the work is still
@@ -195,14 +198,28 @@ args, with `{sessionId}` substituted, and otherwise the normal command. An agent
 - Rotating a principal token takes effect without a restart.
 - The stdio path still passes its existing tests.
 
+## What is built
+
+| Phase | State |
+| --- | --- |
+| 0 the gate | not run: the Cowork local-MCP test and a real connector round trip still decide the client list |
+| 1 `/mcp` | built: Streamable HTTP, owner token, `MAX_BODY`, notifications answered `202` |
+| 2 principals | built: hashed keys, agent and tool grants, roster and task scoping, per-key concurrency |
+| 3 approval | built: `pending_approval`, the approvals journal, `agent-relay approve` and `deny` |
+| 4 questions and resume | built: `needs_input`, `replyTo`, the registry `resume` field |
+| 5 docs | built: this file and the README section |
+| 6 tests | built: `test/test_mcp_http.py` and `test/test_remote_grant.py` |
+
+The approval gate is narrower than this document first proposed, by the owner's decision on
+5 Dec 2026: a gate on every submission would make an unattended cloud agent useless, so the
+gate covers the first run under a writable grant and read-only grants run freely. The
+submission log is not built yet, and it is what replaces a reviewer on the unattended path.
+
 ## Open decisions
 
-1. Approval surface. Proposed: `/board/` plus `relay approve`. Alternative: a macOS
-   notification only.
-2. Retention for cloud submissions. Proposed: 7 days, output kept, input dropped, on top of
+1. Retention for cloud submissions. Proposed: 7 days, output kept and input dropped, on top of
    `AGENT_RELAY_TASK_RETENTION_MS` which defaults to 0 (keep forever).
-3. Who owns the endpoint. Proposed: a Tailscale Funnel first, then a cloudflared named tunnel
+2. Who owns the endpoint. Proposed: a Tailscale Funnel first, then a cloudflared named tunnel
    with a domain when the `ts.net` name becomes inconvenient.
-
-Each of the three lands in `docs/decisions.md` when it is settled, together with the choice
-against OAuth and against a resident process.
+3. The submission log: which fields, and whether it is a file the person greps or a page on the
+   board. Every decision here needs it before unattended writable work is turned on.

@@ -155,15 +155,19 @@ class PrincipalTests(unittest.TestCase):
         from pathlib import Path
         self.saved = {name: getattr(server, name)
                       for name in ("AGENTS", "TOKEN", "TASKS", "QUEUE", "REQUEST_IDS", "ACTIVE",
-                                   "PRINCIPALS")}
+                                   "PRINCIPALS", "APPROVALS")}
         self.saved_env = os.environ.get("AGENT_RELAY_TOKEN")
         server.AGENTS = {
+            # readOnly profiles keep these agents off the approval path: this file tests grants.
             "echo": {"id": "echo", "type": "command", "command": sys.executable,
-                     "args": ["-c", "print('ok')"], "capabilities": {}},
+                     "args": ["-c", "print('ok')"], "capabilities": {},
+                     "readOnly": {"args": ["--read-only"]}},
             "other": {"id": "other", "type": "command", "command": sys.executable,
-                      "args": ["-c", "print('other')"], "capabilities": {}},
+                      "args": ["-c", "print('other')"], "capabilities": {},
+                      "readOnly": {"args": ["--read-only"]}},
             "slow": {"id": "slow", "type": "command", "command": sys.executable,
-                     "args": ["-c", "import time; time.sleep(5)"], "capabilities": {}},
+                     "args": ["-c", "import time; time.sleep(5)"], "capabilities": {},
+                     "readOnly": {"args": ["--read-only"]}},
         }
         server.TOKEN = TOKEN
         server.TASKS, server.QUEUE, server.REQUEST_IDS, server.ACTIVE = {}, [], {}, 0
@@ -180,6 +184,7 @@ class PrincipalTests(unittest.TestCase):
              "maxConcurrent": 2},
         ]}), encoding="utf-8")
         server.load_principals(path)
+        server.APPROVALS = {}
         server.MCP_HANDLERS.clear()
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         self.httpd.daemon_threads = True

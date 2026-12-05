@@ -354,6 +354,8 @@ $ curl -s http://127.0.0.1:43124/v1/agents
 
 The relay reads the token once at startup, so restart it after rotating. Who may hold the token and what holding it grants is in [Local security model](#local-security-model).
 
+`/mcp` is the one route that also accepts a principal key instead of the owner token. That key is scoped to the agents and tools it names, and to the tasks it submitted; see [Remote access for cloud agents](#remote-access-for-cloud-agents).
+
 ## Submit and inspect work
 
 ```bash
@@ -528,10 +530,53 @@ name. Like every other warn reason, temperature alone does not stop work.
 The relay is a **single-user local service**. Its trust boundary is one bearer token:
 
 - Every `/v1/` route (agents, task submission, reads, listing, cancellation, reload) requires `Authorization: Bearer <token>`; otherwise it returns `401`. `/healthz` stays open and returns no task data. The token comes from `AGENT_RELAY_TOKEN`, else the file at `AGENT_RELAY_TOKEN_FILE` (default `~/.config/agent-relay/token`). If you set `AGENT_RELAY_TOKEN`, the relay writes no token file, so give every client the same value: the MCP server's environment and, for agents that delegate, `"inheritEnv": ["AGENT_RELAY_TOKEN"]`. The relay creates the file with mode `0600` on first start and refuses a symlinked file or, on POSIX, one other users can read. The token is read once at startup: after rotating it, restart the relay. `scripts/smoke.sh` accepts only the letters, digits, `-` and `_` the relay generates. The MCP client refuses (`insecure_relay_url`) to send the token over `http://` to a non-loopback relay. The token is never returned by the API or logged. `curl -H` puts it in the process list, so on a shared machine pass it with `curl -K` instead (as `scripts/smoke.sh` does).
-- Anyone holding the token is the owner: they can run every registered agent and read every stored task's `input`, `output`, `error`, and `cwd`. A `sessionId` is a filter, not an access-control boundary. There is no per-client task ownership; do not share the token with clients that must not see each other's prompts and results.
+- Anyone holding the owner token is the owner: they can run every registered agent and read every stored task's `input`, `output`, `error`, and `cwd`. A `sessionId` is a filter, not an access-control boundary. Do not give the owner token to a client that must not see another client's prompts and results; give it a principal key instead (see [Remote access for cloud agents](#remote-access-for-cloud-agents)), which names the agents it may use and sees only the tasks it submitted.
 - Browser requests are refused. A request with an `Origin` header gets `403 origin_not_allowed` unless that origin is listed in `AGENT_RELAY_ALLOWED_ORIGINS` (comma-separated). The list is for non-browser clients that happen to send `Origin`: the relay sends no CORS headers and does not answer preflight `OPTIONS`, so a browser page cannot use the API even when its origin is listed. `POST /v1/tasks` requires `content-type: application/json` (`415` otherwise), so a cross-site "simple" form or `text/plain` POST cannot submit work.
 - The listener binds to loopback (`A2A_RELAY_HOST`, default `127.0.0.1`), which still lets other local processes connect, so they need the token too. The relay has no TLS. It refuses a non-loopback `A2A_RELAY_HOST` unless `AGENT_RELAY_UNSAFE_ALLOW_NON_LOOPBACK=1` is set, and then prints a warning at startup. Use that only behind an authenticated HTTPS proxy.
 - An `http` adapter receives the complete task prompt. The relay refuses a registry entry that sends it over cleartext `http://` to a non-loopback host unless the entry sets `"allowInsecureHttp": true`; use `https://` for any remote adapter, and register only endpoints you trust. The relay never follows adapter redirects: a `3xx` response fails the task, so the prompt only reaches the configured URL.
+
+## Remote access for cloud agents
+
+A cloud agent whose harness runs in a vendor cloud can use the agents on this machine over one published path, `/mcp`. The relay keeps the owner token for itself; each cloud client gets its own key, and nothing else on the relay is published.
+
+```bash
+# 1. A key per client. The value is generated and shown once; only its hash is stored.
+python3 -c '
+import hashlib, json, pathlib, secrets
+key = secrets.token_urlsafe(32)
+path = pathlib.Path.home() / ".config/agent-relay/principals.json"
+document = json.loads(path.read_text()) if path.exists() else {"principals": []}
+document["principals"].append({
+    "id": "claude-cowork",
+    "tokenSha256": hashlib.sha256(key.encode()).hexdigest(),
+    "agents": ["pi", "codex-review"],
+    "tools": ["list_agents", "delegate", "get_task", "wait_task"],
+    "maxConcurrent": 1,
+    "maxTasksPerHour": 0,
+})
+path.parent.mkdir(parents=True, exist_ok=True)
+path.write_text(json.dumps(document, indent=2))
+path.chmod(0o600)
+print(key)
+'
+
+# 2. A public 443 endpoint. Nothing connects to this Mac: the tunnel holds an outbound link.
+tailscale funnel --bg --https=443 http://127.0.0.1:43124     # https://<machine>.<tailnet>.ts.net
+# or: cloudflared tunnel --url http://127.0.0.1:43124       # a trycloudflare.com URL for a test
+```
+
+- What a key may do. `agents` is the roster it can see and use, `tools` is a subset of `list_agents`, `delegate`, `get_task`, `wait_task` and `cancel_task`, and `maxConcurrent` caps its running tasks. A key naming an agent outside its list gets `403 agent_not_allowed` and no task; a tool outside its list is refused with `tool_not_allowed`. A task it submits carries `principal` and is invisible to every other key: `get_task` on another key's task answers `404 unknown_task`, and a repeated `requestId` creates a second task rather than replaying someone else's.
+- Writable work needs one decision. A key whose agent list holds only agents with a `readOnly` profile runs unattended, because the relay already refuses those a write. A key aiming at any other agent creates the task in `pending_approval` and starts nothing until you answer it:
+
+```bash
+agent-relay approve <taskId>          # runs it, and the grant then stands for that key and agent
+agent-relay deny <taskId> "reason"    # records the reason as the task error
+```
+
+  The decision is appended to `~/.local/state/agent-relay/remote/approvals.jsonl` before the answer is sent, and replayed at startup, so a standing grant survives a restart and a half-written one never does. Read-only grants need no approval at all.
+- A question comes back to the caller. A `stdio` or `http` adapter may answer with `{"status": "needs_input", "question": "..."}`, which ends the task as `needs_input` with the question on the record. The cloud agent continues with `delegate` and `replyTo` naming that task: the new task inherits the session and, when the agent declares a `resume` argument list, runs it with `{sessionId}` substituted, so the harness continues its own conversation. `resume` needs a `command` agent and must name `{sessionId}` somewhere, or the registry is refused at load.
+- The endpoint has no TLS and binds loopback. Publishing it means a TLS proxy in front, and the relay refuses a non-loopback `A2A_RELAY_HOST` unless `AGENT_RELAY_UNSAFE_ALLOW_NON_LOOPBACK=1` is set. Publish `/mcp` and nothing else: `/v1/`, `/board/` and the artifact service stay on loopback. Set `A2A_RELAY_AUTOSTART=0` in the remote configuration so a caller can never start a relay process.
+- Settings: `AGENT_RELAY_PRINCIPALS_FILE` (default `~/.config/agent-relay/principals.json`) and `AGENT_RELAY_APPROVALS_FILE` (default `$STATE_DIR/remote/approvals.jsonl`). `POST /v1/admin/reload` re-reads both; a principals file that cannot be validated refuses every key rather than granting the owner's authority.
 
 ## Recursive delegation
 
