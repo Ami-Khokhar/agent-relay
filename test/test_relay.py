@@ -20,8 +20,8 @@ from urllib import error as urlerror
 from urllib import request as urlrequest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from relay_helpers import (PRINT_ARGV, ROOT, PYTHON, Relay, SERVER, start_http_server,
-                           stop_http_server)
+from relay_helpers import (PRINT_ARGV, ROOT, PYTHON, Relay, SERVER, STDIO_ARGV,
+                           start_http_server, stop_http_server)
 
 sys.path.insert(0, os.path.join(ROOT, "src"))
 import server
@@ -290,18 +290,35 @@ class RelayTests(unittest.TestCase):
                 "POST", "/v1/tasks", '{"agentId": "echo", "input": "\\ud800"}')
             self.assertEqual(status, 400)
             self.assertEqual(payload["error"], "invalid_input")
-            status, payload = relay.request(
-                "POST", "/v1/tasks", '{"agentId": "echo", "input": "hello", "cwd": "/tmp/a\\u0000b"}')
-            self.assertEqual(status, 400)
-            self.assertEqual(payload["error"], "invalid_cwd")
-            status, payload = relay.request(
-                "POST", "/v1/tasks", '{"agentId": "echo", "input": "hello", "cwd": "/tmp/\\ud800"}')
-            self.assertEqual(status, 400)
-            self.assertEqual(payload["error"], "invalid_cwd")
+            for cwd in ('"/tmp/a\\u0000b"', '"/tmp/\\ud800"'):
+                status, payload = relay.request(
+                    "POST", "/v1/tasks",
+                    '{"agentId": "echo", "input": "hello", "cwd": %s}' % cwd)
+                self.assertEqual(status, 400)
+                self.assertEqual(payload["error"], "invalid_cwd")
+                # The path is malformed, not missing: naming it "not a directory" sends the
+                # caller to create something that cannot exist.
+                self.assertIn("UTF-8 path without NUL bytes or unpaired surrogates",
+                              payload["message"])
+                self.assertNotIn("not a directory", payload["message"])
             _, listing = relay.request("GET", "/v1/tasks")
             self.assertEqual(listing["tasks"], [])
         finally:
             relay.close()
+
+        # A stdio adapter's payload escapes a surrogate safely, but the input contract is the
+        # same for every agent type, so the refusal is too.
+        stdio = Relay({"id": "stdio", "type": "stdio", "command": PYTHON,
+                       "args": ["-c", STDIO_ARGV]})
+        try:
+            status, payload = stdio.request(
+                "POST", "/v1/tasks", '{"agentId": "stdio", "input": "\\ud800"}')
+            self.assertEqual(status, 400)
+            self.assertEqual(payload["error"], "invalid_input")
+            _, listing = stdio.request("GET", "/v1/tasks")
+            self.assertEqual(listing["tasks"], [])
+        finally:
+            stdio.close()
 
     def test_deduplicates_task_submission_by_request_id_and_rejects_conflicting_reuse(self):
         relay = Relay({"id": "echo", "command": PYTHON, "args": ["-c", "import sys; print(sys.argv[1])"]})
@@ -703,16 +720,17 @@ class RelayTests(unittest.TestCase):
 class SubmitWaitEvictionTests(unittest.TestCase):
     """A blocking submission answers 404 when its task left the store before the read.
 
-    Runs the real handler in process so the store seam can be injected: the window that drops a
-    task between the wait's wake-up and its next read (the waiter re-acquiring LOCK after
-    ``_finish``) cannot be hit on demand from a subprocess.
+    Runs the real handler in process so the store can be driven through its own ``_forget``
+    path while a submission waits: the window that drops a task after its wait began cannot be
+    hit on demand from a subprocess. The adapter is a real command that blocks, so the task is
+    still running (and the waiter still blocked) when the real eviction runs.
     """
 
     def setUp(self):
         self.saved = {name: getattr(server, name)
                       for name in ("AGENTS", "TOKEN", "TASKS", "QUEUE", "REQUEST_IDS", "ACTIVE")}
         server.AGENTS = {"echo": {"id": "echo", "type": "command", "command": PYTHON,
-                                  "args": ["-c", "print('ok')"]}}
+                                  "args": ["-c", "import time; time.sleep(30)"]}}
         server.TOKEN = "relay-test-token"
         server.TASKS, server.QUEUE, server.REQUEST_IDS, server.ACTIVE = {}, [], [], 0
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
@@ -739,18 +757,46 @@ class SubmitWaitEvictionTests(unittest.TestCase):
             return exc.code, json.loads(exc.read().decode("utf-8"))
 
     def test_a_wait_whose_task_was_evicted_before_the_read_answers_404(self):
-        def evict(task_id, wait_ms):
-            # What _purge_expired and _make_room do to a finished task: drop it from the store.
-            with server.LOCK:
-                server.TASKS.pop(task_id, None)
-            return None
+        result = {}
 
-        with mock.patch.object(server, "_wait_for_terminal", side_effect=evict), \
-                mock.patch.object(server, "_drain", lambda: None):
-            status, payload = self.submit({"agentId": "echo", "input": "x", "waitMs": 5000})
-        self.assertEqual(status, 404)
-        self.assertEqual(payload, {"error": "unknown_task"})
-        self.assertEqual(server.TASKS, {})
+        def submit():
+            result["response"] = self.submit({"agentId": "echo", "input": "x", "waitMs": 5000})
+
+        thread = threading.Thread(target=submit, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 10
+        task = None
+        while time.monotonic() < deadline:
+            with server.LOCK:
+                running = [item for item in server.TASKS.values()
+                           if item["status"] == "running"]
+                if running:
+                    task = running[0]
+                    break
+            time.sleep(0.01)
+        self.assertIsNotNone(task, "the submission never started a task")
+        try:
+            # The waiter is blocked in the real _wait_for_terminal; the store's own eviction
+            # (_purge_expired / _make_room) drops the task through _forget, whose notify_all
+            # is what wakes the waiter to read a missing record.
+            with server.LOCK:
+                server._forget(task)
+            thread.join(10)
+            self.assertFalse(thread.is_alive(), "the submission did not answer after eviction")
+            status, payload = result["response"]
+            self.assertEqual(status, 404)
+            self.assertEqual(payload, {"error": "unknown_task"})
+            self.assertNotIn(task["id"], server.TASKS)
+        finally:
+            # The adapter is still sleeping; stop it and let _release free its active slot.
+            server._terminate_task(task)
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                with server.LOCK:
+                    if "_counted" not in task and "_proc" not in task:
+                        break
+                time.sleep(0.01)
+            self.assertNotIn("_counted", task)
 
 
 class RelayLogLineTests(unittest.TestCase):

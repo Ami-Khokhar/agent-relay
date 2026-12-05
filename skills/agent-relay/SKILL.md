@@ -121,10 +121,13 @@ Per-agent optional fields:
 - `description` — free text shown by `GET /v1/agents`.
 - `model` — the model this worker runs (for example `glm-5.3-flash`), returned by
   `GET /v1/agents`, so a caller picks a worker by data instead of matching `name` prose.
+  A non-blank string, stored trimmed, so the listing shows the value that was validated.
   Omit it and the listing omits the key.
 - `tags` — labels for this worker (for example `["reviewer"]`), returned by
   `GET /v1/agents`; `GET /v1/agents?tag=reviewer` lists only the agents carrying that tag,
-  and an unknown tag returns an empty list. Omit it and the listing omits the key.
+  and an unknown tag returns an empty list. Each tag must be a non-blank string and is stored
+  trimmed, so the listing shows the values that were validated; a `?tag=` value is matched as
+  sent and is not trimmed. Omit it and the listing omits the key.
 - `delegateTo` — agent IDs this agent's tasks may delegate to; `[]` forbids delegation. Omit
   to allow any registered agent.
 - `options` — named per-task options, each value mapped to fixed args, for example
@@ -467,9 +470,10 @@ non-completed need for `all`, or no completed need for `any`). Every step report
 `finishedAt`: `startedAt` when the relay begins the attempt (rendering and submitting its
 tasks), `finishedAt` when the step becomes terminal. A step that never started (`pending`,
 `skipped`, or `cancelled` before its attempt began) keeps both null; a step whose attempt
-failed before submitting a task is `failed` with both stamped and `attempts` 0. A run view
-adds `attemptTimes`, one `{startedAt, finishedAt}` window per submitted attempt and empty
-when nothing was submitted — so a report can give each step its own time window without
+failed before submitting every task is `failed` with both stamped and `attempts` 0. A run view
+adds `attemptTimes`, one `{startedAt, finishedAt}` window per attempt whose every task was
+submitted and empty when no attempt got that far (including a `foreach` attempt refused after
+some items were submitted) — so a report can give each step its own time window without
 reading task ids.
 
 ```
@@ -618,7 +622,7 @@ relay rejects malformed envelopes, non-string `output`/`error`, and failures wit
 | `400 invalid_wait` | `waitMs` is not an integer from 1 to `A2A_RELAY_MAX_WAIT_MS`; the message names the range. The MCP `wait_task` and `delegate` clamp instead. |
 | `400 unknown_field` | A request field is misspelled or unsupported; the message names it. |
 | `400 read_only_unsupported` / `cwd_required` / `invalid_read_only` | `readOnly: true` was sent to an agent without a readOnly profile (or whose sandbox needs macOS), to a sandboxed agent with no `cwd`, or `readOnly` is not a boolean; pick an agent that `list_agents` shows as `readOnly: supported`. |
-| `400 invalid_input` | A `readOnly` task's input starts with `-` and the `command` agent's profile has `args` but no `inputSeparator`, so the input could be read as an option. Start the input with another character, or ask the owner to add `inputSeparator` (for example `"--"`) to the profile. |
+| `400 invalid_input` | A `readOnly` task's input starts with `-` and the `command` agent's profile has `args` but no `inputSeparator`, so the input could be read as an option; or the input contained an unpaired surrogate from a JSON escape. Start the input with another character, add `inputSeparator` (for example `"--"`) to the profile, or send valid UTF-8 text. |
 | `400 unknown_option` / `invalid_option_value` / `invalid_options` | `options` names an option the agent does not declare, a value it does not allow, or is not an object of strings; check `list_agents`. |
 | Task `failed`, error starts `read_only_git_unknown:` | A `readOnly` sandboxed task's `cwd` is in a git repository but git could not locate its metadata, so the relay did not run it with less protection. Fix git for that directory (the relay ignores the global git config, so `safe.directory` there does not apply) or submit without `readOnly`. |
 | Task `failed`, error starts with a submission code (`read_only_unsupported:`, `unknown_option:`, `cwd_required:` ...) | The registry was reloaded while the task was queued and the new entry no longer allows what the task asked for. Resubmit against the current `list_agents`. |

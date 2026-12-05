@@ -388,7 +388,7 @@ class McpHandlerTests(unittest.TestCase):
         finally:
             upstream.close()
 
-    def test_the_get_workflow_description_names_every_step_field_the_run_view_carries(self):
+    def test_the_get_workflow_description_names_the_step_timing_and_result_fields(self):
         tool = next(tool for tool in mcp_server.TOOLS if tool["name"] == "get_workflow")
         for field in ("status", "attempts", "startedAt", "finishedAt", "attemptTimes",
                       "output", "error"):

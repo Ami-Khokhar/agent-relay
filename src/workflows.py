@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import threading
 import time
@@ -79,9 +80,11 @@ def _encodable(text):
     """True when ``text`` survives a UTF-8 encode.
 
     ``json.loads`` accepts an escape such as ``"\\ud800"`` and hands back a lone surrogate. The
-    engine encodes a step input to measure it, and the cwd resolver hands the path to ``os.path``,
-    so either raises ``UnicodeEncodeError`` outside the validation it should have failed, and the
-    blanket handler answers 500. Both are refused here, before a run exists.
+    engine encodes a step input to measure it, and a ``foreach`` item becomes a task input
+    verbatim, so either raises ``UnicodeEncodeError`` outside the validation it should have
+    failed, and the blanket handler answers 500. Both are refused here, before a run exists.
+    Paths use ``os.fsencode`` instead, because the filesystem codec accepts the
+    ``surrogateescape`` form of a real non-UTF-8 name.
     """
     try:
         text.encode("utf-8")
@@ -274,6 +277,14 @@ def validate_spec(spec, agents, max_steps, max_foreach, max_body, max_command_in
                 return bad("invalid_foreach",
                            f"Step {step_id}.foreach items must be non-empty strings of at most "
                            f"{MAX_ITEM_CHARS} characters")
+            # An item becomes a task input verbatim, so the same UTF-8 check that guards the
+            # template must guard each rendered value: a surrogate here would raise inside the
+            # executor after a 202, and the first journal write would fail with it.
+            for item_index, item in enumerate(foreach):
+                if not _encodable(item):
+                    return bad("invalid_foreach",
+                               f"steps[{position}].foreach item {item_index} must be UTF-8 text; "
+                               f"it contains an unpaired surrogate")
 
         timeout = raw.get("timeoutMs")
         if timeout is not None:
@@ -288,12 +299,19 @@ def validate_spec(spec, agents, max_steps, max_foreach, max_body, max_command_in
         if cwd is not None:
             if not isinstance(cwd, str) or not cwd:
                 return bad("invalid_cwd", f"Step {step_id}.cwd must be a non-empty string")
-            # os.path.realpath rejects a NUL and cannot encode a lone surrogate, so refuse both
-            # before the run exists instead of letting the resolver raise.
-            if "\0" in cwd or not _encodable(cwd):
+            # os.path.realpath rejects a NUL and needs filesystem bytes, so refuse both before
+            # the run exists instead of letting the resolver raise. os.fsencode accepts the
+            # surrogateescape form of a non-UTF-8 directory name, which stat and Popen resolve.
+            if "\0" in cwd:
                 return bad("invalid_cwd",
                            f"steps[{position}].cwd must be a path that is UTF-8 text without a "
                            f"NUL")
+            try:
+                os.fsencode(cwd)
+            except UnicodeEncodeError:
+                return bad("invalid_cwd",
+                           f"steps[{position}].cwd must be expressible as filesystem bytes; it "
+                           f"contains an unpaired surrogate")
 
         # The relay is the authority on whether this agent can honour these; the shape is checked
         # here so an obvious mistake is a 400 rather than a step that fails when it is launched.
@@ -479,9 +497,15 @@ class WorkflowEngine:
                 continue
             resolved, error = self._resolve_cwd(agents[step["agentId"]], step["cwd"])
             if error:
-                message = (f"Step {step['id']}: cwd is not inside an allowed root for agent "
-                           f"{step['agentId']}" if error == "cwd_not_allowed"
-                           else f"Step {step['id']}: cwd is not a directory: {step['cwd']}")
+                if error == "cwd_not_allowed":
+                    message = (f"Step {step['id']}: cwd is not inside an allowed root for agent "
+                               f"{step['agentId']}")
+                elif error == "malformed_cwd":
+                    message = (f"Step {step['id']}: cwd must be a UTF-8 path without NUL bytes "
+                               f"or unpaired surrogates")
+                    error = "invalid_cwd"
+                else:
+                    message = f"Step {step['id']}: cwd is not a directory: {step['cwd']}"
                 return 400, {"error": error, "message": message}
             step["cwd"] = resolved
         request_id = normalized.pop("requestId", None)

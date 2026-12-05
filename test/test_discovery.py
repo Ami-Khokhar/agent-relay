@@ -139,7 +139,7 @@ class AgentMetadataTests(unittest.TestCase):
         path = os.path.join(directory, "agents.json")
         for field, value, message in (
                 ("model", "   ", "model must be a non-blank string"),
-                ("tags", [" ", "\t"], "tags must be an array of non-blank strings")):
+                ("tags", [" ", "\t"], "tags[0] must be a non-blank string")):
             with self.subTest(field=field):
                 with open(path, "w", encoding="utf-8") as handle:
                     json.dump({"agents": [{"id": "x", "command": PYTHON, "args": [],

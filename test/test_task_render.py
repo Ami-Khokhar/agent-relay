@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -47,6 +49,25 @@ class RacingTask(dict):
             if not server.LOCK._is_owned():
                 self["finishedAt"] = "2026-01-01T00:00:00.000Z"
                 self["output"] = "written by the worker while the poll was rendering"
+            yield from view
+
+        return walk()
+
+
+class CancellationRaceTask(dict):
+    """The task dict a cancellation is rendering while a writer inserts a visible field.
+
+    The field is deliberately not ``_``-prefixed: ``visible()`` filters private keys, so only a
+    visitor-visible insert can prove the cancellation snapshot was taken under LOCK.
+    """
+
+    def items(self):
+        view = iter(super().items())
+
+        def walk():
+            yield next(view)
+            if not server.LOCK._is_owned():
+                self["cancellationNote"] = "written while the cancellation rendered"
             yield from view
 
         return walk()
@@ -174,38 +195,71 @@ class TaskRenderTests(unittest.TestCase):
         self.assertNotIn("finishedAt", body)
 
     def test_cancellation_answers_from_the_snapshot_taken_under_the_lock(self):
-        task = _task()
+        task = _task(kind=CancellationRaceTask)
         self.add_task(task)
         status, body = self.delete("/v1/tasks/" + task["id"])
         self.assertEqual(status, 200, body)
         self.assertEqual(body["status"], "cancelled")
-        self.assertNotIn("_finished", body)
+        # The insert only happens when LOCK is free, so this is absent when the render holds it.
+        self.assertNotIn("cancellationNote", body)
 
-    def test_a_worker_start_writes_the_task_dict_only_under_the_lock(self):
-        task = _task(kind=LockGuardTask, timeoutMs=5000)
+    def test_a_worker_start_and_finish_write_the_task_dict_only_under_the_lock(self):
+        gate_dir = tempfile.mkdtemp(prefix="a2a-render-gate-")
+        self.addCleanup(shutil.rmtree, gate_dir, True)
+        gate = os.path.join(gate_dir, "open")
+        script = (
+            "import pathlib, sys, time\n"
+            "gate = pathlib.Path(sys.argv[1])\n"
+            "while not gate.exists():\n"
+            "    time.sleep(0.005)\n"
+            "print('ok')\n"
+        )
+        task = _task(kind=LockGuardTask, timeoutMs=10000)
         self.add_task(task)
         agent = {"id": "echo", "type": "command",
-                 "command": sys.executable, "args": ["-c", "print('ok')"]}
+                 "command": sys.executable, "args": ["-c", script, gate]}
         task.armed = True
-        with mock.patch.dict(server.AGENTS, {"echo": agent}), \
-                mock.patch.object(server, "ACTIVE", 0):
+        # ACTIVE is 0 on a clean in-process relay; asserting the capacity is free avoids
+        # patching a counter the worker thread is concurrently decrementing.
+        self.assertLess(server.ACTIVE, server.MAX_ACTIVE)
+        with mock.patch.dict(server.AGENTS, {"echo": agent}):
             with server.LOCK:
                 server.QUEUE.append(task)
             self.addCleanup(_dequeue, task)
             server._drain()
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline:
-                with server.TASK_CONDITION:
+                with server.LOCK:
+                    if task["status"] == "running":
+                        break
+                time.sleep(0.005)
+            self.assertEqual(task["status"], "running", task)
+            # Render while the worker is blocked at the gate: the dispatch fields are present
+            # and no write has escaped LOCK.
+            for _ in range(5):
+                status, listing = self.get("/v1/tasks")
+                self.assertEqual(status, 200, listing)
+            with open(gate, "w", encoding="utf-8") as handle:
+                handle.write("go")
+            while time.monotonic() < deadline:
+                status, listing = self.get("/v1/tasks")
+                self.assertEqual(status, 200, listing)
+                with server.LOCK:
                     if task["status"] not in ("queued", "running"):
                         break
-                    server.TASK_CONDITION.wait(0.05)
+                time.sleep(0.005)
+            # Wait for _release so the active slot is back before this test returns.
+            while time.monotonic() < deadline:
+                with server.LOCK:
+                    if "_counted" not in task and "_proc" not in task:
+                        break
+                time.sleep(0.005)
         self.assertEqual(task["status"], "completed", task)
         self.assertEqual(task["output"], "ok")
-        # The drain and finish fields (_deadline, _extra_args, _sandbox, startedAt, _proc,
-        # finishedAt, output) were all written with LOCK held, including from the worker thread.
+        # The drain, spawn and finish fields (_deadline, _extra_args, _sandbox, startedAt,
+        # _proc, finishedAt, output) were all written with LOCK held, including from the worker.
         self.assertEqual(task.violations, [])
-        status, listing = self.get("/v1/tasks")
-        self.assertEqual(status, 200, listing)
+        self.assertNotIn("_counted", task)
         status, body = self.get("/v1/tasks/" + task["id"])
         self.assertEqual(status, 200, body)
         self.assertEqual(body["status"], "completed")

@@ -347,11 +347,12 @@ def visible(task, include_input=False):
     """The task as clients see it. The prompt is left out unless asked for: callers already
     hold it, and echoing it on every poll fills their context. inputChars is always there.
 
-    Rendered while LOCK is held, because every write to a live task dict holds it: the worker
-    side stamps _deadline/startedAt as a task starts and finishedAt/output as it finishes, and a
-    render that walked the dict outside the lock could raise "dictionary changed size during
-    iteration" and turn an ordinary poll into a 500. LOCK is reentrant, so a caller that already
-    holds it stays correct, and the body then describes one snapshot no writer can half-update.
+    Rendered while LOCK is held, because every write to a live task dict holds it: the dispatch
+    side stamps _deadline/startedAt before the worker thread exists, the worker side stamps
+    finishedAt/output as it finishes, and a render that walked the dict outside the lock could
+    raise "dictionary changed size during iteration" and turn an ordinary poll into a 500.
+    LOCK is reentrant, so a caller that already holds it stays correct, and the body then
+    describes one snapshot no writer can half-update.
     See "Every write to a live task dict holds LOCK" in docs/decisions.md.
     """
     with LOCK:
@@ -653,10 +654,13 @@ def load_registry(path):
             metadata["model"] = model.strip()
         tags = raw.get("tags")
         if tags is not None:
-            if not isinstance(tags, list) or not all(
-                    isinstance(item, str) and item.strip() for item in tags):
+            if not isinstance(tags, list):
                 raise ValueError(f"Invalid tags: agent {agent_id}: tags must be an array of "
                                  "non-blank strings")
+            for index, item in enumerate(tags):
+                if not isinstance(item, str) or not item.strip():
+                    raise ValueError(f"Invalid tags: agent {agent_id}: tags[{index}] must be a "
+                                     "non-blank string")
             metadata["tags"] = [item.strip() for item in tags]
         role = raw.get("role")
         if role is not None:
@@ -1638,9 +1642,11 @@ def _valid(value, limit=128):
 def _encodable(text):
     """True when ``text`` survives a UTF-8 encode.
 
-    ``json.loads`` accepts an escape such as ``"\\ud800"`` and hands back a lone surrogate, and a
-    path built the same way reaches ``os.path``. Encoding those raises ``UnicodeEncodeError``,
-    which would surface as a 500, so callers refuse them as malformed input first.
+    ``json.loads`` accepts an escape such as ``"\\ud800"`` and hands back a lone surrogate.
+    Encoding that for the input size check raises ``UnicodeEncodeError``, which would surface as
+    a 500, so the input check refuses it as malformed input first. Paths use ``os.fsencode``
+    separately, because the filesystem codec accepts the ``surrogateescape`` form of a real
+    non-UTF-8 name.
     """
     try:
         text.encode("utf-8")
@@ -1666,10 +1672,15 @@ def _resolve_task_cwd(agent, requested):
         return None, None
     if not isinstance(requested, str) or not requested:
         return None, "invalid_cwd"
-    # os.path.realpath rejects a NUL and cannot encode a lone surrogate, so refuse both here: a
-    # ValueError out of realpath would reach the handler's blanket except and answer 500.
-    if "\0" in requested or not _encodable(requested):
-        return None, "invalid_cwd"
+    # os.path.realpath rejects a NUL and needs filesystem bytes, so refuse both here: a ValueError
+    # or UnicodeEncodeError out of realpath would reach the handler's blanket except and answer
+    # 500. os.fsencode accepts the surrogateescape form of a non-UTF-8 name, which stat resolves.
+    if "\0" in requested:
+        return None, "malformed_cwd"
+    try:
+        os.fsencode(requested)
+    except UnicodeEncodeError:
+        return None, "malformed_cwd"
     candidate = os.path.realpath(requested)
     roots = list(agent.get("allowedRoots") or [])
     if agent.get("cwd"):
@@ -2390,9 +2401,15 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
         cwd_agent = {**agent, "allowedRoots": [*(agent.get("allowedRoots") or []), _team_cwd]}
     task_cwd, cwd_error = _resolve_task_cwd(cwd_agent, requested_cwd)
     if cwd_error:
-        message = (f"cwd is not inside an allowed root for agent {agent['id']}"
-                   if cwd_error == "cwd_not_allowed"
-                   else f"cwd is not a directory: {request.get('cwd')}")
+        if cwd_error == "cwd_not_allowed":
+            message = f"cwd is not inside an allowed root for agent {agent['id']}"
+        elif cwd_error == "malformed_cwd":
+            # No directory can be created from a NUL or an unpaired surrogate, so naming the
+            # directory as missing sends the caller down a path that cannot work.
+            message = "cwd must be a UTF-8 path without NUL bytes or unpaired surrogates"
+            cwd_error = "invalid_cwd"
+        else:
+            message = f"cwd is not a directory: {request.get('cwd')}"
         return 400, {"error": cwd_error, "message": message}
     # Without a cwd the sandbox would have no tree to protect, so the run would not be read-only.
     no_cwd = _cwd_required(agent, task_cwd) if read_only else None
@@ -3056,7 +3073,9 @@ class Handler(BaseHTTPRequestHandler):
         every caller that asks for a document sends exactly one response. Pass
         ``document=False`` for a route that takes no document (``_kill_workflows`` and
         ``_resume_workflow``): the body is read and dropped, so only its framing matters and
-        any valid JSON is accepted, with ``None`` returned in place of the payload.
+        any valid JSON is accepted, with ``None`` returned in place of the payload. Those two
+        callers discard every failure tuple, so a malformed or oversized body is answered with
+        the route's own response rather than this one.
         """
         if document:
             content_type = (self.headers.get("content-type") or "").split(";")[0].strip().lower()
