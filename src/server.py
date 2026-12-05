@@ -2552,6 +2552,27 @@ WORKFLOW_ENGINE = WorkflowEngine(
 )
 
 
+MCP_PATH = "/mcp"
+MCP_HANDLERS = {}
+MCP_HANDLERS_LOCK = threading.Lock()
+
+
+def mcp_handler(base_url):
+    """The stdio tool table, served over HTTP.
+
+    ``mcp_server.create_http_handler`` maps tool arguments onto ``/v1`` calls. Serving that same
+    map at ``/mcp`` keeps one description of every tool instead of a second copy in this file.
+    The handler is built once per base URL and reused, so a request costs no re-import.
+    """
+    with MCP_HANDLERS_LOCK:
+        handler = MCP_HANDLERS.get(base_url)
+        if handler is None:
+            import mcp_server
+            handler = mcp_server.create_http_handler(base_url=base_url)
+            MCP_HANDLERS[base_url] = handler
+        return handler
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "agent-relay"
@@ -2572,6 +2593,49 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("content-length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _mcp(self):
+        """Answer one JSON-RPC request over Streamable HTTP, with the stdio tool table."""
+        header = self.headers.get("content-length")
+        try:
+            length = int(header) if header is not None else 0
+        except ValueError:
+            return self._json(400, {"error": "invalid_content_length"})
+        if length < 0:
+            return self._json(400, {"error": "invalid_content_length"})
+        if length > MAX_BODY:
+            # Refused before the body is read, so an oversized post never buffers.
+            return self._json(413, {"error": "body_too_large", "limit": MAX_BODY})
+        raw = self.rfile.read(length) if length else b""
+        try:
+            rpc = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return self._json(400, {"jsonrpc": "2.0", "id": None,
+                                    "error": {"code": -32700, "message": "Parse error"}})
+        if (not isinstance(rpc, dict) or rpc.get("jsonrpc") != "2.0"
+                or not isinstance(rpc.get("method"), str)):
+            request_id = rpc.get("id") if isinstance(rpc, dict) else None
+            return self._json(400, {"jsonrpc": "2.0", "id": request_id,
+                                    "error": {"code": -32600, "message": "Invalid Request"}})
+        if "id" not in rpc:
+            # A notification expects no reply; Streamable HTTP answers 202 and stops.
+            self.send_response(202)
+            self.send_header("content-length", "0")
+            self.end_headers()
+            return
+        handler = mcp_handler("http://127.0.0.1:%d" % self.server.server_address[1])
+        try:
+            result = handler(rpc)
+        except Exception as exc:  # noqa: BLE001 - reported as a JSON-RPC error, never a crash
+            code = getattr(exc, "code", None)
+            if isinstance(code, int):
+                error = {"code": code, "message": getattr(exc, "message", str(exc))}
+            else:
+                error = {"code": -32603, "message": str(exc)}
+            response = {"jsonrpc": "2.0", "id": rpc["id"], "error": error}
+        else:
+            response = {"jsonrpc": "2.0", "id": rpc["id"], "result": result}
+        return self._json(200, response, headers={"cache-control": "no-store"})
 
     def do_GET(self):
         self._handle("GET")
@@ -2605,6 +2669,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(405, {"error": "method_not_allowed"})
             principal = self._team_principal()
             owner = self._authorized()
+            if path == MCP_PATH:
+                if method != "POST":
+                    return self._json(405, {"error": "method_not_allowed"},
+                                      headers={"allow": "POST"})
+                if not owner:
+                    self.close_connection = True
+                    return self._json(401, {"error": "unauthorized",
+                                            "message": unauthorized_message()},
+                                      headers={"www-authenticate": "Bearer"})
+                return self._mcp()
             team_path = path == "/v1/teams" or path.startswith("/v1/teams/")
             if path.startswith("/v1/") and not owner and principal is None:
                 self.close_connection = True
