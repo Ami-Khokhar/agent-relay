@@ -132,7 +132,7 @@ Per-agent fields:
 | `delegateTo` | Agent IDs this agent's tasks may delegate to; `[]` forbids delegation. See [Recursive delegation](#recursive-delegation). |
 | `options` | Named per-task options, each value mapped to fixed args. `command` and `stdio` agents only. See [Per-task options](#per-task-options). |
 | `readOnly` | What a read-only task means for this agent: extra `args` and, on macOS, an optional `sandbox`. `command` and `stdio` agents only. See [Read-only tasks](#read-only-tasks). |
-| `role` | A role id from the registry's top-level `roles` block. Its instructions go to every task this agent runs, so the same harness can be registered under multiple roles while `args` choose each worker's model and effort. See [Worker roles](#worker-roles). |
+| `roles` | Role ids from the registry's top-level `roles` block, in order; the first is the default for a direct task. `GET /v1/agents` returns the full list as `roles`, plus `role`/`roleDescription` for the first. Team participants resolve their run role from this map, and an agent's list bounds the roles it may play. The older `role` string is accepted as a one-role alias; do not set both. An empty list, a duplicate, an unknown id, or a non-list value rejects the registry at load with `Invalid roles` naming the agent. See [Worker roles](#worker-roles). |
 | `communication` | How this participant receives team messages: `push`, `poll` (the default), or `none`. The value is returned by `GET /v1/agents` and MCP `list_agents`, and recorded on every team attempt. A `none` participant may not take `implementation` or `prototype` assignments: team dispatch refuses it with `409 communication_none` before a task is created. `research` and `review` may run on a `none` participant only as a recorded downgrade (`communication: none`, `degraded: true`), and its prompt says it cannot receive team messages. An unknown or non-string value rejects the registry at load with `Invalid communication` naming the agent. |
 
 Codex notes: `codex exec` refuses to run outside a git repository unless `--skip-git-repo-check` is given, and it uses a read-only sandbox unless `-s workspace-write` is added. Both flags are in the example above (checked against codex-cli 0.162.1). Other example flags are entry points; verify them against your installed CLI versions.
@@ -231,7 +231,7 @@ A task passes `"options": {"effort": "high"}` (the MCP `delegate` tool and `POST
 
 ### Worker roles
 
-A worker is a harness plus the arguments that choose its model and effort. A **role** adds the job that worker is for and carries the instructions for it, so the same harness can be registered twice — once as a reviewer, once as an implementer — with arguments choosing each worker's model and effort, while the caller sends only the task. Roles are declared at the top level of the registry and each agent names one:
+A worker is a harness plus the arguments that choose its model and effort. A **role** adds the job that worker is for and carries the instructions for it, so the same harness can be registered twice — once as a reviewer, once as an implementer — with arguments choosing each worker's model and effort, while the caller sends only the task. Roles are declared at the top level of the registry, and each agent names the roles it can play; the first is its default for a direct task:
 
 ```json
 {
@@ -243,21 +243,29 @@ A worker is a harness plus the arguments that choose its model and effort. A **r
                      "prompt": "You implement the change and prove it with a real check." }
   },
   "agents": [
-    { "id": "pi-reviewer", "command": "pi", "args": ["--print"], "cwd": "/path/to/project", "role": "reviewer" },
-    { "id": "pi-implementer", "command": "pi", "args": ["--print", "--model", "glm-5.3-flash"], "cwd": "/path/to/project", "role": "implementer" }
+    { "id": "pi-reviewer", "command": "pi", "args": ["--print"], "cwd": "/path/to/project", "roles": ["reviewer"] },
+    { "id": "pi-implementer", "command": "pi", "args": ["--print", "--model", "glm-5.3-flash"], "cwd": "/path/to/project", "roles": ["reviewer", "implementer"] }
   ]
 }
 ```
 
-- `description` is required. `GET /v1/agents` shows it as `roleDescription`, next to `role`, so an orchestrating agent chooses a worker by the job it does instead of remembering which id means "reviewer".
+- `roles` is a non-empty list of role ids. The first is the default for a direct task. `role` remains a one-role alias for an existing registry, but setting both is an error. Every id must exist in the top-level map; duplicates, unknown ids, and non-list values are registry errors.
+- `description` is required. `GET /v1/agents` shows `roles`, plus `role` and `roleDescription` for the first role, so an orchestrating agent chooses a worker by the job it does instead of remembering which id means "reviewer".
 - `prompt` (inline text) or `promptFile` (a path) supplies the instructions: set exactly one. A relative `promptFile` resolves against the directory of the registry file that names it, never the relay's working directory, so `"promptFile": "reviewer.md"` is the file beside your `agents.json`; a nested path needs that directory beside it, and an absolute path needs nothing. The relay reads the instructions once per load, so a reload is the only way they change.
 - `inputHeader` (optional) is a line the relay puts between the instructions and the caller's input. It only applies to `prepend` delivery, so it is a registry error with `adapter`.
-- `delivery` is `prepend` (the default) or `adapter`. `prepend` puts the instructions in front of the task text in the one place the agent receives it: the last `command` argument, or `task.input` in a `stdio`/`http` request. `adapter` sends them as their own `role` field in the `relay.adapter/v1` request (see [the adapter contract](#register-an-agent)), so a wrapper can use the harness's real system prompt; it needs an adapter that reads a document, so it is a registry error on a `command` agent.
-- The role changes instructions, not model choice: the worker's `args` still decide the model and effort. It is a property of the worker, not of the task, so `POST /v1/tasks` gains no field and a caller cannot reshape another owner's worker.
+- `delivery` is `prepend` (the default) or `adapter`. `prepend` puts the instructions in front of the task text in the one place the agent receives it: the last `command` argument, or `task.input` in a `stdio`/`http` request. `adapter` sends them as their own `role` field in the `relay.adapter/v1` request (see [the adapter contract](#register-an-agent)), so a wrapper can use the harness's real system prompt; it needs an adapter that reads a document, so it is a registry error on a `command` agent. A team dispatch honors the same rule: `prepend` instructions are composed into the participant prompt, and `adapter` instructions travel only in the adapter `role` field. A registry role with `adapter` delivery assigned to a command agent is refused for a team.
+- The role changes instructions, not model choice: the worker's `args` still decide the model and effort. A direct task uses the agent's first role; `POST /v1/tasks` gains no task-level role selector, so a caller cannot reshape another owner's worker.
+- A team participant's run role is resolved from the top-level map. If the agent declares `roles`, the participant role must be one of them or team creation and dispatch refuse with `role_not_supported` before a task. An agent that declares no roles keeps the documented compatibility path: a registry role is allowed, and a role the registry does not define is recorded as `roleUnresolved` with no instructions rather than crashing an existing team.
 - The task record carries `role` and `rolePromptSha256` (the first 12 hex characters of the instructions that run the task), never the prompt text, and `inputChars` still counts only the caller's input. Both are refreshed at dispatch, so after a reload they describe the entry that actually ran the task, not the one that accepted it.
 - A queued task runs with the instructions of the entry that dispatches it, as with `options`: a reload replaces the instructions of a waiting task too. A reload that removed the role, or made the instructions too long for the command line, fails the waiting task instead: it ends `failed` with an `error` that starts `role_removed:` or `role_input_too_large:` and never runs with other instructions or none.
 - A `command` agent takes its input as its last argument, so the instructions and the input share the `AGENT_RELAY_MAX_COMMAND_INPUT_BYTES` budget (64 KiB). A task that would not fit is refused at submission with `413 role_input_too_large` and no task is created. `stdio` and `http` agents read a document and have no such limit.
 - Role problems are registry errors, so the relay refuses to start or rejects the reload and keeps the running registry: a missing or empty description, both `prompt` and `promptFile` or neither, a file that cannot be read or is not UTF-8, empty instructions, instructions over `AGENT_RELAY_MAX_ROLE_PROMPT_BYTES` (default 32768, also in `GET /healthz` `limits`), an unknown field, `inputHeader` with `adapter` delivery, a `delivery` that is neither value, `adapter` delivery on a `command` agent, and an agent naming a role the registry does not define.
+
+### Team communication
+
+A team run assigns a registry role to each participant. Roster views report the participant's role, the roles its agent declares, and its declared `communication` capability (`push`, `poll`, or `none`). A `none` participant is never given implementation or prototype work silently, and the attempt records the downgrade when it does research or review.
+
+Team messages are read with MCP `get_team_inbox` or `GET /v1/teams/{teamId}/inbox?unreadOnly=true`. Both return immediately and never wait. There is no blocking wait tool: a participant reads at its turn boundaries, and a reply waits for that next turn or for an idle wake. An empty read is not evidence of silence. Delivery is relay-to-participant; acknowledging a message never starts work, and the board shows recorded state without reply or approval controls. See [team-board.md](docs/team-board.md) for the run and board rules.
 
 ### Read-only tasks
 

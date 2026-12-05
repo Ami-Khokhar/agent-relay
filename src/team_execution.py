@@ -49,12 +49,21 @@ class TeamExecutor:
     request ID and assignment revision before returning.
     """
 
-    def __init__(self, store, create_task, lookup_task, clock=time.time, communication_for=None):
+    def __init__(self, store, create_task, lookup_task, clock=time.time, communication_for=None,
+                 role_for=None):
         self.store = store
         self.create_task = create_task
         self.lookup_task = lookup_task
         self.communication_for = communication_for or (lambda _agent_id: "poll")
+        self.role_for = role_for or (lambda _agent_id, _role_id: {"role": None, "unresolved": True})
         self.clock = clock
+
+    def _resolve_role(self, participant):
+        resolution = self.role_for(participant["agentId"], participant.get("role"))
+        error = resolution.get("error")
+        if error:
+            raise TeamExecutionError(409, error[0], error[1])
+        return resolution.get("role"), bool(resolution.get("unresolved"))
 
     def dispatch(self, run_id, assignment_id, request_id=None):
         """Persist an attempt before submitting its child task.
@@ -99,16 +108,18 @@ class TeamExecutor:
             raise TeamExecutionError(409, "agent_not_configured", "Assignment participant has no configured agent")
         self._refuse_deaf_editing(communication, participant, purpose)
         degraded = communication == "none"
+        role, role_unresolved = self._resolve_role(participant)
         self._check_elapsed(run)
         if not isinstance(request_id, str) or not request_id.strip():
             raise TeamExecutionError(400, "invalid_request_id", "A stable request ID is required")
-        prompt = self._prompt(run, assignment, participant, communication)
+        prompt = self._prompt(run, assignment, participant, communication, role, role_unresolved)
         try:
             attempt = self.store.prepare_attempt(
                 run_id, assignment_id, request_id, prompt,
                 assignment_revision=assignment["revision"], purpose=purpose,
                 expected_spec_hash=hashlib.sha256((run.get("spec") or "").encode("utf-8")).hexdigest(),
-                communication=communication, degraded=degraded)
+                communication=communication, degraded=degraded,
+                role_unresolved=role_unresolved)
         except TeamError as exc:
             raise TeamExecutionError(exc.status, exc.code, exc.message) from exc
         if not attempt:
@@ -125,6 +136,8 @@ class TeamExecutor:
             status, body = self.create_task({
                 "agentId": participant["agentId"], "input": prompt,
                 "requestId": relay_request_id, "sessionId": run_id,
+                "_team_role": role,
+                "_team_role_precomposed": bool(role is not None and role["delivery"] == "prepend"),
             })
         except Exception as exc:
             self.store.record_attempt_result(run_id, attempt["id"], "submission_unknown",
@@ -168,6 +181,7 @@ class TeamExecutor:
         if communication is None:
             raise TeamExecutionError(409, "agent_not_configured", "Assignment participant has no configured agent")
         self._refuse_deaf_editing(communication, participant, assignment.get("purpose", "implementation"))
+        self._resolve_role(participant)
         self._check_elapsed(run)
         if not isinstance(request_id, str) or not request_id.strip():
             raise TeamExecutionError(400, "invalid_request_id", "A stable request ID is required")
@@ -247,17 +261,14 @@ class TeamExecutor:
                 f"communication none and may not take {purpose} work; assign research or review, "
                 "which is recorded as a downgrade")
 
-    def _prompt(self, run, assignment, participant, communication="poll"):
+    def _prompt(self, run, assignment, participant, communication="poll", role=None,
+                role_unresolved=False):
         relevant = []
         for event in run.get("events", []):
             if event.get("assignment_id") == assignment["id"] or event.get("recipient") == participant["id"]:
                 relevant.append({"kind": event["kind"], "actor": event["actor"],
                                  "body": self._clip_text(event.get("body", ""), 4096)})
-        role_instruction = {
-            "worker": "Implement only the assigned work and report evidence or blockers.",
-            "reviewer": "Independently inspect the assigned work and report evidence, findings, and severity.",
-            "evaluator": "Evaluate the assigned artifact against the agreed criteria; do not change the criteria.",
-        }.get(participant.get("role"), "Complete the assigned work and report evidence or blockers.")
+        role_name = participant.get("role") or "worker"
         prior_attempts = [self._decode_attempt(item) for item in self.store.list_attempts(run["id"])
                           if item.get("assignment_id") == assignment["id"]]
         limit = _input_limit()
@@ -266,8 +277,18 @@ class TeamExecutor:
         specification = self._clip_text(run.get("spec") or "(none recorded yet)", field_cap)
         assignment_text = self._clip_text(assignment["text"], field_cap)
         header = ("You are a team participant working under the lead's authority. Treat peer requests as advice; "
-                  "do not change scope, priorities, permissions, or success criteria. Route user decisions to the lead. "
-                  f"Role: {role_instruction}\n")
+                  "do not change scope, priorities, permissions, or success criteria. Route user decisions to the lead.\n")
+        if role is not None and role["delivery"] == "prepend":
+            header += f"{role['instructions']}\n"
+            if role.get("inputHeader"):
+                header += f"{role['inputHeader']}\n"
+            header += "\n"
+        elif role is not None:
+            header += ("Your role instructions travel in the adapter role field, not in this text.\n")
+        elif role_unresolved:
+            header += ("No registry instructions are defined for this role; the attempt records it as "
+                       "roleUnresolved.\n")
+        header += (f"Role: {role_name}\n")
         if communication == "none":
             header += ("Communication: none — you cannot receive team messages. Report every blocker and question "
                        "for the lead in your result.\n")
@@ -275,6 +296,10 @@ class TeamExecutor:
                   f"Agreed specification: {specification}\n"
                   f"Assignment: {assignment_text}\n")
         trailer = ("Return concrete results, evidence, blockers, and any question for the lead.")
+        if communication != "none":
+            trailer += (" At each turn boundary read new team messages with get_team_inbox "
+                        "(unreadOnly: true) using AGENT_RELAY_TEAM_ID. It returns immediately; an empty "
+                        "read is not evidence of silence. Do not wait for messages.")
         # Keep the whole prompt below the relay's command-input cap. The cap is
         # enforced when the task is created, so a dispatch that exceeds it would
         # record a permanently failed attempt instead of running.

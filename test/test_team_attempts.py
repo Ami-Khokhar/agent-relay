@@ -69,10 +69,11 @@ class AttemptTests(unittest.TestCase):
         store = TeamStore(path)
         attempts = store.list_attempts("run-old")
         self.assertEqual(len(attempts), 1)
-        self.assertEqual((attempts[0]["communication"], attempts[0]["degraded"]), ("poll", False))
+        self.assertEqual((attempts[0]["communication"], attempts[0]["degraded"],
+                          attempts[0]["roleUnresolved"]), ("poll", False, False))
         with sqlite3.connect(path) as check:
             columns = {row[1] for row in check.execute("PRAGMA table_info(attempts)")}
-        self.assertTrue({"communication", "degraded"} <= columns)
+        self.assertTrue({"communication", "degraded", "role_unresolved"} <= columns)
 
     def test_dispatch_provenance_records_branch_and_worktree(self):
         attempt = self.prepare()

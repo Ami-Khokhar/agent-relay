@@ -42,8 +42,16 @@ class TeamExecutionTests(unittest.TestCase):
         self.store = TeamStore(os.path.join(self.temp.name, "teams.db"))
         self.boundary = TaskBoundary()
         self.clock = [1000.0]
+        self.role_specs = {
+            "worker": {"id": "worker", "description": "Does the work.",
+                       "instructions": "Worker registry instructions.", "delivery": "prepend",
+                       "inputHeader": None},
+            "reviewer": {"id": "reviewer", "description": "Reviews the work.",
+                         "instructions": "Reviewer registry instructions.", "delivery": "prepend",
+                         "inputHeader": None},
+        }
         self.executor = TeamExecutor(self.store, self.boundary.create, self.boundary.lookup,
-                                     clock=lambda: self.clock[0])
+                                     clock=lambda: self.clock[0], role_for=self.role_for)
         self.run_id = self.store.create_run("Improve the product", "lead", [
             {"id": "worker", "agentId": "configured-worker", "role": "worker",
              "harness": "claude", "model": "model-a"},
@@ -56,10 +64,14 @@ class TeamExecutionTests(unittest.TestCase):
         self.store.set_phase(self.run_id, "lead", "build")
         self.first = self.store.assign(self.run_id, "lead", "worker", "Implement the accepted change")
 
+    def role_for(self, _agent_id, role_id):
+        role = self.role_specs.get(role_id)
+        return {"role": role, "unresolved": role is None}
+
     def executor_with(self, capabilities):
         return TeamExecutor(self.store, self.boundary.create, self.boundary.lookup,
                             communication_for=lambda agent_id: capabilities.get(agent_id, "poll"),
-                            clock=lambda: self.clock[0])
+                            clock=lambda: self.clock[0], role_for=self.role_for)
 
     def test_dispatch_persists_before_submission_and_reuses_request_id(self):
         result = self.executor.dispatch(self.run_id, self.first, "request-1")
@@ -68,7 +80,9 @@ class TeamExecutionTests(unittest.TestCase):
         self.assertEqual(self.boundary.requests[0]["agentId"], "configured-worker")
         expected = "team:" + hashlib.sha256(f"{self.run_id}\0request-1".encode()).hexdigest()
         self.assertEqual(self.boundary.requests[0]["requestId"], expected)
-        self.assertIn("Role: Implement only the assigned work", self.boundary.requests[0]["input"])
+        self.assertIn("Worker registry instructions.", self.boundary.requests[0]["input"])
+        self.assertIn("Role: worker", self.boundary.requests[0]["input"])
+        self.assertNotIn("Implement only the assigned work", self.boundary.requests[0]["input"])
         retry = self.executor.dispatch(self.run_id, self.first, "request-1")
         self.assertEqual(retry["id"], result["id"])
         self.assertEqual(len(self.boundary.requests), 1)
@@ -319,6 +333,53 @@ class TeamExecutionTests(unittest.TestCase):
         self.assertEqual((err.exception.status, err.exception.code), (409, "communication_none"))
         self.assertEqual(self.store.list_attempts(self.run_id), [])
         self.assertEqual(self.boundary.requests, [])
+    def test_reviewer_receives_registry_instructions_not_the_old_literals(self):
+        review = self.store.assign(self.run_id, "lead", "reviewer", "Review the change", purpose="review")
+        attempt = self.executor.dispatch(self.run_id, review, "role-review")
+        prompt = self.boundary.requests[-1]["input"]
+        self.assertIn("Reviewer registry instructions.", prompt)
+        self.assertIn("Role: reviewer", prompt)
+        self.assertIn("get_team_inbox", prompt)
+        self.assertNotIn("wait_team_messages", prompt)
+        self.assertNotIn("Independently inspect the assigned work", prompt)
+        self.assertEqual(attempt["roleUnresolved"], False)
+        self.assertEqual(self.boundary.requests[-1]["_team_role"]["id"], "reviewer")
+        self.assertTrue(self.boundary.requests[-1]["_team_role_precomposed"])
+
+    def test_adapter_role_travels_on_the_task_not_in_the_prompt(self):
+        self.role_specs["reviewer"] = {**self.role_specs["reviewer"], "delivery": "adapter"}
+        review = self.store.assign(self.run_id, "lead", "reviewer", "Review the change", purpose="review")
+        self.executor.dispatch(self.run_id, review, "adapter-review")
+        request = self.boundary.requests[-1]
+        self.assertEqual(request["_team_role"]["delivery"], "adapter")
+        self.assertFalse(request["_team_role_precomposed"])
+        self.assertNotIn("Reviewer registry instructions.", request["input"])
+        self.assertIn("adapter role field", request["input"])
+
+    def test_unsupported_role_is_refused_before_an_attempt(self):
+        executor = TeamExecutor(
+            self.store, self.boundary.create, self.boundary.lookup, clock=lambda: self.clock[0],
+            role_for=lambda _agent, _role: {"error": ("role_not_supported",
+                                                      "Participant role reviewer is not declared")})
+        review = self.store.assign(self.run_id, "lead", "reviewer", "Review the change", purpose="review")
+        with self.assertRaises(TeamExecutionError) as err:
+            executor.dispatch(self.run_id, review, "bad-role")
+        self.assertEqual((err.exception.status, err.exception.code), (409, "role_not_supported"))
+        self.assertEqual(self.store.list_attempts(self.run_id), [])
+        self.assertEqual(self.boundary.requests, [])
+        with self.assertRaises(TeamExecutionError) as err:
+            executor.admit(self.run_id, review, "bad-role-admit")
+        self.assertEqual(err.exception.code, "role_not_supported")
+
+    def test_unresolved_role_is_recorded_on_the_attempt(self):
+        executor = TeamExecutor(
+            self.store, self.boundary.create, self.boundary.lookup, clock=lambda: self.clock[0],
+            role_for=lambda _agent, _role: {"role": None, "unresolved": True})
+        review = self.store.assign(self.run_id, "lead", "reviewer", "Review the change", purpose="review")
+        attempt = executor.dispatch(self.run_id, review, "legacy-role")
+        self.assertTrue(attempt["roleUnresolved"])
+        self.assertIn("roleUnresolved", self.boundary.requests[-1]["input"])
+        self.assertNotIn("Reviewer registry instructions.", self.boundary.requests[-1]["input"])
 
 
 if __name__ == "__main__":
