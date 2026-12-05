@@ -376,15 +376,8 @@ class TeamStore:
             raise TeamError(409, "purpose_mismatch", "Attempt purpose must match the lead-assigned purpose")
         if communication not in COMMUNICATION_CAPABILITIES:
             raise TeamError(400, "invalid_communication", "Unsupported communication capability")
-        if communication == "none" and purpose in EDITING_PURPOSES:
-            participant = db.execute("SELECT agent_id FROM participants WHERE run_id=? AND id=?",
-                                     (run_id, assignment["participant_id"])).fetchone()
-            agent_id = participant["agent_id"] if participant else "unknown"
-            raise TeamError(
-                409, "communication_none",
-                f"Participant {assignment['participant_id']} (agent {agent_id}) declares "
-                f"communication none and may not take {purpose} work; assign research or review, "
-                "which is recorded as a downgrade")
+        # A `none` participant's editing refusal lives in TeamExecutor, which also has the
+        # participant and agent ids for the public error. The store keeps the value check only.
         # A follow-up continues an assignment that already ran under this
         # revision; only the first attempt faces the phase gate.
         if purpose not in PURPOSE_PHASES:
