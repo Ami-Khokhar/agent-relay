@@ -150,9 +150,11 @@ class TeamAPI(unittest.TestCase):
         self.assertEqual(status, 200, view)
         self.assertEqual(set(view["team"]["inbox"]), {"reviewer-a"})
         self.assertNotIn("provenance", view["team"])
-        # Another worker's assignment text stays out of the participant's view.
+        # Another worker's assignment text stays out of the participant's view, and so
+        # does the lead's assignment event, which repeats that text.
         self.assertEqual([assignment["participant_id"] for assignment in view["team"]["assignments"]],
                          ["reviewer-a"])
+        self.assertNotIn("edit it", json.dumps(view["team"]))
         self.assertEqual(self.call("GET", "/v1/teams/%s/summary" % run_id,
                                    token="read-only-token")[1]["error"], "read_only_scope")
         self.assertEqual(self.call("POST", "/v1/teams/%s/assignments" % run_id,
