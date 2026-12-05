@@ -27,14 +27,55 @@ from urllib import request as urlrequest
 from urllib.parse import quote, urlsplit
 
 SERVER = Path(__file__).resolve().parent / "artifact_server.py"
-HANDLE_OK = re.compile(r"@[a-z0-9][a-z0-9._-]{0,39}")
+HANDLE_OK = re.compile(r"@[a-z0-9](?:[a-z0-9._-]{0,38}[a-z0-9])?")
 
 
 # ---------------------------------------------------------------- environment
 
 
+LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
+
+
+def default_port() -> int:
+    """The configured API port, validated once with a message that names it."""
+    raw = os.environ.get("AGENT_ARTIFACTS_PORT")
+    if not raw:
+        return 43126
+    try:
+        port = int(raw)
+    except ValueError:
+        raise SystemExit(f"artifact: AGENT_ARTIFACTS_PORT={raw!r} is not a port; "
+                         "set a number like 43126") from None
+    if not 1 <= port <= 65535:
+        raise SystemExit(f"artifact: AGENT_ARTIFACTS_PORT={raw!r} is out of range; "
+                         "set a number between 1 and 65535")
+    return port
+
+
 def base_url() -> str:
-    return (os.environ.get("AGENT_ARTIFACTS_URL") or "http://127.0.0.1:43126").rstrip("/")
+    """The effective API URL: fill in the default port and reject a bad one."""
+    raw = os.environ.get("AGENT_ARTIFACTS_URL")
+    if raw:
+        parsed = urlsplit(raw)
+        try:
+            port = parsed.port
+        except ValueError:
+            raise SystemExit("artifact: AGENT_ARTIFACTS_URL has an invalid port") from None
+        host = parsed.hostname or "127.0.0.1"
+        if port is None:
+            # A non-loopback https URL keeps its scheme default; only the local
+            # service (or plain http) needs the agent-artifacts port filled in.
+            if host not in LOOPBACK_HOSTS and (parsed.scheme or "http") != "http":
+                return raw.rstrip("/")
+            port = default_port()
+        netloc = f"[{host}]" if ":" in host else host
+        return f"{parsed.scheme or 'http'}://{netloc}:{port}{parsed.path}".rstrip("/")
+    host = os.environ.get("AGENT_ARTIFACTS_HOST") or "127.0.0.1"
+    if host in ("0.0.0.0", "::"):
+        host = "127.0.0.1"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"http://{host}:{default_port()}"
 
 
 def state_root() -> Path:
@@ -171,26 +212,51 @@ def ensure_server(allow_start=True):
 # ------------------------------------------------------------------- printing
 
 
+def remembered_session(slug: str, handle: str) -> str:
+    cache = state_root() / slug / "cli-sessions.json"
+    try:
+        with open(cache, "r", encoding="utf-8") as handle_file:
+            data = json.load(handle_file)
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    value = data.get(handle)
+    return value if isinstance(value, str) else ""
+
+
 def session_for(slug: str, handle: str, new: bool = False) -> str:
     """Reuse one CLI session per artifact and handle so repeat calls do not pile up.
 
     The agent's own session id is only used for the handle this process derives
     for itself. Naming another agent with ``--as`` must never borrow it.
     """
+    if new:
+        # Remember the fresh session so a later wait/detach follows it instead
+        # of the stale origin record.
+        session = "s-" + secrets.token_hex(4)
+        _remember_session(slug, handle, session)
+        return session
     env_session = guess_session()
     if env_session and handle == guess_handle():
         return env_session
-    if new:
-        return "s-" + secrets.token_hex(4)
+    remembered = remembered_session(slug, handle)
+    if remembered:
+        return remembered
+    session = "s-" + secrets.token_hex(4)
+    _remember_session(slug, handle, session)
+    return session
+
+
+def _remember_session(slug: str, handle: str, session: str) -> None:
     cache = state_root() / slug / "cli-sessions.json"
     try:
         with open(cache, "r", encoding="utf-8") as handle_file:
             data = json.load(handle_file)
     except (OSError, ValueError):
         data = {}
-    if isinstance(data.get(handle), str) and data[handle]:
-        return data[handle]
-    session = "s-" + secrets.token_hex(4)
+    if not isinstance(data, dict):
+        data = {}
     data[handle] = session
     try:
         cache.parent.mkdir(parents=True, exist_ok=True)
@@ -198,7 +264,6 @@ def session_for(slug: str, handle: str, new: bool = False) -> str:
             json.dump(data, handle_file, indent=2)
     except OSError:
         pass
-    return session
 
 
 def fmt_sessions(sessions, origin=None):
@@ -337,17 +402,22 @@ def cmd_detach(args):
     artifact = call("GET", f"/v1/artifacts/{quote(args.slug)}/sessions")
     sessions = artifact.get("sessions") or []
     handle = normalize_handle(args.as_) if args.as_ else guess_handle()
+    origin_id = (artifact.get("origin") or {}).get("session")
     session = args.session
     if not session:
-        for record in sessions:
-            if record["handle"] == handle and record.get("live"):
-                session = record["id"]
-                break
+        remembered = remembered_session(args.slug, handle)
+        # A remembered origin record is the publisher's; detaching it by a
+        # plain `detach` would remove the wrong session.
+        if remembered and remembered != origin_id and any(record["id"] == remembered for record in sessions):
+            session = remembered
     if not session:
-        for record in sessions:
-            if record["handle"] == handle:
-                session = record["id"]
-                break
+        candidates = [record for record in sessions if record["handle"] == handle]
+        # A plain attach owns a non-origin record; detaching the origin by
+        # accident would detach the publisher. Prefer non-origin, then live.
+        candidates.sort(key=lambda record: (record["id"] == origin_id,
+                                            not record.get("live")))
+        if candidates:
+            session = candidates[0]["id"]
     if not session:
         raise SystemExit(f"artifact: no session for {handle} on {args.slug}")
     result = call("POST", f"/v1/artifacts/{quote(args.slug)}/detach", {"session": session})
@@ -376,12 +446,13 @@ def cmd_inbox(args):
     ensure_server()
     handle = normalize_handle(args.as_) if args.as_ else guess_handle()
     session = args.session or session_for(args.slug, handle)
-    deadline = time.time() + max(0, args.wait)
+    wait = max(0, args.wait)
+    deadline = time.time() + wait
     while True:
         remaining = deadline - time.time()
-        if args.wait and remaining <= 0:
+        if wait and remaining <= 0:
             break
-        chunk = int(min(30, max(1, remaining))) if args.wait else 0
+        chunk = int(min(30, max(1, remaining))) if wait else 0
         payload = {"as": handle, "session": session}
         if args.all:
             payload["all"] = True
@@ -394,7 +465,7 @@ def cmd_inbox(args):
         data = call("POST", f"/v1/artifacts/{quote(args.slug)}/wait", payload,
                     timeout=chunk + 30)
         comments = data.get("comments") or []
-        if comments or not args.wait or time.time() >= deadline:
+        if comments or not wait or time.time() >= deadline:
             break
     emit(data, args.json, lambda d: "\n\n".join(
         fmt_comment(comment, index + 1) for index, comment in enumerate(d["comments"]))
@@ -406,15 +477,19 @@ def cmd_wait(args):
     ensure_server()
     handle = normalize_handle(args.as_) if args.as_ else guess_handle()
     session = args.session or session_for(args.slug, handle)
-    deadline = time.time() + max(0, args.timeout)
+    timeout = max(0, args.timeout)
+    deadline = time.time() + timeout
+    first = True
     while True:
         remaining = deadline - time.time()
-        if remaining <= 0:
+        if not first and remaining <= 0:
             emit({"slug": args.slug, "handle": handle, "comments": []}, args.json,
-                 lambda d: f"no comments for {handle} on {args.slug} within {args.timeout}s")
+                 lambda d: f"no comments for {handle} on {args.slug} within {timeout}s")
             return
-        chunk = int(min(30, max(1, remaining)))
+        # A zero timeout still performs one immediate poll.
+        chunk = 0 if first and timeout == 0 else int(min(30, max(1, remaining)))
         payload = {"as": handle, "session": session, "wait": chunk}
+        first = False
         if args.all:
             payload["all"] = True
         if args.lease is not None:
@@ -445,6 +520,7 @@ def cmd_release(args):
                   {"author": handle})
     emit(result, args.json, lambda r: f"released {args.comment_id} from {handle}")
 
+
 def cmd_status(args):
     ensure_server()
     author = normalize_handle(args.as_) if args.as_ else guess_handle()
@@ -469,7 +545,7 @@ def cmd_open(args):
             subprocess.run(["xdg-open", url], check=False)
     except OSError as exc:
         # The printed URL is the useful fallback on a host with no opener.
-        print(f"artifact: could not open a browser: {exc}")
+        print(f"artifact: could not open a browser: {exc}", file=sys.stderr)
     emit({"url": url}, args.json, lambda r: r["url"])
 
 

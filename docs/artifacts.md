@@ -17,7 +17,10 @@ python3 src/artifact_cli.py publish report.html --title "Q4 review"
 ```
 
 The CLI starts the server on demand when the URL is loopback, so the `publish`
-line above is usually enough. The server prints both origins at startup:
+line above is usually enough. Without `AGENT_ARTIFACTS_URL` it talks to
+`AGENT_ARTIFACTS_HOST`:`AGENT_ARTIFACTS_PORT` (loopback `43126` by default), so
+setting only the port keeps the client and the server pointed at each other;
+a URL without a port is filled in with the same default. The server prints both origins at startup:
 
 - **API origin** — index page, JSON API, and review URLs.
 - **Content origin** — artifact HTML only, on a second loopback port.
@@ -160,8 +163,9 @@ python3 src/artifact_cli.py release c1a2b3 --as @codex
 
 `inbox` claims the open comments addressed to `--as`, long-polling for `--wait`
 seconds while there are none. `wait` repeats those long polls until a comment
-arrives or `--timeout` passes, so it is the command an agent leaves running.
-`--since <seq>` skips comments already seen.
+arrives or `--timeout` passes, so it is the command an agent leaves running; a
+zero timeout still performs one immediate poll. `--since <seq>` skips comments
+already seen. Negative waits are clamped to zero.
 
 A claim is an acknowledgement of delivery: the comment reports `claimed` with the
 claiming session until `release` hands it back or `resolve` closes it. Claims are
