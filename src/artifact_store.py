@@ -739,9 +739,11 @@ def review_page(template: str, artifact) -> str:
     The slug also travels on ``<body data-slug>``; the script reads it back from
     the URL, so the page still works when the template is opened directly.
     """
-    return (template.replace("__TITLE__", escape(artifact["title"]))
+    # Frame first, title last: a title that literally contains another marker
+    # must not have that marker expanded by a later pass.
+    return (template.replace("__FRAME__", f"{content_base()}/a/{artifact['slug']}?review=1")
                     .replace("__SLUG__", escape(artifact["slug"]))
-                    .replace("__FRAME__", f"{content_base()}/a/{artifact['slug']}?review=1"))
+                    .replace("__TITLE__", escape(artifact["title"])))
 
 
 def index_page(artifacts) -> str:

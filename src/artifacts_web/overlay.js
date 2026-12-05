@@ -5,14 +5,23 @@
 (function () {
   "use strict";
   var script = document.currentScript || {};
+  // `data-parent` may carry a path or a trailing slash; postMessage and the
+  // origin check both need a bare origin, and no parent means fail closed.
+  var parentOrigin = "";
+  try {
+    var rawParent = script.dataset && script.dataset.parent ? script.dataset.parent : "";
+    parentOrigin = rawParent ? new URL(rawParent, window.location.href).origin : "";
+  } catch (error) {
+    parentOrigin = "";
+  }
   var cfg = {
     slug: script.dataset ? script.dataset.slug : "",
     version: script.dataset ? Number(script.dataset.version) : 0,
-    parent: script.dataset ? script.dataset.parent || window.location.origin : ""
+    parent: parentOrigin
   };
   var SLUG = cfg.slug || "";
   var VERSION = cfg.version || 0;
-  if (!SLUG || window.parent === window) return;
+  if (!SLUG || !cfg.parent || window.parent === window) return;
 
   var LAYER_ID = "__artifacts_layer";
   var BAR_ID = "__artifacts_bar";
@@ -55,12 +64,12 @@
       post({ type: "mode", on: mode });
     });
     el.appendChild(button);
-    var hint = document.createElement("div");
-    hint.id = "__artifacts_hint";
     if (window.innerWidth < 720) {
       document.body.appendChild(el);
       return el;
     }
+    var hint = document.createElement("div");
+    hint.id = "__artifacts_hint";
     hint.textContent = "Click Comment, then click anything on the page";
     hint.style.cssText =
       "position:fixed;right:14px;bottom:52px;z-index:2147483001;max-width:240px;" +
@@ -239,13 +248,19 @@
 
   function post(message) {
     // The artifact lives on its own origin, so the review page is named
-    // explicitly; without a named parent there is nobody to trust.
-    if (!cfg.parent) return;
+    // explicitly; the initial guard already failed closed without one.
     message.slug = SLUG;
     window.parent.postMessage(message, cfg.parent);
   }
 
+  var lastDraw = "";
   function draw(comments) {
+    var signature;
+    try { signature = JSON.stringify(comments); } catch (error) { signature = ""; }
+    // Rebuilding the layer drops a text selection and can swallow a click on a
+    // blob that is replaced mid-interaction; identical comments change nothing.
+    if (signature === lastDraw) return;
+    lastDraw = signature;
     var host = layer();
     host.textContent = "";
     pinned = comments.length;
@@ -290,6 +305,9 @@
     if (!mode || !event.target || event.target.closest("#" + BAR_ID)) return;
     if (marked === event.target) return;
     clearMark();
+    // A pending focus highlight is temporary. Restore it before snapshotting
+    // the element's own inline style, or clearMark resurrects the blue outline.
+    if (highlightEl === event.target) endHighlight();
     marked = event.target;
     markedStyle = { outline: marked.style.outline, offset: marked.style.outlineOffset };
     marked.style.outline = "2px solid " + RED;
@@ -356,7 +374,7 @@
   window.addEventListener(
     "message",
     function (event) {
-      if (!cfg.parent || event.origin !== cfg.parent || event.source !== window.parent) return;
+      if (event.origin !== cfg.parent || event.source !== window.parent) return;
       var data = event.data || {};
       switch (data.type) {
         case "mode":
