@@ -76,12 +76,19 @@ class FeedbackTests(unittest.TestCase):
             prepare_feedback("incorrect_behavior", "mcp", "Linux", "0.3.0",
                              "the client sends Bearer " + "A" * 16 + " and the relay rejects it",
                              "Used the HTTP API")
-        # Short values that carry a digit or symbol are still refused rather than read as prose.
-        for value in ("Bearer abc123", "Bearer abc-def"):
-            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "credential-like"):
-                prepare_feedback("incorrect_behavior", "mcp", "Linux", "0.3.0",
-                                 "the client sends " + value + " and the relay rejects it",
-                                 "Used the HTTP API")
+        # Prose that merely contains a hyphen or a full stop is not a credential.
+        for prose in ("Bearer token-based auth", "Bearer tokens. the relay rejects them",
+                      "Bearer auth.", "Bearer e.g. a JWT"):
+            with self.subTest(prose=prose):
+                self.assertIn("formUrl", prepare_feedback(
+                    "incorrect_behavior", "mcp", "Linux", "0.3.0",
+                    "the client sends " + prose + " and the relay rejects it",
+                    "Used the HTTP API"))
+        # A short value that carries a digit is still refused rather than read as prose.
+        with self.assertRaisesRegex(ValueError, "credential-like"):
+            prepare_feedback("incorrect_behavior", "mcp", "Linux", "0.3.0",
+                             "the client sends Bearer abc123 and the relay rejects it",
+                             "Used the HTTP API")
 
     def test_mcp_rejects_credentials_without_returning_a_draft(self):
         handle = mcp_server.create_http_handler("http://127.0.0.1:1", timeout=1)
@@ -140,11 +147,10 @@ class FeedbackTests(unittest.TestCase):
         # their limits, every code point astral) encodes to 6427. Raising LIMIT or
         # VERSION_LIMIT past that derivation fails here; a ceiling computed from the constants
         # under test could never fail.
-        self.assertEqual(feedback.MAX_FORM_URL, 6500)
         astral = "\U0001F600" * feedback.LIMIT
         version = "v0.0.0-" + "a" * 71 + "+b"
         draft = prepare_feedback("other", "other", "Other", version, astral, astral)
-        self.assertLessEqual(len(draft["formUrl"]), 6500)
+        self.assertEqual(len(draft["formUrl"]), 6427)
 
     def test_version_limit_is_reachable(self):
         at_limit = "v0.0.0-" + "a" * 71 + "+b"
