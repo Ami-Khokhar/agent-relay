@@ -85,13 +85,15 @@ fn parse_query(raw: &str) -> BTreeMap<String, String> {
 }
 
 enum Incoming { Request(Request), Reject(Response), Drop }
-enum LineRead { Line(String), TooLong, Closed }
+enum LineRead { Line(String), TooLong, Invalid, Closed }
 /// Reads one CRLF/LF-terminated line without ever buffering more than `limit`
 /// content bytes; a longer line is drained (bounded) so the peer can still read
 /// the rejection instead of seeing a reset.
 fn read_line(reader: &mut impl BufRead, limit: usize) -> LineRead {
     let mut bytes = Vec::new();
-    let mut limited = reader.by_ref().take((limit as u64) + 1);
+    // Two extra bytes leave room for a CRLF terminator, so a line of exactly
+    // `limit` content bytes is not mistaken for an overlong one.
+    let mut limited = reader.by_ref().take((limit as u64) + 2);
     match limited.read_until(b'\n', &mut bytes) {
         Ok(0) => LineRead::Closed,
         Ok(_) => {
@@ -102,23 +104,27 @@ fn read_line(reader: &mut impl BufRead, limit: usize) -> LineRead {
                 if end > 0 && bytes[end - 1] == b'\r' { end -= 1; }
                 end
             };
-            if content > limit || (!ended && bytes.len() > limit) {
+            if content > limit || (!ended && bytes.len() > limit + 1) {
                 if !ended {
+                    // Drain to the end of the line, bounded overall, so closing
+                    // the socket does not reset away the rejection response.
                     let mut sink = Vec::new();
-                    let _ = reader.by_ref().take((limit as u64) + 1).read_until(b'\n', &mut sink);
+                    let _ = reader.by_ref().take(64 * 1024).read_until(b'\n', &mut sink);
                 }
                 return LineRead::TooLong;
             }
             match String::from_utf8(bytes) {
                 Ok(line) => LineRead::Line(line.trim_end_matches(['\r', '\n']).to_string()),
-                Err(_) => LineRead::Closed,
+                Err(_) => LineRead::Invalid,
             }
         }
         Err(_) => LineRead::Closed,
     }
 }
 fn read_request(stream: &mut TcpStream) -> Incoming {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(600)));
+    // The request head must arrive promptly; a slowloris must not hold a
+    // connection slot for the ten minutes allowed while waiting on a body.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let Ok(clone) = stream.try_clone() else { return Incoming::Drop };
     let mut reader = BufReader::new(clone);
     parse_request(&mut reader)
@@ -127,6 +133,7 @@ fn parse_request(reader: &mut impl BufRead) -> Incoming {
     let line = match read_line(reader, MAX_REQUEST_LINE) {
         LineRead::Line(line) => line,
         LineRead::TooLong => return Incoming::Reject(error(414, "uri_too_long", Some("request line is longer than 8 KiB"))),
+        LineRead::Invalid => return Incoming::Reject(error(400, "invalid_request", Some("request line is not UTF-8"))),
         LineRead::Closed => return Incoming::Drop,
     };
     let mut parts = line.split_whitespace();
@@ -140,6 +147,7 @@ fn parse_request(reader: &mut impl BufRead) -> Incoming {
         let line = match read_line(reader, MAX_HEADER_LINE) {
             LineRead::Line(line) => line,
             LineRead::TooLong => return Incoming::Reject(error(431, "headers_too_large", Some("a header line is longer than 8 KiB"))),
+            LineRead::Invalid => return Incoming::Reject(error(400, "invalid_request", Some("a header line is not UTF-8"))),
             LineRead::Closed => return Incoming::Drop,
         };
         if line.is_empty() { break; }
@@ -198,7 +206,8 @@ fn publish_route(request: &Request) -> Response {
 fn attach_route(request: &Request, slug: &str) -> Response {
     let body = match request.json_body() { Ok(body) => body, Err(message) => return error(400, "invalid_request", Some(&message)) };
     let text = |key: &str| body.get(key).and_then(Value::as_str).map(str::to_string);
-    let handle = text("as").filter(|value| !value.is_empty()).or_else(|| text("handle")).unwrap_or_default();
+    let handle = text("as").filter(|value| !value.trim().is_empty())
+        .or_else(|| text("handle").filter(|value| !value.trim().is_empty())).unwrap_or_default();
     let role = text("role").filter(|value| !value.is_empty()).unwrap_or_else(|| "attached".into());
     let _guard = match store::guard() {
         Ok(guard) => guard,
@@ -216,7 +225,8 @@ fn attach_route(request: &Request, slug: &str) -> Response {
 fn detach_route(request: &Request, slug: &str) -> Response {
     let body = match request.json_body() { Ok(body) => body, Err(message) => return error(400, "invalid_request", Some(&message)) };
     let text = |key: &str| body.get(key).and_then(Value::as_str).map(str::to_string);
-    let handle = text("as").filter(|value| !value.is_empty()).or_else(|| text("handle"));
+    let handle = text("as").filter(|value| !value.trim().is_empty())
+        .or_else(|| text("handle").filter(|value| !value.trim().is_empty()));
     let _guard = match store::guard() {
         Ok(guard) => guard,
         Err(message) => return error(500, "request_failed", Some(&message)),
@@ -234,19 +244,23 @@ fn detach_route(request: &Request, slug: &str) -> Response {
 fn heartbeat_route(request: &Request, slug: &str) -> Response {
     let body = match request.json_body() { Ok(body) => body, Err(message) => return error(400, "invalid_request", Some(&message)) };
     let text = |key: &str| body.get(key).and_then(Value::as_str).map(str::to_string);
-    let handle = text("as").filter(|value| !value.is_empty()).or_else(|| text("handle")).unwrap_or_default();
-    let lease = match body.get("lease") {
-        None | Some(Value::Null) => None,
-        Some(value) => match value.as_f64() {
-            Some(number) if number.is_finite() => Some(number.max(0.0) as u64),
-            _ => return error(400, "invalid_heartbeat", Some("lease must be a number")),
-        },
-    };
+    let handle = text("as").filter(|value| !value.trim().is_empty())
+        .or_else(|| text("handle").filter(|value| !value.trim().is_empty())).unwrap_or_default();
     let _guard = match store::guard() {
         Ok(guard) => guard,
         Err(message) => return error(500, "request_failed", Some(&message)),
     };
     let mut artifact = match store::load_artifact(slug) { Some(artifact) => artifact, None => return error(404, "not_found", None) };
+    let lease = match body.get("lease") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let number = value.as_f64().or_else(|| value.as_str().and_then(|raw| raw.trim().parse::<f64>().ok()));
+            match number {
+                Some(number) if number.is_finite() => Some(number.max(0.0) as u64),
+                _ => return error(400, "invalid_heartbeat", Some("lease must be a number")),
+            }
+        }
+    };
     let presence = match store::heartbeat(&mut artifact, &handle, text("session").as_deref(), lease) {
         Ok(presence) => presence,
         Err(message) => return error(400, "invalid_heartbeat", Some(&message)),
@@ -289,7 +303,8 @@ fn parse_count(raw: Option<&String>) -> Result<Option<u64>, ()> {
     }
 }
 fn inbox_route(request: &Request, slug: &str) -> Response {
-    let handle = request.query.get("as").or_else(|| request.query.get("handle")).map(String::as_str);
+    let handle = request.query.get("as").filter(|value| !value.trim().is_empty())
+        .or_else(|| request.query.get("handle")).map(String::as_str);
     let wait = match parse_count(request.query.get("wait")) {
         Ok(value) => value.unwrap_or(0),
         Err(_) => return error(400, "invalid_inbox", None),
@@ -314,7 +329,8 @@ fn wait_route(request: &Request, slug: &str) -> Response {
         }
     };
     let text = |name: &str| pick(name).and_then(|value| match value { Value::String(raw) => Some(raw), _ => None });
-    let handle = text("as").filter(|value| !value.is_empty()).or_else(|| text("handle")).unwrap_or_default();
+    let handle = text("as").filter(|value| !value.trim().is_empty())
+        .or_else(|| text("handle").filter(|value| !value.trim().is_empty())).unwrap_or_default();
     if handle.trim().is_empty() { return error(400, "missing_handle", None); }
     let number = |name: &str, empty_is_none: bool| -> Result<Option<u64>, ()> {
         match pick(name) {
@@ -347,12 +363,14 @@ fn wait_route(request: &Request, slug: &str) -> Response {
 }
 fn release_route(request: &Request, id: &str) -> Response {
     let body = match request.json_body() { Ok(body) => body, Err(message) => return error(400, "invalid_request", Some(&message)) };
-    let handle = body.get("author").and_then(Value::as_str).filter(|value| !value.is_empty())
-        .or_else(|| body.get("as").and_then(Value::as_str).filter(|value| !value.is_empty())).unwrap_or("");
+    let handle = body.get("author").and_then(Value::as_str).map(str::trim).filter(|value| !value.is_empty())
+        .or_else(|| body.get("as").and_then(Value::as_str).map(str::trim).filter(|value| !value.is_empty())).unwrap_or("");
     if handle.is_empty() { return error(400, "invalid_request", Some("author is required")); }
     match store::release(id, handle) {
         Ok(value) => json_response(200, &value),
-        Err(_) => error(404, "not_found", None),
+        Err(message) if message == "not_found" => error(404, "not_found", None),
+        Err(message) if message.starts_with("invalid handle") => error(400, "invalid_request", Some(&message)),
+        Err(message) => error(500, "request_failed", Some(&message)),
     }
 }
 fn add_comment_route(request: &Request, slug: &str) -> Response {
@@ -376,12 +394,24 @@ fn add_comment_route(request: &Request, slug: &str) -> Response {
         Some(_) => return error(400, "invalid_comment", Some("to must be a list of handles")),
     };
     let anchor = store::sanitize_anchor(body.get("anchor"));
-    let version = body.get("version").and_then(Value::as_u64);
-    let author = body.get("author").and_then(Value::as_str).filter(|value| !value.is_empty()).unwrap_or("owner");
+    let version = match body.get("version") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_u64() {
+            Some(number) => Some(number),
+            None => return error(400, "invalid_comment", Some("version must be a positive integer")),
+        },
+    };
+    let author = match body.get("author") {
+        None | Some(Value::Null) => "owner",
+        Some(Value::String(value)) if !value.trim().is_empty() => value.as_str(),
+        Some(_) => return error(400, "invalid_comment", Some("author must be a non-blank string")),
+    };
     match store::add_comment(slug, &text, author, version, anchor, to) {
         Ok(value) => json_response(201, &value),
         Err(message) if message == "not_found" => error(404, "not_found", None),
-        Err(message) => error(400, "invalid_comment", Some(&message)),
+        Err(message) if message.starts_with("invalid handle") || message.starts_with("body is required")
+            || message.starts_with("comment is longer") => error(400, "invalid_comment", Some(&message)),
+        Err(message) => error(500, "request_failed", Some(&message)),
     }
 }
 fn reply_route(request: &Request, id: &str) -> Response {
@@ -390,27 +420,40 @@ fn reply_route(request: &Request, id: &str) -> Response {
         Some(Value::String(value)) => value.clone(),
         _ => return error(400, "invalid_reply", Some("body must be a string")),
     };
-    let author = body.get("author").and_then(Value::as_str).filter(|value| !value.is_empty()).unwrap_or("agent");
+    let author = match body.get("author") {
+        None | Some(Value::Null) => "agent",
+        Some(Value::String(value)) if !value.trim().is_empty() => value.as_str(),
+        Some(_) => return error(400, "invalid_reply", Some("author must be a non-blank string")),
+    };
     match store::reply(id, &text, author) {
         Ok(value) => json_response(200, &value),
         Err(message) if message == "not_found" => error(404, "not_found", None),
-        Err(message) => error(400, "invalid_request", Some(&message)),
+        Err(message) if message.starts_with("invalid handle") || message.starts_with("body is required")
+            || message.starts_with("reply is longer") => error(400, "invalid_reply", Some(&message)),
+        Err(message) => error(500, "request_failed", Some(&message)),
     }
 }
 fn status_route(request: &Request, id: &str) -> Response {
     let body = match request.json_body() { Ok(body) => body, Err(message) => return error(400, "invalid_request", Some(&message)) };
     let status = body.get("status").and_then(Value::as_str).unwrap_or("");
-    let author = body.get("author").and_then(Value::as_str).filter(|value| !value.is_empty()).unwrap_or("owner");
+    let author = match body.get("author") {
+        None | Some(Value::Null) => "owner",
+        Some(Value::String(value)) if !value.trim().is_empty() => value.as_str(),
+        Some(_) => return error(400, "invalid_request", Some("author must be a non-blank string")),
+    };
     match store::set_status(id, status, author) {
         Ok(value) => json_response(200, &value),
         Err(message) if message == "not_found" => error(404, "not_found", None),
-        Err(message) => error(400, "invalid_request", Some(&message)),
+        Err(message) if message.starts_with("invalid handle") || message.starts_with("status must be") =>
+            error(400, "invalid_request", Some(&message)),
+        Err(message) => error(500, "request_failed", Some(&message)),
     }
 }
 fn delete_route(slug: &str) -> Response {
     match store::delete_artifact(slug) {
         Ok(()) => json_response(200, &json!({"deleted": slug})),
-        Err(_) => error(404, "not_found", None),
+        Err(message) if message == "not_found" => error(404, "not_found", None),
+        Err(message) => error(500, "request_failed", Some(&message)),
     }
 }
 fn review_response(artifact: &store::Artifact) -> Response {
@@ -488,6 +531,8 @@ fn api_route(request: &Request) -> Response {
                     Some((slug, "raw")) => (slug, true),
                     Some(_) => return error(404, "not_found", None),
                 };
+                // `slug` may legitimately be "raw"; only the second segment
+                // decides whether this is the raw route.
                 if slug.is_empty() { return error(404, "not_found", None); }
                 let artifact = match store::load_artifact(slug) {
                     Some(artifact) => artifact,
@@ -517,10 +562,10 @@ fn content_route(request: &Request) -> Response {
             headers: Vec::new(),
         };
     }
-    let slug = match path.strip_prefix("/a/") {
+    let (slug, is_raw) = match path.strip_prefix("/a/") {
         Some(rest) => match rest.split_once('/') {
-            None if !rest.is_empty() => rest,
-            Some((slug, "raw")) if !slug.is_empty() => slug,
+            None if !rest.is_empty() => (rest, false),
+            Some((slug, "raw")) if !slug.is_empty() => (slug, true),
             _ => return error(404, "not_found", None),
         },
         None => return error(404, "not_found", None),
@@ -537,7 +582,6 @@ fn content_route(request: &Request) -> Response {
         },
     };
     // `raw` is the author's untouched bytes; only the framed page gets the overlay.
-    let is_raw = path.ends_with("/raw");
     let review = request.query.get("review").map(String::as_str) == Some("1") && !is_raw;
     match store::read_version(slug, number) {
         Some(html) => html_response(200, store::content_page(&html, slug, number, review), Some(store::artifact_csp())),
@@ -563,12 +607,15 @@ where F: Fn(&Request) -> Response + Send + Sync + Copy + 'static {
         };
         if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
             active.fetch_sub(1, Ordering::AcqRel);
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
             write_response(&mut stream, error(503, "too_many_connections", Some("connection limit reached")));
             continue;
         }
         let slot = Arc::clone(&active);
         let spawned = std::thread::Builder::new().name("artifactd-conn".into()).spawn(move || {
             let _slot = ConnGuard(slot);
+            // A peer that stops reading must not pin this worker forever.
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
             match read_request(&mut stream) {
                 Incoming::Request(request) => write_response(&mut stream, handler(&request)),
                 Incoming::Reject(response) => write_response(&mut stream, response),
@@ -671,6 +718,25 @@ mod tests {
         assert_eq!(response.status, 200);
         assert_eq!(response.content_type, Some("application/javascript; charset=utf-8"));
         assert_eq!(response.body, store::overlay_js().as_bytes());
+    }
+
+    #[test]
+    fn a_slug_named_raw_is_not_the_raw_route() {
+        let _env = store::ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = std::env::temp_dir().join(format!("artifactd-http-raw-{}", store::random_hex(6)));
+        std::env::set_var("AGENT_ARTIFACTS_DIR", &dir);
+        store::publish(store::PublishInput {
+            html: "<h1>raw slug</h1>".into(), title: Some("raw".into()), slug: Some("raw".into()),
+            note: None, handle: None, session: None, cwd: None,
+        }).unwrap();
+        let review = content_route(&request("GET", "/a/raw", &[("review", "1")]));
+        assert_eq!(review.status, 200);
+        assert!(String::from_utf8(review.body).unwrap().contains("overlay.js"));
+        let raw = content_route(&request("GET", "/a/raw/raw", &[("review", "1")]));
+        assert_eq!(raw.status, 200);
+        assert_eq!(String::from_utf8(raw.body).unwrap(), "<h1>raw slug</h1>");
+        std::env::remove_var("AGENT_ARTIFACTS_DIR");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

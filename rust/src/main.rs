@@ -3,6 +3,9 @@
 //! One binary holds the service and the client. `artifactd serve` runs the two
 //! loopback listeners; every other subcommand is the CLI an agent calls.
 
+#[cfg(not(unix))]
+compile_error!("artifactd supports unix targets only");
+
 mod cli;
 mod http;
 mod store;
@@ -38,7 +41,8 @@ fn usage() -> String {
         "  open <slug> [--raw]",
         "  rm <slug>",
         "",
-        "Options: --as @handle, --session ID, --json (before or after the command)",
+        "Options: --as @handle, --session ID (attach/detach/publish/wait),",
+        "         --json (before or after the command)",
     ]
     .join("\n")
 }
@@ -62,8 +66,12 @@ fn parse_args(argv: &[String]) -> Args {
             "--json" => args.json = true,
             "--as" | "--session" => {
                 index += 1;
-                if arg == "--as" { args.as_handle = argv.get(index).cloned(); }
-                else { args.session = argv.get(index).cloned(); }
+                let value = match argv.get(index) {
+                    Some(value) if !value.starts_with('-') => value.clone(),
+                    _ => fatal(format!("{} expects a value", arg)),
+                };
+                if arg == "--as" { args.as_handle = Some(value); }
+                else { args.session = Some(value); }
             }
             "--open" | "--all" | "--raw" | "--new-session" | "--new" => {
                 args.flags.insert(arg.trim_start_matches('-').to_string(), "1".into());
@@ -85,7 +93,23 @@ fn flag(args: &Args, key: &str) -> Option<String> {
 }
 
 fn slug(args: &Args) -> String {
-    args.positional.first().cloned().unwrap_or_default()
+    match args.positional.first() {
+        Some(value) if !value.trim().is_empty() => value.clone(),
+        _ => fatal("missing <slug>".into()),
+    }
+}
+
+/// Percent-encode a value used as one path segment, leaving `@` for handles.
+fn segment(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'@') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
 }
 
 fn new_session(args: &Args) -> bool {
@@ -99,7 +123,17 @@ fn cwd() -> String {
 /// Agents write `--json` before the command as often as after it.
 fn command_index(argv: &[String]) -> (Option<usize>, bool) {
     let leading_json = argv.iter().take_while(|value| value.starts_with('-')).any(|v| v == "--json");
-    (argv.iter().position(|value| !value.starts_with('-')), leading_json)
+    let mut index = 0;
+    while index < argv.len() {
+        let value = argv[index].as_str();
+        match value {
+            "--json" => index += 1,
+            "--as" | "--session" => index += 2,
+            other if other.starts_with('-') => index += 1,
+            other => return (Some(index), leading_json || other == ""),
+        }
+    }
+    (None, leading_json)
 }
 
 fn get(path: &str) -> Value {
@@ -148,23 +182,26 @@ fn main() {
         }
         "show" => {
             ensure_server();
-            let value = get(&format!("/v1/artifacts/{}", slug(&args)));
+            let value = get(&format!("/v1/artifacts/{}", segment(&slug(&args))));
             let human = fmt_show(&value);
             emit(value, human);
         }
         "sessions" => {
             ensure_server();
-            let value = get(&format!("/v1/artifacts/{}/sessions", slug(&args)));
-            let sessions: Vec<Value> = value.get("sessions").and_then(Value::as_array).cloned().unwrap_or_default();
+            let value = get(&format!("/v1/artifacts/{}/sessions", segment(&slug(&args))));
+            let sessions = value.get("sessions").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
             let human = fmt_sessions(&sessions, value.get("origin"));
             emit(value, human);
         }
         "comments" => {
             ensure_server();
-            let mut path = format!("/v1/artifacts/{}/comments", slug(&args));
+            let mut path = format!("/v1/artifacts/{}/comments", segment(&slug(&args)));
             let mut query: Vec<String> = Vec::new();
             if args.flags.contains_key("open") { query.push("open=1".into()); }
-            if let Some(since) = flag(&args, "since") { query.push(format!("since={}", since)); }
+            if let Some(since) = flag(&args, "since") {
+                let since = since.parse::<u64>().unwrap_or_else(|_| fatal(format!("invalid --since {:?}: expected a number", since)));
+                query.push(format!("since={}", since));
+            }
             if !query.is_empty() { path.push('?'); path.push_str(&query.join("&")); }
             let value = get(&path);
             let human = fmt_comments(&value);
@@ -205,8 +242,8 @@ fn main() {
             let slug = slug(&args);
             let session = args.session.clone().unwrap_or_else(|| session_for(&slug, &handle, new_session(&args)));
             let body = json!({ "as": handle, "session": session, "cwd": cwd() });
-            let value = call("POST", &format!("/v1/artifacts/{}/attach", slug), Some(&body.to_string()), TIMEOUT);
-            let sessions: Vec<Value> = value.get("sessions").and_then(Value::as_array).cloned().unwrap_or_default();
+            let value = call("POST", &format!("/v1/artifacts/{}/attach", segment(&slug)), Some(&body.to_string()), TIMEOUT);
+            let sessions = value.get("sessions").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
             let id = value.get("session").map(|record| str_of(record, "id")).unwrap_or_default();
             emit(value.clone(), format!("attached {} as {}\n{}\n\nreview: {}",
                 handle, id, fmt_sessions(&sessions, None), str_of(&value, "url")));
@@ -214,8 +251,8 @@ fn main() {
         "detach" => {
             ensure_server();
             let slug = slug(&args);
-            let listed = call("GET", &format!("/v1/artifacts/{}/sessions", slug), None, TIMEOUT);
-            let sessions: Vec<Value> = listed.get("sessions").and_then(Value::as_array).cloned().unwrap_or_default();
+            let listed = call("GET", &format!("/v1/artifacts/{}/sessions", segment(&slug)), None, TIMEOUT);
+            let sessions = listed.get("sessions").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
             let session = match args.session.clone() {
                 Some(id) => id,
                 None => {
@@ -228,14 +265,20 @@ fn main() {
                 }
             };
             let body = json!({ "session": session });
-            let value = call("POST", &format!("/v1/artifacts/{}/detach", slug), Some(&body.to_string()), TIMEOUT);
+            let value = call("POST", &format!("/v1/artifacts/{}/detach", segment(&slug)), Some(&body.to_string()), TIMEOUT);
             emit(value, format!("detached {}", session));
         }
         "wait" => {
             ensure_server();
             let slug = slug(&args);
-            let total = flag(&args, "timeout").and_then(|value| value.parse::<u64>().ok()).unwrap_or(900);
-            let lease = flag(&args, "lease").and_then(|value| value.parse::<u64>().ok());
+            let total = match flag(&args, "timeout") {
+                Some(value) => value.parse::<u64>().unwrap_or_else(|_| fatal(format!("invalid --timeout {:?}: expected seconds", value))),
+                None => 900,
+            };
+            let lease = match flag(&args, "lease") {
+                Some(value) => Some(value.parse::<u64>().unwrap_or_else(|_| fatal(format!("invalid --lease {:?}: expected seconds", value)))),
+                None => None,
+            };
             let session = args.session.clone().unwrap_or_else(|| session_for(&slug, &handle, false));
             let deadline = Instant::now().checked_add(Duration::from_secs(total)).unwrap_or_else(Instant::now);
             loop {
@@ -249,7 +292,7 @@ fn main() {
                 let mut body = json!({ "as": handle, "session": session, "wait": chunk });
                 if args.flags.contains_key("all") { body["all"] = json!(true); }
                 if let Some(lease) = lease { body["lease"] = json!(lease); }
-                let value = call("POST", &format!("/v1/artifacts/{}/wait", slug),
+                let value = call("POST", &format!("/v1/artifacts/{}/wait", segment(&slug)),
                                  Some(&body.to_string()), Duration::from_secs(chunk + 30));
                 if value.get("comments").and_then(Value::as_array).is_some_and(|list| !list.is_empty()) {
                     emit(value.clone(), fmt_inbox(&value, &handle));
@@ -262,7 +305,7 @@ fn main() {
             let id = args.positional.first().cloned().unwrap_or_default();
             let text = args.positional.iter().skip(1).cloned().collect::<Vec<_>>().join(" ");
             let body = json!({ "body": text, "author": handle });
-            let value = call("POST", &format!("/v1/comments/{}/reply", id), Some(&body.to_string()), TIMEOUT);
+            let value = call("POST", &format!("/v1/comments/{}/reply", segment(&id)), Some(&body.to_string()), TIMEOUT);
             emit(value, format!("replied to {} as {}", id, handle));
         }
         "status" => {
@@ -270,20 +313,20 @@ fn main() {
             let id = args.positional.first().cloned().unwrap_or_default();
             let state = args.positional.get(1).cloned().unwrap_or_default();
             let body = json!({ "status": state, "author": handle });
-            let value = call("POST", &format!("/v1/comments/{}/status", id), Some(&body.to_string()), TIMEOUT);
+            let value = call("POST", &format!("/v1/comments/{}/status", segment(&id)), Some(&body.to_string()), TIMEOUT);
             emit(value, format!("{}: {}", id, state));
         }
         "release" => {
             ensure_server();
             let id = args.positional.first().cloned().unwrap_or_default();
             let body = json!({ "author": handle });
-            let value = call("POST", &format!("/v1/comments/{}/release", id), Some(&body.to_string()), TIMEOUT);
+            let value = call("POST", &format!("/v1/comments/{}/release", segment(&id)), Some(&body.to_string()), TIMEOUT);
             emit(value, format!("released {} from {}", id, handle));
         }
         "open" => {
             ensure_server();
             let slug = slug(&args);
-            let value = call("GET", &format!("/v1/artifacts/{}", slug), None, TIMEOUT);
+            let value = call("GET", &format!("/v1/artifacts/{}", segment(&slug)), None, TIMEOUT);
             let url = if args.flags.contains_key("raw") {
                 format!("{}/raw?v={}", str_of(&value, "rawBase"), int_of(&value, "currentVersion"))
             } else {
@@ -296,23 +339,26 @@ fn main() {
         "rm" => {
             ensure_server();
             let slug = slug(&args);
-            let value = call("DELETE", &format!("/v1/artifacts/{}", slug), None, TIMEOUT);
+            let value = call("DELETE", &format!("/v1/artifacts/{}", segment(&slug)), None, TIMEOUT);
             emit(value.clone(), format!("deleted {}", str_of(&value, "deleted")));
         }
         "inbox" => {
             ensure_server();
             let slug = slug(&args);
-            let total = flag(&args, "wait").and_then(|value| value.parse::<u64>().ok()).unwrap_or(0);
+            let total = match flag(&args, "wait") {
+                Some(value) => value.parse::<u64>().unwrap_or_else(|_| fatal(format!("invalid --wait {:?}: expected seconds", value))),
+                None => 0,
+            };
             let include_all = args.flags.contains_key("all");
             let deadline = Instant::now().checked_add(Duration::from_secs(total)).unwrap_or_else(Instant::now);
             let mut last = json!({ "slug": slug, "handle": handle, "comments": [] });
             loop {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 let chunk = if total == 0 { 0 } else { remaining.as_secs().clamp(1, 30) };
-                let mut path = format!("/v1/artifacts/{}/inbox?as={}", slug, handle);
+                let mut path = format!("/v1/artifacts/{}/inbox?as={}", segment(&slug), segment(&handle));
                 if include_all { path.push_str("&all=1"); }
                 if chunk > 0 { path.push_str(&format!("&wait={}", chunk)); }
-                let value = call_allowing_404(&path, Duration::from_secs(chunk + 30));
+                let value = call("GET", &path, None, Duration::from_secs(chunk + 30));
                 let empty = value.get("comments").and_then(Value::as_array).map(|list| list.is_empty()).unwrap_or(true);
                 last = value;
                 if !empty || total == 0 || Instant::now() >= deadline { break; }
@@ -321,7 +367,7 @@ fn main() {
             emit(last, human);
         }
         other => {
-            eprintln!("artifact: unknown command {}\n{}", other, usage());
+            eprintln!("artifactd: unknown command {}\n{}", other, usage());
             std::process::exit(2);
         }
     }
@@ -352,6 +398,9 @@ mod tests {
         assert_eq!(flag(&args, "since").as_deref(), Some("4"));
         assert_eq!(command_index(&argv(&["--json", "list"])), (Some(1), true));
         assert_eq!(command_index(&argv(&["list", "--json"])), (Some(0), false));
+        // A global option and its value must not be mistaken for the command.
+        assert_eq!(command_index(&argv(&["--as", "@codex", "list"])), (Some(2), false));
+        assert_eq!(command_index(&argv(&["--session", "s-1", "inbox", "demo"])), (Some(2), false));
         for command in ["publish", "attach", "detach", "list", "map", "show", "sessions",
                         "inbox", "wait", "comments", "reply", "status", "release", "open", "rm"] {
             assert!(usage().contains(command));
