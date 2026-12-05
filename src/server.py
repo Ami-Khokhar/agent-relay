@@ -33,7 +33,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pressure
 import update_transaction
-from teams import TeamError
+from teams import COMMUNICATION_CAPABILITIES, EDITING_PURPOSES, TeamError
 from team_execution import TeamExecutionError, TeamExecutor
 from team_history import TeamHistoryError, export_run_history
 from team_worktrees import WorktreeError, provision_edit_worktree
@@ -65,7 +65,6 @@ TASK_FIELDS = {"agentId", "input", "sessionId", "requestId", "timeoutMs", "cwd",
 # A role is a named bundle of instructions the owner attaches to a worker in the registry.
 ROLE_FIELDS = {"description", "prompt", "promptFile", "delivery", "inputHeader"}
 ROLE_DELIVERIES = ("prepend", "adapter")
-COMMUNICATION_CAPABILITIES = ("push", "poll", "none")
 STATUSES = {"queued", "running", "completed", "failed", "timed_out", "cancelled"}
 # On POSIX each adapter runs in its own process group so cancellation reaches descendants.
 PROCESS_GROUPS = os.name == "posix"
@@ -2290,7 +2289,7 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
             except WorktreeError as exc:
                 raise TeamExecutionError(400, "worktree_failed", str(exc)) from exc
             cwd, branch = worktree["cwd"], worktree["branch"]
-    if existing is None and assignment.get("purpose") in ("prototype", "implementation") and cwd is None:
+    if existing is None and assignment.get("purpose") in EDITING_PURPOSES and cwd is None:
         raise TeamExecutionError(409, "worktree_provenance_missing", "Editing assignment has no recorded worktree context")
     token = secrets.token_urlsafe(32)
     _remember_team_token(token, run_id, participant["id"])
@@ -2970,7 +2969,7 @@ class Handler(BaseHTTPRequestHandler):
                 assignment = next((item for item in run["assignments"] if item["id"] == assignment_id), None)
                 if assignment is None:
                     return self._json(404, {"error": "assignment_not_found"})
-                editing = assignment.get("purpose") in ("prototype", "implementation")
+                editing = assignment.get("purpose") in EDITING_PURPOSES
                 participant = next((item for item in run["participants"]
                                     if item["id"] == assignment["participant_id"]), None)
                 agent_id = participant.get("agentId") if participant else None

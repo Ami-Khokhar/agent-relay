@@ -10,7 +10,8 @@ import os
 import time
 import uuid
 
-from teams import ACTIVE_ATTEMPT_STATUSES, PURPOSE_PHASES, TeamError
+from teams import (ACTIVE_ATTEMPT_STATUSES, COMMUNICATION_CAPABILITIES, EDITING_PURPOSES,
+                   PURPOSE_PHASES, TeamError)
 
 
 class TeamExecutionError(Exception):
@@ -49,7 +50,7 @@ class TeamExecutor:
     request ID and assignment revision before returning.
     """
 
-    def __init__(self, store, create_task, lookup_task, communication_for=None, clock=time.time):
+    def __init__(self, store, create_task, lookup_task, clock=time.time, communication_for=None):
         self.store = store
         self.create_task = create_task
         self.lookup_task = lookup_task
@@ -240,7 +241,7 @@ class TeamExecutor:
 
     @staticmethod
     def _refuse_deaf_editing(communication, participant, purpose):
-        if communication == "none" and purpose in ("prototype", "implementation"):
+        if communication == "none" and purpose in EDITING_PURPOSES:
             raise TeamExecutionError(
                 409, "communication_none",
                 f"Participant {participant['id']} (agent {participant['agentId']}) declares "
