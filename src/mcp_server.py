@@ -140,6 +140,12 @@ if _raw_timeout is not None:
 else:
     REQUEST_TIMEOUT_MS = 10_000
 
+ARTIFACT_URL = (_env("AGENT_ARTIFACTS_URL") or "http://127.0.0.1:43126").rstrip("/")
+# Mirrors artifact_store.MAX_HTML/MAX_WAIT; the service enforces them too, but reading a
+# hostile file to its end and waiting past the service's limit are errors here first.
+ARTIFACT_MAX_BYTES = 8 * 1024 * 1024
+ARTIFACT_MAX_WAIT_MS = 600_000
+
 
 def _token():
     """The relay API token: AGENT_RELAY_TOKEN, else the token file the relay creates."""
@@ -565,6 +571,48 @@ TOOLS.extend([
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
 ])
 
+TOOLS.extend([
+    {"name": "publish_artifact",
+     "description": "Publish an HTML page as a reviewable artifact, or a new version of an existing slug, through the artifact service. Pass exactly one of html or file (a path on this machine, read up to the service's 8 MiB limit). Returns slug, version, reviewUrl and rawUrl. The handle for versions and comments comes from AGENT_ARTIFACTS_AS when set. Reads, comments and replies are the other artifact tools; this one writes a new version.",
+     "inputSchema": {"type": "object", "additionalProperties": False, "properties": {
+         "html": {"type": "string", "description": "The complete HTML document to publish."},
+         "file": {"type": "string", "description": "Path to an HTML file to publish. Pass exactly one of html or file."},
+         "title": {"type": "string", "description": "Title shown on the review page; defaults to the slug."},
+         "slug": {"type": "string", "description": "Existing slug to publish a new version of, or a slug for a new artifact."},
+         "note": {"type": "string", "description": "Short note describing this version."}}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
+    {"name": "list_artifacts",
+     "description": "List the artifacts in the artifact service with slug, title, versions, updated time, handles, open and total comment counts, and review URLs.",
+     "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
+     "annotations": {"readOnlyHint": True, "openWorldHint": False}},
+    {"name": "get_artifact",
+     "description": "Read one artifact: its metadata and versions plus the comments left on it. view \"summary\" keeps comment ids, status, targets and delivery but omits comment and reply bodies, for scanning a long review without pulling the prose.",
+     "inputSchema": {"type": "object", "additionalProperties": False, "required": ["slug"], "properties": {
+         "slug": {"type": "string", "minLength": 1, "description": "Artifact slug."},
+         "view": {"type": "string", "enum": ["summary"], "description": "Pass summary to omit comment and reply bodies."}}},
+     "annotations": {"readOnlyHint": True, "openWorldHint": False}},
+    {"name": "artifact_inbox",
+     "description": "Claim and read unresolved comments addressed to a handle on one artifact, long-polling while empty. waitMs is milliseconds; a value above 600000 is clamped to 600000 and the result carries waitMs (the wait used) and waitClamped: true. The result also names the handle. Omit waitMs for an immediate read. Polling renews this handle's presence.",
+     "inputSchema": {"type": "object", "additionalProperties": False, "required": ["slug"], "properties": {
+         "slug": {"type": "string", "minLength": 1, "description": "Artifact slug."},
+         "waitMs": {"type": "integer", "minimum": 1, "description": "Maximum time, in milliseconds, to wait for addressed comments. A value above 600000 is clamped to 600000 and the result then carries waitMs (the wait used) and waitClamped: true. Use about 110000 or less where a tool call longer than 120 s moves to the background."},
+         "since": {"type": "integer", "minimum": 0, "description": "Only return comments with a seq greater than this value, to continue from an earlier read."},
+         "all": {"type": "boolean", "description": "Include resolved comments and comments not addressed to this handle."},
+         "handle": {"type": "string", "description": "Handle to read for, such as @codex. Defaults to AGENT_ARTIFACTS_AS, else @agent."}}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
+    {"name": "reply_to_comment",
+     "description": "Reply to a comment on an artifact as this session's handle (AGENT_ARTIFACTS_AS, else @agent). The reply is recorded on the comment and shown in the review page.",
+     "inputSchema": {"type": "object", "additionalProperties": False, "required": ["commentId", "body"], "properties": {
+         "commentId": {"type": "string", "minLength": 1, "description": "Comment id returned by get_artifact or artifact_inbox."},
+         "body": {"type": "string", "minLength": 1, "description": "Reply text."}}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
+    {"name": "resolve_comment",
+     "description": "Mark a comment on an artifact as resolved, removing it from open comment counts and inboxes.",
+     "inputSchema": {"type": "object", "additionalProperties": False, "required": ["commentId"], "properties": {
+         "commentId": {"type": "string", "minLength": 1, "description": "Comment id returned by get_artifact or artifact_inbox."}}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
+])
+
 
 class RpcError(Exception):
     def __init__(self, code, message):
@@ -658,6 +706,57 @@ def _non_empty(args, key, max_length=None):
         _invalid(f"{key} must be a non-empty string{suffix}")
 
 
+def _artifacts_request(artifacts_url, path, method="GET", body=None, timeout=10.0):
+    """Call the artifact service without the relay owner token.
+
+    The service authenticates nothing and may live off this machine, so the relay token
+    is never offered to it. State-changing calls carry the client header the service
+    requires to prove they did not come from a cross-origin artifact page.
+    """
+    headers = {"x-artifacts-client": "1"} if method in ("POST", "DELETE") else None
+    return _http_request(artifacts_url, path, method=method, body=body, timeout=timeout,
+                         headers=headers, authorize=False)
+
+
+def _artifact_handle(args):
+    """The caller's handle: the `handle` argument, AGENT_ARTIFACTS_AS, else @agent."""
+    value = args.get("handle")
+    if value is None:
+        value = _env("AGENT_ARTIFACTS_AS")
+    if value is None:
+        return "@agent"
+    if not isinstance(value, str) or not value.strip():
+        _invalid("handle must be a non-empty string")
+    return value.strip()
+
+
+def _artifact_file_html(path):
+    """Read an HTML file, bounded before decoding so a huge file is never read whole."""
+    if not isinstance(path, str) or not path:
+        _invalid("file must be a non-empty string")
+    try:
+        with open(Path(path).expanduser(), "rb") as handle:
+            data = handle.read(ARTIFACT_MAX_BYTES + 1)
+    except OSError as exc:
+        _invalid(f"file cannot be read: {path} ({exc})")
+    if len(data) > ARTIFACT_MAX_BYTES:
+        _invalid(f"file is larger than {ARTIFACT_MAX_BYTES} bytes: {path}")
+    return data.decode("utf-8", errors="replace")
+
+
+def _summary_comments(comments):
+    """Comments with bodies omitted: ids, status and delivery stay, prose does not."""
+    views = []
+    for comment in comments:
+        if not isinstance(comment, dict):
+            continue
+        view = {key: value for key, value in comment.items() if key != "body"}
+        view["replies"] = [{key: value for key, value in reply.items() if key != "body"}
+                           for reply in comment.get("replies") or [] if isinstance(reply, dict)]
+        views.append(view)
+    return views
+
+
 def _workflow_spec(args):
     """The workflow document from exactly one of `spec` or `specPath`."""
     if ("spec" in args) == ("specPath" in args):
@@ -732,12 +831,13 @@ def _transport_error(exc, timeout):
     return RelayError(None, {"error": "relay_request_failed", "message": message}, message)
 
 
-def _http_request(base_url, path, method="GET", body=None, timeout=10.0):
+def _http_request(base_url, path, method="GET", body=None, timeout=10.0,
+                  headers=None, authorize=True):
     from urllib import error as urlerror
 
     data = None
-    headers = {}
-    token = _token_for_path(path)
+    headers = dict(headers or {})
+    token = _token_for_path(path) if authorize else None
     if token:
         parsed = urlsplit(base_url)
         if parsed.scheme != "https" and not _loopback(base_url):
@@ -865,9 +965,10 @@ def _relay_request(base_url, path, method="GET", body=None, timeout=10.0):
         return _http_request(base_url, path, method=method, body=body, timeout=timeout)
 
 
-def create_http_handler(base_url=None, timeout=None):
+def create_http_handler(base_url=None, timeout=None, artifacts_url=None):
     base_url = base_url if base_url is not None else RELAY_URL
     timeout = timeout if timeout is not None else REQUEST_TIMEOUT_MS / 1000.0
+    artifacts_url = artifacts_url if artifacts_url is not None else ARTIFACT_URL
 
     def handle(rpc):
         method = rpc.get("method")
@@ -1277,6 +1378,87 @@ def create_http_handler(base_url=None, timeout=None):
                             body = {"answer": args["answer"]}
                         value = _relay_request(base_url, team_path + suffix, method=verb,
                                                body=body, timeout=timeout)
+            elif name == "publish_artifact":
+                args = _arguments_for(rpc, ["file", "html", "title", "slug", "note"])
+                if ("file" in args) == ("html" in args):
+                    _invalid("pass exactly one of file or html")
+                for key in ("title", "slug", "note"):
+                    if key in args and not isinstance(args[key], str):
+                        _invalid(f"{key} must be a string")
+                if "html" in args:
+                    if not isinstance(args["html"], str) or not args["html"].strip():
+                        _invalid("html must be a non-empty string")
+                    html = args["html"]
+                else:
+                    html = _artifact_file_html(args["file"])
+                payload = {"html": html}
+                for key in ("title", "slug", "note"):
+                    if key in args:
+                        payload[key] = args[key]
+                handle = _env("AGENT_ARTIFACTS_AS")
+                if handle:
+                    payload["as"] = handle
+                value = _artifacts_request(artifacts_url, "/v1/publish", method="POST",
+                                           body=payload, timeout=max(timeout, 90))
+            elif name == "list_artifacts":
+                _arguments_for(rpc, [])
+                value = _artifacts_request(artifacts_url, "/v1/artifacts", timeout=timeout)
+            elif name == "get_artifact":
+                args = _arguments_for(rpc, ["slug", "view"])
+                _non_empty(args, "slug", 128)
+                if "view" in args and args["view"] != "summary":
+                    _invalid('view must be "summary" when given')
+                slug_path = "/v1/artifacts/" + quote(args["slug"], safe="")
+                value = _artifacts_request(artifacts_url, slug_path, timeout=timeout)
+                comments = _artifacts_request(artifacts_url, slug_path + "/comments",
+                                              timeout=timeout)
+                items = comments.get("comments") or []
+                value["comments"] = (_summary_comments(items)
+                                     if args.get("view") == "summary" else items)
+                value["commentCount"] = len(items)
+            elif name == "artifact_inbox":
+                args = _arguments_for(rpc, ["slug", "waitMs", "since", "all", "handle"])
+                _non_empty(args, "slug", 128)
+                handle = _artifact_handle(args)
+                wait_ms = args.get("waitMs")
+                if wait_ms is not None and not _is_positive_int(wait_ms):
+                    _invalid("waitMs must be a positive integer")
+                clamped = False
+                if wait_ms and wait_ms > ARTIFACT_MAX_WAIT_MS:
+                    wait_ms, clamped = ARTIFACT_MAX_WAIT_MS, True
+                payload = {"as": handle}
+                if wait_ms:
+                    payload["wait"] = (wait_ms + 999) // 1000
+                if "since" in args:
+                    since = args["since"]
+                    if not isinstance(since, int) or isinstance(since, bool) or since < 0:
+                        _invalid("since must be a non-negative integer")
+                    payload["since"] = since
+                if "all" in args:
+                    if not isinstance(args["all"], bool):
+                        _invalid("all must be true or false")
+                    if args["all"]:
+                        payload["all"] = True
+                value = _artifacts_request(
+                    artifacts_url, "/v1/artifacts/" + quote(args["slug"], safe="") + "/wait",
+                    method="POST", body=payload,
+                    timeout=max(timeout, (wait_ms or 0) / 1000.0 + 5))
+                if clamped:
+                    value.update(waitMs=wait_ms, waitClamped=True)
+            elif name == "reply_to_comment":
+                args = _arguments_for(rpc, ["commentId", "body"])
+                _non_empty(args, "commentId", 128)
+                _non_empty(args, "body")
+                value = _artifacts_request(
+                    artifacts_url, "/v1/comments/" + quote(args["commentId"], safe="") + "/reply",
+                    method="POST", body={"body": args["body"],
+                                         "author": _artifact_handle({})}, timeout=timeout)
+            elif name == "resolve_comment":
+                args = _arguments_for(rpc, ["commentId"])
+                _non_empty(args, "commentId", 128)
+                value = _artifacts_request(
+                    artifacts_url, "/v1/comments/" + quote(args["commentId"], safe="") + "/status",
+                    method="POST", body={"status": "resolved"}, timeout=timeout)
             elif name == "get_pressure":
                 _arguments_for(rpc, [])
                 value = _relay_request(base_url, "/v1/pressure", timeout=timeout)
