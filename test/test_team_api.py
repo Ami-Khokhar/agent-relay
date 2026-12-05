@@ -134,6 +134,20 @@ class TeamAPI(unittest.TestCase):
         self.assertEqual(self.call("GET", "/v1/teams/%s" % first, token=token)[0], 401)
         self.assertEqual(self.call("GET", "/v1/teams", token="owner-secret")[1]["teams"][0]["id"], first)
 
+    def test_a_read_only_credential_reaches_its_own_team_view_and_nothing_else(self):
+        run_id = self.create_team()
+        server._remember_team_token("read-only-token", run_id, "reviewer-a", scope="read_only")
+        status, view = self.call("GET", "/v1/teams/%s" % run_id, token="read-only-token")
+        self.assertEqual(status, 200, view)
+        self.assertEqual(set(view["team"]["inbox"]), {"reviewer-a"})
+        self.assertNotIn("provenance", view["team"])
+        self.assertEqual(self.call("GET", "/v1/teams/%s/summary" % run_id,
+                                   token="read-only-token")[1]["error"], "read_only_scope")
+        self.assertEqual(self.call("POST", "/v1/teams/%s/assignments" % run_id,
+                                   token="read-only-token",
+                                   body={"participantId": "reviewer-a",
+                                         "assignment": "edit"})[0], 403)
+
     def test_minting_replaces_the_participants_previous_credential(self):
         run_id = self.create_team()
         first = self.credential(run_id)
