@@ -148,6 +148,18 @@ class TeamAPI(unittest.TestCase):
                                            ("implementer-b", "edit it")):
             self.assertEqual(self.call("POST", "/v1/teams/%s/assignments" % run_id, body={
                 "participantId": participant_id, "assignment": assignment})[0], 200)
+        records = {
+            "summary": {"summary": "lead-summary-sentinel"},
+            "questions": {"question": "user-question-sentinel"},
+            "artifacts": {"kind": "report", "title": "lead artifact", "uri": "private-uri-sentinel"},
+            "messages": {"recipientId": "implementer-b", "body": "peer-assignment-note-sentinel"},
+        }
+        for route, body in records.items():
+            status, result = self.call("POST", f"/v1/teams/{run_id}/{route}", body=body)
+            self.assertEqual(status, 200, result)
+        status, posted = self.call("POST", f"/v1/teams/{run_id}/messages", body={
+            "recipientId": "reviewer-a", "body": "reviewer-addressed-note-sentinel"})
+        self.assertEqual(status, 200, posted)
         server._remember_team_token("read-only-token", run_id, "reviewer-a", scope="read_only")
         status, view = self.call("GET", "/v1/teams/%s" % run_id, token="read-only-token")
         self.assertEqual(status, 200, view)
@@ -157,7 +169,20 @@ class TeamAPI(unittest.TestCase):
         # does the lead's assignment event, which repeats that text.
         self.assertEqual([assignment["participant_id"] for assignment in view["team"]["assignments"]],
                          ["reviewer-a"])
-        self.assertNotIn("edit it", json.dumps(view["team"]))
+        own_assignment = view["team"]["assignments"][0]["id"]
+        code, response = self.call("POST", f"/v1/teams/{run_id}/messages", token="read-only-token",
+                                   body={"recipientId": "lead", "body": "reviewer response",
+                                         "assignmentId": own_assignment})
+        self.assertEqual(code, 200, response)
+        for scoped in (view["team"], response["team"]):
+            self.assertFalse({"summary", "questions", "artifacts", "provenance"} & scoped.keys())
+            rendered = json.dumps(scoped)
+            for private in ("edit it", "lead-summary-sentinel", "user-question-sentinel",
+                            "private-uri-sentinel", "peer-assignment-note-sentinel"):
+                self.assertNotIn(private, rendered)
+                self.assertIn(private, json.dumps(posted["team"]))
+            self.assertIn("reviewer-addressed-note-sentinel", rendered)
+
         self.assertEqual(self.call("GET", "/v1/teams/%s/summary" % run_id,
                                    token="read-only-token")[1]["error"], "read_only_scope")
         self.assertEqual(self.call("POST", "/v1/teams/%s/assignments" % run_id,

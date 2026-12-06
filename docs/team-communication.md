@@ -80,11 +80,11 @@ A participant credential is scoped to one run and one participant. It cannot lis
 
 ## Communication capability and delivery
 
-Each agent declares `communication` in the registry: `push`, `poll`, or `none`. The default is `poll`.
+Each agent declares `communication` in the registry: `push`, `poll`, or `none`. The default is `poll` for spawned `command` and `stdio` adapters. HTTP adapters only accept `none`; their task transport does not distribute participant credentials.
 
 | Capability | What it means | What the relay may do | What it must not do |
 |---|---|---|---|
-| `push` | The adapter can surface an item at the participant's next turn | Send an MCP notification; wake an idle session when the harness supports it | Interrupt a model mid-turn |
+| `push` | The adapter declares that it can surface an item at a turn boundary | Current Relay uses the durable inbox and bounded process wake, as with `poll` | Push a live notification, resume a native session, or interrupt a model mid-turn |
 | `poll` | The participant reads new items itself at a turn boundary | Leave items in the inbox and expose a non-blocking read; start a replacement run with unread items when the participant is idle and the harness supports it | Pretend the item was delivered or read |
 | `none` | The participant may not take editing or implementation work | Use it for research or review only as a recorded downgrade | Silently assign it implementation work |
 
@@ -149,7 +149,7 @@ These are not deferred features with hidden hooks. The design should stay simple
 
 This section describes intended changes. It is not a statement that they are present on `main`.
 
-**Registry and config.** Agents gain `communication: "push" | "poll" | "none"`, defaulting to `poll`. The `roles` map becomes the only source of role instructions; the hardcoded worker/reviewer/evaluator dictionary is deleted. Validation rejects an unknown capability and an unknown role rather than guessing.
+**Registry and config.** Agents gain `communication: "push" | "poll" | "none"`, defaulting to `poll` for `command` and `stdio` and limited to `none` for HTTP. The `roles` map becomes the only source of role instructions; the hardcoded worker/reviewer/evaluator dictionary is deleted. Validation rejects an unknown capability and an unknown role rather than guessing.
 
 **Dispatch.** A relay-side watcher runs per assignment. Dispatch records the effective capability on the attempt. An idle participant is resumed when the registry supports it, otherwise replaced with clipped history plus unread items. No dispatch path waits for a message.
 
@@ -184,7 +184,7 @@ Unit tests can prove the state transitions, authority checks, and surface restri
 - The product carries follow-up context between harnesses; dispatch is a feature.
 - Communication has three forms: discussion event, needs-answer item, work request.
 - Only the lead assigns work; a peer message never widens permissions or scope.
-- Capability is declared as `push`, `poll`, or `none`, defaults to `poll`, and is recorded rather than silently degraded.
+- Capability is declared as `push`, `poll`, or `none`, defaults to `poll` for spawned adapters and `none` for HTTP, and is recorded rather than silently degraded.
 - Delivery is watcher-driven and never blocks an agent in a wait tool; the blocking wait tool is removed and a non-blocking read remains.
 - A read-only team task reaches only its own filtered team view, team messages, inbox, and acknowledgment.
 - Roles come from the registry map; the hardcoded instruction dictionary is deleted.

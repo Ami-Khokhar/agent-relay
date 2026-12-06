@@ -235,6 +235,17 @@ class RoleRegistryTests(unittest.TestCase):
         self.assertEqual(agents["pushy"]["communication"], "push")
         self.assertEqual(agents["silent"]["communication"], "none")
 
+    def test_http_registry_exposes_only_noncommunicating_team_capability(self):
+        http = {"id": "remote-fixture", "type": "http", "url": "http://127.0.0.1:9000/run"}
+        agents = self.load({"agents": [http]})
+        self.assertEqual(agents["remote-fixture"]["communication"], "none")
+        self.assertEqual(self.load({"agents": [{**http, "communication": "none"}]})
+                         ["remote-fixture"]["communication"], "none")
+        for capability in ("poll", "push"):
+            with self.subTest(capability=capability):
+                with self.assertRaisesRegex(ValueError, "HTTP adapters do not have a worker MCP channel"):
+                    self.load({"agents": [{**http, "communication": capability}]})
+
     def test_an_agent_can_declare_role_lists_and_keeps_the_single_role_alias(self):
         agents = self.load(registry([
             fake(roles=["reviewer", "implementer"]),
@@ -372,8 +383,9 @@ class RoleRegistryTests(unittest.TestCase):
 
     def test_shipped_example_keeps_general_workers_on_poll_and_shows_none(self):
         agents = server.load_registry(EXAMPLE_REGISTRY)
-        for agent_id in ("claude", "codex", "pi", "opencode", "wrapped", "hosted"):
+        for agent_id in ("claude", "codex", "pi", "opencode", "wrapped"):
             self.assertEqual(agents[agent_id]["communication"], "poll", agent_id)
+        self.assertEqual(agents["hosted"]["communication"], "none")
         self.assertEqual(agents["pi-deaf"]["communication"], "none")
         self.assertEqual(agents["pi-reviewer"]["communication"], "push")
         self.assertIn("pi-deaf", agents)
