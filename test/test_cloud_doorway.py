@@ -3,6 +3,7 @@ import threading
 import tempfile
 from pathlib import Path
 import unittest
+from unittest import mock
 from http.client import HTTPConnection
 
 from src import cloud_doorway as doorway
@@ -118,6 +119,27 @@ class DoorwayTests(unittest.TestCase):
             doorway.approve(self.db, PROFILES, job, code, self.relay, NOW)
         self.assertFalse(self.calls)
 
+    def test_timeout_is_terminal_releases_quota_and_stale_refresh_cannot_regress(self):
+        for i in range(doorway.MAX_PENDING):
+            job = self.submit("running-"+str(i))["jobId"]
+            _, (_, proof) = doorway.inspect_job(self.db, PROFILES, job, NOW)
+            doorway.approve(self.db, PROFILES, job, proof, self.relay, NOW)
+        def newer_poll(method, path):
+            doorway.refresh_status(self.db, job, lambda *_: {"status": "timed_out"})
+            return {"status": "running"}
+        doorway.refresh_status(self.db, job, newer_poll)
+        self.assertEqual(self.submit("running-2")["status"], "timed_out")
+        doorway.refresh_status(self.db, job, lambda *_: self.fail("terminal job was polled again"))
+        self.assertEqual(self.submit("fresh")["status"], "pending")
+
+    def test_running_does_not_regress_to_queued(self):
+        job = self.submit()["jobId"]
+        _, (_, code) = doorway.inspect_job(self.db, PROFILES, job, NOW)
+        doorway.approve(self.db, PROFILES, job, code, self.relay, NOW)
+        doorway.refresh_status(self.db, job, lambda *_: {"status": "running"})
+        doorway.refresh_status(self.db, job, lambda *_: {"status": "queued"})
+        self.assertEqual(self.submit()["status"], "running")
+
     def test_rate_budget_is_per_key(self):
         for _ in range(doorway.MAX_CALLS - 1):
             doorway.authenticate(self.db, "Bearer " + self.key, NOW)
@@ -129,6 +151,17 @@ class DoorwayTests(unittest.TestCase):
 
 
 class PersistenceTests(unittest.TestCase):
+    def test_another_operator_cannot_resolve_while_approver_holds_the_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with doorway.owner_dispatch_lock(root):
+                with self.assertRaisesRegex(doorway.Refusal, "dispatch is active"):
+                    with doorway.owner_dispatch_lock(root):
+                        self.fail("concurrent owner operation entered")
+            with doorway.owner_dispatch_lock(root):
+                pass
+
+
     def test_rate_revocation_and_request_id_survive_opening_db_again(self):
         with tempfile.TemporaryDirectory() as directory:
             path = str(Path(directory) / "doorway.sqlite3")
@@ -172,7 +205,10 @@ class PersistenceTests(unittest.TestCase):
 
 class HttpTests(unittest.TestCase):
     def test_auth_precedes_discovery_and_non_mcp_routes_are_unavailable(self):
-        local = doorway.HTTPServer(("127.0.0.1", 0), doorway.Doorway)
+        local = doorway.DoorwayServer(("127.0.0.1", 0), doorway.Doorway)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        local.root = Path(directory.name)
         local.authority = "127.0.0.1:" + str(local.server_port)
         ready = threading.Event()
         def loop():
@@ -187,20 +223,45 @@ class HttpTests(unittest.TestCase):
         self.addCleanup(local.server_close)
         self.addCleanup(thread.join, 4)
         self.addCleanup(local.shutdown)
-        def send(path="/mcp", key=None, content=None, origin=None, content_type="application/json"):
+        def send(path="/mcp", key=None, content=None, origin=None, content_type="application/json", extra=None):
             with doorway.contextlib.closing(HTTPConnection("127.0.0.1", local.server_port, timeout=4)) as http:
                 headers = {"Content-Type": content_type}
                 if key:
                     headers["Authorization"] = "Bearer " + key
-                if origin:
+                if origin is not None:
                     headers["Origin"] = origin
-                body = json.dumps(content or {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+                headers.update(extra or {})
+                body = content if isinstance(content, str) else json.dumps(content or {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
                 http.request("POST", path, body=body, headers=headers)
                 result = http.getresponse()
                 return result.status, result.read()
         self.assertEqual(send()[0], 401)
         self.assertEqual(send("/v1/tasks", local.key)[0], 404)
         self.assertEqual(send(key=local.key, origin="https://elsewhere.invalid")[0], 403)
+        self.assertEqual(send(key=local.key, origin="")[0], 403)
+        self.assertEqual(send(key=local.key, extra={"Transfer-Encoding": "chunked"})[0], 400)
+        self.assertEqual(send(key=local.key, extra={"MCP-Protocol-Version": "9999-01-01"})[0], 400)
+        self.assertEqual(send(key=local.key, extra={"MCP-Protocol-Version": "2025-11-25"})[0], 200)
+        with doorway.contextlib.closing(HTTPConnection("127.0.0.1", local.server_port, timeout=4)) as http:
+            http.putrequest("POST", "/mcp")
+            http.putheader("Content-Length", "0")
+            http.putheader("Content-Length", "1")
+            http.endheaders()
+            response = http.getresponse()
+            self.assertEqual(response.status, 400)
+            response.read()
+        for method, params in [(1, {}), ("tools/list", []), ("tools/call", {"name": []}),
+                               ("tools/call", {"name": "list_profiles", "arguments": []}),
+                               ("initialize", {"protocolVersion": []})]:
+            self.assertEqual(send(key=local.key, content={"jsonrpc": "2.0", "id": 1,
+                                                          "method": method, "params": params})[0], 400)
+        self.assertEqual(send(key=local.key, content='{"jsonrpc":"2.0","id":1,"method":"tools/list","method":"initialize"}')[0], 400)
+        with mock.patch.object(doorway, "authenticate", side_effect=doorway.sqlite3.OperationalError("private")):
+            self.assertEqual(send(key=local.key), (503, b""))
+        with mock.patch.object(doorway, "profiles_at", side_effect=OSError("private")):
+            self.assertEqual(send(key=local.key, content={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                                          "params":{"name": "list_profiles"}}), (503, b""))
+
         self.assertEqual(send(key=local.key, content_type="text/plain")[0], 415)
         self.assertEqual(send(key=local.key, content={"padding": "x"*doorway.MAX_BODY})[0], 413)
         status, payload = send(key=local.key)

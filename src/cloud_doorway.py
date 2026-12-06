@@ -6,6 +6,7 @@ Run this file with --help for local provisioning and approval commands.
 
 import argparse
 import contextlib
+import fcntl
 import hashlib
 import hmac
 import json
@@ -25,8 +26,10 @@ MAX_HISTORY = 4096
 MAX_CALLS = 30
 TTL = 900
 PROTOCOL = "2025-11-25"
+SUPPORTED_PROTOCOLS = ("2025-03-26", "2025-06-18", PROTOCOL)
 NAME = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
-STATES = {"queued", "running", "completed", "failed", "cancelled", "stopped"}
+TERMINAL = {"completed", "failed", "cancelled", "timed_out"}
+STATES = {"queued", "running"} | TERMINAL
 
 
 class Refusal(Exception):
@@ -233,7 +236,7 @@ def approve(db, profiles, job, digest, relay, now):
         raise Refusal("unknown_dispatch_result; claim retained")
     reported = result.get("status")
     db.execute("UPDATE jobs SET status=?,relay_id=? WHERE id=? AND status='claimed'",
-               (reported if reported in STATES else "submitted", relay_id, row["id"]))
+               (reported if isinstance(reported, str) and reported in STATES else "submitted", relay_id, row["id"]))
 
 
 def deny(db, job, now):
@@ -241,6 +244,65 @@ def deny(db, job, now):
                          (job, now)).rowcount
     if not changed:
         raise Refusal("job_not_pending")
+
+
+@contextlib.contextmanager
+def owner_dispatch_lock(root):
+    """A local, crash-released lock shared by approve and resolve-unknown."""
+    path = root / "owner-dispatch.lock"
+    fd = os.open(path, os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise Refusal("owner dispatch lock must be owner-only")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise Refusal("owner dispatch is active; try again after it finishes") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+def refresh_status(db, job, relay):
+    row = db.execute("SELECT relay_id,status FROM jobs WHERE id=?", (job,)).fetchone()
+    if not row or not row["relay_id"]:
+        raise Refusal("job has no Relay task id")
+    if row["status"] in TERMINAL:
+        return
+    result = relay("GET", "/v1/tasks/" + row["relay_id"])
+    state = result.get("status")
+    if not isinstance(state, str) or state not in STATES:
+        raise Refusal("unknown Relay status")
+    if state == "queued":
+        predecessors = ("submitted",)
+    elif state == "running":
+        predecessors = ("submitted", "queued")
+    else:
+        predecessors = ("submitted", "queued", "running")
+    # A late poll response cannot replace a higher state or any terminal result.
+    placeholders = ",".join("?" for _ in predecessors)
+    db.execute(f"UPDATE jobs SET status=? WHERE id=? AND relay_id=? AND status IN ({placeholders})",
+               (state, job, row["relay_id"], *predecessors))
+
+
+def resolve_unknown(db, job):
+    if not db.execute("UPDATE jobs SET status='dispatch_unknown' WHERE id=? AND status='claimed'",
+                      (job,)).rowcount:
+        raise Refusal("job is not an unresolved claim")
+
+
+def only_items(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate field")
+        result[key] = value
+    return result
+
+
+def reject_constant(_value):
+    raise ValueError("not a JSON value")
 
 
 def schema(name, description, fields):
@@ -282,51 +344,71 @@ class Doorway(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path != "/mcp":
             return self.respond(404)
-        # This listener has no browser CORS mode. A future proxy must not grant it
-        # one or pass connections to the owner listener.
-        if self.headers.get("Origin"):
+        # Do not read ambiguous or browser-originated requests. Statically
+        # refuse all transfer encodings: this pilot supports length framing.
+        if self.headers.get_all("Origin") is not None:
             return self.respond(403)
-        if self.headers.get("Host") != self.server.authority:
+        hosts = self.headers.get_all("Host") or []
+        if hosts != [self.server.authority]:
             return self.respond(403)
-        if self.headers.get_content_type() != "application/json":
-            return self.respond(415)
-        try:
-            n = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
+        versions = self.headers.get_all("MCP-Protocol-Version") or []
+        if len(versions) > 1 or (versions and versions[0] not in SUPPORTED_PROTOCOLS):
             return self.respond(400)
+        lengths = self.headers.get_all("Content-Length") or []
+        if (self.headers.get_all("Transfer-Encoding") is not None or len(lengths) != 1
+                or not re.fullmatch(r"[0-9]{1,10}", lengths[0])):
+            return self.respond(400)
+        content_types = self.headers.get_all("Content-Type") or []
+        if len(content_types) != 1 or self.headers.get_content_type() != "application/json":
+            return self.respond(415)
+        auth = self.headers.get_all("Authorization") or []
+        if len(auth) != 1:
+            return self.respond(401)
+        n = int(lengths[0])
         if not 0 < n <= MAX_BODY:
             return self.respond(413)
-        now = int(time.time())
         try:
-            principal = authenticate(self.server.db, self.headers.get("Authorization"), now)
+            principal = authenticate(self.server.db, auth[0], int(time.time()))
         except Refusal as exc:
             return self.respond(429 if str(exc) == "rate_limited" else 401)
+        except (sqlite3.Error, OSError):
+            return self.respond(503)
+
         try:
-            obj = json.loads(self.rfile.read(n))
-        except (ValueError, UnicodeError, TimeoutError, OSError):
+            body = self.rfile.read(n)
+            if len(body) != n:
+                return self.respond(400)
+            obj = json.loads(body, object_pairs_hook=only_items, parse_constant=reject_constant)
+        except (ValueError, RecursionError, TimeoutError, OSError):
             return self.respond(400)
         if not isinstance(obj, dict) or obj.get("jsonrpc") != "2.0":
             return self.respond(400)
-        method, ident = obj.get("method"), obj.get("id")
+        method, ident, params = obj.get("method"), obj.get("id"), obj.get("params", {})
+        if not isinstance(method, str) or not isinstance(params, dict):
+            return self.respond(400)
         if method == "notifications/initialized" and "id" not in obj:
             return self.respond(202)
         if not isinstance(ident, (str, int)) or isinstance(ident, bool):
             return self.respond(400)
         result = {"jsonrpc": "2.0", "id": ident}
-        params = obj.get("params", {})
         try:
             if method == "initialize":
-                offered = params.get("protocolVersion") if isinstance(params, dict) else None
-                version = offered if offered in ("2025-03-26", "2025-06-18", PROTOCOL) else PROTOCOL
+                offered = params.get("protocolVersion")
+                if not isinstance(offered, str):
+                    return self.respond(400)
+                version = offered if offered in SUPPORTED_PROTOCOLS else PROTOCOL
                 result["result"] = {"protocolVersion": version, "capabilities": {"tools": {}},
                                     "serverInfo": {"name": "agent-relay-doorway", "version": "0.1.0"}}
             elif method == "tools/list":
                 result["result"] = {"tools": TOOLS}
-            elif method == "tools/call" and isinstance(params, dict):
+            elif method == "tools/call":
+                name, args = params.get("name"), params.get("arguments", {})
+                if not isinstance(name, str) or not isinstance(args, dict):
+                    return self.respond(400)
                 root = self.server.root
                 private_state(root)
                 value = dispatch_tool(self.server.db, principal, profiles_at(root),
-                                      params.get("name"), params.get("arguments", {}), now)
+                                      name, args, int(time.time()))
                 result["result"] = {"content": [{"type": "text", "text": encode(value).decode()}]}
             else:
                 result["error"] = {"code": -32601, "message": "Method not found"}
@@ -334,9 +416,18 @@ class Doorway(BaseHTTPRequestHandler):
             reason = str(exc)
             if reason not in {"invalid_arguments", "profile_not_allowed", "invalid_request_id",
                               "request_id_conflict", "job_limit", "history_limit", "unknown_job", "tool_not_allowed", "unauthorized"}:
-                reason = "unavailable"
+                return self.respond(503)
             result["result"] = {"isError": True, "content": [{"type": "text", "text": reason}]}
+        except (sqlite3.Error, OSError, RecursionError):
+            return self.respond(503)
         return self.respond(200, result)
+
+
+class DoorwayServer(HTTPServer):
+    def handle_error(self, request_socket, client_address):
+        # The client can drop a socket while a response is being written. Keep
+        # tracebacks and request internals out of the listener logs.
+        pass
 
 
 class NoRedirect(request.HTTPRedirectHandler):
@@ -394,7 +485,7 @@ def main():
             if args.command == "serve":
                 for name in ("AGENT_RELAY_TOKEN", "A2A_RELAY_TOKEN"):
                     os.environ.pop(name, None)
-                with HTTPServer(("127.0.0.1", args.port), Doorway) as server:
+                with DoorwayServer(("127.0.0.1", args.port), Doorway) as server:
                     server.root, server.db = root, db
                     server.authority = f"127.0.0.1:{server.server_port}"
                     print(f"Local pilot listening at http://{server.authority}/mcp", flush=True)
@@ -412,22 +503,16 @@ def main():
                 print(json.dumps({"job": row["id"], "connectorId": row["principal"], "expires": row["expires"],
                                   "profile": row["profile"], "effective": payload, "approvalDigest": digest}, indent=2))
             elif args.command == "approve":
-                approve(db, cfg, args.job, args.digest, local_relay(args.relay_port), now)
+                with owner_dispatch_lock(root):
+                    approve(db, profiles_at(root), args.job, args.digest, local_relay(args.relay_port), int(time.time()))
             elif args.command == "deny":
                 deny(db, args.job, now)
             elif args.command == "refresh":
-                row = db.execute("SELECT * FROM jobs WHERE id=?", (args.job,)).fetchone()
-                if not row or not row["relay_id"]:
-                    raise Refusal("job has no Relay task id")
-                result = local_relay(args.relay_port)("GET", "/v1/tasks/" + row["relay_id"])
-                state = result.get("status")
-                if state not in STATES:
-                    raise Refusal("unknown Relay status")
-                db.execute("UPDATE jobs SET status=? WHERE id=?", (state, args.job))
+                refresh_status(db, args.job, local_relay(args.relay_port))
             elif args.command == "resolve-unknown":
-                if not db.execute("UPDATE jobs SET status='dispatch_unknown' WHERE id=? AND status='claimed'",
-                                  (args.job,)).rowcount:
-                    raise Refusal("job is not an unresolved claim")
+                with owner_dispatch_lock(root):
+                    resolve_unknown(db, args.job)
+
     except (Refusal, OSError, sqlite3.Error) as exc:
         parser.exit(1, f"Doorway: {exc}\n")
     except KeyboardInterrupt:
