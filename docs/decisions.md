@@ -29,6 +29,24 @@ path read `model` or `tags` contradicts a public contract and must supersede thi
 rather than edit it, and the trimming is pinned because a stored untrimmed value would list
 something no validation accepted.
 
+## The release-check timer can migrate independently of Relay services
+
+Owners must be able to replace a legacy automatic update job without rerunning
+the full service installer or interrupting in-memory work. The explicit
+`install-service.sh --update-timer-only` path validates the checker and timer
+settings, touches only the existing update label or units, and reuses the
+normal installer's metadata-only command and cadence. It never invokes the
+updater or modifies the checkout, wrapper, or Relay and artifact service units.
+Linux stops the legacy timer before checking whether its triggered service is
+still active; an active service is not stopped and the timer stays paused until
+the operator retries (or the user manager starts afresh). On macOS a visibly
+active job is refused before detach; the two manager operations are not atomic.
+A service-manager error after detachment does not report success and may leave
+the timer inactive. Unit files are replaced atomically; Linux verifies canonical
+fragments and no drop-ins before it stops or arms the timer. This extends,
+rather than changes, the decision that the
+checker does not manage the Relay service or apply an update.
+
 ## A failed foreach step keeps its JSON array output
 
 `_reap` stored the first failing task's scalar output in a failed `foreach` step, while a successful one stored `json.dumps(outputs)`, so the documented array shape broke exactly on the run a caller was inspecting. A `foreach` step whose tasks ran now serializes every item's output in that attempt's order whatever the outcome — the failed item as its own output, empty when it produced none; a step that fails before its tasks run (unresolved template, rejected submission, evicted task) still has no output. Non-foreach steps keep their scalar output, and `taskIds` lists each attempt's tasks in foreach order, oldest first, so a position maps to an item only within one attempt. Consequence: the shape no longer depends on the outcome of the tasks that did run, and no field is added to the payload.
