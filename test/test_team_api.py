@@ -17,6 +17,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 import server
 from teams import TeamStore
 
+EXAMPLE_REGISTRY = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "agents.example.json")
+
 
 class TeamAPI(unittest.TestCase):
     def setUp(self):
@@ -227,6 +230,35 @@ class TeamAPI(unittest.TestCase):
                                                "request-1", provenance)
         self.assertEqual(err.exception.code, "run_closed")
         provision.assert_not_called()
+
+    def test_read_only_team_dispatch_refuses_when_owner_token_is_in_environment(self):
+        _, created = self.call("POST", "/v1/teams", body={
+            "objective": "review", "participants": [{"id": "worker", "agentId": "worker-config"}]})
+        run_id = created["team"]["id"]
+        _, assigned = self.call("POST", f"/v1/teams/{run_id}/assignments", body={
+            "participantId": "worker", "assignment": "research", "purpose": "research"})
+        assignment_id = assigned["team"]["assignments"][0]["id"]
+        with mock.patch.dict(os.environ, {"AGENT_RELAY_TOKEN": "owner-secret"}):
+            status, refused = self.call("POST", f"/v1/teams/{run_id}/dispatch", body={
+                "assignmentId": assignment_id, "requestId": "exposed-owner"})
+        self.assertEqual((status, refused["error"]), (409, "team_owner_token_exposed"))
+        self.assertIn("token file", refused["message"])
+        self.assertEqual(server.TEAM_STORE.list_attempts(run_id), [])
+
+    def test_shipped_roleless_worker_gets_an_unresolved_default_but_explicit_unknown_is_refused(self):
+        agents, roles = server.load_registry(EXAMPLE_REGISTRY, with_roles=True)
+        server.AGENTS, server.REGISTRY_ROLES = agents, roles
+        status, created = self.call("POST", "/v1/teams", body={
+            "objective": "onboard", "participants": [{"id": "claude", "agentId": "claude"}]})
+        self.assertEqual(status, 201, created)
+        run_id = created["team"]["id"]
+        _, view = self.call("GET", f"/v1/teams/{run_id}")
+        participant = next(p for p in view["team"]["participants"] if p["id"] == "claude")
+        self.assertTrue(participant["roleUnresolved"])
+        status, refused = self.call("POST", "/v1/teams", body={
+            "objective": "onboard",
+            "participants": [{"id": "claude", "agentId": "claude", "role": "worker"}]})
+        self.assertEqual((status, refused["error"]), (400, "unknown_role"))
 
     def test_team_creation_honours_declared_roles_and_reports_capability(self):
         server.AGENTS["worker-config"].update({
