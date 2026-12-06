@@ -7,6 +7,12 @@ durable assignments and addressed discussions, separate editing worktrees, and a
 read-only browser board at `/board/`. The user continues talking to the lead in
 their existing client; worker discussions are available in the board's side panel.
 
+## Start here
+
+[Agent Relay system explainer](docs/agent-relay-explainer.html) maps how a task
+moves through the local system and separates current behavior from proposals.
+Download the HTML file and open it in a browser for the interactive version.
+
 ## Run
 
 Python 3.9 or newer is required. There are no package dependencies.
