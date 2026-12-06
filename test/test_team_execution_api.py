@@ -450,5 +450,142 @@ class TeamExecutionAPI(unittest.TestCase):
         self.assertEqual(len([item for item in attempts if item["request_id"].startswith("wake:")]), 2)
 
 
+    def test_command_and_stdio_workers_clarify_over_mcp_without_owner_relay(self):
+        """Exercise two adapter contracts, a threaded reply, and automatic resumption."""
+        fixture = textwrap.dedent(r"""
+            import json, os, subprocess, sys
+
+            adapter = sys.argv[1]
+            if adapter == 'stdio':
+                request = json.loads(sys.stdin.readline())
+                assert request['protocolVersion'] == 'relay.adapter/v1'
+
+            path = os.environ['AGENT_RELAY_MCP_CONFIG']
+            with open(path, encoding='utf-8') as handle:
+                config = json.load(handle)['mcpServers']['agent-relay']
+            env = config['env']
+            run = env['AGENT_RELAY_TEAM_ID']
+            participant = env['AGENT_RELAY_TEAM_PARTICIPANT_ID']
+            assert 'AGENT_RELAY_TOKEN' not in env
+            assert 'AGENT_RELAY_TOKEN' not in os.environ
+
+            def mcp(name, **arguments):
+                requests = [
+                    {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize',
+                     'params': {'protocolVersion': '2024-11-05', 'capabilities': {},
+                                'clientInfo': {'name': adapter + '-fixture', 'version': '1'}}},
+                    {'jsonrpc': '2.0', 'method': 'notifications/initialized'},
+                    {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call',
+                     'params': {'name': name, 'arguments': arguments}},
+                ]
+                child = subprocess.run([config['command'], *config['args']],
+                    input='\n'.join(map(json.dumps, requests)) + '\n', text=True,
+                    capture_output=True, env={**os.environ, **env}, check=True, timeout=6)
+                responses = [json.loads(line) for line in child.stdout.splitlines() if line.strip()]
+                assert next(x for x in responses if x.get('id') == 1)['result']
+                result = next(x for x in responses if x.get('id') == 2)
+                assert 'error' not in result, result
+                assert not result['result'].get('isError'), result
+                return result['result']['structuredContent']
+
+            events = mcp('get_team_inbox', teamId=run, unreadOnly=True)['events']
+            assignment = next(event['assignment_id'] for event in events if event['kind'] == 'assignment')
+            messages = [event for event in events if event['kind'] in ('question', 'advice')]
+            if participant == 'builder':
+                assert adapter == 'command'
+                if not messages:
+                    output = 'builder available'
+                else:
+                    assert len(messages) == 1, messages
+                    question = messages[0]
+                    assert (question['actor'], question['kind'], question['body']) == (
+                        'reviewer', 'question', 'Which fictional retry limit?'), question
+                    mcp('ack_team_delivery', teamId=run, eventId=question['id'])
+                    mcp('post_team_message', teamId=run, recipientId='reviewer',
+                        threadId=question['thread_id'], kind='advice', body='Two retries')
+                    output = 'builder answered'
+            else:
+                assert participant == 'reviewer' and adapter == 'stdio'
+                if not messages:
+                    mcp('post_team_message', teamId=run, recipientId='builder',
+                        kind='question', body='Which fictional retry limit?', assignmentId=assignment)
+                    output = 'reviewer requested clarification'
+                else:
+                    assert len(messages) == 1, messages
+                    advice = messages[0]
+                    assert (advice['actor'], advice['kind'], advice['body']) == (
+                        'builder', 'advice', 'Two retries'), advice
+                    mcp('ack_team_delivery', teamId=run, eventId=advice['id'])
+                    output = 'review completed using two retries'
+
+            if adapter == 'stdio':
+                print(json.dumps({'protocolVersion': 'relay.adapter/v1', 'status': 'completed',
+                                  'output': output}))
+            else:
+                print(output)
+        """)
+        server.AGENTS = {
+            participant: {"id": participant, "type": adapter, "command": sys.executable,
+                          "args": ["-c", fixture, adapter], "inheritEnv": False,
+                          "communication": "poll", "readOnly": {"args": ["--read-only"]},
+                          "timeoutMs": 30000}
+            for participant, adapter in (("builder", "command"), ("reviewer", "stdio"))
+        }
+        status, created = self.call("POST", "/v1/teams", body={
+            "objective": "review a toy retry policy",
+            "participants": [{"id": participant, "agentId": participant} for participant in server.AGENTS],
+        })
+        self.assertEqual(status, 201, created)
+        run_id = created["team"]["id"]
+        prefix = f"/v1/teams/{run_id}"
+        assignments = {}
+        for participant in server.AGENTS:
+            _, assigned = self.call("POST", prefix + "/assignments", body={
+                "participantId": participant, "assignment": "review a toy retry policy", "purpose": "research"})
+            assignments[participant] = next(item["id"] for item in assigned["team"]["assignments"]
+                                             if item["participant_id"] == participant)
+
+        stop = threading.Event()
+        with mock.patch.object(server, "TEAM_RECONCILER_STOP", stop):
+            reconciler = threading.Thread(target=server._team_reconcile_loop, daemon=True)
+            reconciler.start()
+            try:
+                for participant in ("builder", "reviewer"):
+                    code, result = self.call("POST", prefix + "/dispatch", body={
+                        "assignmentId": assignments[participant], "requestId": "start-" + participant})
+                    self.assertEqual(code, 202, result)
+                    task = server._wait_for_terminal(result["attempt"]["task_id"], 10000)
+                    self.assertEqual(task["status"], "completed", task.get("error"))
+                # The owner does not post, poll HTTP, forward a message, or dispatch again.
+                # Inspecting SQLite below does not refresh/advance the run.
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    attempts = server.TEAM_STORE.list_attempts(run_id)
+                    if len(attempts) == 4 and all(row["status"] == "completed" for row in attempts):
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(len(attempts), 4, attempts)
+                self.assertTrue(all(row["status"] == "completed" for row in attempts),
+                                [(row["status"], server.lookup_task(row["task_id"]).get("error")) for row in attempts])
+                self.assertEqual(sum(row["request_id"].startswith("wake:") for row in attempts), 2)
+                events = server.TEAM_STORE.get_run(run_id)["events"]
+                question, reply = [event for event in events if event["kind"] in ("question", "advice")]
+                self.assertEqual(question["thread_id"], reply["thread_id"])
+                self.assertEqual((question["actor"], question["recipient"]), ("reviewer", "builder"))
+                self.assertEqual((reply["actor"], reply["recipient"]), ("builder", "reviewer"))
+                self.assertEqual(
+                    [server.lookup_task(row["task_id"])["output"] for row in attempts
+                     if row["request_id"].startswith("wake:") and row["assignment_id"] == assignments["reviewer"]],
+                    ["review completed using two retries"],
+                )
+                for participant in ("builder", "reviewer"):
+                    inbox = server.TEAM_STORE.list_inbox(run_id, participant, unread_only=True)
+                    self.assertFalse([event for event in inbox if event["kind"] in ("question", "advice")])
+            finally:
+                stop.set()
+                reconciler.join(timeout=3)
+
+
+
 if __name__ == "__main__":
     unittest.main()
