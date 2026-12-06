@@ -942,9 +942,8 @@ def _collect(proc, threads):
 def _spawn(agent, task, argv, env, stdin):
     """Start an adapter process and register it with the task in one step.
 
-    Returns None when the process did not start or run: the task was cancelled before or while it
-    started (a process that raced with cancellation is terminated before it can run unobserved), or
-    this call ended the task itself because it timed out before the start or could not be sandboxed.
+    Returns None when the task was already cancelled, timed out, could not be sandboxed,
+    or could not start. A process racing with cancellation is terminated after registration.
     """
     with LOCK:
         if task["status"] != "running":
@@ -963,10 +962,16 @@ def _spawn(agent, task, argv, env, stdin):
     if _remaining(task) <= 0:  # git discovery may have used the task's time up
         _finish(task, "timed_out", error=f"Agent exceeded {task['timeoutMs']} ms")
         return None
-    proc = subprocess.Popen(
-        argv, cwd=_task_cwd(agent, task), env=env, stdin=stdin,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=PROCESS_GROUPS,
-    )
+    try:
+        proc = subprocess.Popen(
+            argv, cwd=_task_cwd(agent, task), env=env, stdin=stdin,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=PROCESS_GROUPS,
+        )
+    except (OSError, ValueError) as exc:
+        detail = getattr(exc, "strerror", None) or str(exc)
+        _finish(task, "failed", error=f"worker_start_failed: {detail}. "
+                "Check the worker executable, working directory and effective PATH.")
+        return None
     proc.relay_start_time = _start_time(proc.pid)
     with LOCK:
         task["_proc"] = proc
@@ -1188,12 +1193,8 @@ def _run_command(agent, task):
     env = task_environment(agent, task)
     env["A2A_TASK_ID"] = task["id"]
     env["A2A_SESSION_ID"] = task["sessionId"]
-    try:
-        proc = _spawn(agent, task, [*_agent_argv(agent, task), _composed_input(agent, task["input"])],
-                      env, subprocess.DEVNULL)
-    except OSError as exc:
-        _finish(task, "failed", error=exc.strerror or str(exc))
-        return
+    proc = _spawn(agent, task, [*_agent_argv(agent, task), _composed_input(agent, task["input"])],
+                  env, subprocess.DEVNULL)
     if proc is None:
         return
     capture = _Capture(MAX_OUTPUT)
@@ -1218,11 +1219,7 @@ def _run_command(agent, task):
 
 def _run_stdio(agent, task):
     env = task_environment(agent, task)
-    try:
-        proc = _spawn(agent, task, _agent_argv(agent, task), env, subprocess.PIPE)
-    except OSError as exc:
-        _finish(task, "failed", error=exc.strerror or str(exc))
-        return
+    proc = _spawn(agent, task, _agent_argv(agent, task), env, subprocess.PIPE)
     if proc is None:
         return
     capture = _Capture(MAX_OUTPUT)
@@ -1539,11 +1536,6 @@ def _drain():
             if error:
                 _finish(task, "failed", error=f"{error[0]}: {error[1]}")
                 continue
-            launch = _worker_launchability(agent, task.get("cwd"))
-            if launch["status"] == "blocked":
-                _finish(task, "failed", error=f"agent_not_launchable: {launch['reason']}",
-                        launchability=launch)
-                continue
             task["_extra_args"], task["_sandbox"] = extra_args, sandbox
             # The record names what runs: a reload may have replaced the instructions since submission.
             role = active_role(agent)
@@ -1836,46 +1828,59 @@ def _limits():
 
 
 LAUNCH_BLOCKERS = {
-    "invalid_worker_cwd": "Worker directory is missing or inaccessible; check its configured cwd.",
-    "invalid_worker_command": "Worker command is empty or invalid; check the registry.",
+    "invalid_worker_cwd": "Worker directory setting is empty or malformed; check the registry.",
+    "worker_cwd_unavailable": "Worker directory is missing or inaccessible.",
+    "invalid_worker_command": "Worker command is empty or malformed; check the registry.",
     "worker_command_unavailable": "Worker command is not executable in its effective cwd and PATH.",
 }
 
 
-def _worker_launchability(agent, task_cwd=None):
-    """Inspect local launch prerequisites, not process, credential, or provider health."""
+def _blocked_worker(reason):
+    return {"status": "blocked", "reason": reason, "message": LAUNCH_BLOCKERS[reason]}
+
+
+def _worker_config_blocker(agent, task_cwd=None):
+    """Detect invalid process arguments without inspecting the filesystem."""
+    if agent["type"] not in ("command", "stdio"):
+        return None
+    cwd = _task_cwd(agent, {"cwd": task_cwd})
+    for value, reason in ((agent["command"], "invalid_worker_command"),
+                          (cwd, "invalid_worker_cwd")):
+        if value is None:
+            continue
+        if not value or "\0" in value:
+            return reason
+        try:
+            os.fsencode(value)
+        except UnicodeError:
+            return reason
+    return None
+
+
+def _worker_launchability(agent):
+    """Advisory discovery only. Never call this with the relay lock held."""
     if agent["type"] == "http":
         return {"status": "unverified", "reason": "http_not_probed"}
-    # Windows Popen resolves executables differently; don't guess or reject there.
+    blocker = _worker_config_blocker(agent)
+    if blocker:
+        return _blocked_worker(blocker)
+    # Windows Popen resolves executables differently; don't guess at its search.
     if os.name != "posix":
         return {"status": "unverified", "reason": "platform_not_checked"}
 
-    def blocked(reason):
-        return {"status": "blocked", "reason": reason, "message": LAUNCH_BLOCKERS[reason]}
-
-    cwd = _task_cwd(agent, {"cwd": task_cwd})
+    cwd = agent.get("cwd")
     command = agent["command"]
-    try:
-        if cwd is not None:
-            os.fsencode(cwd)
-        os.fsencode(command)
-    except UnicodeError:
-        # Let Popen report malformed paths when this inspection cannot classify them.
-        return {"status": "unverified", "reason": "path_not_checkable"}
-    if not command or "\0" in command:
-        return blocked("invalid_worker_command")
-    if cwd is not None and (not cwd or "\0" in cwd):
-        return blocked("invalid_worker_cwd")
+    if cwd is None or not os.path.isabs(cwd):
+        try:
+            cwd = os.path.join(os.getcwd(), cwd or "")
+        except OSError:
+            return {"status": "unverified", "reason": "local_inspection_failed"}
 
     try:
-        if cwd is None:
-            cwd = os.getcwd()
-        elif not os.path.isabs(cwd):
-            cwd = os.path.join(os.getcwd(), cwd)
         if not stat.S_ISDIR(os.stat(cwd).st_mode) or not os.access(cwd, os.X_OK):
-            return blocked("invalid_worker_cwd")
+            return _blocked_worker("worker_cwd_unavailable")
     except (FileNotFoundError, NotADirectoryError, PermissionError):
-        return blocked("invalid_worker_cwd")
+        return _blocked_worker("worker_cwd_unavailable")
     except OSError:
         return {"status": "unverified", "reason": "local_inspection_failed"}
 
@@ -1897,7 +1902,7 @@ def _worker_launchability(agent, task_cwd=None):
             uncertain = True
     if uncertain:
         return {"status": "unverified", "reason": "local_inspection_failed"}
-    return blocked("worker_command_unavailable")
+    return _blocked_worker("worker_command_unavailable")
 
 
 def _agent_listing(tags=None):
@@ -2554,10 +2559,15 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
             if refused:
                 status, error, message = refused
                 return status, {"error": error, "message": message}
-        launch = _worker_launchability(agent, task_cwd)
-        if launch["status"] == "blocked":
-            return 503, {"error": "agent_not_launchable", "message": launch["message"],
-                         "launchability": launch}
+        # Only deterministic configuration errors can refuse a new direct task.
+        # Internal children must record a failed attempt so orchestration can retry.
+        # If the registry changed during validation, leave the decision to dispatch.
+        if not _internal and AGENTS.get(agent["id"]) is agent:
+            blocker = _worker_config_blocker(agent, task_cwd)
+            if blocker:
+                launch = _blocked_worker(blocker)
+                return 503, {"error": "agent_not_launchable", "message": launch["message"],
+                             "launchability": launch}
         if not _make_room():
             return 503, {"error": "task_capacity_reached"}
         task = {
