@@ -9,9 +9,23 @@ queue, then single-use owner approval and configured local Relay worker](cloud-d
 
 ## Try with a toy checkout
 
-Run the normal Relay with an owner-configured **read-only** agent and a toy
-working directory approved for that agent (include the toy root in the agent's
-`allowedRoots` registry entry). Provision this directory separately:
+Run a **separate toy Relay instance**, not the personal Relay that has real
+agent credentials. Use an isolated home and an owner-generated, file-backed
+Relay token (mode 0600); do not start this Relay with either
+`AGENT_RELAY_TOKEN` or `A2A_RELAY_TOKEN` in its environment. Use a dedicated
+synthetic read-only agent without providers, tool credentials, or network
+requirements. Its registry entry must explicitly have `"inheritEnv": []`
+and `"env": {}`, a fixed local command and arguments, and only the toy path
+in `allowedRoots`. Boolean `inheritEnv: false` is not a valid Relay
+configuration. The registry and fixed command are trusted owner inputs; do
+not reuse a registry containing providers or personal harnesses.
+
+The doorway does not enforce those constraints on the Relay instance;
+configuring a dedicated instance is a pilot requirement. File-backed
+credentials are not a same-UID confidentiality boundary. Until worker reads
+and egress are confined and credential inheritance is enforced/tested at
+dispatch, do not use the doorway for real assets. Provision the state directory
+separately:
 
 ```sh
 umask 077
@@ -35,7 +49,9 @@ connector supplies it as an `Authorization: Bearer …` header at
 `http://127.0.0.1:43125/mcp`. Use an MCP client that supports a stateless
 Streamable HTTP endpoint with JSON responses. No SSE, resumable session,
 OAuth, or vendor-specific behavior is claimed. The host header must name this
-loopback authority; browser Origin headers are refused by design.
+loopback authority; browser Origin headers are refused by design. The pilot
+requires one Content-Length, accepts no Transfer-Encoding, and refuses an
+unsupported explicit MCP-Protocol-Version with HTTP 400.
 
 Every method, including `initialize` and `tools/list`, requires a scoped key.
 There are three tools:
@@ -64,16 +80,19 @@ python3 -m src.cloud_doorway approve JOB DIGEST_FROM_INSPECT
 python3 -m src.cloud_doorway refresh JOB
 ```
 
-Supply the existing `AGENT_RELAY_TOKEN` only in the operator environment;
+Load the toy instance’s file-backed key into `AGENT_RELAY_TOKEN` only for the
+operator command (do not print it or pass its value in arguments);
 the doorway listener never needs it. `inspect` displays the exact task inputs,
 connector ID, expiry and the digest to compare. An approval must match the
 particular job, connector, profile, request ID and effective payload. Changing
 the saved profile or revoking the key invalidates a pending approval.
 `approve` claims the record durably **before** the one Relay submission.
 It forces `readOnly: true`. `refresh` is an explicit local update of the
-public status. An ambiguous dispatch, including a crash after claiming, is
+public status. Out-of-order polls cannot undo a terminal status such as `timed_out`.
+An ambiguous dispatch, including a crash after claiming, is
 never replayed: reconcile against local Relay first, then use
-`resolve-unknown JOB` to record an unresolved outcome. Liveness is sacrificed
+`resolve-unknown JOB` to record an unresolved outcome. The owner CLI refuses
+to resolve an unknown claim while an approval dispatch is still active. Liveness is sacrificed
 rather than assuming a lost response means nothing started.
 
 ## Boundaries before any deployment
