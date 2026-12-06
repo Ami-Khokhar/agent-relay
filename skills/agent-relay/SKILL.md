@@ -70,7 +70,9 @@ registration for each client. `--install-skill` symlinks `skills/agent-relay` in
 
 Override with env vars: `AGENT_RELAY_SOURCE` (use an existing checkout),
 `AGENT_RELAY_DIR` (install dir, default `~/.local/share/agent-relay`),
-`AGENT_RELAY_REPO` (git URL), `AGENT_RELAY_INSTALL_SKILL=1`.
+`AGENT_RELAY_REPO` (git URL), `AGENT_RELAY_INSTALL_SKILL=1`,
+`AGENT_RELAY_SKIP_SELF_TEST=1` (skip the whole-suite self-test, which takes about five
+minutes, when you only need the printed registration).
 
 To do it manually:
 
