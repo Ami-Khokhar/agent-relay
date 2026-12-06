@@ -1,5 +1,7 @@
 import json
 import threading
+import tempfile
+from pathlib import Path
 import unittest
 from http.client import HTTPConnection
 
@@ -124,6 +126,49 @@ class DoorwayTests(unittest.TestCase):
         self.assertEqual(doorway.authenticate(self.db, "Bearer " + self.other, NOW), self.other_id)
         self.assertEqual(doorway.authenticate(self.db, "Bearer " + self.key, NOW + 60), self.pid)
 
+
+
+class PersistenceTests(unittest.TestCase):
+    def test_rate_revocation_and_request_id_survive_opening_db_again(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "doorway.sqlite3")
+            with doorway.contextlib.closing(doorway.connect(path)) as db:
+                key = doorway.issue(db, "client", ["toy"], PROFILES)
+                pid = doorway.authenticate(db, "Bearer " + key, NOW)
+                args = {"profile": "toy", "requestId": "reopen"}
+                first = doorway.dispatch_tool(db, pid, PROFILES, "submit_job", args, NOW)
+                for _ in range(doorway.MAX_CALLS - 1):
+                    doorway.authenticate(db, "Bearer " + key, NOW)
+            with doorway.contextlib.closing(doorway.connect(path)) as db:
+                self.assertEqual(doorway.dispatch_tool(db, pid, PROFILES, "submit_job", args, NOW), first)
+                with self.assertRaisesRegex(doorway.Refusal, "rate_limited"):
+                    doorway.authenticate(db, "Bearer " + key, NOW)
+                doorway.revoke(db, "client")
+            with doorway.contextlib.closing(doorway.connect(path)) as db:
+                with self.assertRaisesRegex(doorway.Refusal, "unauthorized"):
+                    doorway.authenticate(db, "Bearer " + key, NOW + 60)
+
+    def test_uncertain_claim_survives_reopen_without_running_again(self):
+        calls = []
+        def ambiguous(*args):
+            calls.append(args)
+            raise doorway.Refusal("ambiguous")
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "doorway.sqlite3")
+            with doorway.contextlib.closing(doorway.connect(path)) as db:
+                key = doorway.issue(db, "client", ["toy"], PROFILES)
+                pid = doorway.authenticate(db, "Bearer " + key, NOW)
+                request = {"profile": "toy", "requestId": "reopen-claim"}
+                job = doorway.dispatch_tool(db, pid, PROFILES, "submit_job", request, NOW)["jobId"]
+                _, (_, digest) = doorway.inspect_job(db, PROFILES, job, NOW)
+                with self.assertRaisesRegex(doorway.Refusal, "ambiguous"):
+                    doorway.approve(db, PROFILES, job, digest, ambiguous, NOW)
+            with doorway.contextlib.closing(doorway.connect(path)) as db:
+                self.assertEqual(doorway.dispatch_tool(db, pid, PROFILES, "submit_job", request, NOW),
+                                 {"jobId": job, "status": "claimed"})
+                with self.assertRaisesRegex(doorway.Refusal, "job_not_pending"):
+                    doorway.approve(db, PROFILES, job, digest, ambiguous, NOW)
+            self.assertEqual(len(calls), 1)
 
 class HttpTests(unittest.TestCase):
     def test_auth_precedes_discovery_and_non_mcp_routes_are_unavailable(self):
