@@ -967,10 +967,14 @@ def _spawn(agent, task, argv, env, stdin):
             argv, cwd=_task_cwd(agent, task), env=env, stdin=stdin,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=PROCESS_GROUPS,
         )
-    except (OSError, ValueError) as exc:
-        detail = getattr(exc, "strerror", None) or str(exc)
-        _finish(task, "failed", error=f"worker_start_failed: {detail}. "
-                "Check the worker executable, working directory and effective PATH.")
+    except OSError as exc:
+        detail = exc.strerror or str(exc)
+        # Only path/execute-related failures get the new guidance. Preserve
+        # the legacy error text for unrelated failures such as resource limits.
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EACCES, errno.ENOEXEC):
+            detail = (f"worker_start_failed: {detail}. "
+                      "Check the worker executable, working directory and effective PATH.")
+        _finish(task, "failed", error=detail)
         return None
     proc.relay_start_time = _start_time(proc.pid)
     with LOCK:
@@ -1665,20 +1669,26 @@ def _within(root, candidate):
         return False
 
 
+def _has_path_syntax(value):
+    """Is this a nonempty filesystem path without doing any filesystem I/O?"""
+    if not isinstance(value, str) or not value or "\0" in value:
+        return False
+    try:
+        os.fsencode(value)
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _resolve_task_cwd(agent, requested):
     """Return (cwd, error). A None cwd means the agent's default applies."""
     if requested is None:
         return None, None
     if not isinstance(requested, str) or not requested:
         return None, "invalid_cwd"
-    # os.path.realpath rejects a NUL and needs filesystem bytes, so refuse both here: a ValueError
-    # or UnicodeEncodeError out of realpath would reach the handler's blanket except and answer
-    # 500. os.fsencode accepts the surrogateescape form of a non-UTF-8 name, which stat resolves.
-    if "\0" in requested:
-        return None, "malformed_cwd"
-    try:
-        os.fsencode(requested)
-    except UnicodeEncodeError:
+    # Keep the request-specific error; the shared check accepts surrogateescape
+    # representations of real non-UTF-8 paths and performs no filesystem work.
+    if not _has_path_syntax(requested):
         return None, "malformed_cwd"
     candidate = os.path.realpath(requested)
     roots = list(agent.get("allowedRoots") or [])
@@ -1843,17 +1853,11 @@ def _worker_config_blocker(agent, task_cwd=None):
     """Detect invalid process arguments without inspecting the filesystem."""
     if agent["type"] not in ("command", "stdio"):
         return None
-    cwd = _task_cwd(agent, {"cwd": task_cwd})
-    for value, reason in ((agent["command"], "invalid_worker_command"),
-                          (cwd, "invalid_worker_cwd")):
-        if value is None:
-            continue
-        if not value or "\0" in value:
-            return reason
-        try:
-            os.fsencode(value)
-        except UnicodeError:
-            return reason
+    if not _has_path_syntax(agent["command"]):
+        return "invalid_worker_command"
+    cwd = task_cwd or agent.get("cwd")
+    if cwd is not None and not _has_path_syntax(cwd):
+        return "invalid_worker_cwd"
     return None
 
 

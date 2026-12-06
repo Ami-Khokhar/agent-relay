@@ -388,20 +388,24 @@ curl -sS -H "$AUTH" -X DELETE http://127.0.0.1:43124/v1/tasks/TASK_ID
 Each `GET /v1/agents` entry carries `model` and `tags` when the registry declares them, and `?tag=<name>` keeps only the agents carrying that tag — an unknown tag returns an empty list, not an error — so a caller picks a worker by query instead of substring-matching the `name` prose (see [Register an agent](#register-an-agent)).
 
 Each entry also reports `launchability.status`: `launchable`, `blocked`, or
-`unverified`. For local command and stdio workers on POSIX, this checks the
-configured executable using the worker's effective PATH and default working
-directory without starting it. A blocked worker stays listed with a reason.
-HTTP adapters and platforms without a local check remain unverified.
-Launchable means local prerequisites were found, not that startup, provider
-login, quota, model access, or worker capacity has been verified.
+`unverified`. For local command and stdio workers on POSIX the relay checks the
+configured executable using the worker's effective PATH and **default** working
+directory without starting it. A blocked worker stays listed with a stable
+reason and an explanation. An allowed task-specific `cwd` can make a worker
+launchable even when its default directory is blocked; discovery does not test
+task overrides. HTTP adapters and platforms without a local check remain
+unverified. Launchable does not certify startup, provider login, quota, model
+access, sandbox success, or capacity.
 
-Discovery is advisory: a file may appear, disappear, or change before dispatch.
-Only malformed worker settings (such as an empty command) refuse a new direct
-task with `503 agent_not_launchable`; an existing idempotent replay still returns
-its original task. Actual process startup, outside the shared task lock, is the
-final check. A process that cannot start records a failed attempt with
-`worker_start_failed`, so workflow steps can apply their configured retries.
-
+Discovery is advisory and uncached: each matching entry may need a PATH scan.
+Only malformed worker settings (such as an empty command), in the same registry
+entry still current at admission, refuse a new direct task with
+`503 agent_not_launchable`. An existing idempotent replay still returns its
+original task. A missing or changed file does not refuse a new task or trigger a
+second preflight for queued work. Actual process startup, outside the shared task
+lock, is the final check. Path or executable startup errors record a failed
+attempt with `worker_start_failed`, so workflow steps keep their configured
+retries. Other startup errors retain their existing error text.
 
 Add `"options": {"<name>": "<value>"}` to choose among the options the agent declares (see [Per-task options](#per-task-options)), and `"readOnly": true` to require a run that cannot change files (see [Read-only tasks](#read-only-tasks)). Submission returns `202` with a task ID and session ID. Poll the task URL for `queued`, `running`, `completed`, `failed`, `timed_out`, or `cancelled`. `GET /v1/tasks/TASK_ID?waitMs=<ms>` long-polls until the task is terminal or the wait elapses. A `waitMs` that is not an integer from 1 to `A2A_RELAY_MAX_WAIT_MS` (default 600000) returns `400 invalid_wait`, and its message names that range. If the wait elapses while the task is still `queued` or `running`, the `200` response carries `waitExpired: true`, `waitedMs` (the wait that elapsed), and a `hint` to wait again; a terminal task carries none of these. `POST /v1/tasks` also accepts `waitMs` and checks it the same way before it creates the task, so a refused wait on a new submission leaves no task behind. A valid `waitMs` then long-polls the submission itself, the way the GET does: the call returns `200` with the task once it is terminal, or the current task with `waitExpired: true`, `waitedMs` and the same `hint` when the wait elapses first (a submission without `waitMs` still answers `202` at once). The check sits after the idempotent-replay decision: a `requestId` that matches a stored task with identical fields replays it (and never duplicates the work), so the replay ignores an invalid `waitMs` — the wait is advisory and never stored — while a replay with changed fields still returns `409`. The MCP `wait_task` tool clamps a `maxWaitMs` above the relay's limit to that limit (read from `/healthz` `limits.maxWaitMs`) and adds `waitMs` and `waitClamped: true` to the result; the MCP `delegate` tool does the same for `waitMs`, retrying once with the limit, and clamps the follow-up long poll the same way when that poll's wait is refused and `/healthz` reports a usable limit — including after a `requestId` replay returns `200` without re-checking the wait. If the submission created the task but `delegate`'s follow-up long poll then fails with no clamp available — a relay that refuses that wait while its `/healthz` reports no usable limit, an unreachable `/healthz`, or a transport error — `delegate` returns the created task with `waitFailed: true` and a `waitError` naming the failure and pointing at `wait_task` with the same `taskId`; it never resubmits after a successful submission. Claude Code moves an MCP call that runs longer than 120 s to the background, so with it use a `maxWaitMs` of about 110000 or less and call `wait_task` again while `waitExpired` is true. `GET /v1/tasks?sessionId=...&status=...&limit=...` lists stored tasks (most recent first). Supply a unique `requestId` and reuse it when retrying a submission; the relay returns the original task instead of starting duplicate work. Reusing it with different task fields returns `409`. Without a request ID, callers must not automatically retry a submission whose response was lost. The session ID currently groups work for the caller; generic command adapters do not continue native agent conversations.
 

@@ -132,22 +132,45 @@ class WorkerLaunchabilityTests(unittest.TestCase):
         self.assertEqual(len(set(step["taskIds"])), 2)
         self.assertIn("worker_start_failed", step["error"])
 
-    def test_stalled_discovery_does_not_block_task_admission_or_dispatch(self):
-        started, release = self.root / "started", self.root / "release"
+    def test_unrelated_spawn_error_retains_its_existing_text(self):
         wrapper = self.root / "relay.py"
         wrapper.write_text(
-            "import sys, time\nfrom pathlib import Path\n"
+            "import errno, sys\n"
             f"sys.path.insert(0, {str(Path(SERVER).parent)!r})\n"
             "import server\n"
-            "original = server._worker_launchability\n"
-            "def wait_for_release(agent):\n"
-            f"    Path({str(started)!r}).touch()\n"
-            f"    while not Path({str(release)!r}).exists(): time.sleep(.02)\n"
-            "    return original(agent)\n"
-            "server._worker_launchability = wait_for_release\n"
+            "popen = server.subprocess.Popen\n"
+            "def resource_limited(argv, *args, **kwargs):\n"
+            "    if argv[-1:] == ['synthetic resource failure']:\n"
+            "        raise OSError(errno.EMFILE, 'synthetic descriptor limit')\n"
+            "    return popen(argv, *args, **kwargs)\n"
+            "server.subprocess.Popen = resource_limited\n"
             "sys.exit(server.main())\n",
             encoding="utf-8")
-        relay = Relay({"id": "local", "command": PYTHON, "args": ["-c", "print(42)"]},
+        relay = Relay({"id": "local", "command": PYTHON}, server=str(wrapper))
+        self.addCleanup(relay.close)
+        task = relay.run_task(agentId="local", input="synthetic resource failure")
+        self.assertEqual((task["status"], task["error"]), ("failed", "synthetic descriptor limit"))
+
+    def test_stalled_discovery_does_not_block_task_admission_or_dispatch(self):
+        started, release = self.root / "started", self.root / "release"
+        slow_worker = self.root / "slow-discovery-worker"
+        self.make_worker(slow_worker)
+        wrapper = self.root / "relay.py"
+        wrapper.write_text(
+            "import os, sys, time\nfrom pathlib import Path\n"
+            f"sys.path.insert(0, {str(Path(SERVER).parent)!r})\n"
+            "import server\n"
+            "stat = os.stat\n"
+            "def slow_stat(path, *args, **kwargs):\n"
+            f"    if path == {str(slow_worker)!r}:\n"
+            f"        Path({str(started)!r}).touch()\n"
+            f"        while not Path({str(release)!r}).exists(): time.sleep(.02)\n"
+            "    return stat(path, *args, **kwargs)\n"
+            "os.stat = slow_stat\n"
+            "sys.exit(server.main())\n",
+            encoding="utf-8")
+        relay = Relay([{"id": "slow", "command": str(slow_worker)},
+                       {"id": "local", "command": PYTHON, "args": ["-c", "print(42)"]}],
                       server=str(wrapper))
         self.addCleanup(relay.close)
         results = []
@@ -161,6 +184,7 @@ class WorkerLaunchabilityTests(unittest.TestCase):
                 time.sleep(.02)
             task = relay.run_task(agentId="local", input="test")
             self.assertEqual((task["status"], task["output"]), ("completed", "42"))
+            self.assertTrue(thread.is_alive(), "discovery must still be stalled")
         finally:
             release.touch()
             thread.join(5)
