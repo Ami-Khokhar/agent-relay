@@ -145,7 +145,8 @@ Per-agent optional fields:
 - `communication` — how a team participant receives messages: `push`, `poll` (the default), or
   `none`. A `none` participant may not take `implementation` or `prototype` assignments; dispatch
   refuses with `409 communication_none`. `research` and `review` may run only as a recorded
-  downgrade (`communication: none`, `degraded: true`). `list_agents` shows the value.
+  downgrade (`communication: none`, `degraded: true`) and receive no team token or MCP config.
+  `list_agents` shows the value.
 - `roles` — ordered role ids from the registry's top-level `roles` block, for example
   `"roles": ["reviewer", "implementer"]`. The first is the default for a direct task; the
   instructions go to every task this agent runs. The older `"role": "reviewer"` is a one-role

@@ -232,6 +232,10 @@ class TeamAPI(unittest.TestCase):
         provision.assert_not_called()
 
     def test_read_only_team_dispatch_refuses_when_owner_token_is_in_environment(self):
+        server.AGENTS["worker-config"].update({
+            "type": "stdio", "command": sys.executable,
+            "args": ["-c", "import sys; sys.stdin.read()"],
+            "readOnly": {"sandbox": True}})
         _, created = self.call("POST", "/v1/teams", body={
             "objective": "review", "participants": [{"id": "worker", "agentId": "worker-config"}]})
         run_id = created["team"]["id"]
