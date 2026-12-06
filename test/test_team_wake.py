@@ -1,5 +1,6 @@
 import os
 import hashlib
+import json
 import sys
 import tempfile
 import threading
@@ -73,6 +74,27 @@ class TeamWakeTests(unittest.TestCase):
         store.acknowledge_delivery(self.run_id, "worker", new_event)
         self.assertEqual(wake.wake(self.run_id, "worker"), [])
         self.assertEqual(len(self.children), 2)
+
+    def test_wake_skips_participants_who_declare_no_communication(self):
+        self.record_prior_dispatch()
+        event = self.message()
+        wake = TeamWake(self.store, lambda run, assignment, request, provenance:
+                        self.executor().dispatch(run, assignment, request),
+                        communication_for=lambda _agent_id: "none")
+        outcomes = wake.wake(self.run_id, "worker")
+        self.assertEqual(outcomes[0]["reason"], "communication_none")
+        self.assertEqual(outcomes[0]["event_id"], event)
+        self.assertEqual(len(self.children), 1)
+        unread = {item["id"] for item in self.store.list_inbox(self.run_id, "worker", unread_only=True)}
+        self.assertIn(event, unread)
+        blocked = [item for item in self.store.get_run(self.run_id)["events"]
+                   if item["kind"] == "wake_blocked"]
+        self.assertEqual(len(blocked), 1)
+        self.assertEqual(json.loads(blocked[0]["body"])["reason"], "communication_none")
+        # A second reconciliation pass does not duplicate the blocked record.
+        wake.wake(self.run_id, "worker")
+        self.assertEqual(len([item for item in self.store.get_run(self.run_id)["events"]
+                              if item["kind"] == "wake_blocked"]), 1)
 
     def test_wake_waits_until_existing_assignment_attempt_finishes(self):
         prior = self.executor().dispatch(self.run_id, self.assignment_id, "initial")
@@ -167,6 +189,24 @@ class TeamWakeTests(unittest.TestCase):
         self.assertEqual(results[0]["status"], "failed")
         self.assertEqual(results[0]["reason"], "dispatch_failed")
         self.assertIn("unexpected team wake failure", "\n".join(logs.output))
+
+    def test_none_communication_rejection_is_skipped_not_reported_failed(self):
+        self.record_prior_dispatch()
+        self.message()
+
+        def create_task(_body):
+            self.fail("a participant that declares communication none must not be dispatched")
+
+        executor = TeamExecutor(self.store, create_task, lambda task_id: None,
+                                communication_for=lambda agent_id: "none")
+        def dispatch(run_id, assignment_id, request_id, provenance):
+            return executor.dispatch(run_id, assignment_id, request_id)
+
+        with mock.patch("team_wake.logging.exception") as unexpected:
+            results = TeamWake(self.store, dispatch).wake(self.run_id, "worker")
+        unexpected.assert_not_called()
+        self.assertEqual([(item["status"], item["reason"]) for item in results],
+                         [("skipped", "communication_none")])
 
     def test_closed_or_expired_runs_do_not_wake(self):
         self.record_prior_dispatch()

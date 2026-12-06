@@ -80,11 +80,11 @@ A participant credential is scoped to one run and one participant. It cannot lis
 
 ## Communication capability and delivery
 
-Each agent declares `communication` in the registry: `push`, `poll`, or `none`. The default is `poll`.
+Each agent declares `communication` in the registry: `push`, `poll`, or `none`. The default is `poll` for spawned `command` and `stdio` adapters. HTTP adapters only accept `none`; their task transport does not distribute participant credentials.
 
 | Capability | What it means | What the relay may do | What it must not do |
 |---|---|---|---|
-| `push` | The adapter can surface an item at the participant's next turn | Send an MCP notification; wake an idle session when the harness supports it | Interrupt a model mid-turn |
+| `push` | The adapter declares that it can surface an item at a turn boundary | Current Relay uses the durable inbox and bounded process wake, as with `poll` | Push a live notification, resume a native session, or interrupt a model mid-turn |
 | `poll` | The participant reads new items itself at a turn boundary | Leave items in the inbox and expose a non-blocking read; start a replacement run with unread items when the participant is idle and the harness supports it | Pretend the item was delivered or read |
 | `none` | The participant may not take editing or implementation work | Use it for research or review only as a recorded downgrade | Silently assign it implementation work |
 
@@ -102,7 +102,7 @@ The blocking `wait_team_messages` tool is removed. No agent should block in a wa
 
 ## Sandbox boundary
 
-A read-only team task may reach only the relay's team-message surface: team messages, its inbox, and acknowledgment. It may not reach the task API, workflows, the board, artifacts, or any write route. Every existing write denial stays.
+A read-only team task may reach only the relay's team-message surface: its own filtered team view, team messages, its inbox, and acknowledgment. It may not reach the task API, workflows, the board, artifacts, other participants' records, or any write route. Every existing write denial stays.
 
 This is a narrowing of the relay surface, not a new general sandbox. The file and git protections for read-only tasks remain as described in [README.md](../README.md#read-only-tasks). The team-message rule exists so a review can read what it was asked and answer it without gaining the ability to assign, dispatch, publish, or mutate run state.
 
@@ -149,11 +149,11 @@ These are not deferred features with hidden hooks. The design should stay simple
 
 This section describes intended changes. It is not a statement that they are present on `main`.
 
-**Registry and config.** Agents gain `communication: "push" | "poll" | "none"`, defaulting to `poll`. The `roles` map becomes the only source of role instructions; the hardcoded worker/reviewer/evaluator dictionary is deleted. Validation rejects an unknown capability and an unknown role rather than guessing.
+**Registry and config.** Agents gain `communication: "push" | "poll" | "none"`, defaulting to `poll` for `command` and `stdio` and limited to `none` for HTTP. The `roles` map becomes the only source of role instructions; the hardcoded worker/reviewer/evaluator dictionary is deleted. Validation rejects an unknown capability and an unknown role rather than guessing.
 
 **Dispatch.** A relay-side watcher runs per assignment. Dispatch records the effective capability on the attempt. An idle participant is resumed when the registry supports it, otherwise replaced with clipped history plus unread items. No dispatch path waits for a message.
 
-**Prompts and tools.** A participant receives only its registry role instructions and the team context it needs. The blocking `wait_team_messages` tool is removed; a non-blocking read remains for `poll` agents and as fallback. A read-only team task sees only team messages, inbox, and acknowledgment.
+**Prompts and tools.** A participant receives only its registry role instructions and the team context it needs. The blocking `wait_team_messages` tool is removed; a non-blocking read remains for `poll` agents and as fallback. A read-only team task sees its own filtered team view, team messages, inbox, and acknowledgment.
 
 **Sandbox.** The team-message surface is allowlisted for read-only team tasks, and the task API, workflows, board, artifacts, and every write route stay denied. Existing file and git write denials are unchanged.
 
@@ -184,9 +184,9 @@ Unit tests can prove the state transitions, authority checks, and surface restri
 - The product carries follow-up context between harnesses; dispatch is a feature.
 - Communication has three forms: discussion event, needs-answer item, work request.
 - Only the lead assigns work; a peer message never widens permissions or scope.
-- Capability is declared as `push`, `poll`, or `none`, defaults to `poll`, and is recorded rather than silently degraded.
+- Capability is declared as `push`, `poll`, or `none`, defaults to `poll` for spawned adapters and `none` for HTTP, and is recorded rather than silently degraded.
 - Delivery is watcher-driven and never blocks an agent in a wait tool; the blocking wait tool is removed and a non-blocking read remains.
-- A read-only team task reaches only team messages, inbox, and acknowledgment.
+- A read-only team task reaches only its own filtered team view, team messages, inbox, and acknowledgment.
 - Roles come from the registry map; the hardcoded instruction dictionary is deleted.
 - The board is read-only and shows pending work, open needs-answer items, and capability state.
 - The proof is a real builder and reviewer in different harnesses completing a review across a missing fact, plus a visible blocked handoff.

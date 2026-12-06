@@ -56,7 +56,8 @@ next run is restarted, since an old relay cannot report counts).
     "cwd": "/path/to/project", "allowedRoots": ["/path/to/project"],
     "options": { "effort": ["low", "high"] },
     "readOnly": "supported", "readOnlySandboxed": true,
-    "role": "reviewer", "roleDescription": "Reviews a change against the stated intent.",
+    "communication": "poll",
+    "roles": ["reviewer"], "role": "reviewer", "roleDescription": "Reviews a change against the stated intent.",
     "capabilities": { "newTasks": true, "nativeSessions": false, "streaming": false,
                       "cancellation": "process_signal" } }
 ], "revision": { "commit": "131c0c0a3be70175e4bedaf4ef6074d0527f9cb9", "short": "131c0c0",
@@ -64,8 +65,11 @@ next run is restarted, since an old relay cannot report counts).
 ```
 
 `revision` is the same object as in `GET /healthz`. `timeoutMs` is the effective timeout for that agent. `cancellation` is `process_signal`
-for command/stdio adapters and `request_only` for HTTP. `role` and `roleDescription` appear only
-when the agent names a role in the registry; the instructions themselves are never listed. `model`
+for command/stdio adapters and `request_only` for HTTP. `communication` is always present and is
+`push`, `poll`, or `none` (`poll` is the registry default); a `none` participant may not take
+`implementation` or `prototype` team work and is refused with `409 communication_none`. `roles`
+appears when the agent declares a non-empty role list, and `role`/`roleDescription` name the first
+(default) role; the instructions themselves are never listed. `model`
 and `tags` appear only when the registry declares them: `model` is the model that worker runs and
 `tags` are its labels, so a caller selects by data rather than by matching `name` prose. `model` must
 be a non-blank string and `tags` must be an array of non-blank strings; the model and every tag are
@@ -79,9 +83,13 @@ declares options. `readOnly` is `supported` or `unsupported` for every agent: `s
 the agent has a `readOnly` profile that works on this host, and `readOnlySandboxed` (present only
 then) says whether the relay also runs it under a sandbox that blocks writes under the task's
 `cwd`, the agent's `allowedRoots` and the git metadata of the `cwd` (a worktree's too), renaming or
-deleting any directory above those trees, reading the relay token, and connecting to the relay port.
-The sandbox does not block reads, other network access, or writes made for the agent by other
-local services; see the README section "What the sandbox blocks, and what it does not".
+deleting any directory above those trees, reading the relay token, and — for an ordinary task —
+connecting to the relay port. A team task with a communicable participant capability may reach only
+its own filtered team view, team messages, inbox, and acknowledgment on that port; if the relay
+process carries an owner token in `AGENT_RELAY_TOKEN`/`A2A_RELAY_TOKEN`, that dispatch is refused
+with `409 team_owner_token_exposed` instead. The sandbox does not block reads, other network access, or
+writes made for the agent by other local services; see the README section "What the sandbox blocks,
+and what it does not".
 
 ### `POST /v1/tasks`
 
