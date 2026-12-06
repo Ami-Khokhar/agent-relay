@@ -2451,7 +2451,9 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
             if source_value is not None or base_value is not None:
                 if (not isinstance(source_value, str) or not os.path.isabs(source_value)
                         or not isinstance(base_value, str)):
-                    raise TeamExecutionError(400, "invalid_worktree")
+                    raise TeamExecutionError(
+                        400, "invalid_worktree",
+                        "sourceRepo must be an absolute path and baseCommit must be a string")
         has_worktree = bool(provenance and provenance.get("source_repo")
                             and provenance.get("base_commit"))
         if editing and not has_worktree:

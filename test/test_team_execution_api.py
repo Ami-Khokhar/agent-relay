@@ -325,6 +325,18 @@ class TeamExecutionAPI(unittest.TestCase):
         self.assertEqual((status, refused["error"]), (409, "communication_none"))
         self.assertEqual(server.TEAM_STORE.list_attempts(run_id), [])
 
+    def test_fresh_editing_dispatch_refuses_malformed_worktree_fields(self):
+        run_id, assignment_id = self.editing_team({"communication": "poll"})
+        for label, provenance in (
+                ("relative sourceRepo", {"sourceRepo": "relative/dir", "baseCommit": "a" * 40}),
+                ("non-string baseCommit", {"sourceRepo": self.tmp.name, "baseCommit": 40})):
+            with self.subTest(label):
+                status, refused = self.call("POST", f"/v1/teams/{run_id}/dispatch", body={
+                    "assignmentId": assignment_id, "requestId": "malformed-" + label.replace(" ", "-"),
+                    **provenance})
+                self.assertEqual((status, refused["error"]), (400, "invalid_worktree"))
+                self.assertEqual(server.TEAM_STORE.list_attempts(run_id), [])
+
     def test_none_editing_refusal_precedes_invalid_worktree_fields(self):
         run_id, assignment_id = self.editing_team({"communication": "none"})
         status, refused = self.call("POST", f"/v1/teams/{run_id}/dispatch", body={
