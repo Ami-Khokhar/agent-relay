@@ -33,7 +33,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pressure
 import update_transaction
-from teams import COMMUNICATION_CAPABILITIES, EDITING_PURPOSES, TeamError
+from teams import COMMUNICATION_CAPABILITIES, EDITING_PURPOSES, MESSAGE_KINDS, TeamError
 from team_execution import TeamExecutionError, TeamExecutor
 from team_history import TeamHistoryError, export_run_history
 from team_worktrees import WorktreeError, provision_edit_worktree
@@ -646,11 +646,14 @@ def load_registry(path, with_roles=False):
         if delegate_to is not None and (not isinstance(delegate_to, list) or not all(
                 isinstance(item, str) for item in delegate_to)):
             raise ValueError(f"Invalid delegateTo: {agent_id}")
-        communication = raw.get("communication", "poll")
+        communication_default = "none" if agent_type == "http" else "poll"
+        communication = raw.get("communication", communication_default)
         if not isinstance(communication, str) or communication not in COMMUNICATION_CAPABILITIES:
             raise ValueError(
                 f"Invalid communication: agent {agent_id}: {communication!r} is not one of "
-                f"{', '.join(COMMUNICATION_CAPABILITIES)} (default: poll)")
+                f"{', '.join(COMMUNICATION_CAPABILITIES)} (default: {communication_default})")
+        if agent_type == "http" and communication != "none":
+            raise ValueError(f"Invalid communication: agent {agent_id}: HTTP adapters do not have a worker MCP channel")
         # Discovery metadata: the listing returns it, no execution path reads it. Both fields
         # are stored trimmed, so the listed value is exactly the value that was validated.
         metadata = {}
@@ -2574,6 +2577,16 @@ def _team_view(store, run_id, principal, owner):
         # Dispatch provenance carries host paths for every assignment; only the
         # owner's view spans the whole run.
         view.pop("provenance", None)
+        if len(principal) > 2 and principal[2] == "read_only":
+            # The restricted view is also returned after a message post.
+            # Never include private board collections or unaddressed lead events.
+            scoped_event_kinds = (*MESSAGE_KINDS, "assignment")
+            view["events"] = [event for event in view["events"]
+                              if event["kind"] in scoped_event_kinds
+                              and participant_id in (event.get("recipient"), event.get("actor"))]
+            fields = ("id", "objective", "lead", "phase", "spec", "approved", "closed",
+                      "participants", "assignments", "attempts", "events", "inbox")
+            return {field: view[field] for field in fields}
     return view
 
 
