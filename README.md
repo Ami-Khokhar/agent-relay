@@ -64,6 +64,8 @@ env = { A2A_RELAY_URL = "http://127.0.0.1:43124" }
   "environment": { "A2A_RELAY_URL": "http://127.0.0.1:43124" }, "enabled": true } } }
 ```
 
+An optional [Skills over MCP pilot](docs/mcp-skills.md) can serve the bundled Relay playbook to supported local clients. Existing MCP tools and the local `--install-skill` workflow still work.
+
 To keep the HTTP services up across reboots, install them as per-user services:
 
 ```bash

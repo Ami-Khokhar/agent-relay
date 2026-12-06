@@ -55,6 +55,13 @@ cancellation, and idempotency that a bare CLI call does not have.
 
 ## 1. Get the source
 
+If this skill was loaded over MCP, the supporting Markdown is available through
+the MCP host, but no setup or checkout scripts are served as skill resources.
+The server is already launched from an owner-configured checkout; do not run
+installation or checkout scripts merely to activate this skill. If the local
+Relay setup is missing, ask the owner to configure it in the local checkout.
+
+
 Run the bundled setup script (idempotent). The path is relative to the repository root;
 from inside this skill's directory it is `scripts/setup.sh`:
 
@@ -647,6 +654,6 @@ relay rejects malformed envelopes, non-string `output`/`error`, and failures wit
 - [references/api.md](references/api.md) — full HTTP and MCP surface, fields, and errors.
 - [references/adapters.md](references/adapters.md) — adapter contract, template, env vars.
 - [references/use-cases.md](references/use-cases.md) — single delegation, fan-out, pipelines.
-- [scripts/setup.sh](scripts/setup.sh) — idempotent setup.
+- `scripts/setup.sh` — idempotent setup in the local checkout only; not served over MCP.
 - `scripts/update.sh` in the checkout (`~/.local/share/agent-relay` by default) —
   fast-forward the checkout and restart the service when the code changed.
