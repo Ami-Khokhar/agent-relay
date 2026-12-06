@@ -7,6 +7,12 @@ durable assignments and addressed discussions, separate editing worktrees, and a
 read-only browser board at `/board/`. The user continues talking to the lead in
 their existing client; worker discussions are available in the board's side panel.
 
+## Start here
+
+[Agent Relay system explainer](docs/agent-relay-explainer.html) maps how a task
+moves through the local system and separates current behavior from proposals.
+Download the HTML file and open it in a browser for the interactive version.
+
 ## Run
 
 Python 3.9 or newer is required. There are no package dependencies.
@@ -63,6 +69,7 @@ To keep the HTTP services up across reboots, install them as per-user services:
 ```bash
 bash scripts/install-service.sh          # launchd on macOS, systemd --user on Linux; installs the relay and artifact services and the metadata-only release-check timer
 bash scripts/install-service.sh --no-update-timer   # the services only, no scheduled release check
+bash scripts/install-service.sh --update-timer-only  # replace the release check without restarting the services
 bash scripts/install-service.sh --doctor  # report whether the artifact ports (43126/43127) answer
 bash scripts/install-service.sh --uninstall
 ```
@@ -89,7 +96,7 @@ A service does not inherit your login shell `PATH`. The installer writes a `PATH
 
 ## Check for a release
 
-Run `python3 src/release_discovery.py` to compare the installed version with published stable GitHub releases. Add `--include-prereleases` to include prereleases, or `--notify` to print each offered version once using a private device-local cache. On POSIX, the cache uses restrictive directory and file permissions and serializes whole notice transactions across processes; elsewhere it relies on operating-system user-cache defaults and atomic file replacement, without cross-process deduplication. The check reads only canonical GitHub release metadata over HTTPS; it does not download release content or restart the relay. With `--notify`, it writes the private notice cache under `~/.cache/agent-relay` (or the absolute `XDG_CACHE_HOME` directory). It prints bounded release notes and the canonical release page. An empty release list is a normal no-update result. The project currently publishes no releases or tags. Package-managed installs should use their package manager's documented commands; this release check does not claim package-manager update support.
+Run `python3 src/release_discovery.py` to compare the installed version with published stable GitHub releases. Add `--include-prereleases` to include prereleases, or `--notify` to print each offered version once using a private device-local cache. On POSIX, the cache uses restrictive directory and file permissions and serializes whole notice transactions across processes; elsewhere it relies on operating-system user-cache defaults and atomic file replacement, without cross-process deduplication. The check reads only canonical GitHub release metadata over HTTPS; it does not download release content or restart the relay. With `--notify`, it writes the private notice cache under `~/.cache/agent-relay` (or the absolute `XDG_CACHE_HOME` directory). It prints bounded release notes and the canonical release page. An empty release list is a normal no-update result. Package-managed installs should use their package manager's documented commands; this release check does not claim package-manager update support.
 
 ## Inspect a release and approve it on this device
 
@@ -562,7 +569,67 @@ Tasks are held in memory and disappear on restart, so a workflow run's journal i
 
 Resource limits can be changed with `AGENT_RELAY_TASK_RETENTION_MS` (`0`, the default, keeps finished tasks until eviction or restart), `A2A_RELAY_MAX_BODY_BYTES`, `A2A_RELAY_MAX_COMMAND_INPUT_BYTES`, `A2A_RELAY_MAX_OUTPUT_BYTES`, `A2A_RELAY_MAX_TASKS`, `A2A_RELAY_MAX_ACTIVE`, `A2A_RELAY_MAX_WAIT_MS`, `A2A_RELAY_MAX_STEPS` (workflow steps per run, default 64), `A2A_RELAY_MAX_WORKFLOWS` (stored runs, submissions and resumes alike, default 200, and the number of evicted runs whose `requestId` still answers a replay), `A2A_RELAY_PRESSURE_INTERVAL_MS` (how often an active run's host pressure is re-read, default 5000), `A2A_RELAY_PRESSURE_HOLD_MS` (how long pressure must stay critical before a running step is stopped, default 30000), `AGENT_RELAY_PRESSURE_GUARD` (`1`, the default; `0` disables the pressure stop), `AGENT_RELAY_ADMIT_BELOW` (the verdict at or above which a new workflow is refused; `critical`, the default, `warn`, or `ok`), `AGENT_RELAY_TEMP_READER` (unset by default; otherwise a command line whose first word is an absolute path to the owner's allowlisted unprivileged temperature reader, for example `macmon`), `AGENT_RELAY_TEMP_WARN_C` (unset by default; otherwise the Celsius degrees at which the reading adds a `warn` reason), `A2A_RELAY_MAX_FOREACH` (items per fan-out, default 32), `A2A_RELAY_STATE_DIR` (a path, default `~/.local/state/agent-relay`, holding the workflow journals), `A2A_RELAY_TIMEOUT_MS` (default timeout, 15 minutes), `AGENT_RELAY_MAX_DELEGATION_DEPTH`, `AGENT_RELAY_MAX_DELEGATED_TASKS`, and `A2A_RELAY_MAX_TIMEOUT_MS` (optional hard cap; unset means no cap). Each must be a positive integer except `A2A_RELAY_MAX_TIMEOUT_MS`, `AGENT_RELAY_TASK_RETENTION_MS`, `A2A_RELAY_PRESSURE_HOLD_MS` (default 30000; `0` stops on the first critical reading), and `AGENT_RELAY_MAX_DELEGATION_DEPTH`, which accept `0` (no cap; keep until eviction; stop at once; no delegation), and `A2A_RELAY_STATE_DIR`, which is a path, and `AGENT_RELAY_PRESSURE_GUARD`, which is `0` or `1`, and `AGENT_RELAY_TEMP_READER`, which is a command line, and `AGENT_RELAY_TEMP_WARN_C`, which is a finite number of degrees (invalid or non-finite values stop startup, naming the variable), and `AGENT_RELAY_ADMIT_BELOW`, which is `ok`, `warn` or `critical`. A value for `A2A_RELAY_PRESSURE_HOLD_MS` that is not a non-negative integer, or for `AGENT_RELAY_ADMIT_BELOW` (or its `A2A_RELAY_ADMIT_BELOW` alias) that is not `ok`, `warn` or `critical`, stops the relay at startup, naming the variable. Command input defaults to 64 KiB because it is passed as one argument and operating systems cap the combined argument and environment size; a role's instructions count against that same budget, and `AGENT_RELAY_MAX_ROLE_PROMPT_BYTES` (default 32 KiB) bounds the instructions alone. The output limit applies to the combined stdout and stderr captured from a command and to the body read from an HTTP adapter. The listener also honors `A2A_RELAY_PORT` (default `43124`) and `A2A_RELAY_HOST`; the MCP process honors `A2A_RELAY_URL`, `A2A_RELAY_HTTP_TIMEOUT_MS`, and `A2A_RELAY_AUTOSTART`. Every variable also accepts an `AGENT_RELAY_*` spelling (for example `AGENT_RELAY_TIMEOUT_MS`); the `A2A_*` names remain as aliases.
 
-Manual updating with `bash scripts/update.sh` fast-forwards the source checkout at `~/.local/share/agent-relay` to `main` and restarts the service only when code changed, then verifies `/healthz`. Tasks and sessions live in memory, so the first restart is skipped while tasks are in flight; the deferral is recorded and the next run escalates unless tasks are visibly busy. `--force` restarts immediately and `--no-restart` records a deferral without restarting. Every run that reaches the checkout records what it did — the outcome, the commits it moved between, and whether a restart is still pending — in `.git/agent-relay-update-status.json` inside the checkout, renamed into place so a reader never sees a half-written record; `GET /healthz` reports it as `update`, and `null` means no attempt is recorded for this checkout (the script has never run here, or its record could not be read), so a deferred restart or a failed pull is visible without a dive into the log. The installer now schedules a metadata-only release check every 6 hours (`AGENT_RELAY_UPDATE_INTERVAL_SECS` overrides the period), and it also runs when the session loads (`RunAtLoad` on macOS, `OnBootSec` on systemd), so a device that stays up between firings still checks at login; **rerunning `bash scripts/install-service.sh` regenerates the update timer**, which is how an install made before this change picks the check up at load. It refuses to install anything when the checkout lacks `src/release_discovery.py`, so follow the installer's target-specific refresh guidance (a shell-quoted `--no-restart` updater command when the updater and `.git` directory exist, otherwise restore a complete checkout), then rerun the installer, or pass `--no-update-timer`. Older installed timers still run `scripts/update.sh` until you rerun `bash scripts/install-service.sh` to replace their definitions. The timer's unit sets only `PATH`: the checker never gets the relay port or the checkout path, and it never calls `scripts/update.sh`; it stores a bounded offer in the local cache for MCP initialization and never pulls source, installs a release, or restarts the relay. Pass `--no-update-timer` to remove the release-check timer and keep manual updates; it also removes a timer left by an earlier install and leaves the relay service alone. `--with-update-timer` is still accepted because the timer is the default. `install-service.sh --uninstall` removes the service and the release-check timer. Automatic source installation and owner consent are separate work and are not provided here.
+Manual updating with `bash scripts/update.sh` fast-forwards the source checkout at `~/.local/share/agent-relay` to `main` and restarts the service only when code changed, then verifies `/healthz`. Tasks and sessions live in memory, so the first restart is skipped while tasks are in flight; the deferral is recorded and the next run escalates unless tasks are visibly busy. `--force` restarts immediately and `--no-restart` records a deferral without restarting. Every run that reaches the checkout records what it did — the outcome, the commits it moved between, and whether a restart is still pending — in `.git/agent-relay-update-status.json` inside the checkout, renamed into place so a reader never sees a half-written record; `GET /healthz` reports it as `update`, and `null` means no attempt is recorded for this checkout (the script has never run here, or its record could not be read), so a deferred restart or a failed pull is visible without a dive into the log.
+
+### Migrate an existing automatic update job to notifications
+
+Run this from a version of Agent Relay that already includes
+`src/release_discovery.py`, pointing to the checkout the timer should read:
+
+```bash
+AGENT_RELAY_DIR=/absolute/path/to/agent-relay bash scripts/install-service.sh --update-timer-only
+```
+
+This replaces only the existing per-user update job with
+`release_discovery.py --cache-offer`. It does not run the old updater, pull or
+download code, activate a version, change the command wrapper, or operate on the
+Relay and artifact services. The job may run once when scheduled, but it only
+checks release metadata and writes a local offer. No Git checkout metadata is
+needed merely to install the timer. Re-running uses the same unit names rather
+than creating a second timer. The interval is six hours unless you pass
+`AGENT_RELAY_UPDATE_INTERVAL_SECS`; re-supply any old custom interval, checkout,
+or Python path with the existing environment settings. The installer does not
+copy legacy unit settings. On Linux, `systemctl --user daemon-reload` picks up
+the update units; it does not restart the existing services. The migration
+refuses noncanonical fragments and drop-ins that can change the effective
+command or schedule. Review a refused unit with `systemctl --user cat` before
+retrying; the installer never removes an override.
+
+If the legacy update job is already in flight, the installer refuses to replace
+it. Wait for it to finish and retry. On Linux the timer is stopped first and
+stays paused for the current user-manager session when this happens. A failed
+migration does not disable the old timer across a later login. On macOS a
+visibly active job is left intact. Do not start the old timer while migrating.
+On macOS the activity check and detach are separate operations; migrate when
+the legacy job is idle. If the service manager fails during replacement, the
+timer may be inactive until a successful rerun.
+
+Check the installed command and schedule without running the job:
+
+```bash
+# macOS
+plutil -p "$HOME/Library/LaunchAgents/com.agent-relay.update.plist"
+launchctl print "gui/$(id -u)/com.agent-relay.update"
+
+# Linux
+systemctl --user cat agent-relay-update.service agent-relay-update.timer
+systemctl --user list-timers agent-relay-update.timer
+```
+
+The configured command should end with `src/release_discovery.py --cache-offer`,
+not `scripts/update.sh`. No notice is expected unless a newer release is
+discovered. When an eligible offer is cached, the next MCP initialization can
+report “Cached release notice: agent-relay version … is available at …” for the
+client to mention at a convenient checkpoint. This is not an immediate push or
+permission to install. An already-open MCP session may need to reconnect.
+
+Normal install still installs the Relay/artifact services and the checker.
+`--no-update-timer` installs the services and removes a timer left by an earlier
+install. `--with-update-timer` remains accepted because the timer is the default.
+`--uninstall` removes the services and their timer. An older job can still
+run the legacy updater until it is replaced or removed; this command does not
+migrate other devices.
+
 
 `GET /healthz` reports the effective limits, and `GET /v1/agents` reports each agent's effective `timeoutMs`. Both also report the deployed `revision`, and so does the MCP `list_agents` result (it returns the `GET /v1/agents` payload):
 

@@ -18,8 +18,8 @@ real relay process on the same port). That is implementation verification on
 isolated synthetic boundaries: **no release is published, no live install is
 performed, and no host service is changed or authorized by it.** Running these
 tests is not deployment evidence; an owner deploys by running the commands
-below on their own device, and the project currently publishes no releases or
-tags, so every no-release path is the current live reality.
+below on their own device. A stable release and matching manifest must exist on
+GitHub before these commands can resolve it.
 
 ## The command sequence
 
