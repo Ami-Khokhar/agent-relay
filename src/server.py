@@ -1539,6 +1539,11 @@ def _drain():
             if error:
                 _finish(task, "failed", error=f"{error[0]}: {error[1]}")
                 continue
+            launch = _worker_launchability(agent, task.get("cwd"))
+            if launch["status"] == "blocked":
+                _finish(task, "failed", error=f"agent_not_launchable: {launch['reason']}",
+                        launchability=launch)
+                continue
             task["_extra_args"], task["_sandbox"] = extra_args, sandbox
             # The record names what runs: a reload may have replaced the instructions since submission.
             role = active_role(agent)
@@ -1830,6 +1835,71 @@ def _limits():
     }
 
 
+LAUNCH_BLOCKERS = {
+    "invalid_worker_cwd": "Worker directory is missing or inaccessible; check its configured cwd.",
+    "invalid_worker_command": "Worker command is empty or invalid; check the registry.",
+    "worker_command_unavailable": "Worker command is not executable in its effective cwd and PATH.",
+}
+
+
+def _worker_launchability(agent, task_cwd=None):
+    """Inspect local launch prerequisites, not process, credential, or provider health."""
+    if agent["type"] == "http":
+        return {"status": "unverified", "reason": "http_not_probed"}
+    # Windows Popen resolves executables differently; don't guess or reject there.
+    if os.name != "posix":
+        return {"status": "unverified", "reason": "platform_not_checked"}
+
+    def blocked(reason):
+        return {"status": "blocked", "reason": reason, "message": LAUNCH_BLOCKERS[reason]}
+
+    cwd = _task_cwd(agent, {"cwd": task_cwd})
+    command = agent["command"]
+    try:
+        if cwd is not None:
+            os.fsencode(cwd)
+        os.fsencode(command)
+    except UnicodeError:
+        # Let Popen report malformed paths when this inspection cannot classify them.
+        return {"status": "unverified", "reason": "path_not_checkable"}
+    if not command or "\0" in command:
+        return blocked("invalid_worker_command")
+    if cwd is not None and (not cwd or "\0" in cwd):
+        return blocked("invalid_worker_cwd")
+
+    try:
+        if cwd is None:
+            cwd = os.getcwd()
+        elif not os.path.isabs(cwd):
+            cwd = os.path.join(os.getcwd(), cwd)
+        if not stat.S_ISDIR(os.stat(cwd).st_mode) or not os.access(cwd, os.X_OK):
+            return blocked("invalid_worker_cwd")
+    except (FileNotFoundError, NotADirectoryError, PermissionError):
+        return blocked("invalid_worker_cwd")
+    except OSError:
+        return {"status": "unverified", "reason": "local_inspection_failed"}
+
+    if "/" in command:
+        candidates = (os.path.join(cwd, command),)
+    else:
+        # Popen searches the child environment's PATH. Empty and relative entries are
+        # resolved from the child's cwd, not from the relay's own working directory.
+        candidates = (os.path.join(cwd, directory, command)
+                      for directory in os.get_exec_path(environment(agent)))
+    uncertain = False
+    for candidate in candidates:
+        try:
+            if stat.S_ISREG(os.stat(candidate).st_mode) and os.access(candidate, os.X_OK):
+                return {"status": "launchable"}
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            pass
+        except (OSError, ValueError, UnicodeError):
+            uncertain = True
+    if uncertain:
+        return {"status": "unverified", "reason": "local_inspection_failed"}
+    return blocked("worker_command_unavailable")
+
+
 def _agent_listing(tags=None):
     """The agents GET /v1/agents reports.
 
@@ -1845,6 +1915,7 @@ def _agent_listing(tags=None):
             "id": agent["id"],
             "name": agent.get("name") or agent["id"],
             "adapter": agent["type"],
+            "launchability": _worker_launchability(agent),
             "timeoutMs": agent.get("timeoutMs") or TIMEOUT_MS,
             "capabilities": {
                 **agent["capabilities"],
@@ -2483,6 +2554,10 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
             if refused:
                 status, error, message = refused
                 return status, {"error": error, "message": message}
+        launch = _worker_launchability(agent, task_cwd)
+        if launch["status"] == "blocked":
+            return 503, {"error": "agent_not_launchable", "message": launch["message"],
+                         "launchability": launch}
         if not _make_room():
             return 503, {"error": "task_capacity_reached"}
         task = {
