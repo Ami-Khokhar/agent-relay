@@ -85,7 +85,9 @@ then) says whether the relay also runs it under a sandbox that blocks writes und
 `cwd`, the agent's `allowedRoots` and the git metadata of the `cwd` (a worktree's too), renaming or
 deleting any directory above those trees, reading the relay token, and — for an ordinary task —
 connecting to the relay port. A team task with a communicable participant capability may reach only
-the team-message surface on that port. The sandbox does not block reads, other network access, or
+its own filtered team view, team messages, inbox, and acknowledgment on that port; if the relay
+process carries an owner token in `AGENT_RELAY_TOKEN`/`A2A_RELAY_TOKEN`, that dispatch is refused
+with `409 team_owner_token_exposed` instead. The sandbox does not block reads, other network access, or
 writes made for the agent by other local services; see the README section "What the sandbox blocks,
 and what it does not".
 

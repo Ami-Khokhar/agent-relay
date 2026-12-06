@@ -67,6 +67,22 @@ class TeamExecutionAPI(unittest.TestCase):
         raw = response.read()
         return response.status, json.loads(raw) if raw else {}
 
+    def editing_team(self, agent):
+        server.AGENTS = {"worker": {"id": "worker", "type": "stdio", "command": sys.executable,
+                                     "args": ["-c", "import sys; sys.stdin.read()"],
+                                     "cwd": self.tmp.name, "inheritEnv": False,
+                                     "timeoutMs": 10000, **agent}}
+        _, created = self.call("POST", "/v1/teams", body={
+            "objective": "edit", "participants": [{"id": "worker", "agentId": "worker"}]})
+        run_id = created["team"]["id"]
+        self.assertEqual(self.call("POST", f"/v1/teams/{run_id}/phase", body={
+            "phase": "specification", "spec": "acceptance", "approved": True})[0], 200)
+        self.assertEqual(self.call("POST", f"/v1/teams/{run_id}/phase", body={
+            "phase": "build"})[0], 200)
+        _, assigned = self.call("POST", f"/v1/teams/{run_id}/assignments", body={
+            "participantId": "worker", "assignment": "implement"})
+        return run_id, assigned["team"]["assignments"][0]["id"]
+
     def test_dispatch_runs_child_with_scoped_token_and_durable_result(self):
         script = textwrap.dedent("""\
             import json, os, urllib.request, urllib.error
@@ -138,7 +154,7 @@ class TeamExecutionAPI(unittest.TestCase):
 
     def test_team_task_gets_private_mcp_config_and_read_only_message_scope(self):
         script = textwrap.dedent("""\
-            import json, os, stat, urllib.request, urllib.error
+            import json, os, shutil, stat, subprocess, tempfile, urllib.request, urllib.error
             path = os.environ['AGENT_RELAY_MCP_CONFIG']
             mode = oct(stat.S_IMODE(os.stat(path).st_mode))
             text = open(path, encoding='utf-8').read()
@@ -146,6 +162,30 @@ class TeamExecutionAPI(unittest.TestCase):
             env = cfg['env']
             base, token = env['AGENT_RELAY_URL'], env['AGENT_RELAY_TEAM_TOKEN']
             run, participant = env['AGENT_RELAY_TEAM_ID'], env['AGENT_RELAY_TEAM_PARTICIPANT_ID']
+            cache = tempfile.mkdtemp(prefix='relay-mcp-cache-')
+            try:
+                requests = [
+                    {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize',
+                     'params': {'protocolVersion': '2024-11-05', 'capabilities': {},
+                                'clientInfo': {'name': 'relay-test', 'version': '1'}}},
+                    {'jsonrpc': '2.0', 'method': 'notifications/initialized'},
+                    {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call',
+                     'params': {'name': 'get_team_inbox',
+                                'arguments': {'teamId': run, 'unreadOnly': True}}},
+                ]
+                proc = subprocess.run([cfg['command'], *cfg['args']],
+                    input='\\n'.join(json.dumps(item) for item in requests) + '\\n',
+                    text=True, capture_output=True, timeout=15,
+                    env={**env, 'PATH': os.environ.get('PATH', ''),
+                         'HOME': os.environ.get('HOME', ''), 'XDG_CACHE_HOME': cache})
+                replies = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+                initialized = next(item for item in replies if item.get('id') == 1)
+                inbox_call = next(item for item in replies if item.get('id') == 2)
+                mcp_ok = (bool(initialized.get('result'))
+                          and isinstance(inbox_call.get('result', {}).get('structuredContent', {})
+                                         .get('events'), list))
+            finally:
+                shutil.rmtree(cache, ignore_errors=True)
             def call(method, target, body=None):
                 data = json.dumps(body).encode() if body is not None else None
                 headers = {'Authorization': 'Bearer ' + token}
@@ -173,6 +213,7 @@ class TeamExecutionAPI(unittest.TestCase):
             task_code, _ = call('GET', '/v1/tasks/not-a-task')
             print(json.dumps({'protocolVersion': 'relay.adapter/v1', 'status': 'completed',
                 'output': json.dumps({'mode': mode, 'owner_token': 'owner-secret' in text,
+                    'mcp_ok': mcp_ok,
                     'inbox': inbox_code, 'post': post_code, 'team': team_code,
                     'team_inbox': sorted(team_view['team']['inbox']),
                     'team_provenance': 'provenance' in team_view['team'],
@@ -198,6 +239,7 @@ class TeamExecutionAPI(unittest.TestCase):
         result = json.loads(task["output"])
         self.assertEqual(result["mode"], "0o600")
         self.assertFalse(result["owner_token"])
+        self.assertTrue(result["mcp_ok"])
         self.assertEqual((result["inbox"], result["post"], result["team"]), (200, 200, 200))
         # The single team read is the already-filtered participant view: its own inbox only,
         # and no dispatch provenance, which carries host paths for every assignment.
@@ -259,10 +301,37 @@ class TeamExecutionAPI(unittest.TestCase):
             self.assertEqual(status, 202, first)
             attempt_id = first["attempt"]["id"]
             server.AGENTS["worker"]["communication"] = "none"
-            status, replay = self.call("POST", f"/v1/teams/{run_id}/dispatch", body=body)
+            status, replay = self.call("POST", f"/v1/teams/{run_id}/dispatch", body={
+                "assignmentId": assignment_id, "requestId": "replay-edit"})
         self.assertIn(status, (200, 202), replay)
         self.assertEqual(replay["attempt"]["id"], attempt_id)
         self.assertEqual(provision.call_count, 1)
+
+    def test_fresh_editing_dispatch_requires_worktree_after_admission(self):
+        run_id, assignment_id = self.editing_team({"communication": "poll"})
+        status, refused = self.call("POST", f"/v1/teams/{run_id}/dispatch", body={
+            "assignmentId": assignment_id, "requestId": "missing-worktree"})
+        self.assertEqual((status, refused["error"]), (400, "worktree_required"))
+        self.assertEqual(server.TEAM_STORE.list_attempts(run_id), [])
+
+    def test_none_editing_refusal_precedes_the_worktree_requirement(self):
+        run_id, assignment_id = self.editing_team({"communication": "none"})
+        status, refused = self.call("POST", f"/v1/teams/{run_id}/dispatch", body={
+            "assignmentId": assignment_id, "requestId": "none-no-worktree"})
+        self.assertEqual((status, refused["error"]), (409, "communication_none"))
+        self.assertEqual(server.TEAM_STORE.list_attempts(run_id), [])
+
+    def test_role_refusal_precedes_the_worktree_requirement(self):
+        run_id, assignment_id = self.editing_team({"communication": "poll"})
+        reviewer = {"id": "reviewer", "description": "Reviews.", "instructions": "Review.",
+                    "delivery": "prepend", "inputHeader": None}
+        server.AGENTS["worker"].update({"roles": ["reviewer"], "_roles": [reviewer],
+                                        "_role": reviewer})
+        server.REGISTRY_ROLES = {"reviewer": reviewer}
+        status, refused = self.call("POST", f"/v1/teams/{run_id}/dispatch", body={
+            "assignmentId": assignment_id, "requestId": "role-no-worktree"})
+        self.assertEqual((status, refused["error"]), (409, "role_not_supported"))
+        self.assertEqual(server.TEAM_STORE.list_attempts(run_id), [])
 
     def test_owner_summary_question_artifact_and_history_routes(self):
         code, created = self.call("POST", "/v1/teams", body={"objective": "x", "participants": []})

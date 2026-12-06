@@ -771,7 +771,7 @@ def _write_team_mcp_config(task):
         "mcpServers": {
             "agent-relay": {
                 "command": sys.executable,
-                "args": [str(Path(__file__).resolve())],
+                "args": [str(Path(__file__).resolve().with_name("mcp_server.py"))],
                 "env": {
                     "AGENT_RELAY_URL": _relay_url(),
                     "AGENT_RELAY_TEAM_TOKEN": task["_team_token"],
@@ -1188,6 +1188,11 @@ def _above(path):
     return [str(parent) for parent in Path(path).parents][:-1]
 
 
+def _owner_token_in_environment():
+    """Whether the relay process itself carries an owner token in its environment."""
+    return any((os.environ.get(name) or "").strip() for name in TOKEN_ENV)
+
+
 def _sandboxed(agent, task, argv):
     """Wrap ``argv`` in a macOS sandbox that stops the process changing the tree it is reviewing.
 
@@ -1224,7 +1229,8 @@ def _sandboxed(agent, task, argv):
         '(deny file-read* file-write* (literal (param "TOKEN")))'
     )
     team_channel = (bool(task.get("_team_token"))
-                    and task.get("_team_communication", "poll") != "none")
+                    and task.get("_team_communication", "poll") != "none"
+                    and not _owner_token_in_environment())
     if not team_channel:
         profile += '(deny network-outbound (remote tcp (string-append "*:" (param "RELAY_PORT"))))'
     if above:  # a filter-less deny would block every unlink and rename
@@ -2416,6 +2422,13 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
     # Admission comes before provisioning: a refused dispatch must not add a
     # branch or worktree the user never asked for.
     existing = executor.admit(run_id, assignment_id, request_id)
+    read_only = assignment.get("purpose") in ("research", "review")
+    if existing is None and read_only and _owner_token_in_environment():
+        raise TeamExecutionError(
+            409, "team_owner_token_exposed",
+            "The relay process has AGENT_RELAY_TOKEN or A2A_RELAY_TOKEN in its environment, so a "
+            "sandboxed read-only team task could read the owner token now that the relay port is "
+            "reachable. Start the relay with that variable unset and a token file, then retry.")
     cwd = None
     branch = None
     source, base = None, None
@@ -2427,6 +2440,14 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
             source, base = recorded.get("source_repo"), recorded.get("base_commit")
             if prior_provenance is not None:
                 branch, cwd = prior_provenance.get("branch"), prior_provenance.get("worktree")
+    if existing is None:
+        editing = assignment.get("purpose") in EDITING_PURPOSES
+        has_worktree = bool(provenance and provenance.get("source_repo")
+                            and provenance.get("base_commit"))
+        if editing and not has_worktree:
+            raise TeamExecutionError(
+                400, "worktree_required",
+                "Editing assignments require sourceRepo and baseCommit")
     if existing is None and provenance:
         source, base = provenance.get("source_repo"), provenance.get("base_commit")
         if source and base:
@@ -2443,7 +2464,6 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
             cwd, branch = worktree["cwd"], worktree["branch"]
     if existing is None and assignment.get("purpose") in EDITING_PURPOSES and cwd is None:
         raise TeamExecutionError(409, "worktree_provenance_missing", "Editing assignment has no recorded worktree context")
-    read_only = assignment.get("purpose") in ("research", "review")
     token = secrets.token_urlsafe(32)
     _remember_team_token(token, run_id, participant["id"],
                          scope="read_only" if read_only else "participant")
@@ -3055,11 +3075,13 @@ class Handler(BaseHTTPRequestHandler):
                 seen.add(participant_id)
                 agent = AGENTS[agent_id]
                 agent_roles = agent.get("roles") or []
+                explicit = "role" in item
                 role = item.get("role", agent_roles[0] if agent_roles else "worker")
                 if not isinstance(role, str) or not role.strip() or role == "lead":
                     return self._json(400, {"error": "invalid_role"})
-                resolution = _team_role_for(agent_id, role,
-                                            allow_unresolved=not REGISTRY_ROLES)
+                resolution = _team_role_for(
+                    agent_id, role,
+                    allow_unresolved=not REGISTRY_ROLES or (not explicit and not agent_roles))
                 if resolution.get("error"):
                     code, message = resolution["error"]
                     return self._json(400, {"error": code, "message": message})
@@ -3167,10 +3189,6 @@ class Handler(BaseHTTPRequestHandler):
                 assignment = next((item for item in run["assignments"] if item["id"] == assignment_id), None)
                 if assignment is None:
                     return self._json(404, {"error": "assignment_not_found"})
-                editing = assignment.get("purpose") in EDITING_PURPOSES
-                if editing and (body.get("sourceRepo") is None or body.get("baseCommit") is None):
-                    return self._json(400, {"error": "worktree_required",
-                                            "message": "Editing assignments require sourceRepo and baseCommit"})
                 provenance = None
                 if body.get("sourceRepo") is not None or body.get("baseCommit") is not None:
                     source = body.get("sourceRepo")

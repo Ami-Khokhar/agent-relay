@@ -102,7 +102,7 @@ The blocking `wait_team_messages` tool is removed. No agent should block in a wa
 
 ## Sandbox boundary
 
-A read-only team task may reach only the relay's team-message surface: team messages, its inbox, and acknowledgment. It may not reach the task API, workflows, the board, artifacts, or any write route. Every existing write denial stays.
+A read-only team task may reach only the relay's team-message surface: its own filtered team view, team messages, its inbox, and acknowledgment. It may not reach the task API, workflows, the board, artifacts, other participants' records, or any write route. Every existing write denial stays.
 
 This is a narrowing of the relay surface, not a new general sandbox. The file and git protections for read-only tasks remain as described in [README.md](../README.md#read-only-tasks). The team-message rule exists so a review can read what it was asked and answer it without gaining the ability to assign, dispatch, publish, or mutate run state.
 
@@ -153,7 +153,7 @@ This section describes intended changes. It is not a statement that they are pre
 
 **Dispatch.** A relay-side watcher runs per assignment. Dispatch records the effective capability on the attempt. An idle participant is resumed when the registry supports it, otherwise replaced with clipped history plus unread items. No dispatch path waits for a message.
 
-**Prompts and tools.** A participant receives only its registry role instructions and the team context it needs. The blocking `wait_team_messages` tool is removed; a non-blocking read remains for `poll` agents and as fallback. A read-only team task sees only team messages, inbox, and acknowledgment.
+**Prompts and tools.** A participant receives only its registry role instructions and the team context it needs. The blocking `wait_team_messages` tool is removed; a non-blocking read remains for `poll` agents and as fallback. A read-only team task sees its own filtered team view, team messages, inbox, and acknowledgment.
 
 **Sandbox.** The team-message surface is allowlisted for read-only team tasks, and the task API, workflows, board, artifacts, and every write route stay denied. Existing file and git write denials are unchanged.
 
@@ -186,7 +186,7 @@ Unit tests can prove the state transitions, authority checks, and surface restri
 - Only the lead assigns work; a peer message never widens permissions or scope.
 - Capability is declared as `push`, `poll`, or `none`, defaults to `poll`, and is recorded rather than silently degraded.
 - Delivery is watcher-driven and never blocks an agent in a wait tool; the blocking wait tool is removed and a non-blocking read remains.
-- A read-only team task reaches only team messages, inbox, and acknowledgment.
+- A read-only team task reaches only its own filtered team view, team messages, inbox, and acknowledgment.
 - Roles come from the registry map; the hardcoded instruction dictionary is deleted.
 - The board is read-only and shows pending work, open needs-answer items, and capability state.
 - The proof is a real builder and reviewer in different harnesses completing a review across a missing fact, plus a visible blocked handoff.
