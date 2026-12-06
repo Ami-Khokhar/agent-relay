@@ -29,6 +29,24 @@ path read `model` or `tags` contradicts a public contract and must supersede thi
 rather than edit it, and the trimming is pinned because a stored untrimmed value would list
 something no validation accepted.
 
+## Worker launchability is an advisory view, not a dispatch gate
+
+`GET /v1/agents` reports `launchable`, `blocked`, or `unverified` for the
+worker's default invocation. This is a live POSIX executable/cwd/PATH check,
+not a provider or remote-worker probe and not a prediction about a task with an
+explicit cwd. The check scans each matching entry outside the shared task lock
+and is not repeated for queued work. It is deliberately not cached: a worker
+installed or removed between listings should change the result without a reload.
+
+This narrows the original #480 no-task requirement: only syntactically invalid
+command/cwd settings in a still-current registry entry refuse a new direct task
+with `503 agent_not_launchable`, after idempotent replay. Missing or changed
+executables/directories and internal work are left to actual process startup.
+Path-related startup failures record a failed attempt (and allow configured
+workflow retries); do not add filesystem admission checks under the shared lock
+or suppress retry attempts to make discovery and launch appear identical. #480
+stays open for owner sign-off on this scope.
+
 ## A failed foreach step keeps its JSON array output
 
 `_reap` stored the first failing task's scalar output in a failed `foreach` step, while a successful one stored `json.dumps(outputs)`, so the documented array shape broke exactly on the run a caller was inspecting. A `foreach` step whose tasks ran now serializes every item's output in that attempt's order whatever the outcome — the failed item as its own output, empty when it produced none; a step that fails before its tasks run (unresolved template, rejected submission, evicted task) still has no output. Non-foreach steps keep their scalar output, and `taskIds` lists each attempt's tasks in foreach order, oldest first, so a position maps to an item only within one attempt. Consequence: the shape no longer depends on the outcome of the tasks that did run, and no field is added to the payload.
