@@ -2423,7 +2423,10 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
     # branch or worktree the user never asked for.
     existing = executor.admit(run_id, assignment_id, request_id)
     read_only = assignment.get("purpose") in ("research", "review")
-    if existing is None and read_only and _owner_token_in_environment():
+    if (existing is None and read_only
+            and agent.get("communication", "poll") != "none"
+            and (agent.get("readOnly") or {}).get("sandbox")
+            and _owner_token_in_environment()):
         raise TeamExecutionError(
             409, "team_owner_token_exposed",
             "The relay process has AGENT_RELAY_TOKEN or A2A_RELAY_TOKEN in its environment, so a "
@@ -2442,6 +2445,13 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
                 branch, cwd = prior_provenance.get("branch"), prior_provenance.get("worktree")
     if existing is None:
         editing = assignment.get("purpose") in EDITING_PURPOSES
+        if provenance is not None:
+            source_value = provenance.get("source_repo")
+            base_value = provenance.get("base_commit")
+            if source_value is not None or base_value is not None:
+                if (not isinstance(source_value, str) or not os.path.isabs(source_value)
+                        or not isinstance(base_value, str)):
+                    raise TeamExecutionError(400, "invalid_worktree")
         has_worktree = bool(provenance and provenance.get("source_repo")
                             and provenance.get("base_commit"))
         if editing and not has_worktree:
@@ -2464,9 +2474,12 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
             cwd, branch = worktree["cwd"], worktree["branch"]
     if existing is None and assignment.get("purpose") in EDITING_PURPOSES and cwd is None:
         raise TeamExecutionError(409, "worktree_provenance_missing", "Editing assignment has no recorded worktree context")
-    token = secrets.token_urlsafe(32)
-    _remember_team_token(token, run_id, participant["id"],
-                         scope="read_only" if read_only else "participant")
+    communication = agent.get("communication", "poll")
+    token = None
+    if communication != "none":
+        token = secrets.token_urlsafe(32)
+        _remember_team_token(token, run_id, participant["id"],
+                             scope="read_only" if read_only else "participant")
     TEAM_DISPATCH_CONTEXT.token = token
     TEAM_DISPATCH_CONTEXT.cwd = cwd
     TEAM_DISPATCH_CONTEXT.participant_id = participant["id"]
@@ -2474,14 +2487,15 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
     try:
         attempt = executor.dispatch(run_id, assignment_id, request_id)
     except Exception:
-        _forget_team_token(token)
+        if token:
+            _forget_team_token(token)
         raise
     finally:
         TEAM_DISPATCH_CONTEXT.token = TEAM_DISPATCH_CONTEXT.cwd = None
         TEAM_DISPATCH_CONTEXT.participant_id = None
         TEAM_DISPATCH_CONTEXT.read_only = False
     task = lookup_task(attempt.get("task_id")) if attempt.get("task_id") else None
-    if not task or task.get("_team_token") != token:
+    if token and (not task or task.get("_team_token") != token):
         _forget_team_token(token)
     if attempt.get("task_id"):
         store.record_dispatch_provenance(run_id, assignment_id, assignment["revision"], source, base,
@@ -3191,11 +3205,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(404, {"error": "assignment_not_found"})
                 provenance = None
                 if body.get("sourceRepo") is not None or body.get("baseCommit") is not None:
-                    source = body.get("sourceRepo")
-                    base_commit = body.get("baseCommit")
-                    if not isinstance(source, str) or not os.path.isabs(source) or not isinstance(base_commit, str):
-                        return self._json(400, {"error": "invalid_worktree"})
-                    provenance = {"source_repo": source, "base_commit": base_commit}
+                    provenance = {"source_repo": body.get("sourceRepo"),
+                                  "base_commit": body.get("baseCommit")}
                 try:
                     attempt = _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance)
                 except TeamExecutionError as exc:

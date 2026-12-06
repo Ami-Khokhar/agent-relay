@@ -25,8 +25,8 @@ class TeamExecutionAPI(unittest.TestCase):
         self.old = {name: getattr(server, name) for name in
                     ("TOKEN", "STATE_DIR", "TEAM_STORE", "TEAM_EXECUTOR", "TEAM_CREDENTIALS",
                      "TEAM_WAKER", "PORT",
-                     "TEAM_RECONCILER_STARTED", "TEAM_RECOVERY_DONE", "AGENTS", "ALLOWED_ORIGINS",
-                     "TASKS", "QUEUE", "REQUEST_IDS")}
+                     "TEAM_RECONCILER_STARTED", "TEAM_RECOVERY_DONE", "AGENTS", "REGISTRY_ROLES",
+                     "ALLOWED_ORIGINS", "TASKS", "QUEUE", "REQUEST_IDS")}
         server.TOKEN = "owner-secret"
         server.STATE_DIR = __import__("pathlib").Path(self.tmp.name)
         server.TEAM_STORE = TeamStore(os.path.join(self.tmp.name, "teams.sqlite3"))
@@ -37,6 +37,7 @@ class TeamExecutionAPI(unittest.TestCase):
         server.TEAM_RECOVERY_DONE = True
         server.TASKS, server.QUEUE, server.REQUEST_IDS = {}, [], {}
         server.AGENTS = {}
+        server.REGISTRY_ROLES = {}
         server.ALLOWED_ORIGINS = set()
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
@@ -254,7 +255,8 @@ class TeamExecutionAPI(unittest.TestCase):
         script = textwrap.dedent("""\
             import json, os
             print(json.dumps({'protocolVersion': 'relay.adapter/v1', 'status': 'completed',
-                'output': json.dumps({'config': os.environ.get('AGENT_RELAY_MCP_CONFIG')})}))
+                'output': json.dumps({'config': os.environ.get('AGENT_RELAY_MCP_CONFIG'),
+                    'token': os.environ.get('AGENT_RELAY_TEAM_TOKEN')})}))
         """)
         server.AGENTS = {"worker": {"id": "worker", "type": "stdio", "command": sys.executable,
                                      "args": ["-c", script], "inheritEnv": False, "timeoutMs": 10000,
@@ -266,11 +268,13 @@ class TeamExecutionAPI(unittest.TestCase):
         _, assigned = self.call("POST", f"/v1/teams/{run_id}/assignments", body={
             "participantId": "worker", "assignment": "research", "purpose": "research"})
         assignment_id = assigned["team"]["assignments"][0]["id"]
-        _, dispatched = self.call("POST", f"/v1/teams/{run_id}/dispatch", body={
-            "assignmentId": assignment_id, "requestId": "none-mcp"})
+        with mock.patch.dict(os.environ, {"AGENT_RELAY_TOKEN": "owner-secret"}):
+            _, dispatched = self.call("POST", f"/v1/teams/{run_id}/dispatch", body={
+                "assignmentId": assignment_id, "requestId": "none-mcp"})
         task = server._wait_for_terminal(dispatched["attempt"]["task_id"], 5000)
         self.assertEqual(task["status"], "completed", task)
         self.assertIsNone(json.loads(task["output"])["config"])
+        self.assertIsNone(json.loads(task["output"])["token"])
         self.assertEqual(list((server.STATE_DIR / "mcp").glob("*.json")), [])
 
     def test_editing_dispatch_replay_returns_the_attempt_after_capability_turns_none(self):
@@ -321,6 +325,14 @@ class TeamExecutionAPI(unittest.TestCase):
         self.assertEqual((status, refused["error"]), (409, "communication_none"))
         self.assertEqual(server.TEAM_STORE.list_attempts(run_id), [])
 
+    def test_none_editing_refusal_precedes_invalid_worktree_fields(self):
+        run_id, assignment_id = self.editing_team({"communication": "none"})
+        status, refused = self.call("POST", f"/v1/teams/{run_id}/dispatch", body={
+            "assignmentId": assignment_id, "requestId": "none-source-only",
+            "sourceRepo": self.tmp.name})
+        self.assertEqual((status, refused["error"]), (409, "communication_none"))
+        self.assertEqual(server.TEAM_STORE.list_attempts(run_id), [])
+
     def test_role_refusal_precedes_the_worktree_requirement(self):
         run_id, assignment_id = self.editing_team({"communication": "poll"})
         reviewer = {"id": "reviewer", "description": "Reviews.", "instructions": "Review.",
@@ -329,7 +341,8 @@ class TeamExecutionAPI(unittest.TestCase):
                                         "_role": reviewer})
         server.REGISTRY_ROLES = {"reviewer": reviewer}
         status, refused = self.call("POST", f"/v1/teams/{run_id}/dispatch", body={
-            "assignmentId": assignment_id, "requestId": "role-no-worktree"})
+            "assignmentId": assignment_id, "requestId": "role-no-worktree",
+            "sourceRepo": self.tmp.name})
         self.assertEqual((status, refused["error"]), (409, "role_not_supported"))
         self.assertEqual(server.TEAM_STORE.list_attempts(run_id), [])
 
