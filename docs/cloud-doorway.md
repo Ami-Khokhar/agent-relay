@@ -10,7 +10,8 @@ queue, then single-use owner approval and configured local Relay worker](cloud-d
 ## Try with a toy checkout
 
 Run the normal Relay with an owner-configured **read-only** agent and a toy
-working directory approved for that agent. Provision this directory separately:
+working directory approved for that agent (include the toy root in the agent's
+`allowedRoots` registry entry). Provision this directory separately:
 
 ```sh
 umask 077
