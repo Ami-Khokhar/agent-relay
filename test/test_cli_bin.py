@@ -255,12 +255,17 @@ class SetupPrintsArtifactsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             checkout = os.path.join(os.path.realpath(tmp), "checkout")
             _fake_checkout(checkout)
-            env = {**os.environ, "HOME": tmp, "AGENT_RELAY_SOURCE": checkout}
+            env = {**os.environ, "HOME": tmp, "AGENT_RELAY_SOURCE": checkout,
+                   # setup.sh's self-test is the whole suite: about six minutes on a cold
+                   # CI runner, which overran this cap and failed the base. This test
+                   # reads the printed registration, so it skips the self-test.
+                   "AGENT_RELAY_SKIP_SELF_TEST": "1"}
             result = subprocess.run(
                 ["bash", os.path.join(ROOT, "skills", "agent-relay", "scripts",
                                       "setup.sh")],
                 env=env, cwd=tmp, capture_output=True, text=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("self-test skipped (AGENT_RELAY_SKIP_SELF_TEST=1)", result.stdout)
             self.assertIn("Register the MCP server", result.stdout)
             self.assertIn("Artifacts (HTML review pages; no MCP registration):",
                           result.stdout)
