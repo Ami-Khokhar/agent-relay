@@ -1662,6 +1662,8 @@ def _drain():
                 continue
             extra_args, sandbox, error = _dispatch_plan(agent, task)
             if error:
+                if error[0] in ("team_communication_changed", "team_owner_token_exposed") and task.get("_team_token"):
+                    _forget_team_token(task["_team_token"])
                 _finish(task, "failed", error=f"{error[0]}: {error[1]}")
                 continue
             task["_extra_args"], task["_sandbox"] = extra_args, sandbox
@@ -1903,6 +1905,16 @@ def _dispatch_plan(agent, task):
     run. The extra args and the sandbox flag come from the entry as it is now, so a task never runs
     with the options or profile of an entry that is gone.
     """
+    pinned_communication = task.get("_team_communication")
+    current_communication = agent.get("communication", "none" if agent["type"] == "http" else "poll")
+    if pinned_communication is not None and pinned_communication != current_communication:
+        return None, False, ("team_communication_changed",
+                             "the worker communication changed after team admission; review its configuration "
+                             "and submit a new request")
+    if pinned_communication is not None and task.get("readOnly"):
+        refusal = _team_read_only_communication_refusal(agent, pinned_communication)
+        if refusal:
+            return None, False, ("team_owner_token_exposed", refusal)
     _, option_args, error = _resolve_options(agent, task.get("options"))
     if error:
         return None, False, error
@@ -2401,7 +2413,18 @@ def _team_create_child(request):
                         _team_token=TEAM_DISPATCH_CONTEXT.token,
                         _team_cwd=TEAM_DISPATCH_CONTEXT.cwd,
                         _team_participant=TEAM_DISPATCH_CONTEXT.participant_id,
-                        _team_role=role, _team_precomposed=precomposed)
+                        _team_role=role, _team_precomposed=precomposed,
+                        _team_communication=TEAM_DISPATCH_CONTEXT.communication)
+
+
+def _team_read_only_communication_refusal(agent, communication):
+    if (communication != "none" and (agent.get("readOnly") or {}).get("sandbox")
+            and _owner_token_in_environment()):
+        return (
+            "The relay process has AGENT_RELAY_TOKEN or A2A_RELAY_TOKEN in its environment, so a "
+            "sandboxed read-only team task could read the owner token now that the relay port is "
+            "reachable. Start the relay with that variable unset and a token file, then retry.")
+    return None
 
 
 def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance=None):
@@ -2426,15 +2449,11 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
     # branch or worktree the user never asked for.
     existing = executor.admit(run_id, assignment_id, request_id)
     read_only = assignment.get("purpose") in ("research", "review")
-    if (existing is None and read_only
-            and agent.get("communication", "poll") != "none"
-            and (agent.get("readOnly") or {}).get("sandbox")
-            and _owner_token_in_environment()):
-        raise TeamExecutionError(
-            409, "team_owner_token_exposed",
-            "The relay process has AGENT_RELAY_TOKEN or A2A_RELAY_TOKEN in its environment, so a "
-            "sandboxed read-only team task could read the owner token now that the relay port is "
-            "reachable. Start the relay with that variable unset and a token file, then retry.")
+    communication = agent.get("communication", "poll")
+    if existing is None and read_only:
+        refusal = _team_read_only_communication_refusal(agent, communication)
+        if refusal:
+            raise TeamExecutionError(409, "team_owner_token_exposed", refusal)
     cwd = None
     branch = None
     source, base = None, None
@@ -2479,7 +2498,6 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
             cwd, branch = worktree["cwd"], worktree["branch"]
     if existing is None and assignment.get("purpose") in EDITING_PURPOSES and cwd is None:
         raise TeamExecutionError(409, "worktree_provenance_missing", "Editing assignment has no recorded worktree context")
-    communication = agent.get("communication", "poll")
     token = None
     if communication != "none":
         token = secrets.token_urlsafe(32)
@@ -2489,6 +2507,7 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
     TEAM_DISPATCH_CONTEXT.cwd = cwd
     TEAM_DISPATCH_CONTEXT.participant_id = participant["id"]
     TEAM_DISPATCH_CONTEXT.read_only = read_only
+    TEAM_DISPATCH_CONTEXT.communication = communication
     try:
         attempt = executor.dispatch(run_id, assignment_id, request_id)
     except Exception:
@@ -2499,6 +2518,7 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
         TEAM_DISPATCH_CONTEXT.token = TEAM_DISPATCH_CONTEXT.cwd = None
         TEAM_DISPATCH_CONTEXT.participant_id = None
         TEAM_DISPATCH_CONTEXT.read_only = False
+        TEAM_DISPATCH_CONTEXT.communication = None
     task = lookup_task(attempt.get("task_id")) if attempt.get("task_id") else None
     if token and (not task or task.get("_team_token") != token):
         _forget_team_token(token)
@@ -2591,7 +2611,7 @@ def _team_view(store, run_id, principal, owner):
 
 
 def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _team_participant=None,
-                 _team_role=_ROLE_UNSET, _team_precomposed=False):
+                 _team_role=_ROLE_UNSET, _team_precomposed=False, _team_communication=None):
     """Validate one task request and enqueue it. Returns ``(status, body)``.
 
     Called by ``POST /v1/tasks``, so every task request is validated in one place.
@@ -2750,7 +2770,8 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
             task["_team_token"] = _team_token
             task["_team_id"] = request.get("sessionId")
             task["_team_participant_id"] = _team_participant
-            task["_team_communication"] = agent.get("communication", "poll")
+        if _team_communication is not None:
+            task["_team_communication"] = _team_communication
         if _team_role is not _ROLE_UNSET:
             task["_team_role"] = role
             task["_team_role_precomposed"] = precomposed

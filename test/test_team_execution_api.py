@@ -311,6 +311,52 @@ class TeamExecutionAPI(unittest.TestCase):
         self.assertEqual(replay["attempt"]["id"], attempt_id)
         self.assertEqual(provision.call_count, 1)
 
+    def test_queued_team_edit_refuses_changed_communication_without_starting_worker(self):
+        run_id, assignment_id = self.editing_team({
+            "communication": "poll", "allowedRoots": [self.tmp.name]})
+        body = {"assignmentId": assignment_id, "requestId": "queued-edit",
+                "sourceRepo": self.tmp.name, "baseCommit": "a" * 40}
+        with mock.patch.object(server, "_drain"), mock.patch.object(
+                server, "provision_edit_worktree",
+                return_value={"cwd": self.tmp.name, "branch": "relay/test"}):
+            status, queued = self.call("POST", f"/v1/teams/{run_id}/dispatch", body=body)
+        self.assertEqual(status, 202, queued)
+        task = server.lookup_task(queued["attempt"]["task_id"])
+        self.assertEqual((task["status"], task["_team_communication"]), ("queued", "poll"))
+        self.assertTrue(server.TEAM_CREDENTIALS)
+        # Simulate the atomic registry replacement published by reload.
+        server.AGENTS = {"worker": {"id": "worker", "type": "http", "communication": "none"}}
+        with mock.patch.object(server.threading, "Thread") as worker_thread:
+            server._drain()
+        worker_thread.assert_not_called()
+        self.assertEqual(task["status"], "failed")
+        self.assertTrue(task["error"].startswith("team_communication_changed:"))
+        self.assertEqual(server.TEAM_CREDENTIALS, {})
+
+    def test_queued_read_only_team_preserves_admitted_communication_including_none(self):
+        worker = {"id": "worker", "type": "stdio", "readOnly": {"args": []}}
+        task = {"input": "fictional read", "readOnly": True, "_team_communication": "none"}
+        _, _, failure = server._dispatch_plan({**worker, "communication": "poll"}, task)
+        self.assertEqual(failure[0], "team_communication_changed")
+        self.assertIsNone(server._dispatch_plan({**worker, "communication": "none"}, task)[2])
+
+    def test_queued_read_only_team_rechecks_sandbox_credential_guard_before_worker_start(self):
+        task = {"id": "toy", "agentId": "worker", "status": "queued", "input": "fictional read",
+                "readOnly": True, "_team_communication": "poll"}
+        original = {"id": "worker", "type": "stdio", "communication": "poll", "readOnly": {"args": ["--toy"]}}
+        self.assertIsNone(server._dispatch_plan(original, task)[2])
+        # A valid queue-time profile can become a sandboxed profile before drain. All credentials
+        # and worker-start behavior are mocked; this verifies only the policy decision.
+        replacement = {**original, "readOnly": {"sandbox": True}}
+        with mock.patch.object(server, "QUEUE", [task]), mock.patch.object(
+                server, "AGENTS", {"worker": replacement}), mock.patch.object(server, "ACTIVE", 0), mock.patch.object(
+                server, "_owner_token_in_environment", return_value=True), mock.patch.object(
+                server.threading, "Thread") as worker_thread:
+            server._drain()
+        worker_thread.assert_not_called()
+        self.assertEqual(task["status"], "failed")
+        self.assertTrue(task["error"].startswith("team_owner_token_exposed:"))
+
     def test_fresh_editing_dispatch_requires_worktree_after_admission(self):
         run_id, assignment_id = self.editing_team({"communication": "poll"})
         status, refused = self.call("POST", f"/v1/teams/{run_id}/dispatch", body={
