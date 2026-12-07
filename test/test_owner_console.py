@@ -146,6 +146,35 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(self.call("POST","/jobs/deny",{"id":job})[0],200)
         self.assertEqual(self.call("GET","/summary")[1]["jobs"][0]["status"],"denied")
 
+    def test_pending_local_job_stays_visible_after_newer_history(self):
+        self.sign_in()
+        now = int(time.time())
+        with self.state.database(self.local, write=True) as db:
+            def row(i, status, expires):
+                return (f"job-{i}", "fixture-key", "toy", f"req-{i}",
+                        "fictional-fingerprint", now + i, expires, status, None)
+            rows = [row(0, "pending", now + 120), row(1, "pending", now - 1)]
+            rows.extend(row(i, "completed", now + 120) for i in range(2, 107))
+            db.executemany("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?)", rows)
+        status, body, _ = self.call("GET", "/summary")
+        self.assertEqual(status, 200)
+        local = [job for job in body["jobs"] if job["source"] == "local"]
+        self.assertEqual(len(local), 100)
+        self.assertEqual((local[0]["id"], local[0]["status"]), ("job-0", "pending"))
+        self.assertNotIn("job-1", [job["id"] for job in local])
+
+    def test_live_key_stays_visible_after_expired_history(self):
+        self.sign_in()
+        now = int(time.time())
+        with self.state.database(self.inbox, write=True) as db:
+            for i in range(100):
+                console.issue_console_key(db, f"expired-{i:03}", ["toy"], {"toy": None}, now - 1)
+            console.issue_console_key(db, "zzz-live", ["toy"], {"toy": None}, now + 120)
+        status, body, _ = self.call("GET", "/summary")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(body["keys"]), 100)
+        self.assertEqual((body["keys"][0]["name"], body["keys"][0]["active"]), ("zzz-live", True))
+
     def test_old_inbox_is_unavailable_without_read_side_migration(self):
         self.sign_in()
         with self.state.database(self.inbox, write=True) as db:

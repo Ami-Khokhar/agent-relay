@@ -56,15 +56,31 @@ def runner_key(root):
 
 
 def pull(db, profiles, now):
-    return {"jobs": [{"jobId": row["id"], "profile": row["profile"],
-                       "connectorId": row["principal"], "expires": row["expires"]}
-                      for row in db.execute("""
-                        SELECT j.* FROM jobs j JOIN keys k ON j.principal=k.id LEFT JOIN key_expiry e ON k.id=e.id
-                        WHERE j.status='pending' AND j.expires>? AND k.active=1 AND (e.expires IS NULL OR e.expires>?)
-                        ORDER BY j.created,j.id LIMIT ?
-                      """, (now, now, BATCH))
-                      if row["profile"] in profiles and
-                      row["profile"] in door.scoped(db, row["principal"], profiles, now)]}
+    if not profiles:
+        return {"jobs": []}
+    names = tuple(profiles)
+    slots = ",".join("?" for _ in names)
+    # Filter retired aliases first. Count only jobs whose connector still owns
+    # the scope so stale entries cannot consume the fixed outbound batch.
+    rows = db.execute(f"""
+        SELECT j.id,j.profile,j.principal,j.expires,k.scopes
+        FROM jobs j JOIN keys k ON j.principal=k.id LEFT JOIN key_expiry e ON k.id=e.id
+        WHERE j.status='pending' AND j.expires>? AND k.active=1
+          AND (e.expires IS NULL OR e.expires>?) AND j.profile IN ({slots})
+        ORDER BY j.created,j.id
+    """, (now, now, *names))
+    jobs, scopes = [], {}
+    for row in rows:
+        principal = row["principal"]
+        if principal not in scopes:
+            scopes[principal] = set(json.loads(row["scopes"]))
+        if row["profile"] not in scopes[principal]:
+            continue
+        jobs.append({"jobId": row["id"], "profile": row["profile"],
+                     "connectorId": principal, "expires": row["expires"]})
+        if len(jobs) == BATCH:
+            break
+    return {"jobs": jobs}
 
 
 def record(db, job, state):
