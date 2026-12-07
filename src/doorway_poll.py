@@ -63,7 +63,7 @@ def pull(db, profiles, now):
     # Filter retired aliases first. Count only jobs whose connector still owns
     # the scope so stale entries cannot consume the fixed outbound batch.
     rows = db.execute(f"""
-        SELECT j.id,j.profile,j.principal,j.expires,k.scopes
+        SELECT j.id,j.profile,j.principal,j.request_id,j.expires,k.scopes
         FROM jobs j JOIN keys k ON j.principal=k.id LEFT JOIN key_expiry e ON k.id=e.id
         WHERE j.status='pending' AND j.expires>? AND k.active=1
           AND (e.expires IS NULL OR e.expires>?) AND j.profile IN ({slots})
@@ -77,10 +77,38 @@ def pull(db, profiles, now):
         if row["profile"] not in scopes[principal]:
             continue
         jobs.append({"jobId": row["id"], "profile": row["profile"],
-                     "connectorId": principal, "expires": row["expires"]})
+                     "connectorId": principal, "requestId": row["request_id"], "expires": row["expires"]})
         if len(jobs) == BATCH:
             break
     return {"jobs": jobs}
+
+
+def authorize(db, profiles, data, now=None):
+    if (set(data) != {"operation", "jobId", "connectorId", "profile", "requestId", "expires", "binding"}
+            or not all(isinstance(data[k], str) and ID.fullmatch(data[k]) for k in ("jobId", "connectorId"))
+            or not all(isinstance(data[k], str) and door.NAME.fullmatch(data[k]) for k in ("profile", "requestId"))
+            or type(data["expires"]) is not int
+            or not isinstance(data["binding"], str) or not re.fullmatch(r"[a-f0-9]{64}", data["binding"])):
+        raise ValueError
+    # This transaction is the authority ordering point. Revoke and replace
+    # share this database; a prior commit makes the scoped query refuse.
+    with door.transaction(db):
+        now = int(time.time()) if now is None else now
+        row = db.execute("SELECT * FROM jobs WHERE id=?", (data["jobId"],)).fetchone()
+        if (row is None or row["status"] != "pending" or row["expires"] <= now
+                or (row["principal"], row["profile"], row["request_id"], row["expires"])
+                != (data["connectorId"], data["profile"], data["requestId"], data["expires"])):
+            return {"authorized": False}
+        try:
+            if row["profile"] not in door.scoped(db, row["principal"], profiles, now):
+                return {"authorized": False}
+        except door.Refusal:
+            return {"authorized": False}
+        db.execute("CREATE TABLE IF NOT EXISTS inbox_authorizations (job_id TEXT PRIMARY KEY)")
+        if not db.execute("INSERT OR IGNORE INTO inbox_authorizations VALUES(?)", (row["id"],)).rowcount:
+            return {"authorized": False}
+        latest = min(row["expires"], now + door.INBOX_GRANT_TTL)
+        return {"authorized": True, "binding": data["binding"], "validUntil": latest}
 
 
 def record(db, job, state):
@@ -133,6 +161,11 @@ class Inbox(door.Doorway):
         try:
             if data == {"operation": "pull"}:
                 return self.respond(200, pull(self.server.db, self.profiles(), int(time.time())))
+            if data.get("operation") == "authorize":
+                try:
+                    return self.respond(200, authorize(self.server.db, self.profiles(), data))
+                except ValueError:
+                    return self.respond(400)
             if set(data) == {"operation", "jobId", "status"} and data["operation"] == "report":
                 job, state = data["jobId"], data["status"]
                 if (isinstance(job, str) and ID.fullmatch(job) and isinstance(state, str)
@@ -176,20 +209,21 @@ def import_jobs(db, reply, local_profiles, now):
     accepted = 0
     with door.transaction(db):
         for item in reply["jobs"]:
-            if not isinstance(item, dict) or set(item) != {"jobId", "connectorId", "profile", "expires"}:
+            if not isinstance(item, dict) or set(item) != {"jobId", "connectorId", "profile", "requestId", "expires"}:
                 raise door.Refusal("invalid job envelope")
-            jid, source, profile, expires = (item[k] for k in ("jobId", "connectorId", "profile", "expires"))
+            jid, source, profile, rid, expires = (item[k] for k in ("jobId", "connectorId", "profile", "requestId", "expires"))
             if (not isinstance(jid, str) or not ID.fullmatch(jid) or not isinstance(source, str)
                     or not ID.fullmatch(source) or not isinstance(profile, str)
-                    or not door.NAME.fullmatch(profile) or type(expires) is not int):
+                    or not door.NAME.fullmatch(profile) or not isinstance(rid, str) or not door.NAME.fullmatch(rid)
+                    or type(expires) is not int):
                 raise door.Refusal("invalid job envelope")
             if profile not in local_profiles or not now < expires <= now + door.TTL:
                 continue
             existing = db.execute("SELECT * FROM jobs WHERE id=?", (jid,)).fetchone()
             tracked = db.execute("SELECT 1 FROM poll_tracking WHERE id=?", (jid,)).fetchone()
             if existing:
-                if (not tracked or (existing["principal"], existing["profile"], existing["expires"])
-                        != (source, profile, expires)):
+                if (not tracked or (existing["principal"], existing["profile"], existing["request_id"], existing["expires"])
+                        != (source, profile, rid, expires)):
                     raise door.Refusal("inbox job ID conflict")
                 continue
             db.execute("INSERT INTO keys(id,scopes) VALUES(?,?) ON CONFLICT(id) DO NOTHING",
@@ -206,7 +240,7 @@ def import_jobs(db, reply, local_profiles, now):
             if total >= door.MAX_HISTORY or capacity >= BATCH:
                 continue
             db.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,'pending',NULL)",
-                       (jid, source, profile, jid, door.fingerprint(local_profiles[profile]), now, expires))
+                       (jid, source, profile, rid, door.fingerprint(local_profiles[profile]), now, expires))
             db.execute("INSERT INTO poll_tracking(id) VALUES(?)", (jid,))
             accepted += 1
     return accepted

@@ -26,6 +26,7 @@ MAX_PENDING = 3
 MAX_HISTORY = 4096
 MAX_CALLS = 30
 TTL = 900
+INBOX_GRANT_TTL = 5
 PROTOCOL = "2025-11-25"
 SUPPORTED_PROTOCOLS = ("2025-03-26", "2025-06-18", PROTOCOL)
 NAME = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
@@ -44,6 +45,10 @@ ADMISSION_REFUSALS = {
     (401, "unauthorized"), (404, "unknown_agent"),
     (413, "command_input_too_large"),
 }
+
+
+class InboxApprovalRefusal(Refusal):
+    """The configured inbox explicitly did not authorize this claim."""
 
 
 class RelayAdmissionRefusal(Refusal):
@@ -243,17 +248,45 @@ def inspect_job(db, profiles, job, now):
     return row, approval_view(row, profile)
 
 
-def approve(db, profiles, job, digest, relay, now):
+def imported_origin(db, row):
+    key = db.execute("SELECT digest FROM keys WHERE id=?", (row["principal"],)).fetchone()
+    tracking = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='poll_tracking'").fetchone()
+    tracked = bool(tracking and db.execute("SELECT 1 FROM poll_tracking WHERE id=?", (row["id"],)).fetchone())
+    if key is None or (key["digest"] is None) != tracked:
+        raise Refusal("approval_origin_unresolved")
+    return tracked
+
+
+def approve(db, profiles, job, digest, relay, now, *, inbox_authorize=None, clock=time.time):
     with transaction(db):
         row, (effective, expected) = inspect_job(db, profiles, job, now)
         if not hmac.compare_digest(digest, expected):
             raise Refusal("approval_code_mismatch")
+        imported = imported_origin(db, row)
+        if imported and inbox_authorize is None:
+            raise Refusal("imported job requires the configured inbox (--inbox-port)")
         db.execute("UPDATE jobs SET status='claimed' WHERE id=?", (job,))
     # Deliberately no retry after this point. If an owner process or network call
     # dies after claiming, it may have reached Relay; never replay on restart.
     try:
+        if imported:
+            # Salt the commitment with local randomness. The actual approval
+            # digest, salt, effective input and path never leave this process.
+            binding = fingerprint([expected, secrets.token_hex(32)])
+            request = {"operation": "authorize", "jobId": row["id"], "connectorId": row["principal"],
+                       "profile": row["profile"], "requestId": row["request_id"], "expires": row["expires"],
+                       "binding": binding}
+            reply = inbox_authorize(request)
+            if isinstance(reply, dict) and set(reply) == {"authorized"} and reply["authorized"] is False:
+                raise InboxApprovalRefusal("inbox did not authorize this job; no task was submitted")
+            latest = int(clock())
+            if (not isinstance(reply, dict) or set(reply) != {"authorized", "binding", "validUntil"}
+                    or reply["authorized"] is not True or reply["binding"] != binding
+                    or type(reply["validUntil"]) is not int
+                    or not latest < reply["validUntil"] <= min(row["expires"], latest + INBOX_GRANT_TTL)):
+                raise Refusal("inbox authorization unknown or expired; no task was submitted; claim retained")
         result = relay("POST", "/v1/tasks", effective)
-    except RelayAdmissionRefusal:
+    except (RelayAdmissionRefusal, InboxApprovalRefusal):
         # Do not preserve the diagnostic in public status or retry the job.
         db.execute("UPDATE jobs SET status='refused' WHERE id=? AND status='claimed'", (row["id"],))
         raise
@@ -524,6 +557,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", type=Path, default=Path.home() / ".agent-relay" / "doorway")
     parser.add_argument("--relay-port", default=43124, type=int)
+    parser.add_argument("--inbox-port", type=int, help="loopback simulation inbox port for imported approvals")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("serve").add_argument("--port", default=43125, type=int)
     key = sub.add_parser("key-add")
@@ -568,8 +602,21 @@ def main():
                 print(json.dumps({"job": row["id"], "connectorId": row["principal"], "expires": row["expires"],
                                   "profile": row["profile"], "effective": payload, "approvalDigest": digest}, indent=2))
             elif args.command == "approve":
+                authorize = None
+                if args.inbox_port is not None:
+                    if not 1 <= args.inbox_port <= 65535:
+                        raise Refusal("invalid loopback inbox port")
+                    # Imported approvals use the same private runner credential
+                    # and numeric loopback route as the explicit sync command.
+                    from src import doorway_poll as outbound
+                    def authorize(data):
+                        try:
+                            return outbound.call_inbox(args.inbox_port, outbound.runner_key(root), data)
+                        except (outbound.door.Refusal, OSError, ValueError):
+                            raise Refusal("inbox unavailable; no task was submitted; claim retained") from None
                 with owner_dispatch_lock(root):
-                    approve(db, profiles_at(root), args.job, args.digest, local_relay(args.relay_port), int(time.time()))
+                    approve(db, profiles_at(root), args.job, args.digest, local_relay(args.relay_port),
+                            int(time.time()), inbox_authorize=authorize)
             elif args.command == "deny":
                 deny(db, args.job, now)
             elif args.command == "refresh":

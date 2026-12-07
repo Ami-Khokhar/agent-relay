@@ -44,11 +44,11 @@ cookies are not isolated by port. Do not expose it through an external bind,
 proxy or tunnel, or run it on a shared/untrusted workstation.
 
 New pending jobs cannot outlive the issuing key’s original expiry.
-Revoking or replacing an inbox key does not retroactively invalidate a
-job already imported locally. Deny the local record explicitly or let
-it expire;
-the browser never turns stale cloud authority into a local approval.
-Hosted authentication, stable runner pairing/fencing, revocation checks
-at local approval, isolation and vendor acceptance are release decisions,
+A revoke or replacement committed before the fresh inbox authorization
+blocks an already imported job. A revoke after that authorization commits
+does not retract its short grant or cancel a running worker. Imported
+approvals require the explicit `--inbox-port` flag in the owner CLI; the
+browser never turns cached cloud authority into a local approval.
+Hosted authentication, stable runner pairing/fencing, hosted revocation semantics, isolation and vendor acceptance are release decisions,
 not lab claims. No sending, rerunning, export, team mutations, or provider
 credit use is implemented by the console.

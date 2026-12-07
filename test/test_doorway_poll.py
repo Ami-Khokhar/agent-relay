@@ -31,7 +31,7 @@ class PollTests(unittest.TestCase):
                 server.root = root
                 server.authority = f"127.0.0.1:{server.server_port}"
                 def serve():
-                    with door.connect(":memory:") as db:
+                    with door.connect(root / "inbox.sqlite3") as db:
                         server.db = db
                         keys.append(door.issue(db, "connector-a", ["toy"], {"toy": None}))
                         keys.append(door.issue(db, "connector-b", ["toy"], {"toy": None}))
@@ -69,9 +69,9 @@ class PollTests(unittest.TestCase):
                     _, (_, digest) = door.inspect_job(db, profiles, jid, int(time.time()))
                     with mock.patch.dict(os.environ, {"AGENT_RELAY_TOKEN": TOKEN}):
                         owner = door.local_relay(toy.port)
-                    door.approve(db, profiles, jid, digest, owner, int(time.time()))
+                    door.approve(db, profiles, jid, digest, owner, int(time.time()), inbox_authorize=send)
                     with self.assertRaisesRegex(door.Refusal, "not_pending"):
-                        door.approve(db, profiles, jid, digest, owner, int(time.time()))
+                        door.approve(db, profiles, jid, digest, owner, int(time.time()), inbox_authorize=send)
                     task = db.execute("SELECT relay_id FROM jobs WHERE id=?", (jid,)).fetchone()[0]
                     self.assertEqual(toy.wait_task(task)["status"], "completed")
                     door.refresh_status(db, jid, owner)
@@ -81,6 +81,19 @@ class PollTests(unittest.TestCase):
                     self.assertEqual(json.loads(call_rpc(keys[0], "job_status", {"jobId": jid})),
                                      {"jobId": jid, "status": "completed"})
                     self.assertEqual(call_rpc(keys[1], "job_status", {"jobId": jid}), "unknown_job")
+                    revoked = json.loads(call_rpc(keys[1], "submit_job", {"profile":"toy","requestId":"revoked"}))
+                    rid = revoked["jobId"]
+                    self.assertEqual(poll.sync(db, profiles, send, int(time.time())), 1)
+                    _, (_, proof) = door.inspect_job(db, profiles, rid, int(time.time()))
+                    with door.connect(root / "inbox.sqlite3") as inbox_db:
+                        door.revoke(inbox_db, "connector-b")
+                    inbox_db.close()
+                    tasks_before = toy.request("GET", "/v1/tasks")[1]["tasks"]
+                    with self.assertRaisesRegex(door.InboxApprovalRefusal, "did not authorize"):
+                        door.approve(db, profiles, rid, proof, owner, int(time.time()), inbox_authorize=send)
+                    self.assertEqual(toy.request("GET", "/v1/tasks")[1]["tasks"], tasks_before)
+                    self.assertEqual(db.execute("SELECT status FROM jobs WHERE id=?", (rid,)).fetchone()[0], "refused")
+
                 finally:
                     db.close()
                     server.shutdown()
@@ -107,7 +120,7 @@ class PollTests(unittest.TestCase):
     def test_remote_payload_rollback_and_private_profiles(self):
         with door.connect(":memory:") as db:
             config = {"toy": {"agentId": "toy", "cwd": "/tmp/toy", "input": "fictional"}}
-            job = {"jobId": "a" * 32, "connectorId": "b" * 32, "profile": "toy", "expires": 100}
+            job = {"jobId": "a" * 32, "connectorId": "b" * 32, "profile": "toy", "requestId": "request", "expires": 100}
             with self.assertRaisesRegex(door.Refusal, "envelope"):
                 poll.sync(db, config, lambda _: {"jobs": [job, {**job, "input": "not permitted"}]}, 1)
             self.assertEqual(db.execute("SELECT count(*) FROM jobs").fetchone()[0], 0)
@@ -118,7 +131,7 @@ class PollTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             dbfile = Path(root) / "state.sqlite"
             config = {"toy": {"agentId": "toy", "cwd": "/tmp/toy", "input": "fictional"}}
-            job = {"jobId": "a" * 32, "connectorId": "b" * 32, "profile": "toy", "expires": 100}
+            job = {"jobId": "a" * 32, "connectorId": "b" * 32, "profile": "toy", "requestId": "request", "expires": 100}
             with door.connect(dbfile) as db:
                 poll.sync(db, config, lambda _: {"jobs": [job]}, 1)
                 door.deny(db, job["jobId"], 1)
@@ -161,10 +174,60 @@ class PollTests(unittest.TestCase):
             self.assertEqual(reports, [])
             self.assertEqual(door.dispatch_tool(cloud, principal, {"toy": None}, "job_status",
                                                 {"jobId": job}, now)["status"], "expired")
-            # Commit the result of the owner operation timestamped before expiry.
+            # Commit the result of an already authorized, pre-expiry local operation.
             door.approve(local, config, job, digest,
-                         lambda *_: {"id": "local-only", "status": "completed"}, deadline - 1)
+                         lambda *_: {"id": "local-only", "status": "completed"}, deadline - 1,
+                         inbox_authorize=lambda data: poll.authorize(cloud, {"toy": None}, data, deadline - 1),
+                         clock=lambda: deadline - 1)
             self.assertEqual(poll.sync(local, config, remote, now), 0)
             self.assertEqual(reports, ["completed"])
             self.assertEqual(door.dispatch_tool(cloud, principal, {"toy": None}, "job_status",
                                                 {"jobId": job}, now)["status"], "completed")
+
+    def test_authorization_binds_identity_scope_and_consumes_once(self):
+        config = {"toy": None}
+        with door.connect(":memory:") as db:
+            connector = door.issue(db, "a", ["toy"], config)
+            pid = door.authenticate(db, "Bearer " + connector, 1)
+            jid = door.dispatch_tool(db, pid, config, "submit_job", {"profile":"toy","requestId":"r"}, 1)["jobId"]
+            body = {"operation":"authorize","jobId":jid,"profile":"toy","connectorId":pid,
+                    "requestId":"r","expires":1+door.TTL,"binding":"f"*64}
+            for delta in ({"connectorId":"a"*32},{"requestId":"oops"},{"expires":2+door.TTL}):
+                self.assertEqual(poll.authorize(db, config, {**body, **delta}, 2), {"authorized": False})
+            self.assertEqual(poll.authorize(db, config, body, 1+door.TTL), {"authorized": False})
+            self.assertEqual(poll.authorize(db, {}, body, 2), {"authorized": False})
+            self.assertEqual(poll.authorize(db, config, body, 2),
+                             {"authorized": True,"binding":"f"*64,"validUntil":2+door.INBOX_GRANT_TTL})
+            self.assertEqual(poll.authorize(db, config, body, 3), {"authorized": False})
+
+    def test_missing_unreachable_stale_and_mismatched_authority_never_dispatch(self):
+        cfg = {"toy":{"agentId":"toy","cwd":"/tmp/toy","input":"fictional no dispatch"}}
+        def unreachable(_):
+            raise door.Refusal("unreachable")
+        for authority in (
+                None, unreachable, lambda _: {"authorized": 0},
+                lambda a: {"authorized": True, "binding": a["binding"], "validUntil": 3},
+                lambda _: {"authorized": True, "binding": "0"*64, "validUntil": 6}):
+            with self.subTest(authority=authority), door.connect(":memory:") as db:
+                job = {"jobId":"a"*32,"connectorId":"b"*32,"profile":"toy","requestId":"r","expires":100}
+                poll.sync(db, cfg, lambda _: {"jobs":[job]}, 1)
+                _, (_, proof) = door.inspect_job(db, cfg, job["jobId"], 1)
+                with self.assertRaises(door.Refusal):
+                    door.approve(db, cfg, job["jobId"], proof, lambda *_: self.fail("dispatch attempted"), 1,
+                                 inbox_authorize=authority, clock=lambda: 3)
+                expected = "pending" if authority is None else "claimed"
+                self.assertEqual(db.execute("SELECT status FROM jobs").fetchone()[0], expected)
+                if authority is not None:
+                    with self.assertRaisesRegex(door.Refusal, "not_pending"):
+                        door.approve(db, cfg, job["jobId"], proof, lambda *_: self.fail("dispatch attempted"), 2,
+                                     inbox_authorize=lambda _: self.fail("authorization retried"))
+
+    def test_incomplete_import_cannot_fall_back_to_direct_approval(self):
+        cfg = {"toy":{"agentId":"toy","cwd":"/tmp/toy","input":"fictional"}}
+        with door.connect(":memory:") as db:
+            job = {"jobId":"a"*32,"connectorId":"b"*32,"profile":"toy","requestId":"r","expires":100}
+            poll.sync(db, cfg, lambda _: {"jobs":[job]}, 1)
+            _, (_, proof) = door.inspect_job(db, cfg, job["jobId"], 1)
+            db.execute("DELETE FROM poll_tracking")
+            with self.assertRaisesRegex(door.Refusal, "origin_unresolved"):
+                door.approve(db, cfg, job["jobId"], proof, lambda *_: self.fail("dispatch attempted"), 1)
