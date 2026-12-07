@@ -1,0 +1,362 @@
+"""Explicit loopback-only owner console for a disposable Relay doorway lab."""
+
+import argparse
+import contextlib
+import hmac
+from http.cookies import CookieError, SimpleCookie
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import sys
+import time
+
+from . import cloud_doorway as door
+from . import doorway_poll as poll
+
+API = "/api/console/v1"
+COOKIE = "relay_console"
+STATIC = {"/console/": ("index.html", "text/html"),
+          "/console/index.html": ("index.html", "text/html"),
+          "/console/console.js": ("console.js", "text/javascript"),
+          "/console/console.css": ("console.css", "text/css")}
+ASSETS = Path(__file__).with_name("console")
+TTL_MIN, TTL_MAX = 300, 3600
+SESSION_TTL = 900
+BOOT_TTL = 300
+MAX_LOGIN_ATTEMPTS = 10
+
+
+def named(x):
+    return isinstance(x, str) and bool(door.NAME.fullmatch(x))
+
+
+KINDS = ("message", "question", "proposal", "challenge", "request", "advice", "conclusion")
+KINDS_SQL = ",".join("?" for _ in KINDS)
+
+
+@contextlib.contextmanager
+def team_reader(path):
+    if path is None or path.name != "teams.sqlite3" or path.is_symlink() or not path.is_file():
+        raise door.Refusal("no existing team database")
+    for item, forbidden in ((path.parent, 0o077), (path, 0o022)):
+        if item.is_symlink() or item.stat().st_uid != os.getuid() or item.stat().st_mode & forbidden:
+            raise door.Refusal("team database must be protected by its private directory")
+    with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True,
+                                            timeout=1)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA query_only=ON")
+        yield db
+
+
+def team_metadata(path):
+    try:
+        with team_reader(path) as db:
+            teams = [{"id": row["id"], "name": "Team " + row["id"][:8], "status": row["phase"]}
+                     for row in db.execute("SELECT id,phase FROM runs ORDER BY updated DESC LIMIT 40")
+                     if named(row["id"]) and named(row["phase"])]
+            threads = [{"id": row["thread_id"], "teamId": row["run_id"],
+                        "status": "concluded" if row["concluded"] else "open"}
+                       for row in db.execute(f"""SELECT run_id,thread_id,
+                           MAX(CASE WHEN kind='conclusion' THEN 1 ELSE 0 END) AS concluded
+                           FROM events WHERE thread_id IS NOT NULL AND kind IN ({KINDS_SQL})
+                           GROUP BY run_id,thread_id ORDER BY MAX(seq) DESC LIMIT 100""", KINDS)
+                       if named(row["thread_id"]) and named(row["run_id"])]
+    except (door.Refusal, OSError, sqlite3.Error):
+        return False, False, [], []
+    return True, True, teams, threads
+
+
+def thread_messages(path, team, thread):
+    with team_reader(path) as db:
+        messages = [{"kind": row["kind"], "actor": row["actor"] if named(row["actor"]) else "unknown",
+                     "body": row["body"]} for row in db.execute(f"""SELECT kind,actor,substr(body,1,2000) AS body
+                      FROM events WHERE run_id=? AND thread_id=? AND kind IN ({KINDS_SQL})
+                      ORDER BY seq DESC LIMIT 40""", (team, thread, *KINDS))]
+    if not messages:
+        raise door.Refusal("thread not found")
+    return {"id": thread, "teamId": team, "messages": messages[::-1]}
+
+
+def issue_console_key(db, name, profiles, public_profiles, expiry):
+    key = door.issue(db, name, profiles, public_profiles)
+    pid = key.removeprefix("relay_").split(".", 1)[0]
+    db.execute("INSERT INTO key_expiry VALUES(?,?)", (pid, expiry))
+    return {"name": name, "key": key, "profiles": sorted(profiles), "expiresAt": expiry, "revision": door.fingerprint(pid)}
+
+
+class ConsoleState:
+    def __init__(self, inbox, local, team_db=None, show_text=False, keys_write=False, job_deny=False):
+        self.inbox, self.local, self.team_db = inbox, local, team_db
+        self.show_text = show_text
+        self.keys_write, self.job_deny = keys_write, job_deny
+        self.bootstrap = secrets.token_urlsafe(24)
+        self.bootstrap_until = time.monotonic() + BOOT_TTL
+        self.attempts = 0
+        self.session = None
+
+    def exchange(self, code):
+        self.attempts += 1
+        if (not isinstance(code, str) or self.attempts > MAX_LOGIN_ATTEMPTS or not self.bootstrap
+                or time.monotonic() >= self.bootstrap_until
+                or not hmac.compare_digest(code.encode(), self.bootstrap.encode())):
+            return None
+        self.bootstrap = None
+        self.session = (secrets.token_urlsafe(32), secrets.token_urlsafe(32), time.monotonic() + SESSION_TTL)
+        return self.session
+
+    @contextlib.contextmanager
+    def database(self, root, *, write=False):
+        door.private_state(root)
+        path = root / "doorway.sqlite3"
+        if not path.is_file():
+            raise door.Refusal("start the disposable lab first")
+        with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + ("?mode=rw" if write else "?mode=ro"),
+                                                 uri=True, timeout=3, isolation_level=None)) as db:
+            db.row_factory = sqlite3.Row
+            if not write:
+                db.execute("PRAGMA query_only=ON")
+            yield db
+
+    def summary(self):
+        now = int(time.time())
+        profiles = poll.advertised(self.inbox)
+        with self.database(self.inbox) as db:
+            keys = [{"name": row["name"], "profiles": json.loads(row["scopes"]), "expiresAt": row["expires"],
+                     "active": row["expires"] is None or row["expires"] > now,
+                     "revision": door.fingerprint(row["id"])}
+                    for row in db.execute("SELECT id,name,scopes,expires FROM keys LEFT JOIN key_expiry USING(id) WHERE active=1 AND name IS NOT NULL ORDER BY name LIMIT 100")]
+            inbox = self.jobs(db, now, "inbox")
+        with self.database(self.local) as db:
+            local = self.jobs(db, now, "local")
+        local_ids = {j["id"] for j in local}
+        jobs = local + [job for job in inbox if job["id"] not in local_ids]
+        board, conversations, teams, threads = team_metadata(self.team_db)
+        return {"capabilities": {"teamBoard": board, "conversations": conversations, "keys": True,
+                                 "doorway": True, "approval": False, "keysWrite": self.keys_write, "jobDeny": self.job_deny,
+                                 "conversationText": conversations and self.show_text}, "teams": teams,
+                "conversations": threads, "keys": keys, "jobs": jobs, "profiles": sorted(profiles)}
+
+    @staticmethod
+    def jobs(db, now, source):
+        return [{"id": row["id"], "profile": row["profile"], "status": door.status(row, now)["status"],
+                 "expiresAt": row["expires"], "source": source}
+                for row in db.execute("SELECT * FROM jobs ORDER BY created DESC,id LIMIT 100")]
+
+    def mutate(self, path, data):
+        if path == "/jobs/deny":
+            if set(data) != {"id"} or not named(data["id"]):
+                raise ValueError
+            with self.database(self.local, write=True) as db:
+                door.deny(db, data["id"], int(time.time()))
+            return {"ok": True}
+        needed = {"/keys": {"name", "profiles", "ttlSeconds"},
+                  "/keys/replace": {"name", "revision", "ttlSeconds"}, "/keys/revoke": {"name", "revision"}}[path]
+        if set(data) != needed or not named(data["name"]):
+            raise ValueError
+        name = data["name"]
+        with self.database(self.inbox, write=True) as db, door.transaction(db):
+            row = db.execute("SELECT id,scopes FROM keys WHERE name=? AND active=1", (name,)).fetchone()
+            if path in ("/keys/replace", "/keys/revoke"):
+                revision = data["revision"]
+                if (not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{64}", revision)):
+                    raise ValueError
+                if row is None or not hmac.compare_digest(door.fingerprint(row["id"]), revision):
+                    raise door.Refusal("connector revision changed")
+            if path == "/keys/revoke":
+                door.revoke(db, name)
+                return {"ok": True}
+            ttl = data["ttlSeconds"]
+            if type(ttl) is not int or not TTL_MIN <= ttl <= TTL_MAX:
+                raise ValueError
+            visible = poll.advertised(self.inbox)
+            if path == "/keys/replace":
+                if row is None:
+                    raise door.Refusal("unknown connector")
+                profiles = json.loads(row["scopes"])
+                door.revoke(db, name)
+            else:
+                profiles = data["profiles"]
+                if row is not None:
+                    raise door.Refusal("connector already exists")
+            if (not isinstance(profiles, list) or not profiles or len(profiles) > len(visible)
+                    or any(not named(p) or p not in visible for p in profiles) or len(set(profiles)) != len(profiles)):
+                raise ValueError
+            return issue_console_key(db, name, profiles, visible, int(time.time()) + ttl)
+
+
+class Console(door.Doorway):
+    def respond(self, code, body=None, *, raw=None, mime="application/json", cookie=None):
+        data = door.encode(body) if body is not None else (raw or b"")
+        self.send_response(code)
+        self.send_header("Content-Type", mime + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'")
+        if cookie is not None:
+            self.send_header("Set-Cookie", COOKIE + "=" + cookie + "; HttpOnly; SameSite=Strict; Path=/api/console/; Max-Age=" + str(SESSION_TTL if cookie else 0))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def same_origin(self, mutation=False):
+        origin = self.headers.get_all("Origin")
+        fetch = self.headers.get_all("Sec-Fetch-Site")
+        if self.headers.get_all("Host") != [self.server.authority]:
+            return False
+        return ((origin is None or origin == ["http://" + self.server.authority])
+                and (fetch is None or fetch in (["same-origin"], ["none"]))
+                and (not mutation or origin == ["http://" + self.server.authority]))
+
+    def session(self, mutation=False):
+        sessions = self.server.state.session
+        if not sessions or time.monotonic() >= sessions[2]:
+            return None
+        values = self.headers.get_all("Cookie") or []
+        try:
+            jar = SimpleCookie()
+            if len(values) != 1 or len(re.findall(r"(?:^|;)\s*" + COOKIE + r"\s*=", values[0])) != 1:
+                return None
+            jar.load(values[0])
+            if COOKIE not in jar or not hmac.compare_digest(jar[COOKIE].value.encode(), sessions[0].encode()):
+                return None
+        except (CookieError, UnicodeError):
+            return None
+        if mutation:
+            csrf = self.headers.get_all("X-Console-CSRF")
+            if not csrf or len(csrf) != 1 or not hmac.compare_digest(csrf[0].encode(), sessions[1].encode()):
+                return None
+        return sessions
+
+    def payload(self):
+        lengths = self.headers.get_all("Content-Length") or []
+        if (self.headers.get_all("Transfer-Encoding") is not None
+                or len(lengths) != 1 or not re.fullmatch(r"[1-9][0-9]{0,3}", lengths[0])
+                or self.headers.get_all("Content-Type") != ["application/json"]):
+            raise ValueError
+        n = int(lengths[0])
+        if n > door.MAX_BODY:
+            raise ValueError
+        raw = self.rfile.read(n)
+        if len(raw) != n:
+            raise ValueError
+        data = json.loads(raw, object_pairs_hook=door.only_items, parse_constant=door.reject_constant)
+        if not isinstance(data, dict):
+            raise ValueError
+        return data
+
+    def fail(self, status, code):
+        return self.respond(status, {"error": code})
+
+    def do_GET(self):
+        if not self.same_origin():
+            return self.fail(403, "origin_not_allowed")
+        if self.path in STATIC:
+            name, mime = STATIC[self.path]
+            try:
+                return self.respond(200, raw=(ASSETS / name).read_bytes(), mime=mime)
+            except OSError:
+                return self.fail(404, "asset_not_installed")
+        thread = re.fullmatch(API + r"/conversations/([A-Za-z0-9_-]{1,64})/([A-Za-z0-9_-]{1,64})", self.path)
+        if self.path not in (API + "/session", API + "/summary") and not thread:
+            return self.fail(404, "not_found")
+        session = self.session()
+        if not session:
+            return self.fail(401, "session_required")
+        if self.path == API + "/session":
+            return self.respond(200, {"csrf": session[1]})
+        if thread:
+            if not self.server.state.show_text:
+                return self.fail(403, "conversation_text_disabled")
+            try:
+                return self.respond(200, thread_messages(self.server.state.team_db, *thread.groups()))
+            except door.Refusal:
+                return self.fail(404, "not_found")
+            except (OSError, ValueError, sqlite3.Error):
+                return self.fail(503, "lab_unavailable")
+        try:
+            return self.respond(200, self.server.state.summary())
+        except (OSError, ValueError, sqlite3.Error, door.Refusal, RecursionError):
+            return self.fail(503, "lab_unavailable")
+
+    def do_POST(self):
+        if not self.same_origin(mutation=True):
+            return self.fail(403, "origin_not_allowed")
+        path = self.path.removeprefix(API)
+        if self.path == API + "/session":
+            try:
+                data = self.payload()
+                if set(data) != {"code"}:
+                    raise ValueError
+            except (ValueError, OSError, RecursionError):
+                return self.fail(400, "invalid_request")
+            session = self.server.state.exchange(data["code"])
+            return self.respond(200, {"csrf": session[1]}, cookie=session[0]) if session else self.fail(401, "invalid_or_expired_code")
+        if self.path not in [API + p for p in ("/keys", "/keys/replace", "/keys/revoke", "/jobs/deny")]:
+            return self.fail(404, "not_found")
+        if not self.session(mutation=True):
+            return self.fail(403, "session_or_csrf_required")
+        if (path == "/jobs/deny" and not self.server.state.job_deny
+                or path.startswith("/keys") and not self.server.state.keys_write):
+            return self.fail(403, "mutation_disabled")
+        try:
+            return self.respond(200, self.server.state.mutate(path, self.payload()))
+        except (ValueError, RecursionError):
+            return self.fail(400, "invalid_request")
+        except door.Refusal:
+            return self.fail(409, "operation_not_available")
+        except (OSError, sqlite3.Error):
+            return self.fail(503, "lab_unavailable")
+
+    def do_DELETE(self):
+        if self.path != API + "/session":
+            return self.fail(404, "not_found")
+        if not self.same_origin(mutation=True) or not self.session(mutation=True):
+            return self.fail(403, "session_or_csrf_required")
+        self.server.state.session = None
+        return self.respond(200, {"ok": True}, cookie="")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--inbox-state", type=Path, required=True)
+    parser.add_argument("--local-state", type=Path, required=True)
+    parser.add_argument("--port", type=int, default=43127)
+    parser.add_argument("--team-db", type=Path)
+    parser.add_argument("--show-conversation-text", action="store_true")
+    parser.add_argument("--allow-key-management", action="store_true")
+    parser.add_argument("--allow-job-denial", action="store_true")
+    args = parser.parse_args()
+    os.umask(0o077)
+    try:
+        if not sys.stdout.isatty():
+            raise door.Refusal("start the console manually in a private terminal")
+        for root in (args.inbox_state, args.local_state):
+            if not root.is_dir() or not (root / "doorway.sqlite3").is_file():
+                raise door.Refusal("use initialized disposable lab state directories")
+            door.private_state(root)
+        if args.inbox_state.samefile(args.local_state):
+            raise door.Refusal("inbox and local state must be separate")
+        if args.show_conversation_text and args.team_db is None:
+            raise door.Refusal("conversation text requires an explicitly selected team database")
+        if args.team_db:
+            with team_reader(args.team_db):
+                pass
+        with door.DoorwayServer(("127.0.0.1", args.port), Console) as server:
+            server.authority = f"127.0.0.1:{server.server_port}"
+            server.state = ConsoleState(args.inbox_state, args.local_state, args.team_db, args.show_conversation_text, args.allow_key_management, args.allow_job_denial)
+            print(f"http://{server.authority}/console/\nOne-time code: {server.state.bootstrap}", flush=True)
+            server.serve_forever()
+    except (OSError, ValueError, sqlite3.Error, door.Refusal) as exc:
+        parser.exit(1, str(exc) + "\n")
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

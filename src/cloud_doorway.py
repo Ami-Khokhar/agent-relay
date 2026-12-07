@@ -70,6 +70,7 @@ def connect(path):
           scopes TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1,
           window INTEGER NOT NULL DEFAULT 0, count INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS key_expiry (id TEXT PRIMARY KEY, expires INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS jobs (
           id TEXT PRIMARY KEY, principal TEXT NOT NULL, profile TEXT NOT NULL,
           request_id TEXT NOT NULL, config_hash TEXT NOT NULL, created INTEGER NOT NULL,
@@ -147,7 +148,7 @@ def authenticate(db, header, now):
     principal, secret = m.groups()
     digest = hashlib.sha256(secret.encode()).hexdigest()
     with transaction(db):
-        row = db.execute("SELECT * FROM keys WHERE id=? AND active=1", (principal,)).fetchone()
+        row = db.execute("SELECT keys.* FROM keys LEFT JOIN key_expiry USING(id) WHERE id=? AND active=1 AND (expires IS NULL OR expires>?)", (principal, now)).fetchone()
         if row is None or not hmac.compare_digest(digest, row["digest"]):
             raise Refusal("unauthorized")
         slot = now // 60
@@ -158,8 +159,9 @@ def authenticate(db, header, now):
     return principal
 
 
-def scoped(db, principal, profiles):
-    row = db.execute("SELECT scopes FROM keys WHERE id=? AND active=1", (principal,)).fetchone()
+def scoped(db, principal, profiles, now=None):
+    now = int(time.time()) if now is None else now
+    row = db.execute("SELECT scopes FROM keys LEFT JOIN key_expiry USING(id) WHERE id=? AND active=1 AND (expires IS NULL OR expires>?)", (principal, now)).fetchone()
     if row is None:
         raise Refusal("unauthorized")
     return set(json.loads(row["scopes"])) & profiles.keys()
@@ -178,7 +180,7 @@ def dispatch_tool(db, principal, profiles, name, args, now):
     if not isinstance(args, dict):
         raise Refusal("invalid_arguments")
     with transaction(db):
-        pool = scoped(db, principal, profiles)
+        pool = scoped(db, principal, profiles, now)
         if name == "list_profiles" and not args:
             return {"profiles": sorted(pool)}
         if name == "submit_job" and set(args) == {"profile", "requestId"}:
@@ -203,9 +205,11 @@ def dispatch_tool(db, principal, profiles, name, args, now):
                 """, (principal, now)).fetchone()[0]
             if count >= MAX_PENDING:
                 raise Refusal("job_limit")
+            expiry = db.execute("SELECT expires FROM key_expiry WHERE id=?", (principal,)).fetchone()
+            deadline = min(now + TTL, expiry["expires"]) if expiry else now + TTL
             job = secrets.token_hex(16)
             db.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,'pending',NULL)",
-                       (job, principal, profile, rid, digest, now, now + TTL))
+                       (job, principal, profile, rid, digest, now, deadline))
             return {"jobId": job, "status": "pending"}
         if name == "job_status" and set(args) == {"jobId"} and isinstance(args["jobId"], str):
             row = db.execute("SELECT * FROM jobs WHERE id=? AND principal=?", (args["jobId"], principal)).fetchone()
@@ -231,7 +235,7 @@ def inspect_job(db, profiles, job, now):
         raise Refusal("unknown_job")
     if row["status"] != "pending" or row["expires"] <= now:
         raise Refusal("job_not_pending")
-    if row["profile"] not in scoped(db, row["principal"], profiles):
+    if row["profile"] not in scoped(db, row["principal"], profiles, now):
         raise Refusal("profile_not_allowed")
     profile = profiles[row["profile"]]
     if fingerprint(profile) != row["config_hash"]:

@@ -59,12 +59,12 @@ def pull(db, profiles, now):
     return {"jobs": [{"jobId": row["id"], "profile": row["profile"],
                        "connectorId": row["principal"], "expires": row["expires"]}
                       for row in db.execute("""
-                        SELECT j.* FROM jobs j JOIN keys k ON j.principal=k.id
-                        WHERE j.status='pending' AND j.expires>? AND k.active=1
+                        SELECT j.* FROM jobs j JOIN keys k ON j.principal=k.id LEFT JOIN key_expiry e ON k.id=e.id
+                        WHERE j.status='pending' AND j.expires>? AND k.active=1 AND (e.expires IS NULL OR e.expires>?)
                         ORDER BY j.created,j.id LIMIT ?
-                      """, (now, BATCH))
+                      """, (now, now, BATCH))
                       if row["profile"] in profiles and
-                      row["profile"] in door.scoped(db, row["principal"], profiles)]}
+                      row["profile"] in door.scoped(db, row["principal"], profiles, now)]}
 
 
 def record(db, job, state):
