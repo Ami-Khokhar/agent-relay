@@ -16,7 +16,10 @@ Relay token (mode 0600); do not start this Relay with either
 synthetic read-only agent without providers, tool credentials, or network
 requirements. Its registry entry must explicitly have `"inheritEnv": []`
 and `"env": {}`, a fixed local command and arguments, and only the toy path
-in `allowedRoots`. Boolean `inheritEnv: false` is not a valid Relay
+in `allowedRoots`. It must also configure a valid `readOnly` object, for
+example `"readOnly": {"args": ["--read-only"]}` when the chosen **toy**
+command interprets that flag as an enforced no-write mode. Do not use this
+example unchanged with a command that does not enforce the flag. Boolean `inheritEnv: false` is not a valid Relay
 configuration. The registry and fixed command are trusted owner inputs; do
 not reuse a registry containing providers or personal harnesses.
 
@@ -89,6 +92,11 @@ the saved profile or revoking the key invalidates a pending approval.
 `approve` claims the record durably **before** the one Relay submission.
 It forces `readOnly: true`. `refresh` is an explicit local update of the
 public status. Out-of-order polls cannot undo a terminal status such as `timed_out`.
+An explicit pre-enqueue refusal from the configured local owner API is terminal:
+the connector reads only `refused`, while the local operator sees the known
+diagnostic code. Correct the toy setup and submit a new request ID if needed;
+the refused approval can never be replayed.
+
 An ambiguous dispatch, including a crash after claiming, is
 never replayed: reconcile against local Relay first, then use
 `resolve-unknown JOB` to record an unresolved outcome. The owner CLI refuses
