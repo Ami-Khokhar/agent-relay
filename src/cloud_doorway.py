@@ -360,6 +360,10 @@ class Doorway(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
+    def profiles(self):
+        private_state(self.server.root)
+        return profiles_at(self.server.root)
+
     def do_GET(self):
         self.respond(405 if self.path == "/mcp" else 404)
 
@@ -427,9 +431,7 @@ class Doorway(BaseHTTPRequestHandler):
                 name, args = params.get("name"), params.get("arguments", {})
                 if not isinstance(name, str) or not isinstance(args, dict):
                     return self.respond(400)
-                root = self.server.root
-                private_state(root)
-                value = dispatch_tool(self.server.db, principal, profiles_at(root),
+                value = dispatch_tool(self.server.db, principal, self.profiles(),
                                       name, args, int(time.time()))
                 result["result"] = {"content": [{"type": "text", "text": encode(value).decode()}]}
             else:
