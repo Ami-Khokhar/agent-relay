@@ -971,7 +971,7 @@ def create_http_handler(base_url=None, timeout=None, artifacts_url=None):
     timeout = timeout if timeout is not None else REQUEST_TIMEOUT_MS / 1000.0
     artifacts_url = artifacts_url if artifacts_url is not None else ARTIFACT_URL
 
-    def handle(rpc):
+    def handle(rpc, *, include_notices=True):
         method = rpc.get("method")
         if method == "initialize":
             instructions = (
@@ -990,17 +990,18 @@ def create_http_handler(base_url=None, timeout=None, artifacts_url=None):
                 "resume the harness session. Omit it to start a new session. If no listed "
                 "agent fits, tell the user and ask before you run a CLI directly."
             )
-            notice = release_discovery.cached_notice()
+            notice = release_discovery.cached_notice() if include_notices else None
             if notice:
                 instructions += (" Cached release notice: agent-relay version "
                                  f"{notice['version']} is available at {notice['url']}. "
                                  "Mention it once at a convenient checkpoint, not during active work; "
                                  "call check_updates only when the user asks for current release notes.")
-            instructions += _stale_notice()
+            if include_notices:
+                instructions += _stale_notice()
             return {
                 "protocolVersion": "2025-06-18",
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "agent-relay", "version": "0.3.0"},
+                "serverInfo": {"name": "agent-relay", "version": "0.3.1"},
                 "instructions": instructions,
             }
         if method == "tools/list":
@@ -1494,7 +1495,9 @@ def serve(input_stream=None, output_stream=None, handler=None):
         if os.environ.get("AGENT_RELAY_MCP_SKILLS") == "1":
             from mcp_skills import is_modern, wrap
 
-            handler = wrap(handler, Path(SOURCE_DIR).parent, RpcError)
+            # Share the legacy identity without consuming its one-time release notice.
+            identity = handler({"method": "initialize"}, include_notices=False)["serverInfo"]
+            handler = wrap(handler, Path(SOURCE_DIR).parent, RpcError, identity)
             modern_request = is_modern
     write_lock = threading.Lock()
     pending_lock = threading.Lock()

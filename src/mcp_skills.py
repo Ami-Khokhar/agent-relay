@@ -79,14 +79,12 @@ def is_modern(rpc):
         isinstance(meta, dict) and PREFIX + "protocolVersion" in meta)
 
 
-def wrap(handler, checkout, rpc_error):
+def wrap(handler, checkout, rpc_error, server_info):
     """Add modern wire shapes only to the opt-in stdio process."""
     try:
         catalog = Catalog(checkout)
     except (OSError, ValueError):
         catalog = None
-
-    info = {"name": "agent-relay", "version": "0.3.0"}
 
     def handle(rpc):
         method = rpc["method"]
@@ -142,6 +140,6 @@ def wrap(handler, checkout, rpc_error):
                          **CACHE}
         else:
             raise rpc_error(-32601, "Method not found")
-        return {**value, "resultType": "complete", "_meta": {PREFIX + "serverInfo": info}}
+        return {**value, "resultType": "complete", "_meta": {PREFIX + "serverInfo": dict(server_info)}}
 
     return handle

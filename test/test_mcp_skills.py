@@ -76,6 +76,14 @@ class SkillsStdioTests(unittest.TestCase):
         modern = wire(request(1, "tools/list"))
         self.assertEqual(modern[1]["result"]["tools"], before[2]["result"]["tools"])
 
+    def test_legacy_initialize_and_modern_discover_advertise_the_same_server(self):
+        legacy, modern = request(1, "initialize", modern=False), request(2, "server/discover")
+        output = wire(legacy, modern)
+        legacy_info = output[1]["result"]["serverInfo"]
+        modern_info = output[2]["result"]["_meta"][PREFIX + "serverInfo"]
+        self.assertEqual(modern_info, legacy_info)
+        self.assertEqual(legacy_info, wire(legacy, enabled=False)[1]["result"]["serverInfo"])
+
     def test_refuses_unknown_or_unpublished_uri_and_incomplete_modern_requests(self):
         uris = ("file:///etc/passwd", URI_ROOT + "scripts/setup.sh", URI_ROOT + "../SKILL.md",
                 URI_ROOT + "%2e%2e/SKILL.md", URI_ROOT + "SKILL.md?other", URI_ROOT + "SKILL.md#section")
