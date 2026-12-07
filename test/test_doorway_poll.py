@@ -86,6 +86,24 @@ class PollTests(unittest.TestCase):
                     server.shutdown()
                     thread.join(3)
 
+    def test_removed_profiles_do_not_fill_the_pull_batch(self):
+        with door.connect(":memory:") as db:
+            profiles = {"old": None, "current": None}
+            for i in range(8):
+                secret = door.issue(db, f"older-{i}", ["old"], profiles)
+                principal = door.authenticate(db, "Bearer " + secret, 100)
+                for j in range(3):
+                    door.dispatch_tool(db, principal, profiles, "submit_job",
+                                       {"profile": "old", "requestId": f"job-{j}"}, 100)
+            secret = door.issue(db, "current-key", ["current"], profiles)
+            principal = door.authenticate(db, "Bearer " + secret, 101)
+            current = door.dispatch_tool(db, principal, profiles, "submit_job",
+                                         {"profile": "current", "requestId": "new"}, 101)
+            self.assertEqual(
+                [job["jobId"] for job in poll.pull(db, {"current": None}, 102)["jobs"]],
+                [current["jobId"]],
+            )
+
     def test_remote_payload_rollback_and_private_profiles(self):
         with door.connect(":memory:") as db:
             config = {"toy": {"agentId": "toy", "cwd": "/tmp/toy", "input": "fictional"}}

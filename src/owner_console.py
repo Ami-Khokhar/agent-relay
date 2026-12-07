@@ -127,7 +127,9 @@ class ConsoleState:
             keys = [{"name": row["name"], "profiles": json.loads(row["scopes"]), "expiresAt": row["expires"],
                      "active": row["expires"] is None or row["expires"] > now,
                      "revision": door.fingerprint(row["id"])}
-                    for row in db.execute("SELECT id,name,scopes,expires FROM keys LEFT JOIN key_expiry USING(id) WHERE active=1 AND name IS NOT NULL ORDER BY name LIMIT 100")]
+                    for row in db.execute("""SELECT id,name,scopes,expires FROM keys LEFT JOIN key_expiry USING(id)
+                      WHERE active=1 AND name IS NOT NULL
+                      ORDER BY (expires IS NULL OR expires>?) DESC,name LIMIT 100""", (now,))]
             inbox = self.jobs(db, now, "inbox")
         with self.database(self.local) as db:
             local = self.jobs(db, now, "local")
@@ -143,7 +145,9 @@ class ConsoleState:
     def jobs(db, now, source):
         return [{"id": row["id"], "profile": row["profile"], "status": door.status(row, now)["status"],
                  "expiresAt": row["expires"], "source": source}
-                for row in db.execute("SELECT * FROM jobs ORDER BY created DESC,id LIMIT 100")]
+                for row in db.execute("""SELECT id,profile,status,expires FROM jobs
+                    ORDER BY (status='pending' AND expires>?) DESC,created DESC,id LIMIT 100""",
+                    (now,))]
 
     def mutate(self, path, data):
         if path == "/jobs/deny":
