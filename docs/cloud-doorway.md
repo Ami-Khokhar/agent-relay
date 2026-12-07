@@ -148,7 +148,11 @@ proxies. Do not tunnel it, attach a company repo, or reuse either role's key.
    the runner side. Pulling only imports a pending request. To run it,
    inspect its job ID with the existing `python3 -m src.cloud_doorway
    --state /tmp/example-local inspect JOB`, check the exact read-only local
-   payload, then explicitly approve it as local owner (or use `deny`).
+   payload, then explicitly approve it as local owner (or use `deny`):
+   `python3 -m src.cloud_doorway --state /tmp/example-local --relay-port 43124
+   --inbox-port 43126 approve JOB DIGEST_FROM_INSPECT`. Use the same inbox
+   port and private runner key as `sync-once`. Direct jobs from the earlier
+   local doorway still do not require an inbox.
    Once known, update job status with the local `refresh` command and run
    `sync-once` again to send only `jobId` and fixed status. The connector
    cannot see the local task ID, checkout, work input, output, or approvals.
@@ -162,15 +166,30 @@ while the owner or runner is offline does not dispatch anything; the inbox
 holds an unexpired pending request. Duplicate pulls and lost status ACKs
 retry only import/report, never Relay dispatch. The bounded toy runner has
 no timers, autostart, network ingress, telemetry, or vendor/account setup.
-There is no cloud cancellation in this pilot: revoking the connector
-prevents new pulls of its jobs, but cannot retroactively invalidate an
-already imported local approval; the local operator must deny the local
-job or let it expire. The runner never writes or sends projected expiry as an outcome. Status is eventually consistent. An inbox's
+An imported job cannot dispatch on yesterday's pull alone. The owner
+first reserves the exact local approval, then requests fresh authority
+from the configured loopback inbox. The inbox atomically authorizes
+at most once for the same job, original connector and request ID,
+allowed profile, and expiry. An approval committed after a revocation,
+rotation, or expiration is refused, even if the job was already pulled.
+The actual local approval digest, configuration, checkout and work input
+never leave the local process; the inbox echoes a one-time randomized
+binding. The CLI checks that grant again before starting Relay. The grant
+is usable for at most five seconds and never outlives the job.
+
+A recognized, explicit inbox refusal is terminal `refused` and means that
+no Relay task was submitted. Timeout, malformed or mismatched response,
+or lost authorization acknowledgement means no dispatch was attempted in
+that execution, but the one-time claim is retained and never retried.
+Resolve it locally rather than reusing a job. This is not cancellation:
+revocations after inbox authorization commits cannot retract that short
+grant or stop running work. Upgrade both sides together and use fresh
+disposable state rather than approving jobs imported by the older lab. The runner never writes or sends projected expiry as an outcome. Status is eventually consistent. An inbox's
 `expired` display while it has not received a local status is not proof
 that no already-approved local work ran.
 
 Beyond loopback, require authenticated TLS endpoint pinning/runner pairing,
-per-tenant credentials, revocation enforcement at local approval, runner
+per-tenant credentials, hosted authorization review, runner
 fencing across replacements, signed or
 otherwise authenticated inbox/job identity across restarts, orphaned
 status and retention policy, independent isolation/egress review, and a
