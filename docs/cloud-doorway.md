@@ -120,3 +120,58 @@ no production or proprietary work until filesystem reads and outbound access
 are independently confined and verified. A client with access to the underlying
 machine is outside the connector threat model. Slower unauthenticated
 connections and vendor/proxy deployment must be evaluated before public use.
+
+## Outbound runner simulation
+
+This is an opt-in, **two-state-directory loopback simulation**, not a hosted
+inbox or a supported Claude Duet connector. `src.doorway_poll` binds only to
+`127.0.0.1` and speaks only numeric IPv4 loopback without redirects or
+proxies. Do not tunnel it, attach a company repo, or reuse either role's key.
+
+1. Under `umask 077`, create two separate owner-only state directories
+   (e.g. `/tmp/example-inbox` and `/tmp/example-local`). In the first, write
+   `inbox-profiles.json` containing a JSON array such as `["toy"]`. This is
+   the inbox's entire profile configuration; do not copy any local profile
+   definitions to it. In the second directory, write the existing doorway
+   `profiles.json` mapping the exact `toy` alias to the isolated
+   credential-free read-only toy worker documented above.
+2. Run `python3 -m src.doorway_poll --state /tmp/example-inbox init-runner-key`.
+   Copy only its owner-only `runner.key` file **locally** to
+   `/tmp/example-local/runner.key`, preserving mode 0600. This key permits
+   pull/status-report operations for this single simulated inbox. Obtain a
+   different, profile-scoped MCP key via
+   `python3 -m src.doorway_poll --state /tmp/example-inbox key-add demo toy`.
+3. Start `python3 -m src.doorway_poll --state /tmp/example-inbox serve-inbox`.
+   Send a `submit_job` MCP tool call to `http://127.0.0.1:43126/mcp` with the
+   MCP key, only the profile alias, and an idempotency request ID.
+4. Run `python3 -m src.doorway_poll --state /tmp/example-local sync-once` on
+   the runner side. Pulling only imports a pending request. To run it,
+   inspect its job ID with the existing `python3 -m src.cloud_doorway
+   --state /tmp/example-local inspect JOB`, check the exact read-only local
+   payload, then explicitly approve it as local owner (or use `deny`).
+   Once known, update job status with the local `refresh` command and run
+   `sync-once` again to send only `jobId` and fixed status. The connector
+   cannot see the local task ID, checkout, work input, output, or approvals.
+
+Use exactly one runner and its original local state directory per inbox.
+Do not share a runner key between runners, clone runner state, or start
+parallel runners against the same inbox: this pilot has no pairing or
+fencing across identities. The connector and runner routes reject each
+other's credentials. Pulling
+while the owner or runner is offline does not dispatch anything; the inbox
+holds an unexpired pending request. Duplicate pulls and lost status ACKs
+retry only import/report, never Relay dispatch. The bounded toy runner has
+no timers, autostart, network ingress, telemetry, or vendor/account setup.
+There is no cloud cancellation in this pilot: revoking the connector
+prevents new pulls of its jobs, but cannot retroactively invalidate an
+already imported local approval; the local operator must deny the local
+job or let it expire. The runner never writes or sends projected expiry as an outcome. Status is eventually consistent. An inbox's
+`expired` display while it has not received a local status is not proof
+that no already-approved local work ran.
+
+Beyond loopback, require authenticated TLS endpoint pinning/runner pairing,
+per-tenant credentials, revocation enforcement at local approval, runner
+fencing across replacements, signed or
+otherwise authenticated inbox/job identity across restarts, orphaned
+status and retention policy, independent isolation/egress review, and a
+real authorized vendor connector check. Never expose the owner API.
