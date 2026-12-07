@@ -15,10 +15,11 @@ import re
 import secrets
 import sqlite3
 import time
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib import request
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 MAX_BODY = 8192
 MAX_PENDING = 3
@@ -34,6 +35,22 @@ STATES = {"queued", "running"} | TERMINAL
 
 class Refusal(Exception):
     pass
+
+# Exact, pre-enqueue responses from the local owner API. Do not infer refusal
+# merely from HTTP class; a changed endpoint or an interrupted reply is unknown.
+ADMISSION_REFUSALS = {
+    (400, "cwd_not_allowed"), (400, "cwd_required"), (400, "input_required"),
+    (400, "invalid_cwd"), (400, "invalid_input"), (400, "read_only_unsupported"),
+    (401, "unauthorized"), (404, "unknown_agent"),
+    (413, "command_input_too_large"),
+}
+
+
+class RelayAdmissionRefusal(Refusal):
+    def __init__(self, code):
+        self.code = code
+        super().__init__(f"local Relay refused the job ({code}); no task was submitted")
+
 
 
 def encode(data):
@@ -230,7 +247,12 @@ def approve(db, profiles, job, digest, relay, now):
         db.execute("UPDATE jobs SET status='claimed' WHERE id=?", (job,))
     # Deliberately no retry after this point. If an owner process or network call
     # dies after claiming, it may have reached Relay; never replay on restart.
-    result = relay("POST", "/v1/tasks", effective)
+    try:
+        result = relay("POST", "/v1/tasks", effective)
+    except RelayAdmissionRefusal:
+        # Do not preserve the diagnostic in public status or retry the job.
+        db.execute("UPDATE jobs SET status='refused' WHERE id=? AND status='claimed'", (row["id"],))
+        raise
     relay_id = result.get("taskId") or result.get("id")
     if not isinstance(relay_id, str) or not NAME.fullmatch(relay_id):
         raise Refusal("unknown_dispatch_result; claim retained")
@@ -435,6 +457,37 @@ class NoRedirect(request.HTTPRedirectHandler):
         return None
 
 
+def admission_refusal(response):
+    """Return only a recognized refusal code from a complete, bounded local response."""
+    if response.code not in {status for status, _ in ADMISSION_REFUSALS}:
+        return None
+    if response.headers.get_all("Transfer-Encoding") is not None:
+        return None
+    lengths = response.headers.get_all("Content-Length") or []
+    if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,4}", lengths[0]):
+        return None
+    types = response.headers.get_all("Content-Type") or []
+    if len(types) != 1 or response.headers.get_content_type() != "application/json":
+        return None
+    length = int(lengths[0])
+    if not 0 < length <= MAX_BODY:
+        return None
+    try:
+        body = response.read(length + 1)
+        if len(body) != length:
+            return None
+        reply = json.loads(body, object_pairs_hook=only_items, parse_constant=reject_constant)
+    except (ValueError, RecursionError, OSError, HTTPException):
+        return None
+    if (not isinstance(reply, dict) or set(reply) - {"error", "message"}
+            or not isinstance(reply.get("message", ""), str)):
+        return None
+    error = reply.get("error")
+    if isinstance(error, str) and (response.code, error) in ADMISSION_REFUSALS:
+        return error
+    return None
+
+
 def local_relay(port):
     key = os.environ.get("AGENT_RELAY_TOKEN")
     if not key:
@@ -450,7 +503,13 @@ def local_relay(port):
             if not isinstance(result, dict):
                 raise ValueError
             return result
-        except (URLError, TimeoutError, OSError, ValueError) as exc:
+        except HTTPError as exc:
+            with exc:
+                code = admission_refusal(exc) if (method, path) == ("POST", "/v1/tasks") else None
+            if code is not None:
+                raise RelayAdmissionRefusal(code) from None
+            raise Refusal("Relay call did not return a usable result; do not replay a claimed job") from exc
+        except (URLError, OSError, ValueError, RecursionError, HTTPException) as exc:
             raise Refusal("Relay call did not return a usable result; do not replay a claimed job") from exc
     return call
 

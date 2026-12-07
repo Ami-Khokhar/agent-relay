@@ -1,10 +1,14 @@
 import json
+import os
 import threading
 import tempfile
 from pathlib import Path
 import unittest
 from unittest import mock
 from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+from relay_helpers import PYTHON, TOKEN, Relay
 
 from src import cloud_doorway as doorway
 
@@ -139,6 +143,81 @@ class DoorwayTests(unittest.TestCase):
         doorway.refresh_status(self.db, job, lambda *_: {"status": "running"})
         doorway.refresh_status(self.db, job, lambda *_: {"status": "queued"})
         self.assertEqual(self.submit()["status"], "running")
+
+    def test_exact_real_relay_refusal_is_terminal_and_releases_quota(self):
+        # Negative toy fixture: a fixed command with no readOnly profile may not run.
+        real = Relay({"id": "reader", "command": PYTHON, "args": ["-c", "print('never run')"]})
+        self.addCleanup(real.close)
+        with mock.patch.dict(os.environ, {"AGENT_RELAY_TOKEN": TOKEN}):
+            submit_to_relay = doorway.local_relay(real.port)
+        for i in range(doorway.MAX_PENDING + 1):
+            rid = "refusal-" + str(i)
+            job = self.submit(rid)["jobId"]
+            _, (_, proof) = doorway.inspect_job(self.db, PROFILES, job, NOW)
+            with self.assertRaisesRegex(doorway.RelayAdmissionRefusal, "read_only_unsupported"):
+                doorway.approve(self.db, PROFILES, job, proof, submit_to_relay, NOW)
+            self.assertEqual(self.submit(rid), {"jobId": job, "status": "refused"})
+            with self.assertRaisesRegex(doorway.Refusal, "job_not_pending"):
+                doorway.approve(self.db, PROFILES, job, proof, submit_to_relay, NOW)
+            with self.assertRaisesRegex(doorway.Refusal, "not an unresolved claim"):
+                doorway.resolve_unknown(self.db, job)
+        status, payload = real.request("GET", "/v1/tasks")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["tasks"], [])
+
+    def test_unrecognized_or_incomplete_loopback_responses_retain_claims(self):
+        exact = b'{"error": "read_only_unsupported"}'
+        for http_status, body, declared_size, content_type in [
+            (500, exact, len(exact), "application/json"),
+            (302, exact, len(exact), "application/json"),
+            (409, b'{"error":"idempotency_conflict"}', len(b'{"error":"idempotency_conflict"}'), "application/json"),
+            (400, b'{"error":"unknown"}', len(b'{"error":"unknown"}'), "application/json"),
+            (400, exact, len(exact) + 5, "application/json"),
+            (400, exact, len(exact), "text/plain"),
+            (400, b'{"error":', 9, "application/json"),
+            (400, b'{"error":"read_only_unsupported","error":"read_only_unsupported"}', len(b'{"error":"read_only_unsupported","error":"read_only_unsupported"}'), "application/json"),
+            (0, b'', 0, "")
+        ]:
+            with self.subTest(status=http_status, size=declared_size, mime=content_type):
+                class Fixture(BaseHTTPRequestHandler):
+                    def do_POST(self):
+                        if http_status == 0:
+                            self.close_connection = True
+                            return
+                        self.send_response(http_status)
+                        self.send_header("Content-Type", content_type)
+                        self.send_header("Content-Length", str(declared_size))
+                        if http_status == 302:
+                            self.send_header("Location", "/should-not-follow")
+                        self.end_headers()
+                        self.wfile.write(body)
+
+                    def log_message(self, *_):
+                        return
+
+                with HTTPServer(("127.0.0.1", 0), Fixture) as local:
+                    thread = threading.Thread(target=local.handle_request, daemon=True)
+                    local.timeout = 2
+                    thread.start()
+                    try:
+                        with mock.patch.dict(os.environ, {"AGENT_RELAY_TOKEN": "toy-key"}):
+                            submit_to_relay = doorway.local_relay(local.server_port)
+                        self._assert_unknown_reply(submit_to_relay)
+                    finally:
+                        thread.join(3)
+
+    def _assert_unknown_reply(self, submit_to_relay):
+        with doorway.contextlib.closing(doorway.connect(":memory:")) as db:
+            key = doorway.issue(db, "fixture", ["toy"], PROFILES)
+            pid = doorway.authenticate(db, "Bearer " + key, NOW)
+            request = {"profile": "toy", "requestId": "potentially-started"}
+            job = doorway.dispatch_tool(db, pid, PROFILES, "submit_job", request, NOW)["jobId"]
+            _, (_, proof) = doorway.inspect_job(db, PROFILES, job, NOW)
+            with self.assertRaisesRegex(doorway.Refusal, "do not replay") as result:
+                doorway.approve(db, PROFILES, job, proof, submit_to_relay, NOW)
+            self.assertNotIsInstance(result.exception, doorway.RelayAdmissionRefusal)
+            self.assertEqual(doorway.dispatch_tool(db, pid, PROFILES, "submit_job", request, NOW),
+                             {"jobId": job, "status": "claimed"})
 
     def test_rate_budget_is_per_key(self):
         for _ in range(doorway.MAX_CALLS - 1):
