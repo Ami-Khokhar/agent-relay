@@ -13,6 +13,10 @@ their existing client; worker discussions are available in the board's side pane
 moves through the local system and separates current behavior from proposals.
 Download the HTML file and open it in a browser for the interactive version.
 
+[Console design prototype](docs/prototypes/agent-relay-console/README.md) is a
+standalone, offline preview of the Team Board, Conversations, API Keys, and
+Cloud Doorway. It is separate from the shipped read-only `/board/`.
+
 ## Run
 
 Python 3.9 or newer is required. There are no package dependencies.
