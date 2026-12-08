@@ -9,6 +9,10 @@ queue, then single-use owner approval and configured local Relay worker](cloud-d
 
 ## Try with a toy checkout
 
+The doorway, runner and owner console require a POSIX host with file ownership
+and advisory locks (such as macOS or Linux); native Windows is not supported.
+This platform requirement is not a worker sandbox or a claim of isolation.
+
 Run a **separate toy Relay instance**, not the personal Relay that has real
 agent credentials. Use an isolated home and an owner-generated, file-backed
 Relay token (mode 0600); do not start this Relay with either
@@ -145,7 +149,13 @@ proxies. Do not tunnel it, attach a company repo, or reuse either role's key.
    Send a `submit_job` MCP tool call to `http://127.0.0.1:43126/mcp` with the
    MCP key, only the profile alias, and an idempotency request ID.
 4. Run `python3 -m src.doorway_poll --state /tmp/example-local sync-once` on
-   the runner side. Pulling only imports a pending request. To run it,
+   the runner side. The authenticated pull sends only configured profile alias
+   names, never their definitions; use nonsensitive names even for aliases the
+   inbox does not advertise. The inbox only batches requests for aliases
+   configured on both sides; stale requests for removed local aliases remain
+   pending until expiry, without occupying the runner's pull batch. An empty
+   local profile map imports no new jobs. Pulling only imports a pending
+   request. To run it,
    inspect its job ID with the existing `python3 -m src.cloud_doorway
    --state /tmp/example-local inspect JOB`, check the exact read-only local
    payload, then explicitly approve it as local owner (or use `deny`):

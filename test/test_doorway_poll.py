@@ -23,7 +23,7 @@ class PollTests(unittest.TestCase):
                          "readOnly": {"args": ["--toy-read-only"]}})
             self.addCleanup(toy.close)
             key = "runner_" + "x" * 43
-            for fname, content in (("runner.key", key), ("inbox-profiles.json", '["toy"]')):
+            for fname, content in (("runner.key", key), ("inbox-profiles.json", '["toy","retired-locally"]')):
                 path = root / fname
                 path.write_text(content)
                 path.chmod(0o600)
@@ -33,6 +33,13 @@ class PollTests(unittest.TestCase):
                 def serve():
                     with door.connect(root / "inbox.sqlite3") as db:
                         server.db = db
+                        stale_profiles = {"retired-locally": None}
+                        created = int(time.time()) - 1
+                        for i in range(poll.BATCH):
+                            stale_key = door.issue(db, f"stale-{i}", list(stale_profiles), stale_profiles)
+                            principal = door.authenticate(db, "Bearer " + stale_key, created)
+                            door.dispatch_tool(db, principal, stale_profiles, "submit_job",
+                                               {"profile": "retired-locally", "requestId": "retired"}, created)
                         keys.append(door.issue(db, "connector-a", ["toy"], {"toy": None}))
                         keys.append(door.issue(db, "connector-b", ["toy"], {"toy": None}))
                         ready.set()
@@ -56,10 +63,17 @@ class PollTests(unittest.TestCase):
                             self.assertNotIn(sensitive, str(payload) + str(response))
                         return response
                     with self.assertRaisesRegex(door.Refusal, "unavailable"):
-                        poll.call_inbox(server.server_port, keys[0], {"operation": "pull"})
+                        poll.call_inbox(server.server_port, keys[0], {"operation": "pull", "profiles": ["toy"]})
                     with self.assertRaises(error.HTTPError) as refusal:
                         call_rpc(key, "list_profiles", {})
                     self.assertEqual(refusal.exception.code, 401)
+                    self.assertEqual(send({"operation": "pull", "profiles": []}), {"jobs": []})
+                    with self.assertRaises(door.Refusal):
+                        send({"operation": "pull"})  # An older runner cannot accidentally bypass the filter.
+                    for invalid in (None, "toy", ["toy", "toy"], ["toy", 1], ["x" * 65],
+                                    [f"profile-{i}" for i in range(door.MAX_LOCAL_PROFILES + 1)]):
+                        with self.subTest(invalid=invalid), self.assertRaises(door.Refusal):
+                            send({"operation": "pull", "profiles": invalid})
                     job = json.loads(call_rpc(keys[0], "submit_job", {"profile": "toy", "requestId": "fixture"}))
                     jid = job["jobId"]
                     self.assertEqual(job["status"], "pending")
