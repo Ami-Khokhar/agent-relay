@@ -28,6 +28,8 @@ Execution records survive a Relay restart in local SQLite. Each attempt records 
 
 A spawned team task with a communicable participant receives `AGENT_RELAY_MCP_CONFIG`, a private `0600` client config under Relay state with the participant token, relay URL, team id, and participant id. It never contains the owner token, is keyed by task, and is removed when the task is terminal and its worker exits. A `communication: none` participant gets neither a team token nor a config and no MCP or relay channel. HTTP adapters accept a task document but no per-task MCP credential, so their only declared team communication mode is `none`. `push` describes a spawned harness capability, not a Relay guarantee of live notifications or native session resume. See [README.md](../README.md#worker-mcp-registration) for the Claude Code, Codex, and pi launch or registration commands.
 
+Use the [two-harness clarification pilot](two-harness-pilot.md) to verify that a real missing-fact review can finish without an owner forwarding messages.
+
 ## Discussions, inbox, and authority
 
 Use `post_team_message` / `POST /v1/teams/{teamId}/messages` for an addressed message, question, proposal, challenge, request, or advice. Use `conclude_team_discussion` / `POST /v1/teams/{teamId}/conclusions` to preserve a summary, rationale, action, and whether the lead must decide. Setting `needsLead` also delivers the conclusion to the lead inbox. A peer message is advice or a request, not authority to change another assignment, priority, scope, permission, or success criterion. A worker starting a new thread must name its own assignment; replies stay inside a thread the worker started or was addressed in. Workers route user decisions to the lead; the board has no worker-to-user reply control.
