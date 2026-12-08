@@ -414,3 +414,13 @@ disposable credential before making a scoped Relay endpoint reachable.
 **Consequence:** Probe success confirms connector reachability and
 authentication only. It grants no local job, filesystem, or owner API access
 and does not authorize deployment.
+
+
+## Keep cloud job requests on a separate scoped MCP listener
+
+The Funnel doorway needs to accept requests without extending the local owner
+API to the cloud. Use a separate connector key store and fixed-profile tools
+(`list_profiles`, `submit_job`, `job_status`). Record a single-use local claim
+before Relay dispatch; never replay an ambiguous send. Consequence: the
+connector can see approved aliases and its own job ID/status, but never the
+Relay task ID, prompt, paths, output, or any owner endpoint.
