@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent-relay: one door for cloud agents</title>
+<style>
+  :root {
+    --bg: #fbfaf8;
+    --panel: #ffffff;
+    --ink: #1c1a17;
+    --ink-soft: #57514a;
+    --rule: #e2ddd5;
+    --line: #a9a29a;
+    --accent: #2f6f4f;
+    --accent-soft: #eaf2ec;
+    --warn: #8a4b12;
+    --warn-soft: #fbf0e4;
+    --mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+    --serif: ui-serif, Georgia, "Times New Roman", serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14170f;
+      --panel: #1b1f16;
+      --ink: #efeee8;
+      --ink-soft: #a8a79e;
+      --rule: #2c3226;
+      --line: #6d6f63;
+      --accent: #86c39c;
+      --accent-soft: #1f2a20;
+      --warn: #e0a86a;
+      --warn-soft: #2a2115;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--serif);
+    font-size: 17px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap { max-width: 1240px; margin: 0 auto; padding: 30px 16px 56px; }
+  header { border-bottom: 1px solid var(--rule); padding-bottom: 18px; margin-bottom: 18px; }
+  .kicker { font-family: var(--mono); font-size: 12px; letter-spacing: .10em; text-transform: uppercase; color: var(--ink-soft); }
+  h1 { font-size: clamp(26px, 4.2vw, 38px); line-height: 1.1; margin: 8px 0 10px; font-weight: 600; }
+  .verdict { max-width: 76ch; font-size: 18px; margin: 0; }
+  .verdict strong { color: var(--accent); }
+  h2 { font-size: clamp(17px, 2.2vw, 21px); margin: 34px 0 12px; font-weight: 600; }
+  code { font-family: var(--mono); font-size: 13.5px; background: var(--accent-soft); padding: 1px 5px; border-radius: 4px; }
+
+  .stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+  .stat { background: var(--panel); border: 1px solid var(--rule); border-radius: 10px; padding: 10px 13px; }
+  .stat b { display: block; font-size: 24px; font-weight: 600; line-height: 1.1; }
+  .stat span { display: block; font-family: var(--mono); font-size: 11.5px; color: var(--ink-soft); margin-top: 3px; }
+
+  /* the flow: node, gap, node, gap, node, gap, node, gap, node */
+  .flow { display: grid; grid-template-columns: 1fr .52fr 1fr .52fr 1fr .52fr 1fr .52fr 1fr; align-items: center; }
+  .gap { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 0 6px; }
+  .gap .words { font-family: var(--mono); font-size: 10.5px; line-height: 1.35; text-align: center; color: var(--ink-soft); }
+  .gap .wire { width: 100%; height: 0; border-top: 2px solid var(--line); }
+
+  .node {
+    display: block; width: 100%; text-align: left;
+    background: var(--panel); border: 1px solid var(--rule); border-radius: 10px;
+    padding: 10px 11px; font-family: var(--serif); color: var(--ink); cursor: pointer;
+  }
+  .node:hover { border-color: var(--ink-soft); }
+  .node .t { display: block; font-size: 15px; font-weight: 600; }
+  .node .d { display: block; font-family: var(--mono); font-size: 11.5px; color: var(--ink-soft); margin-top: 4px; }
+  .node[aria-expanded="true"] { border-color: var(--accent); background: var(--accent-soft); }
+  .node.dim { color: var(--ink-soft); border-style: dashed; }
+  .node.dim .t { color: var(--ink-soft); }
+
+  .zone { border: 1px dashed var(--rule); border-radius: 12px; padding: 10px 12px 12px; }
+  .zone-label { font-family: var(--mono); font-size: 10.5px; letter-spacing: .09em; text-transform: uppercase; color: var(--ink-soft); margin: 0 0 8px; }
+
+  .detail { margin-top: 14px; background: var(--panel); border: 1px solid var(--rule); border-left: 4px solid var(--accent); border-radius: 10px; padding: 14px 16px; }
+  .detail[hidden] { display: none; }
+  .detail h3 { margin: 0 0 8px; font-size: 17px; font-weight: 600; }
+  .detail dl { margin: 0; display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 5px 12px; }
+  .detail dt { font-family: var(--mono); font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--ink-soft); padding-top: 3px; }
+  .detail dd { margin: 0; font-size: 15px; }
+
+  .return { margin-top: 12px; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 12px; align-items: center;
+            border: 1px solid var(--rule); border-radius: 10px; padding: 9px 13px; background: var(--panel); }
+  .return .arrow { font-family: var(--mono); font-size: 15px; color: var(--accent); letter-spacing: -2px; }
+  .return p { margin: 0; font-family: var(--mono); font-size: 12px; color: var(--ink-soft); }
+
+  .human { margin-top: 12px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-family: var(--mono); font-size: 12.5px; }
+  th, td { text-align: left; padding: 8px 12px 8px 0; border-bottom: 1px solid var(--rule); vertical-align: top; }
+  th { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--ink-soft); font-weight: 600; }
+  td:first-child { white-space: nowrap; }
+
+  @media (max-width: 860px) {
+    .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .flow { grid-template-columns: minmax(0, 1fr); gap: 0; }
+    .gap { padding: 6px 0; }
+    .gap .wire { display: none; }
+    .human { grid-template-columns: minmax(0, 1fr); }
+    .detail dl { grid-template-columns: minmax(0, 1fr); }
+    .detail dt { padding-top: 7px; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <div class="kicker">agent-relay · 5 Dec 2026</div>
+  <h1>One door for cloud agents</h1>
+  <p class="verdict"><strong>It is one published path.</strong> Each client holds its own key. A read-only key runs unattended.</p>
+</header>
+
+<div class="stats">
+  <div class="stat"><b>1</b><span>path published</span></div>
+  <div class="stat"><b>5</b><span>tools</span></div>
+  <div class="stat"><b>0</b><span>vendor code</span></div>
+  <div class="stat"><b>9</b><span>days</span></div>
+</div>
+
+<h2>One submission, left to right. Click a box.</h2>
+
+<div class="flow">
+  <button class="node" data-node="cloud" aria-expanded="false"><span class="t">cloud agent</span><span class="d">Cowork, Codex, dots</span></button>
+  <div class="gap"><span class="words">calls<br>https</span><span class="wire"></span></div>
+  <button class="node" data-node="edge" aria-expanded="false"><span class="t">edge on 443</span><span class="d">TLS, one path</span></button>
+  <div class="gap"><span class="words">forwards down<br>the link</span><span class="wire"></span></div>
+  <button class="node" data-node="mcp" aria-expanded="false"><span class="t">/mcp</span><span class="d">key checked</span></button>
+  <div class="gap"><span class="words">reads<br>the grant</span><span class="wire"></span></div>
+  <button class="node" data-node="grant" aria-expanded="false"><span class="t">grant check</span><span class="d">agent, tool, budget</span></button>
+  <div class="gap"><span class="words">starts<br>a process</span><span class="wire"></span></div>
+  <button class="node" data-node="agent" aria-expanded="false"><span class="t">agent process</span><span class="d">read-only runs at once</span></button>
+</div>
+
+<div class="return">
+  <span class="arrow">←</span>
+  <p>Status and the answer come back the same path, one call at a time, because nothing here can wake a cloud agent.</p>
+</div>
+
+<div class="human">
+  <button class="node" data-node="you" aria-expanded="false"><span class="t">your yes</span><span class="d">unlocks the first writable run</span></button>
+  <button class="node" data-node="revoke" aria-expanded="false"><span class="t">your revocation</span><span class="d">kills a key on its next request</span></button>
+</div>
+
+<div class="detail" id="detail" hidden>
+  <h3 id="d-title"></h3>
+  <dl>
+    <dt>Does</dt><dd id="d-does"></dd>
+    <dt>Cannot</dt><dd id="d-cannot"></dd>
+  </dl>
+</div>
+
+<h2>Who may do what</h2>
+<div class="scroll">
+<table>
+  <thead><tr><th>The key</th><th>May reach</th><th>Needs you</th><th>Unattended</th></tr></thead>
+  <tbody>
+    <tr><td>read-only key</td><td>read-only agents</td><td>no</td><td>yes</td></tr>
+    <tr><td>writable key</td><td>writable agents</td><td>first run</td><td>after that</td></tr>
+    <tr><td>list key</td><td>no agent</td><td>no</td><td>yes</td></tr>
+  </tbody>
+</table>
+</div>
+
+<script>
+  const nodes = {
+    cloud: { title: "Cloud agent", does: "Calls your 443 url and puts the key in a header on every request. Cowork, Codex CLI and dots all speak the same protocol.", cannot: "Reach a private network, and cannot be woken by you between its own turns." },
+    edge: { title: "The edge", does: "Terminates TLS on 443 and forwards down a connection this Mac opened. No port forward, no public address.", cannot: "Serve any other path. The rule publishes /mcp alone." },
+    mcp: { title: "/mcp", does: "Checks the key, then serves five tools over Streamable HTTP.", cannot: "Reach workflows, team tools or the board." },
+    grant: { title: "Grant check", does: "Confirms the agent, the tool, the hourly budget and the concurrency share the key carries.", cannot: "Authorise a run by itself for a writable agent." },
+    agent: { title: "Agent process", does: "Starts the harness on this Mac, one process per submission, and records the answer.", cannot: "Keep memory between submissions. Continuity comes from resuming the harness session." },
+    you: { title: "Your yes", does: "Approves the first run under a new writable grant, from the board or the command line.", cannot: "Be skipped by scope alone. Write access always starts with one human yes." },
+    revoke: { title: "Your revocation", does: "Deletes a key, and it stops working on the next request without a restart.", cannot: "Undo tasks already run, so the submission log keeps them." }
+  };
+  const detail = document.getElementById("detail");
+  const t = document.getElementById("d-title");
+  const does = document.getElementById("d-does");
+  const cannot = document.getElementById("d-cannot");
+  const buttons = Array.from(document.querySelectorAll(".node"));
+  buttons.forEach((b) => {
+    b.addEventListener("click", () => {
+      const open = b.getAttribute("aria-expanded") === "true";
+      buttons.forEach((o) => { o.setAttribute("aria-expanded", "false"); o.classList.remove("dim"); });
+      if (open) { detail.hidden = true; return; }
+      const data = nodes[b.dataset.node];
+      b.setAttribute("aria-expanded", "true");
+      buttons.forEach((o) => { if (o !== b) o.classList.add("dim"); });
+      t.textContent = data.title;
+      does.textContent = data.does;
+      cannot.textContent = data.cannot;
+      detail.hidden = false;
+    });
+  });
+</script>
+</div>
+</body>
+</html>
