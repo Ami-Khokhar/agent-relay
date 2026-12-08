@@ -70,7 +70,9 @@ registration for each client. `--install-skill` symlinks `skills/agent-relay` in
 
 Override with env vars: `AGENT_RELAY_SOURCE` (use an existing checkout),
 `AGENT_RELAY_DIR` (install dir, default `~/.local/share/agent-relay`),
-`AGENT_RELAY_REPO` (git URL), `AGENT_RELAY_INSTALL_SKILL=1`.
+`AGENT_RELAY_REPO` (git URL), `AGENT_RELAY_INSTALL_SKILL=1`,
+`AGENT_RELAY_SKIP_SELF_TEST=1` (skip the whole-suite self-test, which takes about five
+minutes, when you only need the printed registration).
 
 To do it manually:
 
@@ -638,6 +640,8 @@ relay rejects malformed envelopes, non-string `output`/`error`, and failures wit
 | `400 invalid_input` | A `readOnly` task's input starts with `-` and the `command` agent's profile has `args` but no `inputSeparator`, so the input could be read as an option; or the input contained an unpaired surrogate from a JSON escape. Start the input with another character, add `inputSeparator` (for example `"--"`) to the profile, or send valid UTF-8 text. |
 | `409 communication_none` | Team dispatch gave an `implementation` or `prototype` assignment to a participant whose agent declares `communication: none`. Assign `research` or `review` instead, where it runs as a recorded downgrade, or use an agent that declares `poll`/`push`. |
 | `409 team_owner_token_exposed` | A read-only team task needs the relay port, but the relay process has `AGENT_RELAY_TOKEN` or `A2A_RELAY_TOKEN` in its environment, so the sandboxed worker could read the owner token. Unset the variable and restart the relay with the token file. |
+| Task `failed`, error starts `team_communication_changed:` | A registry reload enabled or disabled the queued worker’s team channel. Nothing ran; check `list_agents`, correct the configuration if needed, and submit a new request ID. A `poll`/`push` change alone is allowed. |
+| Task `failed`, error starts `team_owner_token_exposed:` | The same owner-token guard applied at launch after the queued worker's sandbox configuration changed. Nothing ran; restart using the token file without an owner-token environment variable, then submit a new request ID. |
 | `400 unknown_option` / `invalid_option_value` / `invalid_options` | `options` names an option the agent does not declare, a value it does not allow, or is not an object of strings; check `list_agents`. |
 | Task `failed`, error starts `read_only_git_unknown:` | A `readOnly` sandboxed task's `cwd` is in a git repository but git could not locate its metadata, so the relay did not run it with less protection. Fix git for that directory (the relay ignores the global git config, so `safe.directory` there does not apply) or submit without `readOnly`. |
 | Task `failed`, error starts with a submission code (`read_only_unsupported:`, `unknown_option:`, `cwd_required:` ...) | The registry was reloaded while the task was queued and the new entry no longer allows what the task asked for. Resubmit against the current `list_agents`. |

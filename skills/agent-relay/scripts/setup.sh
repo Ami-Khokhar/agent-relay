@@ -10,6 +10,8 @@
 #   AGENT_RELAY_DIR      install directory (default: ~/.local/share/agent-relay)
 #   AGENT_RELAY_REPO     git URL (default: the project repo)
 #   AGENT_RELAY_INSTALL_SKILL=1  link skills/agent-relay into agent skill dirs
+#   AGENT_RELAY_SKIP_SELF_TEST=1  skip the full-suite self-test; set by tests that
+#                                 only read the printed registration
 #
 # Flags:
 #   --install-skill      same as AGENT_RELAY_INSTALL_SKILL=1
@@ -77,8 +79,12 @@ else
   echo "registry present: $SRC/config/agents.json"
 fi
 
-# 4. Self-test (non-fatal)
-if ( cd "$SRC" && python3 -W ignore::ResourceWarning -m unittest discover -s test -p 'test_*.py' >/dev/null 2>&1 ); then
+# 4. Self-test (non-fatal). This is the whole suite: about six minutes on a cold CI
+#    runner, which is longer than any caller that only reads the output below should
+#    wait. Such a caller sets AGENT_RELAY_SKIP_SELF_TEST=1.
+if [ "${AGENT_RELAY_SKIP_SELF_TEST:-0}" = "1" ]; then
+  echo "self-test skipped (AGENT_RELAY_SKIP_SELF_TEST=1)"
+elif ( cd "$SRC" && python3 -W ignore::ResourceWarning -m unittest discover -s test -p 'test_*.py' >/dev/null 2>&1 ); then
   echo "self-test passed"
 else
   echo "warning: self-test did not pass; inspect with: cd \"$SRC\" && python3 -m unittest discover -s test -p 'test_*.py'"

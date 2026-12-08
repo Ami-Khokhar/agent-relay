@@ -38,6 +38,14 @@ The owner can inspect run events and worker messages. A participant bearer crede
 
 A read-only team task's sandbox allows outbound TCP to the relay port for that team-message surface only. If the relay process carries the owner token in `AGENT_RELAY_TOKEN`/`A2A_RELAY_TOKEN`, dispatch is refused with `409 team_owner_token_exposed` rather than opening the port beside a readable owner credential; use the token file. Every file and git write deny, the relay-token read deny, and the unlink/rename protections stay in place, so the task can post and read its inbox but cannot write under `cwd`, `allowedRoots`, or git metadata. A non-team read-only task remains denied the relay port.
 
+A registry reload may change a queued worker's configuration before it starts. Changing between
+`poll` and `push` keeps the same scoped channel in this Relay version and does not fail the
+queued attempt; the recorded declaration stays as admitted. A change to or from `none` fails the
+queued task before launch with `team_communication_changed` and discards any unused participant
+credential. The read-only owner-token guard is also checked at launch; if a reload makes that
+guard apply, the task fails with `team_owner_token_exposed`. Inspect the task's error, correct
+the registry or owner token configuration, then submit a new request ID if needed.
+
 **Trusted local workers only:** A sibling process sharing the same OS user is not isolated from other task configs by `0600`, and the current sandbox has no per-task config read boundary. Team tokens are scoped API authorities, not a substitute for OS isolation. Before running mutually untrusted or cloud-triggered workers in this channel, isolate their identities/credential storage, prove on the target OS that one worker can read only its own credential while retaining the existing write denies, and verify the two-worker exchange under that boundary.
 
 Questions for the user are routed through the lead. The lead records them at `POST /v1/teams/{teamId}/questions` and records an answer at `POST /v1/teams/{teamId}/questions/{questionId}`. Independent work can continue while a decision is pending if it does not depend on that decision.
