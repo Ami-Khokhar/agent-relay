@@ -24,9 +24,9 @@ def request(ident, method, params=None, modern=True):
     return {"jsonrpc": "2.0", "id": ident, "method": method, "params": arguments}
 
 
-def wire(*messages, enabled=True):
+def wire(*messages, enabled=True, root=ROOT):
     proc = subprocess.run(
-        [sys.executable, str(ROOT / "src" / "mcp_server.py")], cwd="/",
+        [sys.executable, str(root / "src" / "mcp_server.py")], cwd="/",
         env={**os.environ, "AGENT_RELAY_MCP_SKILLS": "1" if enabled else "0", "A2A_RELAY_AUTOSTART": "0"},
         input="".join(json.dumps(m) + "\n" for m in messages), text=True,
         capture_output=True, timeout=10, check=True)
@@ -83,6 +83,21 @@ class SkillsStdioTests(unittest.TestCase):
         modern_info = output[2]["result"]["_meta"][PREFIX + "serverInfo"]
         self.assertEqual(modern_info, legacy_info)
         self.assertEqual(legacy_info, wire(legacy, enabled=False)[1]["result"]["serverInfo"])
+
+    def test_wire_identity_follows_installed_version_metadata(self):
+        legacy, modern = request(1, "initialize", modern=False), request(2, "server/discover")
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = Path(tmp)
+            shutil.copytree(ROOT / "src", checkout / "src")
+            shutil.copytree(ROOT / "skills" / "agent-relay", checkout / "skills" / "agent-relay")
+            (checkout / "pyproject.toml").write_text(
+                '[project]\nname = "agent-relay"\nversion = "9.8.7"\n', encoding="utf-8")
+            expected = {"name": "agent-relay", "version": "9.8.7"}
+            output = wire(legacy, modern, root=checkout)
+            self.assertEqual(output[1]["result"]["serverInfo"], expected)
+            self.assertEqual(output[2]["result"]["_meta"][PREFIX + "serverInfo"], expected)
+            disabled = wire(legacy, enabled=False, root=checkout)
+            self.assertEqual(disabled[1]["result"]["serverInfo"], expected)
 
     def test_refuses_unknown_or_unpublished_uri_and_incomplete_modern_requests(self):
         uris = ("file:///etc/passwd", URI_ROOT + "scripts/setup.sh", URI_ROOT + "../SKILL.md",
