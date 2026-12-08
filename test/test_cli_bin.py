@@ -22,6 +22,14 @@ def _fake_checkout(checkout):
     shutil.copytree(os.path.join(ROOT, "config"), os.path.join(checkout, "config"))
 
 
+def _fake_checkout_with_test(checkout, body):
+    """A fake checkout whose test/ makes setup.sh's self-test take its real branch."""
+    _fake_checkout(checkout)
+    os.makedirs(os.path.join(checkout, "test"))
+    with open(os.path.join(checkout, "test", "test_ok.py"), "w", encoding="utf-8") as handle:
+        handle.write(body)
+
+
 def _installer_env(tmp, checkout):
     """Stub uname and launchctl; HOME is tmp so the command lands there."""
     stubs = os.path.join(tmp, "stubs")
@@ -255,12 +263,18 @@ class SetupPrintsArtifactsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             checkout = os.path.join(os.path.realpath(tmp), "checkout")
             _fake_checkout(checkout)
-            env = {**os.environ, "HOME": tmp, "AGENT_RELAY_SOURCE": checkout}
+            env = {**os.environ, "HOME": tmp, "AGENT_RELAY_SOURCE": checkout,
+                   # This fake checkout has no test/, so the suite self-test would fail
+                   # fast here; the flag makes the skip explicit rather than relying on
+                   # discovery failing. A caller pointed at a real checkout waits about
+                   # five minutes (the suite took 312s in CI), so it can skip too.
+                   "AGENT_RELAY_SKIP_SELF_TEST": "1"}
             result = subprocess.run(
                 ["bash", os.path.join(ROOT, "skills", "agent-relay", "scripts",
                                       "setup.sh")],
                 env=env, cwd=tmp, capture_output=True, text=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("self-test skipped (AGENT_RELAY_SKIP_SELF_TEST=1)", result.stdout)
             self.assertIn("Register the MCP server", result.stdout)
             self.assertIn("Artifacts (HTML review pages; no MCP registration):",
                           result.stdout)
@@ -268,6 +282,38 @@ class SetupPrintsArtifactsTests(unittest.TestCase):
             self.assertIn("http://127.0.0.1:43127", result.stdout)
             self.assertIn(os.path.join(checkout, "src", "artifact_server.py"),
                           result.stdout)
+
+    def test_setup_runs_the_self_test_when_the_variable_is_unset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = os.path.join(os.path.realpath(tmp), "checkout")
+            _fake_checkout_with_test(checkout, "import unittest\n\n\n"
+                                              "class Ok(unittest.TestCase):\n"
+                                              "    def test_ok(self):\n"
+                                              "        self.assertTrue(True)\n")
+            env = {**os.environ, "HOME": tmp, "AGENT_RELAY_SOURCE": checkout}
+            env.pop("AGENT_RELAY_SKIP_SELF_TEST", None)
+            result = subprocess.run(
+                ["bash", os.path.join(ROOT, "skills", "agent-relay", "scripts",
+                                      "setup.sh")],
+                env=env, cwd=tmp, capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("self-test passed", result.stdout)
+
+    def test_setup_warns_when_the_self_test_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = os.path.join(os.path.realpath(tmp), "checkout")
+            _fake_checkout_with_test(checkout, "import unittest\n\n\n"
+                                              "class Broken(unittest.TestCase):\n"
+                                              "    def test_broken(self):\n"
+                                              "        self.fail('broken')\n")
+            env = {**os.environ, "HOME": tmp, "AGENT_RELAY_SOURCE": checkout}
+            env.pop("AGENT_RELAY_SKIP_SELF_TEST", None)
+            result = subprocess.run(
+                ["bash", os.path.join(ROOT, "skills", "agent-relay", "scripts",
+                                      "setup.sh")],
+                env=env, cwd=tmp, capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("warning: self-test did not pass", result.stdout)
 
 
 class InfoTests(unittest.TestCase):

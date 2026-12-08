@@ -646,7 +646,7 @@ def load_registry(path, with_roles=False):
         if delegate_to is not None and (not isinstance(delegate_to, list) or not all(
                 isinstance(item, str) for item in delegate_to)):
             raise ValueError(f"Invalid delegateTo: {agent_id}")
-        communication_default = "none" if agent_type == "http" else "poll"
+        communication_default = _default_communication(agent_type)
         communication = raw.get("communication", communication_default)
         if not isinstance(communication, str) or communication not in COMMUNICATION_CAPABILITIES:
             raise ValueError(
@@ -1901,16 +1901,20 @@ def _dispatch_plan(agent, task):
     Returns (extra_args, sandbox, error). The registry may have been reloaded since the task was
     accepted, so what was valid then proves nothing now: the task's options must still resolve, and a
     read-only task needs an entry that still promises it on this host and still lets its input onto the
-    command line. ``error`` is the (code, message) that submission would give, and the task must not
-    run. The extra args and the sandbox flag come from the entry as it is now, so a task never runs
-    with the options or profile of an entry that is gone.
+    command line. A team task must retain its admitted channel availability; poll and push share the
+    channel, but none does not. A queued read-only team task is also checked against the owner-token
+    guard if its current config uses the sandbox. ``error`` is the (code, message) explaining why a
+    task must not start. The extra args and sandbox flag come from the current entry.
     """
     pinned_communication = task.get("_team_communication")
-    current_communication = agent.get("communication", "none" if agent["type"] == "http" else "poll")
-    if pinned_communication is not None and pinned_communication != current_communication:
+    current_communication = _agent_communication(agent)
+    # Poll and push declarations share this version's scoped MCP inbox and process wakes.
+    # Only a change in channel availability invalidates the queued team's admission.
+    if (pinned_communication is not None
+            and (pinned_communication == "none") != (current_communication == "none")):
         return None, False, ("team_communication_changed",
-                             "the worker communication changed after team admission; review its configuration "
-                             "and submit a new request")
+                             "the worker team channel was enabled or disabled after admission; "
+                             "review its configuration and submit a new request")
     if pinned_communication is not None and task.get("readOnly"):
         refusal = _team_read_only_communication_refusal(agent, pinned_communication)
         if refusal:
@@ -1985,7 +1989,7 @@ def _agent_listing(tags=None):
             "id": agent["id"],
             "name": agent.get("name") or agent["id"],
             "adapter": agent["type"],
-            "communication": agent.get("communication", "poll"),
+            "communication": _agent_communication(agent),
             "timeoutMs": agent.get("timeoutMs") or TIMEOUT_MS,
             "capabilities": {
                 **agent["capabilities"],
@@ -2319,10 +2323,18 @@ def _internal_create_task(request):
     return _create_task(request, _internal=True)
 
 
+def _default_communication(agent_type):
+    return "none" if agent_type == "http" else "poll"
+
+
+def _agent_communication(agent):
+    return agent.get("communication", _default_communication(agent.get("type")))
+
+
 def _communication_for(agent_id):
     """The declared capability of a registered agent, or None when it is not loaded."""
     agent = AGENTS.get(agent_id)
-    return agent.get("communication", "poll") if agent is not None else None
+    return _agent_communication(agent) if agent is not None else None
 
 
 def _team_role_for(agent_id, role_id, allow_unresolved=True):
@@ -2449,7 +2461,7 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
     # branch or worktree the user never asked for.
     existing = executor.admit(run_id, assignment_id, request_id)
     read_only = assignment.get("purpose") in ("research", "review")
-    communication = agent.get("communication", "poll")
+    communication = _agent_communication(agent)
     if existing is None and read_only:
         refusal = _team_read_only_communication_refusal(agent, communication)
         if refusal:
@@ -2569,7 +2581,7 @@ def _team_view(store, run_id, principal, owner):
         agent = AGENTS.get(participant.get("agentId"))
         if agent is None:
             continue
-        participant["communication"] = agent.get("communication", "poll")
+        participant["communication"] = _agent_communication(agent)
         participant["roles"] = list(agent.get("roles") or [])
         resolution = _team_role_for(participant["agentId"], participant.get("role"))
         participant["roleUnresolved"] = bool(resolution.get("unresolved"))
