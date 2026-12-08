@@ -39,6 +39,23 @@ credentials, or a hot-reloaded registry for this pilot.
    If Relay no longer has a known task, clients see `status_unavailable`, not
    a guessed outcome or an automatically replayed job.
 
+## Limits and statuses
+
+- A connector may have three outstanding jobs and make 30 calls per minute.
+  An unapproved request expires in 15 minutes. There are 4,096 job records per
+  connector and 256 connector records per installation; these include history.
+  Requests or key issuance are refused at the corresponding history cap.
+- `pending` waits for local approval; `deny JOB_ID` ends it as `denied`.
+  `expired` means the approval window closed. `refused` means Relay rejected
+  the job before enqueueing.
+- `claimed` means approval was consumed and dispatch may have happened.
+  Do not replay. Reconcile locally before using `resolve-unknown JOB_ID`,
+  which records `dispatch_unknown` without dispatching again.
+- Relay can report `submitted`, `queued`, `running`, `completed`, `failed`,
+  `cancelled`, or `timed_out`. `submitted` means accepted but the current
+  Relay state is not yet known. `status_unavailable` means the local Relay
+  no longer has the task record, not that the job failed or completed.
+
 ## Before public Funnel activation
 
 The code does not start or configure Funnel. The listener's optional

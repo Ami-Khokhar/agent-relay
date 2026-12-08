@@ -312,6 +312,14 @@ class PersistenceTests(unittest.TestCase):
                     doorway.approve(db, PROFILES, job, digest, ambiguous, NOW)
             self.assertEqual(len(calls), 1)
 
+class ConnectionBudgetTests(unittest.TestCase):
+    def test_global_admission_limit_resets_at_the_next_second(self):
+        with doorway.DoorwayServer(("127.0.0.1", 0), doorway.Doorway) as server:
+            self.assertTrue(all(server.admit(42.0) for _ in range(20)))
+            self.assertFalse(server.admit(42.99))
+            self.assertTrue(server.admit(43.0))
+
+
 class EndToEndTests(unittest.TestCase):
     def test_mcp_to_exact_owner_approval_to_one_real_task_and_status(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -337,13 +345,16 @@ class EndToEndTests(unittest.TestCase):
             server = subprocess.Popen([*cli, "serve", "--port", str(port), "--public-host", host],
                                       env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             try:
-                def rpc(method, params=None, bearer=key, path="/mcp", request_host=host, http_method="POST"):
-                    headers = {"Host": request_host, "Content-Type": "application/json"}
+                def rpc(method, params=None, bearer=key, path="/mcp", request_host=host,
+                        http_method="POST", notification=False, extra_headers=None):
+                    headers = {"Host": request_host, "Content-Type": "application/json", **(extra_headers or {})}
+                    message = {"jsonrpc": "2.0", "method": method, "params": {} if params is None else params}
+                    if not notification:
+                        message["id"] = 1
                     if bearer:
                         headers["Authorization"] = "Bearer " + bearer
                     with doorway.contextlib.closing(HTTPConnection("127.0.0.1", port, timeout=4)) as conn:
-                        conn.request(http_method, path, json.dumps({"jsonrpc": "2.0", "id": 1, "method": method,
-                                                                    "params": params or {}}), headers)
+                        conn.request(http_method, path, json.dumps(message), headers)
                         response = conn.getresponse()
                         body = response.read()
                         return response.status, json.loads(body) if body else None
@@ -358,6 +369,9 @@ class EndToEndTests(unittest.TestCase):
                     self.fail("doorway never started")
                 self.assertEqual(rpc("ping", request_host="other.tail0123.ts.net")[0], 403)
                 self.assertEqual(rpc("ping", path="/v1/tasks")[0], 404)
+                self.assertEqual(rpc("ping", extra_headers={"Origin": "https://fixture.invalid"})[0], 403)
+                self.assertEqual(rpc("ping", extra_headers={"Content-Type": "text/plain"})[0], 415)
+                self.assertEqual(rpc("ping", {"padding": "x" * doorway.MAX_BODY})[0], 413)
                 self.assertEqual(rpc("ping", bearer=None, http_method="PUT")[0], 401)
                 self.assertEqual(rpc("ping", http_method="PUT")[0], 405)
                 self.assertEqual(rpc("initialize", {"protocolVersion": "2025-06-18"})[1]["result"]
@@ -375,6 +389,14 @@ class EndToEndTests(unittest.TestCase):
                 pending = value("submit_job", request)
                 job = pending["jobId"]
                 self.assertEqual(pending, {"jobId": job, "status": "pending"})
+                self.assertEqual(rpc("notifications/cancelled", {"requestId": 1}, notification=True),
+                                 (202, None))
+                self.assertEqual(rpc("notifications/initialized", notification=True), (202, None))
+                self.assertEqual(rpc("notifications/cancelled", [], notification=True), (400, None))
+                self.assertEqual(rpc("tools/call", {"name": "submit_job", "arguments": {
+                    "profile": "toy", "requestId": "no-side-effect"}}, notification=True), (202, None))
+                self.assertEqual([r["id"] for r in json.loads(run("pending").stdout)], [job])
+                self.assertEqual(value("job_status", {"jobId": job}), pending)
                 self.assertEqual(value("submit_job", request), pending)
                 self.assertTrue(call("job_status", {"jobId": job}, other)["isError"])
                 self.assertEqual(real.request("GET", "/v1/tasks")[1]["tasks"], [])

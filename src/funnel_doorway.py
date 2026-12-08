@@ -51,7 +51,6 @@ class RelayTaskNotFound(Refusal):
 
 class RelayAdmissionRefusal(Refusal):
     def __init__(self, code):
-        self.code = code
         super().__init__(f"local Relay refused the job ({code}); no task was submitted")
 
 
@@ -374,7 +373,7 @@ class Doorway(BaseHTTPRequestHandler):
 
     def send_error(self, code, *_):
         self.close_connection = True
-        self.respond(405 if code == 501 else code)
+        self.respond(code)
 
     def log_message(self, *_):
         # Never log header/cookie values, payloads or local task data.
@@ -453,7 +452,8 @@ class Doorway(BaseHTTPRequestHandler):
         method, ident, params = obj.get("method"), obj.get("id"), obj.get("params", {})
         if not isinstance(method, str) or not isinstance(params, dict):
             return self.respond(400)
-        if method == "notifications/initialized" and "id" not in obj:
+        # Notifications get an empty acknowledgement, never a tool side effect.
+        if "id" not in obj:
             return self.respond(202)
         if not isinstance(ident, (str, int)) or isinstance(ident, bool):
             return self.respond(400)
