@@ -1,0 +1,55 @@
+# Scoped MCP doorway for Tailscale Funnel (#505)
+
+Funnel points only at the dedicated loopback doorway listener. A connector sends a
+fixed profile request through MCP and gets a random job ID. The owner approves
+the exact request from a local terminal. A separate local process reads Relay
+task status and writes the status enum to the doorway database. The listener
+never receives or makes use of a Relay owner credential. No hosted inbox,
+Relay owner endpoints, user-supplied prompts or paths, or output export.
+
+## Local verification with a throwaway worker
+
+Start a dedicated, loopback-only Relay instance with its own state, owner
+credential and throwaway registry. Use a provider-free toy reader with only
+synthetic files. A Relay read-only profile is required; it is not itself proof
+of OS isolation. Do not use your ordinary Relay daemon, real repositories,
+credentials, or a hot-reloaded registry for this pilot.
+
+1. Make an owner-only state directory and `profiles.json` (mode 0600).
+   Map a public alias to a fixed `agentId`, absolute `cwd` and `input`.
+   Keep these values local and use non-sensitive aliases. The examples use
+   `~/.agent-relay/funnel-doorway` as the default state directory.
+2. Run `python3 -m src.funnel_doorway key-add test-client toy`. Give only the
+   newly printed connector key to the MCP client. `key-revoke test-client`
+   ends that key's access. A new installation generates new independent keys.
+3. Run `python3 -m src.funnel_doorway serve` without Relay owner credentials.
+   The loopback address is `http://127.0.0.1:43125/mcp`. MCP uses
+   `Authorization: Bearer …`, JSON POST, and version 2025-06-18.
+   Tools: `list_profiles`, `submit_job(profile, requestId)`, `job_status(jobId)`.
+4. On the Mac, run `pending` then `inspect JOB_ID` with the same CLI. Confirm
+   the entire displayed task. In the operator environment only, set
+   `AGENT_RELAY_TOKEN` to the dedicated Relay instance's credential, then run
+   `python3 -m src.funnel_doorway --relay-port PORT approve JOB_ID DIGEST`.
+   A valid claim is single-use. Revocation or a profile change before the
+   claim prevents approval; revocation after the claim does not cancel work.
+5. For automatic status updates run `python3 -m src.funnel_doorway --relay-port
+   PORT watch` in the operator environment, or use `refresh JOB_ID` once.
+   A dropped/ambiguous dispatch stays claimed. Do not submit it again; use
+   local Relay evidence to reconcile it before `resolve-unknown JOB_ID`.
+   If Relay no longer has a known task, clients see `status_unavailable`, not
+   a guessed outcome or an automatically replayed job.
+
+## Before public Funnel activation
+
+The code does not start or configure Funnel. The listener's optional
+`--public-host` accepts only the exact assigned machine hostname, not an
+identity or credential. Verify the actual proxy preserves the expected Host
+and request framing; do not rely on forwarded headers or expose the owner port.
+
+Do not point a public Funnel at this candidate for real workloads until the
+Mac worker boundary is verified. In particular, bind approval to a fixed
+worker configuration through launch (or use an immutable isolated worker
+deployment), and verify the worker cannot access unrelated Mac files or
+credentials. The loopback integration test proves the real Relay task and
+status path with a toy worker, not that isolation or the vendor handshake.
+Resolve probe findings in #510 and run the bounded vendor test separately.
