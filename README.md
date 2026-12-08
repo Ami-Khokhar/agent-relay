@@ -263,7 +263,7 @@ A worker is a harness plus the arguments that choose its model and effort. A **r
 
 ### Team communication
 
-A team run assigns a registry role to each participant. Roster views report the participant's role, the roles its agent declares, and its declared `communication` capability (`push`, `poll`, or `none`). A `none` participant is never given implementation or prototype work silently, and the attempt records the downgrade when it does research or review.
+A team run assigns a registry role to each participant. Roster views report the participant's role, the roles its agent declares, and its declared `communication` capability (`push`, `poll`, or `none`). A `none` participant is never given implementation or prototype work silently, and the attempt records the downgrade when it does research or review. A queued attempt retains its admitted channel: a registry reload between `poll` and `push` is compatible, while changing to or from `none` fails before launch. See [the team board runbook](docs/team-board.md#discussions-inbox-and-authority) for failure codes and recovery.
 
 Team messages are read with MCP `get_team_inbox` or `GET /v1/teams/{teamId}/inbox?unreadOnly=true`. Both return immediately and never wait. There is no blocking wait tool: a participant reads at its turn boundaries, and a reply waits for that next turn or for an idle wake. An empty read is not evidence of silence. Delivery is relay-to-participant; acknowledging a message never starts work, and the board shows recorded state without reply or approval controls. See [team-board.md](docs/team-board.md) for the run and board rules.
 

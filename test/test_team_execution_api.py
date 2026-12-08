@@ -84,6 +84,17 @@ class TeamExecutionAPI(unittest.TestCase):
             "participantId": "worker", "assignment": "implement"})
         return run_id, assigned["team"]["assignments"][0]["id"]
 
+    def research_team(self, worker):
+        server.AGENTS = {"worker": worker}
+        status, created = self.call("POST", "/v1/teams", body={
+            "objective": "read", "participants": [{"id": "worker", "agentId": "worker"}]})
+        self.assertEqual(status, 201, created)
+        run_id = created["team"]["id"]
+        status, assigned = self.call("POST", f"/v1/teams/{run_id}/assignments", body={
+            "participantId": "worker", "assignment": "read", "purpose": "research"})
+        self.assertEqual(status, 200, assigned)
+        return run_id, assigned["team"]["assignments"][0]["id"]
+
     def test_dispatch_runs_child_with_scoped_token_and_durable_result(self):
         script = textwrap.dedent("""\
             import json, os, urllib.request, urllib.error
@@ -310,6 +321,91 @@ class TeamExecutionAPI(unittest.TestCase):
         self.assertIn(status, (200, 202), replay)
         self.assertEqual(replay["attempt"]["id"], attempt_id)
         self.assertEqual(provision.call_count, 1)
+
+    def test_queued_team_edit_refuses_changed_communication_without_starting_worker(self):
+        run_id, assignment_id = self.editing_team({
+            "communication": "poll", "allowedRoots": [self.tmp.name]})
+        body = {"assignmentId": assignment_id, "requestId": "queued-edit",
+                "sourceRepo": self.tmp.name, "baseCommit": "a" * 40}
+        with mock.patch.object(server, "_drain"), mock.patch.object(
+                server, "provision_edit_worktree",
+                return_value={"cwd": self.tmp.name, "branch": "relay/test"}):
+            status, queued = self.call("POST", f"/v1/teams/{run_id}/dispatch", body=body)
+        self.assertEqual(status, 202, queued)
+        task = server.lookup_task(queued["attempt"]["task_id"])
+        self.assertEqual((task["status"], task["_team_communication"]), ("queued", "poll"))
+        self.assertTrue(server.TEAM_CREDENTIALS)
+        # Simulate the atomic registry replacement published by reload.
+        server.AGENTS = {"worker": {"id": "worker", "type": "http"}}
+        server._drain()
+        status, failed = self.call("GET", f"/v1/tasks/{task['id']}?waitMs=5000")
+        self.assertEqual((status, failed["status"]), (200, "failed"), failed)
+        self.assertNotIn("startedAt", failed)
+        self.assertTrue(failed["error"].startswith("team_communication_changed:"))
+        self.assertEqual(server.TEAM_CREDENTIALS, {})
+
+    def test_queued_team_keeps_its_channel_across_poll_and_push_reload(self):
+        script = textwrap.dedent("""\
+            import json, os, pathlib, sys
+            sys.stdin.read()
+            config = pathlib.Path(os.environ["AGENT_RELAY_MCP_CONFIG"])
+            assert config.is_file()
+            assert os.environ["AGENT_RELAY_TEAM_TOKEN"]
+            print(json.dumps({"protocolVersion": "relay.adapter/v1",
+                              "status": "completed", "output": "scoped channel present"}))
+        """)
+        for before, after in (("poll", "push"), ("push", "poll")):
+            with self.subTest(before=before, after=after):
+                worker = {"id": "worker", "type": "stdio", "command": sys.executable,
+                          "args": ["-c", script], "communication": before,
+                          "readOnly": {"args": ["--read-only"]}}
+                run_id, assignment_id = self.research_team(worker)
+                with mock.patch.object(server, "_drain"):
+                    status, queued = self.call("POST", f"/v1/teams/{run_id}/dispatch", body={
+                        "assignmentId": assignment_id, "requestId": f"{before}-to-{after}"})
+                self.assertEqual(status, 202, queued)
+                attempt = queued["attempt"]
+                self.assertEqual(attempt["communication"], before)
+                code, waiting = self.call("GET", f"/v1/tasks/{attempt['task_id']}")
+                self.assertEqual((code, waiting["status"]), (200, "queued"))
+                # Reload publishes a new registry object; the task keeps its admitted channel.
+                server.AGENTS = {"worker": {**worker, "communication": after}}
+                server._drain()
+                code, done = self.call("GET", f"/v1/tasks/{attempt['task_id']}?waitMs=5000")
+                self.assertEqual((code, done["status"]), (200, "completed"), done)
+                self.assertEqual(done["output"], "scoped channel present")
+                code, durable = self.call("GET", f"/v1/teams/{run_id}/attempts")
+                self.assertEqual(code, 200, durable)
+                self.assertEqual(durable["attempts"][0]["communication"], before)
+
+    def test_queued_read_only_team_preserves_admitted_communication_including_none(self):
+        worker = {"id": "worker", "type": "stdio", "readOnly": {"args": []}}
+        task = {"input": "fictional read", "readOnly": True, "_team_communication": "none"}
+        _, _, failure = server._dispatch_plan({**worker, "communication": "poll"}, task)
+        self.assertEqual(failure[0], "team_communication_changed")
+        self.assertIsNone(server._dispatch_plan({**worker, "communication": "none"}, task)[2])
+
+    def test_queued_read_only_team_rechecks_sandbox_credential_guard_before_worker_start(self):
+        original = {"id": "worker", "type": "stdio", "command": sys.executable,
+                    "args": ["-c", "raise SystemExit(1)"], "communication": "poll",
+                    "readOnly": {"args": ["--read-only"]}}
+        run_id, assignment_id = self.research_team(original)
+        with mock.patch.object(server, "_drain"):
+            status, queued = self.call("POST", f"/v1/teams/{run_id}/dispatch", body={
+                "assignmentId": assignment_id, "requestId": "sandbox-reload"})
+        self.assertEqual(status, 202, queued)
+        task_id = queued["attempt"]["task_id"]
+        self.assertTrue(server.TEAM_CREDENTIALS)
+        # The channel stays enabled, but this otherwise compatible change adds the sandbox.
+        server.AGENTS = {"worker": {**original, "communication": "push",
+                                    "readOnly": {"sandbox": True}}}
+        with mock.patch.object(server, "_owner_token_in_environment", return_value=True):
+            server._drain()
+        status, failed = self.call("GET", f"/v1/tasks/{task_id}?waitMs=5000")
+        self.assertEqual((status, failed["status"]), (200, "failed"), failed)
+        self.assertNotIn("startedAt", failed)
+        self.assertTrue(failed["error"].startswith("team_owner_token_exposed:"))
+        self.assertEqual(server.TEAM_CREDENTIALS, {})
 
     def test_fresh_editing_dispatch_requires_worktree_after_admission(self):
         run_id, assignment_id = self.editing_team({"communication": "poll"})
