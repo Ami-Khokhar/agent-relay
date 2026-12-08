@@ -24,6 +24,7 @@ from urllib.error import HTTPError, URLError
 MAX_BODY = 8192
 MAX_PENDING = 3
 MAX_HISTORY = 4096
+MAX_LOCAL_PROFILES = 100
 MAX_CALLS = 30
 TTL = 900
 INBOX_GRANT_TTL = 5
@@ -102,7 +103,7 @@ def profiles_at(root):
         if path.stat().st_size > 65536:
             raise ValueError
         data = json.loads(path.read_text())
-        if not isinstance(data, dict) or len(data) > 100:
+        if not isinstance(data, dict) or len(data) > MAX_LOCAL_PROFILES:
             raise ValueError
         for key, p in data.items():
             if not NAME.fullmatch(key) or not isinstance(p, dict):

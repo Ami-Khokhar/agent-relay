@@ -60,7 +60,7 @@ def pull(db, profiles, now):
         return {"jobs": []}
     names = tuple(profiles)
     slots = ",".join("?" for _ in names)
-    # Filter retired aliases first. Count only jobs whose connector still owns
+    # Filter aliases present on both sides. Count only jobs whose connector still owns
     # the scope so stale entries cannot consume the fixed outbound batch.
     rows = db.execute(f"""
         SELECT j.id,j.profile,j.principal,j.request_id,j.expires,k.scopes
@@ -159,8 +159,15 @@ class Inbox(door.Doorway):
         if not isinstance(data, dict):
             return self.respond(400)
         try:
-            if data == {"operation": "pull"}:
-                return self.respond(200, pull(self.server.db, self.profiles(), int(time.time())))
+            if data.get("operation") == "pull":
+                aliases = data.get("profiles")
+                if (set(data) != {"operation", "profiles"} or not isinstance(aliases, list)
+                        or len(aliases) > door.MAX_LOCAL_PROFILES
+                        or any(not isinstance(alias, str) or not door.NAME.fullmatch(alias) for alias in aliases)
+                        or len(set(aliases)) != len(aliases)):
+                    return self.respond(400)
+                eligible = self.profiles().keys() & set(aliases)
+                return self.respond(200, pull(self.server.db, eligible, int(time.time())))
             if data.get("operation") == "authorize":
                 try:
                     return self.respond(200, authorize(self.server.db, self.profiles(), data))
@@ -250,7 +257,7 @@ def sync(db, profiles, remote, now):
     db.execute("CREATE TABLE IF NOT EXISTS poll_tracking (id TEXT PRIMARY KEY, reported TEXT)")
     # Delivery alone never runs Relay. Report only fixed states, never the
     # local task ID, approval digest, repository path, raw output or diagnostics.
-    count = import_jobs(db, remote({"operation": "pull"}), profiles, now)
+    count = import_jobs(db, remote({"operation": "pull", "profiles": sorted(profiles)}), profiles, now)
     for row in db.execute("""
         SELECT j.id,j.status,j.expires FROM poll_tracking t JOIN jobs j ON j.id=t.id
         WHERE j.status<>'pending' AND (t.reported IS NULL OR t.reported<>j.status)
