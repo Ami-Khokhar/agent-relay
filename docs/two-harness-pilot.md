@@ -27,7 +27,7 @@ Create a separate registry at `$PILOT/agents.json` with two entries, one per tru
 
 ### Example pair: Claude Code builder, Codex reviewer (macOS)
 
-These local command wrappers must be configured **before** dispatch and load the **current** task's `AGENT_RELAY_MCP_CONFIG` on every invocation, including replacements. Set each registry entry's `command` to the absolute path to its launcher, with no extra arguments. On macOS, set both profiles to `"readOnly": {"sandbox": true, "inputSeparator": "--"}`. Make the launchers executable and keep them outside the toy repo. If the binaries are not on the Relay process's PATH, substitute your approved absolute executable paths.
+These local command wrappers must be configured **before** dispatch and load the **current** task's `AGENT_RELAY_MCP_CONFIG` on every invocation, including replacements. Set each registry entry's `command` to the absolute path to its launcher, with no extra arguments. On macOS, use `"readOnly": {"sandbox": true, "inputSeparator": "--"}` for the Claude Code example and `"readOnly": {"args": ["--relay-read-only"], "inputSeparator": "--"}` for the Codex example. The launcher requires this marker followed by the separator, then selects Codex’s own read-only mode. Do not enable Relay’s sandbox for Codex on macOS: the two sandboxes cannot be nested. Codex’s own read-only mode is not evidence that Relay’s file, credential, or process isolation applies; use only the dedicated trusted test account and stop if either wrapper cannot enforce its intended read-only mode. Make the launchers executable and keep them outside the toy repo. If the binaries are not on the Relay process's PATH, substitute your approved absolute executable paths.
 
 Claude Code launcher:
 
@@ -57,13 +57,16 @@ try:
 except (KeyError, IndexError, TypeError, ValueError, OSError):
     raise SystemExit("Relay participant MCP configuration unavailable or invalid")
 
+if len(sys.argv) != 4 or sys.argv[1:3] != ["--relay-read-only", "--"]:
+    raise SystemExit("Expected the Relay read-only marker and one task input")
+
 prefix = "mcp_servers.agent-relay."
 os.execvpe("codex", [
     "codex", "-c", prefix + "command=" + json.dumps(command),
     "-c", prefix + "args=" + json.dumps(args),
     "-c", prefix + "env_vars=" + json.dumps(names),
     "exec", "--ignore-user-config", "--ephemeral", "--sandbox", "read-only",
-    *sys.argv[1:],
+    "--", sys.argv[3],
 ], env)
 ```
 
