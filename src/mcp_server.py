@@ -996,7 +996,7 @@ def create_http_handler(base_url=None, timeout=None, artifacts_url=None):
             return {
                 "protocolVersion": "2025-06-18",
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "agent-relay", "version": "0.3.0"},
+                "serverInfo": {"name": "agent-relay", "version": "0.3.1"},
                 "instructions": instructions,
             }
         if method == "tools/list":
