@@ -1,7 +1,6 @@
 # Remote MCP access for cloud agents
 
-Status: design agreed, nothing built. Supersedes the option list in issue #447. The
-communication question in #446 stays open and is out of scope here.
+Status: historical design, not deployment instructions. The [Funnel doorway](funnel-doorway.md) implements the approved #505 status-only job path with a separate listener, keys and tool surface. Roster, free-form input and answer export below are not shipped by that doorway. The communication question in #446 is separate.
 
 ## Goal
 
