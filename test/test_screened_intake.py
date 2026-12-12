@@ -93,3 +93,50 @@ class ScreenedIntake(unittest.TestCase):
         self.write()
         with self.assertRaises(d.Refusal):
             self.submit()
+
+    def test_ambiguous_send_is_never_replayed(self):
+        job = self.submit()["jobId"]
+        def lost(*args):
+            self.calls.append(args)
+            raise OSError("dropped")
+        d.route_next(self.db, self.root, lost, lambda *_: "allow", "fixture")
+        self.route("allow")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.submit(), {"jobId": job, "status": "claimed"})
+
+    def test_daily_budget_survives_archival(self):
+        for number in range(10):
+            job = self.submit(requestId=str(number))["jobId"]
+            self.route("deny")
+            d.archive(self.db, job)
+        with self.assertRaisesRegex(d.Refusal, "job_limit"):
+            self.submit(requestId="another")
+        self.assertFalse(self.db.execute("SELECT count(*) FROM screening WHERE task!=''").fetchone()[0])
+
+    def test_manual_profile_real_native_relay_with_synthetic_worker(self):
+        import os
+        import subprocess
+        from unittest.mock import patch
+        from relay_helpers import Relay, PYTHON, TOKEN
+        reader = {"id": "reader", "command": PYTHON, "args": ["-c", "print('fixture')"],
+                  "readOnly": {"args": ["--read-only"]}, "cwd": str(self.root)}
+        relay = Relay(reader)
+        self.addCleanup(relay.close)
+        env = dict(os.environ, A2A_AGENTS_FILE=relay.config, AGENT_RELAY_TOKEN=TOKEN)
+        pin = subprocess.check_output([PYTHON, "src/cli.py", "doorway-pin", "reader", str(self.root)],
+                                      env=env, text=True).strip()
+        self.profile.update(mode="manual", doorwayPin=pin)
+        self.write()
+        key = d.rotate(self.db, "client", ["demo"], self.profiles, self.now, 300)
+        self.pid = d.authenticate(self.db, "Bearer " + key, self.now)
+        job = self.submit()["jobId"]
+        self.route("allow")
+        self.assertFalse(self.calls)
+        _, (_, digest) = d.inspect_job(self.db, self.profiles, job, self.now)
+        with patch.dict(os.environ, env):
+            owner = d.local_relay(relay.port)
+            d.approve(self.db, self.profiles, job, digest, owner)
+            task = self.db.execute("SELECT relay_id FROM jobs WHERE id=?", (job,)).fetchone()[0]
+            self.assertEqual(relay.wait_task(task)["status"], "completed")
+            d.refresh_status(self.db, job, owner)
+        self.assertEqual(self.submit(), {"jobId": job, "status": "completed"})

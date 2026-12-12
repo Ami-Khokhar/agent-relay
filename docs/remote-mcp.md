@@ -1,6 +1,6 @@
 # Remote MCP access for cloud agents
 
-Status: historical design, not deployment instructions. The [Funnel doorway](funnel-doorway.md) implements the approved #505 status-only job path with a separate listener, keys and tool surface. Roster, free-form input and answer export below are not shipped by that doorway. The communication question in #446 is separate.
+Status: historical design, not deployment instructions. The [Funnel doorway](funnel-doorway.md) implements the approved #505 status-only job path with a separate listener, keys and tool surface. Open-ended input requires a separate screened grant. The roster and answer export below remain out of scope. The communication question in #446 is separate.
 
 ## Goal
 

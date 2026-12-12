@@ -450,3 +450,11 @@ One request asks six independent Noul questions about consequences and
 uncertainty. Local code applies thresholds and holds unavailable assessments.
 The integration sends task text and the public policy rubric to TypeSafe.
 No model answer grants new permissions.
+
+## Explicitly grant screened task text separately from fixed jobs
+
+Open-ended text changes both authority and data disclosure. Bind the connector
+to a specific local profile at key issuance, screen outside the public listener,
+and recheck the grant and request after the provider returns. The owner router
+may consume one automatic claim only for an allow verdict and explicit auto
+mode. Other outcomes stop locally. The connector receives status only.
