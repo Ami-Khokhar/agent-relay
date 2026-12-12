@@ -88,7 +88,7 @@ class WorkerLaunchabilityTests(unittest.TestCase):
         self.assertEqual(relay.reload()[0], 200)
         self.assertEqual(relay.run_task(agentId="stdio", input="test")["status"], "completed")
 
-    def test_queued_task_uses_actual_spawn_and_keeps_actionable_reason(self):
+    def test_queued_task_rechecks_executable_before_spawn(self):
         command = self.root / "toy-worker"
         self.make_worker(command)
         relay = self.start([
@@ -105,6 +105,7 @@ class WorkerLaunchabilityTests(unittest.TestCase):
         outcome = relay.wait_task(queued["id"])
         self.assertEqual(outcome["status"], "failed")
         self.assertIn("worker_start_failed:", outcome["error"])
+        self.assertIn("worker_command_unavailable", outcome["error"])
         self.assertIn("effective PATH", outcome["error"])
 
     def test_malformed_config_refuses_only_direct_submission_without_creating_task(self):

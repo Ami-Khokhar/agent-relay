@@ -35,8 +35,8 @@ Discovery reports a live local check for the default invocation. A direct task
 checks its effective cwd and command outside the shared lock and refuses a known
 blocker before creation, after checking for a replay. Admission rechecks replay
 and the registry identity under the lock; filesystem state can still change.
-Queued work reaches actual process startup, which is authoritative. Internal
-workflow attempts also reach startup so failed attempts retain configured retries.
+Dispatch repeats the check outside the lock before process startup. Internal
+workflow attempts also reach dispatch so failed attempts retain configured retries.
 HTTP and unsupported-platform workers remain unverified rather than probed.
 
 ## The release-check timer can migrate independently of Relay services
