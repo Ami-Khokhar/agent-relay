@@ -62,7 +62,7 @@ TOKEN_ENV = ("AGENT_RELAY_TOKEN", "A2A_RELAY_TOKEN")
 AGENT_ID_RE = re.compile(r"[A-Za-z0-9_.~-]+")
 ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 TASK_FIELDS = {"agentId", "input", "sessionId", "requestId", "timeoutMs", "cwd", "parentTaskId",
-               "waitMs", "options", "readOnly", "doorwayPin", "doorwayAuto"}
+               "waitMs", "options", "readOnly", "doorwayPin", "doorwayAuto", "doorwayState"}
 # A role is a named bundle of instructions the owner attaches to a worker in the registry.
 ROLE_FIELDS = {"description", "prompt", "promptFile", "delivery", "inputHeader"}
 ROLE_DELIVERIES = ("prepend", "adapter")
@@ -1134,7 +1134,7 @@ def _sandboxed(agent, task, argv):
     )
     if task.get("_doorway_auto"):
         # Extend the native tree protections to the private inbox and common key directories.
-        private = [os.environ["AGENT_RELAY_DOORWAY_STATE"], Path.home() / ".ssh", Path.home() / ".aws"]
+        private = [task["_doorway_state"], Path.home() / ".ssh", Path.home() / ".aws"]
         for index, directory in enumerate(private):
             path = os.path.realpath(directory)
             params[f"D{index}"] = path
@@ -2391,7 +2391,7 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
     """
     if not isinstance(request, dict):
         return 400, {"error": "invalid_request"}
-    if not _doorway and ({"doorwayPin", "doorwayAuto"} & set(request)):
+    if not _doorway and ({"doorwayPin", "doorwayAuto", "doorwayState"} & set(request)):
         return 400, {"error": "unknown_field", "message": "doorway fields require /v1/doorway-tasks"}
     unknown = sorted(set(request) - TASK_FIELDS)
     if unknown:
@@ -2402,7 +2402,7 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
         return 404, {"error": "unknown_agent"}
     if _doorway:
         auto = request.get("doorwayAuto")
-        if set(request) - {"agentId", "input", "requestId", "cwd", "readOnly", "doorwayPin", "doorwayAuto"}:
+        if set(request) - {"agentId", "input", "requestId", "cwd", "readOnly", "doorwayPin", "doorwayAuto", "doorwayState"}:
             return 400, {"error": "doorway_policy_mismatch", "message": "unsupported doorway fields"}
         if (not native_worker.valid_pin(request.get("doorwayPin"))
                 or request.get("readOnly") is not True
@@ -2411,7 +2411,9 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
                 or not isinstance(auto, bool)):
             return 400, {"error": "doorway_policy_mismatch",
                          "message": "doorwayPin, absolute cwd, readOnly true and boolean doorwayAuto are required"}
-        if auto and not os.path.isabs(os.environ.get("AGENT_RELAY_DOORWAY_STATE", "")):
+        state = os.environ.get("AGENT_RELAY_DOORWAY_STATE", "")
+        if auto and (not os.path.isabs(state) or not os.path.isdir(state)
+                     or os.path.realpath(state) != request.get("doorwayState")):
             return 400, {"error": "doorway_policy_mismatch", "message": "configure protected doorway state"}
         if auto and (agent.get("type") not in ("command", "stdio")
                      or not isinstance(agent.get("readOnly"), dict)
@@ -2551,7 +2553,9 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
         }
         if _doorway:
             task["_doorway_pin"] = request["doorwayPin"]
-            task["_doorway_auto"] = request.get("doorwayAuto", False)
+            task["_doorway_auto"] = request["doorwayAuto"]
+            if task["_doorway_auto"]:
+                task["_doorway_state"] = request["doorwayState"]
         if parent is None:
             task.update(depth=0, _lineage=[agent["id"]], _delegated=0)
             task["_root"] = task
