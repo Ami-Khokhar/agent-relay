@@ -458,3 +458,12 @@ to a specific local profile at key issuance, screen outside the public listener,
 and recheck the grant and request after the provider returns. The owner router
 may consume one automatic claim only for an allow verdict and explicit auto
 mode. Other outcomes stop locally. The connector receives status only.
+
+## Give agents a short test loop before full verification
+
+A filename search missed related doorway tests and dotted imports could
+resolve an installed package. Keep the existing full verifier and add a
+standard-library selector with explicit subsystem groups. Empty and all-skipped
+runs fail. Read-only PR checks cover minimum Python, targeted lint and the
+relevant native and Rust tests without invoking any model. Runtime dependencies,
+public protocols and Gatekeeper's merge policy stay unchanged.
