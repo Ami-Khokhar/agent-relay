@@ -36,9 +36,9 @@ class EdgeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
             root = Path(tmp)
             path = root / "broker"
-            toy = {"agentId": "local", "cwd": "/", "input": "private"}
+            toy = {"agentId": "local", "cwd": tmp, "input": "private"}
             (root / "profiles.json").write_text(json.dumps({
-                "toy": toy, "safe": dict(toy, doorwayImage="sha256:" + "a"*64)}))
+                "toy": toy, "safe": dict(toy, doorwayPin="a"*64)}))
             (root / "profiles.json").chmod(0o600)
             db = stack.enter_context(contextlib.closing(d.connect(root / "doorway.sqlite3")))
             (root / "doorway.sqlite3").chmod(0o600)
