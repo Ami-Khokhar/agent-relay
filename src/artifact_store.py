@@ -621,6 +621,10 @@ def reply(comment_id, body, author="agent"):
         item = {"id": "r" + secrets.token_hex(3), "author": norm_handle(author, default="@agent"),
                 "body": body, "created": now_iso()}
         comment.setdefault("replies", []).append(item)
+        # New thread activity requeues it for its other addressed handles.
+        # Keep the reply author's claim so their own reply is not echoed back.
+        comment["claims"] = {handle: claim for handle, claim in (comment.get("claims") or {}).items()
+                             if handle == item["author"]}
         save(artifact)
         return item
 

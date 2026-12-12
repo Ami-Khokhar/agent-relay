@@ -658,6 +658,10 @@ pub fn reply(comment_id: &str, body: &str, author: &str) -> Result<Value, String
     };
     if let Some(comment) = artifact.comments.iter_mut().find(|c| c.id == comment_id) {
         comment.replies.push(item.clone());
+        // A reply is new activity on the thread, so make it available to
+        // previously notified handles again. Keep the author's claim to avoid
+        // echoing their own reply back into their inbox.
+        comment.claims.retain(|handle, _| handle == &item.author);
     }
     save_artifact(&mut artifact).map_err(|e| e.to_string())?;
     Ok(serde_json::to_value(item).unwrap_or_else(|_| json!({})))
@@ -691,7 +695,7 @@ pub fn release(comment_id: &str, handle: &str) -> Result<Value, String> {
     let mut artifact = artifact_of_comment(comment_id).ok_or("not_found")?;
     let mut updated = None;
     if let Some(comment) = artifact.comments.iter_mut().find(|c| c.id == comment_id) {
-        if comment.claims.remove(&handle).is_none() { return Err("not_found".into()); }
+        comment.claims.remove(&handle);
         updated = Some(comment.clone());
     }
     let comment = updated.ok_or("not_found")?;
@@ -1208,7 +1212,7 @@ mod tests {
     }
 
     #[test]
-    fn release_hands_a_claim_back_and_a_missing_claim_is_not_found() {
+    fn release_hands_a_claim_back_and_is_idempotent() {
         let _env = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let dir = scratch_dir();
         std::env::set_var("AGENT_ARTIFACTS_DIR", &dir);
@@ -1222,11 +1226,49 @@ mod tests {
         assert_eq!(ids(&inbox("demo", query).unwrap()), vec![id.clone()]);
         let released = release(&id, "@bob").unwrap();
         assert_eq!(released["delivery"][0]["state"], "queued");
-        assert!(release(&id, "@bob").is_err(), "no claim left to release");
+        assert_eq!(release(&id, "@bob").unwrap()["id"], id);
+        assert!(release("missing", "@bob").is_err());
         let mut again = inbox_query("@bob");
         again.lease = Some(30);
         assert_eq!(ids(&inbox("demo", again).unwrap()), vec![id.clone()],
             "a released claim is delivered again");
+        std::env::remove_var("AGENT_ARTIFACTS_DIR");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reply_requeues_thread_for_other_handles_without_echoing_to_author() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = scratch_dir();
+        std::env::set_var("AGENT_ARTIFACTS_DIR", &dir);
+        let mut item = artifact();
+        attach(&mut item, "@ann", Some("s-ann"), None, "origin").unwrap();
+        attach(&mut item, "@bob", Some("s-bob"), None, "origin").unwrap();
+        save_artifact(&mut item).unwrap();
+        let comment = add_comment("demo", "please review", "owner", None, None,
+            Some(vec!["@ann".into(), "@bob".into()])).unwrap();
+        let id = comment["id"].as_str().unwrap().to_string();
+
+        for handle in ["@ann", "@bob"] {
+            let mut query = inbox_query(handle);
+            query.lease = Some(30);
+            assert_eq!(ids(&inbox("demo", query).unwrap()), vec![id.clone()]);
+        }
+        assert_eq!(inbox("demo", inbox_query("@ann")).unwrap()["comments"], json!([]));
+        assert_eq!(inbox("demo", inbox_query("@bob")).unwrap()["comments"], json!([]));
+
+        reply(&id, "Here is the follow-up", "@ann").unwrap();
+
+        let mut bob_query = inbox_query("@bob");
+        bob_query.lease = Some(30);
+        let bob = inbox("demo", bob_query).unwrap();
+        assert_eq!(ids(&bob), vec![id.clone()], "the reply requeues the thread for other handles");
+        assert_eq!(bob["comments"][0]["replies"][0]["author"], "@ann");
+        assert_eq!(inbox("demo", inbox_query("@ann")).unwrap()["comments"], json!([]),
+            "the reply author keeps their claim and does not receive an echo");
+        assert_eq!(inbox("demo", inbox_query("@bob")).unwrap()["comments"], json!([]),
+            "a new claim remains protected by its existing lease");
+
         std::env::remove_var("AGENT_ARTIFACTS_DIR");
         let _ = fs::remove_dir_all(&dir);
     }
