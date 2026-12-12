@@ -124,12 +124,12 @@ def profiles_at(root, *, isolated=False):
         for key, p in data.items():
             if not NAME.fullmatch(key) or not isinstance(p, dict):
                 raise ValueError
-            if "doorwayImage" in p and (
-                    not isinstance(p["doorwayImage"], str)
-                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", p["doorwayImage"])
-                    or p.get("cwd") != "/"):
+            if "doorwayPin" in p and (
+                    not isinstance(p["doorwayPin"], str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", p["doorwayPin"])
+                    or p.get("cwd") == "/"):
                 raise ValueError
-            if set(p) - {"doorwayImage"} != {"agentId", "cwd", "input"} or not all(
+            if set(p) - {"doorwayPin"} != {"agentId", "cwd", "input"} or not all(
                     isinstance(x, str) and x.strip() for x in p.values()):
                 raise ValueError
             if not NAME.fullmatch(p["agentId"]) or not Path(p["cwd"]).is_absolute():
@@ -137,7 +137,7 @@ def profiles_at(root, *, isolated=False):
             if len(p["input"]) > 4096 or len(p["cwd"]) > 1024:
                 raise ValueError
         if isolated:
-            return {k: v for k, v in data.items() if "doorwayImage" in v}
+            return {k: v for k, v in data.items() if "doorwayPin" in v}
         return data
     except (ValueError, UnicodeError) as exc:
         raise Refusal("invalid private profiles.json") from exc
@@ -311,8 +311,9 @@ def dispatch_tool(db, principal, profiles, name, args, now=None):
 def approval_view(row, profile):
     effective = {"agentId": profile["agentId"], "cwd": profile["cwd"], "input": profile["input"],
                  "readOnly": True, "requestId": "doorway-" + row["id"]}
-    if "doorwayImage" in profile:
-        effective["doorwayImage"] = profile["doorwayImage"]
+    if "doorwayPin" in profile:
+        effective["doorwayPin"] = profile["doorwayPin"]
+        effective["doorwayAuto"] = False
     # Job ID and connector identity bind the exact effective payload to one request.
     digest = fingerprint([row["id"], row["principal"], row["profile"], row["request_id"], effective])
     return effective, digest
@@ -345,7 +346,7 @@ def approve(db, profiles, job, digest, relay, now=None):
     # Claim is the authorization point. A revoke serialized before it wins.
     # No replay is permitted after claiming, including after a lost reply.
     try:
-        path = "/v1/doorway-tasks" if "doorwayImage" in effective else "/v1/tasks"
+        path = "/v1/doorway-tasks" if "doorwayPin" in effective else "/v1/tasks"
         result = relay("POST", path, effective)
     except RelayAdmissionRefusal:
         db.execute("UPDATE jobs SET status='refused' WHERE id=? AND status='claimed'", (job,))
