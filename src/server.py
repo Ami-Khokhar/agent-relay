@@ -2456,7 +2456,7 @@ def _team_create_child(request):
 
 def _team_read_only_communication_refusal(agent, communication):
     if (communication != "none" and (agent.get("readOnly") or {}).get("sandbox")
-            and _owner_token_in_environment()):
+            and _sandbox_available() and _owner_token_in_environment()):
         return (
             "The relay process has AGENT_RELAY_TOKEN or A2A_RELAY_TOKEN in its environment, so a "
             "sandboxed read-only team task could read the owner token now that the relay port is "

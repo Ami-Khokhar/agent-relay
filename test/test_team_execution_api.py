@@ -385,6 +385,15 @@ class TeamExecutionAPI(unittest.TestCase):
         self.assertEqual(failure[0], "team_communication_changed")
         self.assertIsNone(server._dispatch_plan({**worker, "communication": "none"}, task)[2])
 
+    def test_unavailable_sandbox_reports_unsupported_even_with_owner_token(self):
+        worker = {"id": "worker", "type": "stdio", "communication": "poll",
+                  "readOnly": {"sandbox": True}}
+        task = {"input": "read", "readOnly": True, "_team_communication": "poll"}
+        with mock.patch.object(server, "_sandbox_available", return_value=False), \
+                mock.patch.object(server, "_owner_token_in_environment", return_value=True):
+            _, _, error = server._dispatch_plan(worker, task)
+        self.assertEqual(error[0], "read_only_unsupported")
+
     def test_queued_read_only_team_rechecks_sandbox_credential_guard_before_worker_start(self):
         original = {"id": "worker", "type": "stdio", "command": sys.executable,
                     "args": ["-c", "raise SystemExit(1)"], "communication": "poll",
@@ -399,7 +408,8 @@ class TeamExecutionAPI(unittest.TestCase):
         # The channel stays enabled, but this otherwise compatible change adds the sandbox.
         server.AGENTS = {"worker": {**original, "communication": "push",
                                     "readOnly": {"sandbox": True}}}
-        with mock.patch.object(server, "_owner_token_in_environment", return_value=True):
+        with mock.patch.object(server, "_owner_token_in_environment", return_value=True), \
+                mock.patch.object(server, "_sandbox_available", return_value=True):
             server._drain()
         status, failed = self.call("GET", f"/v1/tasks/{task_id}?waitMs=5000")
         self.assertEqual((status, failed["status"]), (200, "failed"), failed)

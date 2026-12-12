@@ -177,6 +177,19 @@ class TeamWakeTests(unittest.TestCase):
                           (assignments["b"], "dispatched", None)])
         self.assertEqual(len(self.children), 3)
 
+    def test_owner_token_refusal_is_skipped_without_error_logging(self):
+        self.record_prior_dispatch()
+        self.message()
+
+        def refuse(*_args):
+            raise TeamExecutionError(409, "team_owner_token_exposed", "blocked")
+
+        with mock.patch("team_wake.logging.exception") as log:
+            results = TeamWake(self.store, refuse).wake(self.run_id, "worker")
+        self.assertEqual((results[0]["status"], results[0]["reason"]),
+                         ("skipped", "team_owner_token_exposed"))
+        log.assert_not_called()
+
     def test_unexpected_wake_exception_is_logged_and_reported_failed(self):
         self.record_prior_dispatch()
         self.message()

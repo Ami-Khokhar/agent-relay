@@ -267,7 +267,8 @@ class TeamAPI(unittest.TestCase):
         _, assigned = self.call("POST", f"/v1/teams/{run_id}/assignments", body={
             "participantId": "worker", "assignment": "research", "purpose": "research"})
         assignment_id = assigned["team"]["assignments"][0]["id"]
-        with mock.patch.dict(os.environ, {"AGENT_RELAY_TOKEN": "owner-secret"}):
+        with mock.patch.dict(os.environ, {"AGENT_RELAY_TOKEN": "owner-secret"}), \
+                mock.patch.object(server, "_sandbox_available", return_value=True):
             status, refused = self.call("POST", f"/v1/teams/{run_id}/dispatch", body={
                 "assignmentId": assignment_id, "requestId": "exposed-owner"})
         self.assertEqual((status, refused["error"]), (409, "team_owner_token_exposed"))
