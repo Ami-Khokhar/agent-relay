@@ -152,7 +152,7 @@ proxies. Do not tunnel it, attach a company repo, or reuse either role's key.
    different, profile-scoped MCP key via
    `python3 -m src.doorway_poll --state /tmp/example-inbox key-add demo toy`.
 3. Start `python3 -m src.doorway_poll --state /tmp/example-inbox serve-inbox`.
-   Send a `submit_job` MCP tool call to `http://127.0.0.1:43126/mcp` with the
+   Send a `submit_job` MCP tool call to `http://127.0.0.1:43129/mcp` with the
    MCP key, only the profile alias, and an idempotency request ID.
 4. Run `python3 -m src.doorway_poll --state /tmp/example-local sync-once` on
    the runner side. The authenticated pull sends only configured profile alias
@@ -166,7 +166,7 @@ proxies. Do not tunnel it, attach a company repo, or reuse either role's key.
    --state /tmp/example-local inspect JOB`, check the exact read-only local
    payload, then explicitly approve it as local owner (or use `deny`):
    `python3 -m src.cloud_doorway --state /tmp/example-local --relay-port 43124
-   --inbox-port 43126 approve JOB DIGEST_FROM_INSPECT`. Use the same inbox
+   --inbox-port 43129 approve JOB DIGEST_FROM_INSPECT`. Use the same inbox
    port and private runner key as `sync-once`. Direct jobs from the earlier
    local doorway still do not require an inbox.
    Once known, update job status with the local `refresh` command and run

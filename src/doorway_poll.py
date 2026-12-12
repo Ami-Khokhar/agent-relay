@@ -281,7 +281,7 @@ def main():
     command.add_argument("profiles", nargs="+")
     sub.add_parser("key-revoke").add_argument("name")
     for name in ("serve-inbox", "sync-once"):
-        sub.add_parser(name).add_argument("--port", type=int, default=43126)
+        sub.add_parser(name).add_argument("--port", type=int, default=43129)
     cfg = parser.parse_args()
     os.umask(0o077)
     root = cfg.state
