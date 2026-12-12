@@ -412,6 +412,18 @@ Narrowing the Bearer pattern to 16+ token characters stopped a prose mention ("B
 
 The eight branches named in #277 have a recorded disposition. Six landed another way: `claude/agent-options` in #61, `feat/role-based-workers` in #174, `claude/deployed-version` in #57, `claude/wait-signals` in #58, `claude/no-input-echo` in #55, and `add-agent-relay-skill` in the shipped skill. `chore/local-docs-and-skills` is dead: its factory and gatekeeper material is deliberately local-only under the documentation policy from #140, not a shipped path. `feat/named-sessions` remains wanted and is tracked in #468; the branch stays until that issue lands. The six landed branches and the dead one were deleted. Consequence: a local branch either maps to a merged commit, a live issue, or a recorded local-only decision.
 
+## Skills over MCP starts as an opt-in local stdio pilot
+
+#483 serves the existing bundled Relay playbook rather than keeping another
+skill copy. The opt-in stdio process snapshots an explicit Markdown allowlist
+and emits the manifest and bytes from the same snapshot. No installer,
+executables, arbitrary file mapping, or extra tool authority are published.
+Legacy MCP clients still get the existing tools and can use
+`--install-skill`; compatible modern clients can discover the extension and
+apply their own approvals. Hosted transport remains out of scope: exposing a
+local workflow to vendor clients does not establish an authorized public
+boundary or prove that their workspaces can activate the skill.
+
 ## A known doorway admission refusal is not an unknown dispatch
 
 A Relay owner API response is evidence of non-dispatch only when it is a

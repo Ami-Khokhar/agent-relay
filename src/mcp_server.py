@@ -615,10 +615,11 @@ TOOLS.extend([
 
 
 class RpcError(Exception):
-    def __init__(self, code, message):
+    def __init__(self, code, message, data=None):
         super().__init__(message)
         self.code = code
         self.message = message
+        self.data = data
 
 
 class RelayError(Exception):
@@ -965,10 +966,21 @@ def _relay_request(base_url, path, method="GET", body=None, timeout=10.0):
         return _http_request(base_url, path, method=method, body=body, timeout=timeout)
 
 
-def create_http_handler(base_url=None, timeout=None, artifacts_url=None):
+def _installed_server_info():
+    try:
+        version = release_discovery.installed_version()
+    except (release_discovery.DiscoveryError, UnicodeError):
+        # A broken source install should still be able to expose its tools.
+        version = "unknown"
+    return {"name": "agent-relay", "version": version}
+
+
+def create_http_handler(base_url=None, timeout=None, artifacts_url=None, *, server_info=None):
     base_url = base_url if base_url is not None else RELAY_URL
     timeout = timeout if timeout is not None else REQUEST_TIMEOUT_MS / 1000.0
     artifacts_url = artifacts_url if artifacts_url is not None else ARTIFACT_URL
+
+    server_info = _installed_server_info() if server_info is None else server_info
 
     def handle(rpc):
         method = rpc.get("method")
@@ -999,7 +1011,7 @@ def create_http_handler(base_url=None, timeout=None, artifacts_url=None):
             return {
                 "protocolVersion": "2025-06-18",
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "agent-relay", "version": "0.3.1"},
+                "serverInfo": dict(server_info),
                 "instructions": instructions,
             }
         if method == "tools/list":
@@ -1487,8 +1499,18 @@ def _write(output_stream, lock, value):
 def serve(input_stream=None, output_stream=None, handler=None):
     input_stream = input_stream if input_stream is not None else sys.stdin
     output_stream = output_stream if output_stream is not None else sys.stdout
-    handler = handler if handler is not None else create_http_handler()
+    modern_request = None
+    if handler is None:
+        server_info = _installed_server_info()
+        handler = create_http_handler(server_info=server_info)
+        if os.environ.get("AGENT_RELAY_MCP_SKILLS") == "1":
+            from mcp_skills import is_modern, wrap
+
+            handler = wrap(handler, Path(SOURCE_DIR).parent, RpcError, server_info)
+            modern_request = is_modern
     write_lock = threading.Lock()
+    pending_lock = threading.Lock()
+    pending = {}
     threads = []
     for line in input_stream:
         line = line.strip()
@@ -1507,18 +1529,49 @@ def serve(input_stream=None, output_stream=None, handler=None):
                     "error": {"code": -32600, "message": "Invalid Request"}})
             continue
         if "id" not in rpc:
+            if rpc["method"] == "notifications/cancelled":
+                params = rpc.get("params")
+                request_id = params.get("requestId") if isinstance(params, dict) else None
+                if isinstance(request_id, (str, int)) and not isinstance(request_id, bool):
+                    with pending_lock:
+                        # Only modern requests enter this table. A cancelled
+                        # stdio wait is not a command to cancel a Relay task.
+                        control = pending.get(request_id)
+                        if control is not None:
+                            control.set()
             continue
+        request_id = rpc["id"]
+        control = None
+        if (modern_request is not None and modern_request(rpc) and isinstance(request_id, (str, int))
+                and not isinstance(request_id, bool)):
+            with pending_lock:
+                if request_id in pending:
+                    continue  # Duplicate in-flight JSON-RPC IDs are invalid.
+                control = pending[request_id] = threading.Event()
 
-        def run(rpc=rpc):
+        def run(rpc=rpc, control=control):
+            if control is not None and control.is_set():
+                with pending_lock:
+                    pending.pop(rpc["id"], None)
+                return
             try:
                 result = handler(rpc)
             except RpcError as exc:
-                response = {"jsonrpc": "2.0", "id": rpc["id"], "error": {"code": exc.code, "message": exc.message}}
+                error = {"code": exc.code, "message": exc.message}
+                if exc.data is not None:
+                    error["data"] = exc.data
+                response = {"jsonrpc": "2.0", "id": rpc["id"], "error": error}
             except Exception as exc:  # noqa: BLE001 - report as an internal JSON-RPC error
                 response = {"jsonrpc": "2.0", "id": rpc["id"], "error": {"code": -32603, "message": str(exc)}}
             else:
                 response = {"jsonrpc": "2.0", "id": rpc["id"], "result": result}
-            _write(output_stream, write_lock, response)
+            if control is None:
+                _write(output_stream, write_lock, response)
+            else:
+                with pending_lock:
+                    pending.pop(rpc["id"], None)
+                    if not control.is_set():
+                        _write(output_stream, write_lock, response)
 
         thread = threading.Thread(target=run, daemon=True)
         thread.start()
