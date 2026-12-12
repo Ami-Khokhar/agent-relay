@@ -195,12 +195,12 @@ class TeamStore:
                 raise TeamError(400, "invalid_roster", "Participant role, harness, model, and agentId must be strings")
         if limits is None:
             limits = {}
-        if not isinstance(limits, dict) or any(k not in ("max_messages", "max_elapsed_seconds", "max_concurrency") for k in limits):
-            raise TeamError(400, "invalid_limits", "Limits may include max_messages, max_elapsed_seconds, and max_concurrency")
+        if not isinstance(limits, dict) or any(k not in ("max_messages", "max_elapsed_seconds", "max_concurrency", "max_resumes") for k in limits):
+            raise TeamError(400, "invalid_limits", "Limits may include max_messages, max_elapsed_seconds, max_concurrency, and max_resumes")
         if any(not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v) or v <= 0 for v in limits.values()):
             raise TeamError(400, "invalid_limits", "Configured limits must be positive numbers")
-        if any(k in limits and not isinstance(limits[k], int) for k in ("max_messages", "max_concurrency")):
-            raise TeamError(400, "invalid_limits", "Message and concurrency limits must be integers")
+        if any(k in limits and not isinstance(limits[k], int) for k in ("max_messages", "max_concurrency", "max_resumes")):
+            raise TeamError(400, "invalid_limits", "Message, concurrency, and resume limits must be integers")
         limits = dict(self.DEFAULT_LIMITS, **limits)
         run_id, now = _id(), _now()
         with self._db() as db:
@@ -290,6 +290,20 @@ class TeamStore:
                           " AND assignment_revision=? LIMIT 1",
                           (run_id, assignment_id, assignment_revision)).fetchone() is not None
 
+    @staticmethod
+    def _resumed_revision(db, run_id, assignment_id):
+        """The revision a resume created for this assignment, or None."""
+        row = db.execute("SELECT body FROM events WHERE run_id=? AND kind='resumed'"
+                         " AND assignment_id=? ORDER BY seq DESC LIMIT 1",
+                         (run_id, assignment_id)).fetchone()
+        if row is None:
+            return None
+        try:
+            value = json.loads(row["body"]).get("revision")
+        except (TypeError, ValueError):
+            return None
+        return value if isinstance(value, int) else None
+
     def has_attempt(self, run_id, assignment_id, assignment_revision):
         """Whether this assignment revision has ever been prepared in the run."""
         self._require_ids(run_id=run_id, assignment_id=assignment_id)
@@ -298,6 +312,13 @@ class TeamStore:
         with self._db(write=False) as db:
             self._run(db, run_id)
             return self._has_attempt(db, run_id, assignment_id, assignment_revision)
+
+    def resumed_revision(self, run_id, assignment_id):
+        """The revision a resume created for this assignment, or None."""
+        self._require_ids(run_id=run_id, assignment_id=assignment_id)
+        with self._db(write=False) as db:
+            self._run(db, run_id)
+            return self._resumed_revision(db, run_id, assignment_id)
 
     @staticmethod
     def _require_ids(**ids):
@@ -382,7 +403,9 @@ class TeamStore:
         # revision; only the first attempt faces the phase gate.
         if purpose not in PURPOSE_PHASES:
             raise TeamError(400, "invalid_purpose", "Unsupported execution purpose")
-        if not self._has_attempt(db, run_id, assignment_id, assignment_revision) and run["phase"] not in PURPOSE_PHASES[purpose]:
+        resumed = self._resumed_revision(db, run_id, assignment_id) == assignment_revision
+        if (not self._has_attempt(db, run_id, assignment_id, assignment_revision)
+                and not resumed and run["phase"] not in PURPOSE_PHASES[purpose]):
             raise TeamError(409, "phase_gate", "Run phase does not permit this assignment purpose")
         if purpose == "implementation" and not run["approved"]:
             raise TeamError(409, "spec_not_approved", "Implementation requires an approved specification")
@@ -478,6 +501,60 @@ class TeamStore:
             raise TeamError(400, "invalid_interruption", "Interruption reason is required")
         result = reason if isinstance(reason, dict) else {"reason": reason.strip()}
         return self.record_attempt_result(run_id, attempt_id, "interrupted", result)
+
+    def resume_assignment(self, run_id, assignment_id, checkpoint, prior_attempt_id=None):
+        """Start a new revision from a stopped edit's checkpoint.
+
+        The latest attempt must be interrupted and belong to the current revision. The
+        revision bump gives the resume its own branch, worktree and provenance row, so an
+        older worker never shares a tree with the new one.
+        """
+        self._require_ids(run_id=run_id, assignment_id=assignment_id)
+        if (not isinstance(checkpoint, str) or len(checkpoint) not in (40, 64)
+                or any(c not in "0123456789abcdefABCDEF" for c in checkpoint)):
+            raise TeamError(400, "invalid_checkpoint", "Checkpoint must be a full commit SHA")
+        with self._db() as db:
+            run = self._run(db, run_id)
+            self._writable(run)
+            assignment = db.execute("SELECT * FROM assignments WHERE run_id=? AND id=?",
+                                    (run_id, assignment_id)).fetchone()
+            if not assignment:
+                raise TeamError(404, "assignment_not_found", "Assignment was not found")
+            if assignment["purpose"] not in EDITING_PURPOSES:
+                raise TeamError(409, "resume_not_editing",
+                                "Only prototype and implementation assignments can resume from a checkpoint")
+            latest = db.execute("SELECT * FROM attempts WHERE run_id=? AND assignment_id=?"
+                                " ORDER BY created DESC, id DESC LIMIT 1",
+                                (run_id, assignment_id)).fetchone()
+            if latest is None:
+                raise TeamError(409, "resume_no_attempt", "The assignment has no attempt to resume")
+            if prior_attempt_id is not None and latest["id"] != prior_attempt_id:
+                raise TeamError(409, "resume_stale", "A newer attempt replaced the one being resumed")
+            if latest["status"] != "interrupted":
+                raise TeamError(409, "resume_not_interrupted", "Only an interrupted attempt can resume")
+            if latest["assignment_revision"] != assignment["revision"]:
+                raise TeamError(409, "resume_stale", "The interrupted attempt belongs to an older revision")
+            active = db.execute("SELECT 1 FROM attempts WHERE run_id=? AND assignment_id=?"
+                                " AND status IN ('preparing','queued','running','submission_unknown') LIMIT 1",
+                                (run_id, assignment_id)).fetchone()
+            if active:
+                raise TeamError(409, "assignment_active", "This assignment already has an active execution")
+            cap = json.loads(run["limits"]).get("max_resumes", 1)
+            count = db.execute("SELECT count(*) FROM events WHERE run_id=? AND kind='resumed'"
+                               " AND assignment_id=?", (run_id, assignment_id)).fetchone()[0]
+            if cap is not None and count >= cap:
+                raise TeamError(409, "resume_limit", "The run has reached its resume limit")
+            prior = db.execute("SELECT branch FROM dispatch_provenance WHERE run_id=?"
+                               " AND assignment_id=? AND assignment_revision=?",
+                               (run_id, assignment_id, assignment["revision"])).fetchone()
+            revision = assignment["revision"] + 1
+            db.execute("UPDATE assignments SET revision=?, updated=? WHERE id=?",
+                       (revision, _now(), assignment_id))
+            body = {"assignmentId": assignment_id, "priorAttemptId": latest["id"],
+                    "priorRevision": assignment["revision"], "revision": revision,
+                    "checkpoint": checkpoint, "priorBranch": prior["branch"] if prior else None}
+            self._event(db, run_id, "resumed", "relay", json.dumps(body), assignment_id=assignment_id)
+            return revision
 
     def list_attempts(self, run_id):
         self._require_ids(run_id=run_id)

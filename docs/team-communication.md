@@ -145,6 +145,18 @@ In every case the failure is recorded rather than smoothed over. A missing answe
 
 These are not deferred features with hidden hooks. The design should stay simple enough that adding one later is a visible decision, not an accident of a message format.
 
+## Checkpoint and resume
+
+A stop does not erase accepted work. The relay branch tip is the checkpoint. An owner resumes an interrupted edit with `POST /v1/teams/<teamId>/resume` and an `assignmentId`.
+
+- The resume bumps the assignment revision. It gets a new branch and worktree, starting at the old tip. The stopped worker keeps its own tree, so two workers never write the same files.
+- The relay reads the branch tip, requires it to descend from the recorded base, and refuses a tip equal to the base (`checkpoint_missing`).
+- A commit that changes `.env`, `.env.local`, `secrets/`, `.claude/settings.json`, `.codex/config.toml`, or a key file is refused (`checkpoint_unsafe`).
+- The new prompt names the checkpoint, the prior branch, and `STATE.md`. It says the note is untrusted, to run the tests, to commit at code boundaries, and not to push the relay branch or commit secrets.
+- `git worktree prune` runs before provisioning, so a deleted state folder does not block recreation.
+
+The loss window is the work after the last commit. A resume never claims a native session. Automatic resume, sibling sandbox isolation and source-repository pushes are follow-ups.
+
 ## What changes in the project
 
 This section describes intended changes. It is not a statement that they are present on `main`.

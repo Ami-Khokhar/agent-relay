@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
-from team_worktrees import WorktreeError, provision_edit_worktree
+from team_worktrees import WorktreeError, checkpoint_for, provision_edit_worktree
 
 
 class TeamWorktreeTests(unittest.TestCase):
@@ -34,6 +34,10 @@ class TeamWorktreeTests(unittest.TestCase):
 
     def git_run(self, cwd, *args):
         return subprocess.check_output([self.git, "-C", str(cwd), *args], text=True).strip()
+
+    def commit(self, cwd, message):
+        self.git_run(cwd, "-c", "user.name=Test", "-c", "user.email=test@localhost",
+                     "commit", "--quiet", "-m", message)
 
     def provision(self, worker):
         return provision_edit_worktree(str(self.source), self.state, "run-1", worker,
@@ -120,6 +124,60 @@ class TeamWorktreeTests(unittest.TestCase):
         hook.chmod(0o700)
         self.provision("worker")
         self.assertFalse(marker.exists())
+
+    def test_a_resume_revision_gets_its_own_worktree_and_branch(self):
+        first = self.provision("worker")
+        Path(first["cwd"], "shared.txt").write_text("checkpoint\n")
+        self.git_run(first["cwd"], "add", "shared.txt")
+        self.commit(first["cwd"], "checkpoint")
+        tip = self.git_run(first["cwd"], "rev-parse", "HEAD")
+        second = provision_edit_worktree(str(self.source), self.state, "run-1", "worker", tip,
+                                         self.git, revision=2)
+        self.assertNotEqual((second["cwd"], second["branch"]), (first["cwd"], first["branch"]))
+        self.assertEqual(Path(second["cwd"], "shared.txt").read_text(), "checkpoint\n")
+        self.assertEqual(self.git_run(second["cwd"], "rev-parse", "HEAD"), tip)
+        self.assertEqual(second["base_revision"], tip)
+
+    def test_a_deleted_owned_worktree_is_pruned_and_recreated(self):
+        first = self.provision("worker")
+        shutil.rmtree(first["cwd"])
+        again = self.provision("worker")
+        self.assertEqual(again["cwd"], first["cwd"])
+        self.assertEqual(self.git_run(again["cwd"], "rev-parse", "HEAD"), self.base)
+
+    def test_checkpoint_for_reads_the_tip_and_names_secret_paths(self):
+        first = self.provision("worker")
+        Path(first["cwd"], "STATE.md").write_text("next: run tests\n")
+        Path(first["cwd"], ".env").write_text("SECRET=1\n")
+        self.git_run(first["cwd"], "add", "STATE.md", ".env")
+        self.commit(first["cwd"], "checkpoint")
+        tip = self.git_run(first["cwd"], "rev-parse", "HEAD")
+        provenance = {"source_repo": str(self.source), "base_commit": self.base,
+                      "branch": first["branch"], "worktree": first["cwd"]}
+        point = checkpoint_for(provenance, self.git)
+        self.assertEqual(point["commit"], tip)
+        self.assertIn("STATE.md", point["changed"])
+        self.assertEqual(point["unsafe"], [".env"])
+
+    def test_checkpoint_for_uses_the_branch_when_the_worktree_is_gone(self):
+        first = self.provision("worker")
+        Path(first["cwd"], "shared.txt").write_text("checkpoint\n")
+        self.git_run(first["cwd"], "add", "shared.txt")
+        self.commit(first["cwd"], "checkpoint")
+        tip = self.git_run(first["cwd"], "rev-parse", "HEAD")
+        provenance = {"source_repo": str(self.source), "base_commit": self.base,
+                      "branch": first["branch"], "worktree": first["cwd"]}
+        shutil.rmtree(first["cwd"])
+        point = checkpoint_for(provenance, self.git)
+        self.assertEqual(point["commit"], tip)
+
+    def test_checkpoint_for_returns_the_base_when_nothing_was_committed(self):
+        first = self.provision("worker")
+        provenance = {"source_repo": str(self.source), "base_commit": self.base,
+                      "branch": first["branch"], "worktree": first["cwd"]}
+        point = checkpoint_for(provenance, self.git)
+        self.assertEqual(point["commit"], self.base)
+        self.assertEqual(point["changed"], [])
 
 
 if __name__ == "__main__":

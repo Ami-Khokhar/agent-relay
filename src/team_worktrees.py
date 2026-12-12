@@ -10,6 +10,11 @@ import team_git
 
 _TIMEOUT = 20
 _REVISION = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
+# The checkpoint guard refuses a commit that changes a known secret path. It is a
+# filename check, not a content scan; the prompt also forbids committing secrets.
+_UNSAFE_PATHS = (".env", ".env.local", ".claude/settings.json", ".codex/config.toml")
+_UNSAFE_DIRS = ("secrets",)
+_UNSAFE_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
 
 
 class WorktreeError(RuntimeError):
@@ -33,8 +38,27 @@ def _digest(value):
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:20]
 
 
-def _owned_path(state_dir, run_id, participant_id):
-    return Path(state_dir) / "worktrees" / _digest(run_id) / _digest(participant_id)
+def _owned_path(state_dir, run_id, participant_id, revision=1):
+    base = Path(state_dir) / "worktrees" / _digest(run_id)
+    key = _digest(participant_id)
+    return base / key if revision == 1 else base / "{}-r{}".format(key, revision)
+
+
+def _branch_name(run_id, participant_id, revision=1):
+    branch = "relay/team/{}/{}".format(_digest(run_id), _digest(participant_id))
+    # A ref cannot be both a file and a directory, so a resumed branch is a sibling of
+    # the first one, not a child path under it.
+    return branch if revision == 1 else "{}-r{}".format(branch, revision)
+
+
+def _unsafe_path(path):
+    normalized = path.replace("\\", "/").strip("/")
+    if normalized in _UNSAFE_PATHS or normalized.rsplit("/", 1)[-1].startswith(".env"):
+        return True
+    parts = normalized.split("/")
+    if any(part in _UNSAFE_DIRS for part in parts[:-1]):
+        return True
+    return normalized.endswith(_UNSAFE_SUFFIXES)
 
 
 @contextmanager
@@ -74,17 +98,22 @@ def _verify_existing(git_path, target, common, branch, base, hooks_path):
         raise WorktreeError("existing worktree does not descend from requested base revision")
 
 
-def provision_edit_worktree(source_repo, state_dir, run_id, participant_id, base_commit, git_path):
+def provision_edit_worktree(source_repo, state_dir, run_id, participant_id, base_commit, git_path,
+                            revision=1):
     """Create or verify the owned participant worktree and return its execution context.
 
     Research and read-only tasks should not call this function. The source checkout is never
     reset, checked out, committed, merged, or pushed; Git only gains a linked worktree and a
-    local branch. Existing owned worktrees are reused without moving their HEAD.
+    local branch. Existing owned worktrees are reused without moving their HEAD. A resume
+    passes a revision above 1 and a checkpoint commit as ``base_commit``; it gets a distinct
+    branch and worktree, so a live older worker never shares its tree.
     """
     if not isinstance(run_id, str) or not run_id or not isinstance(participant_id, str) or not participant_id:
         raise WorktreeError("run_id and participant_id must be nonempty strings")
     if not isinstance(base_commit, str) or not _REVISION.fullmatch(base_commit):
         raise WorktreeError("base_commit must be a full 40- or 64-character commit SHA")
+    if not isinstance(revision, int) or isinstance(revision, bool) or revision < 1:
+        raise WorktreeError("revision must be a positive integer")
     if not isinstance(source_repo, (str, os.PathLike)) or not Path(source_repo).is_absolute():
         raise WorktreeError("source_repo must be an absolute path to the canonical checkout root")
     source_input = Path(source_repo)
@@ -124,9 +153,8 @@ def provision_edit_worktree(source_repo, state_dir, run_id, participant_id, base
             raise WorktreeError("{} must be a real directory: {}".format(label, exc)) from exc
     if any(hooks_path.iterdir()):
         raise WorktreeError("hook suppression path must be an empty directory")
-    target = _owned_path(state, run_id, participant_id)
-    run_key, participant_key = _digest(run_id), _digest(participant_id)
-    branch = "relay/team/{}/{}".format(run_key, participant_key)
+    target = _owned_path(state, run_id, participant_id, revision)
+    branch = _branch_name(run_id, participant_id, revision)
 
     _, top = _git(git_path, source, "rev-parse", "--show-toplevel", hooks_path=hooks_path)
     if Path(top).resolve() != source:
@@ -142,6 +170,9 @@ def provision_edit_worktree(source_repo, state_dir, run_id, participant_id, base
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if not target.parent.resolve().is_relative_to(worktrees.resolve()):
             raise WorktreeError("owned worktree parent escapes configured state directory")
+        # A state folder can be deleted while its worktree registration survives. Prune
+        # stale registrations first so recreation is not refused as "already checked out".
+        _git(git_path, source, "worktree", "prune", "--expire=now", hooks_path=hooks_path)
         if os.path.lexists(target):
             _verify_existing(git_path, target, common, branch, base, hooks_path)
         else:
@@ -170,3 +201,46 @@ def provision_edit_worktree(source_repo, state_dir, run_id, participant_id, base
                 raise WorktreeError("owned worktree must be a real directory: {}".format(exc)) from exc
             _verify_existing(git_path, target, common, branch, base, hooks_path)
     return {"cwd": str(target), "branch": branch, "base_revision": base}
+
+
+def checkpoint_for(provenance, git_path):
+    """Resolve a dispatched edit's branch tip as a resume checkpoint.
+
+    The worktree is used when it still sits on the recorded branch. If it is gone or
+    detached, the branch ref in the source repository is authoritative. The guard reads
+    path names between the recorded base and the tip, so it never inspects file contents.
+    """
+    if not isinstance(provenance, dict):
+        raise WorktreeError("dispatch provenance is required")
+    source = provenance.get("source_repo")
+    base = provenance.get("base_commit")
+    branch = provenance.get("branch")
+    worktree = provenance.get("worktree")
+    if not isinstance(source, str) or not os.path.isabs(source):
+        raise WorktreeError("recorded source repository is missing")
+    if not isinstance(base, str) or not _REVISION.fullmatch(base):
+        raise WorktreeError("recorded base commit is missing")
+    if not isinstance(branch, str) or not branch:
+        raise WorktreeError("recorded relay branch is missing")
+    if team_git.executable(git_path) is None:
+        raise WorktreeError("git_path must be an absolute path to an executable git")
+    cwd, ref = Path(source), "refs/heads/" + branch
+    if isinstance(worktree, str) and worktree:
+        candidate = Path(worktree)
+        if candidate.is_dir() and os.path.lexists(candidate / ".git"):
+            rc, current = _git(git_path, candidate, "symbolic-ref", "--quiet", "--short", "HEAD",
+                               allow=(0, 1))
+            if rc == 0 and current == branch:
+                cwd, ref = candidate, "HEAD"
+    rc, tip = _git(git_path, cwd, "rev-parse", "--verify", ref + "^{commit}", allow=(0, 128))
+    if rc != 0 or not _REVISION.fullmatch(tip):
+        raise WorktreeError("relay branch {} is missing; the checkpoint cannot be read".format(branch))
+    ancestor, _ = _git(git_path, cwd, "merge-base", "--is-ancestor", base, tip, allow=(0, 1))
+    if ancestor != 0:
+        raise WorktreeError("checkpoint {} does not descend from recorded base {}".format(tip, base))
+    _, listing = _git(git_path, cwd, "log", "--name-only", "--pretty=format:",
+                      "{}..{}".format(base, tip))
+    changed = sorted({line for line in listing.splitlines() if line})
+    return {"commit": tip, "base": base, "branch": branch,
+            "worktree": worktree if isinstance(worktree, str) else None,
+            "changed": changed, "unsafe": [path for path in changed if _unsafe_path(path)]}
