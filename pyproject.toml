@@ -5,3 +5,9 @@ description = "Local HTTP and MCP relay for delegating new tasks between coding 
 requires-python = ">=3.9"
 license = { text = "MIT" }
 dependencies = []
+
+[tool.ruff]
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["F401", "F811", "F821", "F823"]
