@@ -310,6 +310,28 @@ TOOLS = [
         "annotations": {"readOnlyHint": True, "openWorldHint": True},
     },
     {
+        "name": "create_session",
+        "description": "Create a named relay session for grouping tasks and workflows.",
+        "inputSchema": {"type": "object", "required": ["name"], "additionalProperties": False,
+                        "properties": {"name": {"type": "string", "minLength": 1}}},
+        "annotations": {"readOnlyHint": False, "openWorldHint": True},
+    },
+    {
+        "name": "list_sessions",
+        "description": "List relay sessions, optionally filtered by name.",
+        "inputSchema": {"type": "object", "additionalProperties": False,
+                        "properties": {"name": {"type": "string", "minLength": 1}}},
+        "annotations": {"readOnlyHint": True, "openWorldHint": True},
+    },
+    {
+        "name": "rename_session",
+        "description": "Rename a relay session by its ID.",
+        "inputSchema": {"type": "object", "required": ["sessionId", "name"], "additionalProperties": False,
+                        "properties": {"sessionId": {"type": "string", "minLength": 1, "maxLength": 128},
+                                       "name": {"type": "string", "minLength": 1}}},
+        "annotations": {"readOnlyHint": False, "openWorldHint": True},
+    },
+    {
         "name": "delegate",
         "description": "Send a new task to another coding agent (pi, Codex, OpenCode, Claude Code). Use for delegation, orchestration, fan-out, and second opinions. When called from an agent the relay itself started, the relay enforces its delegation policy (allowed targets, no cycles, depth and task budgets) and may refuse the task. The call returns as soon as the relay queues the task and never waits on its own; read it later with get_task or list_tasks, cancel it with cancel_task, or block on it by passing waitMs or calling wait_task with a maxWaitMs. Returns the task object (the existing task when requestId matches an earlier submission). Task objects leave out `input` and carry `inputChars` (its length) instead; get_task with includeInput returns it.",
         "inputSchema": {
@@ -1052,6 +1074,23 @@ def create_http_handler(base_url=None, timeout=None, artifacts_url=None, *, serv
             elif name == "list_agents":
                 _arguments_for(rpc, [])
                 value = _relay_request(base_url, "/v1/agents", timeout=timeout)
+            elif name == "create_session":
+                args = _arguments_for(rpc, ["name"])
+                _non_empty(args, "name")
+                value = _relay_request(base_url, "/v1/sessions", method="POST", body={"name": args["name"]}, timeout=timeout)
+            elif name == "list_sessions":
+                args = _arguments_for(rpc, ["name"])
+                path = "/v1/sessions"
+                if "name" in args:
+                    _non_empty(args, "name")
+                    path += "?" + urlencode({"name": args["name"]})
+                value = _relay_request(base_url, path, timeout=timeout)
+            elif name == "rename_session":
+                args = _arguments_for(rpc, ["sessionId", "name"])
+                _non_empty(args, "sessionId", 128)
+                _non_empty(args, "name")
+                path = "/v1/sessions/" + quote(args["sessionId"], safe="") + "/rename"
+                value = _relay_request(base_url, path, method="POST", body={"name": args["name"]}, timeout=timeout)
             elif name == "delegate":
                 args = _arguments_for(rpc, ["agentId", "input", "sessionId", "requestId",
                                             "timeoutMs", "cwd", "options", "readOnly", "waitMs"])
