@@ -403,9 +403,15 @@ class Doorway(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
+    def authorize(self, header):
+        self.principal = authenticate(self.server.db, header, int(time.time()))
+
+    def invoke(self, name, args):
+        return dispatch_tool(self.server.db, self.principal, self.profiles(), name, args)
+
     def profiles(self):
         private_state(self.server.root)
-        return profiles_at(self.server.root, isolated=self.server.isolated)
+        return profiles_at(self.server.root)
 
     def parse_request(self):
         if not super().parse_request():
@@ -426,7 +432,7 @@ class Doorway(BaseHTTPRequestHandler):
                 self.respond(401)
                 return False
             try:
-                self.principal = authenticate(self.server.db, auth[0], int(time.time()))
+                self.authorize(auth[0])
             except Refusal as exc:
                 self.respond(429 if str(exc) == "rate_limited" else 401)
             except (sqlite3.Error, OSError):
@@ -484,8 +490,7 @@ class Doorway(BaseHTTPRequestHandler):
                 name, args = params.get("name"), params.get("arguments", {})
                 if not isinstance(name, str) or not isinstance(args, dict):
                     return self.respond(400)
-                value = dispatch_tool(self.server.db, self.principal, self.profiles(),
-                                      name, args)
+                value = self.invoke(name, args)
                 result["result"] = {"content": [{"type": "text", "text": encode(value).decode()}]}
             else:
                 result["error"] = {"code": -32601, "message": "Method not found"}
@@ -591,7 +596,6 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     serve = sub.add_parser("serve")
     serve.add_argument("--port", default=43125, type=int)
-    serve.add_argument("--public-host", help="Exact assigned Funnel hostname; does not start Funnel")
     key = sub.add_parser("key-add")
     key.add_argument("name")
     key.add_argument("profiles", nargs="+")
@@ -610,8 +614,6 @@ def main():
     if args.command in {"approve", "refresh", "watch"} and not (args.relay_port and 0 < args.relay_port <= 65535):
         parser.error("operator commands need --relay-port for a dedicated local Relay instance")
     if args.command == "serve":
-        if args.public_host and not FUNNEL_HOST.fullmatch(args.public_host):
-            parser.error("--public-host must be the exact machine hostname under .ts.net")
         if not 0 <= args.port <= 65535:
             parser.error("--port out of range")
     os.umask(0o077)
@@ -627,10 +629,7 @@ def main():
                 with DoorwayServer(("127.0.0.1", args.port), Doorway) as server:
                     server.root, server.db = root, db
                     authority = f"127.0.0.1:{server.server_port}"
-                    server.isolated = bool(args.public_host)
                     server.hosts = {authority}
-                    if args.public_host:
-                        server.hosts.update((args.public_host, f"{args.public_host}:443"))
                     print(f"Doorway listening at http://{authority}/mcp", flush=True)
                     server.serve_forever()
             elif args.command == "key-add":

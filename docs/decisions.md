@@ -430,3 +430,10 @@ Relay task ID, prompt, paths, output, or any owner endpoint.
 A queued worker can change after approval. Bind a locally generated worker pin
 to the request and verify it again at dispatch. Use native read-only profiles
 and keep unpinned toy jobs local. This supersedes the proposed Docker backend.
+
+## Run public ingress without the state owner's identity
+
+The loopback toy server needs local state. Public HTTP parsing now runs under
+a separate account with only a protected Unix socket to a scoped broker.
+A bearer credential is rechecked at the broker for each exchange. Bounded
+concurrency limits resource use and permits independent ingress shutdown.
