@@ -2720,8 +2720,10 @@ def _team_resume(store, run_id, assignment_id):
         # provenance and no attempt, so put the old revision and event back.
         try:
             store.abort_resume(run_id, assignment_id, revision)
-        finally:
-            raise
+        except Exception:
+            logging.exception("resume rollback failed run=%s assignment=%s revision=%s",
+                              run_id, assignment_id, revision)
+        raise
     return {"attempt": attempt, "checkpoint": point["commit"], "revision": revision,
             "priorAttempt": latest["id"]}
 

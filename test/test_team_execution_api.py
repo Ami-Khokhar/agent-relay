@@ -1,6 +1,7 @@
 """Public HTTP integration for team task dispatch and participant capabilities."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -12,6 +13,7 @@ import time
 import textwrap
 import unittest
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 from unittest import mock
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -491,15 +493,20 @@ class TeamExecutionAPI(unittest.TestCase):
         if task_id:
             server._wait_for_terminal(task_id, 5000)
 
-    def test_a_failed_dispatch_restores_the_revision_and_allows_a_retry(self):
+    def test_a_worktree_failure_restores_the_revision_and_allows_a_retry(self):
         run_id, assignment_id, _ = self.resumable_edit()
-        with mock.patch.object(server, "_team_dispatch_callback",
-                               side_effect=server.TeamExecutionError(400, "worktree_failed", "no")):
-            with self.assertRaises(server.TeamExecutionError):
-                server._team_resume(server.TEAM_STORE, run_id, assignment_id)
+        run_key = hashlib.sha256(run_id.encode()).hexdigest()[:20]
+        worker_key = hashlib.sha256(b"worker").hexdigest()[:20]
+        target = Path(server.STATE_DIR) / "worktrees" / run_key / (worker_key + "-r2")
+        target.mkdir(parents=True)
+        (target / "keep.txt").write_text("not a worktree")
+        with self.assertRaises(server.TeamExecutionError) as err:
+            server._team_resume(server.TEAM_STORE, run_id, assignment_id)
+        self.assertEqual(err.exception.code, "worktree_failed")
         view = server.TEAM_STORE.get_run(run_id)
         self.assertEqual(view["assignments"][0]["revision"], 1)
         self.assertFalse([event for event in view["events"] if event["kind"] == "resumed"])
+        shutil.rmtree(target)
         status, result = self.call("POST", f"/v1/teams/{run_id}/resume",
                                    body={"assignmentId": assignment_id})
         self.assertEqual(status, 202, result)

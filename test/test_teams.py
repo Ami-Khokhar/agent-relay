@@ -327,3 +327,23 @@ class TeamTests(unittest.TestCase):
     with self.assertRaises(TeamError) as err:
         store.resume_assignment(rid, aid, "b" * 40, second["id"])
     self.assertEqual((err.exception.status, err.exception.code), (409, "resume_limit"))
+
+ def test_abort_resume_discards_a_failed_untasked_attempt(self):
+    store, rid = team(self.path())
+    store.set_phase(rid, "lead", "specification", "Acceptance", approved=True)
+    store.set_phase(rid, "lead", "build")
+    aid = store.assign(rid, "lead", "worker-a", "Implement")
+    first = store.prepare_attempt(rid, aid, "one", "prompt", assignment_revision=1,
+                                  purpose="implementation")
+    store.mark_interrupted(rid, first["id"], {"reason": "restart"})
+    store.resume_assignment(rid, aid, "a" * 40, first["id"])
+    second = store.prepare_attempt(rid, aid, "two", "prompt", assignment_revision=2,
+                                   purpose="implementation")
+    store.record_attempt_result(rid, second["id"], "failed", {"error": "command_input_too_large"})
+    self.assertTrue(store.abort_resume(rid, aid, 2))
+    view = store.get_run(rid)
+    self.assertEqual(view["assignments"][0]["revision"], 1)
+    self.assertFalse([event for event in view["events"] if event["kind"] == "resumed"])
+    self.assertEqual([attempt["id"] for attempt in store.list_attempts(rid)], [first["id"]])
+    self.assertFalse([event for event in view["events"] if event["kind"] == "attempt"
+                      and second["id"] in event["body"]])

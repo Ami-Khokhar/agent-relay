@@ -132,6 +132,39 @@ class TeamWorktreeTests(unittest.TestCase):
         self.assertEqual(again["cwd"], first["cwd"])
         self.assertEqual(self.git_run(again["cwd"], "rev-parse", "HEAD"), self.base)
 
+    def test_a_resume_revision_gets_its_own_worktree_and_branch(self):
+        first = self.provision("worker")
+        Path(first["cwd"], "shared.txt").write_text("checkpoint\n")
+        self.git_run(first["cwd"], "add", "shared.txt")
+        self.commit(first["cwd"], "checkpoint")
+        tip = self.git_run(first["cwd"], "rev-parse", "HEAD")
+        second = provision_edit_worktree(str(self.source), self.state, "run-1", "worker", tip,
+                                         self.git, revision=2)
+        self.assertNotEqual((second["cwd"], second["branch"]), (first["cwd"], first["branch"]))
+        self.assertEqual(Path(second["cwd"], "shared.txt").read_text(), "checkpoint\n")
+        self.assertEqual(self.git_run(second["cwd"], "rev-parse", "HEAD"), tip)
+        self.assertEqual(second["base_revision"], tip)
+
+    def test_checkpoint_for_uses_the_branch_when_the_worktree_is_gone(self):
+        first = self.provision("worker")
+        Path(first["cwd"], "shared.txt").write_text("checkpoint\n")
+        self.git_run(first["cwd"], "add", "shared.txt")
+        self.commit(first["cwd"], "checkpoint")
+        tip = self.git_run(first["cwd"], "rev-parse", "HEAD")
+        provenance = {"source_repo": str(self.source), "base_commit": self.base,
+                      "branch": first["branch"], "worktree": first["cwd"]}
+        shutil.rmtree(first["cwd"])
+        point = checkpoint_for(provenance, self.git)
+        self.assertEqual(point["commit"], tip)
+
+    def test_checkpoint_for_returns_the_base_when_nothing_was_committed(self):
+        first = self.provision("worker")
+        provenance = {"source_repo": str(self.source), "base_commit": self.base,
+                      "branch": first["branch"], "worktree": first["cwd"]}
+        point = checkpoint_for(provenance, self.git)
+        self.assertEqual(point["commit"], self.base)
+        self.assertEqual(point["changed"], [])
+
     def test_checkpoint_for_reads_the_tip_and_names_secret_paths(self):
         first = self.provision("worker")
         Path(first["cwd"], "STATE.md").write_text("next: run tests\n")

@@ -557,10 +557,11 @@ class TeamStore:
             return revision
 
     def abort_resume(self, run_id, assignment_id, revision):
-        """Undo a resume bump that never produced an attempt or provenance.
+        """Undo a resume bump that never produced a Relay task.
 
-        Returns False when the revision already has an attempt or provenance, because
-        that state is recoverable and must not be rewritten.
+        A refused submission that never reached a task is discarded with its attempt
+        events, so a retry starts cleanly. An attempt with a task or with an unknown
+        submission outcome is recoverable and is never rewritten.
         """
         self._require_ids(run_id=run_id, assignment_id=assignment_id)
         if not isinstance(revision, int) or isinstance(revision, bool) or revision < 2:
@@ -571,8 +572,20 @@ class TeamStore:
                                     (run_id, assignment_id)).fetchone()
             if assignment is None or assignment["revision"] != revision:
                 return False
-            if self._has_attempt(db, run_id, assignment_id, revision):
-                return False
+            attempts = db.execute("SELECT * FROM attempts WHERE run_id=? AND assignment_id=?"
+                                  " AND assignment_revision=?",
+                                  (run_id, assignment_id, revision)).fetchall()
+            if attempts:
+                if len(attempts) != 1:
+                    return False
+                attempt = dict(attempts[0])
+                if (attempt["task_id"] is not None
+                        or attempt["status"] not in ("preparing", "failed")):
+                    return False
+                pattern = '%"attemptId": "' + attempt["id"] + '"%'
+                db.execute("DELETE FROM events WHERE run_id=? AND kind='attempt' AND body LIKE ?",
+                           (run_id, pattern))
+                db.execute("DELETE FROM attempts WHERE id=?", (attempt["id"],))
             provenance = db.execute("SELECT 1 FROM dispatch_provenance WHERE run_id=?"
                                     " AND assignment_id=? AND assignment_revision=?",
                                     (run_id, assignment_id, revision)).fetchone()

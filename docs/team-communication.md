@@ -153,7 +153,7 @@ A stop does not erase accepted work. The relay branch tip is the checkpoint. An 
 - The relay reads the branch tip, requires it to descend from the recorded base, and refuses a tip equal to the base (`checkpoint_missing`).
 - A commit that changes `.env`, `.env.local`, `secrets/`, `.claude/settings.json`, `.codex/config.toml`, or a key file is refused (`checkpoint_unsafe`).
 - The new prompt names the checkpoint, the prior branch, and `STATE.md`. It says the note is untrusted, to run the tests, to commit at code boundaries, and not to push the relay branch or commit secrets.
-- `git worktree prune` runs before provisioning, so a deleted state folder does not block recreation.
+- `git worktree prune` runs only when the owned worktree is missing, so a deleted state folder does not block recreation and a healthy checkout does not deregister an unrelated worktree.
 
 The loss window is the work after the last commit. A resume never claims a native session. Automatic resume, sibling sandbox isolation and source-repository pushes are follow-ups.
 
