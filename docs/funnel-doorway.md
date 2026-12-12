@@ -58,9 +58,8 @@ credentials, or a hot-reloaded registry for this pilot.
 
 ## Before public Funnel activation
 
-The code does not start or configure Funnel. The listener's optional
-`--public-host` accepts only the exact assigned machine hostname, not an
-identity or credential. Verify the actual proxy preserves the expected Host
+The code does not start or configure Funnel. The local toy listener no longer accepts a public hostname.
+Use the split processes below for public ingress. A hostname is not a credential. Verify the actual proxy preserves the expected Host
 and request framing; do not rely on forwarded headers or expose the owner port.
 
 Isolated doorway profiles use a pinned `doorwayImage` Docker image ID in the
@@ -82,3 +81,43 @@ digits), and `cwd` set to `/` inside the container. The same ID must be
 configured on the dedicated Relay. Inspect the ID locally before approving.
 The toy example above runs only on the local listener. Update both components
 together and keep the public route off until the deployment checks pass.
+
+## Split ingress and broker
+
+Keep Funnel disabled during setup. Run the broker under the dedicated state
+owner, without a Relay token. Run ingress under a different unprivileged account
+with no login secrets, profile access, Docker access or other privileged groups.
+Install the code read-only for ingress. Use a dedicated shared group containing
+only these two accounts. Provision a stable absolute socket path under a
+broker-owned 0750 directory with that group, with no untrusted writable ancestor.
+The socket must inherit that group (set the broker's primary group accordingly).
+Keep the 0700 private state directory elsewhere. Verify both accounts' actual
+permissions on the target OS before use.
+
+Run each foreground process under its own supervisor in a clean environment.
+Use the real assigned hostname in place of the example.
+
+```sh
+# State owner
+python3 -m src.doorway_edge --socket /var/run/relay-edge/jobs.sock broker
+# Restricted ingress account
+python3 -m src.doorway_edge --socket /var/run/relay-edge/jobs.sock serve --public-host relay.example.ts.net
+```
+
+The socket carries a bearer credential and at most one scoped call per connection.
+The broker checks credentials, scopes and profile isolation. It has no approval,
+dispatch or owner API operation. Stop the local toy listener before using this
+port. Never map Funnel to the toy or owner port.
+
+Both services cap active exchanges at eight with eight queued connections.
+The HTTP deadline is three seconds and broker sessions have a four second cap
+on socket I/O. Monitor process exits and a local authenticated MCP ping using a
+dedicated monitoring key kept out of command lines and logs. Poll at most once
+per minute. Alert on repeated non-200 responses or unexpected exits. Configure
+restart backoff and OS memory and file descriptor limits. After an unclean broker
+exit confirm the old process has stopped before removing its stale socket.
+
+For emergency shutdown disable the Funnel mapping and stop the ingress supervisor.
+Stop the broker to sever its socket access too. Review pending and claimed jobs
+locally, revoke affected keys and handle active tasks separately. Local Relay
+continues independently.
