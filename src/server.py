@@ -1886,18 +1886,18 @@ def _worker_config_blocker(agent, task_cwd=None):
     return None
 
 
-def _worker_launchability(agent):
+def _worker_launchability(agent, task_cwd=None):
     """Advisory discovery only. Never call this with the relay lock held."""
     if agent["type"] == "http":
         return {"status": "unverified", "reason": "http_not_probed"}
-    blocker = _worker_config_blocker(agent)
+    blocker = _worker_config_blocker(agent, task_cwd)
     if blocker:
         return _blocked_worker(blocker)
     # Windows Popen resolves executables differently; don't guess at its search.
     if os.name != "posix":
         return {"status": "unverified", "reason": "platform_not_checked"}
 
-    cwd = agent.get("cwd")
+    cwd = task_cwd or agent.get("cwd")
     command = agent["command"]
     if cwd is None or not os.path.isabs(cwd):
         try:
@@ -2571,7 +2571,7 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
             "error": "invalid_timeout",
             "message": f"timeoutMs exceeds A2A_RELAY_MAX_TIMEOUT_MS ({MAX_TIMEOUT_MS})"}
     request_key = None if request_id is None else f"{agent['id']}\0{request_id}"
-    with LOCK:
+    def replay():
         prior = REQUEST_IDS.get(request_key) if request_key else None
         if prior is not None:
             if (prior["input"] != input_text
@@ -2585,6 +2585,19 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
                     or prior.get("parentTaskId") != parent_id):
                 return 409, {"error": "idempotency_conflict"}
             return 200, visible(prior)
+        return None
+
+    # Replays must not wait on filesystem inspection. Recheck under the admission
+    # lock after inspection because a concurrent request may have created one.
+    with LOCK:
+        existing = replay()
+        if existing is not None:
+            return existing
+    launch = _worker_launchability(agent, task_cwd) if not _internal else None
+    with LOCK:
+        existing = replay()
+        if existing is not None:
+            return existing
         # The drain gate sits inside this locked section, after the replay
         # answer, so an idempotent replay keeps its 200 during a drain and no
         # newly created task can bypass the check between read and queue.
@@ -2605,15 +2618,11 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
             if refused:
                 status, error, message = refused
                 return status, {"error": error, "message": message}
-        # Only deterministic configuration errors can refuse a new direct task.
-        # Internal children must record a failed attempt so orchestration can retry.
-        # If the registry changed during validation, leave the decision to dispatch.
-        if not _internal and AGENTS.get(agent["id"]) is agent:
-            blocker = _worker_config_blocker(agent, task_cwd)
-            if blocker:
-                launch = _blocked_worker(blocker)
-                return 503, {"error": "agent_not_launchable", "message": launch["message"],
-                             "launchability": launch}
+        # Internal attempts must reach dispatch so workflow retries remain meaningful.
+        # A registry reload invalidates this snapshot; dispatch handles that race.
+        if launch and launch["status"] == "blocked" and AGENTS.get(agent["id"]) is agent:
+            return 503, {"error": "agent_not_launchable", "message": launch["message"],
+                         "launchability": launch}
         if not _make_room():
             return 503, {"error": "task_capacity_reached"}
         task = {
