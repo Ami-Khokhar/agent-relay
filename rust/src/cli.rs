@@ -64,17 +64,20 @@ pub fn guess_session() -> Option<String> {
 
 /// Reuse one CLI session per artifact and handle so repeated calls do not pile up.
 pub fn session_for(slug: &str, handle: &str, new: bool) -> String {
-    if let Some(session) = guess_session() {
-        if handle == guess_handle() { return session; }
+    if !new {
+        if let Some(session) = guess_session() {
+            if handle == guess_handle() { return session; }
+        }
     }
-    if new { return format!("s-{}", store::random_hex(4)); }
     let path = store::state_dir().join(slug).join("cli-sessions.json");
     let _guard = store::guard().unwrap_or_else(|message| fatal(message));
     let mut cache: Map<String, Value> = std::fs::read_to_string(&path).ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .and_then(|value| value.as_object().cloned()).unwrap_or_default();
-    if let Some(existing) = cache.get(handle).and_then(Value::as_str).filter(|value| !value.is_empty()) {
-        return existing.into();
+    if !new {
+        if let Some(existing) = cache.get(handle).and_then(Value::as_str).filter(|value| !value.is_empty()) {
+            return existing.into();
+        }
     }
     let session = format!("s-{}", store::random_hex(4));
     cache.insert(handle.into(), json!(session));
