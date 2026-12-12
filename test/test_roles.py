@@ -37,7 +37,7 @@ def fake(**extra):
 
 def slow():
     """A command agent that holds its slot long enough for a second task to stay queued."""
-    return {"id": "slow", "command": PYTHON, "args": ["-c", "import time; time.sleep(3)"]}
+    return {"id": "slow", "command": PYTHON, "args": ["-c", "import time; time.sleep(30)"]}
 
 
 def registry(agents, roles=ROLES, **top):
@@ -167,11 +167,14 @@ class RolesTests(unittest.TestCase):
             with self.subTest(label=label):
                 relay = self.start([fake(role="reviewer"), slow()], review,
                                    env={"AGENT_RELAY_MAX_ACTIVE": "1", **extra})
-                relay.submit(agentId="slow", input="hold the slot")
+                status, held = relay.submit(agentId="slow", input="hold the slot")
+                self.assertEqual(status, 202, held)
                 status, queued = relay.submit(agentId="fake", input="x" * 100)
                 self.assertEqual(status, 202, queued)
+                self.assertEqual(queued["status"], "queued")
                 relay.write_registry(reloaded)
-                relay.reload()
+                self.assertEqual(relay.reload()[0], 200)
+                self.assertEqual(relay.request("DELETE", f"/v1/tasks/{held['id']}")[0], 200)
                 task = relay.wait_task(queued["id"], timeout=20)
                 if expected_code is None:
                     self.assertEqual(json.loads(task["output"]), ["new order\n\n" + "x" * 100])

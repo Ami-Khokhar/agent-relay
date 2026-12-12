@@ -742,7 +742,7 @@ class SubmitWaitEvictionTests(unittest.TestCase):
         self.httpd = server.RelayHTTPServer(("127.0.0.1", 0), server.Handler)
         self.addCleanup(self.restore)
         self.httpd.daemon_threads = True
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=self.httpd.serve_forever, args=(0.02,), daemon=True).start()
         self.url = "http://127.0.0.1:%d/v1/tasks" % self.httpd.server_address[1]
 
     def restore(self):

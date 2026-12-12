@@ -169,7 +169,7 @@ class SkillsStdioTests(unittest.TestCase):
                 return
 
         with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server, private_cache() as cache:
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
             thread.start()
             proc = subprocess.Popen(
                 [sys.executable, str(ROOT / "src" / "mcp_server.py")], cwd="/",
