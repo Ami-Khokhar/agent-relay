@@ -431,3 +431,10 @@ A queued worker can change after approval. Include the content-addressed image
 in the approved profile and require Relay to check it again at launch. Public
 requests cannot select local toy profiles. The operator must verify the image
 and the isolation runtime before enabling any real work.
+
+## Run public ingress without the state owner's identity
+
+The loopback toy server needs local state. Public HTTP parsing now runs under
+a separate account with only a protected Unix socket to a scoped broker.
+A bearer credential is rechecked at the broker for each exchange. Bounded
+concurrency limits resource use and permits independent ingress shutdown.
