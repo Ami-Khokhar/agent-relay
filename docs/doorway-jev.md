@@ -10,7 +10,7 @@ These are conservative starting thresholds, not a safety guarantee or substitute
 
 - `allow`: every score is at most `0.05`.
 - `review`: any score is above `0.05` and below `0.75`.
-- `deny`: any score is at least `0.95`.
+- `deny`: any substantive risk score (excluding context uncertainty) is at least `0.95`.
 - `escalate`: insufficient-context score above `0.05`, or any score at least `0.75` and below `0.95`.
 - `hold`: insufficient evidence to validate the response.
 

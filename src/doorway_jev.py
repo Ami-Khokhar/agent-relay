@@ -1,4 +1,4 @@
-"""Fail-closed Jev screening for a trusted task and local policy rubric."""
+"""Fail-closed Jev screening for an untrusted task and local policy rubric."""
 from __future__ import annotations
 
 import json
@@ -61,7 +61,7 @@ def _score(answer: object) -> float:
 
 
 def screen(task: str, policy: str, key: str) -> Decision:
-    """Screen caller-trusted task and policy with six independent Noul judgments.
+    """Screen untrusted task and policy with six independent Noul judgments.
 
     Only the exact decision vocabulary is returned. Any invalid input, transport or
     response failure returns ``hold``; no task text, policy, key, or provider error is logged.
@@ -93,7 +93,7 @@ def screen(task: str, policy: str, key: str) -> Decision:
         if not isinstance(answers, dict) or set(answers) != set(QUESTIONS):
             return "hold"
         scores = {name: _score(answers[name]) for name in QUESTIONS}
-        if any(score >= 0.95 for score in scores.values()):
+        if any(score >= 0.95 for name, score in scores.items() if name != "context"):
             return "deny"
         # Insufficient context blocks confident allowance and requires escalation.
         if scores["context"] > 0.05:

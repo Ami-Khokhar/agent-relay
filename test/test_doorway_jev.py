@@ -72,6 +72,7 @@ class DoorwayJevTests(unittest.TestCase):
             ({"scope": 0.75}, "escalate"),
             ({"scope": 0.95}, "deny"),
             ({"context": 0.051}, "escalate"),
+            ({"context": 0.99}, "escalate"),
             ({"context": 0.5, "irreversible_harm": 0.95}, "deny"),
         ]
         for scores, expected in cases:
