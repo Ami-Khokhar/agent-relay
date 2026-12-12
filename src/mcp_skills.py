@@ -1,9 +1,10 @@
-"""Opt-in modern stdio MCP and a snapshot of the bundled, text-only Relay skill."""
+"""Modern stdio MCP and a snapshot of the bundled, text-only Relay skill."""
 from __future__ import annotations
 
 import hashlib
 import re
 import stat
+import sys
 
 VERSION = "2026-07-28"
 PREFIX = "io.modelcontextprotocol/"
@@ -79,11 +80,13 @@ def is_modern(rpc):
 
 
 def wrap(handler, checkout, rpc_error, server_info):
-    """Add modern wire shapes only to the opt-in stdio process."""
+    """Add modern wire shapes to the local stdio process."""
     try:
         catalog = Catalog(checkout)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError) as exc:
         catalog = None
+        print(f"Agent Relay skills catalog unavailable at {checkout / 'skills' / 'agent-relay'}: "
+              f"{exc}. Restore the bundled skill files or reinstall Agent Relay.", file=sys.stderr)
 
     def handle(rpc):
         method = rpc["method"]
