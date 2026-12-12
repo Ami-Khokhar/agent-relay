@@ -1542,7 +1542,7 @@ def serve(input_stream=None, output_stream=None, handler=None):
     if handler is None:
         server_info = _installed_server_info()
         handler = create_http_handler(server_info=server_info)
-        if os.environ.get("AGENT_RELAY_MCP_SKILLS") == "1":
+        if os.environ.get("AGENT_RELAY_MCP_SKILLS", "1") == "1":
             from mcp_skills import is_modern, wrap
 
             handler = wrap(handler, Path(SOURCE_DIR).parent, RpcError, server_info)
@@ -1584,9 +1584,14 @@ def serve(input_stream=None, output_stream=None, handler=None):
         if (modern_request is not None and modern_request(rpc) and isinstance(request_id, (str, int))
                 and not isinstance(request_id, bool)):
             with pending_lock:
-                if request_id in pending:
-                    continue  # Duplicate in-flight JSON-RPC IDs are invalid.
-                control = pending[request_id] = threading.Event()
+                duplicate = request_id in pending
+                if not duplicate:
+                    control = pending[request_id] = threading.Event()
+            if duplicate:
+                _write(output_stream, write_lock,
+                       {"jsonrpc": "2.0", "id": request_id,
+                        "error": {"code": -32600, "message": "Duplicate in-flight request ID"}})
+                continue
 
         def run(rpc=rpc, control=control):
             if control is not None and control.is_set():

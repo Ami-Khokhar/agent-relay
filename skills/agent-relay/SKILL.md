@@ -57,13 +57,12 @@ cancellation, and idempotency that a bare CLI call does not have.
 
 If this skill was loaded over MCP, the supporting Markdown is available through
 the MCP host, but no setup or checkout scripts are served as skill resources.
-The server is already launched from an owner-configured checkout; do not run
-installation or checkout scripts merely to activate this skill. If the local
-Relay setup is missing, ask the owner to configure it in the local checkout.
+The server is already launched from an owner-configured checkout. Do not run
+installation or checkout scripts merely to activate this skill.
 
-
-Run the bundled setup script (idempotent). The path is relative to the repository root;
-from inside this skill's directory it is `scripts/setup.sh`:
+If setting up a local Relay checkout, run the bundled setup script
+(idempotent). The path is relative to the repository root. From inside this
+skill's directory it is `scripts/setup.sh`:
 
 ```bash
 bash skills/agent-relay/scripts/setup.sh                   # clones to ~/.local/share/agent-relay by default

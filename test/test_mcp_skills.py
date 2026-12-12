@@ -1,4 +1,4 @@
-"""Real stdio wire tests for the opt-in skill transport."""
+"""Real stdio wire tests for the skill transport."""
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -31,10 +31,14 @@ def private_cache():
 
 def wire(*messages, enabled=True, root=ROOT):
     with private_cache() as cache:
+        env = {**os.environ, "XDG_CACHE_HOME": cache, "A2A_RELAY_AUTOSTART": "0"}
+        if enabled is None:
+            env.pop("AGENT_RELAY_MCP_SKILLS", None)
+        else:
+            env["AGENT_RELAY_MCP_SKILLS"] = "1" if enabled else "0"
         proc = subprocess.run(
             [sys.executable, str(root / "src" / "mcp_server.py")], cwd="/",
-            env={**os.environ, "XDG_CACHE_HOME": cache,
-                 "AGENT_RELAY_MCP_SKILLS": "1" if enabled else "0", "A2A_RELAY_AUTOSTART": "0"},
+            env=env,
             input="".join(json.dumps(m) + "\n" for m in messages), text=True,
             capture_output=True, timeout=10, check=True)
     return {m["id"]: m for m in (json.loads(line) for line in proc.stdout.splitlines())}
@@ -80,6 +84,7 @@ class SkillsStdioTests(unittest.TestCase):
             self.assertEqual(before[i], after[i])
         self.assertEqual(before[4]["error"]["code"], -32601)
         self.assertEqual(after[4]["result"]["supportedVersions"], [VERSION])
+        self.assertEqual(wire(calls[3], enabled=None)[4]["result"]["supportedVersions"], [VERSION])
         modern = wire(request(1, "tools/list"))
         self.assertEqual(modern[1]["result"]["tools"], before[2]["result"]["tools"])
 
@@ -183,6 +188,15 @@ class SkillsStdioTests(unittest.TestCase):
                 proc.stdin.write(json.dumps(request(1, "tools/call", {"name": "list_agents"}, modern)) + "\n")
                 proc.stdin.flush()
                 self.assertTrue(started.wait(4))
+                if modern:
+                    proc.stdin.write(json.dumps(request(1, "ping")) + "\n")
+                    proc.stdin.flush()
+                    duplicate = []
+                    reader = threading.Thread(target=lambda: duplicate.append(proc.stdout.readline()), daemon=True)
+                    reader.start()
+                    reader.join(4)
+                    self.assertFalse(reader.is_alive(), "duplicate request did not receive an error")
+                    self.assertEqual(json.loads(duplicate[0])["error"]["code"], -32600)
                 cancel = {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}}
                 # Pipe ordering and a successful ping prove that the cancellation
                 # reached the server before the deliberately blocked request finishes.
@@ -207,6 +221,23 @@ class SkillsStdioTests(unittest.TestCase):
                     proc.communicate(timeout=5)
                 server.shutdown()
                 thread.join(5)
+
+    def test_missing_catalog_reports_actionable_error_and_keeps_tools(self):
+        with tempfile.TemporaryDirectory() as tmp, private_cache() as cache:
+            checkout = Path(tmp)
+            shutil.copytree(ROOT / "src", checkout / "src")
+            proc = subprocess.run(
+                [sys.executable, str(checkout / "src" / "mcp_server.py")],
+                input=json.dumps(request(1, "server/discover")) + "\n" +
+                      json.dumps(request(2, "tools/list")) + "\n",
+                env={**os.environ, "AGENT_RELAY_MCP_SKILLS": "1", "XDG_CACHE_HOME": cache,
+                     "A2A_RELAY_AUTOSTART": "0"}, text=True, capture_output=True, check=True)
+            output = {item["id"]: item for item in map(json.loads, proc.stdout.splitlines())}
+            self.assertNotIn("extensions", output[1]["result"]["capabilities"])
+            self.assertTrue(output[2]["result"]["tools"])
+            self.assertIn("skills catalog unavailable", proc.stderr)
+            self.assertIn(str(checkout / "skills" / "agent-relay"), proc.stderr)
+            self.assertIn("reinstall", proc.stderr)
 
     def test_catalog_is_snapshot_and_rejects_a_symlinked_resource(self):
         with tempfile.TemporaryDirectory() as tmp:

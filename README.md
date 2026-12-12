@@ -75,7 +75,7 @@ env = { A2A_RELAY_URL = "http://127.0.0.1:43124" }
   "environment": { "A2A_RELAY_URL": "http://127.0.0.1:43124" }, "enabled": true } } }
 ```
 
-An optional [Skills over MCP pilot](docs/mcp-skills.md) can serve the bundled Relay playbook to supported local clients. Existing MCP tools and the local `--install-skill` workflow still work.
+The local stdio MCP server also serves the bundled Relay playbook to compatible clients by default. Set `AGENT_RELAY_MCP_SKILLS=0` to disable skill methods. Existing MCP tools and the local `--install-skill` workflow still work. See [Skills over MCP](docs/mcp-skills.md).
 
 To keep the HTTP services up across reboots, install them as per-user services:
 
