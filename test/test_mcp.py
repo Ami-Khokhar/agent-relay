@@ -16,7 +16,7 @@ import unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
-from relay_helpers import (MCP_SERVER, PYTHON, ROOT, McpClient, send_json, start_http_server,
+from relay_helpers import (MCP_SERVER, PYTHON, ROOT, TOKEN, Relay, McpClient, send_json, start_http_server,
                            stop_http_server, newer_version)
 from test_artifacts import PAGE, Artifacts
 import mcp_server
@@ -171,6 +171,41 @@ class McpHandlerTests(unittest.TestCase):
         for text in ("A2A_RELAY_MAX_WAIT_MS", "clamp", "waitMs", "waitClamped"):
             self.assertIn(text, max_wait)
 
+    def test_session_tools_against_authenticated_relay(self):
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        relay = Relay([], env={"AGENT_RELAY_STATE_DIR": state.name})
+        self.addCleanup(relay.close)
+        with unittest.mock.patch.dict(os.environ, {"AGENT_RELAY_TOKEN": TOKEN}):
+            handle = mcp_server.create_http_handler(relay.base, timeout=5)
+            def call(name, arguments):
+                return handle({"method": "tools/call", "params": {"name": name, "arguments": arguments}})["structuredContent"]
+            created = call("create_session", {"name": "first"})
+            session_id = created["sessionId"]
+            self.assertEqual(call("list_sessions", {"name": "first"})["sessions"][0]["sessionId"], session_id)
+            self.assertEqual(call("rename_session", {"sessionId": session_id, "name": "second"})["name"], "second")
+            self.assertEqual(call("list_sessions", {"name": "second"})["sessions"][0]["sessionId"], session_id)
+
+    def test_session_tools_map_requests_and_validate_arguments(self):
+        upstream = FakeUpstream(lambda method, path, body: (200, {"path": path, "body": body}))
+        self.addCleanup(upstream.close)
+        handle = mcp_server.create_http_handler(upstream.url, timeout=5)
+        def call(name, arguments):
+            return handle({"method": "tools/call", "params": {"name": name, "arguments": arguments}})
+        self.assertEqual(call("create_session", {"name": "Alpha & Beta"})["structuredContent"]["body"], {"name": "Alpha & Beta"})
+        self.assertEqual(call("list_sessions", {"name": "Alpha & Beta"})["structuredContent"]["path"], "/v1/sessions?name=Alpha+%26+Beta")
+        call("list_sessions", {})
+        call("rename_session", {"sessionId": "a/b", "name": "New"})
+        self.assertEqual(upstream.calls, [
+            ("POST", "/v1/sessions", {"name": "Alpha & Beta"}),
+            ("GET", "/v1/sessions?name=Alpha+%26+Beta", None),
+            ("GET", "/v1/sessions", None),
+            ("POST", "/v1/sessions/a%2Fb/rename", {"name": "New"}),
+        ])
+        with self.assertRaises(mcp_server.RpcError):
+            call("create_session", {"name": ""})
+        self.assertEqual(len(upstream.calls), 4)
+
     def test_maps_mcp_tools_onto_the_http_task_lifecycle(self):
         def responder(method, path, body):
             if path.endswith("/v1/agents"):
@@ -186,7 +221,7 @@ class McpHandlerTests(unittest.TestCase):
         try:
             listed = handle({"method": "tools/list"})
             self.assertEqual([tool["name"] for tool in listed["tools"]],
-                             ["check_updates", "prepare_feedback", "list_agents", "delegate", "wait_task", "get_task", "list_tasks",
+                             ["check_updates", "prepare_feedback", "list_agents", "create_session", "list_sessions", "rename_session", "delegate", "wait_task", "get_task", "list_tasks",
                               "cancel_task", "run_workflow", "get_workflow",
                               "wait_workflow_events", "list_workflows", "cancel_workflow",
                               "resume_workflow", "get_pressure", "create_team", "list_teams",

@@ -33,6 +33,7 @@ from urllib import request as urlrequest
 from urllib.parse import parse_qs, urlsplit
 
 import pressure
+from named_sessions import NamedSessions
 import native_worker
 import update_transaction
 from teams import TeamError
@@ -181,6 +182,7 @@ MAX_FOREACH = _positive_int(32, "AGENT_RELAY_MAX_FOREACH", "A2A_RELAY_MAX_FOREAC
 # Workflow journals are state, not configuration: they live beside relay.log, not beside the token.
 STATE_DIR = Path(_env("AGENT_RELAY_STATE_DIR", "A2A_RELAY_STATE_DIR")
                  or Path.home() / ".local" / "state" / "agent-relay")
+NAMED_SESSIONS = NamedSessions(STATE_DIR / "named-sessions.json")
 # Device pressure: stop active runs when the host reaches critical, checking this often. The
 # guard decides nothing on an idle relay, so an unused relay never shells out to probe.
 PRESSURE_GUARD = pressure.guard_enabled()
@@ -2025,7 +2027,17 @@ def _list_tasks(session_id=None, status=None, limit=100):
                  if (session_id is None or task.get("sessionId") == session_id)
                  and (status is None or task["status"] == status)]
         tasks.sort(key=lambda task: task.get("createdAt") or "", reverse=True)
-        return [visible(task) for task in tasks[:limit]]
+        result = [visible(task) for task in tasks[:limit]]
+        for task in result:
+            name = NAMED_SESSIONS.name(task.get("sessionId"))
+            if name is not None:
+                task["sessionName"] = name
+        return result
+
+
+def _session_task_snapshot():
+    with LOCK:
+        return [dict(task) for task in TASKS.values()]
 
 
 def _is_valid_wait(value):
@@ -2843,6 +2855,32 @@ class Handler(BaseHTTPRequestHandler):
                 if method == "GET":
                     return self._list(query)
                 return self._json(405, {"error": "method_not_allowed"})
+            if path == "/v1/sessions":
+                if method == "POST":
+                    error, body = self._read_json_body()
+                    if error:
+                        return self._json(error, body)
+                    if not isinstance(body, dict) or set(body) != {"name"}:
+                        return self._json(400, {"error": "invalid_request"})
+                    status, record = NAMED_SESSIONS.create(body["name"], _session_task_snapshot())
+                    return self._json(status, record)
+                if method == "GET":
+                    names = parse_qs(parsed.query, keep_blank_values=True).get("name")
+                    return self._json(200, NAMED_SESSIONS.list(names[0] if names else None,
+                                                               _session_task_snapshot()))
+                return self._json(405, {"error": "method_not_allowed"})
+            match = re.fullmatch(r"/v1/sessions/([^/]+)/rename", path)
+            if match:
+                if method != "POST":
+                    return self._json(405, {"error": "method_not_allowed"})
+                error, body = self._read_json_body()
+                if error:
+                    return self._json(error, body)
+                if not isinstance(body, dict) or set(body) != {"name"}:
+                    return self._json(400, {"error": "invalid_request"})
+                status, record = NAMED_SESSIONS.rename(match.group(1), body["name"],
+                                                       _session_task_snapshot())
+                return self._json(status, record)
             if path == "/v1/pressure":
                 if method == "GET":
                     return self._json(200, pressure.snapshot())
