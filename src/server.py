@@ -35,6 +35,7 @@ from urllib.parse import parse_qs, urlsplit
 import pressure
 import native_worker
 import update_transaction
+import team_git
 from teams import COMMUNICATION_CAPABILITIES, EDITING_PURPOSES, MESSAGE_KINDS, TeamError
 from team_execution import TeamExecutionError, TeamExecutor
 from team_history import TeamHistoryError, export_run_history
@@ -237,6 +238,7 @@ ACTIVE = 0
 TEAM_CREDENTIALS = {}
 TEAM_CREDENTIALS_LOCK = threading.Lock()
 TEAM_STORE = None
+TEAM_STATE_LOCK = None
 TEAM_EXECUTOR = None
 TEAM_WAKER = None
 TEAM_RECONCILER_STARTED = False
@@ -2728,6 +2730,37 @@ def _team_resume(store, run_id, assignment_id):
             "priorAttempt": latest["id"]}
 
 
+def _auto_resume(store, run):
+    """Resume one interrupted edit per assignment when the run opts in."""
+    if not run.get("limits", {}).get("auto_resume"):
+        return []
+    outcomes = []
+    for assignment in run.get("assignments", []):
+        if assignment.get("purpose") not in EDITING_PURPOSES:
+            continue
+        attempts = [item for item in store.list_attempts(run["id"])
+                    if item.get("assignment_id") == assignment["id"]]
+        latest = max(attempts, key=lambda item: (item.get("created") or 0, item["id"]), default=None)
+        if latest is None or latest.get("status") != "interrupted":
+            continue
+        if latest.get("assignment_revision") != assignment["revision"]:
+            continue
+        if store.resume_blocked(run["id"], assignment["id"], latest["id"]):
+            continue
+        try:
+            outcomes.append(_team_resume(store, run["id"], assignment["id"]))
+        except (TeamExecutionError, TeamError) as exc:
+            if exc.code == "resume_stale":
+                continue
+            if exc.code in ("checkpoint_missing", "checkpoint_unsafe", "resume_no_checkpoint",
+                            "resume_not_editing", "resume_limit", "resume_not_interrupted"):
+                store.record_resume_blocked(run["id"], assignment["id"], latest["id"], exc.code)
+            else:
+                logging.warning("auto resume failed run=%s assignment=%s reason=%s",
+                                run["id"], assignment["id"], exc.code)
+    return outcomes
+
+
 def _refresh_team_run(store, run_id):
     executor = _team_executor(store)
     for attempt in store.list_attempts(run_id):
@@ -2755,6 +2788,7 @@ def _team_reconcile_loop():
         for run in runs:
             try:
                 _refresh_team_run(store, run["id"])
+                _auto_resume(store, run)
                 _wake_team(store, run["id"])
             except Exception:
                 logging.exception("team run reconciliation failed run=%s", run["id"])
@@ -3300,12 +3334,26 @@ class Handler(BaseHTTPRequestHandler):
             return TEAM_CREDENTIALS.get(key)
 
     def _team_store(self):
-        global TEAM_STORE, TEAM_RECONCILER_STARTED, TEAM_RECOVERY_DONE
+        global TEAM_STORE, TEAM_STATE_LOCK, TEAM_RECONCILER_STARTED, TEAM_RECOVERY_DONE
         with LOCK:
             if TEAM_STORE is None:
                 from teams import TeamStore
+                if TEAM_STATE_LOCK is not None:
+                    team_git.release(TEAM_STATE_LOCK)
+                    TEAM_STATE_LOCK = None
                 STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-                TEAM_STORE = TeamStore(STATE_DIR / "teams.sqlite3")
+                try:
+                    TEAM_STATE_LOCK = team_git.acquire(
+                        STATE_DIR / "teams.lock", 0,
+                        "another relay already serves this state directory")
+                except team_git.LockTimeout as exc:
+                    raise TeamError(409, "state_dir_locked", str(exc)) from exc
+                try:
+                    TEAM_STORE = TeamStore(STATE_DIR / "teams.sqlite3")
+                except BaseException:
+                    team_git.release(TEAM_STATE_LOCK)
+                    TEAM_STATE_LOCK = None
+                    raise
             if not TEAM_RECONCILER_STARTED:
                 if not TEAM_RECOVERY_DONE:
                     executor = _team_executor(TEAM_STORE)
@@ -3345,7 +3393,10 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _team_route(self, method, path, principal, owner, query=None):
-        store = self._team_store()
+        try:
+            store = self._team_store()
+        except TeamError as error:
+            return self._team_error(error)
         if path == "/v1/teams":
             if method == "GET":
                 if not owner:
