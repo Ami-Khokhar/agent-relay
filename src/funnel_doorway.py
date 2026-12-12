@@ -38,7 +38,7 @@ class Refusal(Exception):
 # Exact, pre-enqueue responses from the local owner API. Do not infer refusal
 # merely from HTTP class; a changed endpoint or an interrupted reply is unknown.
 ADMISSION_REFUSALS = {
-    (400, "cwd_not_allowed"), (400, "cwd_required"), (400, "input_required"),
+    (400, "doorway_policy_mismatch"), (400, "cwd_not_allowed"), (400, "cwd_required"), (400, "input_required"),
     (400, "invalid_cwd"), (400, "invalid_input"), (400, "read_only_unsupported"),
     (401, "unauthorized"), (404, "unknown_agent"),
     (413, "command_input_too_large"),
@@ -90,7 +90,7 @@ def private_state(root):
             raise Refusal("state must be owner-only and not a symlink")
 
 
-def profiles_at(root):
+def profiles_at(root, *, isolated=False):
     path = root / "profiles.json"
     if not path.exists():
         return {}
@@ -103,13 +103,20 @@ def profiles_at(root):
         for key, p in data.items():
             if not NAME.fullmatch(key) or not isinstance(p, dict):
                 raise ValueError
-            if set(p) != {"agentId", "cwd", "input"} or not all(
+            if "doorwayImage" in p and (
+                    not isinstance(p["doorwayImage"], str)
+                    or not re.fullmatch(r"sha256:[0-9a-f]{64}", p["doorwayImage"])
+                    or p.get("cwd") != "/"):
+                raise ValueError
+            if set(p) - {"doorwayImage"} != {"agentId", "cwd", "input"} or not all(
                     isinstance(x, str) and x.strip() for x in p.values()):
                 raise ValueError
             if not NAME.fullmatch(p["agentId"]) or not Path(p["cwd"]).is_absolute():
                 raise ValueError
             if len(p["input"]) > 4096 or len(p["cwd"]) > 1024:
                 raise ValueError
+        if isolated:
+            return {k: v for k, v in data.items() if "doorwayImage" in v}
         return data
     except (ValueError, UnicodeError) as exc:
         raise Refusal("invalid private profiles.json") from exc
@@ -227,6 +234,8 @@ def dispatch_tool(db, principal, profiles, name, args, now=None):
 def approval_view(row, profile):
     effective = {"agentId": profile["agentId"], "cwd": profile["cwd"], "input": profile["input"],
                  "readOnly": True, "requestId": "doorway-" + row["id"]}
+    if "doorwayImage" in profile:
+        effective["doorwayImage"] = profile["doorwayImage"]
     # Job ID and connector identity bind the exact effective payload to one request.
     digest = fingerprint([row["id"], row["principal"], row["profile"], row["request_id"], effective])
     return effective, digest
@@ -258,7 +267,8 @@ def approve(db, profiles, job, digest, relay, now=None):
     # Claim is the authorization point. A revoke serialized before it wins.
     # No replay is permitted after claiming, including after a lost reply.
     try:
-        result = relay("POST", "/v1/tasks", effective)
+        path = "/v1/doorway-tasks" if "doorwayImage" in effective else "/v1/tasks"
+        result = relay("POST", path, effective)
     except RelayAdmissionRefusal:
         db.execute("UPDATE jobs SET status='refused' WHERE id=? AND status='claimed'", (job,))
         raise
@@ -394,7 +404,7 @@ class Doorway(BaseHTTPRequestHandler):
 
     def profiles(self):
         private_state(self.server.root)
-        return profiles_at(self.server.root)
+        return profiles_at(self.server.root, isolated=self.server.isolated)
 
     def parse_request(self):
         if not super().parse_request():
@@ -560,7 +570,7 @@ def local_relay(port):
         except HTTPError as exc:
             with exc:
                 code = None
-                if (method, path) == ("POST", "/v1/tasks"):
+                if method == "POST" and path in {"/v1/tasks", "/v1/doorway-tasks"}:
                     code = exact_refusal(exc, ADMISSION_REFUSALS)
                 elif method == "GET" and path.startswith("/v1/tasks/"):
                     if exact_refusal(exc, {(404, "unknown_task")}):
@@ -616,6 +626,7 @@ def main():
                 with DoorwayServer(("127.0.0.1", args.port), Doorway) as server:
                     server.root, server.db = root, db
                     authority = f"127.0.0.1:{server.server_port}"
+                    server.isolated = bool(args.public_host)
                     server.hosts = {authority}
                     if args.public_host:
                         server.hosts.update((args.public_host, f"{args.public_host}:443"))

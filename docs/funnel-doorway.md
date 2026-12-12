@@ -63,10 +63,22 @@ The code does not start or configure Funnel. The listener's optional
 identity or credential. Verify the actual proxy preserves the expected Host
 and request framing; do not rely on forwarded headers or expose the owner port.
 
-Do not point a public Funnel at this candidate for real workloads until the
-Mac worker boundary is verified. In particular, bind approval to a fixed
-worker configuration through launch (or use an immutable isolated worker
-deployment), and verify the worker cannot access unrelated Mac files or
-credentials. The loopback integration test proves the real Relay task and
-status path with a toy worker, not that isolation or the vendor handshake.
+Isolated doorway profiles use a pinned `doorwayImage` Docker image ID in the
+form `sha256:` plus 64 lowercase hexadecimal characters. The image must bake
+in its worker and workspace; its working directory is `/`. Relay runs that
+entrypoint with no host mounts, no network, no inherited environment, a
+read-only root filesystem, dropped capabilities, and fixed process, memory,
+and CPU limits. The task input is sent on stdin. Relay checks that the image
+ID still matches both when admitting a task and when it leaves the queue.
+The loopback integration test proves the real Relay task and status path with
+a toy worker, not the vendor handshake.
 Resolve probe findings in #510 and run the bounded vendor test separately.
+
+## Isolated profiles
+
+Public jobs require a local profile with an additional `doorwayImage` field
+containing a full Docker image ID (`sha256:` and 64 lowercase hexadecimal
+digits), and `cwd` set to `/` inside the container. The same ID must be
+configured on the dedicated Relay. Inspect the ID locally before approving.
+The toy example above runs only on the local listener. Update both components
+together and keep the public route off until the deployment checks pass.
