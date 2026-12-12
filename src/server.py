@@ -1499,6 +1499,9 @@ def _worker(agent, task):
         kind = agent["type"]
         if kind in ("command", "stdio"):
             launch = _worker_launchability(agent, _task_cwd(agent, task))
+            if _remaining(task) <= 0:
+                _finish(task, "timed_out", error=f"Agent exceeded {task['timeoutMs']} ms")
+                return
             if launch["status"] == "blocked":
                 _finish(task, "failed", error=(
                     f"worker_start_failed: {launch['reason']}. "
