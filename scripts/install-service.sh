@@ -21,6 +21,9 @@
 #   scripts/install-service.sh --with-update-timer
 #                                   accepted for old callers; the timer is now
 #                                   the default
+#   scripts/install-service.sh --update-timer-only
+#                                   migrate only the release-check job; never
+#                                   install/restart the Relay or artifacts services
 #   scripts/install-service.sh --doctor
 #                                   report whether the artifact ports answer;
 #                                   read-only, changes nothing
@@ -53,17 +56,26 @@ BIN_DIR="$HOME/.local/bin"
 COMMAND="$BIN_DIR/agent-relay"
 
 WITH_UPDATE_TIMER=1
+UPDATE_TIMER_ONLY=0
 UNINSTALL=0
 DOCTOR=0
 for arg in "$@"; do
   case "$arg" in
     --with-update-timer) ;;
     --no-update-timer) WITH_UPDATE_TIMER=0 ;;
+    --update-timer-only) UPDATE_TIMER_ONLY=1 ;;
     --uninstall) UNINSTALL=1 ;;
     --doctor) DOCTOR=1 ;;
     *) echo "warning: unknown argument: $arg" >&2 ;;
   esac
 done
+
+if [ "$UPDATE_TIMER_ONLY" = "1" ] && {
+     [ "$WITH_UPDATE_TIMER" = "0" ] || [ "$DOCTOR" = "1" ] || [ "$UNINSTALL" = "1" ];
+   }; then
+  echo "error: --update-timer-only cannot be combined with --no-update-timer, --doctor, or --uninstall" >&2
+  exit 1
+fi
 
 # One loopback TCP probe, bounded so a doctor run never hangs. Exit 0 only
 # when something accepts the connection.
@@ -107,7 +119,7 @@ fi
 # Install and uninstall apply one ownership rule: a file this installer did
 # not write is never replaced or removed. Refuse before touching the service,
 # so a foreign agent-relay program is neither destroyed nor reported installed.
-if [ "$UNINSTALL" = "0" ]; then
+if [ "$UNINSTALL" = "0" ] && [ "$UPDATE_TIMER_ONLY" = "0" ]; then
   if [ -L "$COMMAND" ]; then
     echo "error: $COMMAND is a symlink, not the installer's wrapper; refusing to replace it" >&2
     exit 1
@@ -223,6 +235,10 @@ fi
 if [ "$WITH_UPDATE_TIMER" = "1" ] && [ ! -f "$TARGET_DIR/src/release_discovery.py" ]; then
   echo "error: $TARGET_DIR/src/release_discovery.py not found; the scheduled" >&2
   echo "       release check runs it" >&2
+  if [ "$UPDATE_TIMER_ONLY" = "1" ]; then
+    echo "       provide a checkout that already has the checker; nothing was changed" >&2
+    exit 1
+  fi
   REFRESH_DIR="$(cd "$TARGET_DIR" && pwd)"
   if [ -f "$REFRESH_DIR/scripts/update.sh" ] && [ -d "$REFRESH_DIR/.git" ]; then
     echo "       refresh this checkout without restarting its service:" >&2
@@ -250,6 +266,8 @@ if [ -n "${AGENT_RELAY_PATH:-}" ]; then
   SERVICE_PATH="$AGENT_RELAY_PATH:$SERVICE_PATH"
 fi
 
+# Timer-only migration never enters the full service install.
+if [ "$UPDATE_TIMER_ONLY" = "0" ]; then
 mkdir -p "$LOG_DIR"
 
 if [ "$(uname -s)" = "Darwin" ]; then
@@ -415,6 +433,7 @@ echo "verify: curl -sS http://127.0.0.1:$PORT/healthz"
 if [ -f "$TARGET_DIR/src/artifact_server.py" ]; then
   echo "verify artifacts: curl -sS http://127.0.0.1:$ARTIFACT_PORT/healthz"
 fi
+fi
 
 # Scheduled release metadata check (on unless --no-update-timer). The check can
 # run from a source checkout or packaged install and never changes installed files.
@@ -448,11 +467,77 @@ if [ "$WITH_UPDATE_TIMER" = "0" ]; then
     echo "no release-check timer installed (--no-update-timer): this checkout changes only when you run scripts/update.sh"
   fi
 fi
-if [ "$WITH_UPDATE_TIMER" = "1" ]; then
+xml_text() {
+  "$PYTHON" -c 'import html, sys; print(html.escape(sys.argv[1]))' "$1"
+}
+
+# systemd expands percent specifiers in both directives, and dollar variables
+# in ExecStart. Quote just the timer-only arguments without a shell intermediary.
+systemd_word() {
+  "$PYTHON" -c '
+import sys
+word = sys.argv[1].replace(chr(92), chr(92)*2).replace(chr(34), chr(92)+chr(34)).replace("%", "%%")
+if sys.argv[2] == "exec":
+    word = word.replace("$", "$$")
+print(chr(34)+word+chr(34))
+' "$1" "$2"
+}
+
+# Return the load state only for a timer unit we can safely replace. An
+# active drop-in or a fragment elsewhere could keep the old updater running
+# even after the canonical installer files change.
+inspect_linux_update_unit() {
+  local unit="$1" allow_missing="$2" load fragment dropins
+  local expected="$HOME/.config/systemd/user/$unit"
+  if ! load="$(systemctl --user show -p LoadState --value "$unit")" && [ "$load" != "not-found" ]; then
+    load=unknown
+  fi
+  if [ "$load" = not-found ] && [ "$allow_missing" = "1" ]; then
+    printf '%s\n' "$load"
+    return 0
+  fi
+  if [ "$load" != loaded ] ||
+     ! fragment="$(systemctl --user show -p FragmentPath --value "$unit")" ||
+     ! dropins="$(systemctl --user show -p DropInPaths --value "$unit")"; then
+    echo "error: could not verify the effective definition of $unit" >&2
+    return 1
+  fi
+  if [ "$fragment" != "$expected" ] || [ -n "$dropins" ]; then
+    echo "error: $unit has a noncanonical fragment or drop-ins; review it with systemctl --user cat" >&2
+    return 1
+  fi
+  printf '%s\n' "$load"
+}
+
+write_timer_unit() {
+  local destination="$1" staged
+  if [ "$UPDATE_TIMER_ONLY" = "0" ]; then
+    cat > "$destination"
+    return
+  fi
+  staged="$(mktemp "$destination.XXXXXX")" || return 1
+  # Rename, rather than writing through an existing inode (which could be
+  # hardlinked elsewhere). Each unit stays intact on a partial write.
+  if ! cat > "$staged" || ! chmod 644 "$staged" || ! mv -f -- "$staged" "$destination"; then
+    rm -f -- "$staged"
+    echo "error: could not install $destination; release-check timer may be inactive" >&2
+    return 1
+  fi
+}
+
+install_release_check_timer() {
+  local python_arg="$PYTHON" checker_arg="$TARGET_DIR/src/release_discovery.py"
+  local path_arg="$SERVICE_PATH" log_arg="$HOME/Library/Logs/agent-relay/update.log"
   if [ "$(uname -s)" = "Darwin" ]; then
+    if [ "$UPDATE_TIMER_ONLY" = "1" ]; then
+      python_arg="$(xml_text "$python_arg")"
+      checker_arg="$(xml_text "$checker_arg")"
+      path_arg="$(xml_text "$path_arg")"
+      log_arg="$(xml_text "$log_arg")"
+    fi
     UPDATE_PLIST="$HOME/Library/LaunchAgents/$UPDATE_LABEL.plist"
     mkdir -p "$(dirname "$UPDATE_PLIST")" "$HOME/Library/Logs/agent-relay"
-    cat > "$UPDATE_PLIST" <<PLIST_EOF
+    write_timer_unit "$UPDATE_PLIST" <<PLIST_EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -460,39 +545,50 @@ if [ "$WITH_UPDATE_TIMER" = "1" ]; then
   <key>Label</key><string>$UPDATE_LABEL</string>
   <key>ProgramArguments</key>
   <array>
-    <string>$PYTHON</string>
-    <string>$TARGET_DIR/src/release_discovery.py</string>
+    <string>$python_arg</string>
+    <string>$checker_arg</string>
     <string>--cache-offer</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
-    <key>PATH</key><string>$SERVICE_PATH</string>
+    <key>PATH</key><string>$path_arg</string>
   </dict>
   <key>StartInterval</key><integer>$UPDATE_INTERVAL</integer>
   <key>RunAtLoad</key><true/>
-  <key>StandardOutPath</key><string>$HOME/Library/Logs/agent-relay/update.log</string>
-  <key>StandardErrorPath</key><string>$HOME/Library/Logs/agent-relay/update.log</string>
+  <key>StandardOutPath</key><string>$log_arg</string>
+  <key>StandardErrorPath</key><string>$log_arg</string>
 </dict>
 </plist>
 PLIST_EOF
-    launchctl unload "$UPDATE_PLIST" 2>/dev/null || true
-    launchctl load "$UPDATE_PLIST"
+    if [ "$UPDATE_TIMER_ONLY" = "1" ]; then
+      launchctl bootstrap "$UPDATE_DOMAIN" "$UPDATE_PLIST"
+    else
+      launchctl unload "$UPDATE_PLIST" 2>/dev/null || true
+      launchctl load "$UPDATE_PLIST"
+    fi
     echo "release-check timer installed: $UPDATE_PLIST (every ${UPDATE_INTERVAL}s)"
     echo "release-check log: $HOME/Library/Logs/agent-relay/update.log"
   else
+    if [ "$UPDATE_TIMER_ONLY" = "1" ]; then
+      python_arg="$(systemd_word "$python_arg" exec)"
+      checker_arg="$(systemd_word "$checker_arg" exec)"
+      path_arg="$(systemd_word "PATH=$path_arg" environment)"
+    else
+      path_arg="PATH=$path_arg"
+    fi
     UPDATE_SERVICE="$HOME/.config/systemd/user/agent-relay-update.service"
     UPDATE_TIMER="$HOME/.config/systemd/user/agent-relay-update.timer"
     mkdir -p "$(dirname "$UPDATE_SERVICE")"
-    cat > "$UPDATE_SERVICE" <<UNIT_EOF
+    write_timer_unit "$UPDATE_SERVICE" <<UNIT_EOF
 [Unit]
 Description=agent-relay metadata-only release check
 
 [Service]
 Type=oneshot
-Environment=PATH=$SERVICE_PATH
-ExecStart=$PYTHON $TARGET_DIR/src/release_discovery.py --cache-offer
+Environment=$path_arg
+ExecStart=$python_arg $checker_arg --cache-offer
 UNIT_EOF
-    cat > "$UPDATE_TIMER" <<UNIT_EOF
+    write_timer_unit "$UPDATE_TIMER" <<UNIT_EOF
 [Unit]
 Description=Run the agent-relay release check periodically
 
@@ -504,7 +600,116 @@ OnUnitActiveSec=$UPDATE_INTERVAL
 WantedBy=timers.target
 UNIT_EOF
     systemctl --user daemon-reload
+    if [ "$UPDATE_TIMER_ONLY" = "1" ]; then
+      # Recheck the manager's effective units before arming them; this also
+      # catches drop-ins that only become visible once a missing unit exists.
+      inspect_linux_update_unit agent-relay-update.service 0 >/dev/null
+      inspect_linux_update_unit agent-relay-update.timer 0 >/dev/null
+    fi
     systemctl --user enable --now agent-relay-update.timer
     echo "release-check timer installed: $UPDATE_TIMER (every ${UPDATE_INTERVAL}s)"
+  fi
+}
+
+pause_legacy_release_check() {
+  case "$(uname -s)" in
+    Darwin)
+      UPDATE_DOMAIN="gui/$(id -u)"
+      local update_job="$UPDATE_DOMAIN/$UPDATE_LABEL" details
+      if details="$(launchctl print "$update_job" 2>/dev/null)"; then
+        # launchd offers no atomic inspect-and-detach. Refuse visible in-flight
+        # work (including unknown state) rather than intentionally killing it.
+        if ! printf '%s\n' "$details" | awk -F= '
+          /^[[:space:]]*active count[[:space:]]*=/ && $2 ~ /^[[:space:]]*[0-9]+[[:space:]]*$/ { count = $2 + 0; seen = 1 }
+          /^[[:space:]]*pid[[:space:]]*=/ { pid = $2 + 0 }
+          /^[[:space:]]*state[[:space:]]*=/ && $2 ~ /running/ && $2 !~ /not running/ { running = 1 }
+          END { exit !(seen && count == 0 && !pid && !running) }
+        '; then
+          echo "error: the update job is running or its state is unknown; wait and rerun" >&2
+          return 1
+        fi
+        launchctl bootout "$update_job" || {
+          echo "error: could not detach the update job; timer migration stopped" >&2
+          return 1
+        }
+      elif ! launchctl print "$UPDATE_DOMAIN" >/dev/null 2>&1; then
+        echo "error: could not access the launchd GUI domain; timer migration stopped" >&2
+        return 1
+      fi
+      ;;
+    Linux)
+      local timer=agent-relay-update.timer unit=agent-relay-update.service timer_load unit_load state
+      # Validate both current definitions before pausing any job.
+      timer_load="$(inspect_linux_update_unit "$timer" 1)" || return 1
+      unit_load="$(inspect_linux_update_unit "$unit" 1)" || return 1
+      if [ "$timer_load" = loaded ]; then
+        systemctl --user stop "$timer" || {
+          echo "error: could not pause the update timer; timer migration stopped" >&2
+          return 1
+        }
+      fi
+      # Stopping a timer does not stop an already-triggered oneshot. Do not
+      # interrupt it: it could still be partway through an old checkout update.
+      case "$unit_load" in
+        not-found) state=inactive ;;
+        loaded) state="$(systemctl --user show -p ActiveState --value "$unit")" || state=unknown ;;
+      esac
+      case "$state" in
+        inactive|failed) ;;
+        *)
+          echo "error: update job is $state; the timer remains paused for this session" >&2
+          echo "       wait for the job to finish, then rerun --update-timer-only" >&2
+          return 1
+          ;;
+      esac
+      ;;
+    *) echo "error: timer-only migration supports macOS launchd and Linux systemd" >&2; return 1 ;;
+  esac
+}
+
+prepare_timer_migration() {
+  # Validate all timer inputs before asking the manager to change anything.
+  TARGET_DIR="$(cd "$TARGET_DIR" && pwd -P)"
+  if [[ "$PYTHON" != /* ]] || [[ ! "$UPDATE_INTERVAL" =~ ^[1-9][0-9]{0,8}$ ]]; then
+    echo "error: use an absolute AGENT_RELAY_PYTHON and a positive integer update interval (seconds)" >&2
+    exit 1
+  fi
+  "$PYTHON" - "$TARGET_DIR/src/release_discovery.py" "$PYTHON" "$SERVICE_PATH" "$HOME" <<'PY_CHECK'
+import pathlib
+import sys
+
+try:
+    if any(ord(char) < 32 or ord(char) == 127 for arg in sys.argv[1:] for char in arg):
+        raise ValueError("control characters in timer configuration")
+    source = pathlib.Path(sys.argv[1]).read_bytes()
+    compile(source, sys.argv[1], "exec")  # validates syntax, without running the checker
+except (OSError, ValueError, SyntaxError) as error:
+    raise SystemExit(f"error: cannot use the release checker: {error}")
+PY_CHECK
+  # Do not overwrite symlinks (a custom timer might reference another unit)
+  # or other nonregular files, even if the manager considers the job valid.
+  case "$(uname -s)" in
+    Darwin) set -- "$HOME/Library/LaunchAgents/$UPDATE_LABEL.plist" ;;
+    Linux) set -- "$HOME/.config/systemd/user/agent-relay-update.service" \
+                  "$HOME/.config/systemd/user/agent-relay-update.timer" ;;
+    *) set -- ;;
+  esac
+  for timer_file in "$@"; do
+    if [ -L "$timer_file" ] || { [ -e "$timer_file" ] && [ ! -f "$timer_file" ]; }; then
+      echo "error: $timer_file is not a regular installer unit; nothing was changed" >&2
+      exit 1
+    fi
+  done
+  pause_legacy_release_check
+  echo "replacing only the update job; a manager error may leave its timer inactive"
+}
+
+if [ "$WITH_UPDATE_TIMER" = "1" ]; then
+  if [ "$UPDATE_TIMER_ONLY" = "1" ]; then
+    prepare_timer_migration
+  fi
+  install_release_check_timer
+  if [ "$UPDATE_TIMER_ONLY" = "1" ]; then
+    echo "notification-only release check installed; Relay and artifact services were not restarted"
   fi
 fi

@@ -1,0 +1,79 @@
+# Working on Agent Relay
+
+Use the checkout's Python 3.9+ from the root. Normal runtime and Python tests
+use the standard library. Integration tests need Git, temporary files, child
+processes and loopback sockets. Use synthetic fixtures and leave installed
+services alone.
+
+## First feedback
+
+```sh
+python3 scripts/verify.py fast
+python3 scripts/verify.py test/test_native_worker.py -k queued_registry
+python3 scripts/verify.py src/funnel_doorway.py
+```
+
+The first command checks Python syntax against the minimum grammar and runs
+small tests of policy and pinning. The second selects a case by substring.
+The third runs the whole doorway group. Combine groups and paths in one call.
+Unknown targets, an empty selection and a fully skipped selection fail. Choose
+a test file directly for shared helpers and cross-cutting changes.
+
+## Where to start
+
+| Group | Implementation | Useful tests |
+|---|---|---|
+| core | src/server.py, cli.py, pressure.py | test_relay, test_queued_reload, test_readonly, test_security |
+| mcp | src/mcp_server.py, feedback.py | test_mcp, test_e2e |
+| doorway | src/funnel_doorway.py, doorway_edge.py, doorway_jev.py, native_worker.py | test_screened_intake, test_doorway_edge, test_native_worker |
+| teams | src/teams.py, team_execution.py, team_worktrees.py | test_teams, test_team_execution_api |
+| workflows | src/workflows.py | test_workflows |
+| updates | src/safe_update.py, update_staging.py, release_identity.py | test_update_staging, test_update_transaction |
+| artifacts | src/artifact_server.py, artifact_store.py | test_artifacts, test_artifact_core |
+
+The map names starting points. When a change spans a contract, test both sides.
+For example, run `python3 scripts/verify.py core mcp` for a new task field.
+See [decisions](decisions.md), [doorway](funnel-doorway.md), [updates](safe-updater.md)
+and [artifacts](artifacts.md) for the corresponding operational contracts.
+
+## Before a PR
+
+```sh
+git diff --check
+git diff --cached --check
+python3 -m unittest discover -s test -p 'test_*.py'
+```
+
+Gatekeeper still uses this full suite. On Python 3.12+ append `--durations 15`
+to investigate slow cases. Report failures and skips separately. For native
+worker changes, `python3 scripts/verify.py mac` requires a Mac with sandbox-exec.
+The synthetic worker must read its workspace, fail to write it and fail to
+read private state. This checks selected paths only. It does not demonstrate
+network isolation or readiness for unattended production work.
+
+PR checks run the quick tests and targeted lint on Python 3.9 without provider
+credentials. To reproduce lint locally, install Ruff 0.12.12 in an optional
+development environment and run `ruff check src scripts test`. The rules catch
+undefined names, unused imports and accidental redefinitions. There is no
+automatic formatting step.
+
+The separate Rust artifact daemon lives under `rust/`. Its tests run in CI on
+Rust changes. With Cargo installed, use `cargo test --locked --manifest-path rust/Cargo.toml`.
+Cargo may download locked dependencies on first use. Python development does
+not require Rust.
+
+## Track first-round review results
+
+For an optional read-only sample, use an authenticated GitHub CLI or pipe
+an existing export of the same shape into the script.
+
+```sh
+gh pr list --state all --limit 30 --json comments | python3 scripts/review_metrics.py
+```
+
+The percentage is first-round MERGE decisions divided by PRs with a known
+round-one GitHub Actions decision. CHANGES and HUMAN are counted separately.
+Missing, truncated or unavailable round-one records count as unknown. A
+later successful revision cannot replace the first verdict. Compare similar
+PR cohorts and inspect actual findings before attributing changes to agent
+quality. The script performs no network calls or model inference.
