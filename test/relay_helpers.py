@@ -242,6 +242,8 @@ class McpClient:
         if not env.get("XDG_CACHE_HOME"):
             self.cache_home = tempfile.TemporaryDirectory(prefix="agent-relay-mcp-cache-")
             env["XDG_CACHE_HOME"] = self.cache_home.name
+        # The canonical URL takes precedence over the legacy alias in mcp_server.
+        env.setdefault("AGENT_RELAY_URL", env.get("A2A_RELAY_URL", relay_url))
         env = {**os.environ, "A2A_RELAY_URL": relay_url, "AGENT_RELAY_TOKEN": TOKEN, **env}
         self.proc = subprocess.Popen(
             [PYTHON, server], cwd=ROOT, env=env,
