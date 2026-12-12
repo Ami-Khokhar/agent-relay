@@ -437,3 +437,9 @@ The loopback toy server needs local state. Public HTTP parsing now runs under
 a separate account with only a protected Unix socket to a scoped broker.
 A bearer credential is rechecked at the broker for each exchange. Bounded
 concurrency limits resource use and permits independent ingress shutdown.
+
+## Rotate connector identity and retain archived request IDs
+
+Rotation invalidates pending approvals by assigning a fresh principal. Archive
+completed and expired requests in place so their request IDs cannot create
+a second job. Bound the retained history separately from active capacity.

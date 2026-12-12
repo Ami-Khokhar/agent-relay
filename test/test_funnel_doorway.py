@@ -140,6 +140,42 @@ class DoorwayTests(unittest.TestCase):
             doorway.approve(self.db, PROFILES, job, code, self.relay, NOW)
         self.assertFalse(self.calls)
 
+    def test_expiring_rotating_inventory_and_revoking_credentials(self):
+        expiring = doorway.issue(self.db, "short", ["toy"], PROFILES, NOW, 60)
+        ident = expiring.split(".")[0].removeprefix("relay_")
+        doorway.authenticate(self.db, "Bearer " + expiring, NOW + 1)
+        row = self.db.execute("SELECT created,expires,last_used FROM keys WHERE id=?", (ident,)).fetchone()
+        self.assertEqual(tuple(row), (NOW, NOW + 60, NOW + 1))
+        with self.assertRaisesRegex(doorway.Refusal, "unauthorized"):
+            doorway.authenticate(self.db, "Bearer " + expiring, NOW + 60)
+        new = doorway.rotate(self.db, "client-a", ["toy"], PROFILES, NOW + 2, 60)
+        with self.assertRaisesRegex(doorway.Refusal, "unauthorized"):
+            doorway.authenticate(self.db, "Bearer " + self.key, NOW + 2)
+        new_id = doorway.authenticate(self.db, "Bearer " + new, NOW + 2)
+        self.assertNotEqual(new_id, self.pid)
+
+    def test_archive_tombstones_replay_and_records_approval_outcomes(self):
+        job = self.submit()["jobId"]
+        _, (_, proof) = doorway.inspect_job(self.db, PROFILES, job, NOW)
+        doorway.approve(self.db, PROFILES, job, proof, self.relay, NOW)
+        doorway.refresh_status(self.db, job, lambda *_: {"status": "completed"})
+        events = [r["detail"] for r in self.db.execute("SELECT detail FROM events WHERE job=? AND kind='outcome'", (job,))]
+        self.assertEqual(events, ["queued", "completed"])
+        doorway.archive(self.db, job, NOW)
+        with self.assertRaisesRegex(doorway.Refusal, "request_id_archived"):
+            self.submit()
+        with self.assertRaisesRegex(doorway.Refusal, "unknown_job"):
+            doorway.dispatch_tool(self.db, self.pid, PROFILES, "job_status", {"jobId": job}, NOW)
+
+    def test_expired_pending_job_can_be_seen_and_archived(self):
+        job = self.submit()["jobId"]
+        with self.assertRaisesRegex(doorway.Refusal, "job cannot be archived"):
+            doorway.archive(self.db, job, NOW)
+        row = self.db.execute("SELECT expires FROM jobs WHERE id=?", (job,)).fetchone()
+        self.assertLessEqual(row["expires"], NOW + doorway.TTL)
+        doorway.archive(self.db, job, NOW + doorway.TTL)
+        self.assertEqual(self.db.execute("SELECT archived FROM jobs WHERE id=?", (job,)).fetchone()[0], 1)
+
     def test_timeout_is_terminal_releases_quota_and_stale_refresh_cannot_regress(self):
         for i in range(doorway.MAX_PENDING):
             job = self.submit("running-"+str(i))["jobId"]
