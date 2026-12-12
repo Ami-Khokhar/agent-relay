@@ -19,6 +19,7 @@ import re
 import secrets
 import signal
 import socket
+import socketserver
 import stat
 import subprocess
 import sys
@@ -2401,25 +2402,9 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
     if agent is None:
         return 404, {"error": "unknown_agent"}
     if _doorway:
-        auto = request.get("doorwayAuto")
-        if set(request) - {"agentId", "input", "requestId", "cwd", "readOnly", "doorwayPin", "doorwayAuto", "doorwayState"}:
-            return 400, {"error": "doorway_policy_mismatch", "message": "unsupported doorway fields"}
-        if (not native_worker.valid_pin(request.get("doorwayPin"))
-                or request.get("readOnly") is not True
-                or not isinstance(request.get("cwd"), str)
-                or not os.path.isabs(request["cwd"])
-                or not isinstance(auto, bool)):
-            return 400, {"error": "doorway_policy_mismatch",
-                         "message": "doorwayPin, absolute cwd, readOnly true and boolean doorwayAuto are required"}
-        state = os.environ.get("AGENT_RELAY_DOORWAY_STATE", "")
-        if auto and (not os.path.isabs(state) or not os.path.isdir(state)
-                     or os.path.realpath(state) != request.get("doorwayState")):
-            return 400, {"error": "doorway_policy_mismatch", "message": "configure protected doorway state"}
-        if auto and (agent.get("type") not in ("command", "stdio")
-                     or not isinstance(agent.get("readOnly"), dict)
-                     or agent["readOnly"].get("sandbox") is not True):
-            return 400, {"error": "doorway_policy_mismatch",
-                         "message": "doorwayAuto requires a command or stdio profile with readOnly sandbox true"}
+        reason = native_worker.admission_refusal(agent, request, os.environ.get("AGENT_RELAY_DOORWAY_STATE", ""))
+        if reason:
+            return 400, {"error": "doorway_policy_mismatch", "message": reason}
     input_text = request.get("input")
     if not _valid(input_text, MAX_BODY):
         return 400, {"error": "input_required"}
@@ -2643,6 +2628,15 @@ WORKFLOW_ENGINE = WorkflowEngine(
     max_timeout_ms=MAX_TIMEOUT_MS,
     now=now_iso,
 )
+
+
+class RelayHTTPServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer's reverse DNS lookup can stall local startup on macOS.
+        if not is_loopback(self.server_address[0]):
+            return super().server_bind()
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -3429,7 +3423,7 @@ def main():
     if hasattr(signal, "SIGHUP"):
         signal.signal(signal.SIGHUP, _reload_signal)
     try:
-        server = ThreadingHTTPServer((HOST, PORT), Handler)
+        server = RelayHTTPServer((HOST, PORT), Handler)
     except OSError as exc:
         if exc.errno == errno.EADDRINUSE:
             _log(f"error: port {PORT} is in use (another relay?); set A2A_RELAY_PORT", err=True)
