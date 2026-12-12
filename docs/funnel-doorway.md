@@ -63,10 +63,30 @@ The code does not start or configure Funnel. The listener's optional
 identity or credential. Verify the actual proxy preserves the expected Host
 and request framing; do not rely on forwarded headers or expose the owner port.
 
-Do not point a public Funnel at this candidate for real workloads until the
-Mac worker boundary is verified. In particular, bind approval to a fixed
-worker configuration through launch (or use an immutable isolated worker
-deployment), and verify the worker cannot access unrelated Mac files or
-credentials. The loopback integration test proves the real Relay task and
-status path with a toy worker, not that isolation or the vendor handshake.
-Resolve probe findings in #510 and run the bounded vendor test separately.
+## Native profiles
+
+A public profile adds a local `doorwayPin` (64 lowercase hex digits) to the
+agent ID, absolute working directory and fixed input. Use a dedicated workspace,
+never the filesystem root. Generate the pin from the trusted Relay registry
+and refresh it deliberately after a worker change. Pinned jobs use the owner
+endpoint POST /v1/doorway-tasks and never fall back to an older Relay.
+
+The native worker runs with the existing account. A read-only adapter flag
+alone does not isolate credentials, network or unrelated files. Verify the
+actual worker permissions on the target host before enabling public use.
+Resolve #510 and verify the vendor handshake separately.
+
+Run `agent-relay doorway-pin AGENT_ID /absolute/workspace` under the same
+trusted configuration and PATH as Relay. Pinning covers the resolved registry,
+role, executable bytes and canonical workspace at admission and dequeue. Keep
+the executable, scripts and dependencies owner-controlled. Changes after the
+check, interpreter dependencies and the contents of a live checkout are outside
+the pin. Verify the checkout independently.
+
+Automatic admission additionally requires a native command or stdio worker,
+a working macOS sandbox-exec readOnly sandbox, and an explicit absolute
+`AGENT_RELAY_DOORWAY_STATE` on the Relay daemon pointing to the private
+doorway directory. The extra sandbox rules protect that state, ~/.ssh and
+~/.aws. Other reads, writes outside protected paths and provider network
+traffic remain possible. Use only trusted workers with verified native
+permissions. Workers that cannot nest sandbox-exec must stay manual.
