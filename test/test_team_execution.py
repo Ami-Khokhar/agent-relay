@@ -219,6 +219,20 @@ class TeamExecutionTests(unittest.TestCase):
         self.assertIn("Acceptance: behavior is correct", prompt)
         self.assertIn('"native_session_resumed": false', prompt)
 
+    def test_resume_prompt_names_the_checkpoint_and_runs_after_a_later_phase(self):
+        attempt = self.executor.dispatch(self.run_id, self.first, "request-1")
+        self.store.mark_interrupted(self.run_id, attempt["id"], {"reason": "restart"})
+        self.store.resume_assignment(self.run_id, self.first, "b" * 40, attempt["id"])
+        self.store.set_phase(self.run_id, "lead", "review")
+        resumed = self.executor.dispatch(self.run_id, self.first, "resume-1")
+        prompt = self.boundary.requests[-1]["input"]
+        self.assertEqual(resumed["status"], "queued")
+        self.assertIn("b" * 40, prompt)
+        self.assertIn("STATE.md", prompt)
+        self.assertIn("run the tests", prompt)
+        self.assertIn("Do not push the relay branch", prompt)
+        self.assertIn('"native_session_resumed": false', prompt)
+
     def test_research_can_dispatch_before_spec_approval_but_implementation_cannot(self):
         self.store.set_phase(self.run_id, "lead", "exploration", approved=False)
         research = self.store.assign(self.run_id, "lead", "worker", "Inspect the existing behavior", purpose="research")
