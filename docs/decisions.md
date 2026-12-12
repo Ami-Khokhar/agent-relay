@@ -419,3 +419,69 @@ Narrowing the Bearer pattern to 16+ token characters stopped a prose mention ("B
 ## The 2026-11-09 branch audit is resolved, with one branch retained
 
 The eight branches named in #277 have a recorded disposition. Six landed another way: `claude/agent-options` in #61, `feat/role-based-workers` in #174, `claude/deployed-version` in #57, `claude/wait-signals` in #58, `claude/no-input-echo` in #55, and `add-agent-relay-skill` in the shipped skill. `chore/local-docs-and-skills` is dead: its factory and gatekeeper material is deliberately local-only under the documentation policy from #140, not a shipped path. `feat/named-sessions` remains wanted and is tracked in #468; the branch stays until that issue lands. The six landed branches and the dead one were deleted. Consequence: a local branch either maps to a merged commit, a live issue, or a recorded local-only decision.
+
+### Validate the Tailscale Funnel route without publishing Relay
+
+**Context:** The cloud client's ability to call a private machine cannot be
+inferred from a loopback integration test. Production job execution and
+connector compatibility have different acceptance checks.
+
+**Decision:** Test Funnel with a standalone, constant-only MCP endpoint and a
+disposable credential before making a scoped Relay endpoint reachable.
+
+**Consequence:** Probe success confirms connector reachability and
+authentication only. It grants no local job, filesystem, or owner API access
+and does not authorize deployment.
+
+
+## Keep cloud job requests on a separate scoped MCP listener
+
+The Funnel doorway needs to accept requests without extending the local owner
+API to the cloud. Use a separate connector key store and fixed-profile tools
+(`list_profiles`, `submit_job`, `job_status`). Record a single-use local claim
+before Relay dispatch; never replay an ambiguous send. Consequence: the
+connector can see approved aliases and its own job ID/status, but never the
+Relay task ID, prompt, paths, output, or any owner endpoint.
+
+## Pin native workers for public requests
+
+A queued worker can change after approval. Bind a locally generated worker pin
+to the request and verify it again at dispatch. Use native read-only profiles
+and keep unpinned toy jobs local. This supersedes the proposed Docker backend.
+
+## Run public ingress without the state owner's identity
+
+The loopback toy server needs local state. Public HTTP parsing now runs under
+a separate account with only a protected Unix socket to a scoped broker.
+A bearer credential is rechecked at the broker for each exchange. Bounded
+concurrency limits resource use and permits independent ingress shutdown.
+
+## Rotate connector identity and retain archived request IDs
+
+Rotation invalidates pending approvals by assigning a fresh principal. Archive
+completed and expired requests in place so their request IDs cannot create
+a second job. Bound the retained history separately from active capacity.
+
+## Screen properties of open-ended tasks with TypeSafe Jev
+
+One request asks six independent Noul questions about consequences and
+uncertainty. Local code applies thresholds and holds unavailable assessments.
+The integration sends task text and the public policy rubric to TypeSafe.
+No model answer grants new permissions.
+
+## Explicitly grant screened task text separately from fixed jobs
+
+Open-ended text changes both authority and data disclosure. Bind the connector
+to a specific local profile at key issuance, screen outside the public listener,
+and recheck the grant and request after the provider returns. The owner router
+may consume one automatic claim only for an allow verdict and explicit auto
+mode. Other outcomes stop locally. The connector receives status only.
+
+## Give agents a short test loop before full verification
+
+A filename search missed related doorway tests and dotted imports could
+resolve an installed package. Keep the existing full verifier and add a
+standard-library selector with explicit subsystem groups. Empty and all-skipped
+runs fail. Read-only PR checks cover minimum Python, targeted lint and the
+relevant native and Rust tests without invoking any model. Runtime dependencies,
+public protocols and Gatekeeper's merge policy stay unchanged.
