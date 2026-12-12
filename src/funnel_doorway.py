@@ -79,6 +79,10 @@ def connect(path):
           expires INTEGER NOT NULL, status TEXT NOT NULL, relay_id TEXT,
           UNIQUE(principal, request_id)
         );
+        CREATE TABLE IF NOT EXISTS task_grants (
+          principal TEXT, profile TEXT, digest TEXT NOT NULL, PRIMARY KEY(principal,profile));
+        CREATE TABLE IF NOT EXISTS screening (
+          job TEXT PRIMARY KEY, task TEXT NOT NULL, verdict TEXT);
         CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, at INTEGER NOT NULL,
           kind TEXT NOT NULL, principal TEXT, job TEXT, detail TEXT NOT NULL DEFAULT '');
         CREATE TRIGGER IF NOT EXISTS job_outcomes AFTER UPDATE OF status ON jobs
@@ -129,12 +133,17 @@ def profiles_at(root, *, isolated=False):
                     or not re.fullmatch(r"[0-9a-f]{64}", p["doorwayPin"])
                     or p.get("cwd") == "/"):
                 raise ValueError
-            if set(p) - {"doorwayPin"} != {"agentId", "cwd", "input"} or not all(
-                    isinstance(x, str) and x.strip() for x in p.values()):
+            if not all(isinstance(x, str) and x.strip() for x in p.values()):
+                raise ValueError
+            if "mode" in p:
+                if (set(p) != {"agentId", "cwd", "doorwayPin", "mode", "policy"}
+                        or p["mode"] not in {"manual", "auto"} or len(p["policy"]) > 1024):
+                    raise ValueError
+            elif set(p) - {"doorwayPin"} != {"agentId", "cwd", "input"}:
                 raise ValueError
             if not NAME.fullmatch(p["agentId"]) or not Path(p["cwd"]).is_absolute():
                 raise ValueError
-            if len(p["input"]) > 4096 or len(p["cwd"]) > 1024:
+            if len(p.get("input", "")) > 4096 or len(p["cwd"]) > 1024:
                 raise ValueError
         if isolated:
             return {k: v for k, v in data.items() if "doorwayPin" in v}
@@ -155,6 +164,13 @@ def transaction(db):
         db.commit()
 
 
+def grant_tasks(db, principal, scopes, profiles):
+    # Reusing an alias must never upgrade an existing key to open-ended work.
+    db.executemany("INSERT INTO task_grants VALUES(?,?,?)",
+                   [(principal, alias, fingerprint(profiles[alias]))
+                    for alias in set(scopes) if "mode" in profiles[alias]])
+
+
 def issue(db, name, scopes, profiles, now=None, ttl=90 * 86400):
     if not NAME.fullmatch(name) or not scopes or any(scope not in profiles for scope in scopes):
         raise Refusal("invalid connector name or profile scope")
@@ -168,6 +184,7 @@ def issue(db, name, scopes, profiles, now=None, ttl=90 * 86400):
             raise Refusal("connector history limit")
         db.execute("INSERT INTO keys(id,name,digest,scopes,created,expires) VALUES(?,?,?,?,?,?)",
                    (principal, name, hashlib.sha256(secret.encode()).hexdigest(), json.dumps(sorted(set(scopes))), now, now + ttl))
+        grant_tasks(db, principal, scopes, profiles)
         db.execute("INSERT INTO events(at,kind,principal,detail) VALUES(?,?,?,?)", (now, "key_issued", principal, ""))
     return "relay_" + principal + "." + secret
 
@@ -196,6 +213,7 @@ def rotate(db, name, scopes, profiles, now, ttl):
             raise Refusal("connector history limit")
         db.execute("INSERT INTO keys(id,name,digest,scopes,created,expires) VALUES(?,?,?,?,?,?)",
                    (principal,name,hashlib.sha256(secret.encode()).hexdigest(),json.dumps(sorted(set(scopes))),now,now+ttl))
+        grant_tasks(db, principal, scopes, profiles)
         db.execute("INSERT INTO events(at,kind,principal,detail) VALUES(?,?,?,?)", (now,"key_rotated",principal,""))
         db.execute("INSERT INTO events(at,kind,principal,detail) VALUES(?,?,?,?)", (now,"key_revoked",old["id"],"rotated"))
     return "relay_" + principal + "." + secret
@@ -245,7 +263,10 @@ def scoped(db, principal, profiles, now=None):
         raise Refusal("unauthorized")
     if row["expires"] is not None and row["expires"] <= (int(time.time()) if now is None else now):
         raise Refusal("unauthorized")
-    return set(json.loads(row["scopes"])) & profiles.keys()
+    grants = dict(db.execute("SELECT profile,digest FROM task_grants WHERE principal=?", (principal,)))
+    return {alias for alias in set(json.loads(row["scopes"])) & profiles.keys()
+            if ("mode" not in profiles[alias] and alias not in grants)
+            or grants.get(alias) == fingerprint(profiles[alias])}
 
 
 def status(row, now):
@@ -265,13 +286,22 @@ def dispatch_tool(db, principal, profiles, name, args, now=None):
         pool = scoped(db, principal, profiles, now)
         if name == "list_profiles" and not args:
             return {"profiles": sorted(pool)}
-        if name == "submit_job" and set(args) == {"profile", "requestId"}:
+        free = name == "submit_task"
+        if name in {"submit_job", "submit_task"}:
+            if set(args) != ({"profile", "requestId", "task"} if free else {"profile", "requestId"}):
+                raise Refusal("invalid_arguments")
+            task = args.get("task")
+            if free and (not isinstance(task, str) or not task.strip() or len(task) > 4096
+                         or "\0" in task or any(0xd800 <= ord(c) <= 0xdfff for c in task)):
+                raise Refusal("invalid_arguments")
             profile, rid = args["profile"], args["requestId"]
             if not isinstance(profile, str) or profile not in pool:
                 raise Refusal("profile_not_allowed")
             if not isinstance(rid, str) or not NAME.fullmatch(rid):
                 raise Refusal("invalid_request_id")
-            digest = fingerprint(profiles[profile])
+            if free != ("mode" in profiles[profile]):
+                raise Refusal("profile_not_allowed")
+            digest = fingerprint([profiles[profile], task] if free else profiles[profile])
             old = db.execute("SELECT * FROM jobs WHERE principal=? AND request_id=?",
                              (principal, rid)).fetchone()
             if old:
@@ -280,6 +310,9 @@ def dispatch_tool(db, principal, profiles, name, args, now=None):
                 if old["archived"]:
                     raise Refusal("request_id_archived")
                 return status(old, now)
+            if free and db.execute("""SELECT count(*) FROM screening JOIN jobs ON job=id
+                    WHERE principal=? AND created>?""", (principal, now - 86400)).fetchone()[0] >= 10:
+                raise Refusal("job_limit")
             history = db.execute("SELECT count(*) FROM jobs WHERE principal=? AND archived=0", (principal,)).fetchone()[0]
             if history >= MAX_HISTORY:
                 raise Refusal("history_limit")
@@ -297,6 +330,8 @@ def dispatch_tool(db, principal, profiles, name, args, now=None):
             db.execute("INSERT INTO jobs(id,principal,profile,request_id,config_hash,created,expires,status,relay_id) VALUES(?,?,?,?,?,?,?,'pending',NULL)",
                        (job, principal, profile, rid, digest, now, deadline))
             db.execute("INSERT INTO events(at,kind,principal,job,detail) VALUES(?,?,?,?,?)", (now,"job_requested",principal,job,""))
+            if free:
+                db.execute("INSERT INTO screening(job,task) VALUES(?,?)", (job, task))
             return {"jobId": job, "status": "pending"}
         if name == "job_status" and set(args) == {"jobId"} and isinstance(args["jobId"], str):
             row = db.execute("SELECT * FROM jobs WHERE id=? AND principal=?", (args["jobId"], principal)).fetchone()
@@ -328,12 +363,17 @@ def inspect_job(db, profiles, job, now):
     if row["profile"] not in scoped(db, row["principal"], profiles, now):
         raise Refusal("profile_not_allowed")
     profile = profiles[row["profile"]]
-    if fingerprint(profile) != row["config_hash"]:
+    if "mode" in profile:
+        task = db.execute("SELECT task FROM screening WHERE job=?", (job,)).fetchone()
+        if not task or fingerprint([profile, task[0]]) != row["config_hash"]:
+            raise Refusal("profile_changed")
+        profile = dict(profile, input=task[0])
+    elif fingerprint(profile) != row["config_hash"]:
         raise Refusal("profile_changed")
     return row, approval_view(row, profile)
 
 
-def approve(db, profiles, job, digest, relay, now=None):
+def approve(db, profiles, job, digest, relay, now=None, *, automatic=False):
     if re.fullmatch(r"[a-f0-9]{64}", digest) is None:
         raise Refusal("invalid approval digest")
     with transaction(db):
@@ -341,8 +381,19 @@ def approve(db, profiles, job, digest, relay, now=None):
         row, (effective, expected) = inspect_job(db, profiles, job, now)
         if not hmac.compare_digest(digest, expected):
             raise Refusal("approval_code_mismatch")
+        profile = profiles[row["profile"]]
+        if "mode" in profile:
+            verdict = db.execute("SELECT verdict FROM screening WHERE job=?", (job,)).fetchone()[0]
+            if verdict not in {"allow", "review", "escalate"}:
+                raise Refusal("assessment_required")
+            if automatic:
+                if profile["mode"] != "auto" or verdict != "allow":
+                    raise Refusal("manual_approval_required")
+                effective["doorwayAuto"] = True
+        elif automatic:
+            raise Refusal("manual_approval_required")
         db.execute("UPDATE jobs SET status='claimed' WHERE id=?", (job,))
-        db.execute("INSERT INTO events(at,kind,principal,job,detail) VALUES(?,?,?,?,?)", (now,"approval_granted",row["principal"],job,""))
+        db.execute("INSERT INTO events(at,kind,principal,job,detail) VALUES(?,?,?,?,?)", (now, "auto_granted" if automatic else "approval_granted", row["principal"], job, ""))
     # Claim is the authorization point. A revoke serialized before it wins.
     # No replay is permitted after claiming, including after a lost reply.
     try:
@@ -382,6 +433,47 @@ def owner_dispatch_lock(root):
         yield
     finally:
         os.close(fd)
+
+
+def route_next(db, root, relay, screen, key):
+    """Run under the owner lock. Reserve before sending text, never retry after a crash."""
+    with transaction(db):
+        now = int(time.time())
+        profiles = profiles_at(root)
+        for entry in db.execute("""SELECT job FROM screening JOIN jobs ON id=job
+                WHERE verdict IS NULL AND status='pending' AND expires>? ORDER BY created""", (now,)):
+            job = entry[0]
+            try:
+                row, (payload, digest) = inspect_job(db, profiles, job, now)
+            except Refusal:
+                continue
+            profile = profiles[row["profile"]]
+            db.execute("UPDATE screening SET verdict='hold' WHERE job=?", (job,))
+            db.execute("INSERT INTO events(at,kind,job) VALUES(?,?,?)", (now, "screen_started", job))
+            break
+        else:
+            return
+    verdict = screen(payload["input"], profile["policy"], key)
+    if verdict not in ("allow", "deny", "review", "escalate", "hold"):
+        verdict = "hold"
+    with transaction(db):
+        now = int(time.time())
+        try:
+            inspect_job(db, profiles_at(root), job, now)
+        except Refusal:
+            verdict = "hold"
+        db.execute("UPDATE screening SET verdict=? WHERE job=?", (verdict, job))
+        db.execute("INSERT INTO events(at,kind,job,detail) VALUES(?,?,?,?)",
+                   (now, "screened", job, verdict))
+        if verdict == "deny":
+            deny(db, job, now)
+    if verdict == "allow" and profile["mode"] == "auto":
+        try:
+            approve(db, profiles_at(root), job, digest, relay, automatic=True)
+        except Refusal:
+            # A concurrent revocation, refusal or ambiguous send never triggers a retry.
+            db.execute("INSERT INTO events(at,kind,job) VALUES(?,?,?)",
+                       (int(time.time()), "auto_stopped", job))
 
 
 def refresh_status(db, job, relay):
@@ -438,6 +530,8 @@ def schema(name, description, fields):
 
 TOOLS = [schema("list_profiles", "List your approved profile identifiers", []),
          schema("submit_job", "Request a fixed profile; waits for separate local owner approval", ["profile", "requestId"]),
+         schema("submit_task", "Submit task text to a granted screened profile",
+                ["profile", "requestId", "task"]),
          schema("job_status", "Read only your job's sanitized status", ["jobId"])]
 
 
@@ -698,8 +792,9 @@ def main():
     sub.add_parser("archive").add_argument("job")
     sub.add_parser("history").add_argument("--limit", type=int, default=100)
     sub.add_parser("watch")
+    sub.add_parser("route", help="Screen pending natural-language jobs and forward eligible ones")
     args = parser.parse_args()
-    if args.command in {"approve", "refresh", "watch"} and not (args.relay_port and 0 < args.relay_port <= 65535):
+    if args.command in {"approve", "refresh", "watch", "route"} and not (args.relay_port and 0 < args.relay_port <= 65535):
         parser.error("operator commands need --relay-port for a dedicated local Relay instance")
     if args.command == "serve":
         if not 0 <= args.port <= 65535:
@@ -753,6 +848,16 @@ def main():
                 deny(db, args.job, now)
             elif args.command == "refresh":
                 refresh_status(db, args.job, local_relay(args.relay_port))
+            elif args.command == "route":
+                from .doorway_jev import screen
+                key = os.environ.get("TYPESAFE_API_KEY")
+                if not key:
+                    raise Refusal("route requires TYPESAFE_API_KEY")
+                relay = local_relay(args.relay_port)
+                while True:
+                    with owner_dispatch_lock(root):
+                        route_next(db, root, relay, screen, key)
+                    time.sleep(2)
             elif args.command == "watch":
                 relay = local_relay(args.relay_port)
                 while True:
