@@ -421,3 +421,69 @@ simulated inbox accepts only fixed status codes, not local task data.
 This pilot deliberately omits public transport and vendor integration;
 hosted identity, pairing, revocation reconciliation and isolation remain
 separate release requirements.
+
+### Validate the Tailscale Funnel route without publishing Relay
+
+**Context:** The cloud client's ability to call a private machine cannot be
+inferred from a loopback integration test. Production job execution and
+connector compatibility have different acceptance checks.
+
+**Decision:** Test Funnel with a standalone, constant-only MCP endpoint and a
+disposable credential before making a scoped Relay endpoint reachable.
+
+**Consequence:** Probe success confirms connector reachability and
+authentication only. It grants no local job, filesystem, or owner API access
+and does not authorize deployment.
+
+
+## Keep cloud job requests on a separate scoped MCP listener
+
+The Funnel doorway needs to accept requests without extending the local owner
+API to the cloud. Use a separate connector key store and fixed-profile tools
+(`list_profiles`, `submit_job`, `job_status`). Record a single-use local claim
+before Relay dispatch; never replay an ambiguous send. Consequence: the
+connector can see approved aliases and its own job ID/status, but never the
+Relay task ID, prompt, paths, output, or any owner endpoint.
+
+## Pin native workers for public requests
+
+A queued worker can change after approval. Bind a locally generated worker pin
+to the request and verify it again at dispatch. Use native read-only profiles
+and keep unpinned toy jobs local. This supersedes the proposed Docker backend.
+
+## Run public ingress without the state owner's identity
+
+The loopback toy server needs local state. Public HTTP parsing now runs under
+a separate account with only a protected Unix socket to a scoped broker.
+A bearer credential is rechecked at the broker for each exchange. Bounded
+concurrency limits resource use and permits independent ingress shutdown.
+
+## Rotate connector identity and retain archived request IDs
+
+Rotation invalidates pending approvals by assigning a fresh principal. Archive
+completed and expired requests in place so their request IDs cannot create
+a second job. Bound the retained history separately from active capacity.
+
+## Screen properties of open-ended tasks with TypeSafe Jev
+
+One request asks six independent Noul questions about consequences and
+uncertainty. Local code applies thresholds and holds unavailable assessments.
+The integration sends task text and the public policy rubric to TypeSafe.
+No model answer grants new permissions.
+
+## Explicitly grant screened task text separately from fixed jobs
+
+Open-ended text changes both authority and data disclosure. Bind the connector
+to a specific local profile at key issuance, screen outside the public listener,
+and recheck the grant and request after the provider returns. The owner router
+may consume one automatic claim only for an allow verdict and explicit auto
+mode. Other outcomes stop locally. The connector receives status only.
+
+## Give agents a short test loop before full verification
+
+A filename search missed related doorway tests and dotted imports could
+resolve an installed package. Keep the existing full verifier and add a
+standard-library selector with explicit subsystem groups. Empty and all-skipped
+runs fail. Read-only PR checks cover minimum Python, targeted lint and the
+relevant native and Rust tests without invoking any model. Runtime dependencies,
+public protocols and Gatekeeper's merge policy stay unchanged.

@@ -11,7 +11,6 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
-from urllib.error import URLError
 from urllib import request as urlrequest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
