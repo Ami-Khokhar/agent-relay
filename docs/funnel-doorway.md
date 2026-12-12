@@ -1,11 +1,10 @@
 # Scoped MCP doorway for Tailscale Funnel (#505)
 
-Funnel points only at the dedicated loopback doorway listener. A connector sends a
-fixed profile request through MCP and gets a random job ID. The owner approves
-the exact request from a local terminal. A separate local process reads Relay
-task status and writes the status enum to the doorway database. The listener
-never receives or makes use of a Relay owner credential. No hosted inbox,
-Relay owner endpoints, user-supplied prompts or paths, or output export.
+Funnel points only at the dedicated loopback ingress. Fixed jobs require local
+approval. Separately granted natural-language tasks go through the owner-side
+Jev router. Neither ingress nor the broker has a Relay token. Only job IDs
+and status leave through the job interface. The separate status watcher reads
+Relay results locally. The connector cannot select paths or read worker output.
 
 ## Local verification with a throwaway worker
 
@@ -25,7 +24,8 @@ credentials, or a hot-reloaded registry for this pilot.
 3. Run `python3 -m src.funnel_doorway serve` without Relay owner credentials.
    The loopback address is `http://127.0.0.1:43125/mcp`. MCP uses
    `Authorization: Bearer …`, JSON POST, and version 2025-06-18.
-   Tools: `list_profiles`, `submit_job(profile, requestId)`, `job_status(jobId)`.
+   Tools include `list_profiles`, `submit_job(profile, requestId)`,
+   `submit_task(profile, requestId, task)` and `job_status(jobId)`.
 4. On the Mac, run `pending` then `inspect JOB_ID` with the same CLI. Confirm
    the entire displayed task. In the operator environment only, set
    `AGENT_RELAY_TOKEN` to the dedicated Relay instance's credential, then run
@@ -164,3 +164,58 @@ Run one watch process under the operator account with restart backoff and a
 protected token source. Monitor process exits and compare aging submitted,
 queued or running jobs against local Relay. Refresh individual jobs after an
 outage. The watcher never submits a task.
+
+## Opt in to natural-language tasks
+
+Start with a synthetic local test. This feature sends the complete submitted
+text and public policy to TypeSafe. Do not include secrets or private source.
+Only run the router if the requester and owner permit this processing. See
+[Jev screening](doorway-jev.md) for the questions and provisional thresholds.
+
+1. Use a separate alias in the owner-only profiles file. Replace the example
+   pin with the CLI result for that worker and workspace. The policy describes
+   the intended scope for screening. The worker must independently enforce
+   the permissions you rely on.
+
+   ```json
+   {
+     "review": {
+       "agentId": "reader",
+       "cwd": "/Users/example/synthetic",
+       "doorwayPin": "REPLACE_WITH_64_LOWERCASE_HEX_DIGITS",
+       "mode": "manual",
+       "policy": "Read and assess the synthetic workspace only. No external actions."
+     }
+   }
+   ```
+
+2. Issue a new key with `key-add test-reader review`. Changes to the worker,
+   policy, workspace or mode require a new grant. Existing fixed-job keys
+   cannot inherit task access. A new identity cannot claim jobs from an old one.
+3. Start the operator process with `python3 -m src.funnel_doorway --relay-port PORT route`.
+   Provide `TYPESAFE_API_KEY` and `AGENT_RELAY_TOKEN` only to that process
+   via its protected environment. Run `watch` separately for status. Keep both
+   credentials out of connector configuration and the worker environment.
+4. Call `submit_task` with `{"profile":"review","requestId":"t1","task":"Review the fixture tests."}`.
+   The connector supplies only these fields. Limit text to 4,096 characters
+   inside the 8 KiB MCP request. Each connector gets ten new tasks per rolling
+   24 hours in addition to the pending and rate caps. Resubmitting the exact
+   request returns its existing status. A changed request needs a fresh ID.
+5. Inspect `pending`, `inspect JOB_ID` and `history` locally. Manual mode
+   still requires an owner decision after an allow verdict. Review and
+   escalation stop for local review, with no automatic second model call.
+   A denial is final. A held request cannot be approved or retried. It expires
+   after the original 15-minute window. An interrupted screening stays held.
+   Archiving clears task text from the live screening row, retaining the
+   digest and request ID. SQLite backups and Relay may still retain copies.
+6. For a verified native sandbox only, change mode to `auto` and rotate the
+   connector key. Check the state path on the daemon, the sandbox and the
+   worker's effective permissions on the intended Mac first. Evaluate
+   screening against labeled examples before unattended use. Only an allow
+   verdict can consume an automatic claim. Stop the router to suspend new
+   assessments, revoke the key to block unclaimed work and reconcile existing
+   claims independently. Never automatically resubmit an uncertain dispatch.
+
+No free-form profile or router is enabled by default. Jev evaluates the
+incoming request only. It does not observe execution or guarantee a worker
+will stay within the rubric.
