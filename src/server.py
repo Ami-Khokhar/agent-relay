@@ -944,9 +944,8 @@ def _collect(proc, threads):
 def _spawn(agent, task, argv, env, stdin):
     """Start an adapter process and register it with the task in one step.
 
-    Returns None when the process did not start or run: the task was cancelled before or while it
-    started (a process that raced with cancellation is terminated before it can run unobserved), or
-    this call ended the task itself because it timed out before the start or could not be sandboxed.
+    Returns None when the task was already cancelled, timed out, could not be sandboxed,
+    or could not start. A process racing with cancellation is terminated after registration.
     """
     with LOCK:
         if task["status"] != "running":
@@ -965,10 +964,20 @@ def _spawn(agent, task, argv, env, stdin):
     if _remaining(task) <= 0:  # git discovery may have used the task's time up
         _finish(task, "timed_out", error=f"Agent exceeded {task['timeoutMs']} ms")
         return None
-    proc = subprocess.Popen(
-        argv, cwd=_task_cwd(agent, task), env=env, stdin=stdin,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=PROCESS_GROUPS,
-    )
+    try:
+        proc = subprocess.Popen(
+            argv, cwd=_task_cwd(agent, task), env=env, stdin=stdin,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=PROCESS_GROUPS,
+        )
+    except OSError as exc:
+        detail = exc.strerror or str(exc)
+        # Only path/execute-related failures get the new guidance. Preserve
+        # the legacy error text for unrelated failures such as resource limits.
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EACCES, errno.ENOEXEC):
+            detail = (f"worker_start_failed: {detail}. "
+                      "Check the worker executable, working directory and effective PATH.")
+        _finish(task, "failed", error=detail)
+        return None
     proc.relay_start_time = _start_time(proc.pid)
     with LOCK:
         task["_proc"] = proc
@@ -1201,12 +1210,8 @@ def _run_command(agent, task):
     env = task_environment(agent, task)
     env["A2A_TASK_ID"] = task["id"]
     env["A2A_SESSION_ID"] = task["sessionId"]
-    try:
-        proc = _spawn(agent, task, [*_agent_argv(agent, task), _composed_input(agent, task["input"])],
-                      env, subprocess.DEVNULL)
-    except OSError as exc:
-        _finish(task, "failed", error=exc.strerror or str(exc))
-        return
+    proc = _spawn(agent, task, [*_agent_argv(agent, task), _composed_input(agent, task["input"])],
+                  env, subprocess.DEVNULL)
     if proc is None:
         return
     capture = _Capture(MAX_OUTPUT)
@@ -1231,11 +1236,7 @@ def _run_command(agent, task):
 
 def _run_stdio(agent, task):
     env = task_environment(agent, task)
-    try:
-        proc = _spawn(agent, task, _agent_argv(agent, task), env, subprocess.PIPE)
-    except OSError as exc:
-        _finish(task, "failed", error=exc.strerror or str(exc))
-        return
+    proc = _spawn(agent, task, _agent_argv(agent, task), env, subprocess.PIPE)
     if proc is None:
         return
     capture = _Capture(MAX_OUTPUT)
@@ -1496,6 +1497,16 @@ def _worker(agent, task):
     # to a live task dict happens under LOCK, because a poll may be rendering it (see visible).
     try:
         kind = agent["type"]
+        if kind in ("command", "stdio"):
+            launch = _worker_launchability(agent, _task_cwd(agent, task))
+            if _remaining(task) <= 0:
+                _finish(task, "timed_out", error=f"Agent exceeded {task['timeoutMs']} ms")
+                return
+            if launch["status"] == "blocked":
+                _finish(task, "failed", error=(
+                    f"worker_start_failed: {launch['reason']}. "
+                    "Check the worker executable, working directory and effective PATH."))
+                return
         if kind == "command":
             _run_command(agent, task)
         elif kind == "stdio":
@@ -1693,20 +1704,26 @@ def _within(root, candidate):
         return False
 
 
+def _has_path_syntax(value):
+    """Is this a nonempty filesystem path without doing any filesystem I/O?"""
+    if not isinstance(value, str) or not value or "\0" in value:
+        return False
+    try:
+        os.fsencode(value)
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _resolve_task_cwd(agent, requested):
     """Return (cwd, error). A None cwd means the agent's default applies."""
     if requested is None:
         return None, None
     if not isinstance(requested, str) or not requested:
         return None, "invalid_cwd"
-    # os.path.realpath rejects a NUL and needs filesystem bytes, so refuse both here: a ValueError
-    # or UnicodeEncodeError out of realpath would reach the handler's blanket except and answer
-    # 500. os.fsencode accepts the surrogateescape form of a non-UTF-8 name, which stat resolves.
-    if "\0" in requested:
-        return None, "malformed_cwd"
-    try:
-        os.fsencode(requested)
-    except UnicodeEncodeError:
+    # Keep the request-specific error; the shared check accepts surrogateescape
+    # representations of real non-UTF-8 paths and performs no filesystem work.
+    if not _has_path_syntax(requested):
         return None, "malformed_cwd"
     candidate = os.path.realpath(requested)
     roots = list(agent.get("allowedRoots") or [])
@@ -1855,6 +1872,78 @@ def _limits():
     }
 
 
+LAUNCH_BLOCKERS = {
+    "invalid_worker_cwd": "Worker directory setting is empty or malformed; check the registry.",
+    "worker_cwd_unavailable": "Worker directory is missing or inaccessible.",
+    "invalid_worker_command": "Worker command is empty or malformed; check the registry.",
+    "worker_command_unavailable": "Worker command is not executable in its effective cwd and PATH.",
+}
+
+
+def _blocked_worker(reason):
+    return {"status": "blocked", "reason": reason, "message": LAUNCH_BLOCKERS[reason]}
+
+
+def _worker_config_blocker(agent, task_cwd=None):
+    """Detect invalid process arguments without inspecting the filesystem."""
+    if agent["type"] not in ("command", "stdio"):
+        return None
+    if not _has_path_syntax(agent["command"]):
+        return "invalid_worker_command"
+    cwd = task_cwd or agent.get("cwd")
+    if cwd is not None and not _has_path_syntax(cwd):
+        return "invalid_worker_cwd"
+    return None
+
+
+def _worker_launchability(agent, task_cwd=None):
+    """Check the effective local invocation. Never call this with the relay lock held."""
+    if agent["type"] == "http":
+        return {"status": "unverified", "reason": "http_not_probed"}
+    blocker = _worker_config_blocker(agent, task_cwd)
+    if blocker:
+        return _blocked_worker(blocker)
+    # Windows Popen resolves executables differently; don't guess at its search.
+    if os.name != "posix":
+        return {"status": "unverified", "reason": "platform_not_checked"}
+
+    cwd = task_cwd or agent.get("cwd")
+    command = agent["command"]
+    if cwd is None or not os.path.isabs(cwd):
+        try:
+            cwd = os.path.join(os.getcwd(), cwd or "")
+        except OSError:
+            return {"status": "unverified", "reason": "local_inspection_failed"}
+
+    try:
+        if not stat.S_ISDIR(os.stat(cwd).st_mode) or not os.access(cwd, os.X_OK):
+            return _blocked_worker("worker_cwd_unavailable")
+    except (FileNotFoundError, NotADirectoryError, PermissionError):
+        return _blocked_worker("worker_cwd_unavailable")
+    except OSError:
+        return {"status": "unverified", "reason": "local_inspection_failed"}
+
+    if "/" in command:
+        candidates = (os.path.join(cwd, command),)
+    else:
+        # Popen searches the child environment's PATH. Empty and relative entries are
+        # resolved from the child's cwd, not from the relay's own working directory.
+        candidates = (os.path.join(cwd, directory, command)
+                      for directory in os.get_exec_path(environment(agent)))
+    uncertain = False
+    for candidate in candidates:
+        try:
+            if stat.S_ISREG(os.stat(candidate).st_mode) and os.access(candidate, os.X_OK):
+                return {"status": "launchable"}
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            pass
+        except (OSError, ValueError, UnicodeError):
+            uncertain = True
+    if uncertain:
+        return {"status": "unverified", "reason": "local_inspection_failed"}
+    return _blocked_worker("worker_command_unavailable")
+
+
 def _agent_listing(tags=None):
     """The agents GET /v1/agents reports.
 
@@ -1870,6 +1959,7 @@ def _agent_listing(tags=None):
             "id": agent["id"],
             "name": agent.get("name") or agent["id"],
             "adapter": agent["type"],
+            "launchability": _worker_launchability(agent),
             "timeoutMs": agent.get("timeoutMs") or TIMEOUT_MS,
             "capabilities": {
                 **agent["capabilities"],
@@ -2491,7 +2581,7 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
             "error": "invalid_timeout",
             "message": f"timeoutMs exceeds A2A_RELAY_MAX_TIMEOUT_MS ({MAX_TIMEOUT_MS})"}
     request_key = None if request_id is None else f"{agent['id']}\0{request_id}"
-    with LOCK:
+    def replay():
         prior = REQUEST_IDS.get(request_key) if request_key else None
         if prior is not None:
             if (prior["input"] != input_text
@@ -2505,6 +2595,19 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
                     or prior.get("parentTaskId") != parent_id):
                 return 409, {"error": "idempotency_conflict"}
             return 200, visible(prior)
+        return None
+
+    # Replays must not wait on filesystem inspection. Recheck under the admission
+    # lock after inspection because a concurrent request may have created one.
+    with LOCK:
+        existing = replay()
+        if existing is not None:
+            return existing
+    launch = _worker_launchability(agent, task_cwd) if not _internal else None
+    with LOCK:
+        existing = replay()
+        if existing is not None:
+            return existing
         # The drain gate sits inside this locked section, after the replay
         # answer, so an idempotent replay keeps its 200 during a drain and no
         # newly created task can bypass the check between read and queue.
@@ -2525,6 +2628,11 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
             if refused:
                 status, error, message = refused
                 return status, {"error": error, "message": message}
+        # Internal attempts must reach dispatch so workflow retries remain meaningful.
+        # A registry reload invalidates this snapshot; dispatch handles that race.
+        if launch and launch["status"] == "blocked" and AGENTS.get(agent["id"]) is agent:
+            return 503, {"error": "agent_not_launchable", "message": launch["message"],
+                         "launchability": launch}
         if not _make_room():
             return 503, {"error": "task_capacity_reached"}
         task = {

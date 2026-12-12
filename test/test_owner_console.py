@@ -1,0 +1,187 @@
+import contextlib
+from http.client import HTTPConnection
+import json
+from pathlib import Path
+import tempfile
+import threading
+import time
+import unittest
+
+from src import cloud_doorway as door
+from src import doorway_poll as poll
+from src import owner_console as console
+from src.teams import TeamStore
+
+
+class ConsoleTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        root = Path(self.folder.name)
+        self.inbox, self.local, teams = (root / name for name in ("inbox", "local", "teams"))
+        for part in (self.inbox, self.local, teams):
+            part.mkdir(mode=0o700)
+        names = self.inbox / "inbox-profiles.json"
+        names.write_text('["toy","second"]')
+        names.chmod(0o600)
+        for part in (self.inbox, self.local):
+            with contextlib.closing(door.connect(part / "lab.sqlite3")):
+                (part / "lab.sqlite3").chmod(0o600)
+        self.teams = teams / "teams.sqlite3"
+        self.store = TeamStore(self.teams)
+        self.team = self.store.create_run("private objective", "lead", [{"id":"worker","agentId":"worker"}], None)["id"]
+        self.thread = self.store.post_message(self.team, "lead", "worker", "fictional private content")
+        state = console.ConsoleState(self.inbox, self.local, self.teams)
+        self.server = door.DoorwayServer(("127.0.0.1", 0), console.Console)
+        self.server.state = state
+        self.server.authority = f"127.0.0.1:{self.server.server_port}"
+        self.origin = f"http://{self.server.authority}"
+        thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(thread.join, 3)
+        self.addCleanup(self.server.shutdown)
+        self.state = state
+        self.headers = {}
+
+    def call(self, method, path, body=None, extra=None, *, origin=True):
+        conn = HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)
+        headers = {**self.headers, **(extra or {})}
+        if origin:
+            headers.setdefault("Origin", self.origin)
+        if body is not None:
+            headers.setdefault("Content-Type", "application/json")
+        try:
+            conn.request(method, console.API + path, body=door.encode(body) if body is not None else None, headers=headers)
+            response = conn.getresponse()
+            return response.status, json.loads(response.read()), dict(response.getheaders())
+        finally:
+            conn.close()
+
+    def sign_in(self):
+        code = self.state.bootstrap
+        status, result, headers = self.call("POST", "/session", {"code": code})
+        self.assertEqual(status, 200)
+        for token in ("HttpOnly", "SameSite=Strict", "Max-Age=900"):
+            self.assertIn(token, headers["Set-Cookie"])
+        self.headers = {"Cookie": headers["Set-Cookie"].split(";")[0], "X-Console-CSRF": result["csrf"]}
+        self.assertEqual(self.call("POST", "/session", {"code": code})[0], 401)
+
+    def test_bootstrap_read_default_content_opt_in_no_team_writes(self):
+        paths = [self.teams, self.inbox / "lab.sqlite3", self.local / "lab.sqlite3"]
+        original = [p.read_bytes() for p in paths]
+        self.assertEqual(self.call("GET", "/summary")[0], 401)
+        self.assertEqual(self.call("POST", "/session", {"code": self.state.bootstrap}, origin=False)[0], 403)
+        self.sign_in()
+        status, projected, headers = self.call("GET", "/summary")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(projected["teams"][0]["id"], self.team)
+        self.assertEqual(projected["conversations"][0]["id"], self.thread)
+        self.assertFalse(projected["capabilities"]["keysWrite"])
+        self.assertFalse(projected["capabilities"]["jobDeny"])
+        self.assertNotIn("private", str(projected))
+        route = f"/conversations/{self.team}/{self.thread}"
+        self.assertEqual(self.call("GET", route)[0], 403)
+        self.state.show_text = True
+        self.assertEqual(self.call("GET", route)[1]["messages"][0]["body"], "fictional private content")
+        self.assertEqual(self.call("GET", "/summary", extra={"Origin": "https://outside.invalid"})[0], 403)
+        self.assertEqual([p.read_bytes() for p in paths], original)
+        missing = self.teams.parent / "absent" / "teams.sqlite3"
+        self.assertFalse(console.team_metadata(missing)[0])
+        self.assertFalse(missing.exists())
+
+    def test_permission_expiry_replacement_and_one_time_reveal(self):
+        self.sign_in()
+        request = {"name": "demo", "profiles": ["toy"], "ttlSeconds": 300}
+        self.assertEqual(self.call("POST", "/keys", request)[0], 403)
+        self.state.keys_write = True
+        self.assertEqual(self.call("POST", "/keys", request, {"X-Console-CSRF": "wrong"})[0], 403)
+        status, created, _ = self.call("POST", "/keys", request)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.call("POST", "/keys", request)[0], 409)
+        self.assertNotIn(created["key"], str(self.call("GET", "/summary")))
+        self.assertEqual(self.call("GET", "/session")[0], 200)
+        with self.state.database(self.inbox, write=True) as db:
+            pid = door.authenticate(db, "Bearer " + created["key"], int(time.time()))
+            job = door.dispatch_tool(db, pid, {"toy": None}, "submit_job", {"profile":"toy","requestId":"pending"}, int(time.time()))
+            expiry = created["expiresAt"]
+            self.assertEqual(db.execute("SELECT expires FROM jobs WHERE id=?", (job["jobId"],)).fetchone()[0], expiry)
+            with self.assertRaises(door.Refusal):
+                door.authenticate(db, "Bearer " + created["key"], expiry)
+            future_jobs = poll.pull(db, {"toy": None}, expiry)["jobs"]
+            self.assertNotIn(job["jobId"], [j["jobId"] for j in future_jobs])
+            db.execute("UPDATE key_expiry SET expires=? WHERE id=?", (int(time.time()), pid))
+        self.assertFalse(self.call("GET", "/summary")[1]["keys"][0]["active"])
+        cannot_expand = {"name":"demo","revision":created["revision"],"ttlSeconds":300,"profiles":["toy","second"]}
+        self.assertEqual(self.call("POST", "/keys/replace", cannot_expand)[0], 400)
+        status, replacement, _ = self.call("POST", "/keys/replace", {"name":"demo","revision":created["revision"],"ttlSeconds":300})
+        self.assertEqual(status, 200)
+        self.assertEqual(replacement["profiles"], ["toy"])
+        self.assertNotEqual(created["key"], replacement["key"])
+        with self.state.database(self.inbox, write=True) as db:
+            pid = door.authenticate(db, "Bearer " + replacement["key"], int(time.time()))
+            self.assertEqual(door.scoped(db,pid,{"toy":None,"second":None}), {"toy"})
+        self.assertEqual(self.call("POST", "/keys/revoke", {"name":"demo","revision":created["revision"]})[0], 409)
+        self.assertEqual(self.call("POST", "/keys/replace", {"name":"demo","revision":created["revision"],"ttlSeconds":300})[0], 409)
+        self.assertEqual(self.call("GET", "/summary")[1]["keys"][0]["revision"], replacement["revision"])
+        self.assertEqual(self.call("POST", "/keys/revoke", {"name":"demo","revision":replacement["revision"]})[0], 200)
+        with self.state.database(self.inbox, write=True) as db:
+            with self.assertRaises(door.Refusal):
+                door.authenticate(db, "Bearer " + replacement["key"], int(time.time()))
+        self.assertEqual(self.call("DELETE", "/session")[0], 200)
+        self.assertEqual(self.call("GET", "/summary")[0], 401)
+
+    def test_deny_requires_explicit_toggle_and_cannot_approve(self):
+        self.sign_in()
+        cfg = {"toy":{"agentId":"toy","cwd":"/tmp/toy","input":"fictional nowhere"}}
+        with self.state.database(self.local, write=True) as db:
+            key = door.issue(db,"toy",["toy"],cfg)
+            now = int(time.time())
+            pid = door.authenticate(db, "Bearer " + key, now)
+            job = door.dispatch_tool(db,pid,cfg,"submit_job",{"profile":"toy","requestId":"deny"},now)["jobId"]
+        self.assertEqual(self.call("POST","/jobs/deny",{"id":job})[0],403)
+        self.state.job_deny = True
+        self.assertEqual(self.call("POST","/jobs/approve",{"id":job})[0],404)
+        self.assertEqual(self.call("POST","/jobs/deny",{"id":job})[0],200)
+        self.assertEqual(self.call("GET","/summary")[1]["jobs"][0]["status"],"denied")
+
+    def test_pending_local_job_stays_visible_after_newer_history(self):
+        self.sign_in()
+        now = int(time.time())
+        with self.state.database(self.local, write=True) as db:
+            def row(i, status, expires):
+                return (f"job-{i}", "fixture-key", "toy", f"req-{i}",
+                        "fictional-fingerprint", now + i, expires, status, None)
+            rows = [row(0, "pending", now + 120), row(1, "pending", now - 1)]
+            rows.extend(row(i, "completed", now + 120) for i in range(2, 107))
+            db.executemany("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?)", rows)
+        status, body, _ = self.call("GET", "/summary")
+        self.assertEqual(status, 200)
+        local = [job for job in body["jobs"] if job["source"] == "local"]
+        self.assertEqual(len(local), 100)
+        self.assertEqual((local[0]["id"], local[0]["status"]), ("job-0", "pending"))
+        self.assertNotIn("job-1", [job["id"] for job in local])
+
+    def test_live_key_stays_visible_after_expired_history(self):
+        self.sign_in()
+        now = int(time.time())
+        with self.state.database(self.inbox, write=True) as db:
+            for i in range(100):
+                console.issue_console_key(db, f"expired-{i:03}", ["toy"], {"toy": None}, now - 1)
+            console.issue_console_key(db, "zzz-live", ["toy"], {"toy": None}, now + 120)
+        status, body, _ = self.call("GET", "/summary")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(body["keys"]), 100)
+        self.assertEqual((body["keys"][0]["name"], body["keys"][0]["active"]), ("zzz-live", True))
+
+    def test_old_inbox_is_unavailable_without_read_side_migration(self):
+        self.sign_in()
+        with self.state.database(self.inbox, write=True) as db:
+            db.execute("DROP TABLE key_expiry")
+        file = self.inbox / "lab.sqlite3"
+        before = file.read_bytes()
+        self.assertEqual(self.call("GET", "/summary")[0], 503)
+        self.assertEqual(file.read_bytes(), before)
+        with self.state.database(self.inbox) as db:
+            self.assertIsNone(db.execute("SELECT name FROM sqlite_master WHERE name='key_expiry'").fetchone())
