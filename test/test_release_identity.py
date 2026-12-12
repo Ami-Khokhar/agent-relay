@@ -1,13 +1,10 @@
 """Resolution and validation of published release identities (#119)."""
 import hashlib
-import io
 import json
 import os
 import subprocess
 import sys
-import tempfile
 import unittest
-from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
