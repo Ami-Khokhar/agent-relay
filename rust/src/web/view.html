@@ -142,8 +142,13 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
       if (comment.delivery && comment.delivery.length) {
         html += '<div class="delivery">';
         comment.delivery.forEach(function (item) {
-          var label = item.handle + " " + ({ claimed: "delivered", queued: "active, not taken yet",
+          var stateLabel = ({ claimed: "delivered", queued: "active, not taken yet",
             waiting: "awaits that agent", resolved: "closed" }[item.state] || item.state);
+          var label = item.handle + " " + stateLabel;
+          if (comment.replies && comment.replies.length &&
+              (item.state === "queued" || item.state === "waiting")) {
+            label = item.handle + " reply pending · " + stateLabel;
+          }
           html += '<span class="' + escapeHtml(item.state || "") + '">' + escapeHtml(label) + "</span>";
         });
         html += "</div>";
