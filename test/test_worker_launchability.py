@@ -108,6 +108,35 @@ class WorkerLaunchabilityTests(unittest.TestCase):
         self.assertIn("worker_command_unavailable", outcome["error"])
         self.assertIn("effective PATH", outcome["error"])
 
+    def test_slow_blocked_dispatch_preflight_respects_deadline(self):
+        command, slow = self.root / "worker", self.root / "slow"
+        self.make_worker(command)
+        wrapper = self.root / "relay.py"
+        wrapper.write_text(
+            "import os, sys, time\nfrom pathlib import Path\n"
+            f"sys.path.insert(0, {str(Path(SERVER).parent)!r})\n"
+            "import server\nstat = os.stat\n"
+            "def slow_stat(path, *args, **kwargs):\n"
+            f"    if path == {str(command)!r} and Path({str(slow)!r}).exists(): time.sleep(.3)\n"
+            "    return stat(path, *args, **kwargs)\n"
+            "os.stat = slow_stat\nsys.exit(server.main())\n", encoding="utf-8")
+        relay = Relay([
+            {"id": "hold", "command": PYTHON, "args": ["-c", "import time; time.sleep(30)"]},
+            {"id": "next", "command": str(command)},
+        ], env={"AGENT_RELAY_MAX_ACTIVE": "1"}, server=str(wrapper))
+        self.addCleanup(relay.close)
+        status, held = relay.submit(agentId="hold", input="hold")
+        self.assertEqual(status, 202)
+        status, queued = relay.submit(agentId="next", input="queued", timeoutMs=100)
+        self.assertEqual(status, 202)
+        self.assertEqual(queued["status"], "queued")
+        command.unlink()
+        slow.touch()
+        self.assertEqual(relay.request("DELETE", f"/v1/tasks/{held['id']}")[0], 200)
+        outcome = relay.wait_task(queued["id"])
+        self.assertEqual(outcome["status"], "timed_out")
+        self.assertIn("Agent exceeded", outcome["error"])
+
     def test_malformed_config_refuses_only_direct_submission_without_creating_task(self):
         relay = self.start({"id": "malformed", "type": "command", "command": ""})
         status, result = relay.submit(agentId="malformed", input="test")
