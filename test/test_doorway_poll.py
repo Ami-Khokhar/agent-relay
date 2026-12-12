@@ -43,7 +43,7 @@ class PollTests(unittest.TestCase):
                         keys.append(door.issue(db, "connector-a", ["toy"], {"toy": None}))
                         keys.append(door.issue(db, "connector-b", ["toy"], {"toy": None}))
                         ready.set()
-                        server.serve_forever()
+                        server.serve_forever(poll_interval=0.02)
                 keys, ready = [], threading.Event()
                 thread = threading.Thread(target=serve, daemon=True)
                 thread.start()
