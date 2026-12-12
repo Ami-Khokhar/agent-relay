@@ -228,6 +228,7 @@ def archive(db, job, now=None):
                              (job, now)).rowcount
         if not changed:
             raise Refusal("job cannot be archived")
+        db.execute("UPDATE screening SET task='' WHERE job=?", (job,))
         db.execute("INSERT INTO events(at,kind,job) VALUES(?,?,?)", (now, "job_archived", job))
 
 
@@ -338,23 +339,23 @@ def dispatch_tool(db, principal, profiles, name, args, now=None):
             if row and not row["archived"] and row["profile"] in pool:
                 return status(row, now)
             raise Refusal("unknown_job")
-        if name not in {"list_profiles", "submit_job", "job_status"}:
+        if name not in {"list_profiles", "submit_job", "submit_task", "job_status"}:
             raise Refusal("tool_not_allowed")
         raise Refusal("invalid_arguments")
 
 
-def approval_view(row, profile):
+def approval_view(row, profile, automatic=False):
     effective = {"agentId": profile["agentId"], "cwd": profile["cwd"], "input": profile["input"],
                  "readOnly": True, "requestId": "doorway-" + row["id"]}
     if "doorwayPin" in profile:
         effective["doorwayPin"] = profile["doorwayPin"]
-        effective["doorwayAuto"] = False
+        effective["doorwayAuto"] = automatic
     # Job ID and connector identity bind the exact effective payload to one request.
     digest = fingerprint([row["id"], row["principal"], row["profile"], row["request_id"], effective])
     return effective, digest
 
 
-def inspect_job(db, profiles, job, now):
+def inspect_job(db, profiles, job, now, *, automatic=False):
     row = db.execute("SELECT * FROM jobs WHERE id=?", (job,)).fetchone()
     if not row:
         raise Refusal("unknown_job")
@@ -370,7 +371,7 @@ def inspect_job(db, profiles, job, now):
         profile = dict(profile, input=task[0])
     elif fingerprint(profile) != row["config_hash"]:
         raise Refusal("profile_changed")
-    return row, approval_view(row, profile)
+    return row, approval_view(row, profile, automatic)
 
 
 def approve(db, profiles, job, digest, relay, now=None, *, automatic=False):
@@ -378,7 +379,7 @@ def approve(db, profiles, job, digest, relay, now=None, *, automatic=False):
         raise Refusal("invalid approval digest")
     with transaction(db):
         now = int(time.time()) if now is None else now
-        row, (effective, expected) = inspect_job(db, profiles, job, now)
+        row, (effective, expected) = inspect_job(db, profiles, job, now, automatic=automatic)
         if not hmac.compare_digest(digest, expected):
             raise Refusal("approval_code_mismatch")
         profile = profiles[row["profile"]]
@@ -389,7 +390,6 @@ def approve(db, profiles, job, digest, relay, now=None, *, automatic=False):
             if automatic:
                 if profile["mode"] != "auto" or verdict != "allow":
                     raise Refusal("manual_approval_required")
-                effective["doorwayAuto"] = True
         elif automatic:
             raise Refusal("manual_approval_required")
         db.execute("UPDATE jobs SET status='claimed' WHERE id=?", (job,))
@@ -444,7 +444,7 @@ def route_next(db, root, relay, screen, key):
                 WHERE verdict IS NULL AND status='pending' AND expires>? ORDER BY created""", (now,)):
             job = entry[0]
             try:
-                row, (payload, digest) = inspect_job(db, profiles, job, now)
+                row, (payload, digest) = inspect_job(db, profiles, job, now, automatic=True)
             except Refusal:
                 continue
             profile = profiles[row["profile"]]
@@ -470,7 +470,7 @@ def route_next(db, root, relay, screen, key):
     if verdict == "allow" and profile["mode"] == "auto":
         try:
             approve(db, profiles_at(root), job, digest, relay, automatic=True)
-        except Refusal:
+        except (Refusal, OSError):
             # A concurrent revocation, refusal or ambiguous send never triggers a retry.
             db.execute("INSERT INTO events(at,kind,job) VALUES(?,?,?)",
                        (int(time.time()), "auto_stopped", job))
@@ -833,13 +833,14 @@ def main():
                 print(json.dumps([dict(r) for r in db.execute("SELECT at,kind,principal,job,detail FROM events ORDER BY id DESC LIMIT ?", (args.limit,))], indent=2))
             elif args.command == "pending":
                 print(json.dumps([dict(r) for r in db.execute(
-                    "SELECT id,profile,principal,expires,CASE WHEN expires<=? THEN 'expired' ELSE status END AS status FROM jobs WHERE status='pending' AND archived=0 ORDER BY created",
+                    "SELECT id,profile,principal,expires,(SELECT verdict FROM screening WHERE job=id) AS screening,CASE WHEN expires<=? THEN 'expired' ELSE status END AS status FROM jobs WHERE status='pending' AND archived=0 ORDER BY created",
                     (now,))], indent=2))
             elif args.command == "jobs":
                 print(json.dumps([dict(r) for r in db.execute("SELECT id,profile,principal,created,expires,status,archived FROM jobs ORDER BY created DESC LIMIT 1000")], indent=2))
             elif args.command == "inspect":
                 row, (payload, digest) = inspect_job(db, cfg, args.job, now)
-                print(json.dumps({"job": row["id"], "connectorId": row["principal"], "expires": row["expires"],
+                assessment = db.execute("SELECT verdict FROM screening WHERE job=?", (args.job,)).fetchone()
+                print(json.dumps({"screening": assessment[0] if assessment else "fixed", "job": row["id"], "connectorId": row["principal"], "expires": row["expires"],
                                   "profile": row["profile"], "effective": payload, "approvalDigest": digest}, indent=2))
             elif args.command == "approve":
                 with owner_dispatch_lock(root):
@@ -855,8 +856,11 @@ def main():
                     raise Refusal("route requires TYPESAFE_API_KEY")
                 relay = local_relay(args.relay_port)
                 while True:
-                    with owner_dispatch_lock(root):
-                        route_next(db, root, relay, screen, key)
+                    try:
+                        with owner_dispatch_lock(root):
+                            route_next(db, root, relay, screen, key)
+                    except (Refusal, OSError, sqlite3.Error):
+                        print("Doorway routing paused. Check the owner lock, state and permissions.", flush=True)
                     time.sleep(2)
             elif args.command == "watch":
                 relay = local_relay(args.relay_port)
