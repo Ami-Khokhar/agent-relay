@@ -180,6 +180,22 @@ swallow a comment. `release` is retry-safe (an already-expired claim is a
 no-op; no handle is a `400`), and `--all` only takes other agents' *unclaimed*
 comments, never one a live agent holds. Resolved threads are never delivered.
 
+A reply is new activity on its parent thread. It keeps the parent's comment ID
+and sequence number; it does not create a separate inbox item or advance the
+artifact sequence. When a reply is added, claims for every handle except the
+reply author are cleared, so other addressed agents can claim that same thread
+again immediately. The reply author's existing claim is kept, which prevents
+their own reply from being echoed to them. The next claim starts a fresh lease;
+after that, more replies clear that handle's claim again. Multiple replies that
+arrive before an agent reads are coalesced into one delivery of the parent
+comment, with all replies present in its `replies` array. A reply is therefore
+identified by both its parent `comment.id` and its own `replies[].id`; use the
+parent comment ID with `reply` or `resolve`.
+
+`--since <seq>` filters by the parent's original comment sequence. Replies do
+not get their own sequence, so a client that has already advanced past that
+parent's sequence must read without that `--since` cutoff to see later replies.
+
 On the HTTP side, `GET .../inbox` only reads — a subresource GET can never claim
 a comment — while `POST .../wait` is the call that claims and blocks. Both bound
 `wait` to 600 seconds (`AGENT_ARTIFACTS_MAX_WAIT_SECONDS`); a waiting `GET` also
