@@ -12,6 +12,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import release_discovery  # noqa: E402
+import native_worker  # noqa: E402
 import server  # noqa: E402
 
 CHECKOUT = Path(__file__).resolve().parent.parent
@@ -34,11 +35,29 @@ def _print_info():
     print(f"checkout: {CHECKOUT}")
 
 
+def _doorway_pin(argv):
+    if len(argv) != 2:
+        raise ValueError("usage: agent-relay doorway-pin <agent-id> <absolute-cwd>")
+    agents = server.load_registry(str(server.config_path()))
+    agent = agents.get(argv[0])
+    if agent is None:
+        raise ValueError(f"unknown agent: {argv[0]}")
+    print(native_worker.registry_pin(agent, argv[1]))
+
+
 def main(argv):
     commands = {"info": _print_info}
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(__doc__.strip().splitlines()[0])
-        print("usage: agent-relay <command>\ncommands: " + ", ".join(sorted(commands)))
+        print("usage: agent-relay <command>\ncommands: " +
+              ", ".join(sorted((*commands, "doorway-pin <agent-id> <absolute-cwd>"))))
+        return 0
+    if argv[0] == "doorway-pin":
+        try:
+            _doorway_pin(argv[1:])
+        except (OSError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         return 0
     command = commands.get(argv[0])
     if command is None:
