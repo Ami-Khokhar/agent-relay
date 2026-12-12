@@ -59,7 +59,7 @@ env -u AGENT_RELAY_TOKEN -u A2A_RELAY_TOKEN python3 -m src.cloud_doorway serve
 The key command prints the connector key once. Store it privately; do not put
 the key in a URL, shell argument, documentation, screenshot, or log. The
 connector supplies it as an `Authorization: Bearer …` header at
-`http://127.0.0.1:43125/mcp`. Use an MCP client that supports a stateless
+`http://127.0.0.1:43128/mcp`. Use an MCP client that supports a stateless
 Streamable HTTP endpoint with JSON responses. No SSE, resumable session,
 OAuth, or vendor-specific behavior is claimed. The host header must name this
 loopback authority; browser Origin headers are refused by design. The pilot

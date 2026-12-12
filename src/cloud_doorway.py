@@ -563,7 +563,7 @@ def main():
     parser.add_argument("--relay-port", default=43124, type=int)
     parser.add_argument("--inbox-port", type=int, help="loopback simulation inbox port for imported approvals")
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("serve").add_argument("--port", default=43125, type=int)
+    sub.add_parser("serve").add_argument("--port", default=43128, type=int)
     key = sub.add_parser("key-add")
     key.add_argument("name")
     key.add_argument("profiles", nargs="+")

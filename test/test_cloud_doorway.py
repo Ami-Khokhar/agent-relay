@@ -31,15 +31,16 @@ class DoorwayTests(unittest.TestCase):
         self.calls = []
 
     def test_lab_refuses_funnel_state_without_changing_it(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            broker = root / "doorway.sqlite3"
-            broker.write_bytes(b"private broker state")
-            broker.chmod(0o600)
-            with self.assertRaisesRegex(doorway.Refusal, "separate"):
-                doorway.private_state(root)
-            self.assertEqual(broker.read_bytes(), b"private broker state")
-            self.assertFalse((root / "lab.sqlite3").exists())
+        for name in ("doorway.sqlite3", "profiles.json"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                broker = root / name
+                broker.write_bytes(b"private broker state")
+                broker.chmod(0o600)
+                with self.assertRaisesRegex(doorway.Refusal, "separate"):
+                    doorway.private_state(root)
+                self.assertEqual(broker.read_bytes(), b"private broker state")
+                self.assertFalse((root / "lab.sqlite3").exists())
 
     def submit(self, rid="ticket", profiles=None, time=NOW):
         return doorway.dispatch_tool(self.db, self.pid, profiles or PROFILES, "submit_job",
