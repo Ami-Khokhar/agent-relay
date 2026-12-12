@@ -81,6 +81,12 @@ def connect(path):
         );
         CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, at INTEGER NOT NULL,
           kind TEXT NOT NULL, principal TEXT, job TEXT, detail TEXT NOT NULL DEFAULT '');
+        CREATE TRIGGER IF NOT EXISTS job_outcomes AFTER UPDATE OF status ON jobs
+        WHEN NEW.status != OLD.status AND NEW.status != 'claimed'
+        BEGIN
+          INSERT INTO events(at,kind,principal,job,detail)
+          VALUES(strftime('%s','now'),'outcome',NEW.principal,NEW.id,NEW.status);
+        END;
     """)
     # Additive migration for existing private databases.
     db.execute("BEGIN IMMEDIATE")
@@ -90,7 +96,9 @@ def connect(path):
         for name, declaration in columns.items():
             if name not in existing:
                 db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
-    db.execute("UPDATE keys SET created=coalesce(nullif(created,0),?)", (int(time.time()),))
+    now = int(time.time())
+    db.execute("UPDATE keys SET created=?, expires=? WHERE created=0 AND expires IS NULL",
+               (now, now + 90 * 86400))
     db.commit()
     return db
 
@@ -165,11 +173,12 @@ def issue(db, name, scopes, profiles, now=None, ttl=90 * 86400):
 
 
 def revoke(db, name):
-    row = db.execute("SELECT id FROM keys WHERE name=? AND active=1", (name,)).fetchone()
-    if row is None:
-        raise Refusal("unknown connector")
-    db.execute("UPDATE keys SET active=0, name=NULL WHERE id=?", (row["id"],))
-    db.execute("INSERT INTO events(at,kind,principal,detail) VALUES(?,?,?,?)", (int(time.time()), "key_revoked", row["id"], ""))
+    with transaction(db):
+        row = db.execute("SELECT id FROM keys WHERE name=? AND active=1", (name,)).fetchone()
+        if row is None:
+            raise Refusal("unknown connector")
+        db.execute("UPDATE keys SET active=0, name=NULL WHERE id=?", (row["id"],))
+        db.execute("INSERT INTO events(at,kind,principal,detail) VALUES(?,?,?,?)", (int(time.time()), "key_revoked", row["id"], ""))
 
 
 def rotate(db, name, scopes, profiles, now, ttl):
@@ -193,13 +202,15 @@ def rotate(db, name, scopes, profiles, now, ttl):
 
 
 def archive(db, job, now=None):
-    row = db.execute("SELECT status,archived FROM jobs WHERE id=?", (job,)).fetchone()
     now = int(time.time()) if now is None else now
-    expired_pending = row is not None and row["status"] == "pending" and db.execute("SELECT expires FROM jobs WHERE id=?", (job,)).fetchone()[0] <= now
-    if row is None or row["archived"] or (row["status"] == "pending" and not expired_pending) or row["status"] in ("claimed", "submitted", "queued", "running", "dispatch_unknown"):
-        raise Refusal("job cannot be archived")
-    db.execute("UPDATE jobs SET archived=1 WHERE id=?", (job,))
-    db.execute("INSERT INTO events(at,kind,job,detail) VALUES(?,?,?,?)", (int(time.time()), "job_archived", job, ""))
+    with transaction(db):
+        changed = db.execute("""UPDATE jobs SET archived=1 WHERE id=? AND archived=0 AND
+            ((status='pending' AND expires<=?) OR status IN
+             ('completed','failed','cancelled','timed_out','denied','refused','status_unavailable'))""",
+                             (job, now)).rowcount
+        if not changed:
+            raise Refusal("job cannot be archived")
+        db.execute("INSERT INTO events(at,kind,job) VALUES(?,?,?)", (now, "job_archived", job))
 
 
 def authenticate(db, header, now):
@@ -338,7 +349,6 @@ def approve(db, profiles, job, digest, relay, now=None):
         result = relay("POST", path, effective)
     except RelayAdmissionRefusal:
         db.execute("UPDATE jobs SET status='refused' WHERE id=? AND status='claimed'", (job,))
-        db.execute("INSERT INTO events(at,kind,job,detail) VALUES(?,?,?,?)", (int(time.time()), "outcome", job, "refused"))
         raise
     relay_id = result.get("taskId") or result.get("id")
     if not isinstance(relay_id, str) or not NAME.fullmatch(relay_id):
@@ -346,7 +356,6 @@ def approve(db, profiles, job, digest, relay, now=None):
     reported = result.get("status")
     state = reported if isinstance(reported, str) and reported in STATES else "submitted"
     db.execute("UPDATE jobs SET status=?,relay_id=? WHERE id=? AND status='claimed'", (state, relay_id, job))
-    db.execute("INSERT INTO events(at,kind,job,detail) VALUES(?,?,?,?)", (int(time.time()), "outcome", job, state))
 
 
 def deny(db, job, now):
@@ -354,7 +363,6 @@ def deny(db, job, now):
                          (job, now)).rowcount
     if not changed:
         raise Refusal("job_not_pending")
-    db.execute("INSERT INTO events(at,kind,job,detail) VALUES(?,?,?,?)", (now, "outcome", job, "denied"))
 
 
 @contextlib.contextmanager
@@ -397,17 +405,15 @@ def refresh_status(db, job, relay):
         predecessors = ("submitted", "queued", "running")
     # A late poll response cannot replace a higher state or any terminal result.
     placeholders = ",".join("?" for _ in predecessors)
-    changed = db.execute(f"UPDATE jobs SET status=? WHERE id=? AND relay_id=? AND status IN ({placeholders})",
-                         (state, job, row["relay_id"], *predecessors)).rowcount
-    if changed:
-        db.execute("INSERT INTO events(at,kind,job,detail) VALUES(?,?,?,?)", (int(time.time()), "outcome", job, state))
+    db.execute(f"UPDATE jobs SET status=? WHERE id=? AND relay_id=? AND status IN ({placeholders})",
+                         (state, job, row["relay_id"], *predecessors))
+
 
 
 def resolve_unknown(db, job):
     if not db.execute("UPDATE jobs SET status='dispatch_unknown' WHERE id=? AND status='claimed'",
                       (job,)).rowcount:
         raise Refusal("job is not an unresolved claim")
-    db.execute("INSERT INTO events(at,kind,job,detail) VALUES(?,?,?,?)", (int(time.time()), "outcome", job, "dispatch_unknown"))
 
 
 def only_items(pairs):
@@ -718,11 +724,9 @@ def main():
             elif args.command == "key-revoke":
                 revoke(db, args.name)
             elif args.command == "key-list":
-                expired_keys = db.execute("SELECT id FROM keys WHERE active=1 AND expires<=?", (now,)).fetchall()
-                for key_row in expired_keys:
-                    db.execute("UPDATE keys SET active=0 WHERE id=?", (key_row["id"],))
-                    db.execute("INSERT INTO events(at,kind,principal,detail) VALUES(?,?,?,?)", (now,"key_expired",key_row["id"],""))
-                print(json.dumps([dict(r) for r in db.execute("SELECT id,name,scopes,active,created,expires,last_used FROM keys ORDER BY created")], indent=2))
+                rows = db.execute("""SELECT id,name,scopes,created,expires,last_used,
+                    active AND (expires IS NULL OR expires>?) AS active FROM keys ORDER BY created""", (now,))
+                print(json.dumps([dict(r) for r in rows], indent=2))
             elif args.command == "key-rotate":
                 print(rotate(db, args.name, args.profiles, cfg, now, args.ttl))
             elif args.command == "archive":
@@ -733,7 +737,7 @@ def main():
                 print(json.dumps([dict(r) for r in db.execute("SELECT at,kind,principal,job,detail FROM events ORDER BY id DESC LIMIT ?", (args.limit,))], indent=2))
             elif args.command == "pending":
                 print(json.dumps([dict(r) for r in db.execute(
-                    "SELECT id,profile,principal,expires,CASE WHEN expires<=? THEN 'expired' ELSE status END AS status FROM jobs WHERE status='pending' ORDER BY created",
+                    "SELECT id,profile,principal,expires,CASE WHEN expires<=? THEN 'expired' ELSE status END AS status FROM jobs WHERE status='pending' AND archived=0 ORDER BY created",
                     (now,))], indent=2))
             elif args.command == "jobs":
                 print(json.dumps([dict(r) for r in db.execute("SELECT id,profile,principal,created,expires,status,archived FROM jobs ORDER BY created DESC LIMIT 1000")], indent=2))

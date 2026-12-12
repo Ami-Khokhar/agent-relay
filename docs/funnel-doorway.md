@@ -145,3 +145,15 @@ For emergency shutdown disable the Funnel mapping and stop the ingress superviso
 Stop the broker to sever its socket access too. Review pending and claimed jobs
 locally, revoke affected keys and handle active tasks separately. Local Relay
 continues independently.
+
+Existing keys receive a 90-day deadline at database migration. Their recorded
+creation time is the migration time. A rotation gives the connector a new
+identity and no access to the old identity's jobs. For a planned overlap, add
+a second named key, confirm access, then revoke the first. For suspected
+exposure revoke immediately, review history and pending work, and reconcile
+already claimed tasks locally before provisioning a fresh connector.
+
+Run one watch process under the operator account with restart backoff and a
+protected token source. Monitor process exits and compare aging submitted,
+queued or running jobs against local Relay. Refresh individual jobs after an
+outage. The watcher never submits a task.
