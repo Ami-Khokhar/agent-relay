@@ -427,12 +427,24 @@ class TeamExecutionAPI(unittest.TestCase):
         self.assertEqual(server.TEAM_STORE.list_attempts(run_id), [])
 
     def test_resume_refuses_an_empty_or_secret_checkpoint_before_a_new_attempt(self):
+        for commit, secret, code in ((False, False, "checkpoint_missing"),
+                                     (True, True, "checkpoint_unsafe")):
+            with self.subTest(code=code):
+                run_id, assignment_id, _ = self.resumable_edit(commit=commit, secret=secret)
+                with self.assertRaises(server.TeamExecutionError) as err:
+                    server._team_resume(server.TEAM_STORE, run_id, assignment_id)
+                self.assertEqual(err.exception.code, code)
+                self.assertEqual(len(server.TEAM_STORE.list_attempts(run_id)), 1)
+                self.assertEqual(server.TEAM_STORE.get_run(run_id)["assignments"][0]["revision"], 1)
+
+    def resumable_edit(self, commit=True, secret=False):
         run_id, assignment_id = self.editing_team({"communication": "poll"})
+        self._source_seq = getattr(self, "_source_seq", 0) + 1
+        source = os.path.join(self.tmp.name, "source-{}".format(self._source_seq))
+        os.makedirs(source)
         git = shutil.which("git")
         if not git:
             self.skipTest("git is required")
-        source = os.path.join(self.tmp.name, "source")
-        os.makedirs(source)
 
         def run(*args):
             return subprocess.check_output([git, "-C", source, *args], text=True).strip()
@@ -453,20 +465,48 @@ class TeamExecutionAPI(unittest.TestCase):
             run_id, assignment_id, 1, source, base, branch="relay/test", worktree=source,
             after_seq=0)
         server.TEAM_STORE.mark_interrupted(run_id, attempt["id"], {"reason": "restart"})
-        with self.assertRaises(server.TeamExecutionError) as err:
-            server._team_resume(server.TEAM_STORE, run_id, assignment_id)
-        self.assertEqual(err.exception.code, "checkpoint_missing")
-        self.assertEqual(len(server.TEAM_STORE.list_attempts(run_id)), 1)
-        run("checkout", "--quiet", "relay/test")
-        with open(os.path.join(source, ".env"), "w", encoding="utf-8") as handle:
-            handle.write("SECRET=1\n")
-        run("add", ".env")
-        run("-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "--quiet",
-            "-m", "secret")
-        with self.assertRaises(server.TeamExecutionError) as err:
-            server._team_resume(server.TEAM_STORE, run_id, assignment_id)
-        self.assertEqual(err.exception.code, "checkpoint_unsafe")
-        self.assertEqual(server.TEAM_STORE.get_run(run_id)["assignments"][0]["revision"], 1)
+        if commit:
+            run("checkout", "--quiet", "relay/test")
+            name = ".env" if secret else "work.txt"
+            with open(os.path.join(source, name), "w", encoding="utf-8") as handle:
+                handle.write("SECRET=1\n" if secret else "checkpoint\n")
+            run("add", name)
+            run("-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "--quiet",
+                "-m", "checkpoint")
+        return run_id, assignment_id, run("rev-parse", "HEAD")
+
+    def test_resume_route_returns_the_new_attempt_and_checkpoint(self):
+        run_id, assignment_id, checkpoint = self.resumable_edit()
+        status, result = self.call("POST", f"/v1/teams/{run_id}/resume",
+                                   body={"assignmentId": assignment_id})
+        self.assertEqual(status, 202, result)
+        self.assertEqual(result["revision"], 2)
+        self.assertEqual(result["checkpoint"], checkpoint)
+        self.assertIn(result["attempt"]["status"], ("preparing", "queued", "running"))
+        self.assertIn(checkpoint, result["attempt"]["prompt"])
+        provenance = server.TEAM_STORE.get_dispatch_provenance(run_id, assignment_id, 2)
+        self.assertIsNotNone(provenance)
+        self.assertTrue(provenance["worktree"].endswith("-r2"))
+        task_id = result["attempt"].get("task_id")
+        if task_id:
+            server._wait_for_terminal(task_id, 5000)
+
+    def test_a_failed_dispatch_restores_the_revision_and_allows_a_retry(self):
+        run_id, assignment_id, _ = self.resumable_edit()
+        with mock.patch.object(server, "_team_dispatch_callback",
+                               side_effect=server.TeamExecutionError(400, "worktree_failed", "no")):
+            with self.assertRaises(server.TeamExecutionError):
+                server._team_resume(server.TEAM_STORE, run_id, assignment_id)
+        view = server.TEAM_STORE.get_run(run_id)
+        self.assertEqual(view["assignments"][0]["revision"], 1)
+        self.assertFalse([event for event in view["events"] if event["kind"] == "resumed"])
+        status, result = self.call("POST", f"/v1/teams/{run_id}/resume",
+                                   body={"assignmentId": assignment_id})
+        self.assertEqual(status, 202, result)
+        self.assertEqual(result["revision"], 2)
+        task_id = result["attempt"].get("task_id")
+        if task_id:
+            server._wait_for_terminal(task_id, 5000)
 
     def test_none_editing_refusal_precedes_the_worktree_requirement(self):
         run_id, assignment_id = self.editing_team({"communication": "none"})

@@ -556,6 +556,44 @@ class TeamStore:
             self._event(db, run_id, "resumed", "relay", json.dumps(body), assignment_id=assignment_id)
             return revision
 
+    def abort_resume(self, run_id, assignment_id, revision):
+        """Undo a resume bump that never produced an attempt or provenance.
+
+        Returns False when the revision already has an attempt or provenance, because
+        that state is recoverable and must not be rewritten.
+        """
+        self._require_ids(run_id=run_id, assignment_id=assignment_id)
+        if not isinstance(revision, int) or isinstance(revision, bool) or revision < 2:
+            raise TeamError(400, "invalid_revision", "Resumed revision must be at least 2")
+        with self._db() as db:
+            run = self._run(db, run_id)
+            assignment = db.execute("SELECT revision FROM assignments WHERE run_id=? AND id=?",
+                                    (run_id, assignment_id)).fetchone()
+            if assignment is None or assignment["revision"] != revision:
+                return False
+            if self._has_attempt(db, run_id, assignment_id, revision):
+                return False
+            provenance = db.execute("SELECT 1 FROM dispatch_provenance WHERE run_id=?"
+                                    " AND assignment_id=? AND assignment_revision=?",
+                                    (run_id, assignment_id, revision)).fetchone()
+            if provenance:
+                return False
+            row = db.execute("SELECT id,body FROM events WHERE run_id=? AND kind='resumed'"
+                             " AND assignment_id=? ORDER BY seq DESC LIMIT 1",
+                             (run_id, assignment_id)).fetchone()
+            if row is None:
+                return False
+            try:
+                body = json.loads(row["body"])
+            except (TypeError, ValueError):
+                return False
+            if body.get("revision") != revision:
+                return False
+            db.execute("DELETE FROM events WHERE id=?", (row["id"],))
+            db.execute("UPDATE assignments SET revision=?, updated=? WHERE id=?",
+                       (revision - 1, _now(), assignment_id))
+            return True
+
     def list_attempts(self, run_id):
         self._require_ids(run_id=run_id)
         with self._db(write=False) as db:

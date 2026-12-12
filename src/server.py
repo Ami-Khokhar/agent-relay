@@ -1831,6 +1831,15 @@ def _within(root, candidate):
         return False
 
 
+def _team_source_allowed(agent, source):
+    """Whether the agent's configured roots contain the recorded source repository."""
+    roots = [os.path.realpath(root) for root in (agent.get("allowedRoots") or [])
+             if isinstance(root, str)]
+    if agent.get("cwd"):
+        roots.append(os.path.realpath(agent["cwd"]))
+    return any(_within(root, os.path.realpath(source)) for root in roots)
+
+
 def _has_path_syntax(value):
     """Is this a nonempty filesystem path without doing any filesystem I/O?"""
     if not isinstance(value, str) or not value or "\0" in value:
@@ -2611,12 +2620,9 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
     if existing is None and provenance:
         source, base = provenance.get("source_repo"), provenance.get("base_commit")
         if source and base:
-            roots = [os.path.realpath(root) for root in (agent.get("allowedRoots") or []) if isinstance(root, str)]
-            if agent.get("cwd"):
-                roots.append(os.path.realpath(agent["cwd"]))
-            source = os.path.realpath(source)
-            if not any(_within(root, source) for root in roots):
+            if not _team_source_allowed(agent, source):
                 raise TeamExecutionError(403, "source_repo_not_allowed", "Recorded source repository is outside configured roots")
+            source = os.path.realpath(source)
             try:
                 worktree = provision_edit_worktree(source, STATE_DIR, run_id, participant["id"], base,
                                                    TRUSTED_GIT, revision=assignment["revision"])
@@ -2684,12 +2690,38 @@ def _team_resume(store, run_id, assignment_id):
     if point["commit"] == provenance.get("base_commit"):
         raise TeamExecutionError(409, "checkpoint_missing",
                                  "The stopped attempt made no commit after its base")
-    revision = store.resume_assignment(run_id, assignment_id, point["commit"], latest["id"])
+    participant = next((item for item in run["participants"]
+                        if item["id"] == assignment["participant_id"]), None)
+    if participant is None or not participant.get("agentId"):
+        raise TeamExecutionError(409, "agent_not_configured",
+                                 "Assignment participant has no configured agent")
+    agent = AGENTS.get(participant["agentId"])
+    if agent is None:
+        raise TeamExecutionError(409, "agent_not_configured",
+                                 "Assignment participant has no configured agent")
+    if not _team_source_allowed(agent, provenance.get("source_repo")):
+        raise TeamExecutionError(403, "source_repo_not_allowed",
+                                 "Recorded source repository is outside configured roots")
     request_id = "resume:" + hashlib.sha256(
         "\0".join((run_id, assignment_id, latest["id"], point["commit"])).encode("utf-8")).hexdigest()
-    attempt = _team_dispatch_callback(store, run_id, assignment_id, request_id,
-                                      {"source_repo": provenance.get("source_repo"),
-                                       "base_commit": point["commit"]})
+    # Admission comes before the durable revision bump, exactly as a fresh dispatch
+    # does; a refused resume must leave the assignment at its old revision.
+    existing = _team_executor(store).admit(run_id, assignment_id, request_id)
+    if existing is not None:
+        return {"attempt": existing, "checkpoint": point["commit"],
+                "revision": assignment["revision"], "priorAttempt": latest["id"]}
+    revision = store.resume_assignment(run_id, assignment_id, point["commit"], latest["id"])
+    try:
+        attempt = _team_dispatch_callback(store, run_id, assignment_id, request_id,
+                                          {"source_repo": provenance.get("source_repo"),
+                                           "base_commit": point["commit"]})
+    except BaseException:
+        # A failure after the bump would strand the assignment at a revision with no
+        # provenance and no attempt, so put the old revision and event back.
+        try:
+            store.abort_resume(run_id, assignment_id, revision)
+        finally:
+            raise
     return {"attempt": attempt, "checkpoint": point["commit"], "revision": revision,
             "priorAttempt": latest["id"]}
 

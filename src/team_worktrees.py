@@ -15,6 +15,7 @@ _REVISION = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 _UNSAFE_PATHS = (".env", ".env.local", ".claude/settings.json", ".codex/config.toml")
 _UNSAFE_DIRS = ("secrets",)
 _UNSAFE_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
+_ENV_TEMPLATES = (".env.example", ".env.sample", ".env.template")
 
 
 class WorktreeError(RuntimeError):
@@ -53,7 +54,10 @@ def _branch_name(run_id, participant_id, revision=1):
 
 def _unsafe_path(path):
     normalized = path.replace("\\", "/").strip("/")
-    if normalized in _UNSAFE_PATHS or normalized.rsplit("/", 1)[-1].startswith(".env"):
+    basename = normalized.rsplit("/", 1)[-1]
+    if normalized in _UNSAFE_PATHS:
+        return True
+    if basename == ".env" or (basename.startswith(".env.") and basename not in _ENV_TEMPLATES):
         return True
     parts = normalized.split("/")
     if any(part in _UNSAFE_DIRS for part in parts[:-1]):
@@ -171,11 +175,12 @@ def provision_edit_worktree(source_repo, state_dir, run_id, participant_id, base
         if not target.parent.resolve().is_relative_to(worktrees.resolve()):
             raise WorktreeError("owned worktree parent escapes configured state directory")
         # A state folder can be deleted while its worktree registration survives. Prune
-        # stale registrations first so recreation is not refused as "already checked out".
-        _git(git_path, source, "worktree", "prune", "--expire=now", hooks_path=hooks_path)
+        # only when this owned worktree is missing, so a healthy checkout never deregisters
+        # an unrelated worktree whose volume happens to be absent.
         if os.path.lexists(target):
             _verify_existing(git_path, target, common, branch, base, hooks_path)
         else:
+            _git(git_path, source, "worktree", "prune", "--expire=now", hooks_path=hooks_path)
             rc, _ = _git(git_path, source, "show-ref", "--verify", "--quiet", "refs/heads/" + branch,
                          allow=(0, 1), hooks_path=hooks_path)
             if rc == 0:
@@ -240,7 +245,8 @@ def checkpoint_for(provenance, git_path):
         raise WorktreeError("checkpoint {} does not descend from recorded base {}".format(tip, base))
     _, listing = _git(git_path, cwd, "log", "--name-only", "--pretty=format:",
                       "{}..{}".format(base, tip))
-    changed = sorted({line for line in listing.splitlines() if line})
+    _, tree_diff = _git(git_path, cwd, "diff", "--name-only", base, tip)
+    changed = sorted({line for line in (listing + "\n" + tree_diff).splitlines() if line})
     return {"commit": tip, "base": base, "branch": branch,
             "worktree": worktree if isinstance(worktree, str) else None,
             "changed": changed, "unsafe": [path for path in changed if _unsafe_path(path)]}
