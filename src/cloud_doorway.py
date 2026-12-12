@@ -1,0 +1,639 @@
+"""Opt-in, loopback-only MCP doorway for owner-defined read-only Relay jobs.
+
+The HTTP process has no Relay owner credential and cannot dispatch work.
+Run this file with --help for local provisioning and approval commands.
+"""
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import sqlite3
+import time
+from http.client import HTTPException
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from urllib import request
+from urllib.error import HTTPError, URLError
+
+MAX_BODY = 8192
+MAX_PENDING = 3
+MAX_HISTORY = 4096
+MAX_LOCAL_PROFILES = 100
+MAX_CALLS = 30
+TTL = 900
+INBOX_GRANT_TTL = 5
+PROTOCOL = "2025-11-25"
+SUPPORTED_PROTOCOLS = ("2025-03-26", "2025-06-18", PROTOCOL)
+NAME = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+TERMINAL = {"completed", "failed", "cancelled", "timed_out"}
+STATES = {"queued", "running"} | TERMINAL
+
+
+class Refusal(Exception):
+    pass
+
+# Exact, pre-enqueue responses from the local owner API. Do not infer refusal
+# merely from HTTP class; a changed endpoint or an interrupted reply is unknown.
+ADMISSION_REFUSALS = {
+    (400, "cwd_not_allowed"), (400, "cwd_required"), (400, "input_required"),
+    (400, "invalid_cwd"), (400, "invalid_input"), (400, "read_only_unsupported"),
+    (401, "unauthorized"), (404, "unknown_agent"),
+    (413, "command_input_too_large"),
+}
+
+
+class InboxApprovalRefusal(Refusal):
+    """The configured inbox explicitly did not authorize this claim."""
+
+
+class RelayAdmissionRefusal(Refusal):
+    def __init__(self, code):
+        self.code = code
+        super().__init__(f"local Relay refused the job ({code}); no task was submitted")
+
+
+
+def encode(data):
+    return json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
+
+
+def fingerprint(data):
+    return hashlib.sha256(encode(data)).hexdigest()
+
+
+def connect(path):
+    db = sqlite3.connect(path, isolation_level=None, timeout=3)
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS keys (
+          id TEXT PRIMARY KEY, name TEXT UNIQUE, digest TEXT UNIQUE,
+          scopes TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1,
+          window INTEGER NOT NULL DEFAULT 0, count INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS key_expiry (id TEXT PRIMARY KEY, expires INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS jobs (
+          id TEXT PRIMARY KEY, principal TEXT NOT NULL, profile TEXT NOT NULL,
+          request_id TEXT NOT NULL, config_hash TEXT NOT NULL, created INTEGER NOT NULL,
+          expires INTEGER NOT NULL, status TEXT NOT NULL, relay_id TEXT,
+          UNIQUE(principal, request_id)
+        );
+    """)
+    return db
+
+
+def private_state(root):
+    for name in ("doorway.sqlite3", "profiles.json"):
+        if (root / name).exists() or (root / name).is_symlink():
+            raise Refusal("use a separate, fresh lab directory for the loopback pilot")
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for file in (root, root / "lab-profiles.json", root / "lab.sqlite3"):
+        if file.is_symlink() or (file.exists() and
+                (file.stat().st_uid != os.getuid() or file.stat().st_mode & 0o077)):
+            raise Refusal("state must be owner-only and not a symlink")
+
+
+def profiles_at(root):
+    path = root / "lab-profiles.json"
+    if not path.exists():
+        return {}
+    try:
+        if path.stat().st_size > 65536:
+            raise ValueError
+        data = json.loads(path.read_text())
+        if not isinstance(data, dict) or len(data) > MAX_LOCAL_PROFILES:
+            raise ValueError
+        for key, p in data.items():
+            if not NAME.fullmatch(key) or not isinstance(p, dict):
+                raise ValueError
+            if set(p) != {"agentId", "cwd", "input"} or not all(
+                    isinstance(x, str) and x.strip() for x in p.values()):
+                raise ValueError
+            if not NAME.fullmatch(p["agentId"]) or not Path(p["cwd"]).is_absolute():
+                raise ValueError
+            if len(p["input"]) > 4096 or len(p["cwd"]) > 1024:
+                raise ValueError
+        return data
+    except (ValueError, UnicodeError) as exc:
+        raise Refusal("invalid private lab-profiles.json") from exc
+
+
+@contextlib.contextmanager
+def transaction(db):
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    except BaseException:
+        db.rollback()
+        raise
+    else:
+        db.commit()
+
+
+def issue(db, name, scopes, profiles):
+    if not NAME.fullmatch(name) or not scopes or any(scope not in profiles for scope in scopes):
+        raise Refusal("invalid connector name or profile scope")
+    secret = secrets.token_urlsafe(32)
+    principal = secrets.token_hex(16)
+    db.execute("INSERT INTO keys(id,name,digest,scopes) VALUES(?,?,?,?)",
+               (principal, name, hashlib.sha256(secret.encode()).hexdigest(), json.dumps(sorted(set(scopes)))))
+    return "relay_" + principal + "." + secret
+
+
+def revoke(db, name):
+    if not db.execute("UPDATE keys SET active=0, name=NULL WHERE name=? AND active=1", (name,)).rowcount:
+        raise Refusal("unknown connector")
+
+
+def authenticate(db, header, now):
+    m = re.fullmatch(r"Bearer relay_([a-f0-9]{32})\.([A-Za-z0-9_-]{43})", header or "")
+    if not m:
+        raise Refusal("unauthorized")
+    principal, secret = m.groups()
+    digest = hashlib.sha256(secret.encode()).hexdigest()
+    with transaction(db):
+        row = db.execute("SELECT keys.* FROM keys LEFT JOIN key_expiry USING(id) WHERE id=? AND active=1 AND (expires IS NULL OR expires>?)", (principal, now)).fetchone()
+        if row is None or not hmac.compare_digest(digest, row["digest"]):
+            raise Refusal("unauthorized")
+        slot = now // 60
+        count = row["count"] if slot == row["window"] else 0
+        if count >= MAX_CALLS:
+            raise Refusal("rate_limited")
+        db.execute("UPDATE keys SET window=?,count=? WHERE id=?", (slot, count + 1, principal))
+    return principal
+
+
+def scoped(db, principal, profiles, now=None):
+    now = int(time.time()) if now is None else now
+    row = db.execute("SELECT scopes FROM keys LEFT JOIN key_expiry USING(id) WHERE id=? AND active=1 AND (expires IS NULL OR expires>?)", (principal, now)).fetchone()
+    if row is None:
+        raise Refusal("unauthorized")
+    return set(json.loads(row["scopes"])) & profiles.keys()
+
+
+def status(row, now):
+    state = row["status"]
+    if state == "pending" and row["expires"] <= now:
+        state = "expired"
+    # This is the entire public response. No local Relay task id, labels, cwd,
+    # payload, stderr, outputs, agent identity, or session handle.
+    return {"jobId": row["id"], "status": state}
+
+
+def dispatch_tool(db, principal, profiles, name, args, now):
+    if not isinstance(args, dict):
+        raise Refusal("invalid_arguments")
+    with transaction(db):
+        pool = scoped(db, principal, profiles, now)
+        if name == "list_profiles" and not args:
+            return {"profiles": sorted(pool)}
+        if name == "submit_job" and set(args) == {"profile", "requestId"}:
+            profile, rid = args["profile"], args["requestId"]
+            if not isinstance(profile, str) or profile not in pool:
+                raise Refusal("profile_not_allowed")
+            if not isinstance(rid, str) or not NAME.fullmatch(rid):
+                raise Refusal("invalid_request_id")
+            digest = fingerprint(profiles[profile])
+            old = db.execute("SELECT * FROM jobs WHERE principal=? AND request_id=?",
+                             (principal, rid)).fetchone()
+            if old:
+                if old["profile"] != profile or old["config_hash"] != digest:
+                    raise Refusal("request_id_conflict")
+                return status(old, now)
+            history = db.execute("SELECT count(*) FROM jobs WHERE principal=?", (principal,)).fetchone()[0]
+            if history >= MAX_HISTORY:
+                raise Refusal("history_limit")
+            count = db.execute("""
+                SELECT count(*) FROM jobs WHERE principal=?
+                AND ((status='pending' AND expires>?) OR status IN ('claimed','submitted','queued','running'))
+                """, (principal, now)).fetchone()[0]
+            if count >= MAX_PENDING:
+                raise Refusal("job_limit")
+            expiry = db.execute("SELECT expires FROM key_expiry WHERE id=?", (principal,)).fetchone()
+            deadline = min(now + TTL, expiry["expires"]) if expiry else now + TTL
+            job = secrets.token_hex(16)
+            db.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,'pending',NULL)",
+                       (job, principal, profile, rid, digest, now, deadline))
+            return {"jobId": job, "status": "pending"}
+        if name == "job_status" and set(args) == {"jobId"} and isinstance(args["jobId"], str):
+            row = db.execute("SELECT * FROM jobs WHERE id=? AND principal=?", (args["jobId"], principal)).fetchone()
+            if row and row["profile"] in pool:
+                return status(row, now)
+            raise Refusal("unknown_job")
+        if name not in {"list_profiles", "submit_job", "job_status"}:
+            raise Refusal("tool_not_allowed")
+        raise Refusal("invalid_arguments")
+
+
+def approval_view(row, profile):
+    effective = {"agentId": profile["agentId"], "cwd": profile["cwd"], "input": profile["input"],
+                 "readOnly": True, "requestId": "doorway-" + row["id"]}
+    # Job ID and connector identity bind the exact effective payload to one request.
+    digest = fingerprint([row["id"], row["principal"], row["profile"], row["request_id"], effective])
+    return effective, digest
+
+
+def inspect_job(db, profiles, job, now):
+    row = db.execute("SELECT * FROM jobs WHERE id=?", (job,)).fetchone()
+    if not row:
+        raise Refusal("unknown_job")
+    if row["status"] != "pending" or row["expires"] <= now:
+        raise Refusal("job_not_pending")
+    if row["profile"] not in scoped(db, row["principal"], profiles, now):
+        raise Refusal("profile_not_allowed")
+    profile = profiles[row["profile"]]
+    if fingerprint(profile) != row["config_hash"]:
+        raise Refusal("profile_changed")
+    return row, approval_view(row, profile)
+
+
+def imported_origin(db, row):
+    key = db.execute("SELECT digest FROM keys WHERE id=?", (row["principal"],)).fetchone()
+    tracking = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='poll_tracking'").fetchone()
+    tracked = bool(tracking and db.execute("SELECT 1 FROM poll_tracking WHERE id=?", (row["id"],)).fetchone())
+    if key is None or (key["digest"] is None) != tracked:
+        raise Refusal("approval_origin_unresolved")
+    return tracked
+
+
+def approve(db, profiles, job, digest, relay, now, *, inbox_authorize=None, clock=time.time):
+    with transaction(db):
+        row, (effective, expected) = inspect_job(db, profiles, job, now)
+        if not hmac.compare_digest(digest, expected):
+            raise Refusal("approval_code_mismatch")
+        imported = imported_origin(db, row)
+        if imported and inbox_authorize is None:
+            raise Refusal("imported job requires the configured inbox (--inbox-port)")
+        db.execute("UPDATE jobs SET status='claimed' WHERE id=?", (job,))
+    # Deliberately no retry after this point. If an owner process or network call
+    # dies after claiming, it may have reached Relay; never replay on restart.
+    try:
+        if imported:
+            # Salt the commitment with local randomness. The actual approval
+            # digest, salt, effective input and path never leave this process.
+            binding = fingerprint([expected, secrets.token_hex(32)])
+            request = {"operation": "authorize", "jobId": row["id"], "connectorId": row["principal"],
+                       "profile": row["profile"], "requestId": row["request_id"], "expires": row["expires"],
+                       "binding": binding}
+            reply = inbox_authorize(request)
+            if isinstance(reply, dict) and set(reply) == {"authorized"} and reply["authorized"] is False:
+                raise InboxApprovalRefusal("inbox did not authorize this job; no task was submitted")
+            latest = int(clock())
+            if (not isinstance(reply, dict) or set(reply) != {"authorized", "binding", "validUntil"}
+                    or reply["authorized"] is not True or reply["binding"] != binding
+                    or type(reply["validUntil"]) is not int
+                    or not latest < reply["validUntil"] <= min(row["expires"], latest + INBOX_GRANT_TTL)):
+                raise Refusal("inbox authorization unknown or expired; no task was submitted; claim retained")
+        result = relay("POST", "/v1/tasks", effective)
+    except (RelayAdmissionRefusal, InboxApprovalRefusal):
+        # Do not preserve the diagnostic in public status or retry the job.
+        db.execute("UPDATE jobs SET status='refused' WHERE id=? AND status='claimed'", (row["id"],))
+        raise
+    relay_id = result.get("taskId") or result.get("id")
+    if not isinstance(relay_id, str) or not NAME.fullmatch(relay_id):
+        raise Refusal("unknown_dispatch_result; claim retained")
+    reported = result.get("status")
+    db.execute("UPDATE jobs SET status=?,relay_id=? WHERE id=? AND status='claimed'",
+               (reported if isinstance(reported, str) and reported in STATES else "submitted", relay_id, row["id"]))
+
+
+def deny(db, job, now):
+    changed = db.execute("UPDATE jobs SET status='denied' WHERE id=? AND status='pending' AND expires>?",
+                         (job, now)).rowcount
+    if not changed:
+        raise Refusal("job_not_pending")
+
+
+@contextlib.contextmanager
+def owner_dispatch_lock(root):
+    """A local, crash-released lock shared by approve and resolve-unknown."""
+    path = root / "owner-dispatch.lock"
+    fd = os.open(path, os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise Refusal("owner dispatch lock must be owner-only")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise Refusal("owner dispatch is active; try again after it finishes") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+def refresh_status(db, job, relay):
+    row = db.execute("SELECT relay_id,status FROM jobs WHERE id=?", (job,)).fetchone()
+    if not row or not row["relay_id"]:
+        raise Refusal("job has no Relay task id")
+    if row["status"] in TERMINAL:
+        return
+    result = relay("GET", "/v1/tasks/" + row["relay_id"])
+    state = result.get("status")
+    if not isinstance(state, str) or state not in STATES:
+        raise Refusal("unknown Relay status")
+    if state == "queued":
+        predecessors = ("submitted",)
+    elif state == "running":
+        predecessors = ("submitted", "queued")
+    else:
+        predecessors = ("submitted", "queued", "running")
+    # A late poll response cannot replace a higher state or any terminal result.
+    placeholders = ",".join("?" for _ in predecessors)
+    db.execute(f"UPDATE jobs SET status=? WHERE id=? AND relay_id=? AND status IN ({placeholders})",
+               (state, job, row["relay_id"], *predecessors))
+
+
+def resolve_unknown(db, job):
+    if not db.execute("UPDATE jobs SET status='dispatch_unknown' WHERE id=? AND status='claimed'",
+                      (job,)).rowcount:
+        raise Refusal("job is not an unresolved claim")
+
+
+def only_items(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate field")
+        result[key] = value
+    return result
+
+
+def reject_constant(_value):
+    raise ValueError("not a JSON value")
+
+
+def schema(name, description, fields):
+    return {"name": name, "description": description,
+            "inputSchema": {"type": "object", "properties": {k: {"type": "string"} for k in fields},
+                            "additionalProperties": False, "required": fields}}
+
+
+TOOLS = [schema("list_profiles", "List your approved profile identifiers", []),
+         schema("submit_job", "Request a fixed profile; waits for separate local owner approval", ["profile", "requestId"]),
+         schema("job_status", "Read only your job's sanitized status", ["jobId"])]
+
+
+class Doorway(BaseHTTPRequestHandler):
+    server_version = "RelayDoorway"
+    def setup(self):
+        self.request.settimeout(3)
+        super().setup()
+
+    def log_message(self, *_):
+        # Never log header/cookie values, payloads or local task data.
+        pass
+
+    def respond(self, code, body=None):
+        payload = encode(body) if body is not None else b""
+        self.send_response(code)
+        if payload:
+            self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(payload)))
+        if code == 401:
+            self.send_header("WWW-Authenticate", "Bearer")
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def profiles(self):
+        private_state(self.server.root)
+        return profiles_at(self.server.root)
+
+    def do_GET(self):
+        self.respond(405 if self.path == "/mcp" else 404)
+
+    def do_POST(self):
+        if self.path != "/mcp":
+            return self.respond(404)
+        # Do not read ambiguous or browser-originated requests. Statically
+        # refuse all transfer encodings: this pilot supports length framing.
+        if self.headers.get_all("Origin") is not None:
+            return self.respond(403)
+        hosts = self.headers.get_all("Host") or []
+        if hosts != [self.server.authority]:
+            return self.respond(403)
+        versions = self.headers.get_all("MCP-Protocol-Version") or []
+        if len(versions) > 1 or (versions and versions[0] not in SUPPORTED_PROTOCOLS):
+            return self.respond(400)
+        lengths = self.headers.get_all("Content-Length") or []
+        if (self.headers.get_all("Transfer-Encoding") is not None or len(lengths) != 1
+                or not re.fullmatch(r"[0-9]{1,10}", lengths[0])):
+            return self.respond(400)
+        content_types = self.headers.get_all("Content-Type") or []
+        if len(content_types) != 1 or self.headers.get_content_type() != "application/json":
+            return self.respond(415)
+        auth = self.headers.get_all("Authorization") or []
+        if len(auth) != 1:
+            return self.respond(401)
+        n = int(lengths[0])
+        if not 0 < n <= MAX_BODY:
+            return self.respond(413)
+        try:
+            principal = authenticate(self.server.db, auth[0], int(time.time()))
+        except Refusal as exc:
+            return self.respond(429 if str(exc) == "rate_limited" else 401)
+        except (sqlite3.Error, OSError):
+            return self.respond(503)
+
+        try:
+            body = self.rfile.read(n)
+            if len(body) != n:
+                return self.respond(400)
+            obj = json.loads(body, object_pairs_hook=only_items, parse_constant=reject_constant)
+        except (ValueError, RecursionError, TimeoutError, OSError):
+            return self.respond(400)
+        if not isinstance(obj, dict) or obj.get("jsonrpc") != "2.0":
+            return self.respond(400)
+        method, ident, params = obj.get("method"), obj.get("id"), obj.get("params", {})
+        if not isinstance(method, str) or not isinstance(params, dict):
+            return self.respond(400)
+        if method == "notifications/initialized" and "id" not in obj:
+            return self.respond(202)
+        if not isinstance(ident, (str, int)) or isinstance(ident, bool):
+            return self.respond(400)
+        result = {"jsonrpc": "2.0", "id": ident}
+        try:
+            if method == "initialize":
+                offered = params.get("protocolVersion")
+                if not isinstance(offered, str):
+                    return self.respond(400)
+                version = offered if offered in SUPPORTED_PROTOCOLS else PROTOCOL
+                result["result"] = {"protocolVersion": version, "capabilities": {"tools": {}},
+                                    "serverInfo": {"name": "agent-relay-doorway", "version": "0.1.0"}}
+            elif method == "tools/list":
+                result["result"] = {"tools": TOOLS}
+            elif method == "tools/call":
+                name, args = params.get("name"), params.get("arguments", {})
+                if not isinstance(name, str) or not isinstance(args, dict):
+                    return self.respond(400)
+                value = dispatch_tool(self.server.db, principal, self.profiles(),
+                                      name, args, int(time.time()))
+                result["result"] = {"content": [{"type": "text", "text": encode(value).decode()}]}
+            else:
+                result["error"] = {"code": -32601, "message": "Method not found"}
+        except Refusal as exc:
+            reason = str(exc)
+            if reason not in {"invalid_arguments", "profile_not_allowed", "invalid_request_id",
+                              "request_id_conflict", "job_limit", "history_limit", "unknown_job", "tool_not_allowed", "unauthorized"}:
+                return self.respond(503)
+            result["result"] = {"isError": True, "content": [{"type": "text", "text": reason}]}
+        except (sqlite3.Error, OSError, RecursionError):
+            return self.respond(503)
+        return self.respond(200, result)
+
+
+class DoorwayServer(HTTPServer):
+    def handle_error(self, request_socket, client_address):
+        # The client can drop a socket while a response is being written. Keep
+        # tracebacks and request internals out of the listener logs.
+        pass
+
+
+class NoRedirect(request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def admission_refusal(response):
+    """Return only a recognized refusal code from a complete, bounded local response."""
+    if response.code not in {status for status, _ in ADMISSION_REFUSALS}:
+        return None
+    if response.headers.get_all("Transfer-Encoding") is not None:
+        return None
+    lengths = response.headers.get_all("Content-Length") or []
+    if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,4}", lengths[0]):
+        return None
+    types = response.headers.get_all("Content-Type") or []
+    if len(types) != 1 or response.headers.get_content_type() != "application/json":
+        return None
+    length = int(lengths[0])
+    if not 0 < length <= MAX_BODY:
+        return None
+    try:
+        body = response.read(length + 1)
+        if len(body) != length:
+            return None
+        reply = json.loads(body, object_pairs_hook=only_items, parse_constant=reject_constant)
+    except (ValueError, RecursionError, OSError, HTTPException):
+        return None
+    if (not isinstance(reply, dict) or set(reply) - {"error", "message"}
+            or not isinstance(reply.get("message", ""), str)):
+        return None
+    error = reply.get("error")
+    if isinstance(error, str) and (response.code, error) in ADMISSION_REFUSALS:
+        return error
+    return None
+
+
+def local_relay(port):
+    key = os.environ.get("AGENT_RELAY_TOKEN")
+    if not key:
+        raise Refusal("set AGENT_RELAY_TOKEN in the local operator environment only")
+    opener = request.build_opener(request.ProxyHandler({}), NoRedirect())
+    def call(method, path, payload=None):
+        data = encode(payload) if payload is not None else None
+        req = request.Request(f"http://127.0.0.1:{port}{path}", data=data, method=method,
+                              headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+        try:
+            with opener.open(req, timeout=5) as response:
+                result = json.loads(response.read(1024 * 1024))
+            if not isinstance(result, dict):
+                raise ValueError
+            return result
+        except HTTPError as exc:
+            with exc:
+                code = admission_refusal(exc) if (method, path) == ("POST", "/v1/tasks") else None
+            if code is not None:
+                raise RelayAdmissionRefusal(code) from None
+            raise Refusal("Relay call did not return a usable result; do not replay a claimed job") from exc
+        except (URLError, OSError, ValueError, RecursionError, HTTPException) as exc:
+            raise Refusal("Relay call did not return a usable result; do not replay a claimed job") from exc
+    return call
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--state", type=Path, default=Path.home() / ".agent-relay" / "doorway")
+    parser.add_argument("--relay-port", default=43124, type=int)
+    parser.add_argument("--inbox-port", type=int, help="loopback simulation inbox port for imported approvals")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("serve").add_argument("--port", default=43128, type=int)
+    key = sub.add_parser("key-add")
+    key.add_argument("name")
+    key.add_argument("profiles", nargs="+")
+    sub.add_parser("key-revoke").add_argument("name")
+    sub.add_parser("pending")
+    job = sub.add_parser("inspect")
+    job.add_argument("job")
+    job = sub.add_parser("approve")
+    job.add_argument("job")
+    job.add_argument("digest")
+    sub.add_parser("deny").add_argument("job")
+    sub.add_parser("refresh").add_argument("job")
+    sub.add_parser("resolve-unknown").add_argument("job")
+    args = parser.parse_args()
+    os.umask(0o077)
+    root = args.state
+    now = int(time.time())
+    try:
+        private_state(root)
+        cfg = profiles_at(root)
+        with contextlib.closing(connect(root / "lab.sqlite3")) as db:
+            if args.command == "serve":
+                for name in ("AGENT_RELAY_TOKEN", "A2A_RELAY_TOKEN"):
+                    os.environ.pop(name, None)
+                with DoorwayServer(("127.0.0.1", args.port), Doorway) as server:
+                    server.root, server.db = root, db
+                    server.authority = f"127.0.0.1:{server.server_port}"
+                    print(f"Local pilot listening at http://{server.authority}/mcp", flush=True)
+                    server.serve_forever()
+            elif args.command == "key-add":
+                print(issue(db, args.name, args.profiles, cfg))
+            elif args.command == "key-revoke":
+                revoke(db, args.name)
+            elif args.command == "pending":
+                print(json.dumps([dict(r) for r in db.execute(
+                    "SELECT id,profile,principal,expires FROM jobs WHERE status='pending' AND expires>? ORDER BY created",
+                    (now,))], indent=2))
+            elif args.command == "inspect":
+                row, (payload, digest) = inspect_job(db, cfg, args.job, now)
+                print(json.dumps({"job": row["id"], "connectorId": row["principal"], "expires": row["expires"],
+                                  "profile": row["profile"], "effective": payload, "approvalDigest": digest}, indent=2))
+            elif args.command == "approve":
+                authorize = None
+                if args.inbox_port is not None:
+                    if not 1 <= args.inbox_port <= 65535:
+                        raise Refusal("invalid loopback inbox port")
+                    # Imported approvals use the same private runner credential
+                    # and numeric loopback route as the explicit sync command.
+                    from src import doorway_poll as outbound
+                    def authorize(data):
+                        try:
+                            return outbound.call_inbox(args.inbox_port, outbound.runner_key(root), data)
+                        except (outbound.door.Refusal, OSError, ValueError):
+                            raise Refusal("inbox unavailable; no task was submitted; claim retained") from None
+                with owner_dispatch_lock(root):
+                    approve(db, profiles_at(root), args.job, args.digest, local_relay(args.relay_port),
+                            int(time.time()), inbox_authorize=authorize)
+            elif args.command == "deny":
+                deny(db, args.job, now)
+            elif args.command == "refresh":
+                refresh_status(db, args.job, local_relay(args.relay_port))
+            elif args.command == "resolve-unknown":
+                with owner_dispatch_lock(root):
+                    resolve_unknown(db, args.job)
+
+    except (Refusal, OSError, sqlite3.Error) as exc:
+        parser.exit(1, f"Doorway: {exc}\n")
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
