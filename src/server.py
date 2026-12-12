@@ -32,6 +32,7 @@ from urllib import request as urlrequest
 from urllib.parse import parse_qs, urlsplit
 
 import pressure
+import native_worker
 import update_transaction
 from teams import TeamError
 from team_execution import TeamExecutionError, TeamExecutor
@@ -61,7 +62,7 @@ TOKEN_ENV = ("AGENT_RELAY_TOKEN", "A2A_RELAY_TOKEN")
 AGENT_ID_RE = re.compile(r"[A-Za-z0-9_.~-]+")
 ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 TASK_FIELDS = {"agentId", "input", "sessionId", "requestId", "timeoutMs", "cwd", "parentTaskId",
-               "waitMs", "options", "readOnly"}
+               "waitMs", "options", "readOnly", "doorwayPin", "doorwayAuto"}
 # A role is a named bundle of instructions the owner attaches to a worker in the registry.
 ROLE_FIELDS = {"description", "prompt", "promptFile", "delivery", "inputHeader"}
 ROLE_DELIVERIES = ("prepend", "adapter")
@@ -1131,6 +1132,17 @@ def _sandboxed(agent, task, argv):
         '(deny file-read* file-write* (literal (param "TOKEN")))'
         '(deny network-outbound (remote tcp (string-append "*:" (param "RELAY_PORT"))))'
     )
+    if task.get("_doorway_auto"):
+        # Extend the native tree protections to the private inbox and common key directories.
+        private = [os.environ["AGENT_RELAY_DOORWAY_STATE"], Path.home() / ".ssh", Path.home() / ".aws"]
+        for index, directory in enumerate(private):
+            path = os.path.realpath(directory)
+            params[f"D{index}"] = path
+            profile += f'(deny file-read* file-write* (subpath (param "D{index}")))'
+            for parent in _above(path):
+                if parent not in above:
+                    params[f"A{len(above)}"] = parent
+                    above.append(parent)
     if above:  # a filter-less deny would block every unlink and rename
         parents = " ".join(f'(literal (param "A{index}"))' for index in range(len(above)))
         profile += f"(deny file-write-unlink {parents})"
@@ -1535,6 +1547,18 @@ def _drain():
                 task["error"] = "unknown_agent"
                 TASK_CONDITION.notify_all()
                 continue
+            if task.get("_doorway_pin"):
+                try:
+                    identity = native_worker.executable_identity(agent)
+                    current_pin = native_worker.registry_pin(agent, task.get("cwd"), identity=identity)
+                except (OSError, ValueError):
+                    current_pin = None
+                if current_pin is None or not hmac.compare_digest(
+                        current_pin, task["_doorway_pin"]):
+                    _finish(task, "failed", error="doorway_policy_mismatch: registry changed while queued")
+                    continue
+                # Launch by the resolved absolute path whose identity the pin covered.
+                agent = dict(agent, command=identity["path"])
             extra_args, sandbox, error = _dispatch_plan(agent, task)
             if error:
                 _finish(task, "failed", error=f"{error[0]}: {error[1]}")
@@ -2357,7 +2381,8 @@ def _team_view(store, run_id, principal, owner):
     return view
 
 
-def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _team_participant=None):
+def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _team_participant=None,
+                 _doorway=False):
     """Validate one task request and enqueue it. Returns ``(status, body)``.
 
     Called by ``POST /v1/tasks``, so every task request is validated in one place.
@@ -2366,6 +2391,8 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
     """
     if not isinstance(request, dict):
         return 400, {"error": "invalid_request"}
+    if not _doorway and ({"doorwayPin", "doorwayAuto"} & set(request)):
+        return 400, {"error": "unknown_field", "message": "doorway fields require /v1/doorway-tasks"}
     unknown = sorted(set(request) - TASK_FIELDS)
     if unknown:
         return 400, {"error": "unknown_field",
@@ -2373,6 +2400,24 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
     agent = AGENTS.get(request.get("agentId"))
     if agent is None:
         return 404, {"error": "unknown_agent"}
+    if _doorway:
+        auto = request.get("doorwayAuto")
+        if set(request) - {"agentId", "input", "requestId", "cwd", "readOnly", "doorwayPin", "doorwayAuto"}:
+            return 400, {"error": "doorway_policy_mismatch", "message": "unsupported doorway fields"}
+        if (not native_worker.valid_pin(request.get("doorwayPin"))
+                or request.get("readOnly") is not True
+                or not isinstance(request.get("cwd"), str)
+                or not os.path.isabs(request["cwd"])
+                or not isinstance(auto, bool)):
+            return 400, {"error": "doorway_policy_mismatch",
+                         "message": "doorwayPin, absolute cwd, readOnly true and boolean doorwayAuto are required"}
+        if auto and not os.path.isabs(os.environ.get("AGENT_RELAY_DOORWAY_STATE", "")):
+            return 400, {"error": "doorway_policy_mismatch", "message": "configure protected doorway state"}
+        if auto and (agent.get("type") not in ("command", "stdio")
+                     or not isinstance(agent.get("readOnly"), dict)
+                     or agent["readOnly"].get("sandbox") is not True):
+            return 400, {"error": "doorway_policy_mismatch",
+                         "message": "doorwayAuto requires a command or stdio profile with readOnly sandbox true"}
     input_text = request.get("input")
     if not _valid(input_text, MAX_BODY):
         return 400, {"error": "input_required"}
@@ -2425,6 +2470,14 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
         else:
             message = f"cwd is not a directory: {request.get('cwd')}"
         return 400, {"error": cwd_error, "message": message}
+    if _doorway:
+        try:
+            current_pin = native_worker.registry_pin(agent, task_cwd)
+        except (OSError, ValueError) as exc:
+            return 400, {"error": "doorway_policy_mismatch", "message": str(exc)}
+        if not hmac.compare_digest(current_pin, request["doorwayPin"]):
+            return 400, {"error": "doorway_policy_mismatch",
+                         "message": "doorwayPin does not match the current registry and cwd"}
     # Without a cwd the sandbox would have no tree to protect, so the run would not be read-only.
     no_cwd = _cwd_required(agent, task_cwd) if read_only else None
     if no_cwd:
@@ -2455,6 +2508,8 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
         prior = REQUEST_IDS.get(request_key) if request_key else None
         if prior is not None:
             if (prior["input"] != input_text
+                    or prior.get("_doorway_pin") != request.get("doorwayPin")
+                    or prior.get("_doorway_auto", False) != request.get("doorwayAuto", False)
                     or prior.get("_requested_session_id") != session_id
                     or prior.get("_requested_timeout_ms") != timeout_ms
                     or prior.get("_requested_cwd") != request.get("cwd")
@@ -2494,6 +2549,9 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
             "createdAt": now_iso(),
             "timeoutMs": task_timeout,
         }
+        if _doorway:
+            task["_doorway_pin"] = request["doorwayPin"]
+            task["_doorway_auto"] = request.get("doorwayAuto", False)
         if parent is None:
             task.update(depth=0, _lineage=[agent["id"]], _delegated=0)
             task["_root"] = task
@@ -2668,6 +2726,10 @@ class Handler(BaseHTTPRequestHandler):
                     tags = parse_qs(parsed.query, keep_blank_values=True).get("tag")
                     return self._json(200, {"agents": _agent_listing(tags),
                                             "revision": REVISION})
+                return self._json(405, {"error": "method_not_allowed"})
+            if path == "/v1/doorway-tasks":
+                if method == "POST":
+                    return self._submit(doorway=True)
                 return self._json(405, {"error": "method_not_allowed"})
             if path == "/v1/tasks":
                 if method == "POST":
@@ -3050,11 +3112,11 @@ class Handler(BaseHTTPRequestHandler):
     def _team_error(self, error):
         return self._json(error.status, {"error": error.code, "message": error.message})
 
-    def _submit(self):
+    def _submit(self, doorway=False):
         error, payload = self._read_json_body()
         if error:
             return self._json(error, payload)
-        status, body = _create_task(payload)
+        status, body = _create_task(payload, _doorway=doorway)
         wait_ms = payload.get("waitMs")
         if status == 202 and wait_ms:
             # _create_task validated the wait before it created the task, so a submission that
