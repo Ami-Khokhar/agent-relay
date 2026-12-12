@@ -24,12 +24,19 @@ def request(ident, method, params=None, modern=True):
     return {"jsonrpc": "2.0", "id": ident, "method": method, "params": arguments}
 
 
+def private_cache():
+    """A temporary XDG_CACHE_HOME so a server subprocess never touches the real notice cache."""
+    return tempfile.TemporaryDirectory(prefix="agent-relay-mcp-cache-")
+
+
 def wire(*messages, enabled=True, root=ROOT):
-    proc = subprocess.run(
-        [sys.executable, str(root / "src" / "mcp_server.py")], cwd="/",
-        env={**os.environ, "AGENT_RELAY_MCP_SKILLS": "1" if enabled else "0", "A2A_RELAY_AUTOSTART": "0"},
-        input="".join(json.dumps(m) + "\n" for m in messages), text=True,
-        capture_output=True, timeout=10, check=True)
+    with private_cache() as cache:
+        proc = subprocess.run(
+            [sys.executable, str(root / "src" / "mcp_server.py")], cwd="/",
+            env={**os.environ, "XDG_CACHE_HOME": cache,
+                 "AGENT_RELAY_MCP_SKILLS": "1" if enabled else "0", "A2A_RELAY_AUTOSTART": "0"},
+            input="".join(json.dumps(m) + "\n" for m in messages), text=True,
+            capture_output=True, timeout=10, check=True)
     return {m["id"]: m for m in (json.loads(line) for line in proc.stdout.splitlines())}
 
 
@@ -99,6 +106,22 @@ class SkillsStdioTests(unittest.TestCase):
             disabled = wire(legacy, enabled=False, root=checkout)
             self.assertEqual(disabled[1]["result"]["serverInfo"], expected)
 
+    def test_broken_install_answers_with_unknown_version_and_keeps_tools(self):
+        cases = (("missing", None),
+                 ("malformed", '[project]\nname = "agent-relay"\nversion = "not a version"\n'))
+        for label, pyproject in cases:
+            with self.subTest(pyproject=label), tempfile.TemporaryDirectory() as tmp:
+                checkout = Path(tmp)
+                shutil.copytree(ROOT / "src", checkout / "src")
+                if pyproject is not None:
+                    (checkout / "pyproject.toml").write_text(pyproject, encoding="utf-8")
+                output = wire(request(1, "initialize", modern=False),
+                              request(2, "tools/list", modern=False),
+                              enabled=False, root=checkout)
+                self.assertEqual(output[1]["result"]["serverInfo"],
+                                 {"name": "agent-relay", "version": "unknown"})
+                self.assertTrue(output[2]["result"]["tools"])
+
     def test_refuses_unknown_or_unpublished_uri_and_incomplete_modern_requests(self):
         uris = ("file:///etc/passwd", URI_ROOT + "scripts/setup.sh", URI_ROOT + "../SKILL.md",
                 URI_ROOT + "%2e%2e/SKILL.md", URI_ROOT + "SKILL.md?other", URI_ROOT + "SKILL.md#section")
@@ -145,12 +168,13 @@ class SkillsStdioTests(unittest.TestCase):
             def log_message(self, *_args):
                 return
 
-        with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
+        with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server, private_cache() as cache:
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             proc = subprocess.Popen(
                 [sys.executable, str(ROOT / "src" / "mcp_server.py")], cwd="/",
-                env={**os.environ, "AGENT_RELAY_MCP_SKILLS": "1", "A2A_RELAY_AUTOSTART": "0",
+                env={**os.environ, "XDG_CACHE_HOME": cache,
+                     "AGENT_RELAY_MCP_SKILLS": "1", "A2A_RELAY_AUTOSTART": "0",
                      "AGENT_RELAY_URL": "http://127.0.0.1:" + str(server.server_port),
                      "AGENT_RELAY_TOKEN": "synthetic-test-auth"},
                 text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
