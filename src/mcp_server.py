@@ -305,7 +305,7 @@ TOOLS = [
     },
     {
         "name": "list_agents",
-        "description": "List the agents registered with the relay, with their adapter, capabilities, timeout, the per-task options each one allows (option names and allowed values), the role it carries (`role` and `roleDescription`, so a worker can be chosen by the job it does), the model and tags it declares (`model` and `tags`, present only when the registry sets them, so a worker can be chosen by data), and whether it supports readOnly tasks. Call this first to get valid agentId values. When present, launchability reports the default local invocation (launchable, blocked with a reason, or unverified); it is advisory, does not consider an explicit task cwd, can change before launch, and does not certify login, quota, model access or whether the worker is busy. The result also has `revision`: the commit (`commit`, `short`) and commit date (`date`) the relay runs, each \"unknown\" when the relay cannot read its checkout. A `date` weeks old means the install is stale; `revision` is absent on a relay that predates this field.",
+        "description": "List the agents registered with the relay, with their adapter, capabilities, timeout, the per-task options each one allows (option names and allowed values), the roles it can play (`roles`, and `role`/`roleDescription` for the first default role, so a worker can be chosen by the job it does), the model and tags it declares (`model` and `tags`, present only when the registry sets them, so a worker can be chosen by data), and whether it supports readOnly tasks. Call this first to get valid agentId values. When present, launchability reports the default local invocation (launchable, blocked with a reason, or unverified); it is advisory, does not consider an explicit task cwd, can change before launch, and does not certify login, quota, model access or whether the worker is busy. The result also has `revision`: the commit (`commit`, `short`) and commit date (`date`) the relay runs, each \"unknown\" when the relay cannot read its checkout. A `date` weeks old means the install is stale; `revision` is absent on a relay that predates this field.",
         "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
         "annotations": {"readOnlyHint": True, "openWorldHint": True},
     },
@@ -530,14 +530,11 @@ TOOLS.extend([
     {"name": "reopen_team", "description": "Reopen a closed team run for an explicitly requested follow-up. Only the lead may reopen, and the working phase must be named.",
      "inputSchema": {"type": "object", "required": ["teamId", "phase"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "phase": {"type": "string", "enum": ["exploration", "prototype", "specification", "build", "review"]}, "summary": {"type": "string"}}},
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
-    {"name": "dispatch_team_assignment", "description": "Dispatch an assigned team task to its configured worker. Editing work requires an allowed source repository and base commit.",
+    {"name": "dispatch_team_assignment", "description": "Dispatch an assigned team task to its configured worker. Editing work requires an allowed source repository and base commit. A spawned participant receives `AGENT_RELAY_MCP_CONFIG`, a private 0600 client config carrying its participant token and relay identity; `communication: none` receives no config. A read-only team task's credential may reach only its own team view, team messages, its inbox, and acknowledgment.",
      "inputSchema": {"type": "object", "required": ["teamId", "assignmentId"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "assignmentId": {"type": "string", "minLength": 1}, "requestId": {"type": "string"}, "sourceRepo": {"type": "string"}, "baseCommit": {"type": "string"}}},
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
-    {"name": "get_team_inbox", "description": "Read messages addressed to the authenticated lead or participant. The unreadOnly filter is optional.",
+    {"name": "get_team_inbox", "description": "Read messages addressed to the authenticated lead or participant. Returns immediately; it never waits. Set unreadOnly to read only unacknowledged deliveries, and call it at turn boundaries rather than blocking. A read-only team task may reach only its own team view, this inbox, posting messages, and acknowledgment.",
      "inputSchema": {"type": "object", "required": ["teamId"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "unreadOnly": {"type": "boolean"}}},
-     "annotations": {"readOnlyHint": True, "openWorldHint": False}},
-    {"name": "wait_team_messages", "description": "Poll the authenticated lead or participant inbox for unread messages. Waits at most maxWaitMs (1–30000 ms); omit it for an immediate read. Messages are not acknowledged automatically.",
-     "inputSchema": {"type": "object", "required": ["teamId"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "maxWaitMs": {"type": "integer", "minimum": 1, "maximum": 30000}}},
      "annotations": {"readOnlyHint": True, "openWorldHint": False}},
     {"name": "ack_team_delivery", "description": "Acknowledge receipt of an addressed team event as the authenticated participant.",
      "inputSchema": {"type": "object", "required": ["teamId", "eventId"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "eventId": {"type": "string", "minLength": 1}}},
@@ -1288,7 +1285,6 @@ def create_http_handler(base_url=None, timeout=None, artifacts_url=None):
             elif name in ("create_team", "list_teams", "get_team", "assign_team_work",
                           "post_team_message", "conclude_team_discussion", "set_team_phase",
                           "close_team", "reopen_team", "dispatch_team_assignment", "get_team_inbox",
-                          "wait_team_messages",
                           "ack_team_delivery", "get_team_attempts", "set_team_summary",
                           "get_team_summary", "get_team_questions", "ask_team_user_question",
                           "answer_team_user_question", "get_team_artifacts",
@@ -1327,36 +1323,6 @@ def create_http_handler(base_url=None, timeout=None, artifacts_url=None):
                         "add_team_artifact": (["teamId", "kind", "title", "uri"], "/artifacts", "POST", ("kind", "title", "uri")),
                         "export_team_history": (["teamId"], "/history", "POST", ()),
                     }
-                    if name == "wait_team_messages":
-                        args = _arguments_for(rpc, ["teamId", "maxWaitMs"])
-                        _non_empty(args, "teamId", 128)
-                        max_wait = args.get("maxWaitMs")
-                        if max_wait is not None and (isinstance(max_wait, bool)
-                                or not isinstance(max_wait, int) or not 1 <= max_wait <= 30000):
-                            _invalid("maxWaitMs must be an integer from 1 to 30000")
-                        started = time.monotonic()
-                        deadline = started + (max_wait or 0) / 1000
-                        attempted = False
-                        team_path = "/v1/teams/" + quote(args["teamId"], safe="") + "/inbox?unreadOnly=true"
-                        while True:
-                            remaining = deadline - time.monotonic() if max_wait is not None else 0
-                            if attempted and max_wait is not None and remaining <= 0:
-                                value.update(waitExpired=True, waitedMs=round((time.monotonic() - started) * 1000))
-                                break
-                            request_timeout = timeout if max_wait is None else min(timeout, max(0.25, remaining))
-                            attempted = True
-                            value = _relay_request(base_url, team_path, timeout=request_timeout)
-                            events = value.get("events")
-                            if not isinstance(events, list) or events or max_wait is None:
-                                break
-                            remaining = deadline - time.monotonic()
-                            if remaining <= 0:
-                                value.update(waitExpired=True, waitedMs=round((time.monotonic() - started) * 1000))
-                                break
-                            time.sleep(min(0.25, remaining))
-                        if isinstance(value.get("events"), list) and value["events"]:
-                            value.update(waitExpired=False, waitedMs=round((time.monotonic() - started) * 1000))
-                        return {"content": [{"type": "text", "text": json.dumps(value)}], "structuredContent": value}
                     allowed, suffix, verb, required = route_args[name]
                     args = _arguments_for(rpc, allowed)
                     _non_empty(args, "teamId", 128)

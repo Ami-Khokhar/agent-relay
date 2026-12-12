@@ -57,7 +57,8 @@ next run is restarted, since an old relay cannot report counts).
     "cwd": "/path/to/project", "allowedRoots": ["/path/to/project"],
     "options": { "effort": ["low", "high"] },
     "readOnly": "supported", "readOnlySandboxed": true,
-    "role": "reviewer", "roleDescription": "Reviews a change against the stated intent.",
+    "communication": "poll",
+    "roles": ["reviewer"], "role": "reviewer", "roleDescription": "Reviews a change against the stated intent.",
     "capabilities": { "newTasks": true, "nativeSessions": false, "streaming": false,
                       "cancellation": "process_signal" } }
 ], "revision": { "commit": "131c0c0a3be70175e4bedaf4ef6074d0527f9cb9", "short": "131c0c0",
@@ -65,8 +66,11 @@ next run is restarted, since an old relay cannot report counts).
 ```
 
 `revision` is the same object as in `GET /healthz`. `timeoutMs` is the effective timeout for that agent. `cancellation` is `process_signal`
-for command/stdio adapters and `request_only` for HTTP. `role` and `roleDescription` appear only
-when the agent names a role in the registry; the instructions themselves are never listed. `model`
+for command/stdio adapters and `request_only` for HTTP. `communication` is always present and is
+`push`, `poll`, or `none` (`poll` is the registry default); a `none` participant may not take
+`implementation` or `prototype` team work and is refused with `409 communication_none`. `roles`
+appears when the agent declares a non-empty role list, and `role`/`roleDescription` name the first
+(default) role; the instructions themselves are never listed. `model`
 and `tags` appear only when the registry declares them: `model` is the model that worker runs and
 `tags` are its labels, so a caller selects by data rather than by matching `name` prose. `model` must
 be a non-blank string and `tags` must be an array of non-blank strings; the model and every tag are
@@ -92,9 +96,13 @@ declares options. `readOnly` is `supported` or `unsupported` for every agent: `s
 the agent has a `readOnly` profile that works on this host, and `readOnlySandboxed` (present only
 then) says whether the relay also runs it under a sandbox that blocks writes under the task's
 `cwd`, the agent's `allowedRoots` and the git metadata of the `cwd` (a worktree's too), renaming or
-deleting any directory above those trees, reading the relay token, and connecting to the relay port.
-The sandbox does not block reads, other network access, or writes made for the agent by other
-local services; see the README section "What the sandbox blocks, and what it does not".
+deleting any directory above those trees, reading the relay token, and — for an ordinary task —
+connecting to the relay port. A team task with a communicable participant capability may reach only
+its own filtered team view, team messages, inbox, and acknowledgment on that port; if the relay
+process carries an owner token in `AGENT_RELAY_TOKEN`/`A2A_RELAY_TOKEN`, that dispatch is refused
+with `409 team_owner_token_exposed` instead. The sandbox does not block reads, other network access, or
+writes made for the agent by other local services; see the README section "What the sandbox blocks,
+and what it does not".
 
 ### `POST /v1/tasks`
 
@@ -416,6 +424,8 @@ A task can also end `failed` after it was accepted, with a code at the start of 
 | `read_only_unsupported`, `cwd_required`, `invalid_input`, `unknown_option`, `invalid_option_value` | A registry reload while the task was queued changed its agent, and the current entry no longer allows what the task asked for. The same codes as at submission; nothing ran. |
 | `worker_start_failed` | The accepted local task could not start because of a path or executable error. Inspect its effective cwd, command and PATH. A configured workflow can retry this failed attempt; unrelated startup errors keep their original text. |
 | `role_removed`, `role_input_too_large` | A role worker's task was queued and the reloaded entry either lost its `role` or carries instructions that no longer fit the command line. Nothing ran, and the record keeps the role it was accepted under. |
+| `team_communication_changed` | A registry reload while a team task was queued changed its worker to or from `communication: none`. No worker started and any unused participant credential was discarded. Changes between `poll` and `push` keep the admitted channel. Inspect the updated registry and use a new request ID to dispatch again if appropriate. |
+| `team_owner_token_exposed` | A queued communicable read-only team task would use the relay's sandbox while the owner token is present in the relay process environment. No worker started and any unused participant credential was discarded. Start the relay from its token file without the owner-token environment variables and submit a new request ID. The same policy can refuse initial admission with HTTP 409. |
 | `read_only_git_unknown` | A sandboxed `readOnly` task's `cwd` is in a git repository (a `.git` file or directory, or a directory with `HEAD`, `objects` and `refs` as a bare repository has, exists at or above it) but `git rev-parse` could not say where its git metadata is: git missing or not runnable, slower than 5 s or than the task's remaining time, non-zero exit (including a repository whose owner git does not trust: the relay ignores the global git config, so `safe.directory` there does not help), or unusable output. The relay runs its trusted git (`/usr/bin/git` or `/bin/git` on macOS and Linux, machine-wide `%ProgramFiles%\Git\cmd\git.exe` on Windows — a per-user or `PATH`-found git is refused, since a task could plant it — or the owner's `AGENT_RELAY_GIT`) by absolute path in a minimal environment. It fails closed and does not run the task with less protection. This is a failed task and not a `400`, because the lookup runs when the sandbox is built, at dispatch. A `cwd` with no such sign above it needs no git and runs. |
 
 A task whose time runs out while the relay is still locating git metadata ends `timed_out` and its adapter never starts.

@@ -112,15 +112,24 @@ class TeamMcpTests(unittest.TestCase):
         state_dir = tempfile.TemporaryDirectory(prefix="team-mcp-state-")
         self.addCleanup(state_dir.cleanup)
         try:
-            relay = Relay({"id": "fake", "command": sys.executable,
-                           "args": ["-c", "print('unused')"]},
-                          env={"AGENT_RELAY_STATE_DIR": state_dir.name})
+            relay = Relay([
+                {"id": "fake", "command": sys.executable,
+                 "args": ["-c", "print('unused')"], "communication": "push"},
+                {"id": "silent", "command": sys.executable,
+                 "args": ["-c", "print('unused')"], "communication": "none"},
+                {"id": "default", "command": sys.executable, "args": ["-c", "print('unused')"]},
+            ], env={"AGENT_RELAY_STATE_DIR": state_dir.name})
         except PermissionError as error:
             state_dir.cleanup()
             self.skipTest(f"sandbox does not permit local HTTP sockets: {error}")
         self.addCleanup(relay.close)
         handle = mcp_server.create_http_handler(relay.base, timeout=3)
         with patch.dict(os.environ, {"AGENT_RELAY_TOKEN": "relay-test-token"}):
+            listing = handle({"method": "tools/call", "params": {"name": "list_agents", "arguments": {}}})
+            by_id = {entry["id"]: entry for entry in listing["structuredContent"]["agents"]}
+            self.assertEqual(by_id["fake"]["communication"], "push")
+            self.assertEqual(by_id["silent"]["communication"], "none")
+            self.assertEqual(by_id["default"]["communication"], "poll")
             created = handle({"method": "tools/call", "params": {"name": "create_team", "arguments": {
                 "objective": "Run a durable discussion",
                 "participants": [{"id": "worker-one", "agentId": "fake", "role": "implementer"}],
@@ -158,8 +167,8 @@ class TeamMcpTests(unittest.TestCase):
         self.assertEqual(status, 201)
         with patch.dict(os.environ, {"AGENT_RELAY_TEAM_TOKEN": credential["token"],
                                      "AGENT_RELAY_TOKEN": "relay-test-token"}):
-            worker_inbox = handle({"method": "tools/call", "params": {"name": "wait_team_messages", "arguments": {
-                "teamId": team_id, "maxWaitMs": 100,
+            worker_inbox = handle({"method": "tools/call", "params": {"name": "get_team_inbox", "arguments": {
+                "teamId": team_id, "unreadOnly": True,
             }}})
             assignment_event = next(event for event in worker_inbox["structuredContent"]["events"] if event["kind"] == "assignment")
             worker_ack = handle({"method": "tools/call", "params": {"name": "ack_team_delivery", "arguments": {
@@ -184,8 +193,8 @@ class TeamMcpTests(unittest.TestCase):
         self.assertEqual(saved["artifacts"][0]["title"], "API draft")
         self.assertFalse(saved["questions"])
         with patch.dict(os.environ, {"AGENT_RELAY_TOKEN": "relay-test-token"}):
-            owner_inbox = handle({"method": "tools/call", "params": {"name": "wait_team_messages", "arguments": {
-                "teamId": team_id, "maxWaitMs": 100,
+            owner_inbox = handle({"method": "tools/call", "params": {"name": "get_team_inbox", "arguments": {
+                "teamId": team_id, "unreadOnly": True,
             }}})
             question_message = next(event for event in owner_inbox["structuredContent"]["events"] if event["body"] == "I found evidence")
             lead_ack = handle({"method": "tools/call", "params": {"name": "ack_team_delivery", "arguments": {
@@ -205,7 +214,6 @@ class TeamMcpTests(unittest.TestCase):
             operations = [
                 ("dispatch_team_assignment", {"teamId": "team-1", "assignmentId": "a1", "requestId": "r1"}),
                 ("get_team_inbox", {"teamId": "team-1", "unreadOnly": True}),
-                ("wait_team_messages", {"teamId": "team-1"}),
                 ("ack_team_delivery", {"teamId": "team-1", "eventId": "e1"}),
                 ("get_team_attempts", {"teamId": "team-1"}),
                 ("set_team_summary", {"teamId": "team-1", "summary": "On track"}),
@@ -223,7 +231,6 @@ class TeamMcpTests(unittest.TestCase):
         self.assertEqual([(method, path) for method, path, _token, _body in self.calls], [
             ("POST", "/v1/teams/team-1/dispatch"),
             ("GET", "/v1/teams/team-1/inbox?unreadOnly=true"),
-            ("GET", "/v1/teams/team-1/inbox?unreadOnly=true"),
             ("POST", "/v1/teams/team-1/ack"),
             ("GET", "/v1/teams/team-1/attempts"),
             ("POST", "/v1/teams/team-1/summary"),
@@ -236,16 +243,14 @@ class TeamMcpTests(unittest.TestCase):
             ("POST", "/v1/teams/team-1/history"),
         ])
         self.assertEqual(self.calls[0][3], {"assignmentId": "a1", "requestId": "r1"})
-        self.assertEqual(self.calls[9][3], {"answer": "Target A"})
+        self.assertEqual(self.calls[8][3], {"answer": "Target A"})
 
-    def test_wait_team_messages_bounds_empty_inbox_polling(self):
-        result = self.call("wait_team_messages", {"teamId": "team-1", "maxWaitMs": 20})
-        self.assertTrue(result["structuredContent"]["waitExpired"])
-        self.assertGreaterEqual(result["structuredContent"]["waitedMs"], 10)
-        self.assertLessEqual(result["structuredContent"]["waitedMs"], 1000)
-        self.assertGreaterEqual(len(self.calls), 1)
-        with self.assertRaises(mcp_server.RpcError):
-            self.call("wait_team_messages", {"teamId": "team-1", "maxWaitMs": 30001})
+    def test_blocking_wait_tool_is_gone_and_inbox_read_returns_immediately(self):
+        tools = {tool["name"] for tool in mcp_server.TOOLS}
+        self.assertNotIn("wait_team_messages", tools)
+        result = self.call("get_team_inbox", {"teamId": "team-1", "unreadOnly": True})
+        self.assertEqual(result["structuredContent"], {"events": []})
+        self.assertEqual(self.calls[-1][1], "/v1/teams/team-1/inbox?unreadOnly=true")
 
     def test_team_write_tools_declare_non_destructive_annotations(self):
         tools = {tool["name"]: tool for tool in mcp_server.TOOLS}

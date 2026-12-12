@@ -150,9 +150,10 @@ Per-agent fields:
 | `delegateTo` | Agent IDs this agent's tasks may delegate to; `[]` forbids delegation. See [Recursive delegation](#recursive-delegation). |
 | `options` | Named per-task options, each value mapped to fixed args. `command` and `stdio` agents only. See [Per-task options](#per-task-options). |
 | `readOnly` | What a read-only task means for this agent: extra `args` and, on macOS, an optional `sandbox`. `command` and `stdio` agents only. See [Read-only tasks](#read-only-tasks). |
-| `role` | A role id from the registry's top-level `roles` block. Its instructions go to every task this agent runs, so the same harness can be registered under multiple roles while `args` choose each worker's model and effort. See [Worker roles](#worker-roles). |
+| `roles` | Role ids from the registry's top-level `roles` block, in order; the first is the default for a direct task. `GET /v1/agents` returns the full list as `roles`, plus `role`/`roleDescription` for the first. Team participants resolve their run role from this map, and an agent's list bounds the roles it may play. The older `role` string is accepted as a one-role alias; do not set both. An empty list, a duplicate, an unknown id, or a non-list value rejects the registry at load with `Invalid roles` naming the agent. See [Worker roles](#worker-roles). |
+| `communication` | How this participant declares team messaging capability: `push`, `poll` (the default for `command` and `stdio`), or `none`. HTTP adapters only support `none` because they receive no worker MCP credential. Relay currently uses durable inbox reads and process wakes for both communicable declarations, not live native-session push. The value is returned by `GET /v1/agents` and MCP `list_agents`, and recorded on every team attempt. A `none` participant is not issued a team token or MCP config, may not take `implementation` or `prototype` assignments (team dispatch refuses it with `409 communication_none` before a task is created), and may run `research` or `review` only as a recorded downgrade (`communication: none`, `degraded: true`); its prompt says it cannot receive team messages. An unknown or non-string value rejects the registry at load with `Invalid communication` naming the agent. The shipped example keeps general workers on `poll` and includes `pi-deaf` with `none` to show the value. |
 
-Codex notes: `codex exec` refuses to run outside a git repository unless `--skip-git-repo-check` is given, and it uses a read-only sandbox unless `-s workspace-write` is added. Both flags are in the example above (checked against codex-cli 0.162.1). Other example flags are entry points; verify them against your installed CLI versions.
+Codex notes: `codex exec` refuses to run outside a git repository unless `--skip-git-repo-check` is given, and it uses a read-only sandbox unless `-s workspace-write` is added. Both flags are in the example above (checked against codex-cli 0.172.0). Other example flags are entry points; verify them against your installed CLI versions.
 
 The relay only starts new tasks; continuing an existing agent session needs a native adapter for that agent. Freebuff's current installed CLI does not advertise a noninteractive output mode, so it is not registered as an automatic command adapter.
 
@@ -248,7 +249,7 @@ A task passes `"options": {"effort": "high"}` (the MCP `delegate` tool and `POST
 
 ### Worker roles
 
-A worker is a harness plus the arguments that choose its model and effort. A **role** adds the job that worker is for and carries the instructions for it, so the same harness can be registered twice — once as a reviewer, once as an implementer — with arguments choosing each worker's model and effort, while the caller sends only the task. Roles are declared at the top level of the registry and each agent names one:
+A worker is a harness plus the arguments that choose its model and effort. A **role** adds the job that worker is for and carries the instructions for it, so the same harness can be registered twice — once as a reviewer, once as an implementer — with arguments choosing each worker's model and effort, while the caller sends only the task. Roles are declared at the top level of the registry, and each agent names the roles it can play; the first is its default for a direct task:
 
 ```json
 {
@@ -260,21 +261,78 @@ A worker is a harness plus the arguments that choose its model and effort. A **r
                      "prompt": "You implement the change and prove it with a real check." }
   },
   "agents": [
-    { "id": "pi-reviewer", "command": "pi", "args": ["--print"], "cwd": "/path/to/project", "role": "reviewer" },
-    { "id": "pi-implementer", "command": "pi", "args": ["--print", "--model", "glm-5.3-flash"], "cwd": "/path/to/project", "role": "implementer" }
+    { "id": "pi-reviewer", "command": "pi", "args": ["--print"], "cwd": "/path/to/project", "roles": ["reviewer"] },
+    { "id": "pi-implementer", "command": "pi", "args": ["--print", "--model", "glm-5.3-flash"], "cwd": "/path/to/project", "roles": ["reviewer", "implementer"] }
   ]
 }
 ```
 
-- `description` is required. `GET /v1/agents` shows it as `roleDescription`, next to `role`, so an orchestrating agent chooses a worker by the job it does instead of remembering which id means "reviewer".
+- `roles` is a non-empty list of role ids. The first is the default for a direct task. `role` remains a one-role alias for an existing registry, but setting both is an error. Every id must exist in the top-level map; duplicates, unknown ids, and non-list values are registry errors.
+- `description` is required. `GET /v1/agents` shows `roles`, plus `role` and `roleDescription` for the first role, so an orchestrating agent chooses a worker by the job it does instead of remembering which id means "reviewer".
 - `prompt` (inline text) or `promptFile` (a path) supplies the instructions: set exactly one. A relative `promptFile` resolves against the directory of the registry file that names it, never the relay's working directory, so `"promptFile": "reviewer.md"` is the file beside your `agents.json`; a nested path needs that directory beside it, and an absolute path needs nothing. The relay reads the instructions once per load, so a reload is the only way they change.
 - `inputHeader` (optional) is a line the relay puts between the instructions and the caller's input. It only applies to `prepend` delivery, so it is a registry error with `adapter`.
-- `delivery` is `prepend` (the default) or `adapter`. `prepend` puts the instructions in front of the task text in the one place the agent receives it: the last `command` argument, or `task.input` in a `stdio`/`http` request. `adapter` sends them as their own `role` field in the `relay.adapter/v1` request (see [the adapter contract](#register-an-agent)), so a wrapper can use the harness's real system prompt; it needs an adapter that reads a document, so it is a registry error on a `command` agent.
-- The role changes instructions, not model choice: the worker's `args` still decide the model and effort. It is a property of the worker, not of the task, so `POST /v1/tasks` gains no field and a caller cannot reshape another owner's worker.
+- `delivery` is `prepend` (the default) or `adapter`. `prepend` puts the instructions in front of the task text in the one place the agent receives it: the last `command` argument, or `task.input` in a `stdio`/`http` request. `adapter` sends them as their own `role` field in the `relay.adapter/v1` request (see [the adapter contract](#register-an-agent)), so a wrapper can use the harness's real system prompt; it needs an adapter that reads a document, so it is a registry error on a `command` agent. A team dispatch honors the same rule: `prepend` instructions are composed into the participant prompt, and `adapter` instructions travel only in the adapter `role` field. A registry role with `adapter` delivery assigned to a command agent is refused for a team.
+- The role changes instructions, not model choice: the worker's `args` still decide the model and effort. A direct task uses the agent's first role; `POST /v1/tasks` gains no task-level role selector, so a caller cannot reshape another owner's worker.
+- A team participant's run role is resolved from the top-level map. If the agent declares `roles`, the participant role must be one of them or team creation and dispatch refuse with `role_not_supported` before a task. An agent that declares no roles keeps the documented compatibility path: when the registry defines roles, a registry role is allowed, an explicitly named role it does not define is refused with `unknown_role`, and an omitted role defaults to `worker`. If the registry defines `worker`, its instructions apply; otherwise the role is recorded as `roleUnresolved` with no instructions rather than crashing an existing team.
 - The task record carries `role` and `rolePromptSha256` (the first 12 hex characters of the instructions that run the task), never the prompt text, and `inputChars` still counts only the caller's input. Both are refreshed at dispatch, so after a reload they describe the entry that actually ran the task, not the one that accepted it.
 - A queued task runs with the instructions of the entry that dispatches it, as with `options`: a reload replaces the instructions of a waiting task too. A reload that removed the role, or made the instructions too long for the command line, fails the waiting task instead: it ends `failed` with an `error` that starts `role_removed:` or `role_input_too_large:` and never runs with other instructions or none.
 - A `command` agent takes its input as its last argument, so the instructions and the input share the `AGENT_RELAY_MAX_COMMAND_INPUT_BYTES` budget (64 KiB). A task that would not fit is refused at submission with `413 role_input_too_large` and no task is created. `stdio` and `http` agents read a document and have no such limit.
 - Role problems are registry errors, so the relay refuses to start or rejects the reload and keeps the running registry: a missing or empty description, both `prompt` and `promptFile` or neither, a file that cannot be read or is not UTF-8, empty instructions, instructions over `AGENT_RELAY_MAX_ROLE_PROMPT_BYTES` (default 32768, also in `GET /healthz` `limits`), an unknown field, `inputHeader` with `adapter` delivery, a `delivery` that is neither value, `adapter` delivery on a `command` agent, and an agent naming a role the registry does not define.
+
+### Team communication
+
+A team run assigns a registry role to each participant. Roster views report the participant's role, the roles its agent declares, and its declared `communication` capability (`push`, `poll`, or `none`). A `none` participant is never given implementation or prototype work silently, and the attempt records the downgrade when it does research or review. A queued attempt retains its admitted channel: a registry reload between `poll` and `push` is compatible, while changing to or from `none` fails before launch. See [the team board runbook](docs/team-board.md#discussions-inbox-and-authority) for failure codes and recovery.
+
+Team messages are read with MCP `get_team_inbox` or `GET /v1/teams/{teamId}/inbox?unreadOnly=true`. Both return immediately and never wait. There is no blocking wait tool: a participant reads at its turn boundaries, and a reply waits for that next turn or for an idle wake. An empty read is not evidence of silence. Delivery is relay-to-participant; acknowledging a message never starts work, and the board shows recorded state without reply or approval controls. See [team-board.md](docs/team-board.md) for the run and board rules.
+
+#### Worker MCP registration
+
+For every spawned team task with a communicable participant, the relay writes a private client config under its state directory (mode `0600`, one file per task) and injects its path as `AGENT_RELAY_MCP_CONFIG`. The file contains the participant credential, never the owner token:
+
+```json
+{
+  "mcpServers": {
+    "agent-relay": {
+      "command": "/usr/bin/python3",
+      "args": ["/path/to/agent-relay/src/mcp_server.py"],
+      "env": {
+        "AGENT_RELAY_URL": "http://127.0.0.1:43124",
+        "AGENT_RELAY_TEAM_TOKEN": "<participant token>",
+        "AGENT_RELAY_TEAM_ID": "<team run id>",
+        "AGENT_RELAY_TEAM_PARTICIPANT_ID": "<participant id>"
+      }
+    }
+  }
+}
+```
+
+The relay removes the file when the task reaches a terminal state and the worker has exited, and also on eviction. A crash can leave it under the private state directory; it is credential material with `0600` permissions and must be treated as such. A `communication: none` participant gets no team token and no config, because it may not receive team messages; supported read-only research or review runs without a relay or MCP channel.
+
+**Trust boundary:** Use only trusted local workers. File mode `0600` protects against other OS users, not sibling processes under the same UID. The read-only sandbox protects repository writes and the owner token file; it does not establish isolation of every participant credential. Do not combine mutually untrusted workers or grant cloud-triggered jobs access to this local team channel until worker isolation is implemented and verified.
+
+Harness launch or registration, verified against the installed CLIs:
+
+- **Claude Code** (`2.1.336`): `claude --mcp-config "$AGENT_RELAY_MCP_CONFIG"` loads the JSON file. Add `--strict-mcp-config` if the session must use only this server.
+- **Codex** (`codex-cli 0.172.0`): there is no verified flag that loads this JSON file. Register the same server manually with `codex mcp add`, using the values in the file:
+  ```bash
+  codex mcp add agent-relay \
+    --env AGENT_RELAY_URL="$AGENT_RELAY_URL" \
+    --env AGENT_RELAY_TEAM_TOKEN="$AGENT_RELAY_TEAM_TOKEN" \
+    --env AGENT_RELAY_TEAM_ID="$AGENT_RELAY_TEAM_ID" \
+    --env AGENT_RELAY_TEAM_PARTICIPANT_ID="$AGENT_RELAY_TEAM_PARTICIPANT_ID" \
+    -- python3 /path/to/agent-relay/src/mcp_server.py
+  ```
+- **pi** (`1.5.0`): there is no verified flag that loads this JSON file. Register the server manually with `pi mcp add`, using the same values:
+  ```bash
+  pi mcp add agent-relay \
+    --env AGENT_RELAY_URL="$AGENT_RELAY_URL" \
+    --env AGENT_RELAY_TEAM_TOKEN="$AGENT_RELAY_TEAM_TOKEN" \
+    --env AGENT_RELAY_TEAM_ID="$AGENT_RELAY_TEAM_ID" \
+    --env AGENT_RELAY_TEAM_PARTICIPANT_ID="$AGENT_RELAY_TEAM_PARTICIPANT_ID" \
+    -- python3 /path/to/agent-relay/src/mcp_server.py
+  ```
+
+A harness that accepts a standard `mcpServers` JSON file can point at `AGENT_RELAY_MCP_CONFIG` directly. The per-task file is not a project config and must not be committed, copied into another task, or shared between participants.
 
 ### Read-only tasks
 
@@ -304,7 +362,7 @@ The sandboxed agent runs as the relay's OS user, so a write block alone would no
 - The git lookup fails closed. The relay first looks for a sign of a repository at or above the real path of the `cwd`: a `.git` file or directory, or a directory that looks like a git directory the way git checks it, with a `HEAD` file and `objects` and `refs` directories (a bare repository has no `.git`). If there is none, the `cwd` is outside any repository: git is not run, and the task runs with the `cwd` protected. If there is one, git must answer. When git is missing or cannot start, takes longer than five seconds or the time the task has left, exits non-zero (for example because it does not trust the repository's owner), or prints something that is not a directory, the task does not run with less protection. A directory that only looks like a git directory, and that git does not accept, is refused the same way. The task ends `failed` at dispatch with an error that starts `read_only_git_unknown:` and names the place where git metadata was expected and git's message. It is a failed task and not a `400`, because the lookup runs when the sandbox is built, after the task was accepted, so it describes the repository at the moment the agent would start. Fix git for that directory, or submit without `readOnly`.
 - Renaming or deleting any directory above a protected tree, the `cwd`, each of the `allowedRoots` and each git directory. Without this rule an agent with the `cwd` `/tmp/review/tree` could rename `/tmp/review` and write through the new path, which no rule on `/tmp/review/tree` matches. Writes beside a protected tree, inside such a directory, stay allowed.
 - Reading, changing or deleting the relay's token file (the `AGENT_RELAY_TOKEN_FILE` path, default `~/.config/agent-relay/token`), and renaming it or any directory above it, so the file cannot be moved to a name the read block does not cover. The token's ancestors follow the same rule as the protected trees above.
-- Connecting to the relay's own TCP port, on `127.0.0.1`, `::1` or any other address, so the agent cannot call the relay API at all. This also means a sandboxed agent cannot use the relay's MCP tools to delegate further.
+- Connecting to the relay's own TCP port, on `127.0.0.1`, `::1` or any other address, so an ordinary read-only task cannot call the relay API. A team task carrying a communicable participant capability is the one exception: it may reach the port to read its own filtered team view, use team messages, read its inbox, and acknowledge, while the read-only token scope keeps assignments, phase, dispatch, close/reopen, questions, summary, artifacts, history, other participants' records, and the legacy task and workflow APIs out of reach. All file and git write denials stay in force, including for that team task.
 - The environment variables `AGENT_RELAY_TOKEN` and `A2A_RELAY_TOKEN`: a sandboxed task never receives them, even when `inheritEnv` or `env` lists them for the agent's ordinary runs.
 
 It does not block these:
@@ -314,7 +372,7 @@ It does not block these:
 - Reads. The agent can read any file its user can read, except the relay token file.
 - Other network access. The agent can reach its model API, the internet and other ports on localhost.
 - Writes anywhere outside the protected directories, including through a symlink in the `cwd` that points outside. That includes planting a file that another program trusts later: an executable in a directory on your `PATH`, `~/.gitconfig`, a shell start-up file. The relay's own git lookup and revision check ignore all of these (see below), but your shell, your editor and other agents do not.
-- Reading the relay's environment. If the relay got its token from `AGENT_RELAY_TOKEN` instead of the token file, a sandboxed agent can still read that process's environment with a `sysctl` call (`kern.procargs2`). It cannot use the token against the relay, because the port is blocked, but keep the token in the file (the default) so it is in no process environment.
+- Reading the relay's environment. If the relay got its token from `AGENT_RELAY_TOKEN` instead of the token file, a sandboxed agent can still read that process's environment with a `sysctl` call (`kern.procargs2`). An ordinary sandboxed task cannot use the token because the relay port is blocked. A read-only team task would have the port open, so the relay refuses to dispatch one with `409 team_owner_token_exposed` while its own environment carries the owner token; start the relay with the variable unset and the token file instead.
 - The git metadata of any repository other than the one around the `cwd`, for example a superproject above a submodule, or a repository the agent reaches with `git -C` or `--git-dir`. List its directory in `allowedRoots` to protect it.
 
 The sandbox is therefore not general confinement. The git metadata of the `cwd` is protected without any setting, a worktree's included, so a read-only review in a worktree cannot change its index, refs or objects, and the directories above every protected tree cannot be moved aside. `sandbox-exec` is deprecated by Apple but ships with macOS, and macOS does not nest sandboxes: an agent that applies its own sandbox (Codex does) fails under `"sandbox": true`, so give such an agent `args` that select its own read-only mode instead. If the relay itself runs inside a sandbox, sandboxed tasks fail the same way.
@@ -565,10 +623,10 @@ name. Like every other warn reason, temperature alone does not stop work.
 
 ## Data access and retention
 
-- **What is stored.** Each task keeps its full `input` (the prompt), `output`, `error`, `cwd`, `sessionId`, and `requestId` in the relay's memory. Nothing about a task is written to disk and the relay does not log task content. The operational log (`relay.log` for MCP autostart and the macOS launchd service; the systemd journal for the installed Linux service) holds one line per event: each line starts with a UTC ISO 8601 timestamp (`2026-10-26T16:33:00+00:00`) and lines about work name the ids they concern — the shutdown line lists the task ids it cancelled, the device-pressure stop lists the workflow run ids it stopped — so a restart or a forced stop can be read back from the log alone. The one exception is a workflow run: it journals the submitted document and every completed step's output and time window to `<state dir>/workflows/<id>.jsonl` (`AGENT_RELAY_STATE_DIR`, default `~/.local/state/agent-relay`), so a resumed run can skip the steps that finished and still report when they ran. That file holds prompts and results, so treat it as task content and remove it when you no longer need to resume the run.
+- **What is stored.** Each task keeps its full `input` (the prompt), `output`, `error`, `cwd`, `sessionId`, and `requestId` in the relay's memory. Task content is not written to disk and the relay does not log it; the one team exception is the per-task MCP config, which holds the participant credential and identity but no prompt or result, lives under the private state directory with `0600`, and is removed when the worker exits. The operational log (`relay.log` for MCP autostart and the macOS launchd service; the systemd journal for the installed Linux service) holds one line per event: each line starts with a UTC ISO 8601 timestamp (`2026-10-26T16:33:00+00:00`) and lines about work name the ids they concern — the shutdown line lists the task ids it cancelled, the device-pressure stop lists the workflow run ids it stopped — so a restart or a forced stop can be read back from the log alone. The one exception is a workflow run: it journals the submitted document and every completed step's output and time window to `<state dir>/workflows/<id>.jsonl` (`AGENT_RELAY_STATE_DIR`, default `~/.local/state/agent-relay`), so a resumed run can skip the steps that finished and still report when they ran. That file holds prompts and results, so treat it as task content and remove it when you no longer need to resume the run.
 - **Who can read it.** Anyone holding the API token, through `GET /v1/tasks` and `GET /v1/tasks/:id`, which returns the `input` only with `?includeInput=true` (see [Local security model](#local-security-model)); a `sessionId` is a filter, not access control. The adapter request carries only its own task, but an agent the relay started runs as your OS user, can read the token file, and so can read every stored task.
 - **When it is removed.** On relay restart; when the store reaches `A2A_RELAY_MAX_TASKS` (the task that finished longest ago is evicted to make room for each new submission); or, when `AGENT_RELAY_TASK_RETENTION_MS` is set, once that period has passed since the task finished. Expiry is checked on every `/v1/` request and in the background at least once a minute (or once per period, if shorter). Removing a task also releases its `requestId`, so a retry after the period starts new work: keep the period longer than your clients' retry window. The defaults (1000 tasks, 1 MiB bodies, 256 KiB output, no retention period) can hold a lot of sensitive text; if prompts or results are sensitive, set a short retention period. An installed service does not inherit your shell environment, so add the variable to its unit (`Environment=AGENT_RELAY_TASK_RETENTION_MS=...`) or plist (`EnvironmentVariables`) and restart it.
-- **Environment filtering is not a sandbox.** `command` and `stdio` adapters receive only basic environment variables plus `inheritEnv`/`env`, but they run as the relay's OS user, with its permissions. An agent can read any file that user can (home directory, SSH keys, other projects). `cwd` and `allowedRoots` choose where an agent starts; they do not confine it. For isolation, use the agent's own sandbox (for example `codex -s workspace-write`), a separate OS user, or a container. A `readOnly` profile with `"sandbox": true` (macOS) blocks writes under the task's `cwd`, the agent's `allowedRoots` and the git metadata of the `cwd` (a worktree's too), reading the relay token and connecting to the relay port. It does not block reads, other network access, a hard link that already exists outside the tree, or writes made for the agent by other local services such as a Docker socket (see [What the sandbox blocks, and what it does not](#what-the-sandbox-blocks-and-what-it-does-not)).
+- **Environment filtering is not a sandbox.** `command` and `stdio` adapters receive only basic environment variables plus `inheritEnv`/`env`, but they run as the relay's OS user, with its permissions. An agent can read any file that user can (home directory, SSH keys, other projects). `cwd` and `allowedRoots` choose where an agent starts; they do not confine it. For isolation, use the agent's own sandbox (for example `codex -s workspace-write`), a separate OS user, or a container. A `readOnly` profile with `"sandbox": true` (macOS) blocks writes under the task's `cwd`, the agent's `allowedRoots` and the git metadata of the `cwd` (a worktree's too), reading the relay token and, for an ordinary task, connecting to the relay port; a team task with a communicable participant capability may reach only the team-message surface on that port. It does not block reads, other network access, a hard link that already exists outside the tree, or writes made for the agent by other local services such as a Docker socket (see [What the sandbox blocks, and what it does not](#what-the-sandbox-blocks-and-what-it-does-not)).
 
 ## Local security model
 

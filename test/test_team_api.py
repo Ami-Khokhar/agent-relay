@@ -17,6 +17,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 import server
 from teams import TeamStore
 
+EXAMPLE_REGISTRY = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "agents.example.json")
+
 
 class TeamAPI(unittest.TestCase):
     def setUp(self):
@@ -24,7 +27,7 @@ class TeamAPI(unittest.TestCase):
         self.old = {name: getattr(server, name) for name in
                     ("TOKEN", "STATE_DIR", "TEAM_STORE", "TEAM_EXECUTOR", "TEAM_WAKER",
                      "TEAM_CREDENTIALS", "TEAM_RECONCILER_STARTED", "TEAM_RECOVERY_DONE",
-                     "AGENTS", "ALLOWED_ORIGINS")}
+                     "AGENTS", "REGISTRY_ROLES", "ALLOWED_ORIGINS")}
         server.TOKEN = "owner-secret"
         server.STATE_DIR = self.tmp.name
         server.TEAM_STORE = TeamStore(os.path.join(self.tmp.name, "teams.sqlite3"))
@@ -34,6 +37,7 @@ class TeamAPI(unittest.TestCase):
         server.TEAM_RECOVERY_DONE = True
         server.TEAM_CREDENTIALS = {}
         server.AGENTS = {"worker-config": {"id": "worker-config", "type": "codex", "model": "m"}}
+        server.REGISTRY_ROLES = {}
         server.ALLOWED_ORIGINS = set()
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
@@ -133,6 +137,59 @@ class TeamAPI(unittest.TestCase):
         self.assertEqual(self.call("GET", "/v1/teams/%s" % first, token=token)[0], 401)
         self.assertEqual(self.call("GET", "/v1/teams", token="owner-secret")[1]["teams"][0]["id"], first)
 
+    def test_a_read_only_credential_reaches_its_own_team_view_and_nothing_else(self):
+        status, created = self.call("POST", "/v1/teams", body={
+            "objective": "Review this change",
+            "participants": [{"id": "reviewer-a", "agentId": "worker-config", "role": "reviewer"},
+                             {"id": "implementer-b", "agentId": "worker-config"}]})
+        self.assertEqual(status, 201, created)
+        run_id = created["team"]["id"]
+        for participant_id, assignment in (("reviewer-a", "review it"),
+                                           ("implementer-b", "edit it")):
+            self.assertEqual(self.call("POST", "/v1/teams/%s/assignments" % run_id, body={
+                "participantId": participant_id, "assignment": assignment})[0], 200)
+        records = {
+            "summary": {"summary": "lead-summary-sentinel"},
+            "questions": {"question": "user-question-sentinel"},
+            "artifacts": {"kind": "report", "title": "lead artifact", "uri": "private-uri-sentinel"},
+            "messages": {"recipientId": "implementer-b", "body": "peer-assignment-note-sentinel"},
+        }
+        for route, body in records.items():
+            status, result = self.call("POST", f"/v1/teams/{run_id}/{route}", body=body)
+            self.assertEqual(status, 200, result)
+        status, posted = self.call("POST", f"/v1/teams/{run_id}/messages", body={
+            "recipientId": "reviewer-a", "body": "reviewer-addressed-note-sentinel"})
+        self.assertEqual(status, 200, posted)
+        server._remember_team_token("read-only-token", run_id, "reviewer-a", scope="read_only")
+        status, view = self.call("GET", "/v1/teams/%s" % run_id, token="read-only-token")
+        self.assertEqual(status, 200, view)
+        self.assertEqual(set(view["team"]["inbox"]), {"reviewer-a"})
+        self.assertNotIn("provenance", view["team"])
+        # Another worker's assignment text stays out of the participant's view, and so
+        # does the lead's assignment event, which repeats that text.
+        self.assertEqual([assignment["participant_id"] for assignment in view["team"]["assignments"]],
+                         ["reviewer-a"])
+        own_assignment = view["team"]["assignments"][0]["id"]
+        code, response = self.call("POST", f"/v1/teams/{run_id}/messages", token="read-only-token",
+                                   body={"recipientId": "lead", "body": "reviewer response",
+                                         "assignmentId": own_assignment})
+        self.assertEqual(code, 200, response)
+        for scoped in (view["team"], response["team"]):
+            self.assertFalse({"summary", "questions", "artifacts", "provenance"} & scoped.keys())
+            rendered = json.dumps(scoped)
+            for private in ("edit it", "lead-summary-sentinel", "user-question-sentinel",
+                            "private-uri-sentinel", "peer-assignment-note-sentinel"):
+                self.assertNotIn(private, rendered)
+                self.assertIn(private, json.dumps(posted["team"]))
+            self.assertIn("reviewer-addressed-note-sentinel", rendered)
+
+        self.assertEqual(self.call("GET", "/v1/teams/%s/summary" % run_id,
+                                   token="read-only-token")[1]["error"], "read_only_scope")
+        self.assertEqual(self.call("POST", "/v1/teams/%s/assignments" % run_id,
+                                   token="read-only-token",
+                                   body={"participantId": "reviewer-a",
+                                         "assignment": "edit"})[0], 403)
+
     def test_minting_replaces_the_participants_previous_credential(self):
         run_id = self.create_team()
         first = self.credential(run_id)
@@ -198,6 +255,114 @@ class TeamAPI(unittest.TestCase):
                                                "request-1", provenance)
         self.assertEqual(err.exception.code, "run_closed")
         provision.assert_not_called()
+
+    def test_read_only_team_dispatch_refuses_when_owner_token_is_in_environment(self):
+        server.AGENTS["worker-config"].update({
+            "type": "stdio", "command": sys.executable,
+            "args": ["-c", "import sys; sys.stdin.read()"],
+            "readOnly": {"sandbox": True}})
+        _, created = self.call("POST", "/v1/teams", body={
+            "objective": "review", "participants": [{"id": "worker", "agentId": "worker-config"}]})
+        run_id = created["team"]["id"]
+        _, assigned = self.call("POST", f"/v1/teams/{run_id}/assignments", body={
+            "participantId": "worker", "assignment": "research", "purpose": "research"})
+        assignment_id = assigned["team"]["assignments"][0]["id"]
+        with mock.patch.dict(os.environ, {"AGENT_RELAY_TOKEN": "owner-secret"}), \
+                mock.patch.object(server, "_sandbox_available", return_value=True):
+            status, refused = self.call("POST", f"/v1/teams/{run_id}/dispatch", body={
+                "assignmentId": assignment_id, "requestId": "exposed-owner"})
+        self.assertEqual((status, refused["error"]), (409, "team_owner_token_exposed"))
+        self.assertIn("token file", refused["message"])
+        self.assertEqual(server.TEAM_STORE.list_attempts(run_id), [])
+
+    def test_shipped_roleless_worker_gets_an_unresolved_default_but_explicit_unknown_is_refused(self):
+        agents, roles = server.load_registry(EXAMPLE_REGISTRY, with_roles=True)
+        server.AGENTS, server.REGISTRY_ROLES = agents, roles
+        status, created = self.call("POST", "/v1/teams", body={
+            "objective": "onboard", "participants": [{"id": "claude", "agentId": "claude"}]})
+        self.assertEqual(status, 201, created)
+        run_id = created["team"]["id"]
+        _, view = self.call("GET", f"/v1/teams/{run_id}")
+        participant = next(p for p in view["team"]["participants"] if p["id"] == "claude")
+        self.assertTrue(participant["roleUnresolved"])
+        status, refused = self.call("POST", "/v1/teams", body={
+            "objective": "onboard",
+            "participants": [{"id": "claude", "agentId": "claude", "role": "worker"}]})
+        self.assertEqual((status, refused["error"]), (400, "unknown_role"))
+
+    def test_team_creation_honours_declared_roles_and_reports_capability(self):
+        server.AGENTS["worker-config"].update({
+            "communication": "push", "roles": ["reviewer"],
+            "_roles": [{"id": "reviewer", "description": "Reviews.",
+                        "instructions": "Review the change.", "delivery": "prepend",
+                        "inputHeader": None}],
+            "_role": {"id": "reviewer", "description": "Reviews.",
+                      "instructions": "Review the change.", "delivery": "prepend",
+                      "inputHeader": None},
+        })
+        server.REGISTRY_ROLES = {"reviewer": server.AGENTS["worker-config"]["_role"]}
+        status, created = self.call("POST", "/v1/teams", body={
+            "objective": "Review", "participants": [{"id": "r", "agentId": "worker-config",
+                                                     "role": "reviewer"}]})
+        self.assertEqual(status, 201, created)
+        run_id = created["team"]["id"]
+        status, unsupported = self.call("POST", "/v1/teams", body={
+            "objective": "Review", "participants": [{"id": "w", "agentId": "worker-config",
+                                                     "role": "implementer"}]})
+        self.assertEqual((status, unsupported["error"]), (400, "role_not_supported"))
+        _, view = self.call("GET", f"/v1/teams/{run_id}")
+        participant = next(p for p in view["team"]["participants"] if p["id"] == "r")
+        self.assertEqual(participant["communication"], "push")
+        self.assertEqual(participant["roles"], ["reviewer"])
+        self.assertFalse(participant["roleUnresolved"])
+
+    def test_team_creation_refuses_an_unknown_role_when_the_registry_defines_roles(self):
+        role = {"id": "reviewer", "description": "Reviews.",
+                "instructions": "Review the change.", "delivery": "prepend", "inputHeader": None}
+        server.REGISTRY_ROLES = {"reviewer": role}
+        status, refused = self.call("POST", "/v1/teams", body={
+            "objective": "Review", "participants": [{"id": "r", "agentId": "worker-config",
+                                                     "role": "worker"}]})
+        self.assertEqual((status, refused["error"]), (400, "unknown_role"))
+
+    def test_legacy_participant_role_without_registry_instructions_is_marked_unresolved(self):
+        _, created = self.call("POST", "/v1/teams", body={
+            "objective": "Legacy", "participants": [{"id": "w", "agentId": "worker-config",
+                                                     "role": "worker"}]})
+        run_id = created["team"]["id"]
+        _, view = self.call("GET", f"/v1/teams/{run_id}")
+        participant = next(p for p in view["team"]["participants"] if p["id"] == "w")
+        self.assertTrue(participant["roleUnresolved"])
+        self.assertEqual(participant["roles"], [])
+        self.assertEqual(participant["communication"], "poll")
+
+    def test_dispatch_to_none_participant_is_refused_before_provisioning(self):
+        server.AGENTS["worker-config"]["communication"] = "none"
+        _, created = self.call("POST", "/v1/teams", body={
+            "objective": "edit", "participants": [{"id": "worker", "agentId": "worker-config"}]})
+        run_id = created["team"]["id"]
+        _, assigned = self.call("POST", f"/v1/teams/{run_id}/assignments", body={
+            "participantId": "worker", "assignment": "implement"})
+        assignment_id = assigned["team"]["assignments"][0]["id"]
+        with mock.patch.object(server, "provision_edit_worktree") as provision:
+            status, refused = self.call("POST", f"/v1/teams/{run_id}/dispatch", body={
+                "assignmentId": assignment_id, "requestId": "request-none",
+                "sourceRepo": os.path.abspath(self.tmp.name), "baseCommit": "a" * 40})
+        self.assertEqual((status, refused["error"]), (409, "communication_none"))
+        self.assertIn("worker-config", refused["message"])
+        provision.assert_not_called()
+        self.assertEqual(server.TEAM_STORE.list_attempts(run_id), [])
+
+    def test_board_assets_show_roster_capability_and_read_only_peer_sections(self):
+        status, script = self.call("GET", "/board/board.js")
+        self.assertEqual(status, 200)
+        text = script.decode() if isinstance(script, bytes) else script
+        self.assertIn("communication", text)
+        self.assertIn("roles", text)
+        self.assertIn("Peer questions and requests", text)
+        self.assertIn("Blocked handoffs", text)
+        self.assertNotIn("post_team_message", text)
+        self.assertNotIn("assign_team_work", text)
 
     def test_board_static_allowlist_is_same_origin_read_only_and_not_cached(self):
         status, page = self.call("GET", "/board/")

@@ -144,11 +144,16 @@ Per-agent optional fields:
   `cwd` (a worktree's too), read the relay token, or connect to the relay port. Must set `args`, `sandbox`, or both. `command` and `stdio` agents
   only. A `command` profile may add `"inputSeparator": "--"`, which the relay puts before the
   input so the input cannot be read as an option. See "Read-only tasks" below.
-- `role` — a role id from the registry's top-level `roles` block, for example
-  `"role": "reviewer"`. The role's instructions go to every task this agent runs, so the same
-  harness can be registered under two roles, with `args` choosing each worker's model and
-  effort. `list_agents` shows `role` and `roleDescription`, so pick a worker by role. See
-  "Worker roles" below.
+- `communication` — how a team participant receives messages: `push`, `poll` (the default), or
+  `none`. A `none` participant may not take `implementation` or `prototype` assignments; dispatch
+  refuses with `409 communication_none`. `research` and `review` may run only as a recorded
+  downgrade (`communication: none`, `degraded: true`) and receive no team token or MCP config.
+  `list_agents` shows the value.
+- `roles` — ordered role ids from the registry's top-level `roles` block, for example
+  `"roles": ["reviewer", "implementer"]`. The first is the default for a direct task; the
+  instructions go to every task this agent runs. The older `"role": "reviewer"` is a one-role
+  alias; do not set both. `list_agents` shows `roles`, plus `role`/`roleDescription` for the
+  first, so pick a worker by role. See "Worker roles" below.
 - `capabilities` may only declare what is true; the relay rejects `nativeSessions: true`,
   `streaming: true`, and `newTasks: false` in this version.
 
@@ -342,7 +347,8 @@ the agent an `http` adapter, or removed the `inputSeparator` that made the input
 **Worker roles.** A worker's role carries the instructions for its job. The registry declares
 `roles` at the top level (`description`, and `prompt` or a `promptFile` resolved against the
 registry's own directory; optional `inputHeader`; `delivery` is `prepend` or `adapter`) and an agent
-names one with `"role": "reviewer"`. `list_agents` shows `role` and `roleDescription`, so pick a
+names an ordered list with `"roles": ["reviewer", "implementer"]`; the first is the direct-task
+default. `list_agents` shows `roles`, plus `role` and `roleDescription` for the first, so pick a
 worker by the job it does. The instructions go to every task it runs, so `delegate` sends only the
 task and nothing about the role is a task field. The record carries `role` and `rolePromptSha256`,
 never the prompt, and a queued task follows a reload: it fails with `role_input_too_large` or
@@ -355,9 +361,15 @@ and objects, or a bare repository's own directory), so a review cannot stage, co
 branch (`git log`, `diff` and `show` still work); renaming or deleting any directory above those trees (the ancestor rule: otherwise
 `/tmp/review` could be moved away and written through its new path; writes beside a protected tree
 stay allowed); reading the relay token file, or renaming it or a directory above it;
-connecting to the relay's TCP port, so the agent cannot call the relay; and the
-`AGENT_RELAY_TOKEN` / `A2A_RELAY_TOKEN` variables, which a sandboxed task never receives. A
-sandboxed agent therefore cannot delegate through the relay.
+connecting to the relay's TCP port, so the agent cannot call the relay — a team task carrying a
+communicable participant capability may reach only the team-message surface on that port, and
+every file/git write deny still applies. If the relay's own environment carries
+`AGENT_RELAY_TOKEN`/`A2A_RELAY_TOKEN`, a sandboxed read-only team task is refused with
+`409 team_owner_token_exposed` instead of opening the port beside a readable owner token. The
+`AGENT_RELAY_TOKEN` / `A2A_RELAY_TOKEN` variables are never passed to a sandboxed task. A
+sandboxed task therefore cannot delegate through the relay. A read-only team task reaches only its
+own team view, team messages, its inbox, and acknowledgment, so it also cannot delegate or assign
+work.
 
 The git lookup fails closed: if a `.git` file or directory (or a directory with `HEAD`, `objects`
 and `refs`, as a bare repository has) exists at or above the `cwd` and git cannot say where the
@@ -633,6 +645,10 @@ relay rejects malformed envelopes, non-string `output`/`error`, and failures wit
 | `400 unknown_field` | A request field is misspelled or unsupported; the message names it. |
 | `400 read_only_unsupported` / `cwd_required` / `invalid_read_only` | `readOnly: true` was sent to an agent without a readOnly profile (or whose sandbox needs macOS), to a sandboxed agent with no `cwd`, or `readOnly` is not a boolean; pick an agent that `list_agents` shows as `readOnly: supported`. |
 | `400 invalid_input` | A `readOnly` task's input starts with `-` and the `command` agent's profile has `args` but no `inputSeparator`, so the input could be read as an option; or the input contained an unpaired surrogate from a JSON escape. Start the input with another character, add `inputSeparator` (for example `"--"`) to the profile, or send valid UTF-8 text. |
+| `409 communication_none` | Team dispatch gave an `implementation` or `prototype` assignment to a participant whose agent declares `communication: none`. Assign `research` or `review` instead, where it runs as a recorded downgrade, or use an agent that declares `poll`/`push`. |
+| `409 team_owner_token_exposed` | A read-only team task needs the relay port, but the relay process has `AGENT_RELAY_TOKEN` or `A2A_RELAY_TOKEN` in its environment, so the sandboxed worker could read the owner token. Unset the variable and restart the relay with the token file. |
+| Task `failed`, error starts `team_communication_changed:` | A registry reload enabled or disabled the queued worker’s team channel. Nothing ran; check `list_agents`, correct the configuration if needed, and submit a new request ID. A `poll`/`push` change alone is allowed. |
+| Task `failed`, error starts `team_owner_token_exposed:` | The same owner-token guard applied at launch after the queued worker's sandbox configuration changed. Nothing ran; restart using the token file without an owner-token environment variable, then submit a new request ID. |
 | `400 unknown_option` / `invalid_option_value` / `invalid_options` | `options` names an option the agent does not declare, a value it does not allow, or is not an object of strings; check `list_agents`. |
 | Task `failed`, error starts `read_only_git_unknown:` | A `readOnly` sandboxed task's `cwd` is in a git repository but git could not locate its metadata, so the relay did not run it with less protection. Fix git for that directory (the relay ignores the global git config, so `safe.directory` there does not apply) or submit without `readOnly`. |
 | Task `failed`, error starts with a submission code (`read_only_unsupported:`, `unknown_option:`, `cwd_required:` ...) | The registry was reloaded while the task was queued and the new entry no longer allows what the task asked for. Resubmit against the current `list_agents`. |

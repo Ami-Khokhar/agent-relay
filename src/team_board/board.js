@@ -77,9 +77,13 @@
   function card(name, subtitle, body) { const node = element('article', 'record-card'); node.append(element('strong', 'record-name', text(name, 'Untitled')), element('span', 'record-sub', text(subtitle))); if (body) node.append(element('p', 'record-body', text(body))); return node; }
   function personRow(person) {
     const role = field(person, 'role'), harness = field(person, 'harness'), model = field(person, 'model');
+    const roles = list(person, ['roles']), communication = field(person, 'communication');
     const participantId = field(person, 'id', 'participant_id', 'agentId');
     const assignment = list(state.detail, ['assignments']).find(a => field(a, 'participant_id', 'participantId') === participantId);
-    const row = card(field(person, 'name', 'participant_id', 'id'), [role, harness, model].filter(Boolean).join(' · '), field(person, 'assignment', 'assignment_title') || field(assignment, 'text', 'assignment'));
+    const roleState = roles.length ? `roles: ${roles.join(', ')}` : '';
+    const capability = communication ? `communication: ${communication}` : '';
+    const unresolved = field(person, 'roleUnresolved') ? 'role unresolved' : '';
+    const row = card(field(person, 'name', 'participant_id', 'id'), [role, roleState, harness, model, capability, unresolved].filter(Boolean).join(' · '), field(person, 'assignment', 'assignment_title') || field(assignment, 'text', 'assignment'));
     const id = field(person, 'assignment_id') || field(assignment, 'id') || participantId;
     const attempts = assignment ? list(state.detail, ['attempts']).filter(item => field(item, 'assignment_id') === field(assignment, 'id') && field(item, 'assignment_revision') === field(assignment, 'revision')) : [];
     const latestAttempt = attempts.sort((a, b) => Number(field(b, 'updated', 'created') || 0) - Number(field(a, 'updated', 'created') || 0))[0];
@@ -109,11 +113,15 @@
     const assignments = list(run, ['assignments', 'tasks']);
     const questions = list(run, ['questions', 'pending_questions', 'decisions']);
     if (!questions.length) questions.push(...list(run, ['events']).filter(e => /user.?question|decision.?request/i.test(text(field(e, 'kind'), ''))).map(e => ({ question: field(e, 'body'), asked_by: field(e, 'actor'), status: 'Recorded', context: field(e, 'thread_id') })));
+    const peerRequests = list(run, ['events']).filter(e => ['question', 'proposal', 'request'].includes(String(field(e, 'kind'), '').toLowerCase()));
+    const blocked = list(run, ['events']).filter(e => String(field(e, 'kind'), '').toLowerCase() === 'wake_blocked').map(e => { const body = field(e, 'body'); try { const parsed = typeof body === 'string' ? JSON.parse(body) : body; return { ...parsed, created: field(e, 'created') }; } catch (_) { return { reason: body, created: field(e, 'created') }; } });
     const artifacts = list(run, ['artifacts', 'results']);
     if (run.spec) artifacts.unshift({ title: 'Recorded specification', type: run.approved ? 'Approved specification' : 'Draft specification', description: run.spec });
     columns.append(section('Team', roster, personRow), section('Assignments', assignments, assignmentRow));
     const lower = element('div', 'content-grid lower-grid');
     lower.append(section('Needs a decision', questions, q => card(field(q, 'title', 'question', 'prompt', 'body'), [field(q, 'status'), field(q, 'asked_by', 'actor')].filter(Boolean).join(' · '), field(q, 'context', 'description', 'thread_id'))));
+    lower.append(section('Peer questions and requests', peerRequests, e => card(field(e, 'kind', 'type'), [field(e, 'actor'), field(e, 'recipient')].filter(Boolean).join(' → '), field(e, 'body'))));
+    lower.append(section('Blocked handoffs', blocked, e => card(field(e, 'participantId', 'participant_id'), field(e, 'reason'), field(e, 'eventId'))));
     lower.append(section('Artifacts', artifacts, a => { const c = card(field(a, 'title', 'name', 'type'), field(a, 'kind', 'type'), field(a, 'description', 'summary', 'uri')); const url = field(a, 'url', 'href', 'uri'); if (url && /^https?:\/\//i.test(url)) { const link = element('a', 'artifact-link', 'Open artifact'); link.href = url; link.target = '_blank'; link.rel = 'noopener noreferrer'; c.append(link); } return c; }));
     const limits = field(run, 'limits', 'resource_limits') || {}, usage = field(run, 'usage', 'resource_usage') || {};
     const resourceSection = element('section', 'resource-section'); resourceSection.append(element('h2', '', 'Resources'));
