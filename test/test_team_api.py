@@ -389,9 +389,8 @@ class TeamAPI(unittest.TestCase):
         server.TEAM_STORE = None
         fd = team_git.acquire(server.STATE_DIR / "teams.lock", 0.5, "busy")
         try:
-            with self.assertRaises(server.TeamError) as err:
-                server.Handler._team_store(None)
-            self.assertEqual(err.exception.code, "state_dir_locked")
+            status, body = self.call("GET", "/v1/teams")
+            self.assertEqual((status, body["error"]), (409, "state_dir_locked"))
         finally:
             team_git.release(fd)
             server.TEAM_STORE = None

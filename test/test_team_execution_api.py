@@ -515,7 +515,7 @@ class TeamExecutionAPI(unittest.TestCase):
         if task_id:
             server._wait_for_terminal(task_id, 5000)
 
-    def interrupted_edit(self, auto_resume, commit):
+    def interrupted_edit(self, auto_resume, commit, limits=None):
         script = ("import json, sys\n"
                   "sys.stdin.read()\n"
                   "print(json.dumps({'protocolVersion': 'relay.adapter/v1', 'status': 'completed',"
@@ -527,7 +527,7 @@ class TeamExecutionAPI(unittest.TestCase):
             "timeoutMs": 10000, "communication": "poll"}}
         _, created = self.call("POST", "/v1/teams", body={
             "objective": "auto", "participants": [{"id": "worker", "agentId": "worker"}],
-            "limits": {"auto_resume": auto_resume}})
+            "limits": {"auto_resume": auto_resume, **(limits or {})}})
         run_id = created["team"]["id"]
         self.assertEqual(self.call("POST", f"/v1/teams/{run_id}/phase", body={
             "phase": "specification", "spec": "acceptance", "approved": True})[0], 200)
@@ -596,6 +596,18 @@ class TeamExecutionAPI(unittest.TestCase):
         run_id, _, _ = self.interrupted_edit(False, commit=True)
         self.assertEqual(server._auto_resume(server.TEAM_STORE, server.TEAM_STORE.get_run(run_id)), [])
         self.assertEqual(server.TEAM_STORE.get_run(run_id)["assignments"][0]["revision"], 1)
+
+    def test_auto_resume_records_one_time_limit_block(self):
+        run_id, _, _ = self.interrupted_edit(True, commit=True,
+                                             limits={"max_elapsed_seconds": 1})
+        time.sleep(1.1)
+        view = server.TEAM_STORE.get_run(run_id)
+        self.assertEqual(server._auto_resume(server.TEAM_STORE, view), [])
+        self.assertEqual(server._auto_resume(server.TEAM_STORE, view), [])
+        events = [event for event in server.TEAM_STORE.get_run(run_id)["events"]
+                  if event["kind"] == "resume_blocked"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(json.loads(events[0]["body"])["reason"], "time_limit")
 
     def test_none_editing_refusal_precedes_the_worktree_requirement(self):
         run_id, assignment_id = self.editing_team({"communication": "none"})

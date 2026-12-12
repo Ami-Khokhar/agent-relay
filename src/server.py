@@ -2732,15 +2732,23 @@ def _team_resume(store, run_id, assignment_id):
 
 def _auto_resume(store, run):
     """Resume one interrupted edit per assignment when the run opts in."""
-    if not run.get("limits", {}).get("auto_resume"):
+    if run.get("closed") or not run.get("limits", {}).get("auto_resume"):
         return []
+    permanent = ("checkpoint_missing", "checkpoint_unsafe", "resume_no_checkpoint",
+                 "resume_not_editing", "resume_limit", "resume_not_interrupted",
+                 "resume_provenance_missing", "agent_not_configured",
+                 "source_repo_not_allowed", "run_closed", "time_limit",
+                 "communication_none", "role_not_supported", "team_owner_token_exposed",
+                 "worktree_failed")
+    attempts = store.list_attempts(run["id"])
     outcomes = []
     for assignment in run.get("assignments", []):
         if assignment.get("purpose") not in EDITING_PURPOSES:
             continue
-        attempts = [item for item in store.list_attempts(run["id"])
-                    if item.get("assignment_id") == assignment["id"]]
-        latest = max(attempts, key=lambda item: (item.get("created") or 0, item["id"]), default=None)
+        assignment_attempts = [item for item in attempts
+                               if item.get("assignment_id") == assignment["id"]]
+        latest = max(assignment_attempts, key=lambda item: (item.get("created") or 0, item["id"]),
+                     default=None)
         if latest is None or latest.get("status") != "interrupted":
             continue
         if latest.get("assignment_revision") != assignment["revision"]:
@@ -2752,8 +2760,7 @@ def _auto_resume(store, run):
         except (TeamExecutionError, TeamError) as exc:
             if exc.code == "resume_stale":
                 continue
-            if exc.code in ("checkpoint_missing", "checkpoint_unsafe", "resume_no_checkpoint",
-                            "resume_not_editing", "resume_limit", "resume_not_interrupted"):
+            if exc.code in permanent:
                 store.record_resume_blocked(run["id"], assignment["id"], latest["id"], exc.code)
             else:
                 logging.warning("auto resume failed run=%s assignment=%s reason=%s",
@@ -3338,9 +3345,6 @@ class Handler(BaseHTTPRequestHandler):
         with LOCK:
             if TEAM_STORE is None:
                 from teams import TeamStore
-                if TEAM_STATE_LOCK is not None:
-                    team_git.release(TEAM_STATE_LOCK)
-                    TEAM_STATE_LOCK = None
                 STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
                 try:
                     TEAM_STATE_LOCK = team_git.acquire(
