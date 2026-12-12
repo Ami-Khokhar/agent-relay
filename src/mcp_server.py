@@ -518,6 +518,56 @@ TOOLS = [
     },
 ]
 
+# Scope selectors are shared by the policy tools; taskId defaults to the calling
+# relay task when present, so nested agents see their own effective policy.
+POLICY_SCOPE = {
+    "workspace": {"type": "string", "minLength": 1, "maxLength": 4096,
+                  "description": "Absolute workspace path. Policy and usage reads default to the working directory for a local relay when no scope or parent task is supplied."},
+    "sessionId": {"type": "string", "minLength": 1, "maxLength": 128},
+    "taskId": {"type": "string", "minLength": 1, "maxLength": 128,
+               "description": "Defaults to the current relay task when no scope is supplied."},
+}
+POLICY_CHANGES = {
+    "type": "object", "minProperties": 1, "additionalProperties": False,
+    "properties": {
+        "profile": {"type": "string", "enum": ["conservative", "medium", "aggressive"],
+                    "description": "Preset; explicit fields override the preset."},
+        "mode": {"type": "string", "enum": ["explicit", "balanced", "proactive"],
+                 "description": "Guidance for when to delegate."},
+        **{key: {"type": "integer", "minimum": low, "maximum": high, "description": desc}
+           for key, low, high, desc in (
+               ("concurrency", 1, 100, "Maximum concurrent tasks."),
+               ("maxTasks", 1, 1000, "Maximum delegated tasks in a task tree."),
+               ("maxDepth", 0, 20, "Maximum delegation depth."),
+               ("timeoutMs", 1, 86400000, "Maximum task timeout in milliseconds."),
+               ("retries", 0, 100, "Suggested retry count."),
+               ("reviewers", 0, 100, "Suggested reviewer count."))},
+        "routing": {"type": "object", "additionalProperties": False,
+                    "description": "Suggested registered agent IDs for each kind of work; null clears a route.",
+                    "properties": {key: {"type": ["string", "null"], "minLength": 1, "maxLength": 256}
+                                   for key in ("light", "scoped", "review")}},
+        "guidance": {"type": "string", "maxLength": 10000, "description": "Owner guidance for delegation."},
+    },
+}
+TOOLS.extend([
+    {"name": "get_delegation_policy",
+     "description": "Read the effective delegation policy for a scope before making multi-step delegation decisions. The effective policy includes profile, mode, concurrency, maxTasks, maxDepth, timeoutMs, retries, reviewers, and routing (light, scoped, review).",
+     "inputSchema": {"type": "object", "additionalProperties": False, "properties": dict(POLICY_SCOPE)},
+     "annotations": {"readOnlyHint": True, "openWorldHint": False}},
+    {"name": "get_usage", "description": "Read active tasks and concurrency maximum; tree reports used, remaining and maximum delegated tasks for a task scope, or null without a task.",
+     "inputSchema": {"type": "object", "additionalProperties": False, "properties": dict(POLICY_SCOPE)},
+     "annotations": {"readOnlyHint": True, "openWorldHint": False}},
+    {"name": "propose_policy_change",
+     "description": "Propose a delegation policy change for owner review. A proposal does not approve or apply the change; agents cannot approve it.",
+     "inputSchema": {"type": "object", "required": ["changes", "reason"], "additionalProperties": False,
+                     "properties": {**POLICY_SCOPE, "changes": POLICY_CHANGES,
+                                    "reason": {"type": "string", "minLength": 1}}},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
+    {"name": "list_policy_changes", "description": "List global delegation policy change history.",
+     "inputSchema": {"type": "object", "additionalProperties": False, "properties": {}},
+     "annotations": {"readOnlyHint": True, "openWorldHint": False}},
+])
+
 # Team operations are additive to the legacy task and workflow tools. There is
 # intentionally no tool for minting participant credentials: tokens are secrets,
 # and the owner provisions them out of band for the worker process.
@@ -1008,20 +1058,14 @@ def create_http_handler(base_url=None, timeout=None, artifacts_url=None, *, serv
         method = rpc.get("method")
         if method == "initialize":
             instructions = (
-                "agent-relay sends tasks to other coding agents (pi, Codex, OpenCode, "
-                "Claude Code) and returns their results. When the user asks to delegate, "
-                "orchestrate, fan out, or use another agent or model: call list_agents, "
-                "then delegate. A task runs in the background: delegate returns as soon as "
-                "the relay queues it, and you read its state when you need it with get_task "
-                "or list_tasks. Nothing waits unless you ask it to: pass waitMs to delegate, "
-                "or call wait_task with a maxWaitMs, only when you choose to block on the "
-                "result. Do not run agent CLIs (pi, codex, "
-                "opencode, claude) in a shell to do this work. The relay owns task IDs, "
-                "status, timeouts, cancellation, and idempotency. For parallel work, call "
-                "delegate once per task, then check each taskId when you need it. Reuse the sessionId "
-                "from an earlier task to group related work for list_tasks; it does not "
-                "resume the harness session. Omit it to start a new session. If no listed "
-                "agent fits, tell the user and ask before you run a CLI directly."
+                "Consult get_delegation_policy for multi-step delegation decisions. "
+                "agent-relay sends tasks to coding agents (pi, codex, OpenCode, Claude). "
+                "When asked to delegate, orchestrate or fan out, call list_agents then delegate. "
+                "Tasks run in the background; use get_task or list_tasks to check them. "
+                "Pass waitMs or call wait_task only when choosing to wait. Do not run agent "
+                "CLIs in a shell for this work. For parallel work, delegate once per task. "
+                "Reuse sessionId to group tasks, not to resume a harness session. If no agent "
+                "fits, tell the user and ask before running a CLI directly."
             )
             notice = release_discovery.cached_notice()
             if notice:
@@ -1510,6 +1554,29 @@ def create_http_handler(base_url=None, timeout=None, artifacts_url=None, *, serv
                 value = _artifacts_request(
                     artifacts_url, "/v1/comments/" + quote(args["commentId"], safe="") + "/status",
                     method="POST", body={"status": "resolved"}, timeout=timeout)
+            elif name in ("get_delegation_policy", "get_usage", "propose_policy_change", "list_policy_changes"):
+                keys = [] if name == "list_policy_changes" else ["workspace", "sessionId", "taskId"]
+                args = _arguments_for(rpc, keys + (["changes", "reason"] if name == "propose_policy_change" else []))
+                scope = {key: args[key] for key in keys if key in args}
+                if keys and not scope and _env("AGENT_RELAY_PARENT_TASK_ID"):
+                    scope["taskId"] = _env("AGENT_RELAY_PARENT_TASK_ID")
+                elif not scope and name in ("get_delegation_policy", "get_usage") and _loopback(base_url):
+                    scope["workspace"] = os.getcwd()
+                for key in scope:
+                    _non_empty(scope, key, 4096 if key == "workspace" else 128)
+                if name == "propose_policy_change":
+                    if not isinstance(args.get("changes"), dict) or not args["changes"]:
+                        _invalid("changes must be a non-empty object")
+                    _non_empty(args, "reason")
+                    value = _relay_request(base_url, "/v1/delegation/proposals", method="POST",
+                                           body={**scope, "changes": args["changes"], "reason": args["reason"]}, timeout=timeout)
+                else:
+                    endpoint = {"get_delegation_policy": "policy", "get_usage": "usage",
+                                "list_policy_changes": "history"}[name]
+                    path = "/v1/delegation/" + endpoint
+                    if scope:
+                        path += "?" + urlencode(scope)
+                    value = _relay_request(base_url, path, timeout=timeout)
             elif name == "get_pressure":
                 _arguments_for(rpc, [])
                 value = _relay_request(base_url, "/v1/pressure", timeout=timeout)

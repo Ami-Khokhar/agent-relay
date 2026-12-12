@@ -96,6 +96,9 @@ class Relay:
             probes["AGENT_RELAY_" + name.upper()] = path
         child_env = {**os.environ, "A2A_RELAY_PORT": str(self.port), "A2A_AGENTS_FILE": self.config,
                      "AGENT_RELAY_TOKEN": TOKEN, "AGENT_RELAY_PRESSURE_GUARD": "0", **probes}
+        # Each relay gets its own preference store so tests cannot read or mutate the
+        # developer's preferences. A per-relay env override below still takes precedence.
+        child_env["AGENT_RELAY_PREFERENCES_FILE"] = os.path.join(self.dir, "preferences.json")
         # A caller must opt into a test reader; never run the developer's configured probe.
         child_env.pop("AGENT_RELAY_TEMP_READER", None)
         child_env.pop("AGENT_RELAY_TEMP_WARN_C", None)
