@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from relay_helpers import FAKE_ADAPTER, McpClient, PYTHON, Relay, SERVER
@@ -42,7 +43,8 @@ class WorkerLaunchabilityTests(unittest.TestCase):
         launch = self.listing(relay)["local"]
         self.assertEqual(launch["status"], "blocked")
         self.assertEqual(launch["reason"], "worker_command_unavailable")
-        mcp = McpClient(relay.base, env={"AGENT_RELAY_URL": relay.base})
+        with patch.dict(os.environ, {"AGENT_RELAY_URL": "http://127.0.0.1:1"}):
+            mcp = McpClient(relay.base)
         self.addCleanup(mcp.close)
         listed = mcp.call_tool("list_agents", {})
         payload = json.loads(listed["content"][0]["text"])
