@@ -24,8 +24,9 @@ a test file directly for shared helpers and cross-cutting changes.
 
 | Group | Implementation | Useful tests |
 |---|---|---|
-| core | src/server.py, cli.py, pressure.py | test_relay, test_queued_reload, test_readonly, test_security |
-| mcp | src/mcp_server.py, mcp_skills.py, feedback.py | test_mcp, test_mcp_skills, test_e2e |
+| core | src/server.py, cli.py, pressure.py | test_relay, test_queued_reload, test_readonly, test_security, test_preference_admission |
+| mcp | src/mcp_server.py, mcp_skills.py, feedback.py | test_mcp, test_mcp_skills, test_e2e, test_preferences_mcp |
+| preferences | src/delegation_preferences.py, preferences_cli.py | test_delegation_preferences, test_preference_admission, test_preferences_cli, test_preferences_mcp |
 | doorway | src/funnel_doorway.py, doorway_edge.py, doorway_jev.py, native_worker.py | test_screened_intake, test_doorway_edge, test_native_worker |
 | teams | src/teams.py, team_execution.py, team_worktrees.py | test_teams, test_team_execution_api |
 | workflows | src/workflows.py | test_workflows |

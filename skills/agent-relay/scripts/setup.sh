@@ -69,14 +69,26 @@ fi
 # 3. Scaffold the registry in the per-user config directory when the checkout has none.
 USER_CONFIG_DIR="$HOME/.config/agent-relay"
 USER_CONFIG="$USER_CONFIG_DIR/agents.json"
-if [ ! -f "$SRC/config/agents.json" ] && [ ! -f "$USER_CONFIG" ]; then
+FIRST_INSTALL=0
+if [ ! -f "$SRC/config/agents.json" ] && [ ! -f "$USER_CONFIG" ] && [ -z "${AGENT_RELAY_AGENTS_FILE:-${A2A_AGENTS_FILE:-}}" ]; then
+  FIRST_INSTALL=1
   mkdir -p "$USER_CONFIG_DIR"
   cp "$SRC/config/agents.example.json" "$USER_CONFIG"
   echo "created $USER_CONFIG from the example (edit it before starting)"
+elif [ -n "${AGENT_RELAY_AGENTS_FILE:-${A2A_AGENTS_FILE:-}}" ]; then
+  echo "registry configured by environment"
 elif [ -f "$USER_CONFIG" ]; then
   echo "registry present: $USER_CONFIG"
 else
   echo "registry present: $SRC/config/agents.json"
+fi
+
+# Offer the one-step default only on a fresh install. Existing installations
+# retain their prior behavior until the owner chooses to configure preferences.
+if [ "$FIRST_INSTALL" = "1" ] && [ -z "${AGENT_RELAY_PARENT_TASK_ID:-}" ]; then
+  if ! "$PYTHON" -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import preferences_cli; preferences_cli.wizard(initial=True)' "$SRC/src"; then
+    echo "warning: preferences setup was skipped; run agent-relay preferences configure later" >&2
+  fi
 fi
 
 # 4. Self-test (non-fatal). This is the whole suite: about six minutes on a cold CI
@@ -124,6 +136,8 @@ fi
 cat <<EOF
 
 Next steps:
+  # Configure delegation preferences:
+  python3 "$SRC/src/cli.py" preferences configure
   # 1. edit the registry to register your target harnesses:
   #      $USER_CONFIG
   #    (or $SRC/config/agents.json)

@@ -171,6 +171,37 @@ class McpHandlerTests(unittest.TestCase):
         for text in ("A2A_RELAY_MAX_WAIT_MS", "clamp", "waitMs", "waitClamped"):
             self.assertIn(text, max_wait)
 
+    def test_policy_tools_map_scope_and_proposals_to_relay(self):
+        upstream = FakeUpstream(lambda method, path, body: (200, {"path": path, "body": body}))
+        self.addCleanup(upstream.close)
+        handle = mcp_server.create_http_handler(upstream.url, timeout=5)
+        def call(name, arguments):
+            return handle({"method": "tools/call", "params": {"name": name, "arguments": arguments}})
+        with unittest.mock.patch.dict(os.environ, {"AGENT_RELAY_PARENT_TASK_ID": "parent/1"}):
+            call("get_delegation_policy", {"workspace": "a b"})
+            call("get_usage", {"taskId": "explicit"})
+            call("list_policy_changes", {})
+            call("propose_policy_change", {"sessionId": "s", "changes": {"maxTasks": 3}, "reason": "needed"})
+            with self.assertRaises(mcp_server.RpcError):
+                call("propose_policy_change", {"changes": {}, "reason": "needed"})
+        self.assertEqual(upstream.calls, [
+            ("GET", "/v1/delegation/policy?workspace=a+b", None),
+            ("GET", "/v1/delegation/usage?taskId=explicit", None),
+            ("GET", "/v1/delegation/history", None),
+            ("POST", "/v1/delegation/proposals", {"sessionId": "s", "changes": {"maxTasks": 3}, "reason": "needed"}),
+        ])
+
+    def test_policy_defaults_to_local_workspace_only_for_loopback(self):
+        with unittest.mock.patch.dict(os.environ, {}, clear=True), \
+             unittest.mock.patch.object(mcp_server, "_relay_request", return_value={}) as request:
+            for name, endpoint in (("get_delegation_policy", "policy"), ("get_usage", "usage")):
+                for url in ("http://127.0.0.1:1", "https://relay.example"):
+                    handle = mcp_server.create_http_handler(url, timeout=5)
+                    handle({"method": "tools/call", "params": {"name": name, "arguments": {}}})
+                self.assertEqual(request.call_args_list[-2].args[1],
+                                 "/v1/delegation/" + endpoint + "?" + mcp_server.urlencode({"workspace": os.getcwd()}))
+                self.assertEqual(request.call_args_list[-1].args[1], "/v1/delegation/" + endpoint)
+
     def test_session_tools_against_authenticated_relay(self):
         state = tempfile.TemporaryDirectory()
         self.addCleanup(state.cleanup)
@@ -224,7 +255,8 @@ class McpHandlerTests(unittest.TestCase):
                              ["check_updates", "prepare_feedback", "list_agents", "create_session", "list_sessions", "rename_session", "delegate", "wait_task", "get_task", "list_tasks",
                               "cancel_task", "run_workflow", "get_workflow",
                               "wait_workflow_events", "list_workflows", "cancel_workflow",
-                              "resume_workflow", "get_pressure", "create_team", "list_teams",
+                              "resume_workflow", "get_pressure", "get_delegation_policy", "get_usage",
+                              "propose_policy_change", "list_policy_changes", "create_team", "list_teams",
                               "get_team", "assign_team_work", "post_team_message",
                               "conclude_team_discussion", "set_team_phase", "close_team", "reopen_team",
                               "dispatch_team_assignment", "get_team_inbox", "wait_team_messages", "ack_team_delivery",
