@@ -16,6 +16,7 @@ python3 scripts/verify.py src/funnel_doorway.py
 The first command checks Python syntax against the minimum grammar and runs
 small tests of policy and pinning. The second selects a case by substring.
 The third runs the whole doorway group. Combine groups and paths in one call.
+For manual approval changes, run the [bounded claim check](../.agents/skills/verify-doorway-claims/SKILL.md). It also runs in the doorway group.
 Unknown targets, an empty selection and a fully skipped selection fail. Choose
 a test file directly for shared helpers and cross-cutting changes.
 
