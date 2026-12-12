@@ -364,6 +364,24 @@ class TeamAPI(unittest.TestCase):
         self.assertNotIn("post_team_message", text)
         self.assertNotIn("assign_team_work", text)
 
+    def test_resume_route_is_owner_only_and_refuses_a_non_editing_assignment(self):
+        team = self.create_team()
+        status, assigned = self.call("POST", f"/v1/teams/{team}/assignments", body={
+            "participantId": "reviewer-a", "assignment": "Review it", "purpose": "review"})
+        self.assertEqual(status, 200, assigned)
+        assignment_id = assigned["team"]["assignments"][0]["id"]
+        status, result = self.call("POST", f"/v1/teams/{team}/resume",
+                                   body={"assignmentId": assignment_id})
+        self.assertEqual((status, result["error"]), (409, "resume_not_editing"))
+        status, credential = self.call("POST", f"/v1/teams/{team}/credentials",
+                                       body={"participantId": "reviewer-a"})
+        self.assertEqual(status, 201, credential)
+        status, result = self.call("POST", f"/v1/teams/{team}/resume",
+                                   token=credential["token"],
+                                   body={"assignmentId": assignment_id})
+        self.assertEqual(status, 403, result)
+        self.assertEqual(self.call("POST", f"/v1/teams/{team}/resume", body={})[0], 400)
+
     def test_board_static_allowlist_is_same_origin_read_only_and_not_cached(self):
         status, page = self.call("GET", "/board/")
         self.assertEqual(status, 200)

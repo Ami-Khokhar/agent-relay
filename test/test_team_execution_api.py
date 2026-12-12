@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -423,6 +425,48 @@ class TeamExecutionAPI(unittest.TestCase):
             "assignmentId": assignment_id, "requestId": "missing-worktree"})
         self.assertEqual((status, refused["error"]), (400, "worktree_required"))
         self.assertEqual(server.TEAM_STORE.list_attempts(run_id), [])
+
+    def test_resume_refuses_an_empty_or_secret_checkpoint_before_a_new_attempt(self):
+        run_id, assignment_id = self.editing_team({"communication": "poll"})
+        git = shutil.which("git")
+        if not git:
+            self.skipTest("git is required")
+        source = os.path.join(self.tmp.name, "source")
+        os.makedirs(source)
+
+        def run(*args):
+            return subprocess.check_output([git, "-C", source, *args], text=True).strip()
+
+        run("init", "--quiet")
+        with open(os.path.join(source, "base.txt"), "w", encoding="utf-8") as handle:
+            handle.write("base\n")
+        run("add", "base.txt")
+        run("-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "--quiet",
+            "-m", "base")
+        base = run("rev-parse", "HEAD")
+        run("branch", "relay/test", base)
+        attempt = server.TEAM_STORE.prepare_attempt(
+            run_id, assignment_id, "first", "prompt", assignment_revision=1,
+            purpose="implementation")
+        server.TEAM_STORE.record_attempt_submission(run_id, attempt["id"], "task-1", "queued")
+        server.TEAM_STORE.record_dispatch_provenance(
+            run_id, assignment_id, 1, source, base, branch="relay/test", worktree=source,
+            after_seq=0)
+        server.TEAM_STORE.mark_interrupted(run_id, attempt["id"], {"reason": "restart"})
+        with self.assertRaises(server.TeamExecutionError) as err:
+            server._team_resume(server.TEAM_STORE, run_id, assignment_id)
+        self.assertEqual(err.exception.code, "checkpoint_missing")
+        self.assertEqual(len(server.TEAM_STORE.list_attempts(run_id)), 1)
+        run("checkout", "--quiet", "relay/test")
+        with open(os.path.join(source, ".env"), "w", encoding="utf-8") as handle:
+            handle.write("SECRET=1\n")
+        run("add", ".env")
+        run("-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "--quiet",
+            "-m", "secret")
+        with self.assertRaises(server.TeamExecutionError) as err:
+            server._team_resume(server.TEAM_STORE, run_id, assignment_id)
+        self.assertEqual(err.exception.code, "checkpoint_unsafe")
+        self.assertEqual(server.TEAM_STORE.get_run(run_id)["assignments"][0]["revision"], 1)
 
     def test_none_editing_refusal_precedes_the_worktree_requirement(self):
         run_id, assignment_id = self.editing_team({"communication": "none"})
