@@ -88,15 +88,18 @@ def connect(path):
 
 
 def private_state(root):
+    for name in ("doorway.sqlite3", "profiles.json"):
+        if (root / name).exists() or (root / name).is_symlink():
+            raise Refusal("use a separate, fresh lab directory for the loopback pilot")
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    for file in (root, root / "profiles.json", root / "doorway.sqlite3"):
+    for file in (root, root / "lab-profiles.json", root / "lab.sqlite3"):
         if file.is_symlink() or (file.exists() and
                 (file.stat().st_uid != os.getuid() or file.stat().st_mode & 0o077)):
             raise Refusal("state must be owner-only and not a symlink")
 
 
 def profiles_at(root):
-    path = root / "profiles.json"
+    path = root / "lab-profiles.json"
     if not path.exists():
         return {}
     try:
@@ -117,7 +120,7 @@ def profiles_at(root):
                 raise ValueError
         return data
     except (ValueError, UnicodeError) as exc:
-        raise Refusal("invalid private profiles.json") from exc
+        raise Refusal("invalid private lab-profiles.json") from exc
 
 
 @contextlib.contextmanager
@@ -581,7 +584,7 @@ def main():
     try:
         private_state(root)
         cfg = profiles_at(root)
-        with contextlib.closing(connect(root / "doorway.sqlite3")) as db:
+        with contextlib.closing(connect(root / "lab.sqlite3")) as db:
             if args.command == "serve":
                 for name in ("AGENT_RELAY_TOKEN", "A2A_RELAY_TOKEN"):
                     os.environ.pop(name, None)

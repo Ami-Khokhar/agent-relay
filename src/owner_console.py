@@ -110,7 +110,7 @@ class ConsoleState:
     @contextlib.contextmanager
     def database(self, root, *, write=False):
         door.private_state(root)
-        path = root / "doorway.sqlite3"
+        path = root / "lab.sqlite3"
         if not path.is_file():
             raise door.Refusal("start the disposable lab first")
         with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + ("?mode=rw" if write else "?mode=ro"),
@@ -341,7 +341,7 @@ def main():
         if not sys.stdout.isatty():
             raise door.Refusal("start the console manually in a private terminal")
         for root in (args.inbox_state, args.local_state):
-            if not root.is_dir() or not (root / "doorway.sqlite3").is_file():
+            if not root.is_dir() or not (root / "lab.sqlite3").is_file():
                 raise door.Refusal("use initialized disposable lab state directories")
             door.private_state(root)
         if args.inbox_state.samefile(args.local_state):

@@ -1,5 +1,11 @@
 # Local owner console lab
 
+> **Synthetic loopback lab only.** Use fresh private directories and toy workspaces.
+> The lab uses `lab.sqlite3` and local `lab-profiles.json`. It refuses previous
+> pilot and broker state. Do not copy or rename existing databases or credentials.
+> This experiment has no Jev screening or native worker isolation. For the current
+> broker and its security controls see [Funnel Doorway](funnel-doorway.md).
+
 This is a separately started, loopback-only review lab, not a shipped service.
 Do not run it against office data or personal data during the review. It
 does not start Relay, the inbox, polling, a tunnel, agents, or any hosted
