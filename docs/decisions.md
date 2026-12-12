@@ -425,9 +425,8 @@ before Relay dispatch; never replay an ambiguous send. Consequence: the
 connector can see approved aliases and its own job ID/status, but never the
 Relay task ID, prompt, paths, output, or any owner endpoint.
 
-## Pin the execution environment for public jobs
+## Pin native workers for public requests
 
-A queued worker can change after approval. Include the content-addressed image
-in the approved profile and require Relay to check it again at launch. Public
-requests cannot select local toy profiles. The operator must verify the image
-and the isolation runtime before enabling any real work.
+A queued worker can change after approval. Bind a locally generated worker pin
+to the request and verify it again at dispatch. Use native read-only profiles
+and keep unpinned toy jobs local. This supersedes the proposed Docker backend.

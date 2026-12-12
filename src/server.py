@@ -18,7 +18,6 @@ import os
 import re
 import secrets
 import signal
-import shutil
 import socket
 import stat
 import subprocess
@@ -33,7 +32,7 @@ from urllib import request as urlrequest
 from urllib.parse import parse_qs, urlsplit
 
 import pressure
-import isolated_worker
+import native_worker
 import update_transaction
 from teams import TeamError
 from team_execution import TeamExecutionError, TeamExecutor
@@ -63,7 +62,7 @@ TOKEN_ENV = ("AGENT_RELAY_TOKEN", "A2A_RELAY_TOKEN")
 AGENT_ID_RE = re.compile(r"[A-Za-z0-9_.~-]+")
 ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 TASK_FIELDS = {"agentId", "input", "sessionId", "requestId", "timeoutMs", "cwd", "parentTaskId",
-               "waitMs", "options", "readOnly", "doorwayImage"}
+               "waitMs", "options", "readOnly", "doorwayPin", "doorwayAuto"}
 # A role is a named bundle of instructions the owner attaches to a worker in the registry.
 ROLE_FIELDS = {"description", "prompt", "promptFile", "delivery", "inputHeader"}
 ROLE_DELIVERIES = ("prepend", "adapter")
@@ -595,11 +594,6 @@ def load_registry(path):
         if not isinstance(raw, dict):
             raise ValueError("Invalid agent entry")
         agent_id = raw.get("id")
-        if "doorwayImage" in raw:
-            if set(raw) != {"id", "doorwayImage"} or not isolated_worker.valid_image_id(raw["doorwayImage"]):
-                raise ValueError(f"Invalid doorwayImage registry entry: {agent_id}")
-            # The isolated worker uses a fixed adapter and accepts no command overrides.
-            raw = dict(raw, type="command", command="docker")
         agent_type = raw.get("type") or ("command" if raw.get("command") else "http")
         if not isinstance(agent_id, str) or not AGENT_ID_RE.fullmatch(agent_id) or agent_id in agents:
             raise ValueError(f"Invalid or duplicate agent: {agent_id}")
@@ -1138,6 +1132,17 @@ def _sandboxed(agent, task, argv):
         '(deny file-read* file-write* (literal (param "TOKEN")))'
         '(deny network-outbound (remote tcp (string-append "*:" (param "RELAY_PORT"))))'
     )
+    if task.get("_doorway_auto"):
+        # Extend the native tree protections to the private inbox and common key directories.
+        private = [os.environ["AGENT_RELAY_DOORWAY_STATE"], Path.home() / ".ssh", Path.home() / ".aws"]
+        for index, directory in enumerate(private):
+            path = os.path.realpath(directory)
+            params[f"D{index}"] = path
+            profile += f'(deny file-read* file-write* (subpath (param "D{index}")))'
+            for parent in _above(path):
+                if parent not in above:
+                    params[f"A{len(above)}"] = parent
+                    above.append(parent)
     if above:  # a filter-less deny would block every unlink and rename
         parents = " ".join(f'(literal (param "A{index}"))' for index in range(len(above)))
         profile += f"(deny file-write-unlink {parents})"
@@ -1221,53 +1226,6 @@ def _run_command(agent, task):
         _finish(task, "failed", output=output,
                 error=error or f"Agent exited with {proc.returncode}",
                 outputTruncated=capture.truncated)
-
-
-def _doorway_image_matches(task, agent):
-    return (isolated_worker.valid_image_id(agent.get("doorwayImage"))
-            and hmac.compare_digest(task.get("_doorway_image", ""), agent["doorwayImage"]))
-
-
-def _run_isolated(agent, task):
-    """Run only the baked image entrypoint, with task input on stdin and no host context."""
-    docker = shutil.which("docker", path="/usr/local/bin:/opt/homebrew/bin:/usr/bin")
-    if not docker:
-        _finish(task, "failed", error="Docker CLI unavailable")
-        return
-    name = "relay-" + uuid.uuid4().hex
-    argv = isolated_worker.docker_argv(agent["doorwayImage"])
-    argv[:2] = [docker, "run", "--name", name, "--log-driver=none"]
-    try:
-        proc = subprocess.Popen(argv, cwd="/", env={}, stdin=subprocess.PIPE,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                start_new_session=PROCESS_GROUPS)
-    except OSError as exc:
-        _finish(task, "failed", error=exc.strerror or str(exc))
-        return
-    try:
-        with LOCK:
-            if task["status"] != "running":
-                proc.kill()
-                proc.wait()
-                return
-            task["_proc"] = proc
-        proc.communicate(task["input"].encode("utf-8"), timeout=_remaining(task))
-        if proc.returncode == 0:
-            _finish(task, "completed")
-        else:
-            _finish(task, "failed", error=f"Docker exited with {proc.returncode}")
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
-        _finish(task, "timed_out", error="Isolated worker timed out")
-    finally:
-        # Stopping a client alone need not stop the daemon's container.
-        if proc.returncode != 0:
-            try:
-                subprocess.run([docker, "rm", "--force", name], cwd="/", env={}, timeout=5,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            except (OSError, subprocess.TimeoutExpired):
-                logging.warning("Check isolated worker cleanup for %s", name)
 
 
 def _run_stdio(agent, task):
@@ -1537,12 +1495,7 @@ def _worker(agent, task):
     # to a live task dict happens under LOCK, because a poll may be rendering it (see visible).
     try:
         kind = agent["type"]
-        if agent.get("doorwayImage"):
-            if not _doorway_image_matches(task, agent):
-                _finish(task, "failed", error="doorway_policy_mismatch: registered image changed")
-                return
-            _run_isolated(agent, task)
-        elif kind == "command":
+        if kind == "command":
             _run_command(agent, task)
         elif kind == "stdio":
             _run_stdio(agent, task)
@@ -1594,9 +1547,18 @@ def _drain():
                 task["error"] = "unknown_agent"
                 TASK_CONDITION.notify_all()
                 continue
-            if task.get("_doorway_image") and not _doorway_image_matches(task, agent):
-                _finish(task, "failed", error="doorway_policy_mismatch: registered image changed")
-                continue
+            if task.get("_doorway_pin"):
+                try:
+                    identity = native_worker.executable_identity(agent)
+                    current_pin = native_worker.registry_pin(agent, task.get("cwd"), identity=identity)
+                except (OSError, ValueError):
+                    current_pin = None
+                if current_pin is None or not hmac.compare_digest(
+                        current_pin, task["_doorway_pin"]):
+                    _finish(task, "failed", error="doorway_policy_mismatch: registry changed while queued")
+                    continue
+                # Launch by the resolved absolute path whose identity the pin covered.
+                agent = dict(agent, command=identity["path"])
             extra_args, sandbox, error = _dispatch_plan(agent, task)
             if error:
                 _finish(task, "failed", error=f"{error[0]}: {error[1]}")
@@ -1839,8 +1801,6 @@ def _dispatch_plan(agent, task):
     run. The extra args and the sandbox flag come from the entry as it is now, so a task never runs
     with the options or profile of an entry that is gone.
     """
-    if agent.get("doorwayImage"):
-        return [], False, None
     _, option_args, error = _resolve_options(agent, task.get("options"))
     if error:
         return None, False, error
@@ -2421,7 +2381,8 @@ def _team_view(store, run_id, principal, owner):
     return view
 
 
-def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _team_participant=None):
+def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _team_participant=None,
+                 _doorway=False):
     """Validate one task request and enqueue it. Returns ``(status, body)``.
 
     Called by ``POST /v1/tasks``, so every task request is validated in one place.
@@ -2430,6 +2391,8 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
     """
     if not isinstance(request, dict):
         return 400, {"error": "invalid_request"}
+    if not _doorway and ({"doorwayPin", "doorwayAuto"} & set(request)):
+        return 400, {"error": "unknown_field", "message": "doorway fields require /v1/doorway-tasks"}
     unknown = sorted(set(request) - TASK_FIELDS)
     if unknown:
         return 400, {"error": "unknown_field",
@@ -2437,14 +2400,24 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
     agent = AGENTS.get(request.get("agentId"))
     if agent is None:
         return 404, {"error": "unknown_agent"}
-    if ("doorwayImage" in request
-            and (not agent.get("doorwayImage")
-                 or request["doorwayImage"] != agent.get("doorwayImage"))):
-        return 400, {"error": "doorway_policy_mismatch",
-                     "message": "requested doorway image does not match the registered profile"}
-    if agent.get("doorwayImage") and request.get("doorwayImage") != agent.get("doorwayImage"):
-        return 400, {"error": "doorway_policy_mismatch",
-                     "message": "registered doorway image must be included unchanged"}
+    if _doorway:
+        auto = request.get("doorwayAuto")
+        if set(request) - {"agentId", "input", "requestId", "cwd", "readOnly", "doorwayPin", "doorwayAuto"}:
+            return 400, {"error": "doorway_policy_mismatch", "message": "unsupported doorway fields"}
+        if (not native_worker.valid_pin(request.get("doorwayPin"))
+                or request.get("readOnly") is not True
+                or not isinstance(request.get("cwd"), str)
+                or not os.path.isabs(request["cwd"])
+                or not isinstance(auto, bool)):
+            return 400, {"error": "doorway_policy_mismatch",
+                         "message": "doorwayPin, absolute cwd, readOnly true and boolean doorwayAuto are required"}
+        if auto and not os.path.isabs(os.environ.get("AGENT_RELAY_DOORWAY_STATE", "")):
+            return 400, {"error": "doorway_policy_mismatch", "message": "configure protected doorway state"}
+        if auto and (agent.get("type") not in ("command", "stdio")
+                     or not isinstance(agent.get("readOnly"), dict)
+                     or agent["readOnly"].get("sandbox") is not True):
+            return 400, {"error": "doorway_policy_mismatch",
+                         "message": "doorwayAuto requires a command or stdio profile with readOnly sandbox true"}
     input_text = request.get("input")
     if not _valid(input_text, MAX_BODY):
         return 400, {"error": "input_required"}
@@ -2473,16 +2446,10 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
     if not isinstance(read_only, bool):
         return 400, {"error": "invalid_read_only",
                      "message": "readOnly must be true or false"}
-    isolated = bool(agent.get("doorwayImage"))
-    refusal = _read_only_refusal(agent) if read_only and not isolated else None
+    refusal = _read_only_refusal(agent) if read_only else None
     if refusal:
         return 400, {"error": "read_only_unsupported", "message": refusal}
     requested_cwd = request.get("cwd")
-    if agent.get("doorwayImage"):
-        if requested_cwd not in (None, "/"):
-            return 400, {"error": "doorway_policy_mismatch",
-                         "message": "isolated doorway profiles require cwd /"}
-        requested_cwd = None
     cwd_agent = agent
     if _team_cwd is not None:
         if requested_cwd is not None and os.path.realpath(requested_cwd) != os.path.realpath(_team_cwd):
@@ -2491,8 +2458,7 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
         # The source checkout was checked against this agent's configured roots before worktree
         # provisioning. Admit only the exact server-created worktree for this one child task.
         cwd_agent = {**agent, "allowedRoots": [*(agent.get("allowedRoots") or []), _team_cwd]}
-    task_cwd, cwd_error = (("/", None) if agent.get("doorwayImage") else
-                           _resolve_task_cwd(cwd_agent, requested_cwd))
+    task_cwd, cwd_error = _resolve_task_cwd(cwd_agent, requested_cwd)
     if cwd_error:
         if cwd_error == "cwd_not_allowed":
             message = f"cwd is not inside an allowed root for agent {agent['id']}"
@@ -2504,11 +2470,19 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
         else:
             message = f"cwd is not a directory: {request.get('cwd')}"
         return 400, {"error": cwd_error, "message": message}
+    if _doorway:
+        try:
+            current_pin = native_worker.registry_pin(agent, task_cwd)
+        except (OSError, ValueError) as exc:
+            return 400, {"error": "doorway_policy_mismatch", "message": str(exc)}
+        if not hmac.compare_digest(current_pin, request["doorwayPin"]):
+            return 400, {"error": "doorway_policy_mismatch",
+                         "message": "doorwayPin does not match the current registry and cwd"}
     # Without a cwd the sandbox would have no tree to protect, so the run would not be read-only.
-    no_cwd = _cwd_required(agent, task_cwd) if read_only and not isolated else None
+    no_cwd = _cwd_required(agent, task_cwd) if read_only else None
     if no_cwd:
         return 400, {"error": "cwd_required", "message": no_cwd}
-    bad_input = _input_refusal(agent, _composed_input(agent, input_text)) if read_only and not isolated else None
+    bad_input = _input_refusal(agent, _composed_input(agent, input_text)) if read_only else None
     if bad_input:
         return 400, {"error": "invalid_input", "message": bad_input}
     if agent["type"] == "command" and len(input_text.encode("utf-8")) > MAX_COMMAND_INPUT:
@@ -2534,12 +2508,13 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
         prior = REQUEST_IDS.get(request_key) if request_key else None
         if prior is not None:
             if (prior["input"] != input_text
+                    or prior.get("_doorway_pin") != request.get("doorwayPin")
+                    or prior.get("_doorway_auto", False) != request.get("doorwayAuto", False)
                     or prior.get("_requested_session_id") != session_id
                     or prior.get("_requested_timeout_ms") != timeout_ms
                     or prior.get("_requested_cwd") != request.get("cwd")
                     or prior.get("options") != options
                     or bool(prior.get("readOnly")) != read_only
-                    or prior.get("_requested_doorway_image") != request.get("doorwayImage")
                     or prior.get("parentTaskId") != parent_id):
                 return 409, {"error": "idempotency_conflict"}
             return 200, visible(prior)
@@ -2574,6 +2549,9 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
             "createdAt": now_iso(),
             "timeoutMs": task_timeout,
         }
+        if _doorway:
+            task["_doorway_pin"] = request["doorwayPin"]
+            task["_doorway_auto"] = request.get("doorwayAuto", False)
         if parent is None:
             task.update(depth=0, _lineage=[agent["id"]], _delegated=0)
             task["_root"] = task
@@ -2583,12 +2561,6 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
             parent["_root"]["_delegated"] += 1
         if task_cwd:
             task["cwd"] = task_cwd
-        if agent.get("doorwayImage"):
-            if not isolated_worker.valid_image_id(agent["doorwayImage"]):
-                return 400, {"error": "doorway_policy_mismatch",
-                             "message": "isolated doorway image is not an immutable Docker image ID"}
-            task["cwd"] = "/"
-            task["_doorway_image"] = agent["doorwayImage"]
         if options:
             task["options"] = options
         if read_only:
@@ -2611,7 +2583,6 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
             task["_requested_session_id"] = session_id
             task["_requested_timeout_ms"] = timeout_ms
             task["_requested_cwd"] = request.get("cwd")
-            task["_requested_doorway_image"] = request.get("doorwayImage")
             REQUEST_IDS[request_key] = task
         TASKS[task["id"]] = task
         QUEUE.append(task)
@@ -2756,8 +2727,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(200, {"agents": _agent_listing(tags),
                                             "revision": REVISION})
                 return self._json(405, {"error": "method_not_allowed"})
-            if path == "/v1/doorway-tasks" and method == "POST":
-                return self._submit(isolated=True)
+            if path == "/v1/doorway-tasks":
+                if method == "POST":
+                    return self._submit(doorway=True)
+                return self._json(405, {"error": "method_not_allowed"})
             if path == "/v1/tasks":
                 if method == "POST":
                     return self._submit()
@@ -3139,14 +3112,11 @@ class Handler(BaseHTTPRequestHandler):
     def _team_error(self, error):
         return self._json(error.status, {"error": error.code, "message": error.message})
 
-    def _submit(self, isolated=False):
+    def _submit(self, doorway=False):
         error, payload = self._read_json_body()
         if error:
             return self._json(error, payload)
-        if isolated and (not isolated_worker.valid_image_id(payload.get("doorwayImage"))
-                         or payload.get("readOnly") is not True or payload.get("cwd") != "/"):
-            return self._json(400, {"error": "doorway_policy_mismatch", "message": "invalid isolated task"})
-        status, body = _create_task(payload)
+        status, body = _create_task(payload, _doorway=doorway)
         wait_ms = payload.get("waitMs")
         if status == 202 and wait_ms:
             # _create_task validated the wait before it created the task, so a submission that
