@@ -221,19 +221,20 @@ class ReadOnlyTests(unittest.TestCase):
 
     def test_the_sandbox_profile_names_the_token_and_port_only_as_parameters(self):
         awkward = '/tmp/a2a "q" (x) tok'
-        with mock.patch.dict(os.environ, {"AGENT_RELAY_TOKEN_FILE": awkward}), \
+        with tempfile.TemporaryDirectory() as cwd, \
+                mock.patch.dict(os.environ, {"AGENT_RELAY_TOKEN_FILE": awkward}), \
                 mock.patch.object(server, "PORT", 43999):
-            argv = server._sandboxed({"id": "a"}, {"cwd": "/tmp"}, ["agent", "arg"])
-        profile = argv[argv.index("-p") + 1]
-        defines = [argv[index + 1] for index, flag in enumerate(argv) if flag == "-D"]
-        self.assertEqual(argv[-2:], ["agent", "arg"])
-        self.assertIn("RELAY_PORT=43999", defines)
-        self.assertIn("TOKEN=" + os.path.realpath(awkward), defines)
-        # Every directory above the token is a parameter too, so none can be moved aside.
-        for parent in list(server.Path(os.path.realpath(awkward)).parents)[:-1]:
-            self.assertIn(str(parent), [item.split("=", 1)[1] for item in defines], parent)
-        for value in ("43999", "a2a", "tok", "/tmp", "private"):
-            self.assertNotIn(value, profile)
+            argv = server._sandboxed({"id": "a"}, {"cwd": cwd}, ["agent", "arg"])
+            profile = argv[argv.index("-p") + 1]
+            defines = [argv[index + 1] for index, flag in enumerate(argv) if flag == "-D"]
+            self.assertEqual(argv[-2:], ["agent", "arg"])
+            self.assertIn("RELAY_PORT=43999", defines)
+            self.assertIn("TOKEN=" + os.path.realpath(awkward), defines)
+            # Every directory above the token is a parameter too, so none can be moved aside.
+            for parent in list(server.Path(os.path.realpath(awkward)).parents)[:-1]:
+                self.assertIn(str(parent), [item.split("=", 1)[1] for item in defines], parent)
+            for value in ("43999", "a2a", "tok", "/tmp", "private"):
+                self.assertNotIn(value, profile)
 
     def test_the_sandbox_profile_also_protects_every_directory_above_the_protected_trees(self):
         outer = os.path.realpath(tempfile.mkdtemp(prefix="a2a-above-"))

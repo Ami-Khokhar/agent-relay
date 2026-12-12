@@ -155,7 +155,7 @@ Lists stored tasks, most recent first. Query parameters:
 | `status` | One of the status values; anything else is `400 invalid_status`. |
 | `limit` | Positive integer, capped at `A2A_RELAY_MAX_TASKS` (default 100). |
 
-Returns `{ "tasks": [ ... ] }`. Each task carries `inputChars` and never `input`; list takes no `includeInput`.
+Returns `{ "tasks": [ ... ] }`. Each task carries `inputChars` and never `input`; list takes no `includeInput`. Tasks whose `sessionId` has a named session also carry `sessionName`.
 
 ### `DELETE /v1/tasks/:id`
 
@@ -163,6 +163,12 @@ Cancels a `queued` or `running` task and returns it with status `cancelled`. A c
 running task also carries `cancellation`: `process_signal` (the adapter's process group was
 signalled) or `request_only` (HTTP: the request was not aborted). The task keeps its active
 slot until the process exits or the request returns. Terminal tasks are returned unchanged.
+
+### Named sessions
+
+Named sessions persist locally generated IDs and their labels. They group task and workflow records but do not resume a worker conversation. Names are stored in `named-sessions.json` under `AGENT_RELAY_STATE_DIR` (default `~/.local/state/agent-relay`). The CLI exposes `agent-relay sessions create NAME`, `list [NAME]`, and `rename ID NAME`. MCP exposes `create_session`, `list_sessions`, and `rename_session`.
+
+`POST /v1/sessions` accepts exactly `{ "name": "..." }` and returns `201` with a record containing a generated `sessionId`, `name`, `activeTasks`, `createdAt`, and `lastActivityAt`. Names are trimmed and must contain 1 to 100 characters. `GET /v1/sessions` returns `{ "sessions": [...] }`. `?name=...` filters case-insensitively. `POST /v1/sessions/:id/rename` accepts the same body and returns the renamed record. Activity times derive from create/rename timestamps and retained task records. Invalid names return `400 invalid_name`. Malformed bodies return `400 invalid_request`. An unknown ID on rename returns `404 unknown_session`.
 
 ### `POST /v1/workflows`
 
