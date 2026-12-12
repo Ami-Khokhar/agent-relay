@@ -49,9 +49,11 @@ class WorkerLaunchabilityTests(unittest.TestCase):
         self.assertEqual(payload["agents"][0]["launchability"], launch)
 
         request = dict(agentId="local", input="test", requestId="same")
-        failed = relay.run_task(**dict(request, requestId="first"))
-        self.assertEqual(failed["status"], "failed")
-        self.assertIn("worker_start_failed:", failed["error"])
+        status, refused = relay.submit(**dict(request, requestId="first"))
+        self.assertEqual(status, 503)
+        self.assertEqual(refused["error"], "agent_not_launchable")
+        self.assertEqual(refused["launchability"]["reason"], "worker_command_unavailable")
+        self.assertEqual(relay.request("GET", "/healthz")[1]["tasks"], 0)
 
         worker = self.root / "tools" / "toy-worker"
         self.make_worker(worker)

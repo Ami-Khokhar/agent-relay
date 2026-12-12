@@ -403,7 +403,7 @@ Workflows: `queued`, `running`, `completed`, `failed`, `cancelled`. Workflow ste
 | 415 | `unsupported_media_type` | `POST /v1/tasks` or `POST /v1/workflows` without `content-type: application/json`. |
 | 429 | `delegation_budget_exhausted` | The root task's tree already created `AGENT_RELAY_MAX_DELEGATED_TASKS` tasks. |
 | 500 | `request_failed` | Unexpected server error (includes `message`). |
-| 503 | `agent_not_launchable` | A new direct task targeted the still-current local worker entry with a syntactically invalid command or effective cwd. Includes a blocked `launchability` object. No task is created; an otherwise valid idempotent replay takes precedence. Missing or changed files are evaluated at real process startup, not by admission or a second queued preflight. |
+| 503 | `agent_not_launchable` | A new direct task targeted the still-current local worker entry with a known blocked command or effective cwd. Includes a blocked `launchability` object. No task is created; an otherwise valid idempotent replay takes precedence. Admission checks run outside the shared lock and may become stale; actual process startup checks queued work. |
 | 503 | `task_capacity_reached`, `workflow_capacity_reached`, `device_pressure` | Store full of non-terminal tasks or of runs with none finished (submissions and resumes alike); or a workflow submission while the host verdict is at or above the relay's admitBelow line, with the reading attached. |
 
 ### Task errors

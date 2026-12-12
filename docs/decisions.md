@@ -29,23 +29,16 @@ path read `model` or `tags` contradicts a public contract and must supersede thi
 rather than edit it, and the trimming is pinned because a stored untrimmed value would list
 something no validation accepted.
 
-## Worker launchability is an advisory view, not a dispatch gate
+## Worker launchability uses an unlocked admission check
 
-`GET /v1/agents` reports `launchable`, `blocked`, or `unverified` for the
-worker's default invocation. This is a live POSIX executable/cwd/PATH check,
-not a provider or remote-worker probe and not a prediction about a task with an
-explicit cwd. The check scans each matching entry outside the shared task lock
-and is not repeated for queued work. It is deliberately not cached: a worker
-installed or removed between listings should change the result without a reload.
+Discovery reports a live local check for the default invocation. A direct task
+checks its effective cwd and command outside the shared lock and refuses a known
+blocker before creation, after checking for a replay. Admission rechecks replay
+and the registry identity under the lock; filesystem state can still change.
+Queued work reaches actual process startup, which is authoritative. Internal
+workflow attempts also reach startup so failed attempts retain configured retries.
+HTTP and unsupported-platform workers remain unverified rather than probed.
 
-This narrows the original #480 no-task requirement: only syntactically invalid
-command/cwd settings in a still-current registry entry refuse a new direct task
-with `503 agent_not_launchable`, after idempotent replay. Missing or changed
-executables/directories and internal work are left to actual process startup.
-Path-related startup failures record a failed attempt (and allow configured
-workflow retries); do not add filesystem admission checks under the shared lock
-or suppress retry attempts to make discovery and launch appear identical. #480
-stays open for owner sign-off on this scope.
 ## The release-check timer can migrate independently of Relay services
 
 Owners must be able to replace a legacy automatic update job without rerunning
