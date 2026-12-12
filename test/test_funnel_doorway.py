@@ -341,8 +341,8 @@ class EndToEndTests(unittest.TestCase):
             key = run("key-add", "connector-a", "toy").stdout.strip()
             other = run("key-add", "connector-b", "toy").stdout.strip()
             port = free_port()
-            host = "relay.tail0123.ts.net"
-            server = subprocess.Popen([*cli, "serve", "--port", str(port), "--public-host", host],
+            host = f"127.0.0.1:{port}"
+            server = subprocess.Popen([*cli, "serve", "--port", str(port)],
                                       env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             try:
                 def rpc(method, params=None, bearer=key, path="/mcp", request_host=host,

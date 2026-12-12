@@ -424,3 +424,10 @@ API to the cloud. Use a separate connector key store and fixed-profile tools
 before Relay dispatch; never replay an ambiguous send. Consequence: the
 connector can see approved aliases and its own job ID/status, but never the
 Relay task ID, prompt, paths, output, or any owner endpoint.
+
+## Pin the execution environment for public jobs
+
+A queued worker can change after approval. Include the content-addressed image
+in the approved profile and require Relay to check it again at launch. Public
+requests cannot select local toy profiles. The operator must verify the image
+and the isolation runtime before enabling any real work.
