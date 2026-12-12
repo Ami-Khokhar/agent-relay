@@ -42,10 +42,11 @@ class WorkerLaunchabilityTests(unittest.TestCase):
         launch = self.listing(relay)["local"]
         self.assertEqual(launch["status"], "blocked")
         self.assertEqual(launch["reason"], "worker_command_unavailable")
-        mcp = McpClient(relay.base)
+        mcp = McpClient(relay.base, env={"AGENT_RELAY_URL": relay.base})
         self.addCleanup(mcp.close)
         listed = mcp.call_tool("list_agents", {})
         payload = json.loads(listed["content"][0]["text"])
+        self.assertIn("agents", payload, payload.get("error"))
         self.assertEqual(payload["agents"][0]["launchability"], launch)
 
         request = dict(agentId="local", input="test", requestId="same")
