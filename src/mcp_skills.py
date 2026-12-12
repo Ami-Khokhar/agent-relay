@@ -4,7 +4,6 @@ from __future__ import annotations
 import hashlib
 import re
 import stat
-from pathlib import Path
 
 VERSION = "2026-07-28"
 PREFIX = "io.modelcontextprotocol/"
