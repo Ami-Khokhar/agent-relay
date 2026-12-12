@@ -344,18 +344,20 @@ def dispatch_tool(db, principal, profiles, name, args, now=None):
         raise Refusal("invalid_arguments")
 
 
-def approval_view(row, profile, automatic=False):
+def approval_view(row, profile, auto_root=None):
     effective = {"agentId": profile["agentId"], "cwd": profile["cwd"], "input": profile["input"],
                  "readOnly": True, "requestId": "doorway-" + row["id"]}
     if "doorwayPin" in profile:
         effective["doorwayPin"] = profile["doorwayPin"]
-        effective["doorwayAuto"] = automatic
+        effective["doorwayAuto"] = auto_root is not None
+        if auto_root is not None:
+            effective["doorwayState"] = str(auto_root.resolve(strict=True))
     # Job ID and connector identity bind the exact effective payload to one request.
     digest = fingerprint([row["id"], row["principal"], row["profile"], row["request_id"], effective])
     return effective, digest
 
 
-def inspect_job(db, profiles, job, now, *, automatic=False):
+def inspect_job(db, profiles, job, now, *, auto_root=None):
     row = db.execute("SELECT * FROM jobs WHERE id=?", (job,)).fetchone()
     if not row:
         raise Refusal("unknown_job")
@@ -371,15 +373,15 @@ def inspect_job(db, profiles, job, now, *, automatic=False):
         profile = dict(profile, input=task[0])
     elif fingerprint(profile) != row["config_hash"]:
         raise Refusal("profile_changed")
-    return row, approval_view(row, profile, automatic)
+    return row, approval_view(row, profile, auto_root)
 
 
-def approve(db, profiles, job, digest, relay, now=None, *, automatic=False):
+def approve(db, profiles, job, digest, relay, now=None, *, auto_root=None):
     if re.fullmatch(r"[a-f0-9]{64}", digest) is None:
         raise Refusal("invalid approval digest")
     with transaction(db):
         now = int(time.time()) if now is None else now
-        row, (effective, expected) = inspect_job(db, profiles, job, now, automatic=automatic)
+        row, (effective, expected) = inspect_job(db, profiles, job, now, auto_root=auto_root)
         if not hmac.compare_digest(digest, expected):
             raise Refusal("approval_code_mismatch")
         profile = profiles[row["profile"]]
@@ -387,13 +389,13 @@ def approve(db, profiles, job, digest, relay, now=None, *, automatic=False):
             verdict = db.execute("SELECT verdict FROM screening WHERE job=?", (job,)).fetchone()[0]
             if verdict not in {"allow", "review", "escalate"}:
                 raise Refusal("assessment_required")
-            if automatic:
+            if auto_root is not None:
                 if profile["mode"] != "auto" or verdict != "allow":
                     raise Refusal("manual_approval_required")
-        elif automatic:
+        elif auto_root is not None:
             raise Refusal("manual_approval_required")
         db.execute("UPDATE jobs SET status='claimed' WHERE id=?", (job,))
-        db.execute("INSERT INTO events(at,kind,principal,job,detail) VALUES(?,?,?,?,?)", (now, "auto_granted" if automatic else "approval_granted", row["principal"], job, ""))
+        db.execute("INSERT INTO events(at,kind,principal,job,detail) VALUES(?,?,?,?,?)", (now, "auto_granted" if auto_root is not None else "approval_granted", row["principal"], job, ""))
     # Claim is the authorization point. A revoke serialized before it wins.
     # No replay is permitted after claiming, including after a lost reply.
     try:
@@ -444,7 +446,7 @@ def route_next(db, root, relay, screen, key):
                 WHERE verdict IS NULL AND status='pending' AND expires>? ORDER BY created""", (now,)):
             job = entry[0]
             try:
-                row, (payload, digest) = inspect_job(db, profiles, job, now, automatic=True)
+                row, (payload, digest) = inspect_job(db, profiles, job, now, auto_root=root)
             except Refusal:
                 continue
             profile = profiles[row["profile"]]
@@ -469,7 +471,7 @@ def route_next(db, root, relay, screen, key):
             deny(db, job, now)
     if verdict == "allow" and profile["mode"] == "auto":
         try:
-            approve(db, profiles_at(root), job, digest, relay, automatic=True)
+            approve(db, profiles_at(root), job, digest, relay, auto_root=root)
         except (Refusal, OSError):
             # A concurrent revocation, refusal or ambiguous send never triggers a retry.
             db.execute("INSERT INTO events(at,kind,job) VALUES(?,?,?)",

@@ -57,6 +57,7 @@ class ScreenedIntake(unittest.TestCase):
         self.assertEqual((method, path), ("POST", "/v1/doorway-tasks"))
         self.assertEqual(body["input"], self.args["task"])
         self.assertTrue(body["doorwayAuto"])
+        self.assertEqual(body["doorwayState"], str(self.root.resolve()))
         self.assertEqual(self.submit()["status"], "queued")
 
     def test_no_bypass_before_screening_or_after_outage(self):
@@ -135,6 +136,12 @@ class ScreenedIntake(unittest.TestCase):
         _, (_, digest) = d.inspect_job(self.db, self.profiles, job, self.now)
         with patch.dict(os.environ, env):
             owner = d.local_relay(relay.port)
+            with self.assertRaises(d.RelayAdmissionRefusal) as refusal:
+                owner("POST", "/v1/doorway-tasks", {
+                    "agentId": "reader", "input": "test", "cwd": str(self.root),
+                    "readOnly": True, "doorwayAuto": True, "doorwayPin": pin,
+                    "doorwayState": "invalid-directory"})
+            self.assertIn("doorway_policy_mismatch", str(refusal.exception))
             d.approve(self.db, self.profiles, job, digest, owner)
             task = self.db.execute("SELECT relay_id FROM jobs WHERE id=?", (job,)).fetchone()[0]
             self.assertEqual(relay.wait_task(task)["status"], "completed")
