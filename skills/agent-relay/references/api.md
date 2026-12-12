@@ -428,7 +428,18 @@ A task whose time runs out while the relay is still locating git metadata ends `
 
 ## MCP tools
 
+The default local stdio surface implements `initialize`, `tools/list`, `ping` and
+`tools/call`. With `AGENT_RELAY_MCP_SKILLS` unset or set to `1`, it also
+implements `server/discover`, `skills/*` and `resources/*` as described in
+[`docs/mcp-skills.md`](../../../docs/mcp-skills.md). Setting it to `0` disables
+those additional methods. `serverInfo.version` in the legacy initialize reply
+follows the installed release. Its wire shape and the tool catalog are unchanged.
+
 The MCP server (JSON-RPC 2.0 over stdio, one JSON object per line) implements:
+
+A request reusing an id that is already in flight receives JSON-RPC `-32600`
+(`duplicate in-flight request id`). Modern request cancellation does not cancel
+the underlying Relay task.
 
 - `initialize` → `{ protocolVersion: "2025-06-18", capabilities, serverInfo, instructions }`.
   `instructions` carries the usage guidance, an optional cached release notice, and — when the

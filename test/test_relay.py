@@ -775,12 +775,12 @@ class SubmitWaitEvictionTests(unittest.TestCase):
         while time.monotonic() < deadline:
             with server.LOCK:
                 running = [item for item in server.TASKS.values()
-                           if item["status"] == "running"]
+                           if item["status"] == "running" and "_proc" in item]
                 if running:
                     task = running[0]
                     break
             time.sleep(0.01)
-        self.assertIsNotNone(task, "the submission never started a task")
+        self.assertIsNotNone(task, "the submission never started an adapter process")
         try:
             # The waiter is blocked in the real _wait_for_terminal; the store's own eviction
             # (_purge_expired / _make_room) drops the task through _forget, whose notify_all
