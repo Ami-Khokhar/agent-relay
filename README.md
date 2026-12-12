@@ -89,6 +89,19 @@ bash scripts/install-service.sh --uninstall
 
 The installer supervises the relay and, when the checkout contains `src/artifact_server.py`, the artifact service beside it (API on 43126, artifact content on 43127). A checkout without the artifact service prints where artifacts live and how to start them instead of omitting them. The installer writes an `agent-relay` command into `~/.local/bin`. If that directory is not on your `PATH` (the macOS default), it prints the `export PATH="$HOME/.local/bin:$PATH"` line to add. In one call, `agent-relay info` prints the relay URL the service was installed with, the artifact release page, the token path and the checkout the relay runs from. `--uninstall` removes the wrapper and services it installed and leaves a file it did not write. The command does not start the MCP server, so the registration blocks above keep their absolute `src/mcp_server.py` paths.
 
+### Choose delegation preferences
+
+On first setup, `agent-relay preferences configure` opens a short profile choice. Press Enter
+for Medium. A fresh unattended setup also initializes Medium. Existing users keep the relay's
+previous delegation behavior until they configure preferences. To configure from a source
+checkout without `agent-relay` on your `PATH`, run `python3 src/cli.py preferences configure`.
+For example, set preferred workers with
+`agent-relay preferences set routing '{"light":"pi","review":"codex"}'`.
+Agents can propose changes but cannot apply them. Review pending suggestions with
+`agent-relay preferences proposals`, then approve one with
+`agent-relay preferences approve ID` from an interactive owner terminal. See
+[Delegation preferences](docs/delegation-preferences.md) for profiles, scopes, and limits.
+
 The default install schedules a release check that runs the checkout's
 `src/release_discovery.py`, so a checkout missing that file is rejected before
 anything is created or scheduled. When the checkout contains `scripts/update.sh`
@@ -594,6 +607,8 @@ An agent the relay started can delegate further. The relay supports that under a
 - `AGENT_RELAY_MAX_DELEGATION_DEPTH` (default `2`; `0` forbids delegation) caps levels below the root task (`409 delegation_depth_exceeded`), and `AGENT_RELAY_MAX_DELEGATED_TASKS` (default `20`) caps the tasks one root's tree can create (`429 delegation_budget_exhausted`).
 
 The lineage is cooperative, not a sandbox: a child that can reach the relay chooses its own `parentTaskId`. Omitting it starts a new root task outside these limits, and naming another stored task (task IDs are visible through `GET /v1/tasks`) applies that task's `delegateTo` and depth instead. Against a hostile child these limits are advisory; they stop accidental loops and runaway fan-out. If an agent must not delegate, do not configure the relay's MCP server or API access for it, and set `"delegateTo": []` as a second guard.
+
+Delegation preferences help an orchestrator judge when and how much to delegate. Small, clear tasks are usually best handled directly. Delegate when requested or when parallel work, specialist knowledge, or independent review is likely to improve the result. Read `get_delegation_policy` and `get_usage` before planning multi-step delegation. Agents can propose preference changes for owner review, but cannot approve them. The owner manages preferences with `agent-relay preferences`. See [Delegation preferences](docs/delegation-preferences.md) for profiles, scopes, tools, and API routes. These preferences have no dollar or spend limits, and lineage remains cooperative.
 
 ## Scope and operation
 
