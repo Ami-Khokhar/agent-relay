@@ -195,9 +195,13 @@ class TeamStore:
                 raise TeamError(400, "invalid_roster", "Participant role, harness, model, and agentId must be strings")
         if limits is None:
             limits = {}
-        if not isinstance(limits, dict) or any(k not in ("max_messages", "max_elapsed_seconds", "max_concurrency", "max_resumes") for k in limits):
-            raise TeamError(400, "invalid_limits", "Limits may include max_messages, max_elapsed_seconds, max_concurrency, and max_resumes")
-        if any(not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v) or v <= 0 for v in limits.values()):
+        allowed = ("max_messages", "max_elapsed_seconds", "max_concurrency", "max_resumes", "auto_resume")
+        if not isinstance(limits, dict) or any(k not in allowed for k in limits):
+            raise TeamError(400, "invalid_limits", "Limits may include max_messages, max_elapsed_seconds, max_concurrency, max_resumes, and auto_resume")
+        if "auto_resume" in limits and not isinstance(limits["auto_resume"], bool):
+            raise TeamError(400, "invalid_limits", "auto_resume must be a boolean")
+        if any(not isinstance(v, (int, float)) or isinstance(v, bool) or not math.isfinite(v) or v <= 0
+               for k, v in limits.items() if k != "auto_resume"):
             raise TeamError(400, "invalid_limits", "Configured limits must be positive numbers")
         if any(k in limits and not isinstance(limits[k], int) for k in ("max_messages", "max_concurrency", "max_resumes")):
             raise TeamError(400, "invalid_limits", "Message, concurrency, and resume limits must be integers")
@@ -606,6 +610,38 @@ class TeamStore:
             db.execute("UPDATE assignments SET revision=?, updated=? WHERE id=?",
                        (revision - 1, _now(), assignment_id))
             return True
+
+    def record_resume_blocked(self, run_id, assignment_id, attempt_id, reason):
+        """Record once that an attempt could not resume, and why."""
+        self._require_ids(run_id=run_id, assignment_id=assignment_id)
+        if not isinstance(attempt_id, str) or not attempt_id.strip():
+            raise TeamError(400, "invalid_attempt", "Attempt ID must be a nonempty string")
+        if not isinstance(reason, str) or not reason.strip():
+            raise TeamError(400, "invalid_reason", "A resume block reason is required")
+        with self._db() as db:
+            run = self._run(db, run_id)
+            if run["closed"]:
+                return False
+            if self._resume_blocked(db, run_id, assignment_id, attempt_id):
+                return False
+            self._event(db, run_id, "resume_blocked", "relay", json.dumps({
+                "priorAttemptId": attempt_id, "reason": reason.strip(),
+            }), assignment_id=assignment_id)
+            return True
+
+    def resume_blocked(self, run_id, assignment_id, attempt_id):
+        """Whether this attempt already has a recorded resume block."""
+        self._require_ids(run_id=run_id, assignment_id=assignment_id)
+        with self._db(write=False) as db:
+            self._run(db, run_id)
+            return self._resume_blocked(db, run_id, assignment_id, attempt_id)
+
+    @staticmethod
+    def _resume_blocked(db, run_id, assignment_id, attempt_id):
+        row = db.execute("SELECT 1 FROM events WHERE run_id=? AND kind='resume_blocked'"
+                         " AND assignment_id=? AND body LIKE ? LIMIT 1",
+                         (run_id, assignment_id, f'%"{attempt_id}"%')).fetchone()
+        return row is not None
 
     def list_attempts(self, run_id):
         self._require_ids(run_id=run_id)

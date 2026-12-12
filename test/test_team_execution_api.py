@@ -515,6 +515,100 @@ class TeamExecutionAPI(unittest.TestCase):
         if task_id:
             server._wait_for_terminal(task_id, 5000)
 
+    def interrupted_edit(self, auto_resume, commit, limits=None):
+        script = ("import json, sys\n"
+                  "sys.stdin.read()\n"
+                  "print(json.dumps({'protocolVersion': 'relay.adapter/v1', 'status': 'completed',"
+                  " 'output': 'ok'}))\n")
+        server.AGENTS = {"worker": {
+            "id": "worker", "type": "stdio", "command": sys.executable,
+            "args": ["-c", script], "cwd": self.tmp.name,
+            "allowedRoots": [self.tmp.name], "inheritEnv": False,
+            "timeoutMs": 10000, "communication": "poll"}}
+        _, created = self.call("POST", "/v1/teams", body={
+            "objective": "auto", "participants": [{"id": "worker", "agentId": "worker"}],
+            "limits": {"auto_resume": auto_resume, **(limits or {})}})
+        run_id = created["team"]["id"]
+        self.assertEqual(self.call("POST", f"/v1/teams/{run_id}/phase", body={
+            "phase": "specification", "spec": "acceptance", "approved": True})[0], 200)
+        self.assertEqual(self.call("POST", f"/v1/teams/{run_id}/phase", body={
+            "phase": "build"})[0], 200)
+        _, assigned = self.call("POST", f"/v1/teams/{run_id}/assignments", body={
+            "participantId": "worker", "assignment": "implement"})
+        assignment_id = assigned["team"]["assignments"][0]["id"]
+        source = os.path.join(self.tmp.name, "source")
+        os.makedirs(source)
+        git = shutil.which("git")
+        if not git:
+            self.skipTest("git is required")
+
+        def run(*args):
+            return subprocess.check_output([git, "-C", source, *args], text=True).strip()
+
+        run("init", "--quiet")
+        with open(os.path.join(source, "base.txt"), "w", encoding="utf-8") as handle:
+            handle.write("base\n")
+        run("add", "base.txt")
+        run("-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "--quiet",
+            "-m", "base")
+        base = run("rev-parse", "HEAD")
+        run("branch", "relay/test", base)
+        attempt = server.TEAM_STORE.prepare_attempt(
+            run_id, assignment_id, "first", "prompt", assignment_revision=1,
+            purpose="implementation")
+        server.TEAM_STORE.record_attempt_submission(run_id, attempt["id"], "task-1", "queued")
+        server.TEAM_STORE.record_dispatch_provenance(
+            run_id, assignment_id, 1, source, base, branch="relay/test", worktree=source,
+            after_seq=0)
+        server.TEAM_STORE.mark_interrupted(run_id, attempt["id"], {"reason": "restart"})
+        if commit:
+            run("checkout", "--quiet", "relay/test")
+            with open(os.path.join(source, "work.txt"), "w", encoding="utf-8") as handle:
+                handle.write("checkpoint\n")
+            run("add", "work.txt")
+            run("-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "--quiet",
+                "-m", "checkpoint")
+        return run_id, assignment_id, attempt["id"]
+
+    def test_auto_resume_continues_an_interrupted_edit(self):
+        run_id, _, _ = self.interrupted_edit(True, commit=True)
+        outcomes = server._auto_resume(server.TEAM_STORE, server.TEAM_STORE.get_run(run_id))
+        self.assertEqual(len(outcomes), 1)
+        self.assertEqual(outcomes[0]["revision"], 2)
+        self.assertEqual(server.TEAM_STORE.get_run(run_id)["assignments"][0]["revision"], 2)
+        self.assertIn(outcomes[0]["attempt"]["status"], ("preparing", "queued", "running"))
+        task_id = outcomes[0]["attempt"].get("task_id")
+        if task_id:
+            server._wait_for_terminal(task_id, 5000)
+
+    def test_auto_resume_records_one_blocked_event_without_a_checkpoint(self):
+        run_id, _, _ = self.interrupted_edit(True, commit=False)
+        view = server.TEAM_STORE.get_run(run_id)
+        self.assertEqual(server._auto_resume(server.TEAM_STORE, view), [])
+        self.assertEqual(server._auto_resume(server.TEAM_STORE, view), [])
+        events = [event for event in server.TEAM_STORE.get_run(run_id)["events"]
+                  if event["kind"] == "resume_blocked"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(json.loads(events[0]["body"])["reason"], "checkpoint_missing")
+        self.assertEqual(server.TEAM_STORE.get_run(run_id)["assignments"][0]["revision"], 1)
+
+    def test_auto_resume_is_off_without_the_run_flag(self):
+        run_id, _, _ = self.interrupted_edit(False, commit=True)
+        self.assertEqual(server._auto_resume(server.TEAM_STORE, server.TEAM_STORE.get_run(run_id)), [])
+        self.assertEqual(server.TEAM_STORE.get_run(run_id)["assignments"][0]["revision"], 1)
+
+    def test_auto_resume_records_one_time_limit_block(self):
+        run_id, _, _ = self.interrupted_edit(True, commit=True,
+                                             limits={"max_elapsed_seconds": 1})
+        time.sleep(1.1)
+        view = server.TEAM_STORE.get_run(run_id)
+        self.assertEqual(server._auto_resume(server.TEAM_STORE, view), [])
+        self.assertEqual(server._auto_resume(server.TEAM_STORE, view), [])
+        events = [event for event in server.TEAM_STORE.get_run(run_id)["events"]
+                  if event["kind"] == "resume_blocked"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(json.loads(events[0]["body"])["reason"], "time_limit")
+
     def test_none_editing_refusal_precedes_the_worktree_requirement(self):
         run_id, assignment_id = self.editing_team({"communication": "none"})
         status, refused = self.call("POST", f"/v1/teams/{run_id}/dispatch", body={

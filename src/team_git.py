@@ -88,12 +88,14 @@ def run(git_path, cwd, *args, timeout, allow=(0,), hooks_path=None):
     return result
 
 
-@contextmanager
-def exclusive_lock(path, timeout, busy_message):
-    """Hold an advisory exclusive lock on ``path`` or fail after ``timeout``."""
+def acquire(path, timeout, busy_message):
+    """Hold an advisory exclusive lock on ``path`` or fail after ``timeout``.
+
+    Returns the open descriptor. The caller keeps it for as long as it owns the lock
+    and releases it with ``release``; the OS also releases it when the process exits.
+    """
     fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
     deadline = time.monotonic() + timeout
-    acquired = False
     try:
         while True:
             try:
@@ -104,7 +106,7 @@ def exclusive_lock(path, timeout, busy_message):
                         os.write(fd, b"\0")
                     os.lseek(fd, 0, os.SEEK_SET)
                     msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                break
+                return fd
             except OSError as exc:
                 # Only contention is retried; EBADF/ENOLCK/EINVAL mean the lock
                 # itself cannot work and must surface immediately.
@@ -113,13 +115,26 @@ def exclusive_lock(path, timeout, busy_message):
                 if time.monotonic() >= deadline:
                     raise LockTimeout(busy_message) from None
                 time.sleep(0.05)
-        acquired = True
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def release(fd):
+    """Release a descriptor returned by ``acquire``."""
+    if fcntl:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    else:  # pragma: no cover - exercised on Windows
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    os.close(fd)
+
+
+@contextmanager
+def exclusive_lock(path, timeout, busy_message):
+    """Hold an advisory exclusive lock on ``path`` for the duration of the block."""
+    fd = acquire(path, timeout, busy_message)
+    try:
         yield
     finally:
-        if acquired:
-            if fcntl:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            else:  # pragma: no cover - exercised on Windows
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-        os.close(fd)
+        release(fd)
