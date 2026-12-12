@@ -1,5 +1,11 @@
 # Scoped Relay doorway: loopback pilot
 
+> **Synthetic loopback lab only.** Use fresh private directories and toy workspaces.
+> The lab uses `lab.sqlite3` and local `lab-profiles.json`. It refuses previous
+> pilot and broker state. Do not copy or rename existing databases or credentials.
+> This experiment has no Jev screening or native worker isolation. For the current
+> broker and its security controls see [Funnel Doorway](funnel-doorway.md).
+
 Agent Relay remains a local runtime. This separate, opt-in listener is a narrow
 MCP tool provider. It is not a team participant, inbound message channel,
 public tunnel, or permission to expose the owner listener.
@@ -37,7 +43,7 @@ separately:
 ```sh
 umask 077
 mkdir -p ~/.agent-relay/doorway
-cat > ~/.agent-relay/doorway/profiles.json <<'JSON'
+cat > ~/.agent-relay/doorway/lab-profiles.json <<'JSON'
 {
   "toy-check": {
     "agentId": "reader",
@@ -137,7 +143,7 @@ proxies. Do not tunnel it, attach a company repo, or reuse either role's key.
    `inbox-profiles.json` containing a JSON array such as `["toy"]`. This is
    the inbox's entire profile configuration; do not copy any local profile
    definitions to it. In the second directory, write the existing doorway
-   `profiles.json` mapping the exact `toy` alias to the isolated
+   `lab-profiles.json` mapping the exact `toy` alias to the isolated
    credential-free read-only toy worker documented above.
 2. Run `python3 -m src.doorway_poll --state /tmp/example-inbox init-runner-key`.
    Copy only its owner-only `runner.key` file **locally** to

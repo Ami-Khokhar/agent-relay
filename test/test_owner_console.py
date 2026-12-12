@@ -25,8 +25,8 @@ class ConsoleTests(unittest.TestCase):
         names.write_text('["toy","second"]')
         names.chmod(0o600)
         for part in (self.inbox, self.local):
-            with contextlib.closing(door.connect(part / "doorway.sqlite3")):
-                (part / "doorway.sqlite3").chmod(0o600)
+            with contextlib.closing(door.connect(part / "lab.sqlite3")):
+                (part / "lab.sqlite3").chmod(0o600)
         self.teams = teams / "teams.sqlite3"
         self.store = TeamStore(self.teams)
         self.team = self.store.create_run("private objective", "lead", [{"id":"worker","agentId":"worker"}], None)["id"]
@@ -68,7 +68,7 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(self.call("POST", "/session", {"code": code})[0], 401)
 
     def test_bootstrap_read_default_content_opt_in_no_team_writes(self):
-        paths = [self.teams, self.inbox / "doorway.sqlite3", self.local / "doorway.sqlite3"]
+        paths = [self.teams, self.inbox / "lab.sqlite3", self.local / "lab.sqlite3"]
         original = [p.read_bytes() for p in paths]
         self.assertEqual(self.call("GET", "/summary")[0], 401)
         self.assertEqual(self.call("POST", "/session", {"code": self.state.bootstrap}, origin=False)[0], 403)
@@ -179,7 +179,7 @@ class ConsoleTests(unittest.TestCase):
         self.sign_in()
         with self.state.database(self.inbox, write=True) as db:
             db.execute("DROP TABLE key_expiry")
-        file = self.inbox / "doorway.sqlite3"
+        file = self.inbox / "lab.sqlite3"
         before = file.read_bytes()
         self.assertEqual(self.call("GET", "/summary")[0], 503)
         self.assertEqual(file.read_bytes(), before)

@@ -291,7 +291,7 @@ def main():
             with (root / "runner.key").open("x") as f:
                 f.write("runner_" + secrets.token_urlsafe(32) + "\n")
             return
-        with contextlib.closing(door.connect(root / "doorway.sqlite3")) as db:
+        with contextlib.closing(door.connect(root / "lab.sqlite3")) as db:
             if cfg.command == "key-add":
                 profiles = advertised(root)
                 print(door.issue(db, cfg.name, cfg.profiles, profiles))
