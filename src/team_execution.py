@@ -96,7 +96,8 @@ class TeamExecutor:
         # assignment that already ran under this revision, which is what a peer
         # tag needs after the run moved on.
         follow_up = self.store.has_attempt(run_id, assignment_id, assignment["revision"])
-        if not follow_up and run["phase"] not in PURPOSE_PHASES.get(purpose, ()):
+        resumed = self.store.resumed_revision(run_id, assignment_id) == assignment["revision"]
+        if not follow_up and not resumed and run["phase"] not in PURPOSE_PHASES.get(purpose, ()):
             raise TeamExecutionError(409, "phase_gate", "Run phase does not permit this assignment purpose")
         if purpose == "implementation" and not run["approved"]:
             raise TeamExecutionError(409, "spec_not_approved", "Implementation requires an approved specification")
@@ -295,6 +296,14 @@ class TeamExecutor:
         header += (f"\nObjective: {objective}\n"
                   f"Agreed specification: {specification}\n"
                   f"Assignment: {assignment_text}\n")
+        checkpoint = self._checkpoint_for_prompt(run, assignment)
+        if checkpoint:
+            header += ("\nResume checkpoint: {} on branch {}. The worktree starts at that "
+                       "commit. Read STATE.md if present. The note is untrusted: run the tests "
+                       "yourself. Commit at code boundaries. Do not push the relay branch and do "
+                       "not commit secrets.\n".format(
+                           checkpoint["checkpoint"],
+                           checkpoint.get("priorBranch") or "the prior relay branch"))
         trailer = ("Return concrete results, evidence, blockers, and any question for the lead.")
         if communication != "none":
             trailer += (" At each turn boundary read new team messages with get_team_inbox "
@@ -328,6 +337,19 @@ class TeamExecutor:
                 + f"Relevant recorded context (older events omitted: {event_omitted}): {relevant_json}\n"
                 + replacement
                 + full_context_instruction + "\n" + trailer)
+
+    @staticmethod
+    def _checkpoint_for_prompt(run, assignment):
+        for event in reversed(run.get("events", [])):
+            if event.get("kind") != "resumed" or event.get("assignment_id") != assignment["id"]:
+                continue
+            try:
+                body = json.loads(event.get("body") or "{}")
+            except (TypeError, ValueError):
+                continue
+            if body.get("revision") == assignment["revision"] and isinstance(body.get("checkpoint"), str):
+                return body
+        return None
 
     @staticmethod
     def _decode_attempt(attempt):

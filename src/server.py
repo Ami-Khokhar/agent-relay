@@ -38,7 +38,7 @@ import update_transaction
 from teams import COMMUNICATION_CAPABILITIES, EDITING_PURPOSES, MESSAGE_KINDS, TeamError
 from team_execution import TeamExecutionError, TeamExecutor
 from team_history import TeamHistoryError, export_run_history
-from team_worktrees import WorktreeError, provision_edit_worktree
+from team_worktrees import WorktreeError, checkpoint_for, provision_edit_worktree
 from team_wake import TeamWake
 from workflows import STEP_ID_RE, WORKFLOW_STATUSES, WorkflowEngine
 
@@ -1831,6 +1831,15 @@ def _within(root, candidate):
         return False
 
 
+def _team_source_allowed(agent, source):
+    """Whether the agent's configured roots contain the recorded source repository."""
+    roots = [os.path.realpath(root) for root in (agent.get("allowedRoots") or [])
+             if isinstance(root, str)]
+    if agent.get("cwd"):
+        roots.append(os.path.realpath(agent["cwd"]))
+    return any(_within(root, os.path.realpath(source)) for root in roots)
+
+
 def _has_path_syntax(value):
     """Is this a nonempty filesystem path without doing any filesystem I/O?"""
     if not isinstance(value, str) or not value or "\0" in value:
@@ -2611,14 +2620,12 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
     if existing is None and provenance:
         source, base = provenance.get("source_repo"), provenance.get("base_commit")
         if source and base:
-            roots = [os.path.realpath(root) for root in (agent.get("allowedRoots") or []) if isinstance(root, str)]
-            if agent.get("cwd"):
-                roots.append(os.path.realpath(agent["cwd"]))
-            source = os.path.realpath(source)
-            if not any(_within(root, source) for root in roots):
+            if not _team_source_allowed(agent, source):
                 raise TeamExecutionError(403, "source_repo_not_allowed", "Recorded source repository is outside configured roots")
+            source = os.path.realpath(source)
             try:
-                worktree = provision_edit_worktree(source, STATE_DIR, run_id, participant["id"], base, TRUSTED_GIT)
+                worktree = provision_edit_worktree(source, STATE_DIR, run_id, participant["id"], base,
+                                                   TRUSTED_GIT, revision=assignment["revision"])
             except WorktreeError as exc:
                 raise TeamExecutionError(400, "worktree_failed", str(exc)) from exc
             cwd, branch = worktree["cwd"], worktree["branch"]
@@ -2653,6 +2660,72 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
                                          branch=branch, worktree=cwd, after_seq=after_seq)
     _drain()
     return attempt
+
+
+def _team_resume(store, run_id, assignment_id):
+    """Resume an interrupted edit from its branch tip on a new revision."""
+    run = store.get_run(run_id)
+    assignment = next((item for item in run["assignments"] if item["id"] == assignment_id), None)
+    if assignment is None:
+        raise TeamExecutionError(404, "assignment_not_found", "Assignment was not found")
+    if assignment.get("purpose") not in EDITING_PURPOSES:
+        raise TeamExecutionError(409, "resume_not_editing",
+                                 "Only prototype and implementation assignments can resume")
+    provenance = store.get_dispatch_provenance(run_id, assignment_id, assignment["revision"])
+    if provenance is None:
+        raise TeamExecutionError(409, "resume_provenance_missing",
+                                 "The assignment has no recorded worktree to resume")
+    attempts = [item for item in store.list_attempts(run_id)
+                if item.get("assignment_id") == assignment_id]
+    latest = max(attempts, key=lambda item: (item.get("created") or 0, item["id"]), default=None)
+    if latest is None or latest.get("status") != "interrupted":
+        raise TeamExecutionError(409, "resume_not_interrupted", "Only an interrupted attempt can resume")
+    try:
+        point = checkpoint_for(provenance, TRUSTED_GIT)
+    except WorktreeError as exc:
+        raise TeamExecutionError(409, "resume_no_checkpoint", str(exc)) from exc
+    if point["unsafe"]:
+        raise TeamExecutionError(409, "checkpoint_unsafe",
+                                 "The checkpoint commits secret paths: " + ", ".join(point["unsafe"]))
+    if point["commit"] == provenance.get("base_commit"):
+        raise TeamExecutionError(409, "checkpoint_missing",
+                                 "The stopped attempt made no commit after its base")
+    participant = next((item for item in run["participants"]
+                        if item["id"] == assignment["participant_id"]), None)
+    if participant is None or not participant.get("agentId"):
+        raise TeamExecutionError(409, "agent_not_configured",
+                                 "Assignment participant has no configured agent")
+    agent = AGENTS.get(participant["agentId"])
+    if agent is None:
+        raise TeamExecutionError(409, "agent_not_configured",
+                                 "Assignment participant has no configured agent")
+    if not _team_source_allowed(agent, provenance.get("source_repo")):
+        raise TeamExecutionError(403, "source_repo_not_allowed",
+                                 "Recorded source repository is outside configured roots")
+    request_id = "resume:" + hashlib.sha256(
+        "\0".join((run_id, assignment_id, latest["id"], point["commit"])).encode("utf-8")).hexdigest()
+    # Admission comes before the durable revision bump, exactly as a fresh dispatch
+    # does; a refused resume must leave the assignment at its old revision.
+    existing = _team_executor(store).admit(run_id, assignment_id, request_id)
+    if existing is not None:
+        return {"attempt": existing, "checkpoint": point["commit"],
+                "revision": assignment["revision"], "priorAttempt": latest["id"]}
+    revision = store.resume_assignment(run_id, assignment_id, point["commit"], latest["id"])
+    try:
+        attempt = _team_dispatch_callback(store, run_id, assignment_id, request_id,
+                                          {"source_repo": provenance.get("source_repo"),
+                                           "base_commit": point["commit"]})
+    except BaseException:
+        # A failure after the bump would strand the assignment at a revision with no
+        # provenance and no attempt, so put the old revision and event back.
+        try:
+            store.abort_resume(run_id, assignment_id, revision)
+        except Exception:
+            logging.exception("resume rollback failed run=%s assignment=%s revision=%s",
+                              run_id, assignment_id, revision)
+        raise
+    return {"attempt": attempt, "checkpoint": point["commit"], "revision": revision,
+            "priorAttempt": latest["id"]}
 
 
 def _refresh_team_run(store, run_id):
@@ -3391,7 +3464,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"questions": view["questions"]})
             if action == "artifacts":
                 return self._json(200, {"artifacts": view["artifacts"]})
-        if action in ("assignments", "phase", "close", "reopen", "dispatch", "summary", "artifacts", "history", "question_answer") and not owner:
+        if action in ("assignments", "phase", "close", "reopen", "dispatch", "resume", "summary", "artifacts", "history", "question_answer") and not owner:
             return self._json(403, {"error": "forbidden"})
         if method != "POST":
             return self._json(405, {"error": "method_not_allowed"})
@@ -3428,6 +3501,15 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(exc.status, {"error": exc.code, "message": exc.message})
                 return self._json(202 if attempt.get("status") in ("queued", "running", "preparing") else 200,
                                   {"attempt": attempt})
+            elif action == "resume":
+                assignment_id = body.get("assignmentId")
+                if not isinstance(assignment_id, str):
+                    return self._json(400, {"error": "invalid_request"})
+                try:
+                    result = _team_resume(store, run_id, assignment_id)
+                except TeamExecutionError as exc:
+                    return self._json(exc.status, {"error": exc.code, "message": exc.message})
+                return self._json(202, result)
             elif action == "ack":
                 event_id = body.get("eventId")
                 if not isinstance(event_id, str):
