@@ -19,7 +19,7 @@ import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
-from urllib.request import HTTPRedirectHandler, Request
+from urllib.request import HTTPRedirectHandler, Request as Request  # Re-export for safe_update.
 
 import release_discovery
 

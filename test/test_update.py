@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import plistlib
 import shutil
 import subprocess
@@ -10,7 +11,6 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
-from urllib.error import URLError
 from urllib import request as urlrequest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -590,6 +590,246 @@ exit 0
     def _install(self, env, *args):
         return subprocess.run(["bash", INSTALL_SERVICE, *args], env=env, cwd=ROOT,
                               capture_output=True, text=True, timeout=30)
+
+    def _migration_fixture(self, tmp, system):
+        checkout = os.path.join(tmp, "checkout with & spaces")
+        env = self._env(tmp, checkout, system=system)
+        self._fake_checkout(checkout)
+        # If any command actually executed the checker, the fixture would fail.
+        Path(checkout, "src", "release_discovery.py").write_text(
+            "raise AssertionError('installer ran the checker')\n", encoding="utf-8")
+        log = os.path.join(tmp, "service-manager.log")
+        systemctl = f'''echo "systemctl $*" >> "{log}"
+case "$2:$4" in
+  show:LoadState)
+    if [ -f "$HOME/systemd-reloaded" ]; then state=loaded
+    else
+      case "$6" in
+        agent-relay-update.service) state="${{UPDATE_SERVICE_LOAD_STATE:-loaded}}" ;;
+        *) state="${{TIMER_LOAD_STATE:-loaded}}" ;;
+      esac
+    fi
+    printf '%s\\n' "$state"
+    [ "$state" != not-found ]
+    exit $? ;;
+  show:FragmentPath)
+    if [ "$6" = "${{NONCANONICAL_UNIT:-none}}" ]; then
+      printf '%s\\n' "/usr/lib/systemd/user/$6"
+    else
+      printf '%s\\n' "$HOME/.config/systemd/user/$6"
+    fi ;;
+  show:DropInPaths)
+    if [ "$6" = "${{DROP_IN_UNIT:-none}}" ] ||
+       {{ [ -f "$HOME/systemd-reloaded" ] && [ "$6" = "${{POST_RELOAD_DROP_IN_UNIT:-none}}" ]; }}; then
+      printf '%s\\n' "/etc/systemd/user/$6.d/override.conf"
+    fi ;;
+  show:ActiveState)
+    [ "${{UPDATE_SERVICE_LOAD_STATE:-loaded}}" != not-found ] || exit 1
+    printf '%s\\n' "${{UPDATE_JOB_STATE:-inactive}}" ;;
+  daemon-reload:*) touch "$HOME/systemd-reloaded" ;;
+esac
+[ "$2" != "${{FAIL_MANAGER_OPERATION:-none}}" ]
+'''
+        launchctl = f'''echo "launchctl $*" >> "{log}"
+case "$1:$2" in
+  print:*/com.agent-relay.update)
+    if [ "${{UPDATE_JOB_STATE:-inactive}}" = absent ]; then exit 1; fi
+    if [ "${{UPDATE_JOB_STATE:-inactive}}" = active ]; then
+      printf 'active count = 1\\nstate = running\\npid = 77\\n'
+    else
+      printf 'active count = 0\\nstate = not running\\n'
+    fi
+    ;;
+esac
+[ "$1" != "${{FAIL_MANAGER_OPERATION:-none}}" ]
+'''
+        for name, body in (("systemctl", systemctl), ("launchctl", launchctl),
+                           ("git", f'echo "unexpected git $*" >> "{log}"; exit 99\n'),
+                           ("curl", f'echo "unexpected curl $*" >> "{log}"; exit 99\n')):
+            stub = Path(tmp, "stubs", name)
+            stub.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+            stub.chmod(0o755)
+        wrapper = Path(tmp, ".local", "bin", "agent-relay")
+        wrapper.parent.mkdir(parents=True)
+        wrapper.write_text("someone else's wrapper\n", encoding="utf-8")
+        if system == "Darwin":
+            directory = Path(tmp, "Library", "LaunchAgents")
+            siblings = [directory / "com.agent-relay.plist",
+                        directory / "com.agent-relay.artifacts.plist"]
+            updates = [directory / "com.agent-relay.update.plist"]
+        else:
+            directory = Path(tmp, ".config", "systemd", "user")
+            siblings = [directory / "agent-relay.service", directory / "agent-relay-artifacts.service"]
+            updates = [directory / "agent-relay-update.service", directory / "agent-relay-update.timer"]
+        directory.mkdir(parents=True)
+        for sibling in siblings:
+            sibling.write_text("untouched service\n", encoding="utf-8")
+        for update in updates:
+            update.write_text(f"legacy {checkout}/scripts/update.sh\n", encoding="utf-8")
+        preserved = {path: (path.read_bytes(), path.stat().st_mtime_ns)
+                     for path in [wrapper, *siblings]}
+        return checkout, env, updates, preserved
+
+    def assert_migration_preserved(self, files):
+        for file, snapshot in files.items():
+            self.assertEqual((file.read_bytes(), file.stat().st_mtime_ns), snapshot, file)
+
+    def test_update_timer_only_migrates_both_platforms_without_touching_services(self):
+        for system in ("Darwin", "Linux"):
+            with self.subTest(system=system), tempfile.TemporaryDirectory() as tmp:
+                checkout, env, updates, preserved = self._migration_fixture(tmp, system)
+                env["AGENT_RELAY_UPDATE_INTERVAL_SECS"] = "3600"
+                for _ in range(2):
+                    result = self._install(env, "--update-timer-only")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("notification-only release check installed", result.stdout)
+                    self.assert_migration_preserved(preserved)
+                    calls = self._take_log(tmp)
+                    if system == "Darwin":
+                        domain = f"gui/{os.getuid()}"
+                        job = f"{domain}/com.agent-relay.update"
+                        self.assertEqual(calls, [f"launchctl print {job}",
+                                                 f"launchctl bootout {job}",
+                                                 f"launchctl bootstrap {domain} {updates[0]}"])
+                        timer = self._read_update_plist(tmp)
+                        self.assertEqual(timer["ProgramArguments"], [
+                            PYTHON, f"{checkout}/src/release_discovery.py", "--cache-offer"])
+                        self.assertEqual(timer["StartInterval"], 3600)
+                    else:
+                        mutations = [call for call in calls if " show " not in call]
+                        self.assertEqual(mutations, [
+                            "systemctl --user stop agent-relay-update.timer",
+                            "systemctl --user daemon-reload",
+                            "systemctl --user enable --now agent-relay-update.timer",
+                        ])
+                        self.assertIn("systemctl --user show -p ActiveState --value agent-relay-update.service",
+                                      calls)
+                        after_reload = calls[calls.index("systemctl --user daemon-reload") + 1:-1]
+                        self.assertEqual(after_reload, [
+                            f"systemctl --user show -p {prop} --value agent-relay-update.{unit}"
+                            for unit in ("service", "timer")
+                            for prop in ("LoadState", "FragmentPath", "DropInPaths")
+                        ])
+                        body = updates[0].read_text(encoding="utf-8")
+                        self.assertIn(f'ExecStart="{PYTHON}" "{checkout}/src/release_discovery.py" --cache-offer', body)
+                        self.assertIn("OnUnitActiveSec=3600", updates[1].read_text(encoding="utf-8"))
+                    self.assertTrue(all("scripts/update.sh" not in p.read_text() for p in updates))
+
+    def test_update_timer_only_refuses_running_legacy_job_without_rewriting(self):
+        for system in ("Darwin", "Linux"):
+            with self.subTest(system=system), tempfile.TemporaryDirectory() as tmp:
+                _, env, updates, preserved = self._migration_fixture(tmp, system)
+                old = {path: path.read_bytes() for path in updates}
+                env["UPDATE_JOB_STATE"] = "active"
+                result = self._install(env, "--update-timer-only")
+                self.assertEqual(result.returncode, 1)
+                self.assertNotIn("notification-only release check installed", result.stdout)
+                self.assert_migration_preserved(preserved)
+                self.assertEqual({path: path.read_bytes() for path in updates}, old)
+                calls = self._take_log(tmp)
+                if system == "Darwin":
+                    self.assertEqual(calls, [f"launchctl print gui/{os.getuid()}/com.agent-relay.update"])
+                else:
+                    self.assertEqual([call for call in calls if " show " not in call],
+                                     ["systemctl --user stop agent-relay-update.timer"])
+                    self.assertIn("systemctl --user show -p ActiveState --value agent-relay-update.service",
+                                  calls)
+                    self.assertIn("timer remains paused", result.stderr)
+
+    def test_update_timer_only_validates_before_any_manager_changes(self):
+        for bad_input in ("missing", "syntax", "interval", "symlink", "conflict"):
+            with self.subTest(bad_input=bad_input), tempfile.TemporaryDirectory() as tmp:
+                checkout, env, updates, preserved = self._migration_fixture(tmp, "Linux")
+                args = ["--update-timer-only"]
+                checker = Path(checkout, "src", "release_discovery.py")
+                if bad_input == "missing":
+                    checker.unlink()
+                elif bad_input == "syntax":
+                    checker.write_text("def (\n", encoding="utf-8")
+                elif bad_input == "interval":
+                    env["AGENT_RELAY_UPDATE_INTERVAL_SECS"] = "0"
+                elif bad_input == "symlink":
+                    updates[0].unlink()
+                    updates[0].symlink_to(next(iter(preserved)))
+                else:
+                    args.append("--uninstall")
+                result = self._install(env, *args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("notification-only release check installed", result.stdout)
+                self.assertEqual(self._take_log(tmp), [])
+                self.assert_migration_preserved(preserved)
+
+    def test_update_timer_only_handles_absent_legacy_job(self):
+        for system in ("Darwin", "Linux"):
+            with self.subTest(system=system), tempfile.TemporaryDirectory() as tmp:
+                _, env, updates, preserved = self._migration_fixture(tmp, system)
+                for path in updates:
+                    path.unlink()
+                env.update(UPDATE_JOB_STATE="absent" if system == "Darwin" else "inactive",
+                           TIMER_LOAD_STATE="not-found", UPDATE_SERVICE_LOAD_STATE="not-found")
+                result = self._install(env, "--update-timer-only")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_migration_preserved(preserved)
+                self.assertTrue(all(path.is_file() for path in updates))
+                calls = self._take_log(tmp)
+                self.assertFalse(any(" stop " in call or " bootout " in call for call in calls))
+                if system == "Linux":
+                    self.assertIn("systemctl --user show -p LoadState --value agent-relay-update.service",
+                                  calls)
+                    self.assertNotIn("systemctl --user show -p ActiveState --value agent-relay-update.service",
+                                     calls)
+
+    def test_update_timer_only_refuses_systemd_overrides_before_pausing(self):
+        for setting in ("DROP_IN_UNIT", "NONCANONICAL_UNIT"):
+            for unit in ("agent-relay-update.service", "agent-relay-update.timer"):
+                with self.subTest(setting=setting, unit=unit), tempfile.TemporaryDirectory() as tmp:
+                    _, env, updates, preserved = self._migration_fixture(tmp, "Linux")
+                    old = {path: path.read_bytes() for path in updates}
+                    env[setting] = unit
+                    result = self._install(env, "--update-timer-only")
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("noncanonical fragment or drop-ins", result.stderr)
+                    self.assertNotIn("notification-only release check installed", result.stdout)
+                    self.assertEqual({path: path.read_bytes() for path in updates}, old)
+                    self.assertTrue(all(" show " in call for call in self._take_log(tmp)))
+                    self.assert_migration_preserved(preserved)
+
+    def test_update_timer_only_checks_effective_systemd_units_before_arming(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, env, _, preserved = self._migration_fixture(tmp, "Linux")
+            env["POST_RELOAD_DROP_IN_UNIT"] = "agent-relay-update.service"
+            result = self._install(env, "--update-timer-only")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("noncanonical fragment or drop-ins", result.stderr)
+            self.assertNotIn("notification-only release check installed", result.stdout)
+            self.assertEqual([call for call in self._take_log(tmp) if " show " not in call], [
+                "systemctl --user stop agent-relay-update.timer", "systemctl --user daemon-reload",
+            ])
+            self.assert_migration_preserved(preserved)
+
+    def test_update_timer_only_replaces_one_inode_without_mutating_hardlinked_unit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, env, updates, preserved = self._migration_fixture(tmp, "Linux")
+            updates[0].unlink()
+            sibling = next(iter(preserved))
+            os.link(sibling, updates[0])
+            result = self._install(env, "--update-timer-only")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assert_migration_preserved(preserved)
+            self.assertNotEqual(sibling.stat().st_ino, updates[0].stat().st_ino)
+            self.assertIn("release_discovery.py", updates[0].read_text())
+
+    def test_update_timer_only_manager_error_does_not_report_success(self):
+        for system, fail in (("Darwin", "bootstrap"), ("Linux", "enable")):
+            with self.subTest(system=system), tempfile.TemporaryDirectory() as tmp:
+                _, env, _, preserved = self._migration_fixture(tmp, system)
+                env["FAIL_MANAGER_OPERATION"] = fail
+                result = self._install(env, "--update-timer-only")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("may leave its timer inactive", result.stdout)
+                self.assertNotIn("release-check timer installed:", result.stdout)
+                self.assertNotIn("notification-only release check installed", result.stdout)
+                self.assert_migration_preserved(preserved)
 
     def test_plain_install_also_installs_the_update_timer(self):
         with tempfile.TemporaryDirectory() as tmp:
