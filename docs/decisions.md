@@ -458,18 +458,15 @@ This pilot deliberately omits public transport and vendor integration;
 hosted identity, pairing, revocation reconciliation and isolation remain
 separate release requirements.
 
-### Validate the Tailscale Funnel route without publishing Relay
+## Validate the Tailscale Funnel route without publishing Relay
 
-**Context:** The cloud client's ability to call a private machine cannot be
-inferred from a loopback integration test. Production job execution and
-connector compatibility have different acceptance checks.
-
-**Decision:** Test Funnel with a standalone, constant-only MCP endpoint and a
-disposable credential before making a scoped Relay endpoint reachable.
-
-**Consequence:** Probe success confirms connector reachability and
-authentication only. It grants no local job, filesystem, or owner API access
-and does not authorize deployment.
+The cloud client's ability to call a private machine cannot be inferred from a
+loopback integration test, and production job execution and connector
+compatibility have different acceptance checks. Test Funnel with a standalone,
+constant-only MCP endpoint and a disposable credential before making a scoped
+Relay endpoint reachable. Consequence: probe success confirms connector
+reachability and authentication only; it grants no local job, filesystem, or
+owner API access and does not authorize deployment.
 
 
 ## Keep cloud job requests on a separate scoped MCP listener
