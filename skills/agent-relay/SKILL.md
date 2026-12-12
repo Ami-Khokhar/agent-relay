@@ -279,7 +279,7 @@ curl -sS -H "$AUTH" -X DELETE "http://127.0.0.1:43124/v1/tasks/$ID"        # can
 
 **Via MCP** tools:
 
-- `list_agents {}` → registered agents.
+- `list_agents {}` → registered agents. When present, `launchability` is an advisory check of the default local command, cwd, and PATH; a permitted task-specific cwd may change the result. It does not verify provider login, quota, readiness, or capacity.
 - `delegate { agentId, input, sessionId?, requestId?, timeoutMs?, cwd?, options?, readOnly?, waitMs? }` → task.
   Without `waitMs` it returns the queued task at once. With `waitMs`, `delegate` long-polls
   and returns the terminal task, or the current task
@@ -653,6 +653,8 @@ relay rejects malformed envelopes, non-string `output`/`error`, and failures wit
 | Task `failed`, error starts `read_only_git_unknown:` | A `readOnly` sandboxed task's `cwd` is in a git repository but git could not locate its metadata, so the relay did not run it with less protection. Fix git for that directory (the relay ignores the global git config, so `safe.directory` there does not apply) or submit without `readOnly`. |
 | Task `failed`, error starts with a submission code (`read_only_unsupported:`, `unknown_option:`, `cwd_required:` ...) | The registry was reloaded while the task was queued and the new entry no longer allows what the task asked for. Resubmit against the current `list_agents`. |
 | `413 command_input_too_large` | Input exceeds `A2A_RELAY_MAX_COMMAND_INPUT_BYTES`; use a `stdio` adapter for large prompts. |
+| `503 agent_not_launchable` | A new direct task has a blocked local command or effective cwd. Fix the path or registry setting. No task was created; a normal idempotent replay still wins. |
+| Task `failed`, error starts `worker_start_failed:` | The process could not start because of a path or executable error. Check the command, effective cwd, and PATH on the relay host. This task was accepted, and a workflow can retry it; `list_agents` is advisory. |
 | `503 task_capacity_reached` | Store full of non-terminal tasks; raise `A2A_RELAY_MAX_TASKS`/`A2A_RELAY_MAX_ACTIVE` or wait. |
 | `409 idempotency_conflict` | Same `requestId` reused with different fields; use a new ID. |
 | `401 unauthorized` | Send `Authorization: Bearer` with `~/.config/agent-relay/token`, or the same `AGENT_RELAY_TOKEN` the relay uses. |

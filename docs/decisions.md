@@ -47,6 +47,16 @@ path read `model` or `tags` contradicts a public contract and must supersede thi
 rather than edit it, and the trimming is pinned because a stored untrimmed value would list
 something no validation accepted.
 
+## Worker launchability uses an unlocked admission check
+
+Discovery reports a live local check for the default invocation. A direct task
+checks its effective cwd and command outside the shared lock and refuses a known
+blocker before creation, after checking for a replay. Admission rechecks replay
+and the registry identity under the lock; filesystem state can still change.
+Dispatch repeats the check outside the lock before process startup. Internal
+workflow attempts also reach dispatch so failed attempts retain configured retries.
+HTTP and unsupported-platform workers remain unverified rather than probed.
+
 ## The release-check timer can migrate independently of Relay services
 
 Owners must be able to replace a legacy automatic update job without rerunning
@@ -419,6 +429,26 @@ Narrowing the Bearer pattern to 16+ token characters stopped a prose mention ("B
 ## The 2026-11-09 branch audit is resolved, with one branch retained
 
 The eight branches named in #277 have a recorded disposition. Six landed another way: `claude/agent-options` in #61, `feat/role-based-workers` in #174, `claude/deployed-version` in #57, `claude/wait-signals` in #58, `claude/no-input-echo` in #55, and `add-agent-relay-skill` in the shipped skill. `chore/local-docs-and-skills` is dead: its factory and gatekeeper material is deliberately local-only under the documentation policy from #140, not a shipped path. `feat/named-sessions` remains wanted and is tracked in #468; the branch stays until that issue lands. The six landed branches and the dead one were deleted. Consequence: a local branch either maps to a merged commit, a live issue, or a recorded local-only decision.
+
+## A known doorway admission refusal is not an unknown dispatch
+
+A Relay owner API response is evidence of non-dispatch only when it is a
+complete bounded JSON document matching an explicit pre-enqueue status/error
+pair. Those claims finish as `refused`; only the operator gets the diagnostic
+code. Transport failures, redirects, 5xx, and other responses remain ambiguous,
+preserve their single-use claim and require local reconciliation. Neither
+outcome retries a prior request automatically.
+
+## Exercise outbound doorway delivery before introducing a hosted boundary
+
+Use two private loopback state directories to test the role split: the
+inbox only knows scoped profile aliases and opaque jobs, while an outbound
+runner imports pending work. Only the local operator's exact approval can
+dispatch Relay. Delivery and status retries do not retry dispatch. The
+simulated inbox accepts only fixed status codes, not local task data.
+This pilot deliberately omits public transport and vendor integration;
+hosted identity, pairing, revocation reconciliation and isolation remain
+separate release requirements.
 
 ### Validate the Tailscale Funnel route without publishing Relay
 

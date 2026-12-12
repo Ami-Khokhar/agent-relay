@@ -53,6 +53,7 @@ next run is restarted, since an old relay cannot report counts).
   { "id": "claude", "name": "Claude Code", "description": "...",
     "model": "glm-5.3-flash", "tags": ["reviewer"],
     "adapter": "command", "timeoutMs": 900000,
+    "launchability": { "status": "launchable" },
     "cwd": "/path/to/project", "allowedRoots": ["/path/to/project"],
     "options": { "effort": ["low", "high"] },
     "readOnly": "supported", "readOnlySandboxed": true,
@@ -75,6 +76,18 @@ and `tags` appear only when the registry declares them: `model` is the model tha
 be a non-blank string and `tags` must be an array of non-blank strings; the model and every tag are
 stored trimmed, so the listing shows the values that were validated. A `?tag=` value is matched as
 sent and is not trimmed, so `?tag=%20reviewer` matches nothing.
+`launchability` describes the listed worker's default local invocation, not a
+particular task. On POSIX, `launchable` means the default working directory and
+the command on its effective PATH passed advisory local checks; it does not
+prove process startup, provider login, quota, model access, sandbox success, or
+availability of a slot. `blocked` includes a stable `reason` and a human
+`message`: `invalid_worker_command`, `invalid_worker_cwd`,
+`worker_command_unavailable`, or `worker_cwd_unavailable`. A valid task-specific
+`cwd` can override the listed default. `unverified` includes `http_not_probed`,
+`platform_not_checked`, or `local_inspection_failed`; no worker or remote probe is
+started by listing. Older relays may omit the field. Discovery results are
+snapshots, not admission guarantees.
+
 `GET /v1/agents?tag=<name>` keeps only the agents carrying that tag — an agent must carry every
 tag the query names, and an unknown tag returns an empty list rather than an error. `cwd`, `allowedRoots`, and
 `delegateTo` (the agents its tasks may delegate to) appear only when configured. `options`
@@ -398,6 +411,7 @@ Workflows: `queued`, `running`, `completed`, `failed`, `cancelled`. Workflow ste
 | 415 | `unsupported_media_type` | `POST /v1/tasks` or `POST /v1/workflows` without `content-type: application/json`. |
 | 429 | `delegation_budget_exhausted` | The root task's tree already created `AGENT_RELAY_MAX_DELEGATED_TASKS` tasks. |
 | 500 | `request_failed` | Unexpected server error (includes `message`). |
+| 503 | `agent_not_launchable` | A new direct task targeted the still-current local worker entry with a known blocked command or effective cwd. Includes a blocked `launchability` object. No task is created; an otherwise valid idempotent replay takes precedence. Admission checks run outside the shared lock and may become stale; dispatch repeats the check before actual process startup. |
 | 503 | `task_capacity_reached`, `workflow_capacity_reached`, `device_pressure` | Store full of non-terminal tasks or of runs with none finished (submissions and resumes alike); or a workflow submission while the host verdict is at or above the relay's admitBelow line, with the reading attached. |
 
 ### Task errors
@@ -408,6 +422,7 @@ A task can also end `failed` after it was accepted, with a code at the start of 
 | Code | Meaning |
 | --- | --- |
 | `read_only_unsupported`, `cwd_required`, `invalid_input`, `unknown_option`, `invalid_option_value` | A registry reload while the task was queued changed its agent, and the current entry no longer allows what the task asked for. The same codes as at submission; nothing ran. |
+| `worker_start_failed` | The accepted local task could not start because of a path or executable error. Inspect its effective cwd, command and PATH. A configured workflow can retry this failed attempt; unrelated startup errors keep their original text. |
 | `role_removed`, `role_input_too_large` | A role worker's task was queued and the reloaded entry either lost its `role` or carries instructions that no longer fit the command line. Nothing ran, and the record keeps the role it was accepted under. |
 | `team_communication_changed` | A registry reload while a team task was queued changed its worker to or from `communication: none`. No worker started and any unused participant credential was discarded. Changes between `poll` and `push` keep the admitted channel. Inspect the updated registry and use a new request ID to dispatch again if appropriate. |
 | `team_owner_token_exposed` | A queued communicable read-only team task would use the relay's sandbox while the owner token is present in the relay process environment. No worker started and any unused participant credential was discarded. Start the relay from its token file without the owner-token environment variables and submit a new request ID. The same policy can refuse initial admission with HTTP 409. |

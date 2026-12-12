@@ -1,0 +1,60 @@
+# Local owner console lab
+
+> **Synthetic loopback lab only.** Use fresh private directories and toy workspaces.
+> The lab uses `lab.sqlite3` and local `lab-profiles.json`. It refuses previous
+> pilot and broker state. Do not copy or rename existing databases or credentials.
+> This experiment has no Jev screening or native worker isolation. For the current
+> broker and its security controls see [Funnel Doorway](funnel-doorway.md).
+
+This is a separately started, loopback-only review lab, not a shipped service.
+Do not run it against office data or personal data during the review. It
+does not start Relay, the inbox, polling, a tunnel, agents, or any hosted
+services. See [the loopback inbox lab](cloud-doorway.md) for disposable
+inbox and runner setup. Use its current branch binaries (older inbox code
+will not enforce console key expiry). Initialize both state databases before
+starting the console, and keep the profiles/workers fictional and isolated.
+
+In a private terminal:
+
+```sh
+python3 -m src.owner_console \
+  --inbox-state /path/to/disposable-inbox \
+  --local-state /path/to/disposable-runner \
+  --team-db /path/to/disposable-team-state/teams.sqlite3
+```
+
+Open the printed numeric loopback URL, enter its one-use code and end the
+session when finished. Default launch has no key or job write controls.
+Restart with only the flags explicitly needed:
+
+- `--allow-key-management`: create keys for named inbox profiles with a
+  5–60 minute expiry; replace a specific revision without changing scopes;
+  revoke a specific revision. Replacement revokes the old key and inserts its
+  successor in one transaction. Keep only the one-time reveal; no plaintext
+  recovery. A dropped successful response requires an explicit new replacement.
+  Use an inbox that enforces expiry before using any generated key.
+- `--allow-job-denial`: locally deny a pending unexpired job. No browser
+  dispatch, approval, polling, refresh, or automatic retries. Approval is
+  deliberately the separate owner CLI and checks the exact job/digest.
+- `--show-conversation-text`: show bounded plain text on selection for the
+  explicitly selected existing team DB. Without it, the UI gets metadata
+  only. The DB is opened read-only; the console does not call Relay HTTP,
+  initialize teams, refresh runs, trigger notifications or wake workers.
+
+The browser receives a short-lived HttpOnly session cookie limited to the
+console API and an in-memory CSRF token; the console never imports a Relay
+owner credential. Host/Origin checks and no-store/no-cross-origin responses
+protect normal browser isolation. The same OS account, browser profile,
+extensions and other local processes/services are trusted in this toy lab:
+cookies are not isolated by port. Do not expose it through an external bind,
+proxy or tunnel, or run it on a shared/untrusted workstation.
+
+New pending jobs cannot outlive the issuing key’s original expiry.
+A revoke or replacement committed before the fresh inbox authorization
+blocks an already imported job. A revoke after that authorization commits
+does not retract its short grant or cancel a running worker. Imported
+approvals require the explicit `--inbox-port` flag in the owner CLI; the
+browser never turns cached cloud authority into a local approval.
+Hosted authentication, stable runner pairing/fencing, hosted revocation semantics, isolation and vendor acceptance are release decisions,
+not lab claims. No sending, rerunning, export, team mutations, or provider
+credit use is implemented by the console.
