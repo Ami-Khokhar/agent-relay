@@ -51,22 +51,10 @@ jobs:
         with:
           python-version: '3.12'
       # Run separately so other passing tests cannot mask a skipped enforcement case.
-      - name: Exercise native dispatch on loopback
+      - run: python scripts/verify.py mac
         env:
           NO_PROXY: '*'
           TMPDIR: /private/tmp
-        run: |
-          mkdir -p "$RUNNER_TEMP/diagnostics"
-          cat > "$RUNNER_TEMP/diagnostics/sitecustomize.py" <<'PY'
-          import faulthandler, os, sys
-          if sys.argv[0].endswith("server.py"):
-              trace = open(os.path.join(os.environ["RUNNER_TEMP"], "startup.trace"), "a")
-              faulthandler.dump_traceback_later(10, file=trace)
-          PY
-          PYTHONPATH="$RUNNER_TEMP/diagnostics" python scripts/verify.py mac || {
-            if test -f "$RUNNER_TEMP/startup.trace"; then cat "$RUNNER_TEMP/startup.trace"; fi
-            exit 1
-          }
       - run: python scripts/verify.py test/test_readonly.py
         env:
           NO_PROXY: '*'

@@ -13,7 +13,6 @@ import threading
 import time
 import unittest
 from contextlib import redirect_stderr
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 from urllib import error as urlerror
@@ -29,6 +28,13 @@ from server import default_config_path
 
 
 class RelayTests(unittest.TestCase):
+    def test_loopback_startup_does_not_wait_for_reverse_dns(self):
+        with mock.patch("socket.getfqdn", side_effect=AssertionError("unexpected DNS lookup")):
+            with server.RelayHTTPServer(("127.0.0.1", 0), server.Handler) as listener:
+                self.assertEqual(listener.server_name, "127.0.0.1")
+                self.assertGreater(listener.server_port, 0)
+
+
     def test_submits_and_polls_a_command_task_with_explicit_session_identity(self):
         relay = Relay({"id": "echo", "command": PYTHON,
                        "args": ["-c", 'import os,sys; print(os.environ["A2A_SESSION_ID"] + ":" + sys.argv[1])']})
@@ -733,7 +739,7 @@ class SubmitWaitEvictionTests(unittest.TestCase):
                                   "args": ["-c", "import time; time.sleep(30)"]}}
         server.TOKEN = "relay-test-token"
         server.TASKS, server.QUEUE, server.REQUEST_IDS, server.ACTIVE = {}, [], [], 0
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        self.httpd = server.RelayHTTPServer(("127.0.0.1", 0), server.Handler)
         self.addCleanup(self.restore)
         self.httpd.daemon_threads = True
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()

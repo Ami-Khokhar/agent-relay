@@ -19,6 +19,7 @@ import re
 import secrets
 import signal
 import socket
+import socketserver
 import stat
 import subprocess
 import sys
@@ -2629,6 +2630,15 @@ WORKFLOW_ENGINE = WorkflowEngine(
 )
 
 
+class RelayHTTPServer(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer's reverse DNS lookup can stall local startup on macOS.
+        if not is_loopback(self.server_address[0]):
+            return super().server_bind()
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "agent-relay"
@@ -3413,7 +3423,7 @@ def main():
     if hasattr(signal, "SIGHUP"):
         signal.signal(signal.SIGHUP, _reload_signal)
     try:
-        server = ThreadingHTTPServer((HOST, PORT), Handler)
+        server = RelayHTTPServer((HOST, PORT), Handler)
     except OSError as exc:
         if exc.errno == errno.EADDRINUSE:
             _log(f"error: port {PORT} is in use (another relay?); set A2A_RELAY_PORT", err=True)
