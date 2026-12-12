@@ -21,6 +21,7 @@ from urllib.error import HTTPError, URLError
 MAX_BODY = 8192
 MAX_PENDING = 3
 MAX_HISTORY = 4096
+MAX_STORED_JOBS = 8192
 MAX_LOCAL_PROFILES = 100
 MAX_CALLS = 30
 TTL = 900
@@ -82,6 +83,7 @@ def connect(path):
           kind TEXT NOT NULL, principal TEXT, job TEXT, detail TEXT NOT NULL DEFAULT '');
     """)
     # Additive migration for existing private databases.
+    db.execute("BEGIN IMMEDIATE")
     for table, columns in (("keys", {"created": "INTEGER NOT NULL DEFAULT 0", "expires": "INTEGER", "last_used": "INTEGER"}),
                            ("jobs", {"archived": "INTEGER NOT NULL DEFAULT 0"})):
         existing = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
@@ -89,6 +91,7 @@ def connect(path):
             if name not in existing:
                 db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
     db.execute("UPDATE keys SET created=coalesce(nullif(created,0),?)", (int(time.time()),))
+    db.commit()
     return db
 
 
@@ -144,17 +147,20 @@ def transaction(db):
         db.commit()
 
 
-def issue(db, name, scopes, profiles):
+def issue(db, name, scopes, profiles, now=None, ttl=90 * 86400):
     if not NAME.fullmatch(name) or not scopes or any(scope not in profiles for scope in scopes):
         raise Refusal("invalid connector name or profile scope")
+    now = int(time.time()) if now is None else now
+    if not isinstance(ttl, int) or not 60 <= ttl <= 366 * 86400:
+        raise Refusal("credential lifetime must be 60 seconds to 366 days")
     secret = secrets.token_urlsafe(32)
     principal = secrets.token_hex(16)
     with transaction(db):
         if db.execute("SELECT count(*) FROM keys").fetchone()[0] >= 256:
             raise Refusal("connector history limit")
-        db.execute("INSERT INTO keys(id,name,digest,scopes,created) VALUES(?,?,?,?,?)",
-                   (principal, name, hashlib.sha256(secret.encode()).hexdigest(), json.dumps(sorted(set(scopes))), int(time.time())))
-        db.execute("INSERT INTO events(at,kind,principal,detail) VALUES(?,?,?,?)", (int(time.time()), "key_issued", principal, ""))
+        db.execute("INSERT INTO keys(id,name,digest,scopes,created,expires) VALUES(?,?,?,?,?,?)",
+                   (principal, name, hashlib.sha256(secret.encode()).hexdigest(), json.dumps(sorted(set(scopes))), now, now + ttl))
+        db.execute("INSERT INTO events(at,kind,principal,detail) VALUES(?,?,?,?)", (now, "key_issued", principal, ""))
     return "relay_" + principal + "." + secret
 
 
@@ -166,9 +172,31 @@ def revoke(db, name):
     db.execute("INSERT INTO events(at,kind,principal,detail) VALUES(?,?,?,?)", (int(time.time()), "key_revoked", row["id"], ""))
 
 
-def archive(db, job):
+def rotate(db, name, scopes, profiles, now, ttl):
+    if not NAME.fullmatch(name) or not scopes or any(scope not in profiles for scope in scopes):
+        raise Refusal("invalid connector name or profile scope")
+    if not isinstance(ttl, int) or not 60 <= ttl <= 366 * 86400:
+        raise Refusal("credential lifetime must be 60 seconds to 366 days")
+    secret, principal = secrets.token_urlsafe(32), secrets.token_hex(16)
+    with transaction(db):
+        old = db.execute("SELECT id FROM keys WHERE name=? AND active=1", (name,)).fetchone()
+        if old is None:
+            raise Refusal("unknown connector")
+        db.execute("UPDATE keys SET active=0,name=NULL WHERE id=?", (old["id"],))
+        if db.execute("SELECT count(*) FROM keys").fetchone()[0] >= 256:
+            raise Refusal("connector history limit")
+        db.execute("INSERT INTO keys(id,name,digest,scopes,created,expires) VALUES(?,?,?,?,?,?)",
+                   (principal,name,hashlib.sha256(secret.encode()).hexdigest(),json.dumps(sorted(set(scopes))),now,now+ttl))
+        db.execute("INSERT INTO events(at,kind,principal,detail) VALUES(?,?,?,?)", (now,"key_rotated",principal,""))
+        db.execute("INSERT INTO events(at,kind,principal,detail) VALUES(?,?,?,?)", (now,"key_revoked",old["id"],"rotated"))
+    return "relay_" + principal + "." + secret
+
+
+def archive(db, job, now=None):
     row = db.execute("SELECT status,archived FROM jobs WHERE id=?", (job,)).fetchone()
-    if row is None or row["archived"] or row["status"] in ("pending", "claimed", "submitted", "queued", "running", "dispatch_unknown"):
+    now = int(time.time()) if now is None else now
+    expired_pending = row is not None and row["status"] == "pending" and db.execute("SELECT expires FROM jobs WHERE id=?", (job,)).fetchone()[0] <= now
+    if row is None or row["archived"] or (row["status"] == "pending" and not expired_pending) or row["status"] in ("claimed", "submitted", "queued", "running", "dispatch_unknown"):
         raise Refusal("job cannot be archived")
     db.execute("UPDATE jobs SET archived=1 WHERE id=?", (job,))
     db.execute("INSERT INTO events(at,kind,job,detail) VALUES(?,?,?,?)", (int(time.time()), "job_archived", job, ""))
@@ -180,6 +208,7 @@ def authenticate(db, header, now):
         raise Refusal("unauthorized")
     principal, secret = m.groups()
     digest = hashlib.sha256(secret.encode()).hexdigest()
+    expired = False
     with transaction(db):
         row = db.execute("SELECT * FROM keys WHERE id=? AND active=1", (principal,)).fetchone()
         if row is None or not hmac.compare_digest(digest, row["digest"]):
@@ -187,18 +216,23 @@ def authenticate(db, header, now):
         if row["expires"] is not None and row["expires"] <= now:
             db.execute("UPDATE keys SET active=0 WHERE id=?", (principal,))
             db.execute("INSERT INTO events(at,kind,principal,detail) VALUES(?,?,?,?)", (now,"key_expired",principal,""))
-            raise Refusal("unauthorized")
-        slot = now // 60
-        count = row["count"] if slot == row["window"] else 0
-        if count >= MAX_CALLS:
-            raise Refusal("rate_limited")
-        db.execute("UPDATE keys SET window=?,count=?,last_used=? WHERE id=?", (slot, count + 1, now, principal))
+            expired = True
+        else:
+            slot = now // 60
+            count = row["count"] if slot == row["window"] else 0
+            if count >= MAX_CALLS:
+                raise Refusal("rate_limited")
+            db.execute("UPDATE keys SET window=?,count=?,last_used=? WHERE id=?", (slot, count + 1, now, principal))
+    if expired:
+        raise Refusal("unauthorized")
     return principal
 
 
-def scoped(db, principal, profiles):
-    row = db.execute("SELECT scopes FROM keys WHERE id=? AND active=1", (principal,)).fetchone()
+def scoped(db, principal, profiles, now=None):
+    row = db.execute("SELECT scopes,expires FROM keys WHERE id=? AND active=1", (principal,)).fetchone()
     if row is None:
+        raise Refusal("unauthorized")
+    if row["expires"] is not None and row["expires"] <= (int(time.time()) if now is None else now):
         raise Refusal("unauthorized")
     return set(json.loads(row["scopes"])) & profiles.keys()
 
@@ -217,7 +251,7 @@ def dispatch_tool(db, principal, profiles, name, args, now=None):
         raise Refusal("invalid_arguments")
     with transaction(db):
         now = int(time.time()) if now is None else now
-        pool = scoped(db, principal, profiles)
+        pool = scoped(db, principal, profiles, now)
         if name == "list_profiles" and not args:
             return {"profiles": sorted(pool)}
         if name == "submit_job" and set(args) == {"profile", "requestId"}:
@@ -235,9 +269,12 @@ def dispatch_tool(db, principal, profiles, name, args, now=None):
                 if old["archived"]:
                     raise Refusal("request_id_archived")
                 return status(old, now)
-            history = db.execute("SELECT count(*) FROM jobs WHERE principal=?", (principal,)).fetchone()[0]
+            history = db.execute("SELECT count(*) FROM jobs WHERE principal=? AND archived=0", (principal,)).fetchone()[0]
             if history >= MAX_HISTORY:
                 raise Refusal("history_limit")
+            stored = db.execute("SELECT count(*) FROM jobs WHERE principal=?", (principal,)).fetchone()[0]
+            if stored >= MAX_STORED_JOBS:
+                raise Refusal("storage_limit")
             count = db.execute("""
                 SELECT count(*) FROM jobs WHERE principal=?
                 AND ((status='pending' AND expires>?) OR status IN ('claimed','submitted','queued','running'))
@@ -276,7 +313,7 @@ def inspect_job(db, profiles, job, now):
         raise Refusal("unknown_job")
     if row["status"] != "pending" or row["expires"] <= now:
         raise Refusal("job_not_pending")
-    if row["profile"] not in scoped(db, row["principal"], profiles):
+    if row["profile"] not in scoped(db, row["principal"], profiles, now):
         raise Refusal("profile_not_allowed")
     profile = profiles[row["profile"]]
     if fingerprint(profile) != row["config_hash"]:
@@ -301,13 +338,15 @@ def approve(db, profiles, job, digest, relay, now=None):
         result = relay("POST", path, effective)
     except RelayAdmissionRefusal:
         db.execute("UPDATE jobs SET status='refused' WHERE id=? AND status='claimed'", (job,))
+        db.execute("INSERT INTO events(at,kind,job,detail) VALUES(?,?,?,?)", (int(time.time()), "outcome", job, "refused"))
         raise
     relay_id = result.get("taskId") or result.get("id")
     if not isinstance(relay_id, str) or not NAME.fullmatch(relay_id):
         raise Refusal("unknown_dispatch_result; claim retained")
     reported = result.get("status")
-    db.execute("UPDATE jobs SET status=?,relay_id=? WHERE id=? AND status='claimed'",
-               (reported if isinstance(reported, str) and reported in STATES else "submitted", relay_id, job))
+    state = reported if isinstance(reported, str) and reported in STATES else "submitted"
+    db.execute("UPDATE jobs SET status=?,relay_id=? WHERE id=? AND status='claimed'", (state, relay_id, job))
+    db.execute("INSERT INTO events(at,kind,job,detail) VALUES(?,?,?,?)", (int(time.time()), "outcome", job, state))
 
 
 def deny(db, job, now):
@@ -315,6 +354,7 @@ def deny(db, job, now):
                          (job, now)).rowcount
     if not changed:
         raise Refusal("job_not_pending")
+    db.execute("INSERT INTO events(at,kind,job,detail) VALUES(?,?,?,?)", (now, "outcome", job, "denied"))
 
 
 @contextlib.contextmanager
@@ -357,14 +397,17 @@ def refresh_status(db, job, relay):
         predecessors = ("submitted", "queued", "running")
     # A late poll response cannot replace a higher state or any terminal result.
     placeholders = ",".join("?" for _ in predecessors)
-    db.execute(f"UPDATE jobs SET status=? WHERE id=? AND relay_id=? AND status IN ({placeholders})",
-               (state, job, row["relay_id"], *predecessors))
+    changed = db.execute(f"UPDATE jobs SET status=? WHERE id=? AND relay_id=? AND status IN ({placeholders})",
+                         (state, job, row["relay_id"], *predecessors)).rowcount
+    if changed:
+        db.execute("INSERT INTO events(at,kind,job,detail) VALUES(?,?,?,?)", (int(time.time()), "outcome", job, state))
 
 
 def resolve_unknown(db, job):
     if not db.execute("UPDATE jobs SET status='dispatch_unknown' WHERE id=? AND status='claimed'",
                       (job,)).rowcount:
         raise Refusal("job is not an unresolved claim")
+    db.execute("INSERT INTO events(at,kind,job,detail) VALUES(?,?,?,?)", (int(time.time()), "outcome", job, "dispatch_unknown"))
 
 
 def only_items(pairs):
@@ -526,7 +569,7 @@ class Doorway(BaseHTTPRequestHandler):
         except Refusal as exc:
             reason = str(exc)
             if reason not in {"invalid_arguments", "profile_not_allowed", "invalid_request_id",
-                              "request_id_conflict", "job_limit", "history_limit", "unknown_job", "tool_not_allowed", "unauthorized"}:
+                              "request_id_conflict", "request_id_archived", "job_limit", "history_limit", "storage_limit", "unknown_job", "tool_not_allowed", "unauthorized"}:
                 return self.respond(503)
             result["result"] = {"isError": True, "content": [{"type": "text", "text": reason}]}
         except (sqlite3.Error, OSError, RecursionError):
@@ -628,6 +671,7 @@ def main():
     key = sub.add_parser("key-add")
     key.add_argument("name")
     key.add_argument("profiles", nargs="+")
+    key.add_argument("--ttl", type=int, default=90 * 86400)
     sub.add_parser("key-revoke").add_argument("name")
     sub.add_parser("key-list")
     rotate = sub.add_parser("key-rotate")
@@ -635,6 +679,7 @@ def main():
     rotate.add_argument("profiles", nargs="+")
     rotate.add_argument("--ttl", type=int, default=90 * 86400)
     sub.add_parser("pending")
+    sub.add_parser("jobs")
     job = sub.add_parser("inspect")
     job.add_argument("job")
     job = sub.add_parser("approve")
@@ -669,26 +714,29 @@ def main():
                     print(f"Doorway listening at http://{authority}/mcp", flush=True)
                     server.serve_forever()
             elif args.command == "key-add":
-                print(issue(db, args.name, args.profiles, cfg))
+                print(issue(db, args.name, args.profiles, cfg, now, args.ttl))
             elif args.command == "key-revoke":
                 revoke(db, args.name)
             elif args.command == "key-list":
+                expired_keys = db.execute("SELECT id FROM keys WHERE active=1 AND expires<=?", (now,)).fetchall()
+                for key_row in expired_keys:
+                    db.execute("UPDATE keys SET active=0 WHERE id=?", (key_row["id"],))
+                    db.execute("INSERT INTO events(at,kind,principal,detail) VALUES(?,?,?,?)", (now,"key_expired",key_row["id"],""))
                 print(json.dumps([dict(r) for r in db.execute("SELECT id,name,scopes,active,created,expires,last_used FROM keys ORDER BY created")], indent=2))
             elif args.command == "key-rotate":
-                revoke(db, args.name)
-                credential = issue(db, args.name, args.profiles, cfg)
-                db.execute("UPDATE keys SET expires=? WHERE name=? AND active=1", (now + args.ttl, args.name))
-                print(credential)
+                print(rotate(db, args.name, args.profiles, cfg, now, args.ttl))
             elif args.command == "archive":
-                archive(db, args.job)
+                archive(db, args.job, now)
             elif args.command == "history":
                 if not 1 <= args.limit <= 1000:
                     parser.error("--limit must be 1..1000")
                 print(json.dumps([dict(r) for r in db.execute("SELECT at,kind,principal,job,detail FROM events ORDER BY id DESC LIMIT ?", (args.limit,))], indent=2))
             elif args.command == "pending":
                 print(json.dumps([dict(r) for r in db.execute(
-                    "SELECT id,profile,principal,expires FROM jobs WHERE status='pending' AND expires>? ORDER BY created",
+                    "SELECT id,profile,principal,expires,CASE WHEN expires<=? THEN 'expired' ELSE status END AS status FROM jobs WHERE status='pending' ORDER BY created",
                     (now,))], indent=2))
+            elif args.command == "jobs":
+                print(json.dumps([dict(r) for r in db.execute("SELECT id,profile,principal,created,expires,status,archived FROM jobs ORDER BY created DESC LIMIT 1000")], indent=2))
             elif args.command == "inspect":
                 row, (payload, digest) = inspect_job(db, cfg, args.job, now)
                 print(json.dumps({"job": row["id"], "connectorId": row["principal"], "expires": row["expires"],

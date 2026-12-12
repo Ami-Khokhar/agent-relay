@@ -39,12 +39,36 @@ credentials, or a hot-reloaded registry for this pilot.
    If Relay no longer has a known task, clients see `status_unavailable`, not
    a guessed outcome or an automatically replayed job.
 
+## Credential and history operations
+
+Connector keys expire after 90 days by default. Set a bounded lifetime with
+`key-add NAME PROFILE... --ttl SECONDS`; `key-list` reports scopes, expiry,
+active state and last use without displaying secret material. Rotate with
+`key-rotate NAME PROFILE... --ttl SECONDS`; rotation revokes the old key and
+creates its replacement as one database transaction. Revoke immediately with
+`key-revoke NAME`. Keep the new printed value in the client secret store.
+
+`pending` includes requests whose approval window elapsed, labeled `expired`.
+`jobs` lists up to 1,000 recent jobs, including unresolved or stale states.
+Use `refresh JOB_ID` or supervised `watch` from the local operator environment
+to check an accepted task. `history` shows bounded, sanitized credential,
+approval, outcome and archival events. It never records credentials or task
+payloads. A missing Relay task is `status_unavailable`; inspect Relay locally
+and do not retry dispatch. `resolve-unknown` records reconciliation without
+replaying the request.
+
+Archive terminal jobs or expired pending requests with `archive JOB_ID`.
+Archiving hides details from the connector but retains a request tombstone, so
+the same request ID cannot dispatch again. Archived rows still count toward a
+separate hard storage limit.
+
 ## Limits and statuses
 
 - A connector may have three outstanding jobs and make 30 calls per minute.
-  An unapproved request expires in 15 minutes. There are 4,096 job records per
-  connector and 256 connector records per installation; these include history.
-  Requests or key issuance are refused at the corresponding history cap.
+  An unapproved request expires in 15 minutes. There are 4,096 active job
+  records and 8,192 total (including tombstones) per connector, plus 256
+  connector records per installation. Requests or key issuance are refused at
+  the corresponding history cap.
 - `pending` waits for local approval; `deny JOB_ID` ends it as `denied`.
   `expired` means the approval window closed. `refused` means Relay rejected
   the job before enqueueing.
