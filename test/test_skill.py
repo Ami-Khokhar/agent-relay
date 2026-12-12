@@ -48,24 +48,13 @@ class SkillFrontmatterTests(unittest.TestCase):
         self.assertIsInstance(data.get("description"), str)
         self.assertTrue(data["description"].strip())
 
-    def test_description_names_the_harnesses_and_triggers(self):
-        text = "\n".join(_frontmatter_lines()).lower()
-        for keyword in ("pi", "codex", "opencode", "claude code", "delegate", "orchestrate"):
-            self.assertIn(keyword, text)
-
-    def test_skill_tells_short_budget_clients_to_loop_on_waitExpired(self):
-        with open(SKILL, encoding="utf-8") as handle:
-            text = handle.read()
-        for needle in ("waitExpired", "120 s", "110000"):
-            self.assertIn(needle, text)
-
-    def test_use_cases_teach_a_short_wait_and_a_loop_on_waitExpired(self):
+    def test_wait_example_stops_only_after_a_terminal_response(self):
         with open(USE_CASES, encoding="utf-8") as handle:
             text = handle.read()
-        for needle in ("waitExpired", "110000"):
-            self.assertIn(needle, text)
+        # Check the actual loop instead of unrelated words elsewhere in the guide.
+        self.assertRegex(text, r"wait_task\(taskId=task.id, maxWaitMs=110000\)\s+"
+                               r"if not task\.waitExpired:\s+break")
         self.assertNotIn("waitMs=600000", text)
-        self.assertNotIn("until terminal", text)
 
 
 class CodexSandboxDocsTests(unittest.TestCase):

@@ -194,10 +194,6 @@ class OptionsRegistryTests(unittest.TestCase):
 
 
 class ExampleRegistryTests(unittest.TestCase):
-    def test_the_example_registry_keeps_the_codex_network_option_off_by_omission(self):
-        codex = server.load_registry(EXAMPLE_REGISTRY)["codex"]
-        self.assertNotIn("sandbox_workspace_write.network_access", " ".join(codex["args"]))
-
     def test_example_network_option_advertises_only_on_runs_default_and_enabled_args_and_refuses_off(self):
         codex = server.load_registry(EXAMPLE_REGISTRY)["codex"]
         # Only the command boundary changes: print argv instead of launching Codex.
@@ -209,6 +205,7 @@ class ExampleRegistryTests(unittest.TestCase):
                           for agent in listing["agents"]], [("fake", ["on"])])
         default = relay.run_task(agentId="fake", input="default")
         self.assertEqual(default["status"], "completed")
+        self.assertNotIn("sandbox_workspace_write.network_access", default["output"])
         self.assertEqual(json.loads(default["output"]), [*codex["args"], "default"])
         enabled = relay.run_task(agentId="fake", input="enabled", options={"network": "on"})
         self.assertEqual(enabled["status"], "completed")

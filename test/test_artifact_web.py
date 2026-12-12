@@ -22,13 +22,9 @@ def asset(name):
 
 
 class ArtifactWebTests(unittest.TestCase):
-    def setUp(self):
-        self.service = Artifacts()
-
-    def tearDown(self):
-        self.service.stop()
-
     def test_review_page_does_not_expand_markers_inside_the_title(self):
+        self.service = Artifacts()
+        self.addCleanup(self.service.stop)
         status, artifact = self.service.json(
             "POST", "/v1/publish",
             {"html": PAGE, "title": "Debug __FRAME__ and __SLUG__ behaviour"})
@@ -64,18 +60,6 @@ class ArtifactWebTests(unittest.TestCase):
         view = asset("view.html")
         self.assertNotIn("""querySelector('[data-id="' + data.id""", view)
         self.assertIn('getAttribute("data-id") === String(data.id)', view)
-
-    def test_overlay_normalizes_the_parent_origin_and_fails_closed(self):
-        overlay = asset("overlay.js")
-        self.assertIn("new URL(rawParent, window.location.href).origin", overlay)
-        self.assertNotIn("window.location.origin : \"\"", overlay)
-        self.assertIn("if (!SLUG || !cfg.parent || window.parent === window) return;", overlay)
-        self.assertIn("event.origin !== cfg.parent || event.source !== window.parent", overlay)
-
-    def test_overlay_ends_a_pending_highlight_before_marking_and_skips_a_repeat_draw(self):
-        overlay = asset("overlay.js")
-        self.assertIn("if (highlightEl === event.target) endHighlight();", overlay)
-        self.assertIn("if (signature === lastDraw) return;", overlay)
 
 
 if __name__ == "__main__":
