@@ -68,8 +68,11 @@ def main(argv):
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(__doc__.strip().splitlines()[0])
         print("usage: agent-relay <command>\ncommands: " +
-              ", ".join(sorted((*commands, "doorway-pin <agent-id> <absolute-cwd>", "sessions"))))
+              ", ".join(sorted((*commands, "doorway-pin <agent-id> <absolute-cwd>", "sessions", "preferences"))))
         return 0
+    if argv[0] == "preferences":
+        import preferences_cli
+        return preferences_cli.main(argv[1:])
     if argv[0] == "sessions":
         try:
             _sessions(argv[1:])

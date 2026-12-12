@@ -301,6 +301,7 @@ class SetupPrintsArtifactsTests(unittest.TestCase):
                    # discovery failing. A caller pointed at a real checkout waits about
                    # five minutes (the suite took 312s in CI), so it can skip too.
                    "AGENT_RELAY_SKIP_SELF_TEST": "1"}
+            env.pop("AGENT_RELAY_PREFERENCES_FILE", None)
             result = subprocess.run(
                 ["bash", os.path.join(ROOT, "skills", "agent-relay", "scripts",
                                       "setup.sh")],
@@ -323,6 +324,7 @@ class SetupPrintsArtifactsTests(unittest.TestCase):
                                               "    def test_ok(self):\n"
                                               "        self.assertTrue(True)\n")
             env = {**os.environ, "HOME": tmp, "AGENT_RELAY_SOURCE": checkout}
+            env.pop("AGENT_RELAY_PREFERENCES_FILE", None)
             env.pop("AGENT_RELAY_SKIP_SELF_TEST", None)
             result = subprocess.run(
                 ["bash", os.path.join(ROOT, "skills", "agent-relay", "scripts",
@@ -339,6 +341,7 @@ class SetupPrintsArtifactsTests(unittest.TestCase):
                                               "    def test_broken(self):\n"
                                               "        self.fail('broken')\n")
             env = {**os.environ, "HOME": tmp, "AGENT_RELAY_SOURCE": checkout}
+            env.pop("AGENT_RELAY_PREFERENCES_FILE", None)
             env.pop("AGENT_RELAY_SKIP_SELF_TEST", None)
             result = subprocess.run(
                 ["bash", os.path.join(ROOT, "skills", "agent-relay", "scripts",

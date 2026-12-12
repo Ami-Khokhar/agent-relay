@@ -96,6 +96,24 @@ deleting any directory above those trees, reading the relay token, and connectin
 The sandbox does not block reads, other network access, or writes made for the agent by other
 local services; see the README section "What the sandbox blocks, and what it does not".
 
+### Delegation preferences
+
+`GET /v1/delegation/policy` returns `{ "configured": true, "policy": { ... } }` for the
+effective policy. Optional query parameters are `workspace`, `sessionId`, and `taskId`; choose
+at most one scope. A task ID must name a stored task. If no preference is configured, the relay
+reports its active limits and leaves profile-specific hints unset. `GET /v1/delegation/usage`
+returns current `{ "active", "max", "tree" }` usage; `tree` is `null` without a task scope,
+otherwise it reports delegated task `used`, `remaining`, and `max` for that root tree.
+
+`POST /v1/delegation/proposals` accepts `{ "changes": { ... }, "reason": "..." }` and optional
+`workspace`, `sessionId`, or `taskId` scope fields, returning `201` with a pending proposal.
+It does not apply changes. `GET /v1/delegation/history` returns `{ "history": [...] }`.
+These routes require the usual bearer token. MCP exposes `get_delegation_policy`, `get_usage`,
+`propose_policy_change`, and `list_policy_changes`. Agents may propose changes but cannot approve
+them; approval is an owner action through the interactive `agent-relay preferences` CLI.
+For profile values, scope precedence, judgment guidance, and cooperative-lineage limits, see
+[`docs/delegation-preferences.md`](../../../docs/delegation-preferences.md).
+
 ### `POST /v1/tasks`
 
 Body:
@@ -449,7 +467,7 @@ the underlying Relay task.
   source file this process actually imported, so a change elsewhere in the install never raises
   it, and the server never restarts itself: the client owns that process, and the relay picks
   up its own code on its next restart. Without such a change `instructions` has no notice.
-- `tools/list` → the fifteen tools below
+- `tools/list` → the available tools below
 - `ping`
 - `tools/call`
 
@@ -470,6 +488,10 @@ the underlying Relay task.
 | `cancel_workflow` | `{ workflowId }` | Cancelled run. |
 | `resume_workflow` | `{ workflowId, waitMs? }` | Restarted run; with `waitMs`, the terminal run. A wait above the relay's `A2A_RELAY_MAX_WAIT_MS` is clamped to that limit, never raised, and the result then carries `waitMs` and `waitClamped: true`. |
 | `get_pressure` | `{}` | The host reading, same payload as `GET /v1/pressure`. |
+| `get_delegation_policy` | `{ workspace?, sessionId?, taskId? }` | Effective preference policy for a scope. |
+| `get_usage` | `{ workspace?, sessionId?, taskId? }` | Current concurrency and optional task-tree usage. |
+| `propose_policy_change` | `{ changes, reason, workspace?, sessionId?, taskId? }` | Creates a pending suggestion for an owner; it does not apply the change. |
+| `list_policy_changes` | `{}` | Global delegation preference change history. |
 
 Each result is returned as `content: [{ type: "text", text: "<json>" }]` plus
 `structuredContent` holding the same object. Relay errors come back as `isError: true`

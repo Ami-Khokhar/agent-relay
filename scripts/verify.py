@@ -13,8 +13,10 @@ ROOT = Path(__file__).resolve().parents[1]
 GROUPS = {
     "doorway": ("doorway_* cloud_doorway owner_console funnel_* native_worker", "*doorway* owner_console screened_intake native_worker funnel_mcp_probe"),
     "core": ("server named_sessions cli pressure", "relay adapters cli_bin delegation options pressure queued_reload "
-             "security readonly roles task_render retention lifecycle http_wait discovery named_sessions"),
-    "mcp": ("mcp_server mcp_skills feedback", "mcp mcp_skills team_mcp e2e feedback skill"),
+             "security readonly roles task_render retention lifecycle http_wait discovery named_sessions preference_admission"),
+    "mcp": ("mcp_server mcp_skills feedback", "mcp mcp_skills team_mcp e2e feedback skill preferences_mcp"),
+    "preferences": ("delegation_preferences preferences_cli",
+                    "delegation_preferences preference_admission preferences_cli preferences_mcp"),
     "teams": ("team*", "team*"),
     "workflows": ("workflows", "workflows"),
     "updates": ("release_* safe_update update_*", "release_* safe_update* update*"),
