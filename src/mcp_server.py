@@ -966,10 +966,21 @@ def _relay_request(base_url, path, method="GET", body=None, timeout=10.0):
         return _http_request(base_url, path, method=method, body=body, timeout=timeout)
 
 
-def create_http_handler(base_url=None, timeout=None, artifacts_url=None):
+def _installed_server_info():
+    try:
+        version = release_discovery.installed_version()
+    except (release_discovery.DiscoveryError, UnicodeError):
+        # A broken source install should still be able to expose its tools.
+        version = "unknown"
+    return {"name": "agent-relay", "version": version}
+
+
+def create_http_handler(base_url=None, timeout=None, artifacts_url=None, *, server_info=None):
     base_url = base_url if base_url is not None else RELAY_URL
     timeout = timeout if timeout is not None else REQUEST_TIMEOUT_MS / 1000.0
     artifacts_url = artifacts_url if artifacts_url is not None else ARTIFACT_URL
+
+    server_info = _installed_server_info() if server_info is None else server_info
 
     def handle(rpc):
         method = rpc.get("method")
@@ -1000,7 +1011,7 @@ def create_http_handler(base_url=None, timeout=None, artifacts_url=None):
             return {
                 "protocolVersion": "2025-06-18",
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "agent-relay", "version": "0.3.1"},
+                "serverInfo": dict(server_info),
                 "instructions": instructions,
             }
         if method == "tools/list":
@@ -1490,11 +1501,12 @@ def serve(input_stream=None, output_stream=None, handler=None):
     output_stream = output_stream if output_stream is not None else sys.stdout
     modern_request = None
     if handler is None:
-        handler = create_http_handler()
+        server_info = _installed_server_info()
+        handler = create_http_handler(server_info=server_info)
         if os.environ.get("AGENT_RELAY_MCP_SKILLS") == "1":
             from mcp_skills import is_modern, wrap
 
-            handler = wrap(handler, Path(SOURCE_DIR).parent, RpcError)
+            handler = wrap(handler, Path(SOURCE_DIR).parent, RpcError, server_info)
             modern_request = is_modern
     write_lock = threading.Lock()
     pending_lock = threading.Lock()
