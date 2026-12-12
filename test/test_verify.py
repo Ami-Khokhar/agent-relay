@@ -53,3 +53,29 @@ class ReviewMetricsTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), {
             "MERGE": 1, "HUMAN": 1, "CHANGES": 1, "unknown": 2, "first_pass_percent": 33.3})
+
+
+class ParallelDiscoveryTests(unittest.TestCase):
+    def test_one_failing_module_fails_the_run_and_siblings_run_once(self):
+        source = Path(__file__).resolve().parents[1] / "scripts" / "ci_tests.py"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / "scripts" / source.name
+            script.parent.mkdir()
+            script.write_bytes(source.read_bytes())
+            tests = root / "test"
+            tests.mkdir()
+            command = [sys.executable, str(script), "--jobs", "2"]
+            empty = subprocess.run(command, capture_output=True, timeout=15)
+            self.assertNotEqual(empty.returncode, 0)
+            for name in ("first", "second"):
+                (tests / f"test_{name}.py").write_text(
+                    "import unittest\nclass Check(unittest.TestCase):\n"
+                    f"    def test_example(self):\n        print('ran {name}')\n"
+                    + ("        self.fail('intentional')\n" if name == "first" else ""),
+                    encoding="utf-8")
+            result = subprocess.run(command, capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("AssertionError: intentional", result.stdout)
+            for name in ("first", "second"):
+                self.assertEqual(result.stdout.splitlines().count(f"ran {name}"), 1)

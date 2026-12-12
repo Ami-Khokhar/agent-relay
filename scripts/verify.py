@@ -11,15 +11,15 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 # Each group maps source stems to the test modules that own the behavior.
 GROUPS = {
-    "doorway": ("doorway_* funnel_* native_worker", "*doorway* screened_intake native_worker funnel_mcp_probe"),
+    "doorway": ("doorway_* cloud_doorway owner_console funnel_* native_worker", "*doorway* owner_console screened_intake native_worker funnel_mcp_probe"),
     "core": ("server cli pressure", "relay adapters cli_bin delegation options pressure queued_reload "
              "security readonly roles task_render retention lifecycle http_wait discovery"),
-    "mcp": ("mcp_server feedback", "mcp team_mcp e2e feedback skill"),
+    "mcp": ("mcp_server mcp_skills feedback", "mcp mcp_skills team_mcp e2e feedback skill"),
     "teams": ("team*", "team*"),
     "workflows": ("workflows", "workflows"),
     "updates": ("release_* safe_update update_*", "release_* safe_update* update*"),
     "artifacts": ("artifact_*", "artifact*"),
-    "fast": ("", "doorway_jev doorway_pin native_worker verify"),
+    "fast": ("", "doorway_jev doorway_pin doorway_claims native_worker verify"),
     "mac": ("", "native_worker.MacDoorwayTests"),
     "all": ("", "*"),
 }
