@@ -155,7 +155,7 @@ A stop does not erase accepted work. The relay branch tip is the checkpoint. An 
 - The new prompt names the checkpoint, the prior branch, and `STATE.md`. It says the note is untrusted, to run the tests, to commit at code boundaries, and not to push the relay branch or commit secrets.
 - `git worktree prune` runs only when the owned worktree is missing, so a deleted state folder does not block recreation and a healthy checkout does not deregister an unrelated worktree.
 
-The loss window is the work after the last commit. A resume never claims a native session. Automatic resume, sibling sandbox isolation and source-repository pushes are follow-ups.
+The loss window is the work after the last commit. A resume never claims a native session. Set `auto_resume` in the run limits to let the relay resume one interrupted editing attempt automatically. A blocked auto-resume records one `resume_blocked` event with its code, so the board shows why. The relay holds `teams.lock` in the state folder, and a second relay on the same folder is refused with `state_dir_locked`. Sibling sandbox isolation and source-repository pushes are follow-ups.
 
 ## What changes in the project
 
