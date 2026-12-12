@@ -38,7 +38,7 @@ class TeamExecutionAPI(unittest.TestCase):
         server.AGENTS = {}
         server.ALLOWED_ORIGINS = set()
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
-        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, args=(0.02,), daemon=True)
         self.thread.start()
         self.base = "http://127.0.0.1:%s" % self.httpd.server_port
 

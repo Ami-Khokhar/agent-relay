@@ -45,7 +45,10 @@ git diff --cached --check
 python3 -m unittest discover -s test -p 'test_*.py'
 ```
 
-Gatekeeper still uses this full suite. On Python 3.12+ append `--durations 15`
+Run `python3 scripts/ci_tests.py` for Gatekeeper’s parallel full suite. It uses
+four subprocess slots by default. Use `--jobs 2` on constrained machines.
+Run `node test/overlay.test.cjs` with Node 20+ for the overlay tests.
+On Python 3.12+ append to the serial command `--durations 15`
 to investigate slow cases. Report failures and skips separately. For native
 worker changes, `python3 scripts/verify.py mac` requires a Mac with sandbox-exec.
 The synthetic worker must read its workspace, fail to write it and fail to

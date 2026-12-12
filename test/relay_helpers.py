@@ -54,9 +54,20 @@ def newer_version(installed):
 
 
 def free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+    # The OS can reissue a port after we close the socket but before the
+    # subprocess binds. Reserve each candidate once across this CI run.
+    ports = os.environ.get("RELAY_TEST_PORTS")
+    for _ in range(100):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+            if ports:
+                try:
+                    os.mkdir(os.path.join(ports, str(port)))
+                except FileExistsError:
+                    continue
+            return port
+    raise RuntimeError("could not reserve a unique loopback test port")
 
 
 class Relay:
@@ -130,7 +141,7 @@ class Relay:
                                    f"{stderr.decode('utf-8', 'replace')}")
             try:
                 with urlrequest.urlopen(self.base + "/healthz", timeout=0.5) as response:
-                    if response.status == 200:
+                    if response.status == 200 and os.path.realpath(json.load(response)["registry"]) == os.path.realpath(self.config):
                         return
             except Exception:  # noqa: BLE001 - retry until the listener is up
                 time.sleep(0.02)
@@ -211,7 +222,7 @@ def start_http_server(handler):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
     port = server.server_address[1]
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
     return server, port
 
 

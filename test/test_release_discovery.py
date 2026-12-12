@@ -207,7 +207,7 @@ class ReleaseDiscoveryTests(unittest.TestCase):
                 pass
 
         server = HTTPServer(("127.0.0.1", 0), Handler)
-        thread = threading.Thread(target=server.serve_forever)
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,))
         thread.start()
         try:
             endpoint = "http://127.0.0.1:%d/api" % server.server_port
