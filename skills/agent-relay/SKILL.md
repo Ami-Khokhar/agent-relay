@@ -206,8 +206,15 @@ but unsupported by this updater, not as a missing path. Or pass `--no-update-tim
 install the relay service only. If the target lacks `src/server.py`, point
 `AGENT_RELAY_DIR` at an existing checkout containing it and rerun the installer; setup run
 inside another checkout selects that checkout rather than cloning the target.
-Older installed timers still run the legacy updater until you rerun `install-service.sh`
-to replace their definitions. Pass `--no-update-timer` to remove the timer
+Older installed timers can still run the legacy updater. From a complete checkout,
+`AGENT_RELAY_DIR=/absolute/path/to/agent-relay bash scripts/install-service.sh --update-timer-only`
+replaces just the scheduled job with a metadata check. It does not update the
+checkout or restart either Relay service. If an old job is active, let it finish
+then retry; on Linux the old timer may be left paused. Re-supply a custom
+`AGENT_RELAY_UPDATE_INTERVAL_SECS` if needed. Use the README's read-only manager
+commands to verify the job. An eligible cached offer appears at a subsequent MCP
+initialization as a version-available notice, not an automatic install.
+`--no-update-timer` still removes the timer during a normal service install
 (`--with-update-timer` remains accepted).
 
 Register the MCP server in the orchestrating client (point `args` at the absolute path).

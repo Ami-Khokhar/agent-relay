@@ -29,6 +29,24 @@ path read `model` or `tags` contradicts a public contract and must supersede thi
 rather than edit it, and the trimming is pinned because a stored untrimmed value would list
 something no validation accepted.
 
+## The release-check timer can migrate independently of Relay services
+
+Owners must be able to replace a legacy automatic update job without rerunning
+the full service installer or interrupting in-memory work. The explicit
+`install-service.sh --update-timer-only` path validates the checker and timer
+settings, touches only the existing update label or units, and reuses the
+normal installer's metadata-only command and cadence. It never invokes the
+updater or modifies the checkout, wrapper, or Relay and artifact service units.
+Linux stops the legacy timer before checking whether its triggered service is
+still active; an active service is not stopped and the timer stays paused until
+the operator retries (or the user manager starts afresh). On macOS a visibly
+active job is refused before detach; the two manager operations are not atomic.
+A service-manager error after detachment does not report success and may leave
+the timer inactive. Unit files are replaced atomically; Linux verifies canonical
+fragments and no drop-ins before it stops or arms the timer. This extends,
+rather than changes, the decision that the
+checker does not manage the Relay service or apply an update.
+
 ## A failed foreach step keeps its JSON array output
 
 `_reap` stored the first failing task's scalar output in a failed `foreach` step, while a successful one stored `json.dumps(outputs)`, so the documented array shape broke exactly on the run a caller was inspecting. A `foreach` step whose tasks ran now serializes every item's output in that attempt's order whatever the outcome — the failed item as its own output, empty when it produced none; a step that fails before its tasks run (unresolved template, rejected submission, evicted task) still has no output. Non-foreach steps keep their scalar output, and `taskIds` lists each attempt's tasks in foreach order, oldest first, so a position maps to an item only within one attempt. Consequence: the shape no longer depends on the outcome of the tasks that did run, and no field is added to the payload.
@@ -395,3 +413,68 @@ Legacy MCP clients still get the existing tools and can use
 apply their own approvals. Hosted transport remains out of scope: exposing a
 local workflow to vendor clients does not establish an authorized public
 boundary or prove that their workspaces can activate the skill.
+### Validate the Tailscale Funnel route without publishing Relay
+
+**Context:** The cloud client's ability to call a private machine cannot be
+inferred from a loopback integration test. Production job execution and
+connector compatibility have different acceptance checks.
+
+**Decision:** Test Funnel with a standalone, constant-only MCP endpoint and a
+disposable credential before making a scoped Relay endpoint reachable.
+
+**Consequence:** Probe success confirms connector reachability and
+authentication only. It grants no local job, filesystem, or owner API access
+and does not authorize deployment.
+
+
+## Keep cloud job requests on a separate scoped MCP listener
+
+The Funnel doorway needs to accept requests without extending the local owner
+API to the cloud. Use a separate connector key store and fixed-profile tools
+(`list_profiles`, `submit_job`, `job_status`). Record a single-use local claim
+before Relay dispatch; never replay an ambiguous send. Consequence: the
+connector can see approved aliases and its own job ID/status, but never the
+Relay task ID, prompt, paths, output, or any owner endpoint.
+
+## Pin native workers for public requests
+
+A queued worker can change after approval. Bind a locally generated worker pin
+to the request and verify it again at dispatch. Use native read-only profiles
+and keep unpinned toy jobs local. This supersedes the proposed Docker backend.
+
+## Run public ingress without the state owner's identity
+
+The loopback toy server needs local state. Public HTTP parsing now runs under
+a separate account with only a protected Unix socket to a scoped broker.
+A bearer credential is rechecked at the broker for each exchange. Bounded
+concurrency limits resource use and permits independent ingress shutdown.
+
+## Rotate connector identity and retain archived request IDs
+
+Rotation invalidates pending approvals by assigning a fresh principal. Archive
+completed and expired requests in place so their request IDs cannot create
+a second job. Bound the retained history separately from active capacity.
+
+## Screen properties of open-ended tasks with TypeSafe Jev
+
+One request asks six independent Noul questions about consequences and
+uncertainty. Local code applies thresholds and holds unavailable assessments.
+The integration sends task text and the public policy rubric to TypeSafe.
+No model answer grants new permissions.
+
+## Explicitly grant screened task text separately from fixed jobs
+
+Open-ended text changes both authority and data disclosure. Bind the connector
+to a specific local profile at key issuance, screen outside the public listener,
+and recheck the grant and request after the provider returns. The owner router
+may consume one automatic claim only for an allow verdict and explicit auto
+mode. Other outcomes stop locally. The connector receives status only.
+
+## Give agents a short test loop before full verification
+
+A filename search missed related doorway tests and dotted imports could
+resolve an installed package. Keep the existing full verifier and add a
+standard-library selector with explicit subsystem groups. Empty and all-skipped
+runs fail. Read-only PR checks cover minimum Python, targeted lint and the
+relevant native and Rust tests without invoking any model. Runtime dependencies,
+public protocols and Gatekeeper's merge policy stay unchanged.
