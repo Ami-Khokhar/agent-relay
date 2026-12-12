@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import stat
+import shlex
 import shutil
 import subprocess
 import sys
@@ -106,7 +107,9 @@ class _Fixture:
         (self.repo / "scripts").mkdir()
         (self.repo / "README.md").write_text("# agent-relay\n")
         (self.repo / "src" / "server.py").write_text("# relay server\n")
-        (self.repo / "scripts" / "update.sh").write_text("# legacy updater\n")
+        self.marker = base / "updater-ran"
+        self.updater = "#!/bin/sh\n: > " + shlex.quote(str(self.marker)) + "\n"
+        (self.repo / "scripts" / "update.sh").write_text(self.updater)
         os.chmod(str(self.repo / "scripts" / "update.sh"), 0o755)
         self.origin = base / "origin"
         _run_git(base, "init", "-q", "--bare", str(self.origin))
@@ -547,6 +550,16 @@ class CliTest(_Case):
                              True)
 
     def test_cli_never_executes_staged_content(self):
+        # The mask is process-wide. Isolate each case from the runner and its threads.
+        for mask in (0o022, 0o077):
+            with self.subTest(mask=oct(mask)):
+                child = subprocess.run(
+                    [sys.executable, "-m", "unittest", "test_update_staging.CliTest.check_staging"],
+                    cwd=Path(__file__).parent, umask=mask, capture_output=True, text=True,
+                    env=dict(os.environ, EXPECTED_MODE=oct(0o755 & ~mask)), timeout=45)
+                self.assertEqual(child.returncode, 0, child.stderr)
+
+    def check_staging(self):
         with _Fixture() as fixture:
             fixture.approve(self.state)
             self.assertEqual(self._cli(fixture, fixture.fake_fetch()), 0)
@@ -554,8 +567,9 @@ class CliTest(_Case):
             # the staged legacy updater is copied byte-for-byte and never executed;
             # nothing staged is run by the CLI or by staging
             staged = stage / "scripts" / "update.sh"
-            self.assertEqual(staged.read_text(), "# legacy updater\n")
-            self.assertEqual(staged.stat().st_mode & 0o777, 0o755)
+            self.assertEqual(staged.read_text(), fixture.updater)
+            self.assertFalse(fixture.marker.exists())
+            self.assertEqual(stat.S_IMODE(staged.stat().st_mode), int(os.environ["EXPECTED_MODE"], 8))
             tampered = stage / "src" / "server.py"
             tampered.write_text("evil = True\n")
             with self.assertRaises(identity.UpdateError):
