@@ -1,3 +1,20 @@
+# First change in Agent Relay
+
+1. Check `git status -sb` and the intended PR base. Find the behavior in the
+   [development map](docs/development.md) and read its nearest test. Follow
+   [source](src/AGENTS.md) and [test](test/AGENTS.md) guidance when editing there.
+2. From the repo root run `python3 scripts/verify.py fast`. To reproduce a
+   single case use a file and a name, for example
+   `python3 scripts/verify.py test/test_native_worker.py -k queued_registry`.
+3. Cover the change with a failing behavior test. Run the owning group after
+   editing, for example `python3 scripts/verify.py src/funnel_doorway.py`.
+4. Before shipping run `python3 -m unittest discover -s test -p 'test_*.py'`
+   and `git diff --check`. Record skips, platform limits and the actual results.
+
+Use synthetic agents, disposable state and loopback services. Routine checks
+need no live provider keys, Funnel, deployment or installer changes. Keep
+the managed review protocol and shared factory standard below intact.
+
 <!-- pr-gatekeeper:start -->
 # Agent protocol — how to work under pr-gatekeeper
 
