@@ -1497,6 +1497,13 @@ def _worker(agent, task):
     # to a live task dict happens under LOCK, because a poll may be rendering it (see visible).
     try:
         kind = agent["type"]
+        if kind in ("command", "stdio"):
+            launch = _worker_launchability(agent, _task_cwd(agent, task))
+            if launch["status"] == "blocked":
+                _finish(task, "failed", error=(
+                    f"worker_start_failed: {launch['reason']}. "
+                    "Check the worker executable, working directory and effective PATH."))
+                return
         if kind == "command":
             _run_command(agent, task)
         elif kind == "stdio":
@@ -1887,7 +1894,7 @@ def _worker_config_blocker(agent, task_cwd=None):
 
 
 def _worker_launchability(agent, task_cwd=None):
-    """Advisory discovery only. Never call this with the relay lock held."""
+    """Check the effective local invocation. Never call this with the relay lock held."""
     if agent["type"] == "http":
         return {"status": "unverified", "reason": "http_not_probed"}
     blocker = _worker_config_blocker(agent, task_cwd)
