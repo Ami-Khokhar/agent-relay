@@ -9,12 +9,14 @@ import tempfile
 import threading
 import unittest
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 from unittest import mock
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
 import server
+import team_git
 from teams import TeamStore
 
 EXAMPLE_REGISTRY = os.path.join(
@@ -381,6 +383,18 @@ class TeamAPI(unittest.TestCase):
                                    body={"assignmentId": assignment_id})
         self.assertEqual(status, 403, result)
         self.assertEqual(self.call("POST", f"/v1/teams/{team}/resume", body={})[0], 400)
+
+    def test_a_second_relay_cannot_open_the_team_state(self):
+        server.STATE_DIR = Path(self.tmp.name)
+        server.TEAM_STORE = None
+        fd = team_git.acquire(server.STATE_DIR / "teams.lock", 0.5, "busy")
+        try:
+            with self.assertRaises(server.TeamError) as err:
+                server.Handler._team_store(None)
+            self.assertEqual(err.exception.code, "state_dir_locked")
+        finally:
+            team_git.release(fd)
+            server.TEAM_STORE = None
 
     def test_board_static_allowlist_is_same_origin_read_only_and_not_cached(self):
         status, page = self.call("GET", "/board/")

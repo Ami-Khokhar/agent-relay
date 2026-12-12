@@ -8,6 +8,7 @@ import sys
 from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
 from teams import TeamError, TeamStore
+import team_git
 
 
 def team(path):
@@ -327,3 +328,29 @@ class TeamTests(unittest.TestCase):
     with self.assertRaises(TeamError) as err:
         store.resume_assignment(rid, aid, "b" * 40, second["id"])
     self.assertEqual((err.exception.status, err.exception.code), (409, "resume_limit"))
+
+ def test_state_lock_refuses_a_second_holder(self):
+    path = os.path.join(self.temp.name, "teams.lock")
+    fd = team_git.acquire(path, 0.5, "busy")
+    try:
+        with self.assertRaises(team_git.LockTimeout):
+            team_git.acquire(path, 0.05, "busy")
+    finally:
+        team_git.release(fd)
+    again = team_git.acquire(path, 0.5, "busy")
+    team_git.release(again)
+
+ def test_resume_blocked_is_recorded_once_per_attempt(self):
+    store, rid = team(self.path())
+    store.set_phase(rid, "lead", "specification", "Acceptance", approved=True)
+    store.set_phase(rid, "lead", "build")
+    aid = store.assign(rid, "lead", "worker-a", "Implement")
+    attempt = store.prepare_attempt(rid, aid, "one", "prompt", assignment_revision=1,
+                                    purpose="implementation")
+    store.mark_interrupted(rid, attempt["id"], {"reason": "restart"})
+    self.assertTrue(store.record_resume_blocked(rid, aid, attempt["id"], "checkpoint_missing"))
+    self.assertFalse(store.record_resume_blocked(rid, aid, attempt["id"], "checkpoint_missing"))
+    self.assertTrue(store.resume_blocked(rid, aid, attempt["id"]))
+    events = [event for event in store.get_run(rid)["events"] if event["kind"] == "resume_blocked"]
+    self.assertEqual(len(events), 1)
+    self.assertEqual(json.loads(events[0]["body"])["reason"], "checkpoint_missing")
