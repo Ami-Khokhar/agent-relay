@@ -25,7 +25,7 @@ from relay_helpers import (PRINT_ARGV, ROOT, PYTHON, Relay, SERVER, STDIO_ARGV,
 
 sys.path.insert(0, os.path.join(ROOT, "src"))
 import server
-from server import _WARNED_FALLBACK, default_config_path
+from server import default_config_path
 
 
 class RelayTests(unittest.TestCase):

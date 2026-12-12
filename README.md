@@ -9,6 +9,13 @@ their existing client; worker discussions are available in the board's side pane
 
 ## Start here
 
+[Development map and checks](docs/development.md) helps contributors and agents
+find the right tests. Run `python3 scripts/verify.py fast` from the repository root.
+
+[Cloud Doorway operator guide](docs/funnel-doorway.md) covers the opt-in
+MCP listener, connector grants and screened task routing. The offline console
+below is a design preview.
+
 [Agent Relay system explainer](docs/agent-relay-explainer.html) maps how a task
 moves through the local system and separates current behavior from proposals.
 Download the HTML file and open it in a browser for the interactive version.

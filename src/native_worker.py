@@ -47,3 +47,23 @@ def registry_pin(agent, cwd, *, identity=None):
 
 def valid_pin(value):
     return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def admission_refusal(agent, request, state):
+    """Return the reason a pinned native job cannot proceed, or None."""
+    auto = request.get("doorwayAuto")
+    if set(request) - {"agentId", "input", "requestId", "cwd", "readOnly", "doorwayPin",
+                       "doorwayAuto", "doorwayState"}:
+        return "unsupported doorway fields"
+    if (not valid_pin(request.get("doorwayPin")) or request.get("readOnly") is not True
+            or not isinstance(request.get("cwd"), str) or not os.path.isabs(request["cwd"])
+            or not isinstance(auto, bool)):
+        return "doorwayPin, absolute cwd, readOnly true and boolean doorwayAuto are required"
+    if auto and (not os.path.isabs(state) or not os.path.isdir(state)
+                 or os.path.realpath(state) != request.get("doorwayState")):
+        return "configure protected doorway state"
+    if auto and (agent.get("type") not in ("command", "stdio")
+                 or not isinstance(agent.get("readOnly"), dict)
+                 or agent["readOnly"].get("sandbox") is not True):
+        return "doorwayAuto requires a command or stdio profile with readOnly sandbox true"
+    return None

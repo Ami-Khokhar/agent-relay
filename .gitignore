@@ -6,3 +6,11 @@ config/agents.json
 
 *.log
 .DS_Store
+
+# Optional local developer tooling
+.venv/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.pytest_cache/
