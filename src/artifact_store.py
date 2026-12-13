@@ -21,6 +21,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import messages
+
 SLUG_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 HANDLE_RE = re.compile(r"@[a-z0-9](?:[a-z0-9._-]{0,38}[a-z0-9])?")
 MENTION_RE = re.compile(r"(?<![\w@])@([a-z0-9](?:[a-z0-9._-]{0,38}[a-z0-9])?)", re.IGNORECASE)
@@ -146,6 +148,21 @@ def state_dir() -> Path:
     return Path(base) / "agent-relay" / "artifacts"
 
 
+_MESSAGE_STORE = None
+_MESSAGE_STORE_PATH = None
+
+
+def message_store():
+    """The one message database for this state directory, opened lazily."""
+    global _MESSAGE_STORE, _MESSAGE_STORE_PATH
+    path = state_dir() / "messages.sqlite3"
+    if _MESSAGE_STORE is None or _MESSAGE_STORE_PATH != path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _MESSAGE_STORE = messages.MessageStore(path)
+        _MESSAGE_STORE_PATH = path
+    return _MESSAGE_STORE
+
+
 def now_iso(timestamp=None) -> str:
     moment = datetime.fromtimestamp(timestamp, timezone.utc) if timestamp else datetime.now(timezone.utc)
     return moment.isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -224,6 +241,84 @@ def normalize(artifact):
     return artifact
 
 
+def _epoch(value):
+    if isinstance(value, (int, float)):
+        return float(value)
+    if not value:
+        return None
+    text = str(value).strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        return None
+
+
+def _comment_data(comment):
+    data = {
+        "version": comment.get("version"),
+        "anchor": comment.get("anchor"),
+        "status": comment.get("status") or "open",
+        "to": list(comment.get("to") or []),
+    }
+    for key in ("resolvedBy", "resolvedAt"):
+        if key in comment:
+            data[key] = comment[key]
+    return data
+
+
+def _import_comments(artifact):
+    comments = [item for item in (artifact.get("comments") or [])
+                if isinstance(item, dict) and item.get("id")]
+    if not comments:
+        return
+    store = message_store()
+    slug = artifact["slug"]
+    existing = {item["id"] for item in store.list_context("artifact", slug)}
+    fresh = [item for item in comments if item["id"] not in existing]
+    for comment in fresh:
+        targets = list(comment.get("to") or [])
+        store.append("artifact", slug, comment.get("author") or OWNER, "comment",
+                     comment.get("body") or "", recipients=targets,
+                     data=_comment_data(comment), created=_epoch(comment.get("created")),
+                     id=comment["id"], seq=comment.get("seq"))
+        if comment.get("status") == "resolved":
+            store.resolve(comment["id"])
+            continue
+        for handle, claim in (comment.get("claims") or {}).items():
+            if handle in targets:
+                store.claim(comment["id"], handle, session=claim.get("session"),
+                            until=claim.get("until"))
+            else:
+                store.claim_into(comment["id"], handle, session=claim.get("session"),
+                                 until=claim.get("until"))
+    for comment in comments:
+        for item in comment.get("replies") or []:
+            if not isinstance(item, dict) or not item.get("id") or item["id"] in existing:
+                continue
+            author = item.get("author") or "@agent"
+            store.append("artifact", slug, author, "reply", item.get("body") or "",
+                         thread_id=comment["id"], data={"author": author},
+                         created=_epoch(item.get("created")), id=item["id"])
+            existing.add(item["id"])
+
+
+def ensure_migrated(artifact):
+    if artifact.get("commentsMigrated") or not artifact.get("comments"):
+        return artifact
+    with guard():
+        fresh = read_json(artifact_path(artifact["slug"]))
+        if not isinstance(fresh, dict) or fresh.get("slug") != artifact["slug"]:
+            return artifact
+        fresh = normalize(fresh)
+        if not fresh.get("commentsMigrated"):
+            _import_comments(fresh)
+            fresh["commentsMigrated"] = True
+            save(fresh, touch=False)
+        return fresh
+
+
 def load(slug: str):
     if not SLUG_RE.fullmatch(slug or ""):
         return None
@@ -232,7 +327,7 @@ def load(slug: str):
         return None
     if not isinstance(artifact.get("versions"), list) or not artifact["versions"]:
         return None
-    return normalize(artifact)
+    return ensure_migrated(normalize(artifact))
 
 
 def save(artifact, touch=True) -> None:
@@ -535,75 +630,106 @@ def add_comment(slug, body, author="owner", version=None, anchor=None, to=None):
             handles = artifact_handles(artifact)
             origin_handle = (artifact.get("origin") or {}).get("handle")
             targets = [origin_handle] if origin_handle else handles
-        comment = {
-            "id": "c" + secrets.token_hex(8),
-            "seq": artifact.get("nextSeq", 1),
+        data = {
             "version": number,
-            "author": norm_handle(author, default=OWNER),
-            "body": body,
             "anchor": clean_anchor,
             "status": "open",
-            "created": now_iso(),
             "to": targets,
-            "claims": {},
-            "replies": [],
         }
-        artifact["nextSeq"] = comment["seq"] + 1
-        artifact["comments"].append(comment)
+        store = message_store()
+        stored = store.append("artifact", slug, norm_handle(author, default=OWNER), "comment",
+                              body, recipients=targets, data=data,
+                              id="c" + secrets.token_hex(8))
         save(artifact)
-        return with_delivery(artifact, comment)
+        return with_delivery(artifact, store.message(stored["id"]))
 
 
-def claim_live(claim, moment=None) -> bool:
-    """Whether a claim's lease still holds; an expired claim can be redelivered."""
-    if not claim:
-        return False
-    return claim.get("until", 0) > (time.time() if moment is None else moment)
+def _live_claims(message_id, now):
+    claims = {}
+    for row in message_store().deliveries(message_id):
+        if row["state"] == messages.CLAIMED and (row["claimed_until"] or 0) > now:
+            claims[row["recipient"]] = {
+                "session": row["session"],
+                "at": now_iso((row["claimed_until"] or now) - LEASE_SECONDS),
+                "until": row["claimed_until"],
+            }
+    return claims
+
+
+def _reply_views(artifact, thread_id):
+    views = []
+    for reply in message_store().thread("artifact", artifact["slug"], thread_id):
+        if reply["kind"] != "reply":
+            continue
+        data = reply.get("data") or {}
+        views.append({"id": reply["id"], "author": data.get("author") or reply["sender"],
+                      "body": reply["body"], "created": now_iso(reply["created"])})
+    return views
 
 
 def with_delivery(artifact, comment):
     """Attach where a comment stands for each addressed agent."""
-    view = dict(comment)
+    data = comment.get("data") or {}
+    status = data.get("status") or "open"
+    to = list(data.get("to") or [])
     now = time.time()
-    claims = {handle: claim for handle, claim in (comment.get("claims") or {}).items()
-              if claim_live(claim, now)}
-    view["claims"] = claims
+    claims = _live_claims(comment["id"], now)
+    view = {
+        "id": comment["id"],
+        "seq": comment["seq"],
+        "version": data.get("version"),
+        "author": comment["sender"],
+        "body": comment["body"],
+        "anchor": data.get("anchor"),
+        "status": status,
+        "created": now_iso(comment["created"]),
+        "to": to,
+        "claims": claims,
+        "replies": _reply_views(artifact, comment["thread_id"]),
+    }
+    for key in ("resolvedBy", "resolvedAt"):
+        if key in data:
+            view[key] = data[key]
     delivery = []
-    if not (comment.get("to") or []):
+    if not to:
         for handle, claim in claims.items():
             delivery.append({"handle": handle, "state": "claimed", "live": is_live(artifact, handle),
                              "session": claim.get("session"), "at": claim.get("at")})
-        view["delivery"] = delivery
-        return view
-    for handle in comment.get("to") or []:
-        claim = claims.get(handle)
-        if comment.get("status") == "resolved":
-            state = "resolved"
-        elif claim:
-            state = "claimed"
-        elif is_live(artifact, handle):
-            state = "queued"
-        else:
-            state = "waiting"
-        delivery.append({"handle": handle, "state": state, "live": is_live(artifact, handle),
-                         "session": (claim or {}).get("session"), "at": (claim or {}).get("at")})
+    else:
+        for handle in to:
+            claim = claims.get(handle)
+            if status == "resolved":
+                state = "resolved"
+            elif claim:
+                state = "claimed"
+            elif is_live(artifact, handle):
+                state = "queued"
+            else:
+                state = "waiting"
+            delivery.append({"handle": handle, "state": state, "live": is_live(artifact, handle),
+                             "session": (claim or {}).get("session"), "at": (claim or {}).get("at")})
     view["delivery"] = delivery
     return view
 
 
 def find_comment(artifact, comment_id):
-    for comment in artifact["comments"]:
-        if comment.get("id") == comment_id:
-            return comment
-    return None
+    comment = message_store().message(comment_id)
+    if (comment is None or comment["kind"] != "comment"
+            or comment["context_kind"] != "artifact"
+            or comment["context_id"] != artifact["slug"]):
+        return None
+    return comment
 
 
 def find_artifact_for_comment(comment_id):
-    for artifact in all_artifacts():
-        comment = find_comment(artifact, comment_id)
-        if comment is not None:
-            return artifact, comment
-    return None, None
+    comment = message_store().message(comment_id)
+    if (comment is None or comment["kind"] != "comment"
+            or comment["context_kind"] != "artifact"):
+        return None, None
+    artifact = load(comment["context_id"])
+    if artifact is None:
+        return None, None
+    return artifact, comment
 
 
 def reply(comment_id, body, author="agent"):
@@ -614,19 +740,22 @@ def reply(comment_id, body, author="agent"):
         raise ValueError("body is required")
     if len(body) > MAX_COMMENT:
         raise ValueError(f"reply is longer than {MAX_COMMENT} characters")
+    author = norm_handle(author, default="@agent")
     with guard():
         artifact, comment = find_artifact_for_comment(comment_id)
         if comment is None:
             raise KeyError(comment_id)
-        item = {"id": "r" + secrets.token_hex(3), "author": norm_handle(author, default="@agent"),
-                "body": body, "created": now_iso()}
-        comment.setdefault("replies", []).append(item)
+        store = message_store()
+        created = time.time()
+        reply_id = "r" + secrets.token_hex(3)
+        store.append("artifact", artifact["slug"], author, "reply", body,
+                     thread_id=comment["thread_id"], data={"author": author},
+                     created=created, id=reply_id)
         # New thread activity requeues it for its other addressed handles.
         # Keep the reply author's claim so their own reply is not echoed back.
-        comment["claims"] = {handle: claim for handle, claim in (comment.get("claims") or {}).items()
-                             if handle == item["author"]}
+        store.requeue(comment["id"], keep=author)
         save(artifact)
-        return item
+        return {"id": reply_id, "author": author, "body": body, "created": now_iso(created)}
 
 
 def set_status(comment_id, status, author="owner"):
@@ -636,11 +765,18 @@ def set_status(comment_id, status, author="owner"):
         artifact, comment = find_artifact_for_comment(comment_id)
         if comment is None:
             raise KeyError(comment_id)
-        comment["status"] = status
-        comment["resolvedBy"] = norm_handle(author, default=OWNER) if status == "resolved" else None
-        comment["resolvedAt"] = now_iso() if status == "resolved" else None
+        store = message_store()
+        data = dict(comment.get("data") or {})
+        data["status"] = status
+        data["resolvedBy"] = norm_handle(author, default=OWNER) if status == "resolved" else None
+        data["resolvedAt"] = now_iso() if status == "resolved" else None
+        store.set_data(comment["id"], data)
+        if status == "resolved":
+            store.resolve(comment["id"])
+        else:
+            store.reopen(comment["id"])
         save(artifact)
-        return with_delivery(artifact, comment)
+        return with_delivery(artifact, store.message(comment["id"]))
 
 
 def release(comment_id, handle):
@@ -650,12 +786,12 @@ def release(comment_id, handle):
         artifact, comment = find_artifact_for_comment(comment_id)
         if comment is None:
             raise KeyError(comment_id)
-        claims = comment.get("claims") or {}
-        if claims.pop(handle, None) is None:
-            # The lease may already have expired and been pruned: releasing
-            # twice is a no-op, not a 404 for a comment that still exists.
-            return with_delivery(artifact, comment)
-        save(artifact)
+        store = message_store()
+        claimed = any(row["recipient"] == handle and row["state"] == messages.CLAIMED
+                      for row in store.deliveries(comment["id"]))
+        store.release(comment["id"], handle)
+        if claimed:
+            save(artifact)
         return with_delivery(artifact, comment)
 
 
@@ -663,21 +799,75 @@ def list_comments(slug, since=None, open_only=False):
     artifact = load(slug)
     if artifact is None:
         raise KeyError(slug)
-    comments = artifact["comments"]
+    comments = [item for item in message_store().list_context("artifact", slug)
+                if item["kind"] == "comment"]
     if isinstance(since, int):
-        comments = [item for item in comments if item.get("seq", 0) > since]
+        comments = [item for item in comments if item["seq"] > since]
     if open_only:
-        comments = [item for item in comments if item.get("status") != "resolved"]
+        comments = [item for item in comments
+                    if (item.get("data") or {}).get("status") != "resolved"]
     return [with_delivery(artifact, comment) for comment in comments]
+
+
+def inbox_read(slug, handle=None, since=None, include_all=False):
+    artifact = load(slug)
+    if artifact is None:
+        raise KeyError(slug)
+    comments = [item for item in message_store().list_context("artifact", slug)
+                if item["kind"] == "comment"]
+    if isinstance(since, int):
+        comments = [item for item in comments if item["seq"] > since]
+    if not include_all:
+        comments = [item for item in comments
+                    if (item.get("data") or {}).get("status") != "resolved"]
+        if handle:
+            comments = [item for item in comments
+                        if handle in ((item.get("data") or {}).get("to") or [])]
+    return [with_delivery(artifact, comment) for comment in comments]
+
+
+def _claim_for_inbox(store, message, handle, session_id, until, now, include_all):
+    data = message.get("data") or {}
+    to = list(data.get("to") or [])
+    rows = {row["recipient"]: row for row in store.deliveries(message["id"])}
+    live = any(row["state"] == messages.CLAIMED and (row["claimed_until"] or 0) > now
+               for row in rows.values())
+    mine = rows.get(handle)
+    if to:
+        if handle in to:
+            if mine is not None:
+                if mine["state"] in (messages.ACKED, messages.RESOLVED):
+                    return False
+                if mine["state"] == messages.CLAIMED and (mine["claimed_until"] or 0) > now:
+                    return False
+                return store.claim(message["id"], handle, session=session_id,
+                                   until=until, now=now)
+            return store.claim_into(message["id"], handle, session=session_id,
+                                    until=until, now=now)
+        if not include_all:
+            return False
+        if mine is not None:
+            if mine["state"] in (messages.ACKED, messages.RESOLVED):
+                return False
+            if mine["state"] == messages.CLAIMED and (mine["claimed_until"] or 0) > now:
+                return False
+        if live:
+            return False
+        return store.claim_into(message["id"], handle, session=session_id, until=until,
+                                now=now, require_no_live_claims=True)
+    if live:
+        return False
+    return store.claim_unaddressed(message["id"], handle, session=session_id,
+                                   until=until, now=now)
 
 
 def inbox(slug, handle, session=None, wait=0, lease=None, include_all=False, since=None):
     """Claim and return comments addressed to ``handle``; long-poll while empty.
 
     Each claim is leased for ``lease`` seconds (30 by default). A claim whose
-    lease passed is ignored and pruned, so the next read redelivers the comment
-    instead of losing it. ``wait`` also renews the caller's presence, which is
-    what makes an agent "active" for mention routing.
+    lease passed is ignored, so the next read redelivers the comment instead of
+    losing it. ``wait`` also renews the caller's presence, which is what makes
+    an agent "active" for mention routing.
     """
     handle = norm_handle(handle)
     deadline = time.time() + max(0, min(int(wait or 0), MAX_WAIT))
@@ -695,31 +885,19 @@ def inbox(slug, handle, session=None, wait=0, lease=None, include_all=False, sin
                 save(artifact, touch=False)
                 renewed = now
             session_id = (attach_find(artifact, handle, session) or {}).get("id")
-            seconds = lease_seconds(lease)
-            for comment in artifact["comments"]:
-                if comment.get("status") == "resolved":
+            until = now + lease_seconds(lease)
+            store = message_store()
+            for message in store.list_context("artifact", slug):
+                if message["kind"] != "comment":
                     continue
-                if isinstance(since, int) and comment.get("seq", 0) <= since:
+                if (message.get("data") or {}).get("status") == "resolved":
                     continue
-                claims = comment.setdefault("claims", {})
-                for other, claim in list(claims.items()):
-                    if not claim_live(claim, now):
-                        claims.pop(other)
-                targets = comment.get("to") or []
-                addressed = handle in targets
-                # An unaddressed comment belongs to whoever is attached, so the
-                # first agent to read its inbox claims it.
-                broadcast = not targets and not claims
-                # Never widen onto a live claim: that would deliver the same
-                # work to two agents.
-                others = include_all and bool(targets) and not addressed and not claims
-                if not (addressed or broadcast or others):
+                if isinstance(since, int) and message["seq"] <= since:
                     continue
-                if handle in claims:
+                if not _claim_for_inbox(store, message, handle, session_id, until, now,
+                                        include_all):
                     continue
-                claims[handle] = {"session": session_id, "at": now_iso(now),
-                                  "until": now + seconds}
-                claimed.append(with_delivery(artifact, comment))
+                claimed.append(with_delivery(artifact, store.message(message["id"])))
             if claimed:
                 save(artifact)
                 return {"slug": slug, "handle": handle, "comments": claimed,
@@ -738,6 +916,7 @@ def delete_artifact(slug):
         artifact = load(slug)
         if artifact is None:
             raise KeyError(slug)
+        message_store().delete_context("artifact", slug)
         root = state_dir() / slug
         for child in sorted(root.rglob("*"), reverse=True):
             if child.is_file():
@@ -762,9 +941,11 @@ def session_view(artifact):
 
 
 def artifact_summary(artifact):
+    artifact = ensure_migrated(artifact)
     origin = artifact.get("origin")
     handles = artifact_handles(artifact)
-    comments = artifact.get("comments") or []
+    comments = [item for item in message_store().list_context("artifact", artifact["slug"])
+                if item["kind"] == "comment"]
     slug = artifact["slug"]
     return {
         "slug": slug,
@@ -773,7 +954,8 @@ def artifact_summary(artifact):
         "updated": artifact["updated"],
         "currentVersion": current_version(artifact),
         "versions": artifact["versions"],
-        "openComments": sum(1 for item in comments if item.get("status") != "resolved"),
+        "openComments": sum(1 for item in comments
+                            if (item.get("data") or {}).get("status") != "resolved"),
         "totalComments": len(comments),
         "url": f"{public_base()}/a/{slug}",
         "rawBase": f"{content_base()}/a/{slug}",
