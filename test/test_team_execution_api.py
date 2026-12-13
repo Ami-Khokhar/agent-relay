@@ -570,6 +570,38 @@ class TeamExecutionAPI(unittest.TestCase):
                 "-m", "checkpoint")
         return run_id, assignment_id, attempt["id"]
 
+    def test_dispatch_and_resume_use_canonical_source_policy(self):
+        import delegation_preferences as prefs
+        preference_file = os.path.join(self.tmp.name, "preferences.json")
+        with mock.patch.dict(os.environ, {"AGENT_RELAY_PREFERENCES_FILE": preference_file}):
+            run_id, assignment_id, _ = self.interrupted_edit(False, commit=True)
+            source = os.path.realpath(os.path.join(self.tmp.name, "source"))
+            prefs.set_policy({"timeoutMs": 2300, "maxTasks": 1}, workspace=source)
+            resumed = server._team_resume(server.TEAM_STORE, run_id, assignment_id)
+            task = server.lookup_task(resumed["attempt"]["task_id"])
+            self.assertEqual(task["_scope_workspace"], source)
+            self.assertEqual(task["timeoutMs"], 2300)
+            self.assertNotEqual(task["cwd"], source)
+            self.assertEqual(task["_policy"]["maxTasks"], 1)
+            server._wait_for_terminal(task["id"], 5000)
+
+            run_id, assignment_id = self.editing_team({"allowedRoots": [self.tmp.name]})
+            alias = os.path.join(self.tmp.name, "source-alias")
+            os.symlink(source, alias)
+            commit = subprocess.check_output(["git", "-C", source, "rev-parse", "HEAD"], text=True).strip()
+            status, result = self.call("POST", f"/v1/teams/{run_id}/dispatch", body={
+                "assignmentId": assignment_id, "requestId": "initial",
+                "sourceRepo": alias, "baseCommit": commit})
+            self.assertEqual(status, 202, result)
+            task = server.lookup_task(result["attempt"]["task_id"])
+            self.assertEqual(task["_scope_workspace"], source)
+            self.assertEqual(task["timeoutMs"], 2300)
+            self.assertEqual(task["_policy"]["maxTasks"], 1)
+            self.assertNotEqual(task["cwd"], source)
+            server._wait_for_terminal(task["id"], 5000)
+            status, body = server._create_task({"agentId": "worker", "input": "x", "workspace": source})
+            self.assertEqual((status, body["error"]), (400, "unknown_field"))
+
     def test_auto_resume_continues_an_interrupted_edit(self):
         run_id, _, _ = self.interrupted_edit(True, commit=True)
         outcomes = server._auto_resume(server.TEAM_STORE, server.TEAM_STORE.get_run(run_id))
