@@ -26,6 +26,22 @@ Cloud Doorway. It is separate from the shipped read-only `/board/`.
 
 ## Run
 
+For a read-only snapshot of the local services and work counts, run
+`agent-relay status` or `agent-relay status --json`. It reports relay health,
+sanitized counts for agents, tasks, sessions, teams, workflows, active and queued
+work, delegation usage, optional artifact service state, and suggested next steps.
+Delegation includes the configured task and depth caps. Counts may be unavailable
+when a component is offline or its database is dormant. The JSON view does not
+include task contents.
+The command never starts a service and prints no task contents or credentials.
+In a worker or team-participant context it checks only unauthenticated health.
+The owner MCP tool `get_relay_status` provides the same snapshot. Delegated
+children can be grouped through their `rootTaskId` and child session labels.
+Use the snapshot to orient first, then consult [delegation preferences](docs/delegation-preferences.md)
+before multi-step delegation. Use [agent teams](docs/team-board.md) for lead-managed
+assignments, discussions, and review outcomes. Publish supporting files through the
+[artifact service](docs/artifacts.md) so review evidence stays linked to the work.
+
 Python 3.9 or newer is required. There are no package dependencies.
 
 ```bash
@@ -657,16 +673,14 @@ The relay is a **single-user local service**. Its trust boundary is one bearer t
 
 ## Recursive delegation
 
-An agent the relay started can delegate further. The relay supports that under a policy, applied when a submission names its parent with `parentTaskId`:
-
-- Every spawned `command`/`stdio` adapter gets `AGENT_RELAY_PARENT_TASK_ID` (its own task ID) in its environment, and the MCP `delegate` tool forwards it automatically. Delegated tasks report `parentTaskId` and `depth`.
+An agent the relay started can delegate further. For local `command` and `stdio` workers, Relay injects a short lived `AGENT_RELAY_WORKER_TOKEN` and `AGENT_RELAY_URL`. The credential binds API access to the live parent task. The worker MCP tools are `list_agents`, `delegate`, `get_task`, `list_tasks`, `wait_task`, `cancel_task`, `get_usage`, and `get_delegation_policy`. Task reads and cancellation are limited to direct children, and submissions are attached to the parent automatically. Supplying another `parentTaskId` is refused. Finished or cancelled parents lose authority. Delegated tasks report `parentTaskId` and `depth`.
 - `delegateTo` on an agent lists the agent IDs its tasks may delegate to (`[]` forbids delegation); otherwise `403 delegation_not_allowed`. Without `delegateTo`, any registered agent is allowed.
 - A target already in the chain (`a > b > a`, or `a > a`) is refused with `409 delegation_cycle`.
 - `AGENT_RELAY_MAX_DELEGATION_DEPTH` (default `2`; `0` forbids delegation) caps levels below the root task (`409 delegation_depth_exceeded`), and `AGENT_RELAY_MAX_DELEGATED_TASKS` (default `20`) caps the tasks one root's tree can create (`429 delegation_budget_exhausted`).
 
-The lineage is cooperative, not a sandbox: a child that can reach the relay chooses its own `parentTaskId`. Omitting it starts a new root task outside these limits, and naming another stored task (task IDs are visible through `GET /v1/tasks`) applies that task's `delegateTo` and depth instead. Against a hostile child these limits are advisory; they stop accidental loops and runaway fan-out. If an agent must not delegate, do not configure the relay's MCP server or API access for it, and set `"delegateTo": []` as a second guard.
+The worker credential makes these API restrictions relay-enforced, but it is not an OS isolation boundary. Workers run as the relay owner's OS user and may access files and credentials available to that user, including the owner token file when permissions allow. A same-user worker could use the owner token directly. Use trusted workers, a separate OS account, or a container for isolation. HTTP adapters receive no worker credential or local MCP channel. The configured delegation policy, cycle, depth, concurrency, and descendant-task budgets continue to apply to worker submissions.
 
-Delegation preferences help an orchestrator judge when and how much to delegate. Small, clear tasks are usually best handled directly. Delegate when requested or when parallel work, specialist knowledge, or independent review is likely to improve the result. Read `get_delegation_policy` and `get_usage` before planning multi-step delegation. Agents can propose preference changes for owner review, but cannot approve them. The owner manages preferences with `agent-relay preferences`. See [Delegation preferences](docs/delegation-preferences.md) for profiles, scopes, tools, and API routes. These preferences have no dollar or spend limits, and lineage remains cooperative.
+Delegation preferences help an orchestrator judge when and how much to delegate. Small, clear tasks are usually best handled directly. Delegate when requested or when parallel work, specialist knowledge, or independent review is likely to improve the result. Read `get_delegation_policy` and `get_usage` before planning multi-step delegation. Agents can propose preference changes for owner review, but cannot approve them. The owner manages preferences with `agent-relay preferences`. See [Delegation preferences](docs/delegation-preferences.md) for profiles, scopes, tools, and API routes. These preferences have no dollar or spend limits. Worker MCP submissions are bound to a live parent credential, although the shared OS user remains outside that API boundary.
 
 ## Scope and operation
 

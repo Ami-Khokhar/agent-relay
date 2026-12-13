@@ -67,6 +67,10 @@ class NamedSessions:
             if os.path.exists(temp):
                 os.unlink(temp)
 
+    def count(self):
+        with self.lock:
+            return len(self.records)
+
     def name(self, session_id):
         with self.lock:
             record = self.records.get(session_id)

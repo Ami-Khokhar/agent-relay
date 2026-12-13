@@ -12,7 +12,7 @@ Before planning delegation, read MCP `get_delegation_policy` and `get_usage`. Ho
 | Medium (default) | balanced | 3 | 6 | 1 | 15 min | 1 | 1 |
 | Aggressive | proactive | 6 | 15 | 2 | 30 min | 2 | 2 |
 
-Routing, retries, and reviewer counts are advisory planning hints. Submitted task timeouts and the tracked concurrency, depth, and per-tree descendant-task caps are enforced. Host limits can be lower. There are no provider billing or dollar limits. Never evade an exhausted descendant-task budget by omitting `parentTaskId` or starting a new root.
+Routing, retries, and reviewer counts are advisory planning hints. Submitted task timeouts and the tracked concurrency, depth, and per-tree descendant-task caps are enforced. Host limits can be lower. There are no provider billing or dollar limits. A worker credential binds a submission to its live parent, so worker callers cannot omit lineage or start an untracked root. Child tasks can be followed through their parent, root task, and session grouping.
 
 Settings layer global, workspace, session, then task. Workspace scope is the absolute, canonical workspace path, including the selected subdirectory. Session and task settings expire 24 hours after they are written. Explicit global numeric values cap narrower scopes. Applying a profile resets its numeric and mode values. Set routing separately.
 
@@ -24,4 +24,10 @@ The CLI supports `agent-relay preferences show`, `wizard`, `set FIELD VALUE`, `r
 
 The HTTP API exposes `GET /v1/delegation/policy`, `GET /v1/delegation/usage`, `POST /v1/delegation/proposals`, and `GET /v1/delegation/history`. Policy and usage accept one `workspace`, `sessionId`, or `taskId` scope. History is global. Every `/v1/` request needs the relay bearer token. A proposal records a suggestion and does not apply it.
 
-Delegation lineage and usage are cooperative controls, not a security boundary. Workers run as the relay's OS user and can omit or choose `parentTaskId`. Use adapter sandboxing or withhold relay access when a worker must not delegate.
+## Worker delegation access
+
+For ordinary local `command` and `stdio` workers, Relay injects a short lived `AGENT_RELAY_WORKER_TOKEN` and the local `AGENT_RELAY_URL`. The token is bound to that running task. Its MCP surface is limited to `list_agents`, `delegate`, `get_task`, `list_tasks`, `wait_task`, `cancel_task`, `get_usage`, and `get_delegation_policy`. Task reads and cancellation are limited to direct children. A new submission is automatically attached to the live parent task, and a caller cannot substitute another parent. Policy and usage are resolved for the worker's own task scope. A finished or cancelled parent loses its credential authority.
+
+The existing `delegateTo`, cycle, depth, concurrency, and descendant task budget checks still apply. The worker cannot escape these limits by omitting lineage because the relay derives the parent from its credential. Host limits may reduce configured budgets. `http` adapters receive the task prompt at their configured endpoint and do not receive this local credential or MCP channel.
+
+This scopes access through Relay's API. It does not create an OS security boundary: local workers run as the relay owner's OS user and can access files and credentials available to that user, including the owner token file if permissions permit. A malicious worker with the same OS identity could bypass the worker API by reading that file. Use trusted workers, a separate OS account or a container when workers need isolation. Delegation preferences and budgets constrain authorized Relay requests, not arbitrary local processes.

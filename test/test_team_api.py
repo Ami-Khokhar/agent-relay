@@ -384,6 +384,34 @@ class TeamAPI(unittest.TestCase):
         self.assertEqual(status, 403, result)
         self.assertEqual(self.call("POST", f"/v1/teams/{team}/resume", body={})[0], 400)
 
+    def test_status_does_not_open_or_recover_dormant_team_store(self):
+        team = self.create_team()
+        token = self.credential(team)
+        status, active = self.call("GET", "/v1/status")
+        self.assertEqual(status, 200)
+        self.assertEqual(active["teams"], 1)
+        self.assertEqual(self.call("GET", "/v1/status", token=None)[0], 401)
+        with mock.patch.object(server.TEAM_STORE, "count_runs", side_effect=sqlite3.OperationalError("locked")):
+            locked_status, locked = self.call("GET", "/v1/status")
+            self.assertEqual(locked_status, 200)
+            self.assertIsNone(locked["teams"])
+            self.assertEqual(locked["agents"], active["agents"])
+        self.assertEqual(set(active), {"agents", "tasks", "teams", "workflows", "sessions", "active", "queued"})
+        server.TEAM_STORE = None
+        server.TEAM_RECOVERY_DONE = False
+        server.TEAM_RECONCILER_STARTED = False
+        with mock.patch.object(server.Handler, "_team_store", side_effect=AssertionError("recovery started")), \
+             mock.patch.object(server, "_team_executor", side_effect=AssertionError("executor started")):
+            status, dormant = self.call("GET", "/v1/status")
+            self.assertEqual(status, 200, dormant)
+            self.assertIsNone(dormant["teams"])
+            self.assertEqual(self.call("GET", "/v1/status", token=token)[0], 403)
+            self.assertIsNone(server.TEAM_STORE)
+            self.assertFalse(server.TEAM_RECOVERY_DONE)
+            self.assertFalse(server.TEAM_RECONCILER_STARTED)
+        os.unlink(os.path.join(self.tmp.name, "teams.sqlite3"))
+        self.assertEqual(self.call("GET", "/v1/status")[1]["teams"], 0)
+
     def test_a_second_relay_cannot_open_the_team_state(self):
         server.STATE_DIR = Path(self.tmp.name)
         server.TEAM_STORE = None
