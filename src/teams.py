@@ -9,6 +9,8 @@ import uuid
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+import messages
+
 
 class TeamError(Exception):
     def __init__(self, status, code, message):
@@ -22,6 +24,44 @@ def _id():
 
 def _now():
     return time.time()
+
+
+def _columns(db, name):
+    return {row[1] for row in db.execute("PRAGMA table_info({})".format(name))}
+
+
+def _object_type(db, name):
+    row = db.execute("SELECT type FROM sqlite_master WHERE name=?", (name,)).fetchone()
+    return row[0] if row else None
+
+
+def _migrate_messages(db):
+    events_type = _object_type(db, "events")
+    deliveries_type = _object_type(db, "deliveries")
+    legacy_events = events_type == "table"
+    legacy_deliveries = deliveries_type == "table" and "event_id" in _columns(db, "deliveries")
+    if legacy_deliveries:
+        db.execute("ALTER TABLE deliveries RENAME TO deliveries_legacy")
+    messages.ensure_schema(db)
+    if legacy_events:
+        db.execute(
+            "INSERT INTO messages(id,context_kind,context_id,thread_id,sender,kind,body,seq,created,data)"
+            " SELECT id,'team',run_id,COALESCE(thread_id,id),actor,kind,body,seq,created,"
+            " CASE WHEN assignment_id IS NOT NULL THEN json_object('assignment_id',assignment_id) END"
+            " FROM events")
+    if legacy_deliveries:
+        db.execute(
+            "INSERT OR IGNORE INTO deliveries(message_id,recipient,state,acked_at)"
+            " SELECT event_id,recipient,"
+            " CASE WHEN acknowledged IS NOT NULL THEN 'acked' ELSE 'pending' END,acknowledged"
+            " FROM deliveries_legacy")
+    if legacy_events:
+        db.execute(
+            "INSERT OR IGNORE INTO deliveries(message_id,recipient,state)"
+            " SELECT id,recipient,'pending' FROM events WHERE recipient IS NOT NULL")
+        db.execute("DROP TABLE events")
+    if legacy_deliveries:
+        db.execute("DROP TABLE deliveries_legacy")
 
 
 # One source for the purpose-to-phase gate: the execution boundary imports
@@ -53,9 +93,6 @@ class TeamStore:
                     participant_id TEXT NOT NULL, text TEXT NOT NULL, dependencies TEXT NOT NULL,
                     updated REAL NOT NULL, purpose TEXT NOT NULL DEFAULT 'implementation',
                     revision INTEGER NOT NULL DEFAULT 1, dependency_revisions TEXT NOT NULL DEFAULT '{}');
-                CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL,
-                    run_id TEXT NOT NULL, kind TEXT NOT NULL, actor TEXT NOT NULL, recipient TEXT,
-                    thread_id TEXT, assignment_id TEXT, body TEXT NOT NULL, created REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS attempts(id TEXT PRIMARY KEY, run_id TEXT NOT NULL,
                     assignment_id TEXT NOT NULL, assignment_revision INTEGER NOT NULL,
                     request_id TEXT NOT NULL, prompt TEXT NOT NULL, purpose TEXT NOT NULL,
@@ -63,8 +100,6 @@ class TeamStore:
                     communication TEXT NOT NULL DEFAULT 'poll', degraded INTEGER NOT NULL DEFAULT 0,
                     role_unresolved INTEGER NOT NULL DEFAULT 0,
                     created REAL NOT NULL, updated REAL NOT NULL, UNIQUE(run_id,request_id));
-                CREATE TABLE IF NOT EXISTS deliveries(event_id TEXT NOT NULL, recipient TEXT NOT NULL,
-                    acknowledged REAL, PRIMARY KEY(event_id,recipient));
                 CREATE TABLE IF NOT EXISTS artifacts(id TEXT PRIMARY KEY, run_id TEXT NOT NULL,
                     actor TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, uri TEXT NOT NULL,
                     created REAL NOT NULL);
@@ -115,8 +150,8 @@ class TeamStore:
                 db.execute("ALTER TABLE dispatch_provenance ADD COLUMN branch TEXT")
             if "worktree" not in dcolumns:
                 db.execute("ALTER TABLE dispatch_provenance ADD COLUMN worktree TEXT")
-            db.execute("PRAGMA user_version=7")
-            db.execute("INSERT OR IGNORE INTO deliveries(event_id,recipient) SELECT id,recipient FROM events WHERE recipient IS NOT NULL")
+            _migrate_messages(db)
+            db.execute("PRAGMA user_version=8")
             for row in db.execute("SELECT id,limits FROM runs").fetchall():
                 limits = json.loads(row["limits"])
                 merged = dict(self.DEFAULT_LIMITS, **limits)
@@ -166,17 +201,18 @@ class TeamStore:
     def _check_messages(self, db, run):
         limit = json.loads(run["limits"]).get("max_messages")
         placeholders = ",".join("?" for _ in MESSAGE_KINDS)
-        count = db.execute("SELECT count(*) FROM events WHERE run_id=? AND kind IN ({})".format(placeholders),
+        count = db.execute("SELECT count(*) FROM messages WHERE context_kind='team' AND context_id=? AND kind IN ({})".format(placeholders),
                            (run["id"], *MESSAGE_KINDS)).fetchone()[0]
         if limit is not None and count >= limit:
             raise TeamError(409, "message_limit", "Team run message limit has been reached")
 
     def _event(self, db, run_id, kind, actor, body, recipient=None, thread_id=None, assignment_id=None):
-        event_id, created = _id(), _now()
-        db.execute("INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created) VALUES(?,?,?,?,?,?,?,?,?)",
-                   (event_id, run_id, kind, actor, recipient, thread_id, assignment_id, body, created))
-        if recipient is not None:
-            db.execute("INSERT INTO deliveries(event_id,recipient) VALUES(?,?)", (event_id, recipient))
+        created = _now()
+        data = {"assignment_id": assignment_id} if assignment_id is not None else None
+        event_id = messages.append_into(db, "team", run_id, actor, kind, body,
+                                        thread_id=thread_id,
+                                        recipients=[recipient] if recipient is not None else None,
+                                        data=data, created=created, id=_id())["id"]
         db.execute("UPDATE runs SET updated=? WHERE id=?", (created, run_id))
         return event_id
 
@@ -244,7 +280,13 @@ class TeamStore:
         for participant in r["participants"]:
             participant["agentId"] = participant.pop("agent_id")
         r["assignments"] = [dict(a, dependencies=json.loads(a["dependencies"]), dependency_revisions=json.loads(a["dependency_revisions"])) for a in db.execute("SELECT * FROM assignments WHERE run_id=? ORDER BY updated,id", (run_id,))]
-        r["events"] = [dict(e) for e in db.execute("SELECT * FROM events WHERE run_id=? ORDER BY seq", (run_id,))]
+        r["events"] = [dict(e) for e in db.execute(
+            "SELECT m.seq AS seq, m.id AS id, m.context_id AS run_id, m.kind AS kind,"
+            " m.sender AS actor, d.recipient AS recipient, m.thread_id AS thread_id,"
+            " json_extract(m.data,'$.assignment_id') AS assignment_id, m.body AS body,"
+            " m.created AS created"
+            " FROM messages m LEFT JOIN deliveries d ON d.message_id=m.id"
+            " WHERE m.context_kind='team' AND m.context_id=? ORDER BY m.seq", (run_id,))]
         r["artifacts"] = [dict(a) for a in db.execute("SELECT * FROM artifacts WHERE run_id=? ORDER BY created,id", (run_id,))]
         r["provenance"] = [dict(p) for p in db.execute(
             "SELECT * FROM dispatch_provenance WHERE run_id=? ORDER BY created,assignment_id,assignment_revision",
@@ -304,8 +346,8 @@ class TeamStore:
     @staticmethod
     def _resumed_revision(db, run_id, assignment_id):
         """The revision a resume created for this assignment, or None."""
-        row = db.execute("SELECT body FROM events WHERE run_id=? AND kind='resumed'"
-                         " AND assignment_id=? ORDER BY seq DESC LIMIT 1",
+        row = db.execute("SELECT body FROM messages WHERE context_kind='team' AND context_id=? AND kind='resumed'"
+                         " AND json_extract(data,'$.assignment_id')=? ORDER BY seq DESC LIMIT 1",
                          (run_id, assignment_id)).fetchone()
         if row is None:
             return None
@@ -341,8 +383,7 @@ class TeamStore:
         body = json.dumps({"attemptId": attempt["id"], "assignmentId": attempt["assignment_id"],
                            "requestId": attempt["request_id"], "status": status,
                            "taskId": attempt.get("task_id")})
-        db.execute("INSERT INTO events(id,run_id,kind,actor,body,created) VALUES(?,?,?,?,?,?)",
-                   (_id(), run_id, "attempt", "relay", body, _now()))
+        messages.append_into(db, "team", run_id, "relay", "attempt", body, created=_now(), id=_id())
         db.execute("UPDATE runs SET updated=? WHERE id=?", (_now(), run_id))
 
     def prepare_attempt(self, run_id, assignment_id, request_id, prompt, assignment_revision,
@@ -551,8 +592,8 @@ class TeamStore:
             if active:
                 raise TeamError(409, "assignment_active", "This assignment already has an active execution")
             cap = json.loads(run["limits"]).get("max_resumes", 1)
-            count = db.execute("SELECT count(*) FROM events WHERE run_id=? AND kind='resumed'"
-                               " AND assignment_id=?", (run_id, assignment_id)).fetchone()[0]
+            count = db.execute("SELECT count(*) FROM messages WHERE context_kind='team' AND context_id=? AND kind='resumed'"
+                               " AND json_extract(data,'$.assignment_id')=?", (run_id, assignment_id)).fetchone()[0]
             if cap is not None and count >= cap:
                 raise TeamError(409, "resume_limit", "The run has reached its resume limit")
             prior = db.execute("SELECT branch FROM dispatch_provenance WHERE run_id=?"
@@ -598,8 +639,8 @@ class TeamStore:
                                     (run_id, assignment_id, revision)).fetchone()
             if provenance:
                 return False
-            row = db.execute("SELECT id,body FROM events WHERE run_id=? AND kind='resumed'"
-                             " AND assignment_id=? ORDER BY seq DESC LIMIT 1",
+            row = db.execute("SELECT id,body FROM messages WHERE context_kind='team' AND context_id=? AND kind='resumed'"
+                             " AND json_extract(data,'$.assignment_id')=? ORDER BY seq DESC LIMIT 1",
                              (run_id, assignment_id)).fetchone()
             if row is None:
                 return False
@@ -611,10 +652,11 @@ class TeamStore:
                 return False
             if attempts:
                 pattern = '%"attemptId": "' + attempt["id"] + '"%'
-                db.execute("DELETE FROM events WHERE run_id=? AND kind='attempt' AND body LIKE ?",
+                db.execute("DELETE FROM messages WHERE context_kind='team' AND context_id=? AND kind='attempt' AND body LIKE ?",
                            (run_id, pattern))
                 db.execute("DELETE FROM attempts WHERE id=?", (attempt["id"],))
-            db.execute("DELETE FROM events WHERE id=?", (row["id"],))
+            db.execute("DELETE FROM deliveries WHERE message_id=?", (row["id"],))
+            db.execute("DELETE FROM messages WHERE id=?", (row["id"],))
             db.execute("UPDATE assignments SET revision=?, updated=? WHERE id=?",
                        (revision - 1, _now(), assignment_id))
             return True
@@ -646,8 +688,8 @@ class TeamStore:
 
     @staticmethod
     def _resume_blocked(db, run_id, assignment_id, attempt_id):
-        row = db.execute("SELECT 1 FROM events WHERE run_id=? AND kind='resume_blocked'"
-                         " AND assignment_id=? AND body LIKE ? LIMIT 1",
+        row = db.execute("SELECT 1 FROM messages WHERE context_kind='team' AND context_id=? AND kind='resume_blocked'"
+                         " AND json_extract(data,'$.assignment_id')=? AND body LIKE ? LIMIT 1",
                          (run_id, assignment_id, f'%"{attempt_id}"%')).fetchone()
         return row is not None
 
@@ -738,7 +780,7 @@ class TeamStore:
             if run["closed"]:
                 return False
             existing = db.execute(
-                "SELECT 1 FROM events WHERE run_id=? AND kind='wake_blocked' AND body LIKE ?",
+                "SELECT 1 FROM messages WHERE context_kind='team' AND context_id=? AND kind='wake_blocked' AND body LIKE ?",
                 (run_id, f'%"{event_id}"%')).fetchone()
             if existing:
                 return False
@@ -767,16 +809,17 @@ class TeamStore:
             if actor != run["lead"]:
                 own = db.execute("SELECT id FROM assignments WHERE run_id=? AND participant_id=?", (run_id, actor)).fetchone()
                 if thread_id:
-                    participant = db.execute("SELECT 1 FROM events WHERE run_id=? AND thread_id=? AND (actor=? OR recipient=?)", (run_id, thread_id, actor, actor)).fetchone()
+                    participant = db.execute(
+                        "SELECT 1 FROM messages m LEFT JOIN deliveries d ON d.message_id=m.id"
+                        " WHERE m.context_kind='team' AND m.context_id=? AND m.thread_id=? AND (m.sender=? OR d.recipient=?)",
+                        (run_id, thread_id, actor, actor)).fetchone()
                     if not participant:
                         raise TeamError(403, "not_in_thread", "Workers may reply only in threads they started or were addressed in")
                 elif not own or assignment_id != own[0]:
                     raise TeamError(403, "assignment_required", "Workers must start a thread tied to their assignment")
-            if thread_id and not db.execute("SELECT 1 FROM events WHERE run_id=? AND (id=? OR thread_id=?)", (run_id, thread_id, thread_id)).fetchone():
+            if thread_id and not db.execute("SELECT 1 FROM messages WHERE context_kind='team' AND context_id=? AND (id=? OR thread_id=?)", (run_id, thread_id, thread_id)).fetchone():
                 raise TeamError(404, "thread_not_found", "Thread was not found in this run")
-            eid = self._event(db, run_id, kind, actor, body.strip(), recipient_id, thread_id, assignment_id)
-            db.execute("UPDATE events SET thread_id=COALESCE(thread_id,?) WHERE id=?", (eid, eid))
-            return eid
+            return self._event(db, run_id, kind, actor, body.strip(), recipient_id, thread_id, assignment_id)
 
     def conclude(self, run_id, actor, thread_id, summary, rationale, action=None, needs_lead=False):
         self._require_ids(run_id=run_id, actor=actor, thread_id=thread_id)
@@ -784,9 +827,12 @@ class TeamStore:
             raise TeamError(400, "invalid_conclusion", "Conclusion summary and rationale are required")
         with self._db() as db:
             run = self._run(db, run_id); self._writable(run); self._actor(db, run, actor)
-            if not db.execute("SELECT 1 FROM events WHERE run_id=? AND (id=? OR thread_id=?)", (run_id, thread_id, thread_id)).fetchone():
+            if not db.execute("SELECT 1 FROM messages WHERE context_kind='team' AND context_id=? AND (id=? OR thread_id=?)", (run_id, thread_id, thread_id)).fetchone():
                 raise TeamError(404, "thread_not_found", "Thread was not found in this run")
-            if actor != run["lead"] and not db.execute("SELECT 1 FROM events WHERE run_id=? AND thread_id=? AND (actor=? OR recipient=?)", (run_id, thread_id, actor, actor)).fetchone():
+            if actor != run["lead"] and not db.execute(
+                    "SELECT 1 FROM messages m LEFT JOIN deliveries d ON d.message_id=m.id"
+                    " WHERE m.context_kind='team' AND m.context_id=? AND m.thread_id=? AND (m.sender=? OR d.recipient=?)",
+                    (run_id, thread_id, actor, actor)).fetchone():
                 raise TeamError(403, "not_in_thread", "Only thread participants or the lead may conclude it")
             payload = json.dumps({"summary": summary, "rationale": rationale, "action": action, "needs_lead": bool(needs_lead)})
             return self._event(db, run_id, "conclusion", actor, payload,
@@ -851,20 +897,29 @@ class TeamStore:
         with self._db(write=False) as db:
             run = self._run(db, run_id)
             self._actor(db, run, recipient)
-            query = "SELECT e.*,d.acknowledged FROM deliveries d JOIN events e ON e.id=d.event_id WHERE e.run_id=? AND d.recipient=?"
+            query = ("SELECT m.seq AS seq, m.id AS id, m.context_id AS run_id, m.kind AS kind,"
+                     " m.sender AS actor, d.recipient AS recipient, m.thread_id AS thread_id,"
+                     " json_extract(m.data,'$.assignment_id') AS assignment_id, m.body AS body,"
+                     " m.created AS created, d.acked_at AS acknowledged"
+                     " FROM deliveries d JOIN messages m ON m.id=d.message_id"
+                     " WHERE m.context_kind='team' AND m.context_id=? AND d.recipient=?")
             if unread_only:
-                query += " AND d.acknowledged IS NULL"
-            return [dict(row) for row in db.execute(query + " ORDER BY e.seq", (run_id, recipient))]
+                query += " AND d.acked_at IS NULL"
+            return [dict(row) for row in db.execute(query + " ORDER BY m.seq", (run_id, recipient))]
 
     def acknowledge_delivery(self, run_id, recipient, event_id):
         self._require_ids(run_id=run_id, recipient=recipient, event_id=event_id)
         with self._db() as db:
             run = self._run(db, run_id)
             self._actor(db, run, recipient)
-            changed = db.execute("UPDATE deliveries SET acknowledged=COALESCE(acknowledged,?) WHERE event_id=? AND recipient=? AND event_id IN (SELECT id FROM events WHERE run_id=?)", (_now(), event_id, recipient, run_id)).rowcount
+            changed = db.execute(
+                "UPDATE deliveries SET state='acked', acked_at=COALESCE(acked_at,?)"
+                " WHERE message_id=? AND recipient=? AND message_id IN"
+                " (SELECT id FROM messages WHERE context_kind='team' AND context_id=?)",
+                (_now(), event_id, recipient, run_id)).rowcount
             if not changed:
                 raise TeamError(404, "delivery_not_found", "Recipient delivery was not found")
-            return db.execute("SELECT acknowledged FROM deliveries WHERE event_id=? AND recipient=?", (event_id, recipient)).fetchone()[0]
+            return db.execute("SELECT acked_at FROM deliveries WHERE message_id=? AND recipient=?", (event_id, recipient)).fetchone()[0]
 
     def set_lead_summary(self, run_id, actor, summary):
         self._require_ids(run_id=run_id, actor=actor)
@@ -896,7 +951,10 @@ class TeamStore:
             run = self._run(db, run_id); self._writable(run); self._actor(db, run, actor)
             if actor != run["lead"]:
                 raise TeamError(403, "lead_required", "Only the lead may record a user answer")
-            row = db.execute("SELECT answer_event_id FROM user_questions WHERE event_id=? AND event_id IN (SELECT id FROM events WHERE run_id=?)", (question_id, run_id)).fetchone()
+            row = db.execute(
+                "SELECT q.answer_event_id FROM user_questions q JOIN messages m ON m.id=q.event_id"
+                " WHERE q.event_id=? AND m.context_kind='team' AND m.context_id=?",
+                (question_id, run_id)).fetchone()
             if not row:
                 raise TeamError(404, "question_not_found", "User question was not found")
             if row[0]:
@@ -930,9 +988,13 @@ class TeamStore:
                 "SELECT * FROM attempts WHERE run_id=? ORDER BY created,id", (run_id,))]
             inbox = {p["id"]: [] for p in run["participants"]}
             for row in db.execute(
-                    "SELECT e.*, d.acknowledged, d.recipient AS delivery_recipient "
-                    "FROM deliveries d JOIN events e ON e.id=d.event_id "
-                    "WHERE e.run_id=? ORDER BY e.seq", (run_id,)):
+                    "SELECT m.seq AS seq, m.id AS id, m.context_id AS run_id, m.kind AS kind,"
+                    " m.sender AS actor, d.recipient AS recipient, m.thread_id AS thread_id,"
+                    " json_extract(m.data,'$.assignment_id') AS assignment_id, m.body AS body,"
+                    " m.created AS created, d.acked_at AS acknowledged,"
+                    " d.recipient AS delivery_recipient"
+                    " FROM deliveries d JOIN messages m ON m.id=d.message_id"
+                    " WHERE m.context_kind='team' AND m.context_id=? ORDER BY m.seq", (run_id,)):
                 delivery = dict(row)
                 inbox.setdefault(delivery.pop("delivery_recipient"), []).append(delivery)
             run["inbox"] = inbox

@@ -363,13 +363,13 @@ class TeamTests(unittest.TestCase):
     for body in ('[]', 'null', '{}'):
         with self.subTest(body=body):
             with store._db() as db:
-                db.execute("UPDATE events SET body=? WHERE run_id=? AND kind='resumed'", (body, rid))
+                db.execute("UPDATE messages SET body=? WHERE context_kind='team' AND context_id=? AND kind='resumed'", (body, rid))
             before = store.get_run(rid)["events"]
             self.assertFalse(store.abort_resume(rid, aid, 2))
             self.assertEqual(store.get_run(rid)["events"], before)
             self.assertEqual([a["id"] for a in store.list_attempts(rid)], [first["id"], second["id"]])
     with store._db() as db:
-        db.execute("DELETE FROM events WHERE run_id=? AND kind='resumed'", (rid,))
+        db.execute("DELETE FROM messages WHERE context_kind='team' AND context_id=? AND kind='resumed'", (rid,))
     self.assertFalse(store.abort_resume(rid, aid, 2))
     self.assertEqual([a["id"] for a in store.list_attempts(rid)], [first["id"], second["id"]])
 

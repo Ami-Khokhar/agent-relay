@@ -59,10 +59,10 @@ def team_metadata(path):
                      if named(row["id"]) and named(row["phase"])]
             threads = [{"id": row["thread_id"], "teamId": row["run_id"],
                         "status": "concluded" if row["concluded"] else "open"}
-                       for row in db.execute(f"""SELECT run_id,thread_id,
+                       for row in db.execute(f"""SELECT context_id AS run_id,thread_id,
                            MAX(CASE WHEN kind='conclusion' THEN 1 ELSE 0 END) AS concluded
-                           FROM events WHERE thread_id IS NOT NULL AND kind IN ({KINDS_SQL})
-                           GROUP BY run_id,thread_id ORDER BY MAX(seq) DESC LIMIT 100""", KINDS)
+                           FROM messages WHERE context_kind='team' AND thread_id IS NOT NULL AND kind IN ({KINDS_SQL})
+                           GROUP BY context_id,thread_id ORDER BY MAX(seq) DESC LIMIT 100""", KINDS)
                        if named(row["thread_id"]) and named(row["run_id"])]
     except (door.Refusal, OSError, sqlite3.Error):
         return False, False, [], []
@@ -72,8 +72,8 @@ def team_metadata(path):
 def thread_messages(path, team, thread):
     with team_reader(path) as db:
         messages = [{"kind": row["kind"], "actor": row["actor"] if named(row["actor"]) else "unknown",
-                     "body": row["body"]} for row in db.execute(f"""SELECT kind,actor,substr(body,1,2000) AS body
-                      FROM events WHERE run_id=? AND thread_id=? AND kind IN ({KINDS_SQL})
+                     "body": row["body"]} for row in db.execute(f"""SELECT kind,sender AS actor,substr(body,1,2000) AS body
+                      FROM messages WHERE context_kind='team' AND context_id=? AND thread_id=? AND kind IN ({KINDS_SQL})
                       ORDER BY seq DESC LIMIT 40""", (team, thread, *KINDS))]
     if not messages:
         raise door.Refusal("thread not found")
