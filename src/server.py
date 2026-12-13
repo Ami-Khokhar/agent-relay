@@ -35,6 +35,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import pressure
 import delegation_preferences as prefs
+import messages
 from named_sessions import NamedSessions
 import native_worker
 import update_transaction
@@ -1666,6 +1667,44 @@ def _worker_live(task_id):
     return bool(task and task.get("status") == "running" and task.get("_worker_token"))
 
 
+_MESSAGE_STORE = None
+_MESSAGE_STORE_PATH = None
+
+
+def _message_store():
+    global _MESSAGE_STORE, _MESSAGE_STORE_PATH
+    path = Path(STATE_DIR) / "messages.sqlite3"
+    if _MESSAGE_STORE is None or _MESSAGE_STORE_PATH != path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _MESSAGE_STORE = messages.MessageStore(path)
+        _MESSAGE_STORE_PATH = path
+    return _MESSAGE_STORE
+
+
+def task_messages(task_id):
+    return _message_store().list_context("task", task_id)
+
+
+_TASK_MESSAGE_FIELDS = ("status", "parentTaskId", "rootTaskId", "sessionId", "depth")
+
+
+def _task_event(task, kind):
+    data = {name: task[name] for name in _TASK_MESSAGE_FIELDS if name in task}
+    return {"context_kind": "task", "context_id": task["id"],
+            "sender": task.get("agentId") or "@relay", "kind": kind,
+            "body": str(data.get("status") or kind), "data": data}
+
+
+def _record_task_event(event):
+    if event is None:
+        return
+    try:
+        _message_store().append(event["context_kind"], event["context_id"], event["sender"],
+                                event["kind"], event["body"], data=event["data"])
+    except Exception:
+        pass
+
+
 def _finish(task, status, **fields):
     with LOCK:
         if task["status"] not in ("queued", "running"):
@@ -1677,6 +1716,8 @@ def _finish(task, status, **fields):
         task.update({key: value for key, value in fields.items() if value is not None})
         _remove_team_mcp_config(task)
         TASK_CONDITION.notify_all()
+        event = _task_event(task, "finished" if status == "completed" else "failed")
+    _record_task_event(event)
 
 
 def _release(task):
@@ -3194,6 +3235,7 @@ def cancel_task(task):
     """
     if task is None:
         return None
+    event = None
     with LOCK:
         if task["status"] in ("queued", "running"):
             if task["status"] == "running":
@@ -3209,6 +3251,8 @@ def cancel_task(task):
             task["finishedAt"] = now_iso()
             task["_finished"] = time.monotonic()
             TASK_CONDITION.notify_all()
+            event = _task_event(task, "cancelled")
+    _record_task_event(event)
     return task
 
 
