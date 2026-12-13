@@ -35,26 +35,6 @@ def _object_type(db, name):
     return row[0] if row else None
 
 
-_EVENTS_VIEW = """
-CREATE VIEW IF NOT EXISTS events AS
-SELECT m.seq AS seq, m.id AS id, m.context_id AS run_id, m.kind AS kind,
-       m.sender AS actor, d.recipient AS recipient, m.thread_id AS thread_id,
-       json_extract(m.data, '$.assignment_id') AS assignment_id, m.body AS body,
-       m.created AS created
-FROM messages m
-LEFT JOIN deliveries d ON d.message_id = m.id
-WHERE m.context_kind = 'team'
-"""
-
-_EVENTS_TRIGGERS = (
-    "CREATE TRIGGER IF NOT EXISTS events_update INSTEAD OF UPDATE ON events BEGIN "
-    "UPDATE messages SET body=NEW.body WHERE id=OLD.id; END",
-    "CREATE TRIGGER IF NOT EXISTS events_delete INSTEAD OF DELETE ON events BEGIN "
-    "DELETE FROM deliveries WHERE message_id=OLD.id; "
-    "DELETE FROM messages WHERE id=OLD.id; END",
-)
-
-
 def _migrate_messages(db):
     events_type = _object_type(db, "events")
     deliveries_type = _object_type(db, "deliveries")
@@ -82,9 +62,6 @@ def _migrate_messages(db):
         db.execute("DROP TABLE events")
     if legacy_deliveries:
         db.execute("DROP TABLE deliveries_legacy")
-    db.execute(_EVENTS_VIEW)
-    for statement in _EVENTS_TRIGGERS:
-        db.execute(statement)
 
 
 # One source for the purpose-to-phase gate: the execution boundary imports

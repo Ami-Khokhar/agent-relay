@@ -76,7 +76,7 @@ class TeamMessageMigrationTests(unittest.TestCase):
         self.assertEqual(db.execute("SELECT context_kind,context_id FROM messages WHERE id='e1'").fetchone(),
                          ("team", "r1"))
         self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 8)
-        self.assertEqual(db.execute("SELECT type FROM sqlite_master WHERE name='events'").fetchone()[0], "view")
+        self.assertIsNone(db.execute("SELECT type FROM sqlite_master WHERE name='events'").fetchone())
         db.close()
 
         TeamStore(self.path)
