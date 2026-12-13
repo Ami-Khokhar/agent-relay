@@ -36,7 +36,7 @@ fn usage() -> String {
         "  wait <slug> [--timeout S] [--lease S] [--all]",
         "  comments <slug> [--open] [--since N]",
         "  reply <comment-id> <body>",
-        "  status <comment-id> <open|resolved>",
+        "  status <comment-id> <open|resolved> | resolve <comment-id> | reopen <comment-id>",
         "  release <comment-id>",
         "  open <slug> [--raw]",
         "  rm <slug>",
@@ -204,12 +204,15 @@ fn main() {
             };
             ensure_server();
             let artifact_slug = flag(&args, "slug").unwrap_or_default();
+            if !artifact_slug.is_empty() && !store::valid_slug(&artifact_slug) {
+                fatal(format!("invalid <slug> {:?}: use a-z, 0-9, dash", artifact_slug));
+            }
             let session = args.session.clone().unwrap_or_else(|| {
                 if artifact_slug.is_empty() {
                     // Reuse the ambient session only for the caller's own handle,
                     // as `session_for` does; otherwise the session would be
                     // attached under a different participant.
-                    let ambient = if handle == guess_handle() { guess_session() } else { None };
+                    let ambient = if !new_session(&args) && handle == guess_handle() { guess_session() } else { None };
                     ambient.unwrap_or_else(|| format!("s-{}", store::random_hex(4)))
                 } else {
                     session_for(&artifact_slug, &handle, new_session(&args))
@@ -230,7 +233,14 @@ fn main() {
             let slug = slug(&args);
             let session = args.session.clone().unwrap_or_else(|| session_for(&slug, &handle, new_session(&args)));
             let body = json!({ "as": handle, "session": session, "cwd": cwd() });
-            let value = call("POST", &format!("/v1/artifacts/{}/attach", slug), Some(&body.to_string()), TIMEOUT);
+            let mut value = call("POST", &format!("/v1/artifacts/{}/attach", slug), Some(&body.to_string()), TIMEOUT);
+            if let Some(lease) = flag(&args, "lease") {
+                let lease = lease.parse::<u64>().unwrap_or_else(|_| fatal(format!("invalid --lease {:?}: expected seconds", lease)));
+                let beat = json!({ "as": handle, "session": session, "lease": lease });
+                let presence = call("POST", &format!("/v1/artifacts/{}/heartbeat", slug), Some(&beat.to_string()), TIMEOUT);
+                value["presence"] = presence["presence"].clone();
+                value["sessions"] = presence["sessions"].clone();
+            }
             let sessions = value.get("sessions").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
             let id = value.get("session").map(|record| str_of(record, "id")).unwrap_or_default();
             emit(value.clone(), format!("attached {} as {}\n{}\n\nreview: {}",
@@ -244,11 +254,16 @@ fn main() {
             let session = match args.session.clone() {
                 Some(id) => id,
                 None => {
-                    let matching = |live: bool| sessions.iter().find(|record| {
-                        str_of(record, "handle") == handle
-                            && record.get("live").and_then(Value::as_bool).unwrap_or(false) == live
-                    }).map(|record| str_of(record, "id"));
-                    matching(true).or_else(|| matching(false))
+                    let origin = listed.get("origin").map(|value| str_of(value, "session")).unwrap_or_default();
+                    let path = store::state_dir().join(&slug).join("cli-sessions.json");
+                    let remembered = std::fs::read_to_string(path).ok()
+                        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                        .and_then(|cache| cache.get(&handle).and_then(Value::as_str).map(str::to_string));
+                    remembered.filter(|id| id != &origin && sessions.iter().any(|record| str_of(record, "id") == *id))
+                        .or_else(|| sessions.iter().filter(|record| str_of(record, "handle") == handle)
+                            .min_by_key(|record| (str_of(record, "id") == origin,
+                                !record.get("live").and_then(Value::as_bool).unwrap_or(false)))
+                            .map(|record| str_of(record, "id")))
                         .unwrap_or_else(|| fatal(format!("no session for {} on {}", handle, slug)))
                 }
             };
@@ -269,17 +284,22 @@ fn main() {
             };
             let session = args.session.clone().unwrap_or_else(|| session_for(&slug, &handle, false));
             let deadline = Instant::now().checked_add(Duration::from_secs(total)).unwrap_or_else(Instant::now);
+            let mut first = true;
             loop {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
+                if remaining.is_zero() && !first {
                     emit(json!({ "slug": slug, "handle": handle, "comments": [] }),
                          format!("no comments for {} on {} within {}s", handle, slug, total));
                     break;
                 }
-                let chunk = remaining.as_secs().clamp(1, 30);
+                let chunk = if total == 0 { 0 } else { remaining.as_secs().clamp(1, 30) };
+                first = false;
                 let mut body = json!({ "as": handle, "session": session, "wait": chunk });
                 if args.flags.contains_key("all") { body["all"] = json!(true); }
                 if let Some(lease) = lease { body["lease"] = json!(lease); }
+                if let Some(since) = flag(&args, "since") {
+                    body["since"] = json!(since.parse::<u64>().unwrap_or_else(|_| fatal(format!("invalid --since {:?}: expected a number", since))));
+                }
                 let value = call("POST", &format!("/v1/artifacts/{}/wait", slug),
                                  Some(&body.to_string()), Duration::from_secs(chunk + 30));
                 if value.get("comments").and_then(Value::as_array).is_some_and(|list| !list.is_empty()) {
@@ -296,10 +316,10 @@ fn main() {
             let value = call("POST", &format!("/v1/comments/{}/reply", id), Some(&body.to_string()), TIMEOUT);
             emit(value, format!("replied to {} as {}", id, handle));
         }
-        "status" => {
+        "status" | "resolve" | "reopen" => {
             ensure_server();
             let id = args.positional.first().cloned().unwrap_or_default();
-            let state = args.positional.get(1).cloned().unwrap_or_default();
+            let state = match command { "resolve" => "resolved".into(), "reopen" => "open".into(), _ => args.positional.get(1).cloned().unwrap_or_default() };
             let body = json!({ "status": state, "author": handle });
             let value = call("POST", &format!("/v1/comments/{}/status", id), Some(&body.to_string()), TIMEOUT);
             emit(value, format!("{}: {}", id, state));
@@ -337,18 +357,22 @@ fn main() {
                 Some(value) => value.parse::<u64>().unwrap_or_else(|_| fatal(format!("invalid --wait {:?}: expected seconds", value))),
                 None => 0,
             };
-            let include_all = args.flags.contains_key("all");
+            let session = args.session.clone().unwrap_or_else(|| session_for(&slug, &handle, false));
             let deadline = Instant::now().checked_add(Duration::from_secs(total)).unwrap_or_else(Instant::now);
-            let mut last = json!({ "slug": slug, "handle": handle, "comments": [] });
+            let mut last;
             loop {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 let chunk = if total == 0 { 0 } else { remaining.as_secs().clamp(1, 30) };
-                let mut path = format!("/v1/artifacts/{}/inbox?as={}", slug, handle);
-                if include_all { path.push_str("&all=1"); }
-                if chunk > 0 { path.push_str(&format!("&wait={}", chunk)); }
-                let value = call("GET", &path, None, Duration::from_secs(chunk + 30));
-                let empty = value.get("comments").and_then(Value::as_array).map(|list| list.is_empty()).unwrap_or(true);
-                last = value;
+                let mut body = json!({ "as": handle, "session": session });
+                if args.flags.contains_key("all") { body["all"] = json!(true); }
+                for key in ["lease", "since"] {
+                    if let Some(value) = flag(&args, key) {
+                        body[key] = json!(value.parse::<u64>().unwrap_or_else(|_| fatal(format!("invalid --{} {:?}: expected a number", key, value))));
+                    }
+                }
+                if chunk > 0 { body["wait"] = json!(chunk); }
+                last = call("POST", &format!("/v1/artifacts/{}/wait", slug), Some(&body.to_string()), Duration::from_secs(chunk + 30));
+                let empty = last.get("comments").and_then(Value::as_array).map(|list| list.is_empty()).unwrap_or(true);
                 if !empty || total == 0 || Instant::now() >= deadline { break; }
             }
             let human = fmt_inbox(&last, &handle);

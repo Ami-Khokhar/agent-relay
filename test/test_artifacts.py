@@ -18,6 +18,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PYTHON = sys.executable
 SERVER = os.path.join(ROOT, "src", "artifact_server.py")
 CLI = os.path.join(ROOT, "src", "artifact_cli.py")
+SERVER_BIN = os.environ.get("ARTIFACT_SERVER_BIN")
+CLI_BIN = os.environ.get("ARTIFACT_CLI_BIN")
 
 PAGE = """<!doctype html>
 <html><head><title>Demo</title></head>
@@ -50,7 +52,8 @@ class Artifacts:
                "AGENT_ARTIFACTS_DIR": self.dir}
         for name in ("AGENT_ARTIFACTS_AS", "AGENT_ARTIFACTS_SESSION"):
             env.pop(name, None)
-        self.proc = subprocess.Popen([PYTHON, SERVER], cwd=ROOT, env=env,
+        server = [SERVER_BIN, "serve"] if SERVER_BIN else [PYTHON, SERVER]
+        self.proc = subprocess.Popen(server, cwd=ROOT, env=env,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         deadline = time.time() + 8
         while time.time() < deadline:
@@ -99,7 +102,8 @@ class Artifacts:
                "AGENT_ARTIFACTS_DIR": self.dir}
         for name in ("AGENT_ARTIFACTS_AS", "AGENT_ARTIFACTS_SESSION"):
             env.pop(name, None)
-        result = subprocess.run([PYTHON, CLI, *args], cwd=ROOT, env=env,
+        cli = [CLI_BIN] if CLI_BIN else [PYTHON, CLI]
+        result = subprocess.run([*cli, *args], cwd=ROOT, env=env,
                                 capture_output=True, text=True, timeout=timeout)
         if result.returncode != 0:
             raise AssertionError(f"cli {args} failed: {result.stderr}")
@@ -518,6 +522,36 @@ class ArtifactTests(unittest.TestCase):
         self.assertEqual(explicit["to"], ["@other", "@codex"])
         states = {item["handle"]: item["state"] for item in explicit["delivery"]}
         self.assertEqual(states, {"@other": "waiting", "@codex": "queued"})
+
+    def test_thread_reply_reaches_inbox_once_and_can_be_resolved(self):
+        slug = self.publish(**{"as": "@codex"})["slug"]
+        comment = self.comment(slug, "Review", to=["@codex"])
+        cid = comment["id"]
+
+        def inbox():
+            return json.loads(self.service.cli(
+                "inbox", slug, "--as", "@codex", "--json"))["comments"]
+
+        self.assertEqual([c["id"] for c in inbox()], [cid])
+        self.assertEqual(inbox(), [])
+        status, reply = self.service.json("POST", f"/v1/comments/{cid}/reply",
+                                          {"author": "@owner", "body": "Follow-up"})
+        self.assertEqual(status, 200)
+        items = inbox()
+        self.assertEqual([c["id"] for c in items], [cid])
+        self.assertEqual(items[0]["replies"][-1]["id"], reply["id"])
+        self.assertEqual(inbox(), [])
+        thread = items[0]["id"]
+        status, _ = self.service.json("POST", f"/v1/comments/{thread}/reply",
+                                      {"author": "@codex", "body": "Fixed"})
+        self.assertEqual(status, 200)
+        self.assertEqual(inbox(), [])
+        status, closed = self.service.json("POST", f"/v1/comments/{thread}/status",
+                                           {"status": "resolved", "author": "@codex"})
+        self.assertEqual(status, 200)
+        self.assertEqual(closed["id"], cid)
+        self.assertEqual([r["body"] for r in closed["replies"]], ["Follow-up", "Fixed"])
+        self.assertEqual(inbox(), [])
 
     def test_reply_and_status_transitions(self):
         artifact = self.publish(**{"as": "@pi-deepseek"})

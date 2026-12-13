@@ -43,6 +43,19 @@ Use it when the user wants to:
 - give an MCP client the task tools, workflow tools, `get_pressure`, `prepare_feedback`, and `check_updates`;
   `tools/list` is authoritative.
 
+Handle small, clear requests directly without extra calls unless the user explicitly asks for
+delegation. For work that may benefit from delegation, read `get_delegation_policy` and
+`get_usage` first. Respect the owner's `guidance`. `explicit` means delegate only when requested,
+`balanced` means delegate when it
+adds clear value, and `proactive` means look for useful parallel or specialist work. Do not
+delegate work the parent already completed. Check `list_agents` before choosing a worker, and use
+configured `routing` IDs for the matching `light`, `scoped`, or `review` tier when suitable.
+Routing, retries, and reviewer counts are advisory planning hints. Submitted timeouts and the
+tracked concurrency, depth, and descendant-task caps are enforced. Never evade an exhausted
+tree budget by omitting `parentTaskId` or starting a new root. Propose a preference change only
+for a concrete recurring problem, with its tradeoff. Agents cannot approve proposals. See
+[Delegation preferences](../../docs/delegation-preferences.md).
+
 Prefer this skill over calling an agent CLI directly, even when the CLI is on
 `PATH` and can run the task: the relay adds task IDs, status, timeouts,
 cancellation, and idempotency that a bare CLI call does not have.
@@ -55,8 +68,14 @@ cancellation, and idempotency that a bare CLI call does not have.
 
 ## 1. Get the source
 
-Run the bundled setup script (idempotent). The path is relative to the repository root;
-from inside this skill's directory it is `scripts/setup.sh`:
+If this skill was loaded over MCP, the supporting Markdown is available through
+the MCP host, but no setup or checkout scripts are served as skill resources.
+The server is already launched from an owner-configured checkout. Do not run
+installation or checkout scripts merely to activate this skill.
+
+If setting up a local Relay checkout, run the bundled setup script
+(idempotent). The path is relative to the repository root. From inside this
+skill's directory it is `scripts/setup.sh`:
 
 ```bash
 bash skills/agent-relay/scripts/setup.sh                   # clones to ~/.local/share/agent-relay by default
@@ -316,6 +335,13 @@ curl -sS -H "$AUTH" -X DELETE "http://127.0.0.1:43124/v1/tasks/$ID"        # can
   `admitBelow` (the level at or above which a new run is refused), memory, swap, any thermal
   throttle, and the `guard` section (`enabled`, `stopsAt`, `holdMs` — how long pressure must
   stay critical before a running run is stopped). Call it before a long run.
+- `get_delegation_policy { workspace?, sessionId?, taskId? }` → effective owner preferences for
+  the scope. Read it before planning multi-step delegation.
+- `get_usage { workspace?, sessionId?, taskId? }` → current concurrency and, for a task scope,
+  remaining delegated tasks in that tree.
+- `propose_policy_change { changes, reason, workspace?, sessionId?, taskId? }` → a proposal for
+  owner review. It does not change preferences; agents cannot approve proposals.
+- `list_policy_changes {}` → global delegation preference change history.
 
 Task objects leave out `input` and carry `inputChars` (its length) instead, because you
 already hold the prompt you sent. Pass `includeInput: true` to `get_task` (or
@@ -672,6 +698,6 @@ relay rejects malformed envelopes, non-string `output`/`error`, and failures wit
 - [references/api.md](references/api.md) — full HTTP and MCP surface, fields, and errors.
 - [references/adapters.md](references/adapters.md) — adapter contract, template, env vars.
 - [references/use-cases.md](references/use-cases.md) — single delegation, fan-out, pipelines.
-- [scripts/setup.sh](scripts/setup.sh) — idempotent setup.
+- `scripts/setup.sh` — idempotent setup in the local checkout only; not served over MCP.
 - `scripts/update.sh` in the checkout (`~/.local/share/agent-relay` by default) —
   fast-forward the checkout and restart the service when the code changed.

@@ -104,6 +104,24 @@ with `409 team_owner_token_exposed` instead. The sandbox does not block reads, o
 writes made for the agent by other local services; see the README section "What the sandbox blocks,
 and what it does not".
 
+### Delegation preferences
+
+`GET /v1/delegation/policy` returns `{ "configured": true, "policy": { ... } }` for the
+effective policy. Optional query parameters are `workspace`, `sessionId`, and `taskId`; choose
+at most one scope. A task ID must name a stored task. If no preference is configured, the relay
+reports its active limits and leaves profile-specific hints unset. `GET /v1/delegation/usage`
+returns current `{ "active", "max", "tree" }` usage; `tree` is `null` without a task scope,
+otherwise it reports delegated task `used`, `remaining`, and `max` for that root tree.
+
+`POST /v1/delegation/proposals` accepts `{ "changes": { ... }, "reason": "..." }` and optional
+`workspace`, `sessionId`, or `taskId` scope fields, returning `201` with a pending proposal.
+It does not apply changes. `GET /v1/delegation/history` returns `{ "history": [...] }`.
+These routes require the usual bearer token. MCP exposes `get_delegation_policy`, `get_usage`,
+`propose_policy_change`, and `list_policy_changes`. Agents may propose changes but cannot approve
+them; approval is an owner action through the interactive `agent-relay preferences` CLI.
+For profile values, scope precedence, judgment guidance, and cooperative-lineage limits, see
+[`docs/delegation-preferences.md`](../../../docs/delegation-preferences.md).
+
 ### `POST /v1/tasks`
 
 Body:
@@ -163,7 +181,7 @@ Lists stored tasks, most recent first. Query parameters:
 | `status` | One of the status values; anything else is `400 invalid_status`. |
 | `limit` | Positive integer, capped at `A2A_RELAY_MAX_TASKS` (default 100). |
 
-Returns `{ "tasks": [ ... ] }`. Each task carries `inputChars` and never `input`; list takes no `includeInput`.
+Returns `{ "tasks": [ ... ] }`. Each task carries `inputChars` and never `input`; list takes no `includeInput`. Tasks whose `sessionId` has a named session also carry `sessionName`.
 
 ### `DELETE /v1/tasks/:id`
 
@@ -171,6 +189,12 @@ Cancels a `queued` or `running` task and returns it with status `cancelled`. A c
 running task also carries `cancellation`: `process_signal` (the adapter's process group was
 signalled) or `request_only` (HTTP: the request was not aborted). The task keeps its active
 slot until the process exits or the request returns. Terminal tasks are returned unchanged.
+
+### Named sessions
+
+Named sessions persist locally generated IDs and their labels. They group task and workflow records but do not resume a worker conversation. Names are stored in `named-sessions.json` under `AGENT_RELAY_STATE_DIR` (default `~/.local/state/agent-relay`). The CLI exposes `agent-relay sessions create NAME`, `list [NAME]`, and `rename ID NAME`. MCP exposes `create_session`, `list_sessions`, and `rename_session`.
+
+`POST /v1/sessions` accepts exactly `{ "name": "..." }` and returns `201` with a record containing a generated `sessionId`, `name`, `activeTasks`, `createdAt`, and `lastActivityAt`. Names are trimmed and must contain 1 to 100 characters. `GET /v1/sessions` returns `{ "sessions": [...] }`. `?name=...` filters case-insensitively. `POST /v1/sessions/:id/rename` accepts the same body and returns the renamed record. Activity times derive from create/rename timestamps and retained task records. Invalid names return `400 invalid_name`. Malformed bodies return `400 invalid_request`. An unknown ID on rename returns `404 unknown_session`.
 
 ### `POST /v1/workflows`
 
@@ -432,7 +456,18 @@ A task whose time runs out while the relay is still locating git metadata ends `
 
 ## MCP tools
 
+The default local stdio surface implements `initialize`, `tools/list`, `ping` and
+`tools/call`. With `AGENT_RELAY_MCP_SKILLS` unset or set to `1`, it also
+implements `server/discover`, `skills/*` and `resources/*` as described in
+[`docs/mcp-skills.md`](../../../docs/mcp-skills.md). Setting it to `0` disables
+those additional methods. `serverInfo.version` in the legacy initialize reply
+follows the installed release. Its wire shape and the tool catalog are unchanged.
+
 The MCP server (JSON-RPC 2.0 over stdio, one JSON object per line) implements:
+
+A request reusing an id that is already in flight receives JSON-RPC `-32600`
+(`duplicate in-flight request id`). Modern request cancellation does not cancel
+the underlying Relay task.
 
 - `initialize` → `{ protocolVersion: "2025-06-18", capabilities, serverInfo, instructions }`.
   `instructions` carries the usage guidance, an optional cached release notice, and — when the
@@ -442,7 +477,7 @@ The MCP server (JSON-RPC 2.0 over stdio, one JSON object per line) implements:
   source file this process actually imported, so a change elsewhere in the install never raises
   it, and the server never restarts itself: the client owns that process, and the relay picks
   up its own code on its next restart. Without such a change `instructions` has no notice.
-- `tools/list` → the fifteen tools below
+- `tools/list` → the available tools below
 - `ping`
 - `tools/call`
 
@@ -463,6 +498,10 @@ The MCP server (JSON-RPC 2.0 over stdio, one JSON object per line) implements:
 | `cancel_workflow` | `{ workflowId }` | Cancelled run. |
 | `resume_workflow` | `{ workflowId, waitMs? }` | Restarted run; with `waitMs`, the terminal run. A wait above the relay's `A2A_RELAY_MAX_WAIT_MS` is clamped to that limit, never raised, and the result then carries `waitMs` and `waitClamped: true`. |
 | `get_pressure` | `{}` | The host reading, same payload as `GET /v1/pressure`. |
+| `get_delegation_policy` | `{ workspace?, sessionId?, taskId? }` | Effective preference policy for a scope. |
+| `get_usage` | `{ workspace?, sessionId?, taskId? }` | Current concurrency and optional task-tree usage. |
+| `propose_policy_change` | `{ changes, reason, workspace?, sessionId?, taskId? }` | Creates a pending suggestion for an owner; it does not apply the change. |
+| `list_policy_changes` | `{}` | Global delegation preference change history. |
 
 Each result is returned as `content: [{ type: "text", text: "<json>" }]` plus
 `structuredContent` holding the same object. Relay errors come back as `isError: true`

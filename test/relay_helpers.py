@@ -54,9 +54,20 @@ def newer_version(installed):
 
 
 def free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+    # The OS can reissue a port after we close the socket but before the
+    # subprocess binds. Reserve each candidate once across this CI run.
+    ports = os.environ.get("RELAY_TEST_PORTS")
+    for _ in range(100):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+            if ports:
+                try:
+                    os.mkdir(os.path.join(ports, str(port)))
+                except FileExistsError:
+                    continue
+            return port
+    raise RuntimeError("could not reserve a unique loopback test port")
 
 
 class Relay:
@@ -85,6 +96,9 @@ class Relay:
             probes["AGENT_RELAY_" + name.upper()] = path
         child_env = {**os.environ, "A2A_RELAY_PORT": str(self.port), "A2A_AGENTS_FILE": self.config,
                      "AGENT_RELAY_TOKEN": TOKEN, "AGENT_RELAY_PRESSURE_GUARD": "0", **probes}
+        # Each relay gets its own preference store so tests cannot read or mutate the
+        # developer's preferences. A per-relay env override below still takes precedence.
+        child_env["AGENT_RELAY_PREFERENCES_FILE"] = os.path.join(self.dir, "preferences.json")
         # A caller must opt into a test reader; never run the developer's configured probe.
         child_env.pop("AGENT_RELAY_TEMP_READER", None)
         child_env.pop("AGENT_RELAY_TEMP_WARN_C", None)
@@ -130,7 +144,7 @@ class Relay:
                                    f"{stderr.decode('utf-8', 'replace')}")
             try:
                 with urlrequest.urlopen(self.base + "/healthz", timeout=0.5) as response:
-                    if response.status == 200:
+                    if response.status == 200 and os.path.realpath(json.load(response)["registry"]) == os.path.realpath(self.config):
                         return
             except Exception:  # noqa: BLE001 - retry until the listener is up
                 time.sleep(0.02)
@@ -211,7 +225,7 @@ def start_http_server(handler):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.daemon_threads = True
     port = server.server_address[1]
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
     return server, port
 
 
@@ -242,6 +256,8 @@ class McpClient:
         if not env.get("XDG_CACHE_HOME"):
             self.cache_home = tempfile.TemporaryDirectory(prefix="agent-relay-mcp-cache-")
             env["XDG_CACHE_HOME"] = self.cache_home.name
+        # The canonical URL takes precedence over the legacy alias in mcp_server.
+        env.setdefault("AGENT_RELAY_URL", env.get("A2A_RELAY_URL", relay_url))
         env = {**os.environ, "A2A_RELAY_URL": relay_url, "AGENT_RELAY_TOKEN": TOKEN, **env}
         self.proc = subprocess.Popen(
             [PYTHON, server], cwd=ROOT, env=env,

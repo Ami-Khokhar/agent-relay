@@ -36,7 +36,7 @@ class ConsoleTests(unittest.TestCase):
         self.server.state = state
         self.server.authority = f"127.0.0.1:{self.server.server_port}"
         self.origin = f"http://{self.server.authority}"
-        thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        thread = threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True)
         thread.start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(thread.join, 3)
