@@ -2593,6 +2593,7 @@ def _team_create_child(request):
     return _create_task(task_request, _internal=True,
                         _team_token=TEAM_DISPATCH_CONTEXT.token,
                         _team_cwd=TEAM_DISPATCH_CONTEXT.cwd,
+                        _team_workspace=TEAM_DISPATCH_CONTEXT.workspace,
                         _team_participant=TEAM_DISPATCH_CONTEXT.participant_id,
                         _team_role=role, _team_precomposed=precomposed,
                         _team_communication=TEAM_DISPATCH_CONTEXT.communication)
@@ -2684,6 +2685,7 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
                              scope="read_only" if read_only else "participant")
     TEAM_DISPATCH_CONTEXT.token = token
     TEAM_DISPATCH_CONTEXT.cwd = cwd
+    TEAM_DISPATCH_CONTEXT.workspace = source if cwd else None
     TEAM_DISPATCH_CONTEXT.participant_id = participant["id"]
     TEAM_DISPATCH_CONTEXT.read_only = read_only
     TEAM_DISPATCH_CONTEXT.communication = communication
@@ -2695,6 +2697,7 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
         raise
     finally:
         TEAM_DISPATCH_CONTEXT.token = TEAM_DISPATCH_CONTEXT.cwd = None
+        TEAM_DISPATCH_CONTEXT.workspace = None
         TEAM_DISPATCH_CONTEXT.participant_id = None
         TEAM_DISPATCH_CONTEXT.read_only = False
         TEAM_DISPATCH_CONTEXT.communication = None
@@ -2894,7 +2897,7 @@ def _team_view(store, run_id, principal, owner):
     return view
 
 
-def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _team_participant=None,
+def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _team_workspace=None, _team_participant=None,
                  _team_role=_ROLE_UNSET, _team_precomposed=False, _team_communication=None,
                  _doorway=False):
     """Validate one task request and enqueue it. Returns ``(status, body)``.
@@ -3055,7 +3058,7 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
             workspace_scope = parent["_scope_workspace"]
         else:
             session_scope = session_id
-            workspace_scope = task_cwd or agent.get("cwd")
+            workspace_scope = _team_workspace or task_cwd or agent.get("cwd")
         try:
             policy = prefs.resolved(workspace=workspace_scope, session_id=session_scope, task_id=parent_id)
         except (ValueError, OSError) as exc:
