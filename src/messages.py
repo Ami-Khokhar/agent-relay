@@ -61,6 +61,140 @@ def _now():
     return time.time()
 
 
+SCHEMA_STATEMENTS = [statement.strip() for statement in SCHEMA.split(";") if statement.strip()]
+
+
+def ensure_schema(db):
+    for statement in SCHEMA_STATEMENTS:
+        db.execute(statement)
+
+
+def message_row(row):
+    data = row["data"]
+    return {"id": row["id"], "context_kind": row["context_kind"], "context_id": row["context_id"],
+            "thread_id": row["thread_id"], "sender": row["sender"], "kind": row["kind"],
+            "body": row["body"], "seq": row["seq"], "created": row["created"],
+            "data": json.loads(data) if data else None}
+
+
+def append_into(db, context_kind, context_id, sender, kind, body, *,
+                thread_id=None, recipients=None, data=None, created=None,
+                id=None, seq=None):
+    message_id = id or "m" + secrets.token_hex(10)
+    created = _now() if created is None else float(created)
+    recipients = list(dict.fromkeys(recipients or []))
+    if seq is None:
+        seq = db.execute(
+            "SELECT COALESCE(MAX(seq),0)+1 FROM messages WHERE context_kind=? AND context_id=?",
+            (context_kind, context_id)).fetchone()[0]
+    if thread_id is None:
+        thread_id = message_id
+    else:
+        exists = db.execute(
+            "SELECT 1 FROM messages WHERE context_kind=? AND context_id=? AND thread_id=?",
+            (context_kind, context_id, thread_id)).fetchone()
+        if exists is None:
+            raise KeyError(thread_id)
+    db.execute(
+        "INSERT INTO messages(id,context_kind,context_id,thread_id,sender,kind,body,seq,created,data)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?)",
+        (message_id, context_kind, context_id, thread_id, sender, kind, body, seq, created,
+         json.dumps(data) if data is not None else None))
+    for recipient in recipients:
+        deliver_into(db, message_id, recipient)
+    return {"id": message_id, "thread_id": thread_id, "seq": seq}
+
+
+def deliver_into(db, message_id, recipient, state=PENDING):
+    db.execute("INSERT INTO deliveries(message_id,recipient,state) VALUES(?,?,?)",
+               (message_id, recipient, state))
+
+
+def claim_into_db(db, message_id, recipient, *, session=None, until=None, now=None,
+                  require_no_live_claims=False):
+    now = _now() if now is None else now
+    until = now if until is None else until
+    rows = db.execute(
+        "SELECT recipient,state,claimed_until FROM deliveries WHERE message_id=?",
+        (message_id,)).fetchall()
+    mine = next((row for row in rows if row["recipient"] == recipient), None)
+    others_live = any(row["recipient"] != recipient and row["state"] == CLAIMED
+                      and (row["claimed_until"] or 0) > now for row in rows)
+    if require_no_live_claims and others_live:
+        return False
+    if mine is not None:
+        if mine["state"] in (ACKED, RESOLVED):
+            return False
+        if mine["state"] == CLAIMED and (mine["claimed_until"] or 0) > now:
+            return False
+        db.execute(
+            "UPDATE deliveries SET state=?,claimed_until=?,claimed_session=? "
+            "WHERE message_id=? AND recipient=?",
+            (CLAIMED, until, session, message_id, recipient))
+        return True
+    db.execute(
+        "INSERT INTO deliveries(message_id,recipient,state,claimed_until,claimed_session)"
+        " VALUES(?,?,?,?,?)", (message_id, recipient, CLAIMED, until, session))
+    return True
+
+
+def ack_into(db, message_id, recipient, now=None):
+    now = _now() if now is None else now
+    changed = db.execute(
+        "UPDATE deliveries SET state=?,acked_at=?,claimed_until=NULL,claimed_session=NULL "
+        "WHERE message_id=? AND recipient=? AND state IN (?,?)",
+        (ACKED, now, message_id, recipient, PENDING, CLAIMED)).rowcount
+    return changed == 1
+
+
+def release_into(db, message_id, recipient):
+    db.execute(
+        "UPDATE deliveries SET state=?,claimed_until=NULL,claimed_session=NULL "
+        "WHERE message_id=? AND recipient=? AND state=?",
+        (PENDING, message_id, recipient, CLAIMED))
+    return True
+
+
+def resolve_into(db, message_id):
+    db.execute("UPDATE deliveries SET state=? WHERE message_id=?", (RESOLVED, message_id))
+
+
+def thread_from(db, context_kind, context_id, thread_id):
+    rows = db.execute(
+        "SELECT * FROM messages WHERE context_kind=? AND context_id=? AND thread_id=? "
+        "ORDER BY seq", (context_kind, context_id, thread_id)).fetchall()
+    return [message_row(row) for row in rows]
+
+
+def inbox_from(db, context_kind, context_id, recipient, *, session=None, until=None,
+               now=None, since=None):
+    now = _now() if now is None else now
+    claimed = []
+    query = ("SELECT m.* FROM messages m JOIN deliveries d ON d.message_id=m.id "
+             "WHERE m.context_kind=? AND m.context_id=? AND d.recipient=? "
+             "AND d.state IN (?,?)")
+    params = [context_kind, context_id, recipient, PENDING, CLAIMED]
+    if since is not None:
+        query += " AND m.seq>?"
+        params.append(int(since))
+    query += " ORDER BY m.seq"
+    for row in db.execute(query, params).fetchall():
+        if row["id"] in claimed:
+            continue
+        live = db.execute(
+            "SELECT state,claimed_until FROM deliveries WHERE message_id=? AND recipient=?",
+            (row["id"], recipient)).fetchone()
+        if live["state"] == CLAIMED and (live["claimed_until"] or 0) > now:
+            continue
+        db.execute(
+            "UPDATE deliveries SET state=?,claimed_until=?,claimed_session=? "
+            "WHERE message_id=? AND recipient=?",
+            (CLAIMED, now if until is None else until, session, row["id"], recipient))
+        claimed.append(row["id"])
+    return [message_row(db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone())
+            for mid in claimed]
+
+
 class MessageStore:
     def __init__(self, path):
         self.path = str(path)
@@ -92,32 +226,10 @@ class MessageStore:
         otherwise it would be an orphan. ``id`` and ``seq`` are accepted so a
         migration can preserve the identifiers a feature already handed out.
         """
-        message_id = id or "m" + secrets.token_hex(10)
-        created = _now() if created is None else float(created)
-        recipients = list(dict.fromkeys(recipients or []))
         with self._db(write=True) as db:
-            if seq is None:
-                seq = db.execute(
-                    "SELECT COALESCE(MAX(seq),0)+1 FROM messages WHERE context_kind=? AND context_id=?",
-                    (context_kind, context_id)).fetchone()[0]
-            if thread_id is None:
-                thread_id = message_id
-            else:
-                exists = db.execute(
-                    "SELECT 1 FROM messages WHERE context_kind=? AND context_id=? AND thread_id=?",
-                    (context_kind, context_id, thread_id)).fetchone()
-                if exists is None:
-                    raise KeyError(thread_id)
-            db.execute(
-                "INSERT INTO messages(id,context_kind,context_id,thread_id,sender,kind,body,seq,created,data)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (message_id, context_kind, context_id, thread_id, sender, kind, body, seq, created,
-                 json.dumps(data) if data is not None else None))
-            for recipient in recipients:
-                db.execute(
-                    "INSERT INTO deliveries(message_id,recipient,state) VALUES(?,?,?)",
-                    (message_id, recipient, PENDING))
-        return {"id": message_id, "thread_id": thread_id, "seq": seq}
+            return append_into(db, context_kind, context_id, sender, kind, body,
+                               thread_id=thread_id, recipients=recipients, data=data,
+                               created=created, id=id, seq=seq)
 
     def claim(self, message_id, recipient, session=None, until=None, now=None):
         """Take a lease on one recipient's copy. Refuses a live claim or a settled one."""
@@ -140,26 +252,17 @@ class MessageStore:
         return True
 
     def ack(self, message_id, recipient, now=None):
-        now = _now() if now is None else now
         with self._db(write=True) as db:
-            changed = db.execute(
-                "UPDATE deliveries SET state=?,acked_at=?,claimed_until=NULL,claimed_session=NULL "
-                "WHERE message_id=? AND recipient=? AND state IN (?,?)",
-                (ACKED, now, message_id, recipient, PENDING, CLAIMED)).rowcount
-        return changed == 1
+            return ack_into(db, message_id, recipient, now)
 
     def release(self, message_id, recipient):
         """Hand a claim back so the next reader can pick it up."""
         with self._db(write=True) as db:
-            db.execute(
-                "UPDATE deliveries SET state=?,claimed_until=NULL,claimed_session=NULL "
-                "WHERE message_id=? AND recipient=? AND state=?",
-                (PENDING, message_id, recipient, CLAIMED))
-        return True
+            return release_into(db, message_id, recipient)
 
     def resolve(self, message_id):
         with self._db(write=True) as db:
-            db.execute("UPDATE deliveries SET state=? WHERE message_id=?", (RESOLVED, message_id))
+            resolve_into(db, message_id)
 
     def requeue(self, message_id, keep=None):
         """Return a message to its other recipients after new thread activity.
@@ -220,31 +323,9 @@ class MessageStore:
         ``require_no_live_claims`` refuses unless no other copy is under a live
         lease, which is how a widened read avoids taking work twice.
         """
-        now = _now() if now is None else now
-        until = now if until is None else until
         with self._db(write=True) as db:
-            rows = db.execute(
-                "SELECT recipient,state,claimed_until FROM deliveries WHERE message_id=?",
-                (message_id,)).fetchall()
-            mine = next((row for row in rows if row["recipient"] == recipient), None)
-            others_live = any(row["recipient"] != recipient and row["state"] == CLAIMED
-                              and (row["claimed_until"] or 0) > now for row in rows)
-            if require_no_live_claims and others_live:
-                return False
-            if mine is not None:
-                if mine["state"] in (ACKED, RESOLVED):
-                    return False
-                if mine["state"] == CLAIMED and (mine["claimed_until"] or 0) > now:
-                    return False
-                db.execute(
-                    "UPDATE deliveries SET state=?,claimed_until=?,claimed_session=? "
-                    "WHERE message_id=? AND recipient=?",
-                    (CLAIMED, until, session, message_id, recipient))
-                return True
-            db.execute(
-                "INSERT INTO deliveries(message_id,recipient,state,claimed_until,claimed_session)"
-                " VALUES(?,?,?,?,?)", (message_id, recipient, CLAIMED, until, session))
-        return True
+            return claim_into_db(db, message_id, recipient, session=session, until=until,
+                                 now=now, require_no_live_claims=require_no_live_claims)
 
     def claim_unaddressed(self, message_id, recipient, *, session=None, until=None, now=None):
         """Claim a message nobody was addressed on, keeping at most one live claim."""
@@ -300,10 +381,7 @@ class MessageStore:
 
     def thread(self, context_kind, context_id, thread_id):
         with self._db() as db:
-            rows = db.execute(
-                "SELECT * FROM messages WHERE context_kind=? AND context_id=? AND thread_id=? "
-                "ORDER BY seq", (context_kind, context_id, thread_id)).fetchall()
-        return [self._message(row) for row in rows]
+            return thread_from(db, context_kind, context_id, thread_id)
 
     def list_context(self, context_kind, context_id):
         with self._db() as db:
@@ -316,38 +394,10 @@ class MessageStore:
               now=None, since=None):
         """Claim every message addressed to ``recipient`` that is pending or whose
         lease expired, in sequence order. Returns the messages claimed this call."""
-        now = _now() if now is None else now
-        claimed = []
         with self._db(write=True) as db:
-            query = ("SELECT m.* FROM messages m JOIN deliveries d ON d.message_id=m.id "
-                     "WHERE m.context_kind=? AND m.context_id=? AND d.recipient=? "
-                     "AND d.state IN (?,?)")
-            params = [context_kind, context_id, recipient, PENDING, CLAIMED]
-            if since is not None:
-                query += " AND m.seq>?"
-                params.append(int(since))
-            query += " ORDER BY m.seq"
-            for row in db.execute(query, params).fetchall():
-                if row["id"] in claimed:
-                    continue
-                live = db.execute(
-                    "SELECT state,claimed_until FROM deliveries WHERE message_id=? AND recipient=?",
-                    (row["id"], recipient)).fetchone()
-                if live["state"] == CLAIMED and (live["claimed_until"] or 0) > now:
-                    continue
-                db.execute(
-                    "UPDATE deliveries SET state=?,claimed_until=?,claimed_session=? "
-                    "WHERE message_id=? AND recipient=?",
-                    (CLAIMED, now if until is None else until, session, row["id"], recipient))
-                claimed.append(row["id"])
-            messages = [self._message(db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone())
-                        for mid in claimed]
-        return messages
+            return inbox_from(db, context_kind, context_id, recipient, session=session,
+                              until=until, now=now, since=since)
 
     @staticmethod
     def _message(row):
-        data = row["data"]
-        return {"id": row["id"], "context_kind": row["context_kind"], "context_id": row["context_id"],
-                "thread_id": row["thread_id"], "sender": row["sender"], "kind": row["kind"],
-                "body": row["body"], "seq": row["seq"], "created": row["created"],
-                "data": json.loads(data) if data else None}
+        return message_row(row)
