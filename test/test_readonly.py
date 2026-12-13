@@ -671,17 +671,23 @@ class ReadOnlyRelayAccessTests(unittest.TestCase):
         self.assertEqual(self.cwd_file("victim.txt"), "changed")
 
     def test_a_read_only_task_does_not_get_the_token_even_when_the_owner_passes_it_on(self):
-        script = ("import json, os; print(json.dumps([name for name in "
-                  "('AGENT_RELAY_TOKEN', 'A2A_RELAY_TOKEN') if name in os.environ]))")
+        script = ("import json, os; print(json.dumps({'owner': [name for name in "
+                  "('AGENT_RELAY_TOKEN', 'A2A_RELAY_TOKEN', 'AGENT_RELAY_TOKEN_FILE') "
+                  "if name in os.environ], 'worker': os.environ.get('AGENT_RELAY_WORKER_TOKEN')}))")
         agent = {"id": "probe", "command": PYTHON, "args": ["-c", script], "cwd": self.cwd,
                  "inheritEnv": ["AGENT_RELAY_TOKEN"], "env": {"A2A_RELAY_TOKEN": "literal"},
                  "readOnly": {"sandbox": True}}
         relay = Relay(agent)  # the helper starts the relay with AGENT_RELAY_TOKEN in its environment
         self.addCleanup(relay.close)
         control = relay.run_task(agentId="probe", input="x")
-        self.assertEqual(json.loads(control["output"]), ["AGENT_RELAY_TOKEN", "A2A_RELAY_TOKEN"], control)
+        control_env = json.loads(control["output"])
+        self.assertEqual(control_env["owner"], [], control)
+        self.assertTrue(control_env["worker"], control)
         task = relay.run_task(agentId="probe", input="x", readOnly=True)
-        self.assertEqual((task["status"], json.loads(task["output"])), ("completed", []), task)
+        self.assertEqual(task["status"], "completed", task)
+        sandbox_env = json.loads(task["output"])
+        self.assertEqual(sandbox_env["owner"], [], task)
+        self.assertIsNone(sandbox_env["worker"], task)
 
 
 def run_git(cwd, *args):

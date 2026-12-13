@@ -42,6 +42,7 @@ Use it when the user wants to:
 - wrap a harness that has no convenient CLI behind a small adapter;
 - give an MCP client the task tools, workflow tools, `get_pressure`, `prepare_feedback`, and `check_updates`;
   `tools/list` is authoritative.
+- inspect the local service and work counts with `agent-relay status` or owner MCP `get_relay_status`.
 
 Handle small, clear requests directly without extra calls unless the user explicitly asks for
 delegation. For work that may benefit from delegation, read `get_delegation_policy` and
@@ -180,9 +181,13 @@ Codex note: `codex exec` fails outside a git repo without `--skip-git-repo-check
 runs read-only unless `-s workspace-write` is added. Both flags are shown above (checked
 against codex-cli 0.162.1).
 
-**Security:** command/stdio agents inherit only basic env vars (`PATH`, `HOME`, `USER`,
-`SHELL`, `TMPDIR`, `LANG`, `LC_ALL`, Windows equivalents). To pass a credential, list its
-name in that agent's `inheritEnv` — do not inline secrets in the registry.
+**Security:** command/stdio agents inherit basic env vars (`PATH`, `HOME`, `USER`,
+`SHELL`, `TMPDIR`, `LANG`, `LC_ALL`, Windows equivalents) and receive the short lived
+`AGENT_RELAY_WORKER_TOKEN` plus `AGENT_RELAY_URL` for task-scoped worker MCP access.
+Other credentials are passed only when their names appear in that agent's `inheritEnv`.
+Never inline secret values in the registry. The worker token scopes Relay API calls, but
+workers share the relay owner's OS identity and can access files available to that user.
+Use trusted local workers or isolate them under another OS user or container.
 
 ## 3. Start the relay
 
@@ -630,11 +635,13 @@ relay rejects malformed envelopes, non-string `output`/`error`, and failures wit
   authenticated HTTPS proxy.
 - `http` adapters receive the full prompt. Cleartext `http://` to a non-loopback host needs
   `"allowInsecureHttp": true`; adapter redirects are never followed.
-- Recursive delegation is supported under a policy: agents the relay spawns get
-  `AGENT_RELAY_PARENT_TASK_ID`, `delegate` forwards it, and the relay enforces per-agent
-  `delegateTo`, rejects cycles, and caps depth (`AGENT_RELAY_MAX_DELEGATION_DEPTH`, 2) and
-  tasks per tree (`AGENT_RELAY_MAX_DELEGATED_TASKS`, 20). It is cooperative: do not give the
-  relay's MCP server or API access to an agent that must not delegate.
+- Recursive delegation is supported under a policy. Local command and stdio workers receive
+  task-bound `AGENT_RELAY_WORKER_TOKEN` and `AGENT_RELAY_URL` values. Their worker MCP access
+  is limited to eligible agent discovery, delegation, direct-child task operations, and policy
+  and usage for their own task. The relay enforces per-agent `delegateTo`, rejects cycles, and
+  caps depth (`AGENT_RELAY_MAX_DELEGATION_DEPTH`, 2) and descendant tasks
+  (`AGENT_RELAY_MAX_DELEGATED_TASKS`, 20). This scopes API access, not same-user filesystem
+  access. HTTP adapters receive no worker credential.
 - Every stored task keeps its full prompt, output, error, and cwd in memory, readable by any
   token holder (including agents the relay started, which can read the token file, except a
   sandboxed read-only task, which cannot read it or call the relay), until
