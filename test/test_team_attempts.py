@@ -1,5 +1,6 @@
 import os
 import hashlib
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -42,6 +43,37 @@ class AttemptTests(unittest.TestCase):
         with self.assertRaises(TeamError) as err:
             self.store.prepare_attempt(self.run_id, self.aid, "new", "prompt", 1)
         self.assertEqual(err.exception.code, "stale_assignment")
+
+    def test_existing_attempts_table_gains_communication_and_reads_poll(self):
+        path = os.path.join(self.temp.name, "legacy.db")
+        db = sqlite3.connect(path)
+        db.executescript("""
+            CREATE TABLE runs(id TEXT PRIMARY KEY, objective TEXT NOT NULL, lead TEXT NOT NULL,
+                phase TEXT NOT NULL, spec TEXT, approved INTEGER NOT NULL, closed INTEGER NOT NULL,
+                limits TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL);
+            CREATE TABLE attempts(id TEXT PRIMARY KEY, run_id TEXT NOT NULL,
+                assignment_id TEXT NOT NULL, assignment_revision INTEGER NOT NULL,
+                request_id TEXT NOT NULL, prompt TEXT NOT NULL, purpose TEXT NOT NULL,
+                status TEXT NOT NULL, task_id TEXT, result TEXT, created REAL NOT NULL,
+                updated REAL NOT NULL, UNIQUE(run_id,request_id));
+        """)
+        db.execute("INSERT INTO runs VALUES(?,?,?,?,?,?,?,?,?,?)",
+                   ("run-old", "goal", "lead", "build", "spec", 1, 0,
+                    '{"max_concurrency": 4}', 1.0, 1.0))
+        db.execute("INSERT INTO attempts VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                   ("attempt-old", "run-old", "assignment-old", 1, "request-old", "prompt",
+                    "implementation", "completed", "task-old", None, 1.0, 1.0))
+        db.commit()
+        db.close()
+
+        store = TeamStore(path)
+        attempts = store.list_attempts("run-old")
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual((attempts[0]["communication"], attempts[0]["degraded"],
+                          attempts[0]["roleUnresolved"]), ("poll", False, False))
+        with sqlite3.connect(path) as check:
+            columns = {row[1] for row in check.execute("PRAGMA table_info(attempts)")}
+        self.assertTrue({"communication", "degraded", "role_unresolved"} <= columns)
 
     def test_dispatch_provenance_records_branch_and_worktree(self):
         attempt = self.prepare()
