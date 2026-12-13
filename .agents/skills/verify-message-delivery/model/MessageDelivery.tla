@@ -34,6 +34,7 @@ VARIABLES
     acked,    \* set of pairs already acknowledged
     resolved  \* set of messages closed without needing delivery
 
+(* The worst case: every message is addressed to every handle. *)
 Addressed == {[msg |-> m, who |-> h] : m \in Messages, h \in Handles}
 
 vars == <<status, until, now, acked, resolved>>
