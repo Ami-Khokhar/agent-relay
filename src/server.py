@@ -37,10 +37,11 @@ import delegation_preferences as prefs
 from named_sessions import NamedSessions
 import native_worker
 import update_transaction
-from teams import TeamError
+import team_git
+from teams import COMMUNICATION_CAPABILITIES, EDITING_PURPOSES, MESSAGE_KINDS, TeamError
 from team_execution import TeamExecutionError, TeamExecutor
 from team_history import TeamHistoryError, export_run_history
-from team_worktrees import WorktreeError, provision_edit_worktree
+from team_worktrees import WorktreeError, checkpoint_for, provision_edit_worktree
 from team_wake import TeamWake
 from workflows import STEP_ID_RE, WORKFLOW_STATUSES, WorkflowEngine
 
@@ -230,6 +231,7 @@ LOCK = threading.RLock()
 REGISTRY_PATH = ""
 TASK_CONDITION = threading.Condition(LOCK)
 AGENTS = {}
+REGISTRY_ROLES = {}
 TASKS = {}
 REQUEST_IDS = {}
 QUEUE = []
@@ -239,6 +241,7 @@ ACTIVE = 0
 TEAM_CREDENTIALS = {}
 TEAM_CREDENTIALS_LOCK = threading.Lock()
 TEAM_STORE = None
+TEAM_STATE_LOCK = None
 TEAM_EXECUTOR = None
 TEAM_WAKER = None
 TEAM_RECONCILER_STARTED = False
@@ -587,7 +590,7 @@ def _load_roles(config, base_dir):
     return roles
 
 
-def load_registry(path):
+def load_registry(path, with_roles=False):
     with open(path, "r", encoding="utf-8") as handle:
         config = json.load(handle)
     if not isinstance(config, dict) or not isinstance(config.get("agents"), list):
@@ -650,6 +653,14 @@ def load_registry(path):
         if delegate_to is not None and (not isinstance(delegate_to, list) or not all(
                 isinstance(item, str) for item in delegate_to)):
             raise ValueError(f"Invalid delegateTo: {agent_id}")
+        communication_default = _default_communication(agent_type)
+        communication = raw.get("communication", communication_default)
+        if not isinstance(communication, str) or communication not in COMMUNICATION_CAPABILITIES:
+            raise ValueError(
+                f"Invalid communication: agent {agent_id}: {communication!r} is not one of "
+                f"{', '.join(COMMUNICATION_CAPABILITIES)} (default: {communication_default})")
+        if agent_type == "http" and communication != "none":
+            raise ValueError(f"Invalid communication: agent {agent_id}: HTTP adapters do not have a worker MCP channel")
         # Discovery metadata: the listing returns it, no execution path reads it. Both fields
         # are stored trimmed, so the listed value is exactly the value that was validated.
         metadata = {}
@@ -670,15 +681,29 @@ def load_registry(path):
                                      "non-blank string")
             metadata["tags"] = [item.strip() for item in tags]
         role = raw.get("role")
-        if role is not None:
-            if not isinstance(role, str):
-                raise ValueError(f"Invalid role: agent {agent_id}: role must be a string")
-            if role not in roles:
-                raise ValueError(f"Invalid role: agent {agent_id}: the registry defines no role "
-                                 f"{role} (defined: {', '.join(sorted(roles)) or 'none'})")
-            if roles[role]["delivery"] == "adapter" and agent_type == "command":
+        declared_roles = raw.get("roles")
+        if role is not None and declared_roles is not None:
+            raise ValueError(f"Invalid roles: agent {agent_id}: set roles or role, not both")
+        if declared_roles is None:
+            if role is not None and not isinstance(role, str):
+                raise ValueError(f"Invalid roles: agent {agent_id}: role must be a string")
+            declared_roles = [] if role is None else [role]
+        else:
+            if (not isinstance(declared_roles, list) or not declared_roles
+                    or not all(isinstance(item, str) for item in declared_roles)):
+                raise ValueError(f"Invalid roles: agent {agent_id}: roles must be a non-empty "
+                                 "array of role ids")
+            if len(set(declared_roles)) != len(declared_roles):
+                duplicate = next(item for item in declared_roles
+                                 if declared_roles.count(item) > 1)
+                raise ValueError(f"Invalid roles: agent {agent_id}: duplicate role {duplicate}")
+        for role_id in declared_roles:
+            if role_id not in roles:
+                raise ValueError(f"Invalid roles: agent {agent_id}: the registry defines no role "
+                                 f"{role_id} (defined: {', '.join(sorted(roles)) or 'none'})")
+            if roles[role_id]["delivery"] == "adapter" and agent_type == "command":
                 raise ValueError(
-                    f"Invalid role: agent {agent_id}: role {role} asks for \"delivery\": "
+                    f"Invalid roles: agent {agent_id}: role {role_id} asks for \"delivery\": "
                     "\"adapter\", and a command agent receives its input on the command line")
         caps = raw.get("capabilities")
         if caps is not None and (not isinstance(caps, dict)
@@ -693,18 +718,25 @@ def load_registry(path):
         merged = {"newTasks": True, "nativeSessions": False, "streaming": False}
         if isinstance(caps, dict):
             merged.update(caps)
-        agents[agent_id] = {**raw, **metadata, "type": agent_type, "args": raw.get("args", []),
-                            "capabilities": merged, "_role": roles.get(role) if role else None}
-    return agents
+        entry = {**raw, **metadata, "type": agent_type, "args": raw.get("args", []),
+                 "communication": communication,
+                 "capabilities": merged,
+                 "_roles": [roles[role_id] for role_id in declared_roles],
+                 "_role": roles[declared_roles[0]] if declared_roles else None}
+        entry.pop("role", None)
+        entry["roles"] = declared_roles
+        agents[agent_id] = entry
+    return (agents, roles) if with_roles else agents
 
 
 def reload_registry():
     """Reload the registry from disk. Raises on an invalid file; callers keep the old one."""
-    global AGENTS, REGISTRY_PATH
+    global AGENTS, REGISTRY_ROLES, REGISTRY_PATH
     path = config_path()
-    agents = load_registry(str(path))
+    agents, roles = load_registry(str(path), with_roles=True)
     with LOCK:
         AGENTS = agents
+        REGISTRY_ROLES = roles
         REGISTRY_PATH = str(path)
     return path
 
@@ -722,6 +754,65 @@ def environment(agent):
     return env
 
 
+def _relay_url():
+    """The loopback URL a worker harness uses to reach this relay."""
+    host = HOST
+    if host in ("", "0.0.0.0", "::"):
+        host = "127.0.0.1"
+    elif ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"http://{host}:{PORT}"
+
+
+def _write_team_mcp_config(task):
+    """Write the task's private MCP client config and return its path.
+
+    The file holds only the participant capability, never the owner token. It is keyed by the
+    task id so two participants never share one, and lives under the private state directory.
+    """
+    directory = Path(STATE_DIR) / "mcp"
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(directory, 0o700)
+    except OSError:
+        pass
+    path = directory / f"{task['id']}.json"
+    document = {
+        "mcpServers": {
+            "agent-relay": {
+                "command": sys.executable,
+                "args": [str(Path(__file__).resolve().with_name("mcp_server.py"))],
+                "env": {
+                    "AGENT_RELAY_URL": _relay_url(),
+                    "AGENT_RELAY_TEAM_TOKEN": task["_team_token"],
+                    "AGENT_RELAY_TEAM_ID": task["_team_id"],
+                    "AGENT_RELAY_TEAM_PARTICIPANT_ID": task["_team_participant_id"],
+                },
+            },
+        },
+    }
+    data = json.dumps(document).encode("utf-8")
+    task["_mcp_config_path"] = str(path)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "wb") as handle:
+        handle.write(data)
+    os.chmod(path, 0o600)
+    return path
+
+
+def _remove_team_mcp_config(task):
+    """Remove a task's private MCP config, if one was written. Never log its path or contents."""
+    path = task.pop("_mcp_config_path", None)
+    if not path:
+        return
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+
+
 def task_environment(agent, task):
     env = environment(agent)
     team_token = task.get("_team_token")
@@ -733,6 +824,9 @@ def task_environment(agent, task):
         env["AGENT_RELAY_TEAM_TOKEN"] = team_token
         env["AGENT_RELAY_TEAM_ID"] = task["_team_id"]
         env["AGENT_RELAY_TEAM_PARTICIPANT_ID"] = task["_team_participant_id"]
+        env["AGENT_RELAY_URL"] = _relay_url()
+        if task.get("_team_communication") != "none":
+            env["AGENT_RELAY_MCP_CONFIG"] = str(_write_team_mcp_config(task))
     if task.get("_sandbox"):
         # A read-only agent must not hold the relay credential, even when the owner passes it
         # through (inheritEnv or env) for the agent's ordinary runs.
@@ -756,11 +850,12 @@ def adapter_request(task, agent=None):
         "task": {
             "id": task["id"],
             "sessionId": task["sessionId"],
-            "input": _composed_input(agent, task["input"]),
+            "input": _composed_input(agent, task["input"], _task_role(agent, task),
+                                     bool(task.get("_team_role_precomposed"))),
             "timeoutMs": task["timeoutMs"],
         },
     }
-    role = (agent or {}).get("_role")
+    role = _task_role(agent, task)
     if role is not None and role["delivery"] == "adapter":
         document["role"] = {"id": role["id"], "instructions": role["instructions"]}
     return document
@@ -1112,6 +1207,11 @@ def _above(path):
     return [str(parent) for parent in Path(path).parents][:-1]
 
 
+def _owner_token_in_environment():
+    """Whether the relay process itself carries an owner token in its environment."""
+    return any((os.environ.get(name) or "").strip() for name in TOKEN_ENV)
+
+
 def _sandboxed(agent, task, argv):
     """Wrap ``argv`` in a macOS sandbox that stops the process changing the tree it is reviewing.
 
@@ -1122,12 +1222,15 @@ def _sandboxed(agent, task, argv):
     directory above any of these trees (or above the token file) either: moving /tmp/review away
     would let it write through the new path, which the deny on /tmp/review/tree no longer matches.
     Writes beside a protected tree, inside such a directory, stay allowed. The process runs as
-    the relay's user, so two more rules stop it asking the relay to write for it, outside the sandbox:
-    it cannot read the relay's token file (or move it, or a directory above it, to a path the read
-    rule does not name), and it cannot connect to the relay's TCP port on any address. Paths and the
-    port go in as -D parameters, never as profile text, so a value cannot change the profile. The
-    profile matches real paths, so each path is resolved first. Raises GitUnknown when the cwd is in
-    a repository whose git metadata cannot be found (see _git_metadata).
+    the relay's user, so one more rule stops it asking the relay to write for it, outside the
+    sandbox: it cannot read the relay's token file (or move it, or a directory above it, to a path
+    the read rule does not name). A non-team task also cannot connect to the relay's TCP port on
+    any address; a team task with a communicable participant capability may reach that port so it
+    can use team messages, its inbox, and acknowledgment, while every file and git write deny
+    stays. Paths and the port go in as -D parameters, never as profile text, so a value cannot
+    change the profile. The profile matches real paths, so each path is resolved first. Raises
+    GitUnknown when the cwd is in a repository whose git metadata cannot be found (see
+    _git_metadata).
     """
     cwd = _task_cwd(agent, task)
     protected = list(dict.fromkeys(os.path.realpath(path) for path in
@@ -1143,8 +1246,12 @@ def _sandboxed(agent, task, argv):
         "(version 1)(allow default)"
         f"(deny file-write* {trees})"
         '(deny file-read* file-write* (literal (param "TOKEN")))'
-        '(deny network-outbound (remote tcp (string-append "*:" (param "RELAY_PORT"))))'
     )
+    team_channel = (bool(task.get("_team_token"))
+                    and task.get("_team_communication", "poll") != "none"
+                    and not _owner_token_in_environment())
+    if not team_channel:
+        profile += '(deny network-outbound (remote tcp (string-append "*:" (param "RELAY_PORT"))))'
     if task.get("_doorway_auto"):
         # Extend the native tree protections to the private inbox and common key directories.
         private = [task["_doorway_state"], Path.home() / ".ssh", Path.home() / ".aws"]
@@ -1173,39 +1280,54 @@ def active_role(agent):
     return agent.get("_role")
 
 
-def _composed_input(agent, text):
+_ROLE_UNSET = object()
+
+
+def _task_role(agent, task):
+    """The role in force for one task, including a team dispatch override."""
+    if task is not None and "_team_role" in task:
+        return task["_team_role"]
+    return active_role(agent)
+
+
+def _composed_input(agent, text, role=_ROLE_UNSET, precomposed=False):
     """The task text as the agent receives it: the role's instructions, then the caller's input.
 
     A ``delivery: adapter`` role travels as its own field instead, so nothing is composed here.
+    A team dispatch composes its participant role itself, so ``precomposed`` leaves the text alone.
     """
-    role = active_role(agent)
-    if role is None or role["delivery"] != "prepend":
+    if role is _ROLE_UNSET:
+        role = active_role(agent)
+    if precomposed or role is None or role["delivery"] != "prepend":
         return text
     header = f"{role['inputHeader']}\n\n" if role.get("inputHeader") else ""
     return f"{role['instructions']}\n\n{header}{text}"
 
 
-def _role_overflow(agent, task_input):
+def _role_overflow(agent, task_input, role=_ROLE_UNSET, precomposed=False):
     """Why a command agent's composed input does not fit on its command line, or None.
 
     The instructions and the caller's input share the last argument, so they share its budget. This
     runs at submission and again at dispatch, where a reload may have made the instructions longer.
     """
-    if agent["type"] != "command" or active_role(agent) is None:
+    if role is _ROLE_UNSET:
+        role = active_role(agent)
+    if agent["type"] != "command" or role is None:
         return None
-    prompt_size = len(_composed_input(agent, "").encode("utf-8"))
-    size = len(_composed_input(agent, task_input).encode("utf-8"))
+    prompt_size = len(_composed_input(agent, "", role, precomposed).encode("utf-8"))
+    size = len(_composed_input(agent, task_input, role, precomposed).encode("utf-8"))
     if size <= MAX_COMMAND_INPUT:
         return None
     return ("role_input_too_large",
-            f"agent {agent['id']} carries role {active_role(agent)['id']} and takes its input on its "
+            f"agent {agent['id']} carries role {role['id']} and takes its input on its "
             f"command line: {prompt_size} bytes of instructions plus this input need {size} bytes, "
             f"over AGENT_RELAY_MAX_COMMAND_INPUT_BYTES ({MAX_COMMAND_INPUT})")
 
 
-def _role_sha(agent):
+def _role_sha(agent, role=_ROLE_UNSET):
     """The first 12 hex characters of the instructions in force, so a caller can tell them apart."""
-    role = active_role(agent)
+    if role is _ROLE_UNSET:
+        role = active_role(agent)
     return hashlib.sha256(role["instructions"].encode("utf-8")).hexdigest()[:12] if role else None
 
 
@@ -1213,8 +1335,9 @@ def _run_command(agent, task):
     env = task_environment(agent, task)
     env["A2A_TASK_ID"] = task["id"]
     env["A2A_SESSION_ID"] = task["sessionId"]
-    proc = _spawn(agent, task, [*_agent_argv(agent, task), _composed_input(agent, task["input"])],
-                  env, subprocess.DEVNULL)
+    prompt = _composed_input(agent, task["input"], _task_role(agent, task),
+                             bool(task.get("_team_role_precomposed")))
+    proc = _spawn(agent, task, [*_agent_argv(agent, task), prompt], env, subprocess.DEVNULL)
     if proc is None:
         return
     capture = _Capture(MAX_OUTPUT)
@@ -1530,6 +1653,7 @@ def _finish(task, status, **fields):
         task["finishedAt"] = now_iso()
         task["_finished"] = time.monotonic()
         task.update({key: value for key, value in fields.items() if value is not None})
+        _remove_team_mcp_config(task)
         TASK_CONDITION.notify_all()
 
 
@@ -1542,6 +1666,8 @@ def _release(task):
     global ACTIVE
     with LOCK:
         task.pop("_proc", None)
+        if task.get("status") not in ("queued", "running"):
+            _remove_team_mcp_config(task)
         if task.pop("_counted", False):
             ACTIVE -= 1
     _drain()
@@ -1587,13 +1713,15 @@ def _drain():
                 agent = dict(agent, command=identity["path"])
             extra_args, sandbox, error = _dispatch_plan(agent, task)
             if error:
+                if error[0] in ("team_communication_changed", "team_owner_token_exposed") and task.get("_team_token"):
+                    _forget_team_token(task["_team_token"])
                 _finish(task, "failed", error=f"{error[0]}: {error[1]}")
                 continue
             task["_extra_args"], task["_sandbox"] = extra_args, sandbox
             # The record names what runs: a reload may have replaced the instructions since submission.
-            role = active_role(agent)
+            role = _task_role(agent, task)
             if role is not None:
-                task["role"], task["rolePromptSha256"] = role["id"], _role_sha(agent)
+                task["role"], task["rolePromptSha256"] = role["id"], _role_sha(agent, role)
             ACTIVE += 1
             running_limit = min(running_limit, task_limit)
             task["_counted"] = True
@@ -1609,6 +1737,7 @@ def _drain():
 
 
 def _forget(task):
+    _remove_team_mcp_config(task)
     del TASKS[task["id"]]
     request_key = task.get("_request_key")
     if request_key:
@@ -1717,6 +1846,15 @@ def _within(root, candidate):
         return os.path.commonpath([root, candidate]) == root
     except ValueError:
         return False
+
+
+def _team_source_allowed(agent, source):
+    """Whether the agent's configured roots contain the recorded source repository."""
+    roots = [os.path.realpath(root) for root in (agent.get("allowedRoots") or [])
+             if isinstance(root, str)]
+    if agent.get("cwd"):
+        roots.append(os.path.realpath(agent["cwd"]))
+    return any(_within(root, os.path.realpath(source)) for root in roots)
 
 
 def _has_path_syntax(value):
@@ -1830,23 +1968,39 @@ def _dispatch_plan(agent, task):
     Returns (extra_args, sandbox, error). The registry may have been reloaded since the task was
     accepted, so what was valid then proves nothing now: the task's options must still resolve, and a
     read-only task needs an entry that still promises it on this host and still lets its input onto the
-    command line. ``error`` is the (code, message) that submission would give, and the task must not
-    run. The extra args and the sandbox flag come from the entry as it is now, so a task never runs
-    with the options or profile of an entry that is gone.
+    command line. A team task must retain its admitted channel availability; poll and push share the
+    channel, but none does not. A queued read-only team task is also checked against the owner-token
+    guard if its current config uses the sandbox. ``error`` is the (code, message) explaining why a
+    task must not start. The extra args and sandbox flag come from the current entry.
     """
+    pinned_communication = task.get("_team_communication")
+    current_communication = _agent_communication(agent)
+    # Poll and push declarations share this version's scoped MCP inbox and process wakes.
+    # Only a change in channel availability invalidates the queued team's admission.
+    if (pinned_communication is not None
+            and (pinned_communication == "none") != (current_communication == "none")):
+        return None, False, ("team_communication_changed",
+                             "the worker team channel was enabled or disabled after admission; "
+                             "review its configuration and submit a new request")
+    if pinned_communication is not None and task.get("readOnly"):
+        refusal = _team_read_only_communication_refusal(agent, pinned_communication)
+        if refusal:
+            return None, False, ("team_owner_token_exposed", refusal)
     _, option_args, error = _resolve_options(agent, task.get("options"))
     if error:
         return None, False, error
     # A task accepted under a role must not run silently without its instructions, and the role's
     # instructions were reloaded with this entry, so they may now be longer than the input was
     # accepted against.
-    if task.get("role") and active_role(agent) is None:
+    role = _task_role(agent, task)
+    if "_team_role" not in task and task.get("role") and role is None:
         return None, False, ("role_removed",
                              f"agent {agent['id']} carried role {task['role']} when this task was "
                              "accepted and no longer does, so it would run without that role's "
                              "instructions: restore the role and reload, or submit the task again")
     if agent["type"] == "command":
-        overflow = _role_overflow(agent, task["input"])
+        overflow = _role_overflow(agent, task["input"], role,
+                                  bool(task.get("_team_role_precomposed")))
         if overflow:
             return None, False, overflow
     if not task.get("readOnly"):
@@ -1974,6 +2128,7 @@ def _agent_listing(tags=None):
             "id": agent["id"],
             "name": agent.get("name") or agent["id"],
             "adapter": agent["type"],
+            "communication": _agent_communication(agent),
             "launchability": _worker_launchability(agent),
             "timeoutMs": agent.get("timeoutMs") or TIMEOUT_MS,
             "capabilities": {
@@ -1995,10 +2150,11 @@ def _agent_listing(tags=None):
             entry["delegateTo"] = agent["delegateTo"]
         if agent.get("options"):
             entry["options"] = {name: list(values) for name, values in agent["options"].items()}
-        role = active_role(agent)
-        if role is not None:
-            entry["role"] = role["id"]
-            entry["roleDescription"] = role["description"]
+        agent_roles = agent.get("roles") or []
+        if agent_roles:
+            entry["roles"] = list(agent_roles)
+            entry["role"] = agent_roles[0]
+            entry["roleDescription"] = agent["_roles"][0]["description"]
         if _read_only_refusal(agent) is None:
             entry["readOnly"] = "supported"
             entry["readOnlySandboxed"] = bool(agent["readOnly"].get("sandbox"))
@@ -2336,16 +2492,65 @@ def _internal_create_task(request):
     return _create_task(request, _internal=True)
 
 
+def _default_communication(agent_type):
+    return "none" if agent_type == "http" else "poll"
+
+
+def _agent_communication(agent):
+    return agent.get("communication", _default_communication(agent.get("type")))
+
+
+def _communication_for(agent_id):
+    """The declared capability of a registered agent, or None when it is not loaded."""
+    agent = AGENTS.get(agent_id)
+    return _agent_communication(agent) if agent is not None else None
+
+
+def _team_role_for(agent_id, role_id, allow_unresolved=True):
+    """Resolve a team participant's role from the agent and the top-level registry map.
+
+    Returns ``{"role": role or None, "unresolved": bool}`` or ``{"error": (code, message)}``.
+    A role an agent does not declare is refused; a role missing from a registry that defines
+    none is an explicit legacy fallback rather than an invented instruction set.
+    """
+    agent = AGENTS.get(agent_id)
+    if agent is None:
+        return {"error": ("agent_not_configured",
+                          "Assignment participant has no configured agent")}
+    if not isinstance(role_id, str) or not role_id.strip():
+        return {"error": ("invalid_role", "Participant role must be a nonempty string")}
+    declared = agent.get("roles") or []
+    if declared and role_id not in declared:
+        return {"error": ("role_not_supported",
+                          f"Participant role {role_id} is not one agent {agent_id} declares "
+                          f"({', '.join(declared)})")}
+    role = REGISTRY_ROLES.get(role_id)
+    if role is None:
+        if allow_unresolved:
+            return {"role": None, "unresolved": True}
+        return {"error": ("unknown_role",
+                          f"The registry defines no role {role_id} "
+                          f"({', '.join(sorted(REGISTRY_ROLES)) or 'none'})")}
+    if role["delivery"] == "adapter" and agent["type"] == "command":
+        return {"error": ("role_delivery_unsupported",
+                          f"Role {role_id} uses adapter delivery, and command agent {agent_id} "
+                          "receives its input on the command line")}
+    return {"role": role, "unresolved": False}
+
+
 def _team_executor(store):
     global TEAM_EXECUTOR
     if TEAM_EXECUTOR is None or TEAM_EXECUTOR.store is not store:
-        TEAM_EXECUTOR = TeamExecutor(store, _team_create_child, lookup_task)
+        TEAM_EXECUTOR = TeamExecutor(store, _team_create_child, lookup_task,
+                                     communication_for=_communication_for,
+                                     role_for=_team_role_for)
     return TEAM_EXECUTOR
 
 
-def _remember_team_token(token, run_id, participant_id):
+def _remember_team_token(token, run_id, participant_id, scope="participant"):
     with TEAM_CREDENTIALS_LOCK:
-        TEAM_CREDENTIALS[hashlib.sha256(token.encode("utf-8")).hexdigest()] = (run_id, participant_id)
+        TEAM_CREDENTIALS[hashlib.sha256(token.encode("utf-8")).hexdigest()] = (
+            run_id, participant_id, scope)
 
 
 def _forget_team_token(token):
@@ -2364,7 +2569,8 @@ def _team_waker(store):
     global TEAM_WAKER
     if TEAM_WAKER is None or TEAM_WAKER.store is not store:
         TEAM_WAKER = TeamWake(store, lambda run_id, assignment_id, request_id, provenance:
-                              _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance))
+                              _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance),
+                              communication_for=_communication_for)
     return TEAM_WAKER
 
 
@@ -2380,12 +2586,27 @@ def _wake_team(store, run_id, participant_id=None):
 def _team_create_child(request):
     """Submit using the per-call participant capability and optional owned worktree."""
     task_request = dict(request)
+    role = task_request.pop("_team_role", _ROLE_UNSET)
+    precomposed = bool(task_request.pop("_team_role_precomposed", False))
     if getattr(TEAM_DISPATCH_CONTEXT, "read_only", False):
         task_request["readOnly"] = True
     return _create_task(task_request, _internal=True,
                         _team_token=TEAM_DISPATCH_CONTEXT.token,
                         _team_cwd=TEAM_DISPATCH_CONTEXT.cwd,
-                        _team_participant=TEAM_DISPATCH_CONTEXT.participant_id)
+                        _team_workspace=TEAM_DISPATCH_CONTEXT.workspace,
+                        _team_participant=TEAM_DISPATCH_CONTEXT.participant_id,
+                        _team_role=role, _team_precomposed=precomposed,
+                        _team_communication=TEAM_DISPATCH_CONTEXT.communication)
+
+
+def _team_read_only_communication_refusal(agent, communication):
+    if (communication != "none" and (agent.get("readOnly") or {}).get("sandbox")
+            and _sandbox_available() and _owner_token_in_environment()):
+        return (
+            "The relay process has AGENT_RELAY_TOKEN or A2A_RELAY_TOKEN in its environment, so a "
+            "sandboxed read-only team task could read the owner token now that the relay port is "
+            "reachable. Start the relay with that variable unset and a token file, then retry.")
+    return None
 
 
 def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance=None):
@@ -2409,6 +2630,12 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
     # Admission comes before provisioning: a refused dispatch must not add a
     # branch or worktree the user never asked for.
     existing = executor.admit(run_id, assignment_id, request_id)
+    read_only = assignment.get("purpose") in ("research", "review")
+    communication = _agent_communication(agent)
+    if existing is None and read_only:
+        refusal = _team_read_only_communication_refusal(agent, communication)
+        if refusal:
+            raise TeamExecutionError(409, "team_owner_token_exposed", refusal)
     cwd = None
     branch = None
     source, base = None, None
@@ -2420,45 +2647,172 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
             source, base = recorded.get("source_repo"), recorded.get("base_commit")
             if prior_provenance is not None:
                 branch, cwd = prior_provenance.get("branch"), prior_provenance.get("worktree")
+    if existing is None:
+        editing = assignment.get("purpose") in EDITING_PURPOSES
+        if provenance is not None:
+            source_value = provenance.get("source_repo")
+            base_value = provenance.get("base_commit")
+            if source_value is not None or base_value is not None:
+                if (not isinstance(source_value, str) or not os.path.isabs(source_value)
+                        or not isinstance(base_value, str)):
+                    raise TeamExecutionError(
+                        400, "invalid_worktree",
+                        "sourceRepo must be an absolute path and baseCommit must be a string")
+        has_worktree = bool(provenance and provenance.get("source_repo")
+                            and provenance.get("base_commit"))
+        if editing and not has_worktree:
+            raise TeamExecutionError(
+                400, "worktree_required",
+                "Editing assignments require sourceRepo and baseCommit")
     if existing is None and provenance:
         source, base = provenance.get("source_repo"), provenance.get("base_commit")
         if source and base:
-            roots = [os.path.realpath(root) for root in (agent.get("allowedRoots") or []) if isinstance(root, str)]
-            if agent.get("cwd"):
-                roots.append(os.path.realpath(agent["cwd"]))
-            source = os.path.realpath(source)
-            if not any(_within(root, source) for root in roots):
+            if not _team_source_allowed(agent, source):
                 raise TeamExecutionError(403, "source_repo_not_allowed", "Recorded source repository is outside configured roots")
+            source = os.path.realpath(source)
             try:
-                worktree = provision_edit_worktree(source, STATE_DIR, run_id, participant["id"], base, TRUSTED_GIT)
+                worktree = provision_edit_worktree(source, STATE_DIR, run_id, participant["id"], base,
+                                                   TRUSTED_GIT, revision=assignment["revision"])
             except WorktreeError as exc:
                 raise TeamExecutionError(400, "worktree_failed", str(exc)) from exc
             cwd, branch = worktree["cwd"], worktree["branch"]
-    if existing is None and assignment.get("purpose") in ("prototype", "implementation") and cwd is None:
+    if existing is None and assignment.get("purpose") in EDITING_PURPOSES and cwd is None:
         raise TeamExecutionError(409, "worktree_provenance_missing", "Editing assignment has no recorded worktree context")
-    token = secrets.token_urlsafe(32)
-    _remember_team_token(token, run_id, participant["id"])
+    token = None
+    if communication != "none":
+        token = secrets.token_urlsafe(32)
+        _remember_team_token(token, run_id, participant["id"],
+                             scope="read_only" if read_only else "participant")
     TEAM_DISPATCH_CONTEXT.token = token
     TEAM_DISPATCH_CONTEXT.cwd = cwd
+    TEAM_DISPATCH_CONTEXT.workspace = source if cwd else None
     TEAM_DISPATCH_CONTEXT.participant_id = participant["id"]
-    TEAM_DISPATCH_CONTEXT.read_only = assignment.get("purpose") in ("research", "review")
+    TEAM_DISPATCH_CONTEXT.read_only = read_only
+    TEAM_DISPATCH_CONTEXT.communication = communication
     try:
         attempt = executor.dispatch(run_id, assignment_id, request_id)
     except Exception:
-        _forget_team_token(token)
+        if token:
+            _forget_team_token(token)
         raise
     finally:
         TEAM_DISPATCH_CONTEXT.token = TEAM_DISPATCH_CONTEXT.cwd = None
+        TEAM_DISPATCH_CONTEXT.workspace = None
         TEAM_DISPATCH_CONTEXT.participant_id = None
         TEAM_DISPATCH_CONTEXT.read_only = False
+        TEAM_DISPATCH_CONTEXT.communication = None
     task = lookup_task(attempt.get("task_id")) if attempt.get("task_id") else None
-    if not task or task.get("_team_token") != token:
+    if token and (not task or task.get("_team_token") != token):
         _forget_team_token(token)
     if attempt.get("task_id"):
         store.record_dispatch_provenance(run_id, assignment_id, assignment["revision"], source, base,
                                          branch=branch, worktree=cwd, after_seq=after_seq)
     _drain()
     return attempt
+
+
+def _team_resume(store, run_id, assignment_id):
+    """Resume an interrupted edit from its branch tip on a new revision."""
+    run = store.get_run(run_id)
+    assignment = next((item for item in run["assignments"] if item["id"] == assignment_id), None)
+    if assignment is None:
+        raise TeamExecutionError(404, "assignment_not_found", "Assignment was not found")
+    if assignment.get("purpose") not in EDITING_PURPOSES:
+        raise TeamExecutionError(409, "resume_not_editing",
+                                 "Only prototype and implementation assignments can resume")
+    provenance = store.get_dispatch_provenance(run_id, assignment_id, assignment["revision"])
+    if provenance is None:
+        raise TeamExecutionError(409, "resume_provenance_missing",
+                                 "The assignment has no recorded worktree to resume")
+    attempts = [item for item in store.list_attempts(run_id)
+                if item.get("assignment_id") == assignment_id]
+    latest = max(attempts, key=lambda item: (item.get("created") or 0, item["id"]), default=None)
+    if latest is None or latest.get("status") != "interrupted":
+        raise TeamExecutionError(409, "resume_not_interrupted", "Only an interrupted attempt can resume")
+    try:
+        point = checkpoint_for(provenance, TRUSTED_GIT)
+    except WorktreeError as exc:
+        raise TeamExecutionError(409, "resume_no_checkpoint", str(exc)) from exc
+    if point["unsafe"]:
+        raise TeamExecutionError(409, "checkpoint_unsafe",
+                                 "The checkpoint commits secret paths: " + ", ".join(point["unsafe"]))
+    if point["commit"] == provenance.get("base_commit"):
+        raise TeamExecutionError(409, "checkpoint_missing",
+                                 "The stopped attempt made no commit after its base")
+    participant = next((item for item in run["participants"]
+                        if item["id"] == assignment["participant_id"]), None)
+    if participant is None or not participant.get("agentId"):
+        raise TeamExecutionError(409, "agent_not_configured",
+                                 "Assignment participant has no configured agent")
+    agent = AGENTS.get(participant["agentId"])
+    if agent is None:
+        raise TeamExecutionError(409, "agent_not_configured",
+                                 "Assignment participant has no configured agent")
+    if not _team_source_allowed(agent, provenance.get("source_repo")):
+        raise TeamExecutionError(403, "source_repo_not_allowed",
+                                 "Recorded source repository is outside configured roots")
+    request_id = "resume:" + hashlib.sha256(
+        "\0".join((run_id, assignment_id, latest["id"], point["commit"])).encode("utf-8")).hexdigest()
+    # Admission comes before the durable revision bump, exactly as a fresh dispatch
+    # does; a refused resume must leave the assignment at its old revision.
+    existing = _team_executor(store).admit(run_id, assignment_id, request_id)
+    if existing is not None:
+        return {"attempt": existing, "checkpoint": point["commit"],
+                "revision": assignment["revision"], "priorAttempt": latest["id"]}
+    revision = store.resume_assignment(run_id, assignment_id, point["commit"], latest["id"])
+    try:
+        attempt = _team_dispatch_callback(store, run_id, assignment_id, request_id,
+                                          {"source_repo": provenance.get("source_repo"),
+                                           "base_commit": point["commit"]})
+    except BaseException:
+        # A failure after the bump would strand the assignment at a revision with no
+        # provenance and no attempt, so put the old revision and event back.
+        try:
+            store.abort_resume(run_id, assignment_id, revision)
+        except Exception:
+            logging.exception("resume rollback failed run=%s assignment=%s revision=%s",
+                              run_id, assignment_id, revision)
+        raise
+    return {"attempt": attempt, "checkpoint": point["commit"], "revision": revision,
+            "priorAttempt": latest["id"]}
+
+
+def _auto_resume(store, run):
+    """Resume one interrupted edit per assignment when the run opts in."""
+    if run.get("closed") or not run.get("limits", {}).get("auto_resume"):
+        return []
+    permanent = ("checkpoint_missing", "checkpoint_unsafe", "resume_no_checkpoint",
+                 "resume_not_editing", "resume_limit", "resume_not_interrupted",
+                 "resume_provenance_missing", "agent_not_configured",
+                 "source_repo_not_allowed", "run_closed", "time_limit",
+                 "communication_none", "role_not_supported", "team_owner_token_exposed",
+                 "worktree_failed")
+    attempts = store.list_attempts(run["id"])
+    outcomes = []
+    for assignment in run.get("assignments", []):
+        if assignment.get("purpose") not in EDITING_PURPOSES:
+            continue
+        assignment_attempts = [item for item in attempts
+                               if item.get("assignment_id") == assignment["id"]]
+        latest = max(assignment_attempts, key=lambda item: (item.get("created") or 0, item["id"]),
+                     default=None)
+        if latest is None or latest.get("status") != "interrupted":
+            continue
+        if latest.get("assignment_revision") != assignment["revision"]:
+            continue
+        if store.resume_blocked(run["id"], assignment["id"], latest["id"]):
+            continue
+        try:
+            outcomes.append(_team_resume(store, run["id"], assignment["id"]))
+        except (TeamExecutionError, TeamError) as exc:
+            if exc.code == "resume_stale":
+                continue
+            if exc.code in permanent:
+                store.record_resume_blocked(run["id"], assignment["id"], latest["id"], exc.code)
+            else:
+                logging.warning("auto resume failed run=%s assignment=%s reason=%s",
+                                run["id"], assignment["id"], exc.code)
+    return outcomes
 
 
 def _refresh_team_run(store, run_id):
@@ -2488,6 +2842,7 @@ def _team_reconcile_loop():
         for run in runs:
             try:
                 _refresh_team_run(store, run["id"])
+                _auto_resume(store, run)
                 _wake_team(store, run["id"])
             except Exception:
                 logging.exception("team run reconciliation failed run=%s", run["id"])
@@ -2495,6 +2850,16 @@ def _team_reconcile_loop():
 
 def _team_view(store, run_id, principal, owner):
     view = store.main_view(run_id)
+    for participant in view.get("participants", []):
+        if participant.get("role") == "lead":
+            continue
+        agent = AGENTS.get(participant.get("agentId"))
+        if agent is None:
+            continue
+        participant["communication"] = _agent_communication(agent)
+        participant["roles"] = list(agent.get("roles") or [])
+        resolution = _team_role_for(participant["agentId"], participant.get("role"))
+        participant["roleUnresolved"] = bool(resolution.get("unresolved"))
     inbox = view.pop("inbox", {})
     if owner:
         view["inbox"] = inbox
@@ -2502,27 +2867,45 @@ def _team_view(store, run_id, principal, owner):
         participant_id = principal[1]
         view["inbox"] = {participant_id: inbox.get(participant_id, [])}
         view["events"] = [event for event in view["events"]
-                           if event.get("actor") in (participant_id, "lead")
-                           or event.get("recipient") == participant_id]
-        # An attempt carries the full prompt and result of one worker, so a
-        # participant sees only the attempts for its own assignments.
+                           if (event.get("recipient") in (None, participant_id)
+                               or event.get("actor") == participant_id)
+                           and (event.get("actor") in (participant_id, "lead")
+                                or event.get("recipient") == participant_id)]
+        # An assignment carries the task text for one worker and an attempt carries
+        # its prompt and result, so a participant sees only its own. The lead's
+        # assignment event repeats that text, so the event filter drops the ones
+        # addressed to another participant.
         mine = {assignment["id"] for assignment in view["assignments"]
                 if assignment.get("participant_id") == participant_id}
+        view["assignments"] = [assignment for assignment in view["assignments"]
+                               if assignment["id"] in mine]
         view["attempts"] = [attempt for attempt in view.get("attempts", [])
                             if attempt.get("assignment_id") in mine]
         # Dispatch provenance carries host paths for every assignment; only the
         # owner's view spans the whole run.
         view.pop("provenance", None)
+        if len(principal) > 2 and principal[2] == "read_only":
+            # The restricted view is also returned after a message post.
+            # Never include private board collections or unaddressed lead events.
+            scoped_event_kinds = (*MESSAGE_KINDS, "assignment")
+            view["events"] = [event for event in view["events"]
+                              if event["kind"] in scoped_event_kinds
+                              and participant_id in (event.get("recipient"), event.get("actor"))]
+            fields = ("id", "objective", "lead", "phase", "spec", "approved", "closed",
+                      "participants", "assignments", "attempts", "events", "inbox")
+            return {field: view[field] for field in fields}
     return view
 
 
-def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _team_participant=None,
+def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _team_workspace=None, _team_participant=None,
+                 _team_role=_ROLE_UNSET, _team_precomposed=False, _team_communication=None,
                  _doorway=False):
     """Validate one task request and enqueue it. Returns ``(status, body)``.
 
     Called by ``POST /v1/tasks``, so every task request is validated in one place.
     The ``_internal`` path is accepted only from the workflow engine (see
-    ``_internal_create_task``); nothing a caller sends reaches it.
+    ``_internal_create_task``); nothing a caller sends reaches it. A team dispatch may override
+    the agent's default role with the participant's registry role.
     """
     if not isinstance(request, dict):
         return 400, {"error": "invalid_request"}
@@ -2535,6 +2918,8 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
     agent = AGENTS.get(request.get("agentId"))
     if agent is None:
         return 404, {"error": "unknown_agent"}
+    role = active_role(agent) if _team_role is _ROLE_UNSET else _team_role
+    precomposed = bool(_team_precomposed)
     if _doorway:
         reason = native_worker.admission_refusal(agent, request, os.environ.get("AGENT_RELAY_DOORWAY_STATE", ""))
         if reason:
@@ -2603,7 +2988,7 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
     no_cwd = _cwd_required(agent, task_cwd) if read_only else None
     if no_cwd:
         return 400, {"error": "cwd_required", "message": no_cwd}
-    bad_input = _input_refusal(agent, _composed_input(agent, input_text)) if read_only else None
+    bad_input = _input_refusal(agent, _composed_input(agent, input_text, role, precomposed)) if read_only else None
     if bad_input:
         return 400, {"error": "invalid_input", "message": bad_input}
     if agent["type"] == "command" and len(input_text.encode("utf-8")) > MAX_COMMAND_INPUT:
@@ -2611,7 +2996,7 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
     # A role's instructions share the command line with the caller's input, so a registry that
     # declares a long one can make an otherwise acceptable input too large. Refuse it here, so the
     # caller sees why instead of a task that dies at spawn.
-    overflow = _role_overflow(agent, input_text)
+    overflow = _role_overflow(agent, input_text, role, precomposed)
     if overflow:
         return 413, {"error": overflow[0], "message": overflow[1]}
     if timeout_ms is not None:
@@ -2673,7 +3058,7 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
             workspace_scope = parent["_scope_workspace"]
         else:
             session_scope = session_id
-            workspace_scope = task_cwd or agent.get("cwd")
+            workspace_scope = _team_workspace or task_cwd or agent.get("cwd")
         try:
             policy = prefs.resolved(workspace=workspace_scope, session_id=session_scope, task_id=parent_id)
         except (ValueError, OSError) as exc:
@@ -2734,12 +3119,16 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
             task["_team_token"] = _team_token
             task["_team_id"] = request.get("sessionId")
             task["_team_participant_id"] = _team_participant
-        role = active_role(agent)
+        if _team_communication is not None:
+            task["_team_communication"] = _team_communication
+        if _team_role is not _ROLE_UNSET:
+            task["_team_role"] = role
+            task["_team_role_precomposed"] = precomposed
         if role is not None:
             # The prompt text itself is never stored on the task: inputChars and the digest tell a
             # caller which instructions are in force without echoing them into every poll.
             task["role"] = role["id"]
-            task["rolePromptSha256"] = _role_sha(agent)
+            task["rolePromptSha256"] = _role_sha(agent, role)
         if request_key:
             task["requestId"] = request_id
             task["_request_key"] = request_key
@@ -3109,12 +3498,23 @@ class Handler(BaseHTTPRequestHandler):
             return TEAM_CREDENTIALS.get(key)
 
     def _team_store(self):
-        global TEAM_STORE, TEAM_RECONCILER_STARTED, TEAM_RECOVERY_DONE
+        global TEAM_STORE, TEAM_STATE_LOCK, TEAM_RECONCILER_STARTED, TEAM_RECOVERY_DONE
         with LOCK:
             if TEAM_STORE is None:
                 from teams import TeamStore
                 STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-                TEAM_STORE = TeamStore(STATE_DIR / "teams.sqlite3")
+                try:
+                    TEAM_STATE_LOCK = team_git.acquire(
+                        STATE_DIR / "teams.lock", 0,
+                        "another relay already serves this state directory")
+                except team_git.LockTimeout as exc:
+                    raise TeamError(409, "state_dir_locked", str(exc)) from exc
+                try:
+                    TEAM_STORE = TeamStore(STATE_DIR / "teams.sqlite3")
+                except BaseException:
+                    team_git.release(TEAM_STATE_LOCK)
+                    TEAM_STATE_LOCK = None
+                    raise
             if not TEAM_RECONCILER_STARTED:
                 if not TEAM_RECOVERY_DONE:
                     executor = _team_executor(TEAM_STORE)
@@ -3154,7 +3554,10 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _team_route(self, method, path, principal, owner, query=None):
-        store = self._team_store()
+        try:
+            store = self._team_store()
+        except TeamError as error:
+            return self._team_error(error)
         if path == "/v1/teams":
             if method == "GET":
                 if not owner:
@@ -3185,8 +3588,19 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(400, {"error": "duplicate_participant", "participantId": participant_id})
                 seen.add(participant_id)
                 agent = AGENTS[agent_id]
+                agent_roles = agent.get("roles") or []
+                explicit = "role" in item
+                role = item.get("role", agent_roles[0] if agent_roles else "worker")
+                if not isinstance(role, str) or not role.strip() or role == "lead":
+                    return self._json(400, {"error": "invalid_role"})
+                resolution = _team_role_for(
+                    agent_id, role,
+                    allow_unresolved=not REGISTRY_ROLES or (not explicit and not agent_roles))
+                if resolution.get("error"):
+                    code, message = resolution["error"]
+                    return self._json(400, {"error": code, "message": message})
                 normalized.append({"id": participant_id, "agentId": agent_id,
-                                   "role": item.get("role", "worker"),
+                                   "role": role,
                                    "harness": agent.get("type"), "model": agent.get("model")})
             try:
                 run = store.create_run(body["objective"], "lead", normalized, body.get("limits"))
@@ -3206,6 +3620,17 @@ class Handler(BaseHTTPRequestHandler):
             return self._team_error(error)
         if not owner and (principal is None or principal[0] != run_id):
             return self._json(403, {"error": "forbidden"})
+        scope = principal[2] if principal is not None and len(principal) > 2 else "participant"
+        # The dispatch prompt tells a clipped participant to re-read its assignment through
+        # get_team, which is a plain GET on this route; _team_view already narrows that view to
+        # the participant's own assignments, attempts, events and inbox.
+        if (not owner and scope == "read_only"
+                and action not in ("inbox", "ack", "messages")
+                and not (action is None and method == "GET")):
+            return self._json(403, {
+                "error": "read_only_scope",
+                "message": "A read-only team task may reach only its own team view, team "
+                           "messages, its inbox, and acknowledgment"})
         if action is None:
             if method != "GET":
                 return self._json(405, {"error": "method_not_allowed"})
@@ -3230,9 +3655,10 @@ class Handler(BaseHTTPRequestHandler):
             token = secrets.token_urlsafe(32)
             with TEAM_CREDENTIALS_LOCK:
                 for key, scope in list(TEAM_CREDENTIALS.items()):
-                    if scope == (run_id, participant_id):
+                    if scope[:2] == (run_id, participant_id):
                         TEAM_CREDENTIALS.pop(key, None)
-                TEAM_CREDENTIALS[hashlib.sha256(token.encode("utf-8")).hexdigest()] = (run_id, participant_id)
+                TEAM_CREDENTIALS[hashlib.sha256(token.encode("utf-8")).hexdigest()] = (
+                    run_id, participant_id, "participant")
             return self._json(201, {"participantId": participant_id, "token": token})
         if action in ("attempts", "inbox", "summary", "questions", "artifacts") and method == "GET":
             view = _team_view(store, run_id, principal, owner)
@@ -3250,7 +3676,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"questions": view["questions"]})
             if action == "artifacts":
                 return self._json(200, {"artifacts": view["artifacts"]})
-        if action in ("assignments", "phase", "close", "reopen", "dispatch", "summary", "artifacts", "history", "question_answer") and not owner:
+        if action in ("assignments", "phase", "close", "reopen", "dispatch", "resume", "summary", "artifacts", "history", "question_answer") and not owner:
             return self._json(403, {"error": "forbidden"})
         if method != "POST":
             return self._json(405, {"error": "method_not_allowed"})
@@ -3277,23 +3703,25 @@ class Handler(BaseHTTPRequestHandler):
                 assignment = next((item for item in run["assignments"] if item["id"] == assignment_id), None)
                 if assignment is None:
                     return self._json(404, {"error": "assignment_not_found"})
-                editing = assignment.get("purpose") in ("prototype", "implementation")
-                if editing and (body.get("sourceRepo") is None or body.get("baseCommit") is None):
-                    return self._json(400, {"error": "worktree_required",
-                                            "message": "Editing assignments require sourceRepo and baseCommit"})
                 provenance = None
                 if body.get("sourceRepo") is not None or body.get("baseCommit") is not None:
-                    source = body.get("sourceRepo")
-                    base_commit = body.get("baseCommit")
-                    if not isinstance(source, str) or not os.path.isabs(source) or not isinstance(base_commit, str):
-                        return self._json(400, {"error": "invalid_worktree"})
-                    provenance = {"source_repo": source, "base_commit": base_commit}
+                    provenance = {"source_repo": body.get("sourceRepo"),
+                                  "base_commit": body.get("baseCommit")}
                 try:
                     attempt = _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance)
                 except TeamExecutionError as exc:
                     return self._json(exc.status, {"error": exc.code, "message": exc.message})
                 return self._json(202 if attempt.get("status") in ("queued", "running", "preparing") else 200,
                                   {"attempt": attempt})
+            elif action == "resume":
+                assignment_id = body.get("assignmentId")
+                if not isinstance(assignment_id, str):
+                    return self._json(400, {"error": "invalid_request"})
+                try:
+                    result = _team_resume(store, run_id, assignment_id)
+                except TeamExecutionError as exc:
+                    return self._json(exc.status, {"error": exc.code, "message": exc.message})
+                return self._json(202, result)
             elif action == "ack":
                 event_id = body.get("eventId")
                 if not isinstance(event_id, str):
@@ -3661,7 +4089,7 @@ def _reload_signal(_signum, _frame):
 
 
 def main():
-    global AGENTS, REGISTRY_PATH, REVISION, TOKEN
+    global AGENTS, REGISTRY_ROLES, REGISTRY_PATH, REVISION, TOKEN
     if not is_loopback(HOST) and not ALLOW_NON_LOOPBACK:
         _log(f"error: refusing to listen on non-loopback address {HOST}: the relay has no TLS and "
              "is a single-user local service. Put it behind an authenticated HTTPS proxy and set "
@@ -3669,7 +4097,7 @@ def main():
         return 1
     path = config_path()
     try:
-        AGENTS = load_registry(str(path))
+        AGENTS, REGISTRY_ROLES = load_registry(str(path), with_roles=True)
         REGISTRY_PATH = str(path)
     except (OSError, ValueError) as exc:
         _log(f"Configuration error: {exc}", err=True)

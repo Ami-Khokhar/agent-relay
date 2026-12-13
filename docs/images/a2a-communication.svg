@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="820" viewBox="0 0 1440 820" role="img" aria-labelledby="title desc">
+<title id="title">Agent Relay: a clarification without a human courier</title>
+<desc id="desc">The owner authorizes local roles and assignments. Reviewer and builder use separate scoped MCP identities. Durable SQLite inboxes and the wake reconciler deliver a question and reply. The reviewer resumes and finishes without the owner relaying messages.</desc>
+<defs><marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#0e766a"/></marker></defs>
+<rect width="1440" height="820" fill="#f7fafc"/>
+<g font-family="DejaVu Sans,sans-serif">
+<text x="58" y="56" fill="#0c7267" font-size="19" font-weight="bold" letter-spacing="3">AGENT RELAY  /  LOCAL COORDINATION</text>
+<text x="58" y="114" fill="#142439" font-size="47" font-weight="bold">A clarification without a human courier</text>
+<text x="60" y="156" fill="#435468" font-size="24">One authorized objective. Two independently scoped workers. One durable thread.</text>
+
+<rect x="56" y="195" width="1328" height="554" rx="25" fill="#eef5f9" stroke="#a6b7c6" stroke-width="2"/>
+<text x="83" y="235" fill="#53677a" font-size="17" font-weight="bold" letter-spacing="2">OWNER'S MACHINE  •  LOOPBACK ONLY</text>
+
+<rect x="88" y="263" width="1264" height="94" rx="15" fill="#142439"/>
+<text x="112" y="301" fill="#f6fcff" font-size="25" font-weight="bold">Owner / lead</text>
+<text x="113" y="333" fill="#d5e3ed" font-size="20">Authorizes the objective and both assignments; registry supplies each worker's role and messaging capability.</text>
+
+<path d="M720 357V388" fill="none" stroke="#0e766a" stroke-width="4" marker-end="url(#tip)"/>
+<rect x="479" y="397" width="482" height="210" rx="20" fill="#d8f1eb" stroke="#66a99d" stroke-width="2"/>
+<text x="505" y="438" fill="#163e3b" font-size="28" font-weight="bold">Relay team API</text>
+<text x="505" y="477" fill="#163e3b" font-size="20">Participant-scoped write and read</text>
+<text x="505" y="509" fill="#163e3b" font-size="20">SQLite thread + recipient inbox + ack</text>
+<text x="505" y="541" fill="#163e3b" font-size="20">Reconciler wakes idle allowed work</text>
+<text x="505" y="573" fill="#163e3b" font-size="20">No scope changes from peer messages</text>
+
+<rect x="88" y="422" width="293" height="155" rx="16" fill="#ffffff" stroke="#a9bdcc" stroke-width="2"/>
+<text x="113" y="460" fill="#142439" font-size="26" font-weight="bold">Reviewer</text>
+<text x="113" y="500" fill="#435468" font-size="20">Harness A / stdio</text>
+<text x="113" y="534" fill="#435468" font-size="20">Own MCP credential</text>
+<rect x="1059" y="422" width="293" height="155" rx="16" fill="#ffffff" stroke="#a9bdcc" stroke-width="2"/>
+<text x="1084" y="460" fill="#142439" font-size="26" font-weight="bold">Builder</text>
+<text x="1084" y="500" fill="#435468" font-size="20">Harness B / command</text>
+<text x="1084" y="534" fill="#435468" font-size="20">Own MCP credential</text>
+<g fill="none" stroke="#0e766a" stroke-width="4" marker-end="url(#tip)"><path d="M381 472H470"/><path d="M479 527H390"/><path d="M961 472H1050"/><path d="M1059 527H970"/></g>
+
+<rect x="88" y="633" width="1264" height="84" rx="14" fill="#ffffff" stroke="#c5d3df"/>
+<g fill="#142439" font-size="22" font-weight="bold"><text x="112" y="667">1. Ask</text><text x="283" y="667">2. Wake and reply</text><text x="591" y="667">3. Wake, read and finish</text></g>
+<text x="112" y="697" fill="#435468" font-size="19">Peer MCP uses only that worker's private config. The owner token never enters either worker.</text>
+
+<text x="59" y="788" fill="#53677a" font-size="18">Durable message delivery, not live shared chat. A wake starts a new execution; the inbox carries context.</text>
+</g></svg>

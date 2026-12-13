@@ -8,6 +8,7 @@ import sys
 from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
 from teams import TeamError, TeamStore
+import team_git
 
 
 def team(path):
@@ -275,3 +276,125 @@ class TeamTests(unittest.TestCase):
     with self.assertRaises(TeamError) as err:
         store.post_message(rid, "lead", "worker", "Over limit")
     self.assertEqual(err.exception.code, "message_limit")
+
+ def test_resume_bumps_the_revision_and_records_the_checkpoint(self):
+    store, rid = team(self.path())
+    store.set_phase(rid, "lead", "specification", "Acceptance: works", approved=True)
+    store.set_phase(rid, "lead", "build")
+    aid = store.assign(rid, "lead", "worker-a", "Implement the feature")
+    attempt = store.prepare_attempt(rid, aid, "first", "prompt", assignment_revision=1,
+                                    purpose="implementation")
+    store.mark_interrupted(rid, attempt["id"], {"reason": "restart"})
+    revision = store.resume_assignment(rid, aid, "a" * 40, attempt["id"])
+    run = store.get_run(rid)
+    self.assertEqual(revision, 2)
+    self.assertEqual(run["assignments"][0]["revision"], 2)
+    resumed = [event for event in run["events"] if event["kind"] == "resumed"]
+    self.assertEqual(len(resumed), 1)
+    body = json.loads(resumed[0]["body"])
+    self.assertEqual((body["revision"], body["checkpoint"], body["priorAttemptId"]),
+                     (2, "a" * 40, attempt["id"]))
+    self.assertEqual(store.resumed_revision(rid, aid), 2)
+
+ def test_resume_refuses_a_review_assignment_or_a_live_attempt(self):
+    store, rid = team(self.path())
+    store.set_phase(rid, "lead", "specification", "Acceptance: works", approved=True)
+    store.set_phase(rid, "lead", "build")
+    review = store.assign(rid, "lead", "worker-a", "Review it", purpose="review")
+    with self.assertRaises(TeamError) as err:
+        store.resume_assignment(rid, review, "a" * 40)
+    self.assertEqual(err.exception.code, "resume_not_editing")
+    aid = store.assign(rid, "lead", "worker-b", "Implement it")
+    attempt = store.prepare_attempt(rid, aid, "live", "prompt", assignment_revision=1,
+                                    purpose="implementation")
+    with self.assertRaises(TeamError) as err:
+        store.resume_assignment(rid, aid, "a" * 40, attempt["id"])
+    self.assertEqual(err.exception.code, "resume_not_interrupted")
+
+ def test_resume_limit_is_enforced_per_assignment(self):
+    store = TeamStore(self.path())
+    rid = store.create_run("goal", "lead", [{"id": "worker", "agentId": "a"}],
+                           {"max_resumes": 1})["id"]
+    store.set_phase(rid, "lead", "specification", "Acceptance", approved=True)
+    store.set_phase(rid, "lead", "build")
+    aid = store.assign(rid, "lead", "worker", "Implement")
+    first = store.prepare_attempt(rid, aid, "one", "prompt", assignment_revision=1,
+                                  purpose="implementation")
+    store.mark_interrupted(rid, first["id"], {"reason": "restart"})
+    store.resume_assignment(rid, aid, "a" * 40, first["id"])
+    second = store.prepare_attempt(rid, aid, "two", "prompt", assignment_revision=2,
+                                   purpose="implementation")
+    store.mark_interrupted(rid, second["id"], {"reason": "restart"})
+    with self.assertRaises(TeamError) as err:
+        store.resume_assignment(rid, aid, "b" * 40, second["id"])
+    self.assertEqual((err.exception.status, err.exception.code), (409, "resume_limit"))
+
+ def test_abort_resume_discards_a_failed_untasked_attempt(self):
+    store, rid = team(self.path())
+    store.set_phase(rid, "lead", "specification", "Acceptance", approved=True)
+    store.set_phase(rid, "lead", "build")
+    aid = store.assign(rid, "lead", "worker-a", "Implement")
+    first = store.prepare_attempt(rid, aid, "one", "prompt", assignment_revision=1,
+                                  purpose="implementation")
+    store.mark_interrupted(rid, first["id"], {"reason": "restart"})
+    store.resume_assignment(rid, aid, "a" * 40, first["id"])
+    second = store.prepare_attempt(rid, aid, "two", "prompt", assignment_revision=2,
+                                   purpose="implementation")
+    store.record_attempt_result(rid, second["id"], "failed", {"error": "command_input_too_large"})
+    self.assertTrue(store.abort_resume(rid, aid, 2))
+    view = store.get_run(rid)
+    self.assertEqual(view["assignments"][0]["revision"], 1)
+    self.assertFalse([event for event in view["events"] if event["kind"] == "resumed"])
+    self.assertEqual([attempt["id"] for attempt in store.list_attempts(rid)], [first["id"]])
+    self.assertFalse([event for event in view["events"] if event["kind"] == "attempt"
+                      and second["id"] in event["body"]])
+
+ def test_abort_resume_preserves_attempt_if_resume_event_is_invalid(self):
+    store, rid = team(self.path())
+    store.set_phase(rid, "lead", "specification", "Acceptance", approved=True)
+    store.set_phase(rid, "lead", "build")
+    aid = store.assign(rid, "lead", "worker-a", "Implement")
+    first = store.prepare_attempt(rid, aid, "one", "prompt", assignment_revision=1,
+                                  purpose="implementation")
+    store.mark_interrupted(rid, first["id"], {"reason": "restart"})
+    store.resume_assignment(rid, aid, "a" * 40, first["id"])
+    second = store.prepare_attempt(rid, aid, "two", "prompt", assignment_revision=2,
+                                   purpose="implementation")
+    for body in ('[]', 'null', '{}'):
+        with self.subTest(body=body):
+            with store._db() as db:
+                db.execute("UPDATE events SET body=? WHERE run_id=? AND kind='resumed'", (body, rid))
+            before = store.get_run(rid)["events"]
+            self.assertFalse(store.abort_resume(rid, aid, 2))
+            self.assertEqual(store.get_run(rid)["events"], before)
+            self.assertEqual([a["id"] for a in store.list_attempts(rid)], [first["id"], second["id"]])
+    with store._db() as db:
+        db.execute("DELETE FROM events WHERE run_id=? AND kind='resumed'", (rid,))
+    self.assertFalse(store.abort_resume(rid, aid, 2))
+    self.assertEqual([a["id"] for a in store.list_attempts(rid)], [first["id"], second["id"]])
+
+ def test_state_lock_refuses_a_second_holder(self):
+    path = os.path.join(self.temp.name, "teams.lock")
+    fd = team_git.acquire(path, 0.5, "busy")
+    try:
+        with self.assertRaises(team_git.LockTimeout):
+            team_git.acquire(path, 0.05, "busy")
+    finally:
+        team_git.release(fd)
+    again = team_git.acquire(path, 0.5, "busy")
+    team_git.release(again)
+
+ def test_resume_blocked_is_recorded_once_per_attempt(self):
+    store, rid = team(self.path())
+    store.set_phase(rid, "lead", "specification", "Acceptance", approved=True)
+    store.set_phase(rid, "lead", "build")
+    aid = store.assign(rid, "lead", "worker-a", "Implement")
+    attempt = store.prepare_attempt(rid, aid, "one", "prompt", assignment_revision=1,
+                                    purpose="implementation")
+    store.mark_interrupted(rid, attempt["id"], {"reason": "restart"})
+    self.assertTrue(store.record_resume_blocked(rid, aid, attempt["id"], "checkpoint_missing"))
+    self.assertFalse(store.record_resume_blocked(rid, aid, attempt["id"], "checkpoint_missing"))
+    self.assertTrue(store.resume_blocked(rid, aid, attempt["id"]))
+    events = [event for event in store.get_run(rid)["events"] if event["kind"] == "resume_blocked"]
+    self.assertEqual(len(events), 1)
+    self.assertEqual(json.loads(events[0]["body"])["reason"], "checkpoint_missing")
