@@ -33,6 +33,8 @@ from urllib import request as urlrequest
 from urllib.parse import parse_qs, urlsplit
 
 import pressure
+import delegation_preferences as prefs
+from named_sessions import NamedSessions
 import native_worker
 import update_transaction
 import team_git
@@ -182,6 +184,7 @@ MAX_FOREACH = _positive_int(32, "AGENT_RELAY_MAX_FOREACH", "A2A_RELAY_MAX_FOREAC
 # Workflow journals are state, not configuration: they live beside relay.log, not beside the token.
 STATE_DIR = Path(_env("AGENT_RELAY_STATE_DIR", "A2A_RELAY_STATE_DIR")
                  or Path.home() / ".local" / "state" / "agent-relay")
+NAMED_SESSIONS = NamedSessions(STATE_DIR / "named-sessions.json")
 # Device pressure: stop active runs when the host reaches critical, checking this often. The
 # guard decides nothing on an idle relay, so an unused relay never shells out to probe.
 PRESSURE_GUARD = pressure.guard_enabled()
@@ -1673,10 +1676,21 @@ def _release(task):
 def _drain():
     global ACTIVE
     with LOCK:
-        while ACTIVE < MAX_ACTIVE and QUEUE:
-            task = QUEUE.pop(0)
+        explicit_active = _env("AGENT_RELAY_MAX_ACTIVE", "A2A_RELAY_MAX_ACTIVE") is not None
+        running_limit = min(
+            (t["_policy"]["concurrency"] if t.get("_policy") else MAX_ACTIVE
+             for t in TASKS.values() if t.get("_counted")), default=float("inf"))
+        if explicit_active:
+            running_limit = min(running_limit, MAX_ACTIVE)
+        while QUEUE:
+            task = QUEUE[0]
             if task["status"] != "queued":
+                QUEUE.pop(0)
                 continue
+            task_limit = task["_policy"]["concurrency"] if task.get("_policy") else MAX_ACTIVE
+            if ACTIVE >= min(running_limit, task_limit):
+                break
+            QUEUE.pop(0)
             agent = AGENTS.get(task["agentId"])
             if agent is None:
                 task["status"] = "failed"
@@ -1709,6 +1723,7 @@ def _drain():
             if role is not None:
                 task["role"], task["rolePromptSha256"] = role["id"], _role_sha(agent, role)
             ACTIVE += 1
+            running_limit = min(running_limit, task_limit)
             task["_counted"] = True
             task["_adapter"] = agent["type"]
             task["status"] = "running"
@@ -2149,7 +2164,22 @@ def _agent_listing(tags=None):
     return listing
 
 
-def _delegation_error(parent, agent):
+def _policy_caps(policy):
+    """Apply explicitly configured server ceilings to a preference policy."""
+    policy = dict(policy)
+    for key, limit, names in (
+        ("concurrency", MAX_ACTIVE, ("AGENT_RELAY_MAX_ACTIVE", "A2A_RELAY_MAX_ACTIVE")),
+        ("maxTasks", MAX_DELEGATED_TASKS, ("AGENT_RELAY_MAX_DELEGATED_TASKS", "A2A_RELAY_MAX_DELEGATED_TASKS")),
+        ("maxDepth", MAX_DELEGATION_DEPTH, ("AGENT_RELAY_MAX_DELEGATION_DEPTH", "A2A_RELAY_MAX_DELEGATION_DEPTH")),
+    ):
+        if _env(*names) is not None:
+            policy[key] = min(policy[key], limit)
+    if MAX_TIMEOUT_MS:
+        policy["timeoutMs"] = min(policy["timeoutMs"], MAX_TIMEOUT_MS)
+    return policy
+
+
+def _delegation_error(parent, agent, policy=None):
     """Return (status, error, message) when the parent task may not delegate to ``agent``."""
     parent_agent = AGENTS.get(parent["agentId"])
     if parent_agent is None:
@@ -2163,12 +2193,16 @@ def _delegation_error(parent, agent):
     if agent["id"] in parent["_lineage"]:
         return 409, "delegation_cycle", (
             f"{agent['id']} is already in this delegation chain: {' > '.join(parent['_lineage'])}")
-    if len(parent["_lineage"]) > MAX_DELEGATION_DEPTH:
+    if policy is not None:
+        policy = _policy_caps(policy)
+    depth_limit = MAX_DELEGATION_DEPTH if policy is None else policy["maxDepth"]
+    task_limit = MAX_DELEGATED_TASKS if policy is None else policy["maxTasks"]
+    if len(parent["_lineage"]) > depth_limit:
         return 409, "delegation_depth_exceeded", (
-            f"delegation depth would exceed AGENT_RELAY_MAX_DELEGATION_DEPTH ({MAX_DELEGATION_DEPTH})")
-    if parent["_root"]["_delegated"] >= MAX_DELEGATED_TASKS:
+            f"delegation depth would exceed AGENT_RELAY_MAX_DELEGATION_DEPTH ({depth_limit})")
+    if parent["_root"]["_delegated"] >= task_limit:
         return 429, "delegation_budget_exhausted", (
-            f"this task tree already created AGENT_RELAY_MAX_DELEGATED_TASKS ({MAX_DELEGATED_TASKS}) tasks")
+            f"this task tree already created AGENT_RELAY_MAX_DELEGATED_TASKS ({task_limit}) tasks")
     return None
 
 
@@ -2181,7 +2215,17 @@ def _list_tasks(session_id=None, status=None, limit=100):
                  if (session_id is None or task.get("sessionId") == session_id)
                  and (status is None or task["status"] == status)]
         tasks.sort(key=lambda task: task.get("createdAt") or "", reverse=True)
-        return [visible(task) for task in tasks[:limit]]
+        result = [visible(task) for task in tasks[:limit]]
+        for task in result:
+            name = NAMED_SESSIONS.name(task.get("sessionId"))
+            if name is not None:
+                task["sessionName"] = name
+        return result
+
+
+def _session_task_snapshot():
+    with LOCK:
+        return [dict(task) for task in TASKS.values()]
 
 
 def _is_valid_wait(value):
@@ -3006,7 +3050,26 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
         if parent_id is not None:
             if parent is None:
                 return 400, {"error": "unknown_parent_task"}
-            refused = _delegation_error(parent, agent)
+            # A child always inherits its parent's scope, regardless of caller input.
+            session_scope = parent["_scope_session"]
+            workspace_scope = parent["_scope_workspace"]
+        else:
+            session_scope = session_id
+            workspace_scope = task_cwd or agent.get("cwd")
+        try:
+            policy = prefs.resolved(workspace=workspace_scope, session_id=session_scope, task_id=parent_id)
+        except (ValueError, OSError) as exc:
+            return 400, {"error": "invalid_policy", "message": str(exc)}
+        if parent and parent.get("_policy"):
+            policy = dict(policy or parent["_policy"])
+            for key in ("concurrency", "maxTasks", "maxDepth", "timeoutMs"):
+                policy[key] = min(policy[key], parent["_policy"][key])
+        if policy:
+            if timeout_ms is not None and timeout_ms > policy["timeoutMs"]:
+                return 400, {"error": "invalid_timeout", "message": "timeoutMs exceeds delegation policy"}
+            task_timeout = min(task_timeout, policy["timeoutMs"])
+        if parent is not None:
+            refused = _delegation_error(parent, agent, policy)
             if refused:
                 status, error, message = refused
                 return status, {"error": error, "message": message}
@@ -3026,6 +3089,9 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
             "createdAt": now_iso(),
             "timeoutMs": task_timeout,
         }
+        task["_scope_workspace"] = workspace_scope
+        task["_scope_session"] = session_scope or task["sessionId"]
+        task["_policy"] = policy
         if _doorway:
             task["_doorway_pin"] = request["doorwayPin"]
             task["_doorway_auto"] = request["doorwayAuto"]
@@ -3169,6 +3235,66 @@ class Handler(BaseHTTPRequestHandler):
     def do_PATCH(self):
         self._handle("PATCH")
 
+    def _delegation_route(self, method, path, parsed):
+        if path.endswith("/proposals"):
+            if method != "POST":
+                return self._json(405, {"error": "method_not_allowed"})
+            error, body = self._read_json_body()
+            if error:
+                return self._json(error, body)
+            if not isinstance(body, dict) or set(body) - {"changes", "reason", "workspace", "sessionId", "taskId"} or not {"changes", "reason"} <= set(body):
+                return self._json(400, {"error": "invalid_request"})
+            try:
+                result = prefs.propose(body["changes"], body["reason"], workspace=body.get("workspace"),
+                                       session_id=body.get("sessionId"), task_id=body.get("taskId"))
+            except (ValueError, OSError) as exc:
+                return self._json(400, {"error": "invalid_request", "message": str(exc)})
+            return self._json(201, result)
+        if method != "GET":
+            return self._json(405, {"error": "method_not_allowed"})
+        if path.endswith("/history"):
+            try:
+                history = prefs.history()
+            except (ValueError, OSError) as exc:
+                return self._json(400, {"error": "invalid_request", "message": str(exc)})
+            return self._json(200, {"history": history})
+        params = parse_qs(parsed.query, keep_blank_values=True)
+        if set(params) - {"workspace", "sessionId", "taskId"} or any(len(v) != 1 or not _valid(v[0], 4096 if k == "workspace" else 128) for k, v in params.items()):
+            return self._json(400, {"error": "invalid_request"})
+        workspace = params.get("workspace", [None])[0]
+        session = params.get("sessionId", [None])[0]
+        task_id = params.get("taskId", [None])[0]
+        with LOCK:
+            task = TASKS.get(task_id) if task_id else None
+            active = ACTIVE
+            if task:
+                task = dict(task, _root=dict(task["_root"]))
+        if task_id and task is None:
+            return self._json(404, {"error": "unknown_task"})
+        if task:
+            workspace, session = task["_scope_workspace"], task["_scope_session"]
+        try:
+            policy = prefs.resolved(workspace=workspace, session_id=session, task_id=task_id)
+            configured = policy is not None
+            policy = policy if configured else {
+                "profile": None, "mode": None, "concurrency": MAX_ACTIVE, "maxTasks": MAX_DELEGATED_TASKS,
+                "maxDepth": MAX_DELEGATION_DEPTH, "timeoutMs": TIMEOUT_MS, "retries": None,
+                "reviewers": None, "routing": None}
+        except (ValueError, OSError) as exc:
+            return self._json(400, {"error": "invalid_request", "message": str(exc)})
+        if task and task.get("_policy"):
+            policy = dict(policy if configured else task["_policy"])
+            for key in ("concurrency", "maxTasks", "maxDepth", "timeoutMs"):
+                policy[key] = min(policy[key], task["_policy"][key])
+        policy = _policy_caps(policy)
+        if path.endswith("/policy"):
+            return self._json(200, {"configured": configured, "policy": policy})
+        tree = None
+        if task:
+            used = task["_root"]["_delegated"]
+            tree = {"used": used, "remaining": max(0, policy["maxTasks"] - used), "max": policy["maxTasks"]}
+        return self._json(200, {"active": active, "max": policy["concurrency"], "tree": tree})
+
     def _handle(self, method):
         try:
             parsed = urlsplit(self.path)
@@ -3211,6 +3337,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(405, {"error": "method_not_allowed"})
             if team_path:
                 return self._team_route(method, path, principal, owner, query)
+            if path in ("/v1/delegation/policy", "/v1/delegation/usage", "/v1/delegation/history", "/v1/delegation/proposals"):
+                return self._delegation_route(method, path, parsed)
             if path == "/v1/agents":
                 if method == "GET":
                     # Re-read the query with blank values kept, so "?tag=" names a tag no
@@ -3229,6 +3357,32 @@ class Handler(BaseHTTPRequestHandler):
                 if method == "GET":
                     return self._list(query)
                 return self._json(405, {"error": "method_not_allowed"})
+            if path == "/v1/sessions":
+                if method == "POST":
+                    error, body = self._read_json_body()
+                    if error:
+                        return self._json(error, body)
+                    if not isinstance(body, dict) or set(body) != {"name"}:
+                        return self._json(400, {"error": "invalid_request"})
+                    status, record = NAMED_SESSIONS.create(body["name"], _session_task_snapshot())
+                    return self._json(status, record)
+                if method == "GET":
+                    names = parse_qs(parsed.query, keep_blank_values=True).get("name")
+                    return self._json(200, NAMED_SESSIONS.list(names[0] if names else None,
+                                                               _session_task_snapshot()))
+                return self._json(405, {"error": "method_not_allowed"})
+            match = re.fullmatch(r"/v1/sessions/([^/]+)/rename", path)
+            if match:
+                if method != "POST":
+                    return self._json(405, {"error": "method_not_allowed"})
+                error, body = self._read_json_body()
+                if error:
+                    return self._json(error, body)
+                if not isinstance(body, dict) or set(body) != {"name"}:
+                    return self._json(400, {"error": "invalid_request"})
+                status, record = NAMED_SESSIONS.rename(match.group(1), body["name"],
+                                                       _session_task_snapshot())
+                return self._json(status, record)
             if path == "/v1/pressure":
                 if method == "GET":
                     return self._json(200, pressure.snapshot())

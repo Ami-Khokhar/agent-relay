@@ -742,7 +742,7 @@ class SubmitWaitEvictionTests(unittest.TestCase):
         self.httpd = server.RelayHTTPServer(("127.0.0.1", 0), server.Handler)
         self.addCleanup(self.restore)
         self.httpd.daemon_threads = True
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=self.httpd.serve_forever, args=(0.02,), daemon=True).start()
         self.url = "http://127.0.0.1:%d/v1/tasks" % self.httpd.server_address[1]
 
     def restore(self):
@@ -775,12 +775,12 @@ class SubmitWaitEvictionTests(unittest.TestCase):
         while time.monotonic() < deadline:
             with server.LOCK:
                 running = [item for item in server.TASKS.values()
-                           if item["status"] == "running"]
+                           if item["status"] == "running" and "_proc" in item]
                 if running:
                     task = running[0]
                     break
             time.sleep(0.01)
-        self.assertIsNotNone(task, "the submission never started a task")
+        self.assertIsNotNone(task, "the submission never started an adapter process")
         try:
             # The waiter is blocked in the real _wait_for_terminal; the store's own eviction
             # (_purge_expired / _make_room) drops the task through _forget, whose notify_all

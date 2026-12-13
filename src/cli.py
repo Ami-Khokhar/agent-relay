@@ -7,12 +7,15 @@ python. Each subcommand answers a question a person asks after installing the
 relay; the HTTP API itself stays in src/server.py.
 """
 import sys
+import json
+from urllib.parse import quote, urlencode
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import release_discovery  # noqa: E402
 import native_worker  # noqa: E402
+import mcp_server  # noqa: E402
 import server  # noqa: E402
 
 CHECKOUT = Path(__file__).resolve().parent.parent
@@ -45,12 +48,37 @@ def _doorway_pin(argv):
     print(native_worker.registry_pin(agent, argv[1]))
 
 
+def _sessions(argv):
+    usage = "usage: agent-relay sessions create NAME | list [NAME] | rename ID NAME"
+    if len(argv) == 2 and argv[0] == "create":
+        value = mcp_server._relay_request(_relay_url(), "/v1/sessions", method="POST", body={"name": argv[1]})
+    elif argv and argv[0] == "list" and len(argv) <= 2:
+        path = "/v1/sessions" + ("?" + urlencode({"name": argv[1]}) if len(argv) == 2 else "")
+        value = mcp_server._relay_request(_relay_url(), path)
+    elif len(argv) == 3 and argv[0] == "rename":
+        path = "/v1/sessions/" + quote(argv[1], safe="") + "/rename"
+        value = mcp_server._relay_request(_relay_url(), path, method="POST", body={"name": argv[2]})
+    else:
+        raise ValueError(usage)
+    print(json.dumps(value))
+
+
 def main(argv):
     commands = {"info": _print_info}
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(__doc__.strip().splitlines()[0])
         print("usage: agent-relay <command>\ncommands: " +
-              ", ".join(sorted((*commands, "doorway-pin <agent-id> <absolute-cwd>"))))
+              ", ".join(sorted((*commands, "doorway-pin <agent-id> <absolute-cwd>", "sessions", "preferences"))))
+        return 0
+    if argv[0] == "preferences":
+        import preferences_cli
+        return preferences_cli.main(argv[1:])
+    if argv[0] == "sessions":
+        try:
+            _sessions(argv[1:])
+        except (ValueError, mcp_server.RelayError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         return 0
     if argv[0] == "doorway-pin":
         try:

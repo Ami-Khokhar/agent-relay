@@ -135,7 +135,7 @@ class TaskRenderTests(unittest.TestCase):
     def setUp(self):
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         self.addCleanup(self.httpd.server_close)
-        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, args=(0.02,), daemon=True)
         self.thread.start()
         self.addCleanup(self.httpd.shutdown)
         self.base = "http://127.0.0.1:%d" % self.httpd.server_address[1]

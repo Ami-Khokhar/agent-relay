@@ -16,6 +16,7 @@ python3 scripts/verify.py src/funnel_doorway.py
 The first command checks Python syntax against the minimum grammar and runs
 small tests of policy and pinning. The second selects a case by substring.
 The third runs the whole doorway group. Combine groups and paths in one call.
+For manual approval changes, run the [bounded claim check](../.agents/skills/verify-doorway-claims/SKILL.md). It also runs in the doorway group.
 Unknown targets, an empty selection and a fully skipped selection fail. Choose
 a test file directly for shared helpers and cross-cutting changes.
 
@@ -23,8 +24,9 @@ a test file directly for shared helpers and cross-cutting changes.
 
 | Group | Implementation | Useful tests |
 |---|---|---|
-| core | src/server.py, cli.py, pressure.py | test_relay, test_queued_reload, test_readonly, test_security |
-| mcp | src/mcp_server.py, feedback.py | test_mcp, test_e2e |
+| core | src/server.py, cli.py, pressure.py | test_relay, test_queued_reload, test_readonly, test_security, test_preference_admission |
+| mcp | src/mcp_server.py, mcp_skills.py, feedback.py | test_mcp, test_mcp_skills, test_e2e, test_preferences_mcp |
+| preferences | src/delegation_preferences.py, preferences_cli.py | test_delegation_preferences, test_preference_admission, test_preferences_cli, test_preferences_mcp |
 | doorway | src/funnel_doorway.py, doorway_edge.py, doorway_jev.py, native_worker.py | test_screened_intake, test_doorway_edge, test_native_worker |
 | teams | src/teams.py, team_execution.py, team_worktrees.py | test_teams, test_team_execution_api |
 | workflows | src/workflows.py | test_workflows |
@@ -44,7 +46,10 @@ git diff --cached --check
 python3 -m unittest discover -s test -p 'test_*.py'
 ```
 
-Gatekeeper still uses this full suite. On Python 3.12+ append `--durations 15`
+Run `python3 scripts/ci_tests.py` for Gatekeeper’s parallel full suite. It uses
+four subprocess slots by default. Use `--jobs 2` on constrained machines.
+Run `node test/overlay.test.cjs` with Node 20+ for the overlay tests.
+On Python 3.12+ append to the serial command `--durations 15`
 to investigate slow cases. Report failures and skips separately. For native
 worker changes, `python3 scripts/verify.py mac` requires a Mac with sandbox-exec.
 The synthetic worker must read its workspace, fail to write it and fail to

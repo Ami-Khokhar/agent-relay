@@ -550,6 +550,11 @@ fn api_route(request: &Request) -> Response {
     }
 }
 fn content_route(request: &Request) -> Response {
+    if matches!(request.method.as_str(), "POST" | "PUT" | "DELETE") {
+        let mut response = error(405, "method_not_allowed", None);
+        response.headers.push(("allow", "GET".into()));
+        return response;
+    }
     if request.method != "GET" && request.method != "HEAD" { return error(501, "unsupported_method", None); }
     let path = request.path.as_str();
     if path == "/healthz" { return text_response("ok"); }
@@ -782,11 +787,12 @@ mod tests {
 
     #[test]
     fn content_origin_refuses_writes() {
-        for method in ["POST", "DELETE", "PUT", "PATCH"] {
+        for method in ["POST", "DELETE", "PUT"] {
             let response = content_route(&request(method, "/a/demo", &[]));
-            assert_eq!(response.status, 501, "{method} must be refused");
+            assert_eq!(response.status, 405, "{method} must be refused");
         }
-        assert_eq!(content_route(&request("POST", "/_artifacts/overlay.js", &[])).status, 501);
+        assert_eq!(content_route(&request("POST", "/_artifacts/overlay.js", &[])).status, 405);
+        assert_eq!(content_route(&request("PATCH", "/a/demo", &[])).status, 501);
     }
 
     #[test]

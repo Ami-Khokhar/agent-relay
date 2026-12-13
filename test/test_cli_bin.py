@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import json
 import shutil
 import socket
 import stat
@@ -58,6 +59,37 @@ def _linux_installer_env(tmp, checkout):
     return {**os.environ, "HOME": tmp, "AGENT_RELAY_DIR": checkout,
             "AGENT_RELAY_PYTHON": PYTHON,
             "PATH": f"{stubs}:{os.environ['PATH']}"}
+
+
+class SessionsCliTests(unittest.TestCase):
+    def test_sessions_lifecycle_against_authenticated_relay(self):
+        from relay_helpers import Relay, TOKEN
+        state = tempfile.TemporaryDirectory()
+        self.addCleanup(state.cleanup)
+        relay = Relay([], env={"AGENT_RELAY_STATE_DIR": state.name})
+        self.addCleanup(relay.close)
+        checkout = os.path.join(state.name, "checkout")
+        _fake_checkout(checkout)
+        env = {**_installer_env(state.name, checkout), "AGENT_RELAY_URL": relay.base, "AGENT_RELAY_TOKEN": TOKEN}
+        installed = subprocess.run(["bash", INSTALL_SERVICE, "--no-update-timer"], env=env,
+                                   cwd=ROOT, capture_output=True, text=True, timeout=30)
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        command = os.path.join(state.name, ".local", "bin", "agent-relay")
+        def run(*args):
+            result = subprocess.run([command, "sessions", *args], env=env,
+                                    capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+        created = run("create", "Alpha & Beta")
+        session_id = created["sessionId"]
+        self.assertEqual(created["name"], "Alpha & Beta")
+        self.assertEqual([s["sessionId"] for s in run("list", "Alpha & Beta")["sessions"]], [session_id])
+        self.assertEqual(run("rename", session_id, "New name")["name"], "New name")
+        self.assertIn(session_id, [s["sessionId"] for s in run("list")["sessions"]])
+        bad = subprocess.run([command, "sessions", "rename"], env=env,
+                             capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("usage:", bad.stderr)
 
 
 class InstallerPutsTheCommandOnPathTests(unittest.TestCase):
@@ -269,6 +301,7 @@ class SetupPrintsArtifactsTests(unittest.TestCase):
                    # discovery failing. A caller pointed at a real checkout waits about
                    # five minutes (the suite took 312s in CI), so it can skip too.
                    "AGENT_RELAY_SKIP_SELF_TEST": "1"}
+            env.pop("AGENT_RELAY_PREFERENCES_FILE", None)
             result = subprocess.run(
                 ["bash", os.path.join(ROOT, "skills", "agent-relay", "scripts",
                                       "setup.sh")],
@@ -291,6 +324,7 @@ class SetupPrintsArtifactsTests(unittest.TestCase):
                                               "    def test_ok(self):\n"
                                               "        self.assertTrue(True)\n")
             env = {**os.environ, "HOME": tmp, "AGENT_RELAY_SOURCE": checkout}
+            env.pop("AGENT_RELAY_PREFERENCES_FILE", None)
             env.pop("AGENT_RELAY_SKIP_SELF_TEST", None)
             result = subprocess.run(
                 ["bash", os.path.join(ROOT, "skills", "agent-relay", "scripts",
@@ -307,6 +341,7 @@ class SetupPrintsArtifactsTests(unittest.TestCase):
                                               "    def test_broken(self):\n"
                                               "        self.fail('broken')\n")
             env = {**os.environ, "HOME": tmp, "AGENT_RELAY_SOURCE": checkout}
+            env.pop("AGENT_RELAY_PREFERENCES_FILE", None)
             env.pop("AGENT_RELAY_SKIP_SELF_TEST", None)
             result = subprocess.run(
                 ["bash", os.path.join(ROOT, "skills", "agent-relay", "scripts",

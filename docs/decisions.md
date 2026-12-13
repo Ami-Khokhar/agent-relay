@@ -25,6 +25,19 @@ A read-only team task must use that channel without weakening the file sandbox. 
 ## Team delivery is a watcher and a non-blocking read, not a resident adapter
 
 A resident adapter — one process per participant that stays alive across tasks and holds a native harness session — would make real group chat possible, but task-as-process is load-bearing for cancellation, timeout, the pressure guard, and the concurrency cap. Removing it would make a stuck or oversized agent unkillable without a separate supervisor and would let an idle participant hold a slot that the concurrency bound says is free. The relay therefore keeps task-as-process and delivers team communication through a relay-side watcher plus a non-blocking inbox read; an idle wake starts a replacement with clipped history and unread items, and never claims native session resumption. No MCP tool blocks waiting for a message. Consequence: group chat that interrupts a running model, and a participant that stays resident without a task, are explicit non-goals; adding either requires a decision that replaces the task process model, not a hidden hook in delivery.
+## Delegation preferences guide planning and leave approval with the owner
+
+Multi-agent work needs a way to express an owner's desired delegation posture and resource
+limits without turning every request into fan-out or giving workers policy authority. Store
+preferences locally with global, workspace, session and task scopes, medium defaults, and
+explicit conservative and aggressive profiles; expose reads and usage to MCP and HTTP callers.
+Workers may submit proposals, but only the owner-facing interactive CLI can approve them.
+Preferences have no billing data or dollar limits, and parent lineage remains cooperative, so
+these settings are planning controls and resource caps rather than a security boundary.
+
+## Named sessions persist grouping labels, not worker conversations (#468)
+
+Callers need stable labels for work they group by `sessionId`, while relay workers still start as fresh invocations. Generate session IDs and persist their names in the relay's local state directory. Expose create/list/rename through the CLI, MCP and HTTP API, and annotate matching task records with their name. Activity times derive from create/rename timestamps and retained task records. Consequence: names survive a relay restart, but the label does not make in-memory task history durable or continue a native worker session. Callers must pass the generated session ID to each submission.
 
 ## Feedback drafts have one length bound: the published field caps
 
@@ -438,6 +451,18 @@ Narrowing the Bearer pattern to 16+ token characters stopped a prose mention ("B
 
 The eight branches named in #277 have a recorded disposition. Six landed another way: `claude/agent-options` in #61, `feat/role-based-workers` in #174, `claude/deployed-version` in #57, `claude/wait-signals` in #58, `claude/no-input-echo` in #55, and `add-agent-relay-skill` in the shipped skill. `chore/local-docs-and-skills` is dead: its factory and gatekeeper material is deliberately local-only under the documentation policy from #140, not a shipped path. `feat/named-sessions` remains wanted and is tracked in #468; the branch stays until that issue lands. The six landed branches and the dead one were deleted. Consequence: a local branch either maps to a merged commit, a live issue, or a recorded local-only decision.
 
+## Skills over MCP starts as an opt-in local stdio pilot
+
+#483 serves the existing bundled Relay playbook rather than keeping another
+skill copy. The opt-in stdio process snapshots an explicit Markdown allowlist
+and emits the manifest and bytes from the same snapshot. No installer,
+executables, arbitrary file mapping, or extra tool authority are published.
+Legacy MCP clients still get the existing tools and can use
+`--install-skill`; compatible modern clients can discover the extension and
+apply their own approvals. Hosted transport remains out of scope: exposing a
+local workflow to vendor clients does not establish an authorized public
+boundary or prove that their workspaces can activate the skill.
+
 ## A known doorway admission refusal is not an unknown dispatch
 
 A Relay owner API response is evidence of non-dispatch only when it is a
@@ -523,3 +548,20 @@ standard-library selector with explicit subsystem groups. Empty and all-skipped
 runs fail. Read-only PR checks cover minimum Python, targeted lint and the
 relevant native and Rust tests without invoking any model. Runtime dependencies,
 public protocols and Gatekeeper's merge policy stay unchanged.
+
+## Local MCP clients can discover Relay skills by default
+
+**Context:** The opt-in pilot established a safe local stdio implementation,
+but left compatible clients unable to discover the bundled playbook unless
+each registration explicitly enabled it. The default local MCP feature is
+changing without changing the legacy initialize wire shape or tool catalog.
+
+**Decision:** Enable the bundled skill methods by default on the local stdio
+server. An unset `AGENT_RELAY_MCP_SKILLS` or value `1` enables them, and value
+`0` disables them. Preserve the existing bounded Markdown allowlist and
+startup snapshot. `serverInfo.version` follows the installed release. Do not
+change remote services or transports.
+
+**Consequence:** Compatible local clients can discover and approve the skill
+without additional configuration. Older clients retain the established MCP
+tools, and users can continue using `--install-skill`.
