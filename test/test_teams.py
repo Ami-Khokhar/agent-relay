@@ -349,6 +349,30 @@ class TeamTests(unittest.TestCase):
     self.assertFalse([event for event in view["events"] if event["kind"] == "attempt"
                       and second["id"] in event["body"]])
 
+ def test_abort_resume_preserves_attempt_if_resume_event_is_invalid(self):
+    store, rid = team(self.path())
+    store.set_phase(rid, "lead", "specification", "Acceptance", approved=True)
+    store.set_phase(rid, "lead", "build")
+    aid = store.assign(rid, "lead", "worker-a", "Implement")
+    first = store.prepare_attempt(rid, aid, "one", "prompt", assignment_revision=1,
+                                  purpose="implementation")
+    store.mark_interrupted(rid, first["id"], {"reason": "restart"})
+    store.resume_assignment(rid, aid, "a" * 40, first["id"])
+    second = store.prepare_attempt(rid, aid, "two", "prompt", assignment_revision=2,
+                                   purpose="implementation")
+    for body in ('[]', 'null', '{}'):
+        with self.subTest(body=body):
+            with store._db() as db:
+                db.execute("UPDATE events SET body=? WHERE run_id=? AND kind='resumed'", (body, rid))
+            before = store.get_run(rid)["events"]
+            self.assertFalse(store.abort_resume(rid, aid, 2))
+            self.assertEqual(store.get_run(rid)["events"], before)
+            self.assertEqual([a["id"] for a in store.list_attempts(rid)], [first["id"], second["id"]])
+    with store._db() as db:
+        db.execute("DELETE FROM events WHERE run_id=? AND kind='resumed'", (rid,))
+    self.assertFalse(store.abort_resume(rid, aid, 2))
+    self.assertEqual([a["id"] for a in store.list_attempts(rid)], [first["id"], second["id"]])
+
  def test_state_lock_refuses_a_second_holder(self):
     path = os.path.join(self.temp.name, "teams.lock")
     fd = team_git.acquire(path, 0.5, "busy")
