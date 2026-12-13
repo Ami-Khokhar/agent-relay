@@ -137,7 +137,38 @@ Body:
 | `waitMs` | no | Long-poll the submission itself, the way `GET /v1/tasks/:id?waitMs=` does. The relay checks it before it creates the task: a value that is not an integer from 1 to `A2A_RELAY_MAX_WAIT_MS` returns `400 invalid_wait` (message names the range and points at `GET /v1/tasks/:id?waitMs=`) and creates nothing. A valid wait then blocks: the call returns `200` with the task once it is terminal, or the current task with `waitExpired: true`, `waitedMs` and a `hint` when the wait elapses first. If the store drops the task before the waiter reads it — retention expired, or a new submission needed the room — the call answers `404 unknown_task` instead of a task copy, exactly as `GET /v1/tasks/:id` does. A submission without `waitMs` still returns `202` at once. It is not stored on the task. The check sits after the idempotent-replay decision: a replay (`requestId` matching a stored task with identical fields) ignores the wait and returns `200` with the stored task without waiting, because the wait is advisory and a replay creates nothing; a replay with changed fields still returns `409`. |
 | `options` | no | Object of option name to value string, for example `{"effort": "high"}`. Each name and value must be declared in the agent's registry `options`; the relay adds the args the owner mapped to them after the agent's `args` and before `input`. An undeclared name is `400 unknown_option`, an undeclared value `400 invalid_option_value`, a non-object or non-string value `400 invalid_options`. |
 | `readOnly` | no | `true` requires a run that cannot change files: the agent's `readOnly` profile args are added after its `args` and options and, when the profile sets `sandbox`, the run is wrapped in `sandbox-exec`. An agent without a profile (or whose sandbox needs macOS) returns `400 read_only_unsupported`; a sandboxed profile with no `cwd` on the task or agent returns `400 cwd_required`; a value that is not `true` or `false`, including `null`, returns `400 invalid_read_only`. For a `command` agent whose profile has `args` and no `inputSeparator`, an `input` that starts with `-` returns `400 invalid_input` (it could be read as an option that overrides the profile's args); the check reads the text the command receives, so a role that prepends its instructions makes such an input safe; with an `inputSeparator` the relay puts it before the input and any input is accepted. A `stdio` agent is not checked. The relay checks the task against the registry entry again when it dispatches a queued task, so a reload in between cannot turn a read-only task into an unenforced one: the task ends `failed` and its `error` starts with the code submission would have given (see "Task errors" below). Default `false`. |
-| `parentTaskId` | no | Task delegating this one (the MCP `delegate` tool sends `AGENT_RELAY_PARENT_TASK_ID`). Applies the delegation policy: `delegateTo`, cycles, `AGENT_RELAY_MAX_DELEGATION_DEPTH`, `AGENT_RELAY_MAX_DELEGATED_TASKS`. |
+| `parentTaskId` | no | Task delegating this one. Owner-authorized API callers may provide it to apply `delegateTo`, cycle, `AGENT_RELAY_MAX_DELEGATION_DEPTH`, and `AGENT_RELAY_MAX_DELEGATED_TASKS` checks. Worker credentials derive the live parent automatically and reject attempts to override it. |
+
+### Worker credentials and child task APIs
+
+Local `command` and `stdio` workers receive `AGENT_RELAY_WORKER_TOKEN` and
+`AGENT_RELAY_URL` while their task is running. The credential is bound to that live
+parent and revoked when the task finishes or is cancelled. Worker MCP exposes
+`list_agents`, `delegate`, `get_task`, `list_tasks`, `wait_task`, `cancel_task`,
+`get_usage`, and `get_delegation_policy`. Worker task reads and cancellation address
+direct children only. `delegate` attaches the current parent automatically. A submitted
+`parentTaskId` cannot override it. Policy and usage use the current worker task scope.
+Other `/v1/` routes are denied, including owner-level task, workflow, team, admin,
+artifact, and preference mutation routes. Requests without a worker credential fail
+closed and do not fall back to the owner token or start a relay service.
+
+The relay enforces configured `delegateTo`, cycle, depth, concurrency, and descendant
+task budgets for these submissions. `list_agents` returns only eligible targets and
+`get_usage` reports remaining depth as well as remaining descendant-task budget. These
+credentials scope Relay API access, not local
+OS access. Workers run as the relay owner's OS user and may be able to read the owner
+token file or other same-user files. `http` adapters do not receive this local worker
+credential or MCP channel. Use trusted local workers or separate OS identities for
+isolation.
+
+### `GET /v1/status`
+
+The owner status endpoint returns sanitized counts for registered agents, retained tasks,
+sessions, teams, workflows, and active and queued tasks. A component count is `null` when
+its service or backing database is unavailable or dormant. It returns no prompts, task
+outputs, or credentials. The CLI and owner MCP `get_relay_status` build a broader operator
+snapshot from this endpoint, the effective delegation policy, and optional artifact service
+health. Worker and participant contexts do not receive this owner endpoint.
 
 Unknown fields are rejected with `400 unknown_field`. Returns `202` with the task:
 

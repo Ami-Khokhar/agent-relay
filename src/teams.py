@@ -6,7 +6,8 @@ import os
 import sqlite3
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from pathlib import Path
 
 
 class TeamError(Exception):
@@ -218,6 +219,12 @@ class TeamStore:
                 db.execute("INSERT INTO participants VALUES(?,?,?,?,?,?)", (run_id, p["id"], role, p.get("harness"), p.get("model"), p.get("agentId")))
             self._event(db, run_id, "created", lead, objective.strip())
         return self.get_run(run_id)
+
+    def count_runs(self):
+        """Count runs without creating or changing the database."""
+        uri = Path(self.path).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.1)) as db:
+            return db.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
 
     def list_runs(self):
         with self._db(write=False) as db:

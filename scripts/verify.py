@@ -12,8 +12,9 @@ ROOT = Path(__file__).resolve().parents[1]
 # Each group maps source stems to the test modules that own the behavior.
 GROUPS = {
     "doorway": ("doorway_* cloud_doorway owner_console funnel_* native_worker", "*doorway* owner_console screened_intake native_worker funnel_mcp_probe"),
-    "core": ("server named_sessions cli pressure", "relay adapters cli_bin delegation options pressure queued_reload "
-             "security readonly roles task_render retention lifecycle http_wait discovery named_sessions preference_admission"),
+    "core": ("server named_sessions cli pressure relay_status", "relay adapters cli_bin delegation options pressure queued_reload "
+             "security readonly roles task_render retention lifecycle http_wait discovery named_sessions preference_admission "
+             "worker_lineage relay_status"),
     "mcp": ("mcp_server mcp_skills feedback", "mcp mcp_skills team_mcp e2e feedback skill preferences_mcp"),
     "preferences": ("delegation_preferences preferences_cli",
                     "delegation_preferences preference_admission preferences_cli preferences_mcp"),

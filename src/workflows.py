@@ -611,6 +611,10 @@ class WorkflowEngine:
             workflow = self._workflows.get(workflow_id)
             return self._public(workflow, detail=detail, view=view, step=step) if workflow else None
 
+    def count(self):
+        with self._lock:
+            return len(self._workflows)
+
     def list(self, session_id=None, status=None, limit=100):
         with self._lock:
             workflows = list(self._workflows.values())
