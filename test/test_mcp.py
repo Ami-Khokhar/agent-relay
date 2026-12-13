@@ -23,6 +23,118 @@ import mcp_server
 import workflows
 
 
+class WorkerBoundaryTests(unittest.TestCase):
+    def test_owner_status_tool_and_participant_exclusion(self):
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            handle = mcp_server.create_http_handler("http://127.0.0.1:1", server_info={})
+            tools = {t["name"]: t for t in handle({"method": "tools/list"})["tools"]}
+            self.assertTrue(tools["get_relay_status"]["annotations"]["readOnlyHint"])
+            import relay_status
+            with unittest.mock.patch.object(relay_status, "snapshot", return_value={"relay": "running"}) as snapshot:
+                result = handle({"method": "tools/call", "params": {"name": "get_relay_status"}})
+                self.assertEqual(result["structuredContent"], {"relay": "running"})
+                snapshot.assert_called_once_with("http://127.0.0.1:1")
+        for env in ({"AGENT_RELAY_PARENT_TASK_ID": "p"}, {"AGENT_RELAY_TEAM_TOKEN": "t"}):
+            with unittest.mock.patch.dict(os.environ, env, clear=True):
+                self.assertNotIn("get_relay_status", {t["name"] for t in handle({"method": "tools/list"})["tools"]})
+                with self.assertRaises(mcp_server.RpcError):
+                    handle({"method": "tools/call", "params": {"name": "get_relay_status"}})
+
+    def test_participant_guidance_and_missing_credentials(self):
+        handle = mcp_server.create_http_handler("http://127.0.0.1:1", server_info={})
+        with unittest.mock.patch.object(mcp_server.release_discovery, "cached_notice", side_effect=AssertionError("owner notice consumed")):
+            with unittest.mock.patch.dict(os.environ, {"AGENT_RELAY_PARENT_TASK_ID": "p", "AGENT_RELAY_TEAM_TOKEN": "t"}, clear=True):
+                self.assertEqual({t["name"] for t in handle({"method": "tools/list"})["tools"]}, mcp_server.TEAM_PARTICIPANT_TOOLS)
+                instructions = handle({"method": "initialize"})["instructions"]
+                for name in ("get_team", "get_team_inbox", "ack_team_delivery", "post_team_message"):
+                    self.assertIn(name, instructions)
+                self.assertNotIn("delegate", instructions)
+            with unittest.mock.patch.dict(os.environ, {"AGENT_RELAY_PARENT_TASK_ID": "p"}, clear=True):
+                self.assertEqual(handle({"method": "tools/list"})["tools"], [])
+                self.assertIn("credential is missing", handle({"method": "initialize"})["instructions"])
+            with unittest.mock.patch.dict(os.environ, {"AGENT_RELAY_WORKER_TOKEN": "w"}, clear=True):
+                handle({"method": "initialize"})
+                for name in (None, [], {}):
+                    with self.assertRaises(mcp_server.RpcError):
+                        handle({"method": "tools/call", "params": {"name": name}})
+
+    def test_worker_tools_and_scope(self):
+        with unittest.mock.patch.dict(os.environ, {"AGENT_RELAY_PARENT_TASK_ID": "parent",
+                                                  "AGENT_RELAY_WORKER_TOKEN": "worker"}, clear=True), \
+             unittest.mock.patch.object(mcp_server, "_relay_request", return_value={}) as request:
+            handle = mcp_server.create_http_handler("http://127.0.0.1:1", server_info={})
+            self.assertEqual({t["name"] for t in handle({"method": "tools/list"})["tools"]},
+                             mcp_server.WORKER_TOOLS)
+            with self.assertRaises(mcp_server.RpcError):
+                handle({"method": "tools/call", "params": {"name": "publish_artifact"}})
+            for name in ("get_usage", "get_delegation_policy"):
+                handle({"method": "tools/call", "params": {"name": name, "arguments": {}}})
+                self.assertIn("taskId=parent", request.call_args.args[1])
+                with self.assertRaises(mcp_server.RpcError):
+                    handle({"method": "tools/call", "params": {"name": name,
+                            "arguments": {"taskId": "other"}}})
+            handle({"method": "tools/call", "params": {"name": "delegate",
+                    "arguments": {"agentId": "a", "input": "work"}}})
+            self.assertEqual(request.call_args.kwargs["body"]["parentTaskId"], "parent")
+
+    def test_team_participant_with_parent_keeps_team_credential_routes(self):
+        with unittest.mock.patch.dict(os.environ, {"AGENT_RELAY_PARENT_TASK_ID": "parent",
+                                                  "AGENT_RELAY_TEAM_TOKEN": "team",
+                                                  "AGENT_RELAY_TOKEN": "owner"}, clear=True):
+            self.assertFalse(mcp_server._worker_context())
+            self.assertEqual(mcp_server._token_for_path("/v1/teams/abc"), "team")
+            self.assertIsNone(mcp_server._token_for_path("/v1/tasks"))
+
+    def test_missing_worker_credential_never_uses_owner_or_autostarts(self):
+        with unittest.mock.patch.dict(os.environ, {"AGENT_RELAY_PARENT_TASK_ID": "parent",
+                                                  "AGENT_RELAY_TOKEN": "owner"}, clear=True), \
+             unittest.mock.patch.object(mcp_server, "_token", side_effect=AssertionError("owner token read")), \
+             unittest.mock.patch.object(mcp_server, "_maybe_start_relay") as start:
+            with self.assertRaises(mcp_server.RelayError) as error:
+                mcp_server._relay_request("http://127.0.0.1:1", "/v1/agents")
+            self.assertEqual(error.exception.data["error"], "worker_token_missing")
+            start.assert_not_called()
+
+    def test_worker_token_is_sent_and_rejection_never_uses_owner(self):
+        class Response:
+            status = 200
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+            def read(self):
+                return b"{}"
+
+        opener = unittest.mock.Mock()
+        opener.open.return_value = Response()
+        with unittest.mock.patch.dict(os.environ, {"AGENT_RELAY_PARENT_TASK_ID": "parent",
+                                                  "AGENT_RELAY_WORKER_TOKEN": "worker",
+                                                  "AGENT_RELAY_TOKEN": "owner"}, clear=True), \
+             unittest.mock.patch.object(mcp_server.urlrequest, "build_opener", return_value=opener), \
+             unittest.mock.patch.object(mcp_server, "_token", side_effect=AssertionError("owner token read")):
+            mcp_server._relay_request("http://127.0.0.1:1", "/v1/agents")
+            self.assertEqual(opener.open.call_args.args[0].get_header("Authorization"), "Bearer worker")
+            from urllib.error import HTTPError
+            import io
+            opener.open.side_effect = HTTPError("http://127.0.0.1:1", 401, "expired", {}, io.BytesIO(b'{}'))
+            with self.assertRaises(mcp_server.RelayError) as error:
+                mcp_server._relay_request("http://127.0.0.1:1", "/v1/agents")
+            self.assertEqual(error.exception.status, 401)
+            self.assertEqual(opener.open.call_count, 2)
+
+    def test_worker_token_restricted_to_loopback_and_no_autostart(self):
+        with unittest.mock.patch.dict(os.environ, {"AGENT_RELAY_PARENT_TASK_ID": "parent",
+                                                  "AGENT_RELAY_WORKER_TOKEN": "worker"}, clear=True), \
+             unittest.mock.patch.object(mcp_server, "_maybe_start_relay") as start:
+            with self.assertRaises(mcp_server.RelayError):
+                mcp_server._relay_request("https://relay.example", "/v1/agents")
+            with unittest.mock.patch.object(mcp_server, "_http_request", side_effect=mcp_server.RelayError(
+                    None, {"error": mcp_server.RELAY_UNREACHABLE}, "refused")):
+                with self.assertRaises(mcp_server.RelayError):
+                    mcp_server._relay_request("http://127.0.0.1:1", "/v1/agents")
+            start.assert_not_called()
+
+
 class FakeUpstream:
     """Record HTTP calls and return callback replies; None closes without a response."""
 
@@ -131,7 +243,7 @@ class McpHandlerTests(unittest.TestCase):
         # The static text stays under the bound it has always had; a stale server's notice
         # is bounded separately, in the test that actually produces one.
         self.assertLess(len(instructions), 1024)
-        for keyword in ("delegate", "wait_task", "list_agents", "pi", "codex", "sessionId",
+        for keyword in ("get_relay_status", "delegate", "wait_task", "list_agents", "pi", "codex", "sessionId",
                         "orchestrat", "fan out", "shell"):
             self.assertIn(keyword, instructions)
         # Waiting is an opt-in, not the documented next step after a submission.
@@ -177,7 +289,7 @@ class McpHandlerTests(unittest.TestCase):
         handle = mcp_server.create_http_handler(upstream.url, timeout=5)
         def call(name, arguments):
             return handle({"method": "tools/call", "params": {"name": name, "arguments": arguments}})
-        with unittest.mock.patch.dict(os.environ, {"AGENT_RELAY_PARENT_TASK_ID": "parent/1"}):
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
             call("get_delegation_policy", {"workspace": "a b"})
             call("get_usage", {"taskId": "explicit"})
             call("list_policy_changes", {})
@@ -252,7 +364,7 @@ class McpHandlerTests(unittest.TestCase):
         try:
             listed = handle({"method": "tools/list"})
             self.assertEqual([tool["name"] for tool in listed["tools"]],
-                             ["check_updates", "prepare_feedback", "list_agents", "create_session", "list_sessions", "rename_session", "delegate", "wait_task", "get_task", "list_tasks",
+                             ["get_relay_status", "check_updates", "prepare_feedback", "list_agents", "create_session", "list_sessions", "rename_session", "delegate", "wait_task", "get_task", "list_tasks",
                               "cancel_task", "run_workflow", "get_workflow",
                               "wait_workflow_events", "list_workflows", "cancel_workflow",
                               "resume_workflow", "get_pressure", "get_delegation_policy", "get_usage",

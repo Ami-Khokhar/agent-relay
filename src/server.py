@@ -20,6 +20,7 @@ import secrets
 import signal
 import socket
 import socketserver
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -63,6 +64,9 @@ INHERITED_ENV = (
 )
 # The relay credential in the environment; a read-only sandboxed task never receives either name.
 TOKEN_ENV = ("AGENT_RELAY_TOKEN", "A2A_RELAY_TOKEN")
+CREDENTIAL_ENV = (*TOKEN_ENV, "AGENT_RELAY_TOKEN_FILE", "A2A_RELAY_TOKEN_FILE",
+                  "AGENT_RELAY_WORKER_TOKEN", "AGENT_RELAY_TEAM_TOKEN")
+WORKER_CREDENTIALS = {}  # SHA-256 token -> task id; guarded by LOCK
 AGENT_ID_RE = re.compile(r"[A-Za-z0-9_.~-]+")
 ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 TASK_FIELDS = {"agentId", "input", "sessionId", "requestId", "timeoutMs", "cwd", "parentTaskId",
@@ -816,6 +820,12 @@ def _remove_team_mcp_config(task):
 def task_environment(agent, task):
     env = environment(agent)
     team_token = task.get("_team_token")
+    for name in CREDENTIAL_ENV:
+        env.pop(name, None)
+    worker_token = task.get("_worker_token")
+    if worker_token:
+        env["AGENT_RELAY_WORKER_TOKEN"] = worker_token
+        env["AGENT_RELAY_URL"] = _relay_url()
     if team_token:
         # A team task needs its participant capability, never the Relay owner capability,
         # even when the registry asks to inherit or set one of those variables.
@@ -1645,10 +1655,22 @@ def _worker(agent, task):
         _release(task)
 
 
+def _forget_worker_token(task):
+    token = task.pop("_worker_token", None)
+    if token:
+        WORKER_CREDENTIALS.pop(hashlib.sha256(token.encode()).hexdigest(), None)
+
+
+def _worker_live(task_id):
+    task = TASKS.get(task_id)
+    return bool(task and task.get("status") == "running" and task.get("_worker_token"))
+
+
 def _finish(task, status, **fields):
     with LOCK:
         if task["status"] not in ("queued", "running"):
             return
+        _forget_worker_token(task)
         task["status"] = status
         task["finishedAt"] = now_iso()
         task["_finished"] = time.monotonic()
@@ -1665,6 +1687,7 @@ def _release(task):
     """
     global ACTIVE
     with LOCK:
+        _forget_worker_token(task)
         task.pop("_proc", None)
         if task.get("status") not in ("queued", "running"):
             _remove_team_mcp_config(task)
@@ -1727,6 +1750,13 @@ def _drain():
             task["_counted"] = True
             task["_adapter"] = agent["type"]
             task["status"] = "running"
+            if (agent["type"] in ("command", "stdio") and not sandbox
+                    and not task.get("readOnly") and "_team_communication" not in task
+                    and "_team_role" not in task and not task.get("_team_id")
+                    and not task.get("_doorway_pin")):
+                token = secrets.token_urlsafe(32)
+                task["_worker_token"] = token
+                WORKER_CREDENTIALS[hashlib.sha256(token.encode()).hexdigest()] = task["id"]
             task["startedAt"] = now_iso()
             # One deadline covers process startup, request delivery, execution, and reading an HTTP
             # adapter's response; a spawned adapter's output is collected under a short post-exit
@@ -2206,13 +2236,14 @@ def _delegation_error(parent, agent, policy=None):
     return None
 
 
-def _list_tasks(session_id=None, status=None, limit=100):
+def _list_tasks(session_id=None, status=None, limit=100, parent_id=None):
     # One lock hold covers the filter, the order and every render: the listing then describes the
     # tasks as they were at one instant, and no render walks a dict a writer is still updating
     # (every write to a live task dict holds LOCK — see visible and docs/decisions.md).
     with LOCK:
         tasks = [task for task in TASKS.values()
-                 if (session_id is None or task.get("sessionId") == session_id)
+                 if (parent_id is None or task.get("parentTaskId") == parent_id)
+                 and (session_id is None or task.get("sessionId") == session_id)
                  and (status is None or task["status"] == status)]
         tasks.sort(key=lambda task: task.get("createdAt") or "", reverse=True)
         result = [visible(task) for task in tasks[:limit]]
@@ -2899,7 +2930,7 @@ def _team_view(store, run_id, principal, owner):
 
 def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _team_workspace=None, _team_participant=None,
                  _team_role=_ROLE_UNSET, _team_precomposed=False, _team_communication=None,
-                 _doorway=False):
+                 _doorway=False, _worker_id=None):
     """Validate one task request and enqueue it. Returns ``(status, body)``.
 
     Called by ``POST /v1/tasks``, so every task request is validated in one place.
@@ -2909,6 +2940,16 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
     """
     if not isinstance(request, dict):
         return 400, {"error": "invalid_request"}
+    if _worker_id is not None:
+        if "parentTaskId" in request and request["parentTaskId"] != _worker_id:
+            return 403, {"error": "forbidden"}
+        with LOCK:
+            if not _worker_live(_worker_id):
+                return 401, {"error": "unauthorized"}
+            parent_session = TASKS[_worker_id]["sessionId"]
+        request = dict(request, parentTaskId=_worker_id)
+        if "sessionId" not in request:
+            request["sessionId"] = parent_session
     if not _doorway and ({"doorwayPin", "doorwayAuto", "doorwayState"} & set(request)):
         return 400, {"error": "unknown_field", "message": "doorway fields require /v1/doorway-tasks"}
     unknown = sorted(set(request) - TASK_FIELDS)
@@ -3029,11 +3070,15 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
     # Replays must not wait on filesystem inspection. Recheck under the admission
     # lock after inspection because a concurrent request may have created one.
     with LOCK:
+        if _worker_id is not None and not _worker_live(_worker_id):
+            return 401, {"error": "unauthorized"}
         existing = replay()
         if existing is not None:
             return existing
     launch = _worker_launchability(agent, task_cwd) if not _internal else None
     with LOCK:
+        if _worker_id is not None and not _worker_live(_worker_id):
+            return 401, {"error": "unauthorized"}
         existing = replay()
         if existing is not None:
             return existing
@@ -3104,7 +3149,7 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
             task.update(depth=0, _lineage=[agent["id"]], _delegated=0)
             task["_root"] = task
         else:
-            task.update(parentTaskId=parent["id"], depth=parent["depth"] + 1,
+            task.update(parentTaskId=parent["id"], rootTaskId=parent["_root"]["id"], depth=parent["depth"] + 1,
                         _lineage=parent["_lineage"] + [agent["id"]], _root=parent["_root"])
             parent["_root"]["_delegated"] += 1
         if task_cwd:
@@ -3159,6 +3204,7 @@ def cancel_task(task):
                     QUEUE.remove(task)
                 except ValueError:
                     pass
+            _forget_worker_token(task)
             task["status"] = "cancelled"
             task["finishedAt"] = now_iso()
             task["_finished"] = time.monotonic()
@@ -3296,6 +3342,8 @@ class Handler(BaseHTTPRequestHandler):
         if task:
             used = task["_root"]["_delegated"]
             tree = {"used": used, "remaining": max(0, policy["maxTasks"] - used), "max": policy["maxTasks"]}
+            if self._worker_id is not None:
+                tree.update(depth=task["depth"], remainingDepth=max(0, policy["maxDepth"] - task["depth"]))
         return self._json(200, {"active": active, "max": policy["concurrency"], "tree": tree})
 
     def _handle(self, method):
@@ -3315,15 +3363,39 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(405, {"error": "method_not_allowed"})
             principal = self._team_principal()
             owner = self._authorized()
+            worker = None if owner else self._worker_principal()
+            self._worker_id = worker
             team_path = path == "/v1/teams" or path.startswith("/v1/teams/")
-            if path.startswith("/v1/") and not owner and principal is None:
+            if path.startswith("/v1/") and not owner and principal is None and worker is None:
                 self.close_connection = True
                 return self._json(401, {"error": "unauthorized",
                                         "message": unauthorized_message()},
                                   headers={"www-authenticate": "Bearer"})
-            if path.startswith("/v1/") and not owner and (not team_path or principal is None):
+            if path.startswith("/v1/") and not owner and worker is None and (not team_path or principal is None):
                 return self._json(403, {"error": "forbidden"})
-            if path.startswith("/v1/"):
+            if worker is not None:
+                allowed = ((path == "/v1/agents" and method == "GET")
+                           or (path == "/v1/tasks" and method in ("GET", "POST"))
+                           or (path in ("/v1/delegation/policy", "/v1/delegation/usage") and method == "GET")
+                           or (re.fullmatch(r"/v1/tasks/[^/]+", path) and method in ("GET", "DELETE")))
+                if not allowed:
+                    return self._json(403, {"error": "forbidden"})
+                match = re.fullmatch(r"/v1/tasks/([^/]+)", path)
+                with LOCK:
+                    live = _worker_live(worker)
+                    child = TASKS.get(match.group(1)) if match else None
+                    child_allowed = not match or bool(child and child.get("parentTaskId") == worker)
+                if not live:
+                    return self._json(401, {"error": "unauthorized"})
+                if not child_allowed:
+                    return self._json(404, {"error": "unknown_task"})
+                if path.startswith("/v1/delegation/"):
+                    params = parse_qs(parsed.query, keep_blank_values=True)
+                    if set(params) - {"taskId"} or ("taskId" in params and params["taskId"] != [worker]):
+                        return self._json(403, {"error": "forbidden"})
+                    parsed = parsed._replace(query="taskId=" + worker)
+            if (path.startswith("/v1/") and path != "/v1/status"
+                    and not (method == "GET" and path in ("/v1/delegation/policy", "/v1/delegation/usage"))):
                 with LOCK:
                     _purge_expired()
             if path == "/healthz":
@@ -3338,6 +3410,10 @@ class Handler(BaseHTTPRequestHandler):
                                             "revision": REVISION,
                                             "update": update_status(CHECKOUT_ROOT)})
                 return self._json(405, {"error": "method_not_allowed"})
+            if path == "/v1/status":
+                if method != "GET":
+                    return self._json(405, {"error": "method_not_allowed"})
+                return self._status()
             if team_path:
                 return self._team_route(method, path, principal, owner, query)
             if path in ("/v1/delegation/policy", "/v1/delegation/usage", "/v1/delegation/history", "/v1/delegation/proposals"):
@@ -3347,8 +3423,32 @@ class Handler(BaseHTTPRequestHandler):
                     # Re-read the query with blank values kept, so "?tag=" names a tag no
                     # agent can carry instead of silently dropping the filter.
                     tags = parse_qs(parsed.query, keep_blank_values=True).get("tag")
-                    return self._json(200, {"agents": _agent_listing(tags),
-                                            "revision": REVISION})
+                    listing = _agent_listing(tags)
+                    if worker is not None:
+                        with LOCK:
+                            parent = TASKS.get(worker)
+                            live = _worker_live(worker)
+                            context = (parent["_scope_workspace"], parent["_scope_session"]) if live else None
+                        if not live:
+                            return self._json(401, {"error": "unauthorized"})
+                        try:
+                            policy = prefs.resolved(workspace=context[0], session_id=context[1], task_id=worker)
+                        except (ValueError, OSError) as exc:
+                            return self._json(400, {"error": "invalid_policy", "message": str(exc)})
+                        with LOCK:
+                            live = _worker_live(worker)
+                            parent = TASKS.get(worker)
+                            if live:
+                                if parent.get("_policy"):
+                                    policy = dict(policy or parent["_policy"])
+                                    for key in ("concurrency", "maxTasks", "maxDepth", "timeoutMs"):
+                                        policy[key] = min(policy[key], parent["_policy"][key])
+                                listing = [entry for entry in listing
+                                           if entry["id"] in AGENTS
+                                           and _delegation_error(parent, AGENTS[entry["id"]], policy) is None]
+                        if not live:
+                            return self._json(401, {"error": "unauthorized"})
+                    return self._json(200, {"agents": listing, "revision": REVISION})
                 return self._json(405, {"error": "method_not_allowed"})
             if path == "/v1/doorway-tasks":
                 if method == "POST":
@@ -3474,11 +3574,28 @@ class Handler(BaseHTTPRequestHandler):
                 if method == "GET":
                     return self._get_task(task_id, query)
                 if method == "DELETE":
-                    return self._cancel(TASKS.get(task_id))
+                    return self._cancel(TASKS.get(task_id), worker)
                 return self._json(405, {"error": "method_not_allowed"})
             return self._json(404, {"error": "not_found"})
         except Exception as exc:  # noqa: BLE001 - never leak a stack trace to the client
             self._json(500, {"error": "request_failed", "message": str(exc)})
+
+    def _status(self):
+        # Snapshot only: opening the team store here can trigger recovery and start work.
+        with LOCK:
+            snapshot = {"agents": len(AGENTS), "tasks": len(TASKS),
+                        "workflows": WORKFLOW_ENGINE.count(), "active": ACTIVE,
+                        "queued": sum(task["status"] == "queued" for task in QUEUE)}
+            team_store = TEAM_STORE
+        snapshot["sessions"] = NAMED_SESSIONS.count()
+        if team_store is None:
+            snapshot["teams"] = None if (Path(STATE_DIR) / "teams.sqlite3").exists() else 0
+        else:
+            try:
+                snapshot["teams"] = team_store.count_runs()
+            except (sqlite3.Error, OSError):
+                snapshot["teams"] = None
+        return self._json(200, snapshot)
 
     def _authorized(self):
         if not TOKEN:
@@ -3487,6 +3604,16 @@ class Handler(BaseHTTPRequestHandler):
         scheme, _, supplied = header.partition(" ")
         return scheme.lower() == "bearer" and hmac.compare_digest(
             supplied.strip().encode("utf-8"), TOKEN.encode("utf-8"))
+
+    def _worker_principal(self):
+        header = self.headers.get("authorization") or ""
+        scheme, _, supplied = header.partition(" ")
+        if scheme.lower() != "bearer" or not supplied.strip():
+            return None
+        key = hashlib.sha256(supplied.strip().encode("utf-8")).hexdigest()
+        with LOCK:
+            task_id = WORKER_CREDENTIALS.get(key)
+            return task_id if task_id and _worker_live(task_id) else None
 
     def _team_principal(self):
         header = self.headers.get("authorization") or ""
@@ -3804,7 +3931,7 @@ class Handler(BaseHTTPRequestHandler):
         error, payload = self._read_json_body()
         if error:
             return self._json(error, payload)
-        status, body = _create_task(payload, _doorway=doorway)
+        status, body = _create_task(payload, _doorway=doorway, _worker_id=self._worker_id)
         wait_ms = payload.get("waitMs")
         if status == 202 and wait_ms:
             # _create_task validated the wait before it created the task, so a submission that
@@ -3907,7 +4034,7 @@ class Handler(BaseHTTPRequestHandler):
             if limit <= 0:
                 return self._json(400, {"error": "invalid_limit"})
         limit = min(limit, MAX_TASKS)
-        return self._json(200, {"tasks": _list_tasks(session_id, status, limit)})
+        return self._json(200, {"tasks": _list_tasks(session_id, status, limit, self._worker_id)})
 
     def _submit_workflow(self):
         error, spec = self._read_json_body()
@@ -4054,11 +4181,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "configuration_error", "message": str(exc)})
         return self._json(200, {"ok": True, "agents": len(AGENTS), "registry": str(path)})
 
-    def _cancel(self, task):
-        if task is None:
+    def _cancel(self, task, worker=None):
+        with LOCK:
+            live = worker is None or _worker_live(worker)
+            allowed = task is not None and (worker is None or task.get("parentTaskId") == worker)
+            if live and allowed:
+                cancel_task(task)
+                result = visible(task)
+        if not live:
+            return self._json(401, {"error": "unauthorized"})
+        if not allowed:
             return self._json(404, {"error": "unknown_task"})
-        cancel_task(task)
-        self._json(200, visible(task))
+        self._json(200, result)
         _drain()
 
 

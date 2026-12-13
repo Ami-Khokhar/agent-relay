@@ -565,3 +565,13 @@ change remote services or transports.
 **Consequence:** Compatible local clients can discover and approve the skill
 without additional configuration. Older clients retain the established MCP
 tools, and users can continue using `--install-skill`.
+
+## Bind ordinary worker MCP access to its live parent task
+
+Ordinary local command and stdio workers need to delegate and inspect their own child work without receiving the owner's all-access bearer token. Inject a separate opaque worker bearer and the local Relay URL into each running worker. Bind that credential to the worker's task, require that parent to remain live, derive the parent for submissions, and revoke the credential when the task finishes or is cancelled. The worker API permits agent discovery, delegation, direct-child task reads and cancellation, and policy and usage reads for the current task scope. It denies unrelated owner APIs and never falls back to the owner credential or autostarts the service when worker authorization is absent. Existing delegate allowlists, cycle checks, depth, concurrency, and descendant-task budgets remain in force.
+
+This protects Relay routes from calls made with the worker credential, but it is not OS isolation. Local workers share the relay owner's OS user and may read the owner token file and other files available to that identity. HTTP adapters receive no local worker credential because the configured endpoint is outside the local process boundary. Consequence: workers must remain trusted or run under separate OS identities or a container when local file access must be isolated.
+
+## Expose one read-only Relay status snapshot
+
+Operators need a quick view of Relay and adjacent components without starting services or reading task contents. `GET /v1/status` returns sanitized counts for agents, tasks, sessions, teams, workflows, active and queued work, with `null` for unavailable or dormant components. The CLI and owner MCP tool add delegation policy and optional artifact service state with next-step guidance. The worker or participant CLI context checks only unauthenticated health. Consequence: status is a safe entry point for understanding current work and attention items, while any action remains an explicit follow-up command or tool call.
