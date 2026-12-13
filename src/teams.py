@@ -586,10 +586,6 @@ class TeamStore:
                 if (attempt["task_id"] is not None
                         or attempt["status"] not in ("preparing", "failed")):
                     return False
-                pattern = '%"attemptId": "' + attempt["id"] + '"%'
-                db.execute("DELETE FROM events WHERE run_id=? AND kind='attempt' AND body LIKE ?",
-                           (run_id, pattern))
-                db.execute("DELETE FROM attempts WHERE id=?", (attempt["id"],))
             provenance = db.execute("SELECT 1 FROM dispatch_provenance WHERE run_id=?"
                                     " AND assignment_id=? AND assignment_revision=?",
                                     (run_id, assignment_id, revision)).fetchone()
@@ -604,8 +600,13 @@ class TeamStore:
                 body = json.loads(row["body"])
             except (TypeError, ValueError):
                 return False
-            if body.get("revision") != revision:
+            if not isinstance(body, dict) or body.get("revision") != revision:
                 return False
+            if attempts:
+                pattern = '%"attemptId": "' + attempt["id"] + '"%'
+                db.execute("DELETE FROM events WHERE run_id=? AND kind='attempt' AND body LIKE ?",
+                           (run_id, pattern))
+                db.execute("DELETE FROM attempts WHERE id=?", (attempt["id"],))
             db.execute("DELETE FROM events WHERE id=?", (row["id"],))
             db.execute("UPDATE assignments SET revision=?, updated=? WHERE id=?",
                        (revision - 1, _now(), assignment_id))
