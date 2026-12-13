@@ -395,18 +395,11 @@ class Handler(_ResponseMixin, BaseHTTPRequestHandler):
         include_all = str(query.get("all", "")).lower() in ("1", "true")
         deadline = time.time() + min(wait, store.MAX_WAIT)
         while True:
-            artifact = store.load(slug)
-            if artifact is None:
+            try:
+                comments = store.inbox_read(slug, handle=handle, since=since,
+                                            include_all=include_all)
+            except KeyError:
                 return self._error(404, "not_found")
-            comments = artifact["comments"]
-            if isinstance(since, int):
-                comments = [item for item in comments if item.get("seq", 0) > since]
-            if not include_all:
-                comments = [item for item in comments if item.get("status") != "resolved"]
-                if handle:
-                    comments = [item for item in comments
-                                if handle in (item.get("to") or [])]
-            comments = [store.with_delivery(artifact, item) for item in comments]
             if comments or time.time() >= deadline:
                 return self._json(200, {"slug": slug, "handle": handle,
                                         "comments": comments, "count": len(comments)})

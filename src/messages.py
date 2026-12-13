@@ -83,20 +83,23 @@ class MessageStore:
             db.close()
 
     def append(self, context_kind, context_id, sender, kind, body, *,
-               thread_id=None, recipients=None, data=None, created=None):
+               thread_id=None, recipients=None, data=None, created=None,
+               id=None, seq=None):
         """Store one message and one delivery row per recipient.
 
         A message with no ``thread_id`` starts a thread (its thread id is its own
         id). A reply must name a thread that already exists in the same context;
-        otherwise it would be an orphan.
+        otherwise it would be an orphan. ``id`` and ``seq`` are accepted so a
+        migration can preserve the identifiers a feature already handed out.
         """
-        message_id = "m" + secrets.token_hex(10)
+        message_id = id or "m" + secrets.token_hex(10)
         created = _now() if created is None else float(created)
         recipients = list(dict.fromkeys(recipients or []))
         with self._db(write=True) as db:
-            seq = db.execute(
-                "SELECT COALESCE(MAX(seq),0)+1 FROM messages WHERE context_kind=? AND context_id=?",
-                (context_kind, context_id)).fetchone()[0]
+            if seq is None:
+                seq = db.execute(
+                    "SELECT COALESCE(MAX(seq),0)+1 FROM messages WHERE context_kind=? AND context_id=?",
+                    (context_kind, context_id)).fetchone()[0]
             if thread_id is None:
                 thread_id = message_id
             else:
@@ -195,6 +198,105 @@ class MessageStore:
             return [row["recipient"] for row in db.execute(
                 "SELECT recipient FROM deliveries WHERE message_id=? ORDER BY recipient",
                 (message_id,)).fetchall()]
+
+    def message(self, message_id):
+        with self._db() as db:
+            row = db.execute("SELECT * FROM messages WHERE id=?", (message_id,)).fetchone()
+        return self._message(row) if row is not None else None
+
+    def deliveries(self, message_id):
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT recipient,state,claimed_until,claimed_session,acked_at FROM deliveries "
+                "WHERE message_id=? ORDER BY recipient", (message_id,)).fetchall()
+        return [{"recipient": row["recipient"], "state": row["state"],
+                 "claimed_until": row["claimed_until"], "session": row["claimed_session"],
+                 "acked_at": row["acked_at"]} for row in rows]
+
+    def claim_into(self, message_id, recipient, *, session=None, until=None, now=None,
+                   require_no_live_claims=False):
+        """Claim a copy for a recipient that may not have a delivery row yet.
+
+        ``require_no_live_claims`` refuses unless no other copy is under a live
+        lease, which is how a widened read avoids taking work twice.
+        """
+        now = _now() if now is None else now
+        until = now if until is None else until
+        with self._db(write=True) as db:
+            rows = db.execute(
+                "SELECT recipient,state,claimed_until FROM deliveries WHERE message_id=?",
+                (message_id,)).fetchall()
+            mine = next((row for row in rows if row["recipient"] == recipient), None)
+            others_live = any(row["recipient"] != recipient and row["state"] == CLAIMED
+                              and (row["claimed_until"] or 0) > now for row in rows)
+            if require_no_live_claims and others_live:
+                return False
+            if mine is not None:
+                if mine["state"] in (ACKED, RESOLVED):
+                    return False
+                if mine["state"] == CLAIMED and (mine["claimed_until"] or 0) > now:
+                    return False
+                db.execute(
+                    "UPDATE deliveries SET state=?,claimed_until=?,claimed_session=? "
+                    "WHERE message_id=? AND recipient=?",
+                    (CLAIMED, until, session, message_id, recipient))
+                return True
+            db.execute(
+                "INSERT INTO deliveries(message_id,recipient,state,claimed_until,claimed_session)"
+                " VALUES(?,?,?,?,?)", (message_id, recipient, CLAIMED, until, session))
+        return True
+
+    def claim_unaddressed(self, message_id, recipient, *, session=None, until=None, now=None):
+        """Claim a message nobody was addressed on, keeping at most one live claim."""
+        now = _now() if now is None else now
+        until = now if until is None else until
+        with self._db(write=True) as db:
+            rows = db.execute(
+                "SELECT recipient,state,claimed_until FROM deliveries WHERE message_id=?",
+                (message_id,)).fetchall()
+            if any(row["state"] == CLAIMED and (row["claimed_until"] or 0) > now for row in rows):
+                return False
+            if len(rows) == 1:
+                row = rows[0]
+                if row["state"] == RESOLVED:
+                    return False
+                if row["recipient"] == recipient:
+                    db.execute(
+                        "UPDATE deliveries SET state=?,claimed_until=?,claimed_session=?,acked_at=NULL "
+                        "WHERE message_id=? AND recipient=?",
+                        (CLAIMED, until, session, message_id, recipient))
+                else:
+                    db.execute(
+                        "UPDATE deliveries SET recipient=?,state=?,claimed_until=?,"
+                        "claimed_session=?,acked_at=NULL WHERE message_id=? AND recipient=?",
+                        (recipient, CLAIMED, until, session, message_id, row["recipient"]))
+                return True
+            db.execute("DELETE FROM deliveries WHERE message_id=?", (message_id,))
+            db.execute(
+                "INSERT INTO deliveries(message_id,recipient,state,claimed_until,claimed_session)"
+                " VALUES(?,?,?,?,?)", (message_id, recipient, CLAIMED, until, session))
+        return True
+
+    def reopen(self, message_id):
+        """Return every delivery to pending so the message can be claimed again."""
+        with self._db(write=True) as db:
+            db.execute(
+                "UPDATE deliveries SET state=?,claimed_until=NULL,claimed_session=NULL,acked_at=NULL "
+                "WHERE message_id=?", (PENDING, message_id))
+
+    def set_data(self, message_id, data):
+        with self._db(write=True) as db:
+            db.execute("UPDATE messages SET data=? WHERE id=?",
+                       (json.dumps(data) if data is not None else None, message_id))
+
+    def delete_context(self, context_kind, context_id):
+        with self._db(write=True) as db:
+            db.execute(
+                "DELETE FROM deliveries WHERE message_id IN "
+                "(SELECT id FROM messages WHERE context_kind=? AND context_id=?)",
+                (context_kind, context_id))
+            db.execute("DELETE FROM messages WHERE context_kind=? AND context_id=?",
+                       (context_kind, context_id))
 
     def thread(self, context_kind, context_id, thread_id):
         with self._db() as db:
