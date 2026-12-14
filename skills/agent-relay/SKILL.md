@@ -492,6 +492,25 @@ control or bidirectional characters in free text are rejected, but redaction is 
 guarantee. Submission happens only when the user opens the fixed GitHub form, reviews its contents,
 and clicks Submit in their own GitHub session. The tool makes no network request and cannot submit.
 
+## Owner history and usage
+
+For an owner readback of past work, use `agent-relay history tasks` or
+`agent-relay history conversations`; `agent-relay usage` summarizes counts,
+runtime, and reported character totals. Add `--json` for machine-readable
+output. Task history accepts `--task-id`, `--root-task-id`, `--session-id`,
+`--agent-id`, `--workflow-id`, `--team-id`, and `--status`; conversation history
+accepts `--surface`, `--team-id`, `--slug`, `--thread-id`, `--recipient`,
+`--unread-only` for conversations; use `--limit` and `--cursor` to page.
+Equivalent owner MCP tools are `get_task_history`, `get_conversation_history`,
+and `get_usage_summary`; the HTTP routes are `GET /v1/history/tasks`,
+`GET /v1/history/conversations`, and `GET /v1/history/usage` endpoints are
+available. These are federated snapshots of Relay task metadata and native
+team/artifact conversation delivery state. They never replay work. Task history
+does not expose prompts, outputs, or errors. Token totals and missing token
+reports can only be computed when adapters report structured token counts, so
+coverage may be incomplete. Conversation cursors are tied to their filters;
+task cursors are positions in the ordered task records.
+
 ## Task lifecycle
 
 Statuses: `queued` → `running` → one of `completed`, `failed`, `timed_out`, `cancelled`.

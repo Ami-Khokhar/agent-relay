@@ -27,7 +27,7 @@ class QueuedTaskReloadTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="a2a-queued-")
         self.addCleanup(shutil.rmtree, self.dir, True)
-        self.gate = os.path.join(self.dir, "gate")
+        self.gate_number = 0
         self.hits = []
 
         def handler(request):
@@ -42,15 +42,17 @@ class QueuedTaskReloadTests(unittest.TestCase):
 
     def queued_task_after_reload(self, before, after, **body):
         """Queue a task behind a busy relay, replace the registry with ``after``, then let the task dispatch."""
+        self.gate_number += 1
+        gate = os.path.join(self.dir, f"gate-{self.gate_number}")
         relay = Relay([BLOCKER, before], env={"A2A_RELAY_MAX_ACTIVE": "1"})
         self.addCleanup(relay.close)
-        _, first = relay.submit(agentId="blocker", input=self.gate)
+        _, first = relay.submit(agentId="blocker", input=gate)
         status, queued = relay.submit(agentId="probe", **{"input": "review", **body})
         self.assertEqual((status, queued["status"]), (202, "queued"))
         with open(relay.config, "w", encoding="utf-8") as handle:
             json.dump({"agents": [BLOCKER, after]}, handle)
         self.assertEqual(relay.request("POST", "/v1/admin/reload")[0], 200)
-        open(self.gate, "w").close()
+        open(gate, "w").close()
         self.assertEqual(relay.wait_task(first["id"])["status"], "completed")
         return relay.wait_task(queued["id"])
 

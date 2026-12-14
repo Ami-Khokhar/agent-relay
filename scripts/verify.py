@@ -20,6 +20,7 @@ GROUPS = {
                     "delegation_preferences preference_admission preferences_cli preferences_mcp"),
     "teams": ("team*", "team*"),
     "workflows": ("workflows", "workflows"),
+    "history": ("execution_history conversation_history history_cli", "execution_history conversation_history history_api history_clients"),
     "updates": ("release_* safe_update update_*", "release_* safe_update* update*"),
     "artifacts": ("artifact_*", "artifact*"),
     "fast": ("", "doorway_jev doorway_pin doorway_claims native_worker verify"),

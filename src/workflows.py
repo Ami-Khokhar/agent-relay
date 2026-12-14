@@ -447,10 +447,11 @@ class WorkflowEngine:
     def __init__(self, *, lock, condition, create_task, get_task, cancel_task, drain,
                  agents, resolve_cwd, state_dir, max_steps, max_workflows, max_foreach,
                  max_body, drain_refusal=None,
-                 max_command_input, max_timeout_ms, now):
+                 max_command_input, max_timeout_ms, now, create_task_context=None):
         self._lock = lock
         self._condition = condition
         self._create_task = create_task
+        self._create_task_context = create_task_context
         self._get_task = get_task
         self._cancel_task = cancel_task
         self._drain = drain
@@ -992,7 +993,8 @@ class WorkflowEngine:
                 request["options"] = spec["options"]
             if spec["readOnly"]:
                 request["readOnly"] = True
-            status, body = self._create_task(request)
+            status, body = (self._create_task_context(request, workflow["id"], step["id"])
+                            if self._create_task_context else self._create_task(request))
             if status not in (200, 202):
                 self._abort_children(submitted)
                 step["status"] = "failed"

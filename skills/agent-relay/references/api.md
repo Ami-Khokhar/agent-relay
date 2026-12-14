@@ -12,6 +12,31 @@ headers). Error responses close the connection. `GET /healthz` needs no token.
 
 ## HTTP endpoints
 
+### Owner history
+
+Owner-only read APIs federate Relay task records with team and artifact
+conversation delivery state. They are snapshots and never replay or execute
+work. Worker and team participant credentials are not owner credentials and
+cannot use these routes.
+
+`GET /v1/history/tasks` returns `{ "tasks": [...], "nextCursor": ... }`.
+Filters are `taskId`, `rootTaskId`, `sessionId`, `agentId`, `workflowId`,
+`teamId`, and `status`, plus `limit` and `cursor`. Records contain execution metadata, not prompts, outputs,
+or errors. `GET /v1/history/conversations` returns `{ "messages": [...],
+"nextCursor": ... }`; filters include `surface` (`team` or `artifact`),
+`teamId`, `slug`, `threadId`, `recipient`, and `unreadOnly`. Messages include
+native delivery or acknowledgement state. `GET /v1/history/usage` returns
+aggregated task counts, runtime and reported input/output character totals.
+Token totals and missing-report counts are available only to the extent
+adapters report structured `inputTokens` and `outputTokens`.
+
+The CLI equivalents are `agent-relay history tasks [filters]`,
+`agent-relay history conversations [filters]`, and `agent-relay usage`;
+`--json` prints the response and history accepts `--limit` and `--cursor`.
+The owner MCP tools are `get_task_history`, `get_conversation_history`, and
+`get_usage_summary`. Task-history cursors are opaque positions in the overall
+task ordering; conversation cursors are tied to the selected filters.
+
 ### `GET /healthz`
 
 ```json

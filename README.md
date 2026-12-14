@@ -9,6 +9,21 @@ their existing client; worker discussions are available in the board's side pane
 
 ## Start here
 
+### Owner history
+
+The owner can read a federated history of tasks, conversations, and usage with
+`GET /v1/history/tasks`, `/v1/history/conversations`, and `/v1/history/usage`,
+or the matching owner MCP tools. These are read-only views over Relay records
+and native team/artifact delivery state. They do not rerun work. Task history
+contains durable execution metadata only; prompts, outputs, and errors are not
+included. Conversation delivery reflects the native acknowledgement or
+claim/resolution state. Usage includes task counts, runtime, and input/output
+character totals. Token totals and missing-report counts appear when an adapter
+reports structured `inputTokens` and/or `outputTokens`; token coverage can vary.
+See the [history API](skills/agent-relay/references/api.md#owner-history).
+
+
+
 [Development map and checks](docs/development.md) helps contributors and agents
 find the right tests. Run `python3 scripts/verify.py fast` from the repository root.
 
