@@ -587,6 +587,23 @@ TOOLS.extend([
      "annotations": {"readOnlyHint": True, "openWorldHint": False}},
 ])
 
+HISTORY_TASK_FILTERS = ("taskId", "rootTaskId", "sessionId", "agentId", "workflowId", "teamId", "status")
+HISTORY_CONVERSATION_FILTERS = ("teamId", "slug", "threadId", "surface", "recipient", "unreadOnly")
+HISTORY_TOOLS = {
+    "get_task_history": ("tasks", HISTORY_TASK_FILTERS + ("limit", "cursor")),
+    "get_conversation_history": ("conversations", HISTORY_CONVERSATION_FILTERS + ("limit", "cursor")),
+    "get_usage_summary": ("usage", HISTORY_TASK_FILTERS),
+}
+for _name, (_endpoint, _filters) in HISTORY_TOOLS.items():
+    _properties = {key: {"type": "string", "minLength": 1} for key in _filters}
+    if "limit" in _properties:
+        _properties["limit"] = {"type": "integer", "minimum": 1}
+    if "unreadOnly" in _properties:
+        _properties["unreadOnly"] = {"type": "boolean"}
+    TOOLS.append({"name": _name, "description": "Read owner-only " + _endpoint + " history from the relay.",
+                  "inputSchema": {"type": "object", "additionalProperties": False, "properties": _properties},
+                  "annotations": {"readOnlyHint": True, "openWorldHint": False}})
+
 # Team operations are additive to the legacy task and workflow tools. There is
 # intentionally no tool for minting participant credentials: tokens are secrets,
 # and the owner provisions them out of band for the worker process.
@@ -1139,10 +1156,28 @@ def create_http_handler(base_url=None, timeout=None, artifacts_url=None, *, serv
         name = (rpc.get("params") or {}).get("name")
         if not isinstance(name, str):
             raise RpcError(-32602, "Tool name must be a string")
-        if (_worker_context() and name not in WORKER_TOOLS) or ("AGENT_RELAY_TEAM_TOKEN" in os.environ and name == "get_relay_status"):
+        if (_worker_context() and name not in WORKER_TOOLS) or ("AGENT_RELAY_TEAM_TOKEN" in os.environ and (name == "get_relay_status" or name in HISTORY_TOOLS)):
             raise RpcError(-32602, f"Unknown tool: {name or ''}")
         try:
-            if name == "get_relay_status":
+            if name in HISTORY_TOOLS:
+                endpoint, keys = HISTORY_TOOLS[name]
+                args = _arguments_for(rpc, keys)
+                for key, value in args.items():
+                    if key == "limit":
+                        if not _is_positive_int(value):
+                            _invalid("limit must be a positive integer")
+                    elif key == "unreadOnly":
+                        if not isinstance(value, bool):
+                            _invalid("unreadOnly must be true or false")
+                    else:
+                        _non_empty(args, key)
+                query = {key: str(value).lower() if isinstance(value, bool) else value
+                         for key, value in args.items()}
+                path = "/v1/history/" + endpoint
+                if query:
+                    path += "?" + urlencode(query)
+                value = _relay_request(base_url, path, timeout=timeout)
+            elif name == "get_relay_status":
                 _arguments_for(rpc, [])
                 import relay_status
                 value = relay_status.snapshot(base_url)

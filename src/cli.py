@@ -68,8 +68,15 @@ def main(argv):
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(__doc__.strip().splitlines()[0])
         print("usage: agent-relay <command>\ncommands: " +
-              ", ".join(sorted((*commands, "doorway-pin <agent-id> <absolute-cwd>", "sessions", "preferences", "status"))))
+              ", ".join(sorted((*commands, "doorway-pin <agent-id> <absolute-cwd>", "sessions", "preferences", "status", "history", "usage"))))
         return 0
+    if argv[0] in ("history", "usage"):
+        import history_cli
+        try:
+            return history_cli.main(argv[0], argv[1:], _relay_url())
+        except (ValueError, mcp_server.RelayError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
     if argv[0] == "status":
         import relay_status
         return relay_status.main(argv[1:], _relay_url())

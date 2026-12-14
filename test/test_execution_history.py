@@ -1,0 +1,85 @@
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from execution_history import ExecutionHistory
+
+
+class ExecutionHistoryTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = os.path.join(self.temp.name, "history.sqlite")
+        self.history = ExecutionHistory(self.path)
+        self.addCleanup(self.history.close)
+
+    def task(self, ident="one", **changes):
+        return {"id": ident, "agentId": "agent", "sessionId": "session", "depth": 0,
+                "status": "queued", "createdAt": "2026-01-01T00:00:00Z",
+                "input": "secret prompt", **changes}
+
+    def test_transitions_replay_metrics_and_private_metadata(self):
+        task = self.task(workflowId="flow", teamId="team", password="secret credential")
+        self.history.record(task)
+        self.history.record({**task, "status": "running", "startedAt": "2026-01-01T00:00:01Z"})
+        finished = {**task, "status": "completed", "startedAt": "2026-01-01T00:00:01Z",
+                    "finishedAt": "2026-01-01T00:00:03Z", "output": "private output",
+                    "error": "private error", "_usage": {"inputTokens": 9, "outputTokens": 4}}
+        self.history.record(finished)
+        self.history.record(task)
+        self.history.record(finished)
+        result = self.history.tasks({})["tasks"]
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["status"], "completed")
+        self.assertEqual(result[0]["rootTaskId"], "one")
+        self.assertEqual(result[0]["runtimeMs"], 2000)
+        self.assertNotIn("secret", repr(result))
+        self.assertNotIn("private", repr(result))
+        totals = self.history.usage({})["totals"]
+        self.assertEqual((totals["taskCount"], totals["inputTokens"], totals["outputTokens"]), (1, 9, 4))
+        self.assertEqual(totals["inputTokensMissing"], 0)
+        self.assertEqual(self.history.usage({})["byWorkflow"][0]["workflowId"], "flow")
+        self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
+        with open(self.path, "rb") as handle:
+            data = handle.read()
+        for secret in (b"secret prompt", b"secret credential", b"private output", b"private error"):
+            self.assertNotIn(secret, data)
+
+    def test_recover_once_and_reopen(self):
+        self.history.record(self.task())
+        self.history.record(self.task("two", status="running", startedAt="2026-01-01T00:00:01Z"))
+        self.history.recover()
+        original = self.history.tasks({})["tasks"]
+        self.history.recover()
+        self.history.record(self.task())
+        other = ExecutionHistory(self.path)
+        try:
+            self.assertEqual(other.tasks({})["tasks"], original)
+            self.assertTrue(all(row["status"] == "interrupted" for row in original))
+            self.assertTrue(all(row["runtimeMs"] is None for row in original))
+            self.assertEqual(other.usage({})["totals"]["inputTokensMissing"], 2)
+        finally:
+            other.close()
+
+    def test_large_token_counts_are_bounded(self):
+        self.history.record(self.task(status="completed", _usage={"inputTokens": 2**100}))
+        self.assertEqual(self.history.tasks({})["tasks"][0]["inputTokens"], 2**63 - 1)
+
+    def test_filters_and_stable_pagination(self):
+        for ident in ("a", "b", "c"):
+            self.history.record(self.task(ident, agentId="other" if ident == "a" else "agent"))
+        first = self.history.tasks({"agentId": "agent", "limit": "1"})
+        second = self.history.tasks({"agentId": "agent", "limit": "1", "cursor": first["nextCursor"]})
+        self.assertEqual([first["tasks"][0]["id"], second["tasks"][0]["id"]], ["c", "b"])
+        self.assertIsNone(second["nextCursor"])
+        self.assertEqual(self.history.usage({"agentId": "other"})["totals"]["taskCount"], 1)
+        for invalid in ({"limit": "0"}, {"limit": "501"}, {"cursor": "bad"}, {"status": "bogus"}, {"unknown": "x"}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.history.tasks(invalid)
+
+
+if __name__ == "__main__":
+    unittest.main()

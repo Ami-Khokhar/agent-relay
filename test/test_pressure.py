@@ -124,7 +124,6 @@ class PressureTests(unittest.TestCase):
             "AGENT_RELAY_SYSCTL": os.path.join(self.stubs, "sysctl"),
             "AGENT_RELAY_PMSET": os.path.join(self.stubs, "pmset"),
             "AGENT_RELAY_PRESSURE_GUARD": "1",
-            "AGENT_RELAY_STATE_DIR": self.state,
             "AGENT_RELAY_PRESSURE_INTERVAL_MS": "100",
             **(env or {}),
         })
