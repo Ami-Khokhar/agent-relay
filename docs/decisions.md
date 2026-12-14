@@ -1,5 +1,19 @@
 # Decisions
 
+## Owner history federates read views without replaying work
+
+Owners need one read-only view across Relay executions and native team/artifact
+conversation delivery. Expose paginated task and conversation history plus an
+aggregated usage view through owner HTTP, MCP, and CLI interfaces. Task history
+contains execution metadata only, without prompts, outputs, or errors;
+conversation delivery reports the backing team's acknowledgement or artifact
+claim/resolution state. These views never rerun tasks or mutate delivery.
+Usage includes task counts, runtime, and input/output character totals; token
+totals and missing-report counts depend on adapters reporting structured token
+counts and therefore may be incomplete. Consequence: operators can inspect
+retained work and delivery state in one place while the source services remain
+authoritative and replay requires an explicit new action.
+
 ## Automatic resume is opt-in and the state folder has one writer
 
 A run limit `auto_resume` (default false) lets the reconciler resume an interrupted editing attempt when its latest attempt is at the current revision and a checkpoint exists. A blocked resume is recorded once as `resume_blocked` with the code, so the loop does not retry every two seconds. The relay holds an exclusive `teams.lock` in its state folder and refuses a second relay with `state_dir_locked`; the OS releases the lock when the process exits. Consequence: automatic recovery is a visible run choice, a bad checkpoint leaves a visible reason instead of a retry loop, and two relays can no longer recover the same state.

@@ -134,6 +134,11 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(finished["draft"]["output"], "alpha")
         self.assertEqual(finished["polish"]["output"], "polish(alpha)")
         self.assertEqual(finished["polish"]["attempts"], 1)
+        code, history = relay.request("GET", "/v1/history/tasks?workflowId=" + workflow["id"])
+        self.assertEqual(code, 200)
+        self.assertEqual({row["stepId"] for row in history["tasks"]}, {"draft", "polish"})
+        self.assertEqual(relay.request("GET", "/v1/history/usage?workflowId=" + workflow["id"])[1]
+                         ["byWorkflow"][0]["taskCount"], 2)
 
     def test_a_bare_step_id_renders_the_same_output(self):
         relay = self.start(echo())
@@ -355,6 +360,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(step["status"], "failed")
                 self.assertIn("SyntaxError", step["error"])
                 self.assertFalse(step["error"].startswith("agent_quota:"), step["error"])
+                self.stop(relay)
 
     def test_source_line_429_does_not_label_a_failure_as_quota(self):
         for diagnostic in ("src/app.py:429:1: E501 line too long",
@@ -367,6 +373,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(step["status"], "failed")
                 self.assertIn("429", step["error"])
                 self.assertFalse(step["error"].startswith("agent_quota:"), step["error"])
+                self.stop(relay)
 
     def test_stdout_only_limit_text_does_not_classify_the_task_error(self):
         script = "import sys; print('429 too many requests'); sys.exit(1)"
@@ -413,6 +420,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertTrue(step["error"].startswith("agent_quota:"), step["error"])
                 self.assertIn(diagnostic, step["errorDetail"])
                 self.assertIn("agent_quota:", workflow["error"])
+                self.stop(relay)
 
     def test_run_cause_prefers_a_failed_step_over_an_earlier_skipped_dependent(self):
         relay = self.start({"id": "broken", "command": PYTHON,

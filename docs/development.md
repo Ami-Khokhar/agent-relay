@@ -30,6 +30,7 @@ a test file directly for shared helpers and cross-cutting changes.
 | doorway | src/funnel_doorway.py, doorway_edge.py, doorway_jev.py, native_worker.py | test_screened_intake, test_doorway_edge, test_native_worker |
 | teams | src/teams.py, team_execution.py, team_worktrees.py | test_teams, test_team_execution_api |
 | workflows | src/workflows.py | test_workflows |
+| history | src/execution_history.py, conversation_history.py, history_cli.py | test_execution_history, test_conversation_history, history_api, history_clients |
 | updates | src/safe_update.py, update_staging.py, release_identity.py | test_update_staging, test_update_transaction |
 | artifacts | src/artifact_server.py, artifact_store.py | test_artifacts, test_artifact_core |
 

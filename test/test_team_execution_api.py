@@ -99,7 +99,36 @@ class TeamExecutionAPI(unittest.TestCase):
         self.assertEqual(status, 200, assigned)
         return run_id, assigned["team"]["assignments"][0]["id"]
 
+    def test_history_failure_rejects_admission_without_queuing(self):
+        import sqlite3
+        server.AGENTS = {"worker": {"id": "worker", "type": "command", "command": sys.executable,
+                                     "args": ["-c", "print('ok')"], "timeoutMs": 10000}}
+        with mock.patch.object(server, "_record_history", side_effect=sqlite3.OperationalError("secret")):
+            status, body = server._create_task({"agentId": "worker", "input": "x", "requestId": "once"})
+        self.assertEqual((status, body["error"]), (503, "history_unavailable"))
+        self.assertFalse(server.TASKS)
+        self.assertFalse(server.QUEUE)
+        self.assertFalse(server.REQUEST_IDS)
+
+    def test_history_failure_does_not_block_queue_or_completion(self):
+        import sqlite3
+        task = {"id": "queued", "agentId": "missing", "status": "queued"}
+        server.TASKS[task["id"]] = task
+        server.QUEUE.append(task)
+        with mock.patch.object(server, "_record_history", side_effect=sqlite3.OperationalError("secret")):
+            server._drain()
+            running = {"id": "running", "status": "running"}
+            server._finish(running, "completed")
+        self.assertEqual(task["status"], "failed")
+        self.assertFalse(server.QUEUE)
+        self.assertEqual(running["status"], "completed")
+
     def test_dispatch_runs_child_with_scoped_token_and_durable_result(self):
+        import execution_history
+        previous_history = server.EXECUTION_HISTORY
+        server.EXECUTION_HISTORY = execution_history.ExecutionHistory(os.path.join(self.tmp.name, "executions.sqlite3"))
+        self.addCleanup(setattr, server, "EXECUTION_HISTORY", previous_history)
+        self.addCleanup(server.EXECUTION_HISTORY.close)
         script = textwrap.dedent("""\
             import json, os, urllib.request, urllib.error
             base = %r
@@ -152,6 +181,12 @@ class TeamExecutionAPI(unittest.TestCase):
         task = server._wait_for_terminal(task_id, 5000)
         self.assertEqual(task["status"], "completed", task)
         self.assertEqual(task["output"], "403:401")
+        code, history = self.call("GET", f"/v1/history/tasks?teamId={run_id}")
+        self.assertEqual(code, 200)
+        row = next(row for row in history["tasks"] if row["id"] == task_id)
+        self.assertEqual((row["teamId"], row["assignmentId"], row["participantId"]),
+                         (run_id, assignment_id, "worker"))
+        self.assertEqual(self.call("GET", "/v1/history/usage")[1]["byTeam"][0]["taskCount"], 1)
         self.call("GET", f"/v1/teams/{run_id}")
         attempts = server.TEAM_STORE.list_attempts(run_id)
         self.assertEqual(attempts[0]["status"], "completed")

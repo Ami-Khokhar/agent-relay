@@ -99,10 +99,24 @@ class Relay:
         # Each relay gets its own preference store so tests cannot read or mutate the
         # developer's preferences. A per-relay env override below still takes precedence.
         child_env["AGENT_RELAY_PREFERENCES_FILE"] = os.path.join(self.dir, "preferences.json")
+        # Keep each child relay's durable stores private unless the test explicitly
+        # supplies a path. The legacy state alias must be isolated too: older
+        # relay code may consult it when the canonical variable is absent.
+        overrides = env or {}
+        state_dir = os.path.join(self.dir, "state")
+        # An explicit legacy override is meaningful when no canonical override
+        # is supplied. Ignore both inherited developer values in all cases.
+        if "AGENT_RELAY_STATE_DIR" in overrides:
+            state_dir = overrides["AGENT_RELAY_STATE_DIR"]
+        elif "A2A_RELAY_STATE_DIR" in overrides:
+            state_dir = overrides["A2A_RELAY_STATE_DIR"]
+        child_env["AGENT_RELAY_STATE_DIR"] = state_dir
+        child_env["A2A_RELAY_STATE_DIR"] = state_dir
+        child_env["AGENT_ARTIFACTS_DIR"] = os.path.join(self.dir, "artifacts")
         # A caller must opt into a test reader; never run the developer's configured probe.
         child_env.pop("AGENT_RELAY_TEMP_READER", None)
         child_env.pop("AGENT_RELAY_TEMP_WARN_C", None)
-        for name, value in (env or {}).items():
+        for name, value in overrides.items():
             # A None value means unset, so a test can prove what the relay does without it.
             if value is None:
                 child_env.pop(name, None)
