@@ -34,6 +34,8 @@ from urllib import request as urlrequest
 from urllib.parse import parse_qs, urlsplit
 
 import pressure
+import execution_history
+import conversation_history
 import delegation_preferences as prefs
 from named_sessions import NamedSessions
 import native_worker
@@ -189,6 +191,28 @@ MAX_FOREACH = _positive_int(32, "AGENT_RELAY_MAX_FOREACH", "A2A_RELAY_MAX_FOREAC
 STATE_DIR = Path(_env("AGENT_RELAY_STATE_DIR", "A2A_RELAY_STATE_DIR")
                  or Path.home() / ".local" / "state" / "agent-relay")
 NAMED_SESSIONS = NamedSessions(STATE_DIR / "named-sessions.json")
+EXECUTION_HISTORY = None
+
+def _record_history(task):
+    if EXECUTION_HISTORY is not None:
+        EXECUTION_HISTORY.record(task)
+
+def _record_history_transition(task):
+    try:
+        _record_history(task)
+    except sqlite3.Error:
+        _log("error: could not record execution history transition", err=True)
+
+
+def _adapter_usage(value):
+    if "usage" not in value:
+        return None
+    usage = value["usage"]
+    if (not isinstance(usage, dict) or set(usage) - {"inputTokens", "outputTokens"}
+            or any(type(v) is not int or v < 0 for v in usage.values())):
+        raise ValueError("Adapter response usage must contain non-negative integer token counts")
+    return dict(usage)
+
 # Device pressure: stop active runs when the host reaches critical, checking this often. The
 # guard decides nothing on an idle relay, so an unused relay never shells out to probe.
 PRESSURE_GUARD = pressure.guard_enabled()
@@ -1416,7 +1440,12 @@ def _run_stdio(agent, task):
     if response["status"] == "failed" and not response.get("error"):
         _finish(task, "failed", error="Adapter reported failure without an error")
         return
-    _finish(task, response["status"], output=response.get("output", ""), error=response.get("error"))
+    try:
+        usage = _adapter_usage(response)
+    except ValueError as exc:
+        _finish(task, "failed", error=str(exc))
+        return
+    _finish(task, response["status"], output=response.get("output", ""), error=response.get("error"), _usage=usage)
 
 
 class _NoRedirect(urlrequest.HTTPRedirectHandler):
@@ -1621,11 +1650,16 @@ def _run_http(agent, task):
     if value["status"] == "failed" and not value.get("error"):
         _finish(task, "failed", error="Adapter reported failure without an error")
         return
+    try:
+        usage = _adapter_usage(value)
+    except ValueError as exc:
+        _finish(task, "failed", error=str(exc))
+        return
     if not ok:
         _finish(task, "failed", error=value.get("error") or f"HTTP agent returned {code}",
-                output=value.get("output", ""))
+                output=value.get("output", ""), _usage=usage)
         return
-    _finish(task, value["status"], output=value.get("output", ""), error=value.get("error"))
+    _finish(task, value["status"], output=value.get("output", ""), error=value.get("error"), _usage=usage)
 
 
 def _worker(agent, task):
@@ -1676,6 +1710,7 @@ def _finish(task, status, **fields):
         task["_finished"] = time.monotonic()
         task.update({key: value for key, value in fields.items() if value is not None})
         _remove_team_mcp_config(task)
+        _record_history_transition(task)
         TASK_CONDITION.notify_all()
 
 
@@ -1720,6 +1755,7 @@ def _drain():
                 task["finishedAt"] = now_iso()
                 task["_finished"] = time.monotonic()
                 task["error"] = "unknown_agent"
+                _record_history_transition(task)
                 TASK_CONDITION.notify_all()
                 continue
             if task.get("_doorway_pin"):
@@ -1758,6 +1794,7 @@ def _drain():
                 task["_worker_token"] = token
                 WORKER_CREDENTIALS[hashlib.sha256(token.encode()).hexdigest()] = task["id"]
             task["startedAt"] = now_iso()
+            _record_history_transition(task)
             # One deadline covers process startup, request delivery, execution, and reading an HTTP
             # adapter's response; a spawned adapter's output is collected under a short post-exit
             # grace. Stamped here, under LOCK, and before the thread exists: a worker that added it
@@ -2523,6 +2560,11 @@ def _internal_create_task(request):
     return _create_task(request, _internal=True)
 
 
+def _workflow_create_task(request, workflow_id, step_id):
+    return _create_task(request, _internal=True, _history_context={
+        "workflowId": workflow_id, "stepId": step_id})
+
+
 def _default_communication(agent_type):
     return "none" if agent_type == "http" else "poll"
 
@@ -2627,7 +2669,10 @@ def _team_create_child(request):
                         _team_workspace=TEAM_DISPATCH_CONTEXT.workspace,
                         _team_participant=TEAM_DISPATCH_CONTEXT.participant_id,
                         _team_role=role, _team_precomposed=precomposed,
-                        _team_communication=TEAM_DISPATCH_CONTEXT.communication)
+                        _team_communication=TEAM_DISPATCH_CONTEXT.communication,
+                        _history_context={"teamId": TEAM_DISPATCH_CONTEXT.run_id,
+                                          "assignmentId": TEAM_DISPATCH_CONTEXT.assignment_id,
+                                          "participantId": TEAM_DISPATCH_CONTEXT.participant_id})
 
 
 def _team_read_only_communication_refusal(agent, communication):
@@ -2714,6 +2759,8 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
         token = secrets.token_urlsafe(32)
         _remember_team_token(token, run_id, participant["id"],
                              scope="read_only" if read_only else "participant")
+    TEAM_DISPATCH_CONTEXT.run_id = run_id
+    TEAM_DISPATCH_CONTEXT.assignment_id = assignment_id
     TEAM_DISPATCH_CONTEXT.token = token
     TEAM_DISPATCH_CONTEXT.cwd = cwd
     TEAM_DISPATCH_CONTEXT.workspace = source if cwd else None
@@ -2727,6 +2774,7 @@ def _team_dispatch_callback(store, run_id, assignment_id, request_id, provenance
             _forget_team_token(token)
         raise
     finally:
+        TEAM_DISPATCH_CONTEXT.run_id = TEAM_DISPATCH_CONTEXT.assignment_id = None
         TEAM_DISPATCH_CONTEXT.token = TEAM_DISPATCH_CONTEXT.cwd = None
         TEAM_DISPATCH_CONTEXT.workspace = None
         TEAM_DISPATCH_CONTEXT.participant_id = None
@@ -2930,7 +2978,7 @@ def _team_view(store, run_id, principal, owner):
 
 def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _team_workspace=None, _team_participant=None,
                  _team_role=_ROLE_UNSET, _team_precomposed=False, _team_communication=None,
-                 _doorway=False, _worker_id=None):
+                 _doorway=False, _worker_id=None, _history_context=None):
     """Validate one task request and enqueue it. Returns ``(status, body)``.
 
     Called by ``POST /v1/tasks``, so every task request is validated in one place.
@@ -3137,6 +3185,12 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
             "createdAt": now_iso(),
             "timeoutMs": task_timeout,
         }
+        if parent is not None:
+            for key in ("workflowId", "stepId", "teamId", "assignmentId", "participantId"):
+                if key in parent:
+                    task[key] = parent[key]
+        if _history_context:
+            task.update(_history_context)
         task["_scope_workspace"] = workspace_scope
         task["_scope_session"] = session_scope or task["sessionId"]
         task["_policy"] = policy
@@ -3151,7 +3205,6 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
         else:
             task.update(parentTaskId=parent["id"], rootTaskId=parent["_root"]["id"], depth=parent["depth"] + 1,
                         _lineage=parent["_lineage"] + [agent["id"]], _root=parent["_root"])
-            parent["_root"]["_delegated"] += 1
         if task_cwd:
             task["cwd"] = task_cwd
         if options:
@@ -3180,6 +3233,14 @@ def _create_task(request, _internal=False, _team_token=None, _team_cwd=None, _te
             task["_requested_session_id"] = session_id
             task["_requested_timeout_ms"] = timeout_ms
             task["_requested_cwd"] = request.get("cwd")
+        try:
+            _record_history(task)
+        except sqlite3.Error:
+            _log("error: could not record execution history admission", err=True)
+            return 503, {"error": "history_unavailable"}
+        if parent is not None:
+            parent["_root"]["_delegated"] += 1
+        if request_key:
             REQUEST_IDS[request_key] = task
         TASKS[task["id"]] = task
         QUEUE.append(task)
@@ -3208,6 +3269,7 @@ def cancel_task(task):
             task["status"] = "cancelled"
             task["finishedAt"] = now_iso()
             task["_finished"] = time.monotonic()
+            _record_history_transition(task)
             TASK_CONDITION.notify_all()
     return task
 
@@ -3222,6 +3284,7 @@ WORKFLOW_ENGINE = WorkflowEngine(
     lock=LOCK,
     condition=TASK_CONDITION,
     create_task=_internal_create_task,
+    create_task_context=_workflow_create_task,
     drain_refusal=_admission_refusal,
     get_task=lookup_task,
     cancel_task=cancel_task,
@@ -3418,6 +3481,28 @@ class Handler(BaseHTTPRequestHandler):
                 return self._team_route(method, path, principal, owner, query)
             if path in ("/v1/delegation/policy", "/v1/delegation/usage", "/v1/delegation/history", "/v1/delegation/proposals"):
                 return self._delegation_route(method, path, parsed)
+            if path in ("/v1/history/tasks", "/v1/history/usage", "/v1/history/conversations"):
+                if method != "GET":
+                    return self._json(405, {"error": "method_not_allowed"})
+                try:
+                    params = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
+                except ValueError:
+                    return self._json(400, {"error": "invalid_request"})
+                if any(len(values) != 1 for values in params.values()):
+                    return self._json(400, {"error": "invalid_request"})
+                filters = {key: values[0] for key, values in params.items()}
+                try:
+                    if path.endswith("/conversations"):
+                        result = conversation_history.list_conversations(STATE_DIR, filters)
+                    elif EXECUTION_HISTORY is None:
+                        return self._json(503, {"error": "history_unavailable"})
+                    elif path.endswith("/tasks"):
+                        result = EXECUTION_HISTORY.tasks(filters)
+                    else:
+                        result = EXECUTION_HISTORY.usage(filters)
+                except ValueError as exc:
+                    return self._json(400, {"error": "invalid_request", "message": str(exc)})
+                return self._json(200, result)
             if path == "/v1/agents":
                 if method == "GET":
                     # Re-read the query with blank values kept, so "?tag=" names a tag no
@@ -4222,8 +4307,30 @@ def _reload_signal(_signum, _frame):
     _log(f"Reloaded registry from {path} ({len(AGENTS)} agents)")
 
 
+def _lock_history():
+    """Hold an exclusive process lock for the ledger throughout the server lifetime."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    handle = open(STATE_DIR / "executions.lock", "a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(0)
+            if not handle.read(1):
+                handle.write(b"0")
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        raise
+    return handle
+
+
 def main():
-    global AGENTS, REGISTRY_ROLES, REGISTRY_PATH, REVISION, TOKEN
+    global AGENTS, REGISTRY_ROLES, REGISTRY_PATH, REVISION, TOKEN, EXECUTION_HISTORY
     if not is_loopback(HOST) and not ALLOW_NON_LOOPBACK:
         _log(f"error: refusing to listen on non-loopback address {HOST}: the relay has no TLS and "
              "is a single-user local service. Put it behind an authenticated HTTPS proxy and set "
@@ -4261,6 +4368,14 @@ def main():
         server.server_close()
         _log(f"error: cannot load the API token: {exc}", err=True)
         return 1
+    try:
+        history_lock = _lock_history()
+        EXECUTION_HISTORY = execution_history.ExecutionHistory(STATE_DIR / "executions.sqlite3")
+        EXECUTION_HISTORY.recover()
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        server.server_close()
+        _log(f"error: cannot initialize execution history: {exc}", err=True)
+        return 1
     if not is_loopback(HOST):
         _log(f"WARNING: listening on non-loopback address {HOST} without TLS; anyone who can "
              "reach it and obtain the token can run your coding agents.", err=True)
@@ -4271,6 +4386,9 @@ def main():
         pass
     finally:
         server.server_close()
+        EXECUTION_HISTORY.close()
+        history_lock.close()
+        EXECUTION_HISTORY = None
     return 0
 
 
