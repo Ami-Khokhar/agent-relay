@@ -3477,6 +3477,18 @@ class Handler(BaseHTTPRequestHandler):
                 if method != "GET":
                     return self._json(405, {"error": "method_not_allowed"})
                 return self._status()
+            if path in ("/v1/inbox/peek", "/v1/inbox/claim", "/v1/inbox/ack", "/v1/inbox/release"):
+                if method != "POST":
+                    return self._json(405, {"error": "method_not_allowed"})
+                error, body = self._read_json_body()
+                if error:
+                    return self._json(error, body)
+                import delivery
+                try:
+                    result = delivery.request(self._team_store(), path.rsplit("/", 1)[1], body)
+                except ValueError as exc:
+                    return self._json(400, {"error": "invalid_request", "message": str(exc)})
+                return self._json(409 if result.get("ok") is False else 200, result if result.get("ok") is not False else {"error": "stale_receipt"})
             if team_path:
                 return self._team_route(method, path, principal, owner, query)
             if path in ("/v1/delegation/policy", "/v1/delegation/usage", "/v1/delegation/history", "/v1/delegation/proposals"):
