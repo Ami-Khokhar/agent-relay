@@ -35,7 +35,9 @@ cargo run --locked -- mcp
 
 `inspect tasks` and `inspect usage` query the local execution ledger without contacting the relay. The ledger defaults to `~/.local/state/agent-relay/executions.sqlite3`; set `AGENT_RELAY_STATE_DIR` (or `A2A_RELAY_STATE_DIR`) to select its directory. These queries open SQLite read-only and reject symlinks in the path.
 
-`mcp` runs the owner-scoped line-oriented JSON-RPC stdio server. Send one JSON-RPC request per line; its tools use the relay API and require normal owner configuration. MCP is unavailable in worker or team context.
+`mcp` runs a line-oriented JSON-RPC stdio server. It exposes 16 tools to the owner: eight relay status/history/inbox tools and eight task tools. In worker context, only the eight task tools are exposed; calls use the worker's bound credentials and are scoped by the relay. Team context is unsupported.
+
+Task MCP tools include `list_agents`, `delegate`, `get_task`, `list_tasks`, `wait_task`, `cancel_task`, `get_usage`, and `get_delegation_policy`. For example, call `delegate` with `agentId` and `input` (optionally `waitMs`) to submit work, then call `wait_task` with the returned `taskId` and optional `maxWaitMs` to check for completion. Wait requests above the daemon's supported limit are rejected; the Rust client does not automatically clamp or retry them. A timeout or failed wait does not retry task submission, so use `get_task` or `wait_task` to check an already-created task.
 
 ## Scope and limitations
 

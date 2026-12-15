@@ -82,6 +82,103 @@ fn validate_base_url(raw: &str) -> Result<Url, String> {
     Ok(u)
 }
 
+pub fn worker_context() -> Result<bool, String> {
+    let worker = std::env::var_os("AGENT_RELAY_WORKER_TOKEN");
+    if std::env::var_os("AGENT_RELAY_TEAM_TOKEN").is_some() {
+        return Err("owner or worker API unavailable in team context".into());
+    }
+    match worker {
+        Some(v) if !v.to_string_lossy().trim().is_empty() => Ok(true),
+        Some(_) => Err("empty worker token".into()),
+        None if std::env::var_os("AGENT_RELAY_PARENT_TASK_ID").is_some() => {
+            Err("worker token unavailable".into())
+        }
+        None => Ok(false),
+    }
+}
+
+fn task_path_allowed(method: &str, path: &str) -> bool {
+    if path.contains(['#', '\\']) || path.chars().any(char::is_control) {
+        return false;
+    }
+    let (pathname, query) = path
+        .split_once('?')
+        .map_or((path, None), |(p, q)| (p, Some(q)));
+    if pathname.contains('%') {
+        return false;
+    }
+    let detail = pathname.strip_prefix("/v1/tasks/").is_some_and(|id| {
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    });
+    let allowed = match (method, pathname) {
+        ("GET", "/v1/agents" | "/v1/tasks" | "/v1/delegation/policy" | "/v1/delegation/usage") => {
+            true
+        }
+        ("POST", "/v1/tasks") => true,
+        ("GET" | "DELETE", _) if detail => true,
+        _ => false,
+    };
+    if !allowed {
+        return false;
+    }
+    if let Some(q) = query {
+        if method != "GET" || q.is_empty() {
+            return false;
+        }
+        let keys: &[&str] = if pathname == "/v1/tasks" {
+            &["sessionId", "status", "limit"]
+        } else if detail {
+            &["waitMs", "includeInput"]
+        } else if pathname == "/v1/delegation/policy" || pathname == "/v1/delegation/usage" {
+            &["taskId", "workspace", "sessionId"]
+        } else {
+            &[]
+        };
+        let mut seen = std::collections::HashSet::new();
+        for (key, value) in url::form_urlencoded::parse(q.as_bytes()) {
+            if !keys.contains(&key.as_ref()) || !seen.insert(key.to_string()) {
+                return false;
+            }
+            if key == "waitMs" && (value.is_empty() || !value.bytes().all(|c| c.is_ascii_digit())) {
+                return false;
+            }
+            if key == "includeInput" && value != "true" && value != "false" {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+pub fn task_request(
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+    wait_ms: u64,
+) -> Result<serde_json::Value, String> {
+    if !task_path_allowed(method, path) {
+        return Err("invalid task path".into());
+    }
+    let credential = if worker_context()? {
+        std::env::var("AGENT_RELAY_WORKER_TOKEN")
+            .map_err(|_| "worker token unavailable")?
+            .trim()
+            .to_owned()
+    } else {
+        token()?
+    };
+    send_request(
+        method,
+        path,
+        body,
+        credential,
+        Duration::from_millis(wait_ms.min(3_600_000)).saturating_add(Duration::from_secs(10)),
+    )
+}
+
 pub fn request(
     method: &str,
     path: &str,
@@ -105,16 +202,25 @@ pub fn request(
     {
         return Err("invalid relay path".into());
     }
+    send_request(method, path, body, token()?, Duration::from_secs(10))
+}
+
+fn send_request(
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+    credential: String,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
     let base = base_url()?;
     let url = base.join(path).map_err(|_| "invalid relay path")?;
     if url.origin() != base.origin() {
         return Err("invalid relay path".into());
     }
-    let credential = token()?;
     let agent = ureq::AgentBuilder::new()
         .redirects(0)
         .try_proxy_from_env(false)
-        .timeout(Duration::from_secs(10))
+        .timeout(timeout)
         .build();
     let req = agent
         .request(method, url.as_str())
@@ -164,5 +270,45 @@ mod tests {
         ] {
             assert!(validate_base_url(value).is_err(), "{value}");
         }
+    }
+}
+
+#[cfg(test)]
+mod task_tests {
+    use super::task_path_allowed;
+    #[test]
+    fn restricts_task_routes_and_normalization() {
+        for (m, p) in [
+            ("GET", "/v1/agents"),
+            ("GET", "/v1/tasks"),
+            ("POST", "/v1/tasks"),
+            ("GET", "/v1/delegation/policy"),
+            ("GET", "/v1/delegation/usage"),
+            ("GET", "/v1/tasks/abc?waitMs=10"),
+            ("DELETE", "/v1/tasks/abc"),
+        ] {
+            assert!(task_path_allowed(m, p), "{m} {p}");
+        }
+        for p in [
+            "/v1/tasks/..",
+            "/v1/tasks/%2e%2e",
+            "/v1/tasks/a/../b",
+            "//v1/tasks",
+            "/v1/tasks/a?waitMs=1&x=2",
+        ] {
+            assert!(!task_path_allowed("GET", p), "{p}");
+        }
+        assert!(!task_path_allowed("POST", "/v1/agents"));
+        assert!(task_path_allowed(
+            "GET",
+            "/v1/tasks?sessionId=a%2Fb&status=active&limit=2"
+        ));
+        assert!(task_path_allowed("GET", "/v1/tasks/abc?includeInput=true"));
+        assert!(task_path_allowed(
+            "GET",
+            "/v1/delegation/policy?workspace=a%2Fb&taskId=x"
+        ));
+        assert!(!task_path_allowed("GET", "/v1/tasks?limit=1&limit=2"));
+        assert!(!task_path_allowed("GET", "/v1/tasks?unknown=1"));
     }
 }
