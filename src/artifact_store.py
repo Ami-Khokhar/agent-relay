@@ -227,7 +227,10 @@ def normalize(artifact):
 def load(slug: str):
     if not SLUG_RE.fullmatch(slug or ""):
         return None
-    artifact = read_json(artifact_path(slug))
+    path = artifact_path(slug)
+    if path.parent.is_symlink() or path.is_symlink():
+        return None
+    artifact = read_json(path)
     if not isinstance(artifact, dict) or artifact.get("slug") != slug:
         return None
     if not isinstance(artifact.get("versions"), list) or not artifact["versions"]:
@@ -248,7 +251,7 @@ def all_artifacts():
         return []
     items = []
     for child in root.iterdir():
-        if not child.is_dir():
+        if not SLUG_RE.fullmatch(child.name) or child.is_symlink() or not child.is_dir() or (child / "artifact.json").is_symlink():
             continue
         data = read_json(child / "artifact.json")
         if not isinstance(data, dict) or data.get("slug") != child.name:
@@ -564,6 +567,8 @@ def claim_live(claim, moment=None) -> bool:
 def with_delivery(artifact, comment):
     """Attach where a comment stands for each addressed agent."""
     view = dict(comment)
+    view.pop("deliveryClaims", None)
+    view.pop("deliveryAcks", None)
     now = time.time()
     claims = {handle: claim for handle, claim in (comment.get("claims") or {}).items()
               if claim_live(claim, now)}
@@ -576,8 +581,8 @@ def with_delivery(artifact, comment):
         view["delivery"] = delivery
         return view
     for handle in comment.get("to") or []:
-        claim = claims.get(handle)
-        if comment.get("status") == "resolved":
+        claim = claims.get(handle) or ((comment.get("deliveryClaims") or {}).get(handle) if claim_live((comment.get("deliveryClaims") or {}).get(handle)) else None)
+        if comment.get("status") == "resolved" or handle in (comment.get("deliveryAcks") or {}):
             state = "resolved"
         elif claim:
             state = "claimed"
@@ -625,6 +630,10 @@ def reply(comment_id, body, author="agent"):
         # Keep the reply author's claim so their own reply is not echoed back.
         comment["claims"] = {handle: claim for handle, claim in (comment.get("claims") or {}).items()
                              if handle == item["author"]}
+        comment["deliveryClaims"] = {}
+        comment["deliveryAcks"] = {}
+        if item["author"] in (comment.get("to") or []):
+            comment["deliveryAcks"][item["author"]] = {"eventId": item["id"]}
         save(artifact)
         return item
 
@@ -712,10 +721,13 @@ def inbox(slug, handle, session=None, wait=0, lease=None, include_all=False, sin
                 broadcast = not targets and not claims
                 # Never widen onto a live claim: that would deliver the same
                 # work to two agents.
-                others = include_all and bool(targets) and not addressed and not claims
+                unified_live = any(claim_live(c, now) for c in (comment.get("deliveryClaims") or {}).values())
+                others = include_all and bool(targets) and not addressed and not claims and not unified_live
                 if not (addressed or broadcast or others):
                     continue
-                if handle in claims:
+                if handle in claims or handle in (comment.get("deliveryAcks") or {}):
+                    continue
+                if claim_live((comment.get("deliveryClaims") or {}).get(handle), now):
                     continue
                 claims[handle] = {"session": session_id, "at": now_iso(now),
                                   "until": now + seconds}
@@ -842,3 +854,81 @@ def index_page(artifacts) -> str:
 separate loopback origin from this index and the API.</p>
 <table><thead><tr><th>Artifact</th><th>Version</th><th>Updated</th></tr></thead>
 <tbody>{body}</tbody></table></div></body></html>"""
+
+
+def _delivery_event(comment):
+    return (comment.get("replies") or [comment])[-1]
+
+
+def delivery_items(recipient):
+    recipient = norm_handle(recipient)
+    items = []
+    with guard():
+        for artifact in all_artifacts():
+            for comment in artifact["comments"]:
+                if comment.get("status") == "resolved" or recipient not in (comment.get("to") or []):
+                    continue
+                event = _delivery_event(comment)
+                ack = (comment.get("deliveryAcks") or {}).get(recipient) or {}
+                if ack.get("eventId") == event.get("id") or (ack and event.get("author") == recipient):
+                    continue
+                claim = (comment.get("deliveryClaims") or {}).get(recipient) or {}
+                native = (comment.get("claims") or {}).get(recipient)
+                active = (claim.get("eventId") == event.get("id") and claim_live(claim)) or claim_live(native)
+                try:
+                    created = datetime.fromisoformat(event["created"].replace("Z", "+00:00")).timestamp()
+                except (KeyError, ValueError, TypeError):
+                    created = 0.0
+                items.append({"surface": "artifact", "id": event.get("id"), "threadId": comment.get("id"),
+                    "replyTo": comment.get("id") if event is not comment else None, "author": event.get("author"),
+                    "body": event.get("body"), "created": created, "recipients": comment.get("to") or [],
+                    "kind": "reply" if event is not comment else "comment",
+                    "context": {"slug": artifact["slug"], "version": comment.get("version"), "anchor": comment.get("anchor")},
+                    "status": "open", "state": "claimed" if active else "pending",
+                    "replies": comment.get("replies") or [], "commentId": comment.get("id")})
+    return items
+
+
+def claim_delivery(slug, event_id, recipient, lease=None):
+    recipient = norm_handle(recipient)
+    with guard():
+        artifact = load(slug)
+        if not artifact:
+            return None
+        for comment in artifact["comments"]:
+            if comment.get("status") == "resolved" or recipient not in (comment.get("to") or []) or _delivery_event(comment).get("id") != event_id:
+                continue
+            if recipient in (comment.get("deliveryAcks") or {}) or claim_live((comment.get("claims") or {}).get(recipient)) or claim_live((comment.get("deliveryClaims") or {}).get(recipient)):
+                return None
+            receipt = secrets.token_hex(32)
+            comment.setdefault("deliveryClaims", {})[recipient] = {"eventId": event_id, "receiptHash": hashlib.sha256(receipt.encode()).hexdigest(), "until": time.time() + lease_seconds(lease)}
+            save(artifact)
+            return receipt
+    return None
+
+
+def finish_delivery(slug, event_id, recipient, receipt, action):
+    recipient = norm_handle(recipient)
+    if action not in ("ack", "release") or not isinstance(receipt, str):
+        return False
+    digest = hashlib.sha256(receipt.encode()).hexdigest()
+    with guard():
+        artifact = load(slug)
+        if not artifact:
+            return False
+        for comment in artifact["comments"]:
+            if _delivery_event(comment).get("id") != event_id or recipient not in (comment.get("to") or []):
+                continue
+            ack = (comment.get("deliveryAcks") or {}).get(recipient) or {}
+            if action == "ack" and ack.get("eventId") == event_id and secrets.compare_digest(ack.get("receiptHash", ""), digest):
+                return True
+            claims = comment.get("deliveryClaims") or {}
+            claim = claims.get(recipient) or {}
+            if claim.get("eventId") != event_id or not claim_live(claim) or not secrets.compare_digest(claim.get("receiptHash", ""), digest):
+                return False
+            claims.pop(recipient)
+            if action == "ack":
+                comment.setdefault("deliveryAcks", {})[recipient] = {"eventId": event_id, "receiptHash": digest}
+            save(artifact)
+            return True
+    return False
