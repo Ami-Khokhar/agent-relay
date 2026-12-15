@@ -1,0 +1,256 @@
+use serde_json::{json, Value};
+use std::io::{self, BufRead, Write};
+
+const TASK: &[&str] = &[
+    "taskId",
+    "rootTaskId",
+    "sessionId",
+    "agentId",
+    "workflowId",
+    "teamId",
+    "status",
+];
+const CONV: &[&str] = &[
+    "teamId",
+    "slug",
+    "threadId",
+    "surface",
+    "recipient",
+    "unreadOnly",
+];
+fn spec(name: &str) -> Option<(&'static str, Vec<&'static str>, Vec<&'static str>)> {
+    Some(match name {
+        "get_relay_status" => ("status", vec![], vec![]),
+        "get_task_history" => ("tasks", [TASK, &["limit", "cursor"]].concat(), vec![]),
+        "get_conversation_history" => (
+            "conversations",
+            [CONV, &["limit", "cursor"]].concat(),
+            vec![],
+        ),
+        "get_usage_summary" => ("usage", TASK.to_vec(), vec![]),
+        "get_inbox" => ("peek", vec!["recipient", "limit"], vec!["recipient"]),
+        "claim_inbox" => (
+            "claim",
+            vec!["recipient", "limit", "lease"],
+            vec!["recipient"],
+        ),
+        "ack_delivery" => (
+            "ack",
+            vec!["recipient", "surface", "sourceId", "id", "receipt"],
+            vec!["recipient", "surface", "sourceId", "id", "receipt"],
+        ),
+        "release_delivery" => (
+            "release",
+            vec!["recipient", "surface", "sourceId", "id", "receipt"],
+            vec!["recipient", "surface", "sourceId", "id", "receipt"],
+        ),
+        _ => return None,
+    })
+}
+fn tool(name: &str) -> Value {
+    let (_, keys, required) = spec(name).unwrap();
+    let mut props = serde_json::Map::new();
+    for key in keys {
+        props.insert(
+            key.into(),
+            match key {
+                "limit" => json!({"type":"integer","minimum":1}),
+                "lease" => json!({"type":"integer","minimum":2,"maximum":300,"description":"Claim lease in seconds (default 30). Unacknowledged deliveries can be redelivered after it expires."}),
+                "recipient" => json!({"type":"string","minLength":1,"description":"Recipient identity, for example codex."}),
+                "receipt" => json!({"type":"string","minLength":1,"description":"Receipt from the current claim; use the new receipt after redelivery."}),
+                "unreadOnly" => json!({"type":"boolean"}),
+                _ => json!({"type":"string","minLength":1}),
+            },
+        );
+    }
+    let description = match name {
+        "get_relay_status" => "Read a local overview of relay availability and activity.",
+        "get_task_history" => "Read owner task history, optionally filtered and paginated.",
+        "get_conversation_history" => "Read owner conversation history, optionally filtered and paginated.",
+        "get_usage_summary" => "Read an owner usage summary for matching tasks.",
+        "get_inbox" => "Inspect the merged inbox, including claimed deliveries.",
+        "claim_inbox" => "Claim pending deliveries and retain each receipt. Unacknowledged deliveries can be redelivered after the lease expires.",
+        "ack_delivery" => "Acknowledge a claimed delivery using its current receipt. Acknowledgment records delivery; it does not resolve the underlying item.",
+        "release_delivery" => "Release a claimed delivery using its current receipt so it can be claimed again.",
+        _ => unreachable!(),
+    };
+    json!({"name":name,"description":description,"inputSchema":{"type":"object","additionalProperties":false,"properties":props,"required":required}})
+}
+fn handle(r: &Value) -> Result<Value, (i32, String)> {
+    let invalid = |s: &str| (-32602, s.to_string());
+    match r["method"].as_str().unwrap_or("") {
+        "initialize" => Ok(
+            json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"agent-relay","version":env!("CARGO_PKG_VERSION")}}),
+        ),
+        "ping" => Ok(json!({})),
+        "tools/list" => {
+            let tools: Vec<_> = [
+                "get_relay_status",
+                "get_task_history",
+                "get_conversation_history",
+                "get_usage_summary",
+                "get_inbox",
+                "claim_inbox",
+                "ack_delivery",
+                "release_delivery",
+            ]
+            .iter()
+            .map(|n| tool(n))
+            .collect();
+            Ok(json!({"tools": tools}))
+        }
+        "tools/call" => {
+            let name = r["params"]["name"]
+                .as_str()
+                .ok_or_else(|| invalid("Tool name must be a string"))?;
+            let (endpoint, keys, required) = spec(name).ok_or_else(|| invalid("Unknown tool"))?;
+            let empty = json!({});
+            let args = r["params"]
+                .get("arguments")
+                .unwrap_or(&empty)
+                .as_object()
+                .ok_or_else(|| invalid("arguments must be an object"))?;
+            for k in required {
+                if !args.contains_key(k) {
+                    return Err(invalid(&format!("{k} is required")));
+                }
+            }
+            for (k, v) in args {
+                if !keys.contains(&k.as_str()) {
+                    return Err(invalid("Unknown argument"));
+                }
+                let valid = match k.as_str() {
+                    "limit" => v.as_u64().is_some_and(|n| n > 0),
+                    "lease" => v.as_u64().is_some_and(|n| (2..=300).contains(&n)),
+                    "unreadOnly" => v.is_boolean(),
+                    _ => v.as_str().is_some_and(|s| !s.trim().is_empty()),
+                };
+                if !valid {
+                    return Err(invalid(&format!("Invalid {k}")));
+                }
+            }
+            let inbox = ["peek", "claim", "ack", "release"].contains(&endpoint);
+            let mut path = if inbox {
+                format!("/v1/inbox/{endpoint}")
+            } else if endpoint == "status" {
+                "/v1/status".into()
+            } else {
+                format!("/v1/history/{endpoint}")
+            };
+            if !inbox && !args.is_empty() {
+                let mut q = url::form_urlencoded::Serializer::new(String::new());
+                for (k, v) in args {
+                    q.append_pair(
+                        k,
+                        &v.as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| v.to_string()),
+                    );
+                }
+                path.push('?');
+                path.push_str(&q.finish());
+            }
+            let body = Value::Object(args.clone());
+            let value = match crate::client::request(
+                if inbox { "POST" } else { "GET" },
+                &path,
+                if inbox { Some(&body) } else { None },
+            ) {
+                Ok(v) => v,
+                Err(e) => return Ok(json!({"content":[{"type":"text","text":e}],"isError":true})),
+            };
+            Ok(
+                json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value}),
+            )
+        }
+        _ => Err((-32601, "Method not found".into())),
+    }
+}
+fn valid_id(id: &Value) -> bool {
+    id.is_null() || id.is_string() || id.is_number()
+}
+pub fn run() -> Result<(), String> {
+    for k in [
+        "AGENT_RELAY_WORKER_TOKEN",
+        "AGENT_RELAY_PARENT_TASK_ID",
+        "AGENT_RELAY_TEAM_TOKEN",
+    ] {
+        if std::env::var_os(k).is_some() {
+            return Err("owner MCP unavailable in worker or team context".into());
+        }
+    }
+    let stdin = io::stdin();
+    let mut input = stdin.lock();
+    let mut out = io::stdout().lock();
+    loop {
+        let mut buf = Vec::new();
+        let n = (&mut input)
+            .take(1024 * 1024 + 1)
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        if n > 1024 * 1024 {
+            return Err("MCP input line too large".into());
+        }
+        if buf.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        let response = match serde_json::from_slice::<Value>(&buf) {
+            Err(_) => Some(
+                json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}),
+            ),
+            Ok(r) => {
+                if !r.is_object()
+                    || r["jsonrpc"] != "2.0"
+                    || !r["method"].is_string()
+                    || r.get("id").is_some_and(|id| !valid_id(id))
+                {
+                    Some(
+                        json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}),
+                    )
+                } else if r.get("id").is_none() {
+                    None
+                } else {
+                    let id = &r["id"];
+                    Some(match handle(&r) {
+                        Ok(v) => json!({"jsonrpc":"2.0","id":id,"result":v}),
+                        Err((code, message)) => {
+                            json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
+                        }
+                    })
+                }
+            }
+        };
+        if let Some(v) = response {
+            writeln!(out, "{v}").map_err(|e| e.to_string())?;
+            out.flush().map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+use std::io::Read;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn schemas_are_closed() {
+        for n in ["get_inbox", "get_task_history"] {
+            assert_eq!(tool(n)["inputSchema"]["additionalProperties"], false)
+        }
+    }
+    #[test]
+    fn request_ids_are_scalar() {
+        for id in [json!(true), json!([]), json!({})] {
+            assert!(!valid_id(&id));
+        }
+        for id in [json!(null), json!(1), json!("id")] {
+            assert!(valid_id(&id));
+        }
+    }
+    #[test]
+    fn rejects_unknown_args() {
+        assert_eq!(handle(&json!({"method":"tools/call","params":{"name":"get_inbox","arguments":{"recipient":"x","bad":1}}})).unwrap_err().0,-32602)
+    }
+}
