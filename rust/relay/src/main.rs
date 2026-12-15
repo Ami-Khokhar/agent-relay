@@ -1,6 +1,7 @@
 mod client;
 mod ledger;
 mod mcp;
+mod tasks;
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, io};
@@ -288,7 +289,8 @@ fn run() -> Result<(), String> {
             (client::request("GET", "/v1/status", None)?, !json)
         }
         Command::Mcp => {
-            mcp::run()?;
+            let is_worker = client::worker_context()?;
+            mcp::run(!is_worker)?;
             return Ok(());
         }
         Command::Inspect(a) => {

@@ -1,0 +1,301 @@
+use crate::client;
+use serde_json::{json, Map, Value};
+
+pub fn tools() -> Vec<Value> {
+    let defs = [
+        ("list_agents", "List registered agents", json!({}), vec![]),
+        (
+            "delegate",
+            "Submit a task to an agent; optionally wait for completion. Supply a stable requestId for each task so an uncertain network failure can be recovered by retrying with the same requestId without creating a duplicate.",
+            json!({"agentId":{"type":"string"},"input":{"type":"string"},"sessionId":{"type":"string"},"requestId":{"type":"string"},"timeoutMs":{"type":"integer","minimum":1},"cwd":{"type":"string"},"options":{"type":"object","additionalProperties":{"type":"string"}},"readOnly":{"type":"boolean"},"waitMs":{"type":"integer","minimum":1}}),
+            vec!["agentId", "input"],
+        ),
+        (
+            "get_task",
+            "Read a task",
+            json!({"taskId":{"type":"string"},"includeInput":{"type":"boolean"}}),
+            vec!["taskId"],
+        ),
+        (
+            "list_tasks",
+            "List tasks with optional filters",
+            json!({"sessionId":{"type":"string"},"status":{"type":"string","enum":["queued","running","completed","failed","cancelled","timed_out"]},"limit":{"type":"integer","minimum":1}}),
+            vec![],
+        ),
+        (
+            "wait_task",
+            "Read a task, optionally waiting for completion",
+            json!({"taskId":{"type":"string"},"maxWaitMs":{"type":"integer","minimum":1}}),
+            vec!["taskId"],
+        ),
+        (
+            "cancel_task",
+            "Cancel a task",
+            json!({"taskId":{"type":"string"}}),
+            vec!["taskId"],
+        ),
+        (
+            "get_usage",
+            "Read delegation usage for a scope",
+            json!({"workspace":{"type":"string"},"sessionId":{"type":"string"},"taskId":{"type":"string"}}),
+            vec![],
+        ),
+        (
+            "get_delegation_policy",
+            "Read delegation policy for a scope",
+            json!({"workspace":{"type":"string"},"sessionId":{"type":"string"},"taskId":{"type":"string"}}),
+            vec![],
+        ),
+    ];
+    defs.into_iter().map(|(name,description,properties,required)| json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})).collect()
+}
+fn invalid(s: impl Into<String>) -> (i32, String) {
+    (-32602, s.into())
+}
+fn enc(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+fn required<'a>(a: &'a Map<String, Value>, k: &str, max: usize) -> Result<&'a str, (i32, String)> {
+    let s = a
+        .get(k)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty() && s.len() <= max)
+        .ok_or_else(|| invalid(format!("{k} must be a non-empty string")))?;
+    Ok(s)
+}
+fn result(v: Value) -> Value {
+    json!({"content":[{"type":"text","text":v.to_string()}],"structuredContent":v})
+}
+fn error(e: String) -> Value {
+    json!({"content":[{"type":"text","text":e}],"isError":true})
+}
+pub fn call(name: &str, args: &Map<String, Value>) -> Result<Value, (i32, String)> {
+    let schema = tools()
+        .into_iter()
+        .find(|v| v["name"] == name)
+        .ok_or_else(|| invalid(format!("Unknown tool: {name}")))?;
+    let props = schema["inputSchema"]["properties"].as_object().unwrap();
+    for (k, v) in args {
+        let p = props
+            .get(k)
+            .ok_or_else(|| invalid(format!("Unknown argument: {k}")))?;
+        match p["type"].as_str().unwrap_or("") {
+            "string" => {
+                required(
+                    args,
+                    k,
+                    if k == "workspace" {
+                        4096
+                    } else if ["agentId", "taskId", "sessionId", "requestId"].contains(&k.as_str())
+                    {
+                        128
+                    } else {
+                        usize::MAX
+                    },
+                )?;
+            }
+            "integer" => {
+                if v.as_u64().filter(|n| *n > 0).is_none() {
+                    return Err(invalid(format!("{k} must be a positive integer")));
+                }
+            }
+            "boolean" => {
+                if !v.is_boolean() {
+                    return Err(invalid(format!("{k} must be a boolean")));
+                }
+            }
+            "object"
+                if !v
+                    .as_object()
+                    .map(|m| m.iter().all(|(k, v)| !k.is_empty() && v.is_string()))
+                    .unwrap_or(false) =>
+            {
+                return Err(invalid(
+                    "options must be an object of option names to value strings",
+                ));
+            }
+            _ => {}
+        }
+    }
+    for k in schema["inputSchema"]["required"].as_array().unwrap() {
+        required(
+            args,
+            k.as_str().unwrap(),
+            if k == "input" { usize::MAX } else { 128 },
+        )?;
+    }
+    let id = || enc(args["taskId"].as_str().unwrap());
+    let mut body = Value::Object(args.clone());
+    let mut wait = 0;
+    let (method, path) = match name {
+        "list_agents" => ("GET", "/v1/agents".to_string()),
+        "delegate" => {
+            wait = args.get("waitMs").and_then(Value::as_u64).unwrap_or(0);
+            if let Ok(p) = std::env::var("AGENT_RELAY_PARENT_TASK_ID") {
+                if !p.trim().is_empty() {
+                    body["parentTaskId"] = json!(p);
+                }
+            }
+            ("POST", "/v1/tasks".into())
+        }
+        "get_task" => (
+            "GET",
+            format!(
+                "/v1/tasks/{}{}",
+                id(),
+                if args.get("includeInput") == Some(&json!(true)) {
+                    "?includeInput=true"
+                } else {
+                    ""
+                }
+            ),
+        ),
+        "wait_task" => {
+            wait = args.get("maxWaitMs").and_then(Value::as_u64).unwrap_or(0);
+            (
+                "GET",
+                format!(
+                    "/v1/tasks/{}{}",
+                    id(),
+                    if wait > 0 {
+                        format!("?waitMs={wait}")
+                    } else {
+                        String::new()
+                    }
+                ),
+            )
+        }
+        "cancel_task" => ("DELETE", format!("/v1/tasks/{}", id())),
+        "list_tasks" => {
+            if let Some(s) = args.get("status") {
+                if ![
+                    "queued",
+                    "running",
+                    "completed",
+                    "failed",
+                    "cancelled",
+                    "timed_out",
+                ]
+                .contains(&s.as_str().unwrap())
+                {
+                    return Err(invalid("invalid status"));
+                }
+            }
+            let q = args
+                .iter()
+                .map(|(k, v)| {
+                    format!(
+                        "{}={}",
+                        enc(k),
+                        enc(v
+                            .as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| v.to_string())
+                            .as_str())
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("&");
+            (
+                "GET",
+                format!(
+                    "/v1/tasks{}",
+                    if q.is_empty() {
+                        String::new()
+                    } else {
+                        format!("?{q}")
+                    }
+                ),
+            )
+        }
+        _ => {
+            let mut scope = args.clone();
+            let parent = std::env::var("AGENT_RELAY_PARENT_TASK_ID").unwrap_or_default();
+            if !std::env::var("AGENT_RELAY_WORKER_TOKEN")
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+            {
+                if parent.is_empty() {
+                    return Err(invalid("worker task context is missing"));
+                }
+                if !scope.is_empty()
+                    && (scope.len() != 1 || scope.get("taskId") != Some(&json!(parent)))
+                {
+                    return Err(invalid("workers may only inspect their own task context"));
+                }
+                scope.clear();
+                scope.insert("taskId".into(), json!(parent));
+            } else if scope.is_empty() && !parent.is_empty() {
+                scope.insert("taskId".into(), json!(parent));
+            } else if scope.is_empty() {
+                let cwd = std::env::current_dir()
+                    .map_err(|e| invalid(format!("cannot determine workspace: {e}")))?;
+                scope.insert("workspace".into(), json!(cwd.to_string_lossy()));
+            }
+            let q = scope
+                .iter()
+                .map(|(k, v)| format!("{}={}", enc(k), enc(v.as_str().unwrap())))
+                .collect::<Vec<_>>()
+                .join("&");
+            (
+                "GET",
+                format!(
+                    "/v1/delegation/{}{}",
+                    if name == "get_usage" {
+                        "usage"
+                    } else {
+                        "policy"
+                    },
+                    if q.is_empty() {
+                        String::new()
+                    } else {
+                        format!("?{q}")
+                    }
+                ),
+            )
+        }
+    };
+    let response = client::task_request(
+        method,
+        &path,
+        if method == "POST" { Some(&body) } else { None },
+        wait,
+    );
+    match response {
+        Err(e) => Ok(error(e)),
+        Ok(mut v) => {
+            if name == "delegate"
+                && wait > 0
+                && ["queued", "running"].contains(&v["status"].as_str().unwrap_or(""))
+                && v.get("waitExpired").is_none()
+            {
+                if let Some(id) = v["id"].as_str().map(str::to_owned) {
+                    match client::task_request(
+                        "GET",
+                        &format!("/v1/tasks/{}?waitMs={wait}", enc(&id)),
+                        None,
+                        wait,
+                    ) {
+                        Ok(w) => v = w,
+                        Err(e) => {
+                            v["waitFailed"] = json!(true);
+                            v["waitError"] = json!({"error":"wait_failed","message":format!("the task was created as {id} and its wait failed: {e}. Do not submit it again; call wait_task with this taskId")});
+                        }
+                    }
+                }
+            }
+            Ok(result(v))
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn schemas_and_validation() {
+        assert_eq!(tools().len(), 8);
+        assert!(call("delegate", &Map::new()).is_err());
+        assert!(call("list_agents", &Map::from_iter([("extra".into(), json!(1))])).is_err());
+    }
+}
