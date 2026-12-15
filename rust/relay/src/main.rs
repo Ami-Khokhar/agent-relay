@@ -1,0 +1,325 @@
+mod client;
+mod ledger;
+mod mcp;
+use clap::{Args, Parser, Subcommand};
+use serde_json::{json, Value};
+use std::{collections::BTreeMap, io};
+
+#[derive(Parser)]
+#[command(name = "agent-relay", about = "Local relay client")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+#[derive(Subcommand)]
+enum Command {
+    Inbox(Inbox),
+    History(History),
+    Usage(Filters),
+    Sessions {
+        #[command(subcommand)]
+        action: Session,
+    },
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    Inspect(Inspect),
+    Mcp,
+}
+#[derive(Args)]
+struct Inbox {
+    #[arg(value_parser=["peek","claim","ack","release"])]
+    action: String,
+    #[arg(long = "as")]
+    recipient: String,
+    #[arg(long)]
+    limit: Option<u32>,
+    #[arg(long)]
+    lease: Option<u32>,
+    #[arg(long, value_parser=["team","artifact"])]
+    surface: Option<String>,
+    #[arg(long)]
+    source_id: Option<String>,
+    #[arg(long)]
+    id: Option<String>,
+    #[arg(long)]
+    receipt: Option<String>,
+    #[arg(long)]
+    receipt_stdin: bool,
+    #[arg(long)]
+    json: bool,
+}
+#[derive(Args)]
+struct Filters {
+    #[arg(long)]
+    task_id: Option<String>,
+    #[arg(long)]
+    root_task_id: Option<String>,
+    #[arg(long)]
+    session_id: Option<String>,
+    #[arg(long)]
+    agent_id: Option<String>,
+    #[arg(long)]
+    workflow_id: Option<String>,
+    #[arg(long)]
+    team_id: Option<String>,
+    #[arg(long)]
+    status: Option<String>,
+    #[arg(long)]
+    json: bool,
+}
+#[derive(Args)]
+struct History {
+    #[arg(value_parser=["tasks","conversations"])]
+    kind: String,
+    #[command(flatten)]
+    filters: Filters,
+    #[arg(long)]
+    slug: Option<String>,
+    #[arg(long)]
+    thread_id: Option<String>,
+    #[arg(long)]
+    surface: Option<String>,
+    #[arg(long)]
+    recipient: Option<String>,
+    #[arg(long)]
+    unread_only: bool,
+    #[arg(long)]
+    limit: Option<u32>,
+    #[arg(long)]
+    cursor: Option<String>,
+}
+#[derive(Subcommand)]
+enum Session {
+    Create { name: String },
+    List { name: Option<String> },
+    Rename { id: String, name: String },
+}
+#[derive(Args)]
+struct Inspect {
+    #[arg(value_parser=["tasks","usage"])]
+    kind: String,
+    #[command(flatten)]
+    filters: Filters,
+    #[arg(long)]
+    limit: Option<u32>,
+    #[arg(long)]
+    cursor: Option<String>,
+}
+fn filters(f: &Filters) -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    for (k, v) in [
+        ("taskId", &f.task_id),
+        ("rootTaskId", &f.root_task_id),
+        ("sessionId", &f.session_id),
+        ("agentId", &f.agent_id),
+        ("workflowId", &f.workflow_id),
+        ("teamId", &f.team_id),
+        ("status", &f.status),
+    ] {
+        if let Some(v) = v {
+            m.insert(k.into(), v.clone());
+        }
+    }
+    m
+}
+fn path(base: &str, m: &BTreeMap<String, String>) -> String {
+    let q = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(m)
+        .finish();
+    if q.is_empty() {
+        base.into()
+    } else {
+        format!("{base}?{q}")
+    }
+}
+fn owner() -> Result<(), String> {
+    if std::env::var_os("AGENT_RELAY_TEAM_TOKEN").is_some()
+        || std::env::var_os("AGENT_RELAY_WORKER_TOKEN").is_some()
+        || std::env::var_os("AGENT_RELAY_PARENT_TASK_ID").is_some()
+    {
+        Err("command is available only to the relay owner".into())
+    } else {
+        Ok(())
+    }
+}
+fn run() -> Result<(), String> {
+    let c = Cli::parse();
+    let (value, pretty) = match c.command {
+        Command::Inbox(a) => {
+            owner()?;
+            let mut b = json!({"recipient":a.recipient});
+            if a.action == "peek" || a.action == "claim" {
+                if a.limit == Some(0) {
+                    return Err("--limit must be positive".into());
+                }
+                if let Some(n) = a.limit {
+                    b["limit"] = json!(n)
+                }
+                if let Some(n) = a.lease {
+                    if a.action != "claim" || !(2..=300).contains(&n) {
+                        return Err("invalid --lease".into());
+                    }
+                    b["lease"] = json!(n)
+                }
+                if a.surface.is_some()
+                    || a.source_id.is_some()
+                    || a.id.is_some()
+                    || a.receipt.is_some()
+                    || a.receipt_stdin
+                {
+                    return Err("delivery fields require ack or release".into());
+                }
+            } else {
+                if a.limit.is_some() || a.lease.is_some() || a.receipt.is_some() && a.receipt_stdin
+                {
+                    return Err("invalid delivery options".into());
+                }
+                let receipt = if a.receipt_stdin {
+                    let mut s = String::new();
+                    io::stdin().read_line(&mut s).map_err(|e| e.to_string())?;
+                    Some(s.trim().to_owned())
+                } else {
+                    a.receipt
+                };
+                for (k, v) in [
+                    ("surface", a.surface),
+                    ("sourceId", a.source_id),
+                    ("id", a.id),
+                    ("receipt", receipt),
+                ] {
+                    b[k] = json!(v
+                        .filter(|x| !x.is_empty())
+                        .ok_or("missing delivery field")?)
+                }
+            }
+            (
+                client::request("POST", &format!("/v1/inbox/{}", a.action), Some(&b))?,
+                !a.json,
+            )
+        }
+        Command::History(a) => {
+            owner()?;
+            let mut m = filters(&a.filters);
+            if a.kind == "tasks"
+                && (a.slug.is_some()
+                    || a.thread_id.is_some()
+                    || a.surface.is_some()
+                    || a.recipient.is_some()
+                    || a.unread_only)
+            {
+                return Err("conversation filters require history conversations".into());
+            }
+            if a.kind == "conversations"
+                && (a.filters.task_id.is_some()
+                    || a.filters.root_task_id.is_some()
+                    || a.filters.session_id.is_some()
+                    || a.filters.agent_id.is_some()
+                    || a.filters.workflow_id.is_some()
+                    || a.filters.status.is_some())
+            {
+                return Err("task filters require history tasks".into());
+            }
+            for (k, v) in [
+                ("slug", a.slug),
+                ("threadId", a.thread_id),
+                ("surface", a.surface),
+                ("recipient", a.recipient),
+                ("cursor", a.cursor),
+            ] {
+                if let Some(v) = v {
+                    m.insert(k.into(), v);
+                }
+            }
+            if a.unread_only {
+                m.insert("unreadOnly".into(), "true".into());
+            }
+            if let Some(n) = a.limit {
+                if n == 0 {
+                    return Err("limit must be positive".into());
+                }
+                m.insert("limit".into(), n.to_string());
+            }
+            (
+                client::request("GET", &path(&format!("/v1/history/{}", a.kind), &m), None)?,
+                !a.filters.json,
+            )
+        }
+        Command::Usage(f) => {
+            owner()?;
+            (
+                client::request("GET", &path("/v1/history/usage", &filters(&f)), None)?,
+                !f.json,
+            )
+        }
+        Command::Sessions { action } => {
+            owner()?;
+            match action {
+                Session::Create { name } => (
+                    client::request("POST", "/v1/sessions", Some(&json!({"name":name})))?,
+                    false,
+                ),
+                Session::List { name } => {
+                    let mut m = BTreeMap::new();
+                    if let Some(n) = name {
+                        m.insert("name".into(), n);
+                    }
+                    (
+                        client::request("GET", &path("/v1/sessions", &m), None)?,
+                        false,
+                    )
+                }
+                Session::Rename { id, name } => {
+                    let id: String = url::form_urlencoded::byte_serialize(id.as_bytes()).collect();
+                    (
+                        client::request(
+                            "POST",
+                            &format!("/v1/sessions/{id}/rename"),
+                            Some(&json!({"name":name})),
+                        )?,
+                        false,
+                    )
+                }
+            }
+        }
+        Command::Status { json } => {
+            owner()?;
+            (client::request("GET", "/v1/status", None)?, !json)
+        }
+        Command::Mcp => {
+            mcp::run()?;
+            return Ok(());
+        }
+        Command::Inspect(a) => {
+            owner()?;
+            let mut m = filters(&a.filters);
+            if let Some(n) = a.limit {
+                m.insert("limit".into(), n.to_string());
+            }
+            if let Some(c) = a.cursor {
+                m.insert("cursor".into(), c);
+            }
+            (ledger::query(&a.kind, &m)?, !a.filters.json)
+        }
+    };
+    print_value(&value, pretty);
+    Ok(())
+}
+fn print_value(v: &Value, pretty: bool) {
+    println!(
+        "{}",
+        if pretty {
+            serde_json::to_string_pretty(v)
+        } else {
+            serde_json::to_string(v)
+        }
+        .unwrap()
+    );
+}
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("error: {e}");
+        std::process::exit(2)
+    }
+}

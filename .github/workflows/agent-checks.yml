@@ -15,6 +15,7 @@ jobs:
     outputs:
       native: ${{ steps.paths.outputs.native }}
       rust: ${{ steps.paths.outputs.rust }}
+      relay: ${{ steps.paths.outputs.relay }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -26,6 +27,9 @@ jobs:
           git diff --name-only --no-renames HEAD^1 HEAD > "$RUNNER_TEMP/paths"
           if grep -Eq '^(rust/|\.github/workflows/agent-checks\.yml)' "$RUNNER_TEMP/paths"; then
             echo 'rust=true' >> "$GITHUB_OUTPUT"
+          fi
+          if grep -Eq '^(rust/relay/|\.github/workflows/agent-checks\.yml)' "$RUNNER_TEMP/paths"; then
+            echo 'relay=true' >> "$GITHUB_OUTPUT"
           fi
           if grep -Eq '^(src/(server|native_worker|doorway_.*|funnel_doorway)\.py|test/(relay_helpers|test_(native_worker|readonly|queued_reload|doorway_.*|screened_intake|funnel_doorway))\.py|scripts/verify\.py|\.github/workflows/agent-checks\.yml)' "$RUNNER_TEMP/paths"; then
             echo 'native=true' >> "$GITHUB_OUTPUT"
@@ -75,3 +79,9 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo test --locked --manifest-path rust/Cargo.toml
+      - name: Test and build native relay
+        if: needs.fast.outputs.relay == 'true'
+        run: |
+          cargo test --locked --manifest-path rust/relay/Cargo.toml
+          cargo build --locked --manifest-path rust/relay/Cargo.toml
+          python3 rust/relay/tests/parity.py
