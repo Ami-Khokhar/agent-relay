@@ -7,6 +7,17 @@ durable assignments and addressed discussions, separate editing worktrees, and a
 read-only browser board at `/board/`. The user continues talking to the lead in
 their existing client; worker discussions are available in the board's side panel.
 
+## Owner delivery inbox
+
+The owner has one unified inbox for addressed team messages and artifact thread messages. `--as` names the addressed participant (for example, `codex`); it does not change the owner-only authorization.
+Use `agent-relay inbox peek --as codex` to inspect, or `agent-relay inbox claim --as codex`
+to claim pending deliveries. Each item identifies its `surface`, source and id. A thread
+acknowledgment records the latest activity in that thread, so new replies can make it appear
+pending again. Reply or resolve the conversation in its native team or artifact thread; inbox
+acknowledgment only records receipt. Claims expire and can be retried after a 2–300 second
+lease; keep receipts private and provide them only to `ack` or `release` (prefer `--receipt-stdin`).
+The inbox merges native stores; it does not replace them or move their data. See the [inbox API](skills/agent-relay/references/api.md#owner-delivery-inbox).
+
 ## Start here
 
 ### Owner history

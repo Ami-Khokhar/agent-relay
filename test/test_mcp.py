@@ -376,7 +376,8 @@ class McpHandlerTests(unittest.TestCase):
                               "get_team_questions", "ask_team_user_question", "answer_team_user_question",
                               "get_team_artifacts", "add_team_artifact", "export_team_history",
                               "publish_artifact", "list_artifacts", "get_artifact",
-                              "artifact_inbox", "reply_to_comment", "resolve_comment"])
+                              "artifact_inbox", "reply_to_comment", "resolve_comment",
+                              "get_inbox", "claim_inbox", "ack_delivery", "release_delivery"])
             agents = handle({"method": "tools/call", "params": {"name": "list_agents", "arguments": {}}})
             self.assertEqual(agents["structuredContent"]["agents"][0]["id"], "fake")
             submitted = handle({"method": "tools/call", "params": {
@@ -1984,3 +1985,28 @@ class McpServeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class OwnerInboxClientTests(unittest.TestCase):
+    def test_routes_and_scope(self):
+        handle = mcp_server.create_http_handler("http://127.0.0.1:1", server_info={})
+        with unittest.mock.patch.dict(os.environ, {}, clear=True), unittest.mock.patch.object(mcp_server, "_relay_request", return_value={"items": []}) as request:
+            names = {t["name"] for t in handle({"method": "tools/list"})["tools"]}
+            self.assertTrue(set(mcp_server.INBOX_TOOLS) <= names)
+            for name, action in mcp_server.INBOX_TOOLS.items():
+                args = {"recipient": "codex"}
+                if action in ("ack", "release"):
+                    args.update(surface="team", sourceId="team1", id="event1", receipt="secret")
+                handle({"method": "tools/call", "params": {"name": name, "arguments": args}})
+                self.assertEqual(request.call_args.args[1], "/v1/inbox/" + action)
+                self.assertEqual(request.call_args.kwargs["body"], args)
+            request.reset_mock()
+            for lease in (1, 301):
+                with self.assertRaises(mcp_server.RpcError):
+                    handle({"method": "tools/call", "params": {"name": "claim_inbox", "arguments": {"recipient": "codex", "lease": lease}}})
+            request.assert_not_called()
+        for env in ({"AGENT_RELAY_TEAM_TOKEN": "x"}, {"AGENT_RELAY_WORKER_TOKEN": "x"}):
+            with unittest.mock.patch.dict(os.environ, env, clear=True):
+                names = {t["name"] for t in handle({"method": "tools/list"})["tools"]}
+                self.assertFalse(set(mcp_server.INBOX_TOOLS) & names)
+                with self.assertRaises(mcp_server.RpcError):
+                    handle({"method": "tools/call", "params": {"name": "claim_inbox", "arguments": {"recipient": "codex"}}})

@@ -212,6 +212,8 @@ pub struct Comment {
     pub id: String, pub seq: u64, pub version: u64, pub author: String, pub body: String,
     #[serde(default)] pub anchor: Option<Anchor>, pub status: String, pub created: String,
     #[serde(default)] pub to: Vec<String>, #[serde(default)] pub claims: BTreeMap<String, Claim>,
+    #[serde(default, rename = "deliveryClaims", skip_serializing_if = "BTreeMap::is_empty")] pub delivery_claims: BTreeMap<String, Value>,
+    #[serde(default, rename = "deliveryAcks", skip_serializing_if = "BTreeMap::is_empty")] pub delivery_acks: BTreeMap<String, Value>,
     #[serde(default)] pub replies: Vec<Reply>,
     #[serde(default, rename = "resolvedBy")] pub resolved_by: Option<String>,
     #[serde(default, rename = "resolvedAt")] pub resolved_at: Option<String>,
@@ -474,6 +476,8 @@ pub fn add_comment(
         created: now_iso(),
         to: targets,
         claims: BTreeMap::new(),
+        delivery_claims: BTreeMap::new(),
+        delivery_acks: BTreeMap::new(),
         replies: Vec::new(),
         resolved_by: None,
         resolved_at: None,
@@ -507,9 +511,10 @@ pub fn delivery_view(artifact: &Artifact, comment: &Comment) -> Value {
     } else {
         for handle in &comment.to {
             let claim = live.get(handle.as_str());
-            let state = if comment.status == "resolved" {
+            let unified_claim = comment.delivery_claims.get(handle).filter(|c| c.get("until").and_then(Value::as_f64).is_some_and(|until| until > now));
+            let state = if comment.status == "resolved" || comment.delivery_acks.contains_key(handle) {
                 "resolved"
-            } else if claim.is_some() {
+            } else if claim.is_some() || unified_claim.is_some() {
                 "claimed"
             } else if is_live(artifact, handle) {
                 "queued"
@@ -524,6 +529,8 @@ pub fn delivery_view(artifact: &Artifact, comment: &Comment) -> Value {
     }
     let mut value = serde_json::to_value(comment).unwrap_or_else(|_| json!({}));
     if let Some(map) = value.as_object_mut() {
+        map.remove("deliveryClaims");
+        map.remove("deliveryAcks");
         map.insert("claims".into(), serde_json::to_value(&live).unwrap_or_else(|_| json!({})));
         map.insert("delivery".into(), Value::Array(delivery));
     }
@@ -611,9 +618,9 @@ pub fn inbox(slug: &str, query: InboxQuery) -> Result<Value, String> {
                 // An unaddressed comment belongs to whoever is attached, so the
                 // first agent to read its inbox claims it.
                 let broadcast = comment.to.is_empty() && comment.claims.is_empty();
-                let others = query.include_all && !comment.to.is_empty() && !addressed;
+                let others = query.include_all && !comment.to.is_empty() && !addressed && comment.claims.is_empty() && !comment.delivery_claims.values().any(|c| c.get("until").and_then(Value::as_f64).is_some_and(|until| until > moment));
                 if !(addressed || broadcast || others) { continue; }
-                if comment.claims.contains_key(&handle) { continue; }
+                if comment.claims.contains_key(&handle) || comment.delivery_acks.contains_key(&handle) || comment.delivery_claims.get(&handle).and_then(|c| c.get("until")).and_then(Value::as_f64).is_some_and(|until| until > moment) { continue; }
                 comment.claims.insert(handle.clone(), Claim {
                     session: session_id.clone(), at: now_iso(), until: moment + seconds as f64,
                 });
@@ -662,6 +669,12 @@ pub fn reply(comment_id: &str, body: &str, author: &str) -> Result<Value, String
         // previously notified handles again. Keep the author's claim to avoid
         // echoing their own reply back into their inbox.
         comment.claims.retain(|handle, _| handle == &item.author);
+        comment.delivery_claims.retain(|handle, _| handle == &item.author);
+        comment.delivery_acks.retain(|handle, _| handle == &item.author);
+        if comment.to.contains(&item.author) {
+            comment.delivery_claims.remove(&item.author);
+            comment.delivery_acks.insert(item.author.clone(), json!({"eventId": item.id}));
+        }
     }
     save_artifact(&mut artifact).map_err(|e| e.to_string())?;
     Ok(serde_json::to_value(item).unwrap_or_else(|_| json!({})))
@@ -1114,6 +1127,42 @@ mod tests {
         delete_artifact("demo").unwrap();
         assert!(load_artifact("demo").is_none());
         assert!(delete_artifact("demo").is_err());
+        std::env::remove_var("AGENT_ARTIFACTS_DIR");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unified_delivery_state_is_preserved_hidden_and_respected() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = scratch_dir();
+        std::env::set_var("AGENT_ARTIFACTS_DIR", &dir);
+        let mut item = artifact();
+        attach(&mut item, "@ann", Some("s-ann"), None, "origin").unwrap();
+        save_artifact(&mut item).unwrap();
+        let created = add_comment("demo", "@ann @bob work", "owner", None, None, None).unwrap();
+        let id = created["id"].as_str().unwrap();
+        let mut item = load_artifact("demo").unwrap();
+        let comment = &mut item.comments[0];
+        comment.delivery_acks.insert("@ann".into(), json!({"eventId":"e1","receiptHash":"secret"}));
+        comment.delivery_claims.insert("@bob".into(), json!({"eventId":"e2","receiptHash":"secret2","until":now_secs() as f64 + 60.0}));
+        save_artifact(&mut item).unwrap();
+        let listed = list_comments("demo", None, false).unwrap();
+        assert!(listed[0].get("deliveryClaims").is_none());
+        assert!(listed[0].get("deliveryAcks").is_none());
+        assert_eq!(inbox("demo", inbox_query("@ann")).unwrap()["comments"], json!([]));
+        assert_eq!(inbox("demo", inbox_query("@bob")).unwrap()["comments"], json!([]));
+        let persisted = load_artifact("demo").unwrap();
+        assert_eq!(persisted.comments[0].delivery_acks["@ann"]["receiptHash"], "secret");
+        assert_eq!(listed[0]["delivery"][0]["state"], "resolved");
+        assert_eq!(listed[0]["delivery"][1]["state"], "claimed");
+        reply(id, "new activity", "@ann").unwrap();
+        let persisted = load_artifact("demo").unwrap();
+        assert!(persisted.comments[0].delivery_acks.contains_key("@ann"));
+        assert!(persisted.comments[0].delivery_claims.is_empty());
+        assert_eq!(ids(&inbox("demo", inbox_query("@bob")).unwrap()), vec![id.to_string()]);
+        let mut other = inbox_query("@eve");
+        other.include_all = true;
+        assert_eq!(inbox("demo", other).unwrap()["comments"], json!([]));
         std::env::remove_var("AGENT_ARTIFACTS_DIR");
         let _ = fs::remove_dir_all(&dir);
     }

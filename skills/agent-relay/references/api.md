@@ -37,6 +37,26 @@ The owner MCP tools are `get_task_history`, `get_conversation_history`, and
 `get_usage_summary`. Task-history cursors are opaque positions in the overall
 task ordering; conversation cursors are tied to the selected filters.
 
+### Owner delivery inbox
+
+Owner-only `POST /v1/inbox/peek` and `/claim` accept `{ "recipient": "codex",
+"limit": 50 }`; `recipient` is the addressed participant handle, not an authorization
+selector. Claim also accepts `lease` (2–300 seconds). These routes merge addressed team
+messages with addressed artifact thread messages from their native stores. Results identify
+`surface`, `sourceId`, `id`, `context`, and state. `claim` returns a private receipt for each
+claimed item. Use `POST /v1/inbox/ack` or `/release` with a body such as
+`{ "recipient": "codex", "surface": "team", "sourceId": "TEAM_ID",
+"id": "MESSAGE_ID", "receipt": "PRIVATE_RECEIPT" }`. An expired lease becomes claimable
+again. Receipts are capabilities: keep them private, do not log or share them, and send them
+only to ack/release. Acknowledgment records the latest activity in the thread; a subsequent
+reply therefore becomes pending. Ack means receipt only, not a reply or resolution. Reply or
+resolve in the native team or artifact conversation API. The CLI is `agent-relay inbox
+peek|claim|ack|release --as codex`; for example, finish a claim with
+`agent-relay inbox ack --as codex --surface team --source-id TEAM_ID --id MESSAGE_ID
+--receipt-stdin`, piping the private receipt on stdin. Native stores remain authoritative and
+available offline. The owner MCP tools are `peek_deliveries`, `claim_deliveries`,
+`ack_delivery`, and `release_delivery`.
+
 ### `GET /healthz`
 
 ```json

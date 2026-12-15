@@ -19,6 +19,7 @@ GROUPS = {
     "preferences": ("delegation_preferences preferences_cli",
                     "delegation_preferences preference_admission preferences_cli preferences_mcp"),
     "teams": ("team*", "team*"),
+    "delivery": ("delivery inbox_cli", "delivery_api inbox_clients artifact_delivery team_delivery"),
     "workflows": ("workflows", "workflows"),
     "history": ("execution_history conversation_history history_cli", "execution_history conversation_history history_api history_clients"),
     "updates": ("release_* safe_update update_*", "release_* safe_update* update*"),

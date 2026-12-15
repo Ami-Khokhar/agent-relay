@@ -492,6 +492,20 @@ control or bidirectional characters in free text are rejected, but redaction is 
 guarantee. Submission happens only when the user opens the fixed GitHub form, reviews its contents,
 and clicks Submit in their own GitHub session. The tool makes no network request and cannot submit.
 
+## Owner delivery inbox
+
+The owner can merge addressed deliveries across the native team and artifact stores with
+`agent-relay inbox peek --as codex` or `agent-relay inbox claim --as codex`. Replace `codex`
+with the participant handle that was addressed; the `--as` value selects deliveries and does
+not grant owner access. `peek` lists deliveries; `claim` leases pending items and returns a
+receipt. Leases are 2–300 seconds and expired claims can be retried. Keep receipts private.
+Finish a claim with `agent-relay inbox ack --as codex --surface team --source-id TEAM_ID
+--id MESSAGE_ID --receipt-stdin` (pipe the receipt as stdin), or use `release` with the same
+fields to return it to the inbox. `--receipt` is also supported, but exposes it in shell history.
+Acknowledgment records receipt against latest thread activity; a new reply makes that thread
+pending again. Ack does not reply to or resolve a discussion: reply or resolve it in the native
+team or artifact thread. Native stores remain the source of truth and can be used offline.
+
 ## Owner history and usage
 
 For an owner readback of past work, use `agent-relay history tasks` or
