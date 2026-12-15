@@ -54,8 +54,7 @@ resolve in the native team or artifact conversation API. The CLI is `agent-relay
 peek|claim|ack|release --as codex`; for example, finish a claim with
 `agent-relay inbox ack --as codex --surface team --source-id TEAM_ID --id MESSAGE_ID
 --receipt-stdin`, piping the private receipt on stdin. Native stores remain authoritative and
-available offline. The owner MCP tools are `peek_deliveries`, `claim_deliveries`,
-`ack_delivery`, and `release_delivery`.
+available offline. The owner MCP tools are `get_inbox`, `claim_inbox`, `ack_delivery`, and `release_delivery`.
 
 ### `GET /healthz`
 
