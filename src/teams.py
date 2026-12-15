@@ -75,6 +75,10 @@ class TeamStore:
                     after_seq INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL,
                     PRIMARY KEY(run_id,assignment_id,assignment_revision));
             """)
+            dcolumns = {r[1] for r in db.execute("PRAGMA table_info(deliveries)")}
+            for name, kind in (("receipt", "TEXT"), ("lease_until", "REAL"), ("ack_receipt", "TEXT")):
+                if name not in dcolumns:
+                    db.execute(f"ALTER TABLE deliveries ADD COLUMN {name} {kind}")
             columns = {r[1] for r in db.execute("PRAGMA table_info(assignments)")}
             if "purpose" not in columns:
                 db.execute("ALTER TABLE assignments ADD COLUMN purpose TEXT NOT NULL DEFAULT 'implementation'")
@@ -861,10 +865,57 @@ class TeamStore:
         with self._db() as db:
             run = self._run(db, run_id)
             self._actor(db, run, recipient)
-            changed = db.execute("UPDATE deliveries SET acknowledged=COALESCE(acknowledged,?) WHERE event_id=? AND recipient=? AND event_id IN (SELECT id FROM events WHERE run_id=?)", (_now(), event_id, recipient, run_id)).rowcount
+            changed = db.execute("UPDATE deliveries SET acknowledged=COALESCE(acknowledged,?), receipt=NULL, lease_until=NULL, ack_receipt=NULL WHERE event_id=? AND recipient=? AND event_id IN (SELECT id FROM events WHERE run_id=?)", (_now(), event_id, recipient, run_id)).rowcount
             if not changed:
                 raise TeamError(404, "delivery_not_found", "Recipient delivery was not found")
             return db.execute("SELECT acknowledged FROM deliveries WHERE event_id=? AND recipient=?", (event_id, recipient)).fetchone()[0]
+
+    def delivery_items(self, recipient):
+        with self._db(write=False) as db:
+            rows = db.execute("""SELECT e.*, d.receipt, d.lease_until,
+                EXISTS(SELECT 1 FROM events c WHERE c.run_id=e.run_id AND c.thread_id=e.thread_id AND c.kind='conclusion') AS concluded
+                FROM deliveries d JOIN events e ON e.id=d.event_id
+                WHERE d.recipient=? AND d.acknowledged IS NULL ORDER BY e.seq""", (recipient,)).fetchall()
+            now = _now()
+            return [{"surface": "team", "id": r["id"], "threadId": r["thread_id"],
+                     "replyTo": None if r["thread_id"] == r["id"] else r["thread_id"],
+                     "author": r["actor"], "body": r["body"], "created": r["created"],
+                     "recipients": [recipient], "kind": r["kind"],
+                     "context": {"teamId": r["run_id"], "assignmentId": r["assignment_id"]},
+                     "status": "concluded" if r["concluded"] else "open",
+                     "state": "claimed" if r["receipt"] and r["lease_until"] > now else "pending"} for r in rows]
+
+    def claim_delivery(self, team_id, event_id, recipient, lease):
+        if isinstance(lease, bool) or not isinstance(lease, (int, float)) or not math.isfinite(lease) or lease <= 0:
+            return None
+        with self._db() as db:
+            now = _now()
+            receipt = uuid.uuid4().hex
+            changed = db.execute("""UPDATE deliveries SET receipt=?, lease_until=?, ack_receipt=NULL
+                WHERE event_id=? AND recipient=? AND acknowledged IS NULL
+                AND (receipt IS NULL OR lease_until<=?)
+                AND EXISTS(SELECT 1 FROM events WHERE id=deliveries.event_id AND run_id=?)""",
+                (receipt, now + lease, event_id, recipient, now, team_id)).rowcount
+            return receipt if changed else None
+
+    def finish_delivery(self, team_id, event_id, recipient, receipt, action):
+        if action not in ("ack", "release") or not isinstance(receipt, str) or not receipt:
+            return False
+        with self._db() as db:
+            row = db.execute("""SELECT d.* FROM deliveries d JOIN events e ON e.id=d.event_id
+                WHERE e.run_id=? AND d.event_id=? AND d.recipient=?""", (team_id, event_id, recipient)).fetchone()
+            if not row:
+                return False
+            if action == "ack" and row["ack_receipt"] == receipt:
+                return True
+            now = _now()
+            if row["acknowledged"] is not None or row["receipt"] != receipt or row["lease_until"] is None or row["lease_until"] <= now:
+                return False
+            if action == "ack":
+                db.execute("UPDATE deliveries SET acknowledged=?, ack_receipt=?, receipt=NULL, lease_until=NULL WHERE event_id=? AND recipient=?", (now, receipt, event_id, recipient))
+            else:
+                db.execute("UPDATE deliveries SET receipt=NULL, lease_until=NULL WHERE event_id=? AND recipient=?", (event_id, recipient))
+            return True
 
     def set_lead_summary(self, run_id, actor, summary):
         self._require_ids(run_id=run_id, actor=actor)

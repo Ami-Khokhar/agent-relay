@@ -1088,6 +1088,19 @@ def _installed_server_info():
     return {"name": "agent-relay", "version": version}
 
 
+INBOX_TOOLS = {"get_inbox": "peek", "claim_inbox": "claim", "ack_delivery": "ack", "release_delivery": "release"}
+for _name, _action in INBOX_TOOLS.items():
+    _properties = {"recipient": {"type": "string", "description": "Recipient identity, for example codex."}}
+    if _action in ("peek", "claim"):
+        _properties["limit"] = {"type": "integer", "minimum": 1, "description": "Maximum items (default 50)."}
+        if _action == "claim":
+            _properties["lease"] = {"type": "integer", "minimum": 2, "maximum": 300, "description": "Lease duration in seconds (default 30)."}
+        _required = ["recipient"]
+    else:
+        _properties.update({key: {"type": "string"} for key in ("surface", "sourceId", "id", "receipt")})
+        _required = ["recipient", "surface", "sourceId", "id", "receipt"]
+    TOOLS.append({"name": _name, "description": {"peek": "Inspect the merged inbox, including claimed items.", "claim": "Claim pending deliveries; retain each receipt for acknowledgment or release.", "ack": "Acknowledge a claimed delivery using its receipt.", "release": "Release a claimed delivery using its receipt."}[_action], "inputSchema": {"type": "object", "properties": _properties, "required": _required}})
+
 TEAM_PARTICIPANT_TOOLS = frozenset({"get_team", "post_team_message", "conclude_team_discussion",
                                     "get_team_inbox", "ack_team_delivery", "get_team_attempts",
                                     "get_team_summary", "get_team_questions", "get_team_artifacts"})
@@ -1156,10 +1169,24 @@ def create_http_handler(base_url=None, timeout=None, artifacts_url=None, *, serv
         name = (rpc.get("params") or {}).get("name")
         if not isinstance(name, str):
             raise RpcError(-32602, "Tool name must be a string")
-        if (_worker_context() and name not in WORKER_TOOLS) or ("AGENT_RELAY_TEAM_TOKEN" in os.environ and (name == "get_relay_status" or name in HISTORY_TOOLS)):
+        if (_worker_context() and name not in WORKER_TOOLS) or ("AGENT_RELAY_TEAM_TOKEN" in os.environ and (name == "get_relay_status" or name in HISTORY_TOOLS or name in INBOX_TOOLS)):
             raise RpcError(-32602, f"Unknown tool: {name or ''}")
         try:
-            if name in HISTORY_TOOLS:
+            if name in INBOX_TOOLS:
+                action = INBOX_TOOLS[name]
+                keys = (["recipient", "limit", "lease"] if action == "claim" else
+                        ["recipient", "limit"] if action == "peek" else
+                        ["recipient", "surface", "sourceId", "id", "receipt"])
+                args = _arguments_for(rpc, keys)
+                for key in (["recipient"] if action in ("peek", "claim") else keys):
+                    _non_empty(args, key)
+                for key in ("limit", "lease"):
+                    if key in args and not _is_positive_int(args[key]):
+                        _invalid(f"{key} must be a positive integer")
+                if "lease" in args and not 2 <= args["lease"] <= 300:
+                    _invalid("lease must be between 2 and 300 seconds")
+                value = _relay_request(base_url, "/v1/inbox/" + action, method="POST", body=args, timeout=timeout)
+            elif name in HISTORY_TOOLS:
                 endpoint, keys = HISTORY_TOOLS[name]
                 args = _arguments_for(rpc, keys)
                 for key, value in args.items():
