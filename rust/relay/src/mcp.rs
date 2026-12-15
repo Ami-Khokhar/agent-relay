@@ -76,7 +76,7 @@ fn tool(name: &str) -> Value {
     };
     json!({"name":name,"description":description,"inputSchema":{"type":"object","additionalProperties":false,"properties":props,"required":required}})
 }
-fn handle(r: &Value) -> Result<Value, (i32, String)> {
+fn handle(r: &Value, owner: bool) -> Result<Value, (i32, String)> {
     let invalid = |s: &str| (-32602, s.to_string());
     match r["method"].as_str().unwrap_or("") {
         "initialize" => Ok(
@@ -84,25 +84,43 @@ fn handle(r: &Value) -> Result<Value, (i32, String)> {
         ),
         "ping" => Ok(json!({})),
         "tools/list" => {
-            let tools: Vec<_> = [
-                "get_relay_status",
-                "get_task_history",
-                "get_conversation_history",
-                "get_usage_summary",
-                "get_inbox",
-                "claim_inbox",
-                "ack_delivery",
-                "release_delivery",
-            ]
-            .iter()
-            .map(|n| tool(n))
-            .collect();
+            let mut tools: Vec<_> = if owner {
+                [
+                    "get_relay_status",
+                    "get_task_history",
+                    "get_conversation_history",
+                    "get_usage_summary",
+                    "get_inbox",
+                    "claim_inbox",
+                    "ack_delivery",
+                    "release_delivery",
+                ]
+                .iter()
+                .map(|n| tool(n))
+                .collect()
+            } else {
+                Vec::new()
+            };
+            tools.extend(crate::tasks::tools());
             Ok(json!({"tools": tools}))
         }
         "tools/call" => {
             let name = r["params"]["name"]
                 .as_str()
                 .ok_or_else(|| invalid("Tool name must be a string"))?;
+            let task_tools = crate::tasks::tools();
+            if task_tools.iter().any(|t| t["name"] == name) {
+                let empty = json!({});
+                let args = r["params"]
+                    .get("arguments")
+                    .unwrap_or(&empty)
+                    .as_object()
+                    .ok_or_else(|| invalid("arguments must be an object"))?;
+                return crate::tasks::call(name, args);
+            }
+            if !owner {
+                return Err(invalid("Unknown tool"));
+            }
             let (endpoint, keys, required) = spec(name).ok_or_else(|| invalid("Unknown tool"))?;
             let empty = json!({});
             let args = r["params"]
@@ -169,16 +187,7 @@ fn handle(r: &Value) -> Result<Value, (i32, String)> {
 fn valid_id(id: &Value) -> bool {
     id.is_null() || id.is_string() || id.is_number()
 }
-pub fn run() -> Result<(), String> {
-    for k in [
-        "AGENT_RELAY_WORKER_TOKEN",
-        "AGENT_RELAY_PARENT_TASK_ID",
-        "AGENT_RELAY_TEAM_TOKEN",
-    ] {
-        if std::env::var_os(k).is_some() {
-            return Err("owner MCP unavailable in worker or team context".into());
-        }
-    }
+pub fn run(owner: bool) -> Result<(), String> {
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let mut out = io::stdout().lock();
@@ -214,7 +223,7 @@ pub fn run() -> Result<(), String> {
                     None
                 } else {
                     let id = &r["id"];
-                    Some(match handle(&r) {
+                    Some(match handle(&r, owner) {
                         Ok(v) => json!({"jsonrpc":"2.0","id":id,"result":v}),
                         Err((code, message)) => {
                             json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
@@ -251,6 +260,19 @@ mod tests {
     }
     #[test]
     fn rejects_unknown_args() {
-        assert_eq!(handle(&json!({"method":"tools/call","params":{"name":"get_inbox","arguments":{"recipient":"x","bad":1}}})).unwrap_err().0,-32602)
+        assert_eq!(handle(&json!({"method":"tools/call","params":{"name":"get_inbox","arguments":{"recipient":"x","bad":1}}}), true).unwrap_err().0,-32602)
+    }
+    #[test]
+    fn workers_only_see_and_call_task_tools() {
+        let listed = handle(&json!({"method":"tools/list"}), false).unwrap();
+        let tools = listed["tools"].as_array().unwrap();
+        assert!(!tools.iter().any(|t| t["name"] == "get_usage_summary"));
+        for name in ["get_usage_summary", "get_relay_status"] {
+            let result = handle(
+                &json!({"method":"tools/call","params":{"name":name,"arguments":{}}}),
+                false,
+            );
+            assert_eq!(result.unwrap_err().0, -32602);
+        }
     }
 }

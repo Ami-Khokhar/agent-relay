@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -74,6 +75,85 @@ class Parity(unittest.TestCase):
                     p = subprocess.run([str(BINARY), *args], env=env, capture_output=True, text=True)
                     self.assertNotEqual(p.returncode, 0)
                     self.assertIn('owner', p.stderr)
+
+    def mcp(self, method, params=None, env=None):
+        request = {'jsonrpc': '2.0', 'id': 1, 'method': method}
+        if params is not None:
+            request['params'] = params
+        p = subprocess.run([str(BINARY), 'mcp'], input=json.dumps(request) + '\n',
+                           env=env or self.env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout.splitlines()[0])
+
+    def mcp_tool(self, name, args=None, env=None):
+        reply = self.mcp('tools/call', {'name': name, 'arguments': args or {}}, env)
+        self.assertNotIn('error', reply, reply)
+        self.assertFalse(reply['result'].get('isError'), reply)
+        return reply['result']['structuredContent']
+
+    def test_mcp_owner_task_tools(self):
+        self.assertTrue(self.mcp_tool('list_agents')['agents'])
+        self.mcp_tool('get_usage')
+        self.mcp_tool('get_delegation_policy')
+        task = self.mcp_tool('delegate', {'agentId': 'echo', 'input': 'owner'})
+        task_id = task['id']
+        self.assertEqual(self.mcp_tool('wait_task', {'taskId': task_id, 'maxWaitMs': 5000})['id'], task_id)
+        self.assertEqual(self.mcp_tool('get_task', {'taskId': task_id})['id'], task_id)
+        self.assertEqual(self.mcp_tool('get_task', {'taskId': task_id, 'includeInput': True})['input'], 'owner')
+        self.assertIn(task_id, {t['id'] for t in self.mcp_tool('list_tasks')['tasks']})
+        completed = self.mcp_tool('list_tasks', {'status': 'completed'})['tasks']
+        self.assertIn(task_id, {t['id'] for t in completed})
+        self.assertTrue(all(t['status'] == 'completed' for t in completed))
+        # Cancel a live task, so cancellation has an observable effect.
+        self.relay.write_registry({'id': 'slow', 'command': PYTHON, 'args': ['-c', 'import time; time.sleep(30)']})
+        self.relay.reload()
+        slow = self.mcp_tool('delegate', {'agentId': 'slow', 'input': 'cancel'})
+        self.mcp_tool('cancel_task', {'taskId': slow['id']})
+        self.assertEqual(self.relay.wait_task(slow['id'])['status'], 'cancelled')
+
+    def test_mcp_worker_scope(self):
+        rendezvous = os.path.join(self.relay.dir, 'credential.json')
+        script = "import os,json,time; json.dump({'token':os.environ['AGENT_RELAY_WORKER_TOKEN'], 'parent':os.environ['AGENT_RELAY_PARENT_TASK_ID']}, open(os.environ['RENDEZVOUS'],'w')); time.sleep(30)"
+        self.relay.write_registry([
+            {'id': 'lead', 'command': PYTHON, 'args': ['-c', script],
+             'env': {'RENDEZVOUS': rendezvous}, 'delegateTo': ['helper']},
+            {'id': 'helper', 'command': PYTHON, 'args': ['-c', 'import time; time.sleep(30)']},
+        ])
+        self.relay.reload()
+        status, root = self.relay.submit(agentId='lead', input='root')
+        self.assertEqual(status, 202)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                with open(rendezvous, encoding='utf-8') as f:
+                    info = json.load(f)
+                break
+            except (FileNotFoundError, json.JSONDecodeError):
+                time.sleep(0.02)
+        else:
+            self.fail('worker credential was not created')
+        env = dict(self.env, AGENT_RELAY_WORKER_TOKEN=info['token'],
+                   AGENT_RELAY_PARENT_TASK_ID=info['parent'], AGENT_RELAY_TOKEN='')
+        expected = {'list_agents', 'delegate', 'get_task', 'list_tasks', 'wait_task',
+                    'cancel_task', 'get_usage', 'get_delegation_policy'}
+        tools = self.mcp('tools/list', env=env)['result']['tools']
+        self.assertEqual({t['name'] for t in tools}, expected)
+        forbidden = self.mcp('tools/call', {'name': 'get_usage_summary', 'arguments': {}}, env)
+        self.assertTrue('error' in forbidden or forbidden.get('result', {}).get('isError'), forbidden)
+        self.mcp_tool('list_agents', env=env)
+        self.mcp_tool('get_usage', env=env)
+        self.mcp_tool('get_delegation_policy', env=env)
+        child = self.mcp_tool('delegate', {'agentId': 'helper', 'input': 'child'}, env)
+        self.assertEqual((child['parentTaskId'], child['rootTaskId']), (root['id'], root['id']))
+        self.assertEqual(self.mcp_tool('get_task', {'taskId': child['id']}, env)['id'], child['id'])
+        self.assertEqual({t['id'] for t in self.mcp_tool('list_tasks', env=env)['tasks']}, {child['id']})
+        self.assertEqual(self.mcp_tool('wait_task', {'taskId': child['id'], 'maxWaitMs': 10}, env)['id'], child['id'])
+        self.mcp_tool('cancel_task', {'taskId': child['id']}, env)
+        empty = dict(env, AGENT_RELAY_WORKER_TOKEN='', AGENT_RELAY_TOKEN=TOKEN)
+        request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}
+        p = subprocess.run([str(BINARY), 'mcp'], input=json.dumps(request) + '\n',
+                           env=empty, capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(p.returncode, 0)
 
     def test_mcp_tools(self):
         requests = [
