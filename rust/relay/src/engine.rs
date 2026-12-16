@@ -14,6 +14,9 @@ struct Task {
     cancel: Arc<AtomicBool>,
     token: Option<String>,
     active: bool,
+    policy: Option<Value>,
+    workspace: Option<String>,
+    session_scope: Option<String>,
 }
 struct State {
     tasks: HashMap<String, Task>,
@@ -48,6 +51,38 @@ fn max_tasks() -> u64 {
         20,
     )
     .max(1)
+}
+fn cap_policy(policy: &mut Value) {
+    for (key, name, legacy) in [
+        (
+            "concurrency",
+            "AGENT_RELAY_MAX_ACTIVE",
+            "A2A_RELAY_MAX_ACTIVE",
+        ),
+        (
+            "maxTasks",
+            "AGENT_RELAY_MAX_DELEGATED_TASKS",
+            "A2A_RELAY_MAX_DELEGATED_TASKS",
+        ),
+        (
+            "maxDepth",
+            "AGENT_RELAY_MAX_DELEGATION_DEPTH",
+            "A2A_RELAY_MAX_DELEGATION_DEPTH",
+        ),
+        (
+            "timeoutMs",
+            "AGENT_RELAY_MAX_TIMEOUT_MS",
+            "A2A_RELAY_MAX_TIMEOUT_MS",
+        ),
+    ] {
+        if let Ok(raw) = std::env::var(name).or_else(|_| std::env::var(legacy)) {
+            if let (Ok(cap), Some(n)) = (raw.parse::<u64>(), policy[key].as_u64()) {
+                if key != "timeoutMs" || cap > 0 {
+                    policy[key] = json!(n.min(cap));
+                }
+            }
+        }
+    }
 }
 fn make_room(s: &mut State, capacity: usize) -> bool {
     while s.tasks.len() >= capacity {
@@ -135,7 +170,18 @@ impl Engine {
     }
     fn drain(self: &Arc<Self>, s: &mut State) {
         while s.active < self.max_active {
-            let Some(id) = s.queue.pop_front() else { break };
+            let Some(pos) = s.queue.iter().position(|id| {
+                s.tasks.get(id).is_some_and(|t| {
+                    s.active
+                        < t.policy
+                            .as_ref()
+                            .and_then(|p| p["concurrency"].as_u64())
+                            .unwrap_or(self.max_active as u64) as usize
+                })
+            }) else {
+                break;
+            };
+            let Some(id) = s.queue.remove(pos) else { break };
             let Some(task) = s.tasks.get_mut(&id) else {
                 continue;
             };
@@ -220,17 +266,61 @@ impl Engine {
             return (403, json!({"error":"forbidden"}));
         }
         if method == "GET" && (path == "/v1/delegation/policy" || path == "/v1/delegation/usage") {
-            let policy = json!({"profile":null,"mode":null,"concurrency":self.max_active,"maxTasks":max_tasks(),"maxDepth":max_depth(),"timeoutMs":900000,"retries":null,"reviewers":null,"routing":null});
-            if path.ends_with("policy") {
-                return (200, json!({"configured":false,"policy":policy}));
+            if query
+                .keys()
+                .any(|k| !["workspace", "sessionId", "taskId"].contains(&k.as_str()))
+            {
+                return (400, json!({"error":"invalid_request"}));
+            }
+            if worker_id
+                .as_ref()
+                .is_some_and(|id| query.iter().any(|(k, v)| k != "taskId" || v != id))
+            {
+                return (403, json!({"error":"forbidden"}));
             }
             let s = self.state.lock().unwrap();
             let task_id = worker_id.as_ref().or_else(|| query.get("taskId"));
-            let tree = if let Some(id) = task_id {
-                let Some(t) = s.tasks.get(id) else {
-                    return (404, json!({"error":"unknown_task"}));
+            let task = match task_id {
+                Some(id) => match s.tasks.get(id) {
+                    Some(t) => Some(t),
+                    None => return (404, json!({"error":"unknown_task"})),
+                },
+                None => None,
+            };
+            let workspace = if let Some(t) = task {
+                t.workspace.as_deref()
+            } else {
+                query.get("workspace").map(String::as_str)
+            };
+            let session = if let Some(t) = task {
+                t.session_scope.as_deref()
+            } else {
+                query.get("sessionId").map(String::as_str)
+            };
+            let mut resolved =
+                match crate::preferences::resolved(workspace, session, task_id.map(String::as_str))
+                {
+                    Ok(p) => p,
+                    Err(message) => {
+                        return (400, json!({"error":"invalid_request","message":message}))
+                    }
                 };
-                let root = t.data["rootTaskId"].as_str().unwrap_or(id);
+            let configured = resolved.is_some();
+            if let Some(parent) = task.and_then(|t| t.policy.as_ref()) {
+                let policy = resolved.get_or_insert_with(|| parent.clone());
+                for key in ["concurrency", "maxTasks", "maxDepth", "timeoutMs"] {
+                    if let (Some(a), Some(b)) = (policy[key].as_u64(), parent[key].as_u64()) {
+                        policy[key] = json!(a.min(b));
+                    }
+                }
+            }
+            let mut policy = resolved.unwrap_or_else(|| json!({"profile":null,"mode":null,"concurrency":self.max_active,"maxTasks":max_tasks(),"maxDepth":max_depth(),"timeoutMs":900000,"retries":null,"reviewers":null,"routing":null}));
+            cap_policy(&mut policy);
+            if path.ends_with("policy") {
+                return (200, json!({"configured":configured,"policy":policy}));
+            }
+            let tree = if let Some(t) = task {
+                let root = t.data["rootTaskId"].as_str().unwrap_or("");
                 let used = s
                     .tasks
                     .values()
@@ -238,11 +328,15 @@ impl Engine {
                         t.data["rootTaskId"] == root && t.data.get("parentTaskId").is_some()
                     })
                     .count() as u64;
-                let mut tree = json!({"used":used,"remaining":max_tasks().saturating_sub(used),"max":max_tasks()});
+                let max = policy["maxTasks"].as_u64().unwrap_or(0);
+                let mut tree = json!({"used":used,"remaining":max.saturating_sub(used),"max":max});
                 if worker_id.is_some() {
                     let depth = t.data["depth"].as_u64().unwrap_or(0);
                     tree["depth"] = json!(depth);
-                    tree["remainingDepth"] = json!(max_depth().saturating_sub(depth));
+                    tree["remainingDepth"] = json!(policy["maxDepth"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .saturating_sub(depth));
                 }
                 tree
             } else {
@@ -250,7 +344,7 @@ impl Engine {
             };
             return (
                 200,
-                json!({"active":s.active,"max":self.max_active,"tree":tree}),
+                json!({"active":s.active,"max":policy["concurrency"],"tree":tree}),
             );
         }
         if method == "GET" && path == "/v1/agents" {
@@ -337,6 +431,27 @@ impl Engine {
                 }
             }
             let mut s = self.state.lock().unwrap();
+            let parent_scope = worker_id.as_ref().and_then(|id| s.tasks.get(id));
+            let workspace = parent_scope.and_then(|t| t.workspace.clone()).or_else(|| {
+                if worker_id.is_none() {
+                    self.agents
+                        .iter()
+                        .find(|a| a["id"] == agent)
+                        .and_then(|a| a["cwd"].as_str())
+                        .map(str::to_owned)
+                } else {
+                    None
+                }
+            });
+            let session_scope = parent_scope
+                .and_then(|t| t.session_scope.clone())
+                .or_else(|| {
+                    if worker_id.is_none() {
+                        body["sessionId"].as_str().map(str::to_owned)
+                    } else {
+                        None
+                    }
+                });
             if let Some(parent) = worker_id.as_ref() {
                 let Some(p) = s.tasks.get(parent) else {
                     return (401, json!({"error":"unauthorized"}));
@@ -353,9 +468,6 @@ impl Engine {
                 }
                 let root = p.data["rootTaskId"].as_str().unwrap_or(parent).to_owned();
                 let depth = p.data["depth"].as_u64().unwrap_or(0) + 1;
-                if depth > max_depth() {
-                    return (409, json!({"error":"delegation_depth_exceeded"}));
-                }
                 let mut cursor = Some(parent.as_str());
                 while let Some(id) = cursor {
                     let Some(t) = s.tasks.get(id) else { break };
@@ -383,6 +495,38 @@ impl Engine {
                     return (200, visible(&t.data, false));
                 }
             }
+            let mut policy = match crate::preferences::resolved(
+                workspace.as_deref(),
+                session_scope.as_deref(),
+                worker_id.as_deref(),
+            ) {
+                Ok(p) => p,
+                Err(message) => return (400, json!({"error":"invalid_policy","message":message})),
+            };
+            if let Some(policy) = policy.as_mut() {
+                cap_policy(policy);
+            }
+            if let Some(p) = worker_id.as_ref().and_then(|id| s.tasks.get(id)) {
+                if let Some(parent_policy) = &p.policy {
+                    let effective = policy.get_or_insert_with(|| parent_policy.clone());
+                    for key in ["concurrency", "maxTasks", "maxDepth", "timeoutMs"] {
+                        if let (Some(a), Some(b)) =
+                            (effective[key].as_u64(), parent_policy[key].as_u64())
+                        {
+                            effective[key] = json!(a.min(b));
+                        }
+                    }
+                }
+                let depth = p.data["depth"].as_u64().unwrap_or(0) + 1;
+                if depth
+                    > policy
+                        .as_ref()
+                        .and_then(|p| p["maxDepth"].as_u64())
+                        .unwrap_or_else(max_depth)
+                {
+                    return (409, json!({"error":"delegation_depth_exceeded"}));
+                }
+            }
             if let Some(root) = request["rootTaskId"].as_str() {
                 if s.tasks
                     .values()
@@ -390,9 +534,20 @@ impl Engine {
                         t.data["rootTaskId"] == root && t.data.get("parentTaskId").is_some()
                     })
                     .count() as u64
-                    >= max_tasks()
+                    >= policy
+                        .as_ref()
+                        .and_then(|p| p["maxTasks"].as_u64())
+                        .unwrap_or_else(max_tasks)
                 {
                     return (429, json!({"error":"delegation_budget_exhausted"}));
+                }
+            }
+            if let Some(timeout) = policy.as_ref().and_then(|p| p["timeoutMs"].as_u64()) {
+                if body["timeoutMs"].as_u64().is_some_and(|n| n > timeout) {
+                    return (
+                        400,
+                        json!({"error":"invalid_timeout","message":"timeoutMs exceeds delegation policy"}),
+                    );
                 }
             }
             let capacity =
@@ -410,6 +565,10 @@ impl Engine {
                     .and_then(|a| a.get("timeoutMs"))
                     .cloned()
                     .unwrap_or(json!(900000));
+            }
+            if let Some(timeout) = policy.as_ref().and_then(|p| p["timeoutMs"].as_u64()) {
+                data["timeoutMs"] =
+                    json!(data["timeoutMs"].as_u64().unwrap_or(timeout).min(timeout));
             }
             data["id"] = json!(id);
             if data.get("rootTaskId").is_none() {
@@ -433,6 +592,9 @@ impl Engine {
                     cancel: cancel.clone(),
                     token: None,
                     active: false,
+                    policy,
+                    workspace,
+                    session_scope,
                 },
             );
             s.queue.push_back(id.clone());
@@ -561,6 +723,9 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             token: None,
             active,
+            policy: None,
+            workspace: None,
+            session_scope: None,
         }
     }
     #[test]
