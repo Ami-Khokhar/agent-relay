@@ -99,27 +99,6 @@ fn validate_registry(config: &Value) -> Result<Vec<Value>, String> {
     }
     Ok(agents)
 }
-fn check_preferences() -> Result<(), String> {
-    let p = std::env::var_os("AGENT_RELAY_PREFERENCES_FILE")
-        .map(PathBuf::from)
-        .unwrap_or(home()?.join(".config/agent-relay/delegation.json"));
-    match fs::read(p) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("delegation preferences: {e}")),
-        Ok(bytes) => {
-            let v: Value =
-                serde_json::from_slice(&bytes).map_err(|_| "invalid delegation preferences")?;
-            let policies = v
-                .get("policies")
-                .and_then(Value::as_object)
-                .ok_or("invalid delegation preferences")?;
-            if !policies.is_empty() {
-                return Err("configured delegation preferences are unsupported".into());
-            }
-            Ok(())
-        }
-    }
-}
 pub fn run() -> Result<(), String> {
     let host = env("AGENT_RELAY_HOST", "A2A_RELAY_HOST").unwrap_or("127.0.0.1".into());
     if host != "127.0.0.1" && host != "localhost" && host != "::1" {
@@ -143,7 +122,7 @@ pub fn run() -> Result<(), String> {
         serde_json::from_slice(&fs::read(&registry).map_err(|e| format!("registry: {e}"))?)
             .map_err(|e| e.to_string())?;
     let agents = validate_registry(&config)?;
-    check_preferences()?;
+    crate::preferences::resolved(None, None, None)?;
     let owner = Arc::new(crate::client::token()?);
     let state = env("AGENT_RELAY_STATE_DIR", "A2A_RELAY_STATE_DIR")
         .map(PathBuf::from)
@@ -241,7 +220,55 @@ pub fn run() -> Result<(), String> {
                             match body {
                                 Err(_) => (400, json!({"error":"invalid_json"})),
                                 Ok(body) => {
-                                    if path == "/v1/history/tasks" || path == "/v1/history/usage" {
+                                    if path == "/v1/delegation/proposals"
+                                        || path == "/v1/delegation/history"
+                                    {
+                                        if !is_owner {
+                                            (403, json!({"error":"forbidden"}))
+                                        } else if (path.ends_with("proposals") && method != "POST")
+                                            || (path.ends_with("history") && method != "GET")
+                                        {
+                                            (405, json!({"error":"method_not_allowed"}))
+                                        } else if path.ends_with("proposals")
+                                            && !body.as_object().is_some_and(|o| {
+                                                o.keys().all(|k| {
+                                                    [
+                                                        "changes",
+                                                        "reason",
+                                                        "workspace",
+                                                        "sessionId",
+                                                        "taskId",
+                                                    ]
+                                                    .contains(&k.as_str())
+                                                }) && o
+                                                    .get("changes")
+                                                    .and_then(Value::as_object)
+                                                    .is_some_and(|c| !c.is_empty())
+                                                    && o.get("reason")
+                                                        .and_then(Value::as_str)
+                                                        .is_some_and(|r| !r.trim().is_empty())
+                                            })
+                                        {
+                                            (400, json!({"error":"invalid_request"}))
+                                        } else {
+                                            let action = if path.ends_with("proposals") {
+                                                "propose"
+                                            } else {
+                                                "history"
+                                            };
+                                            match crate::preferences::execute(action, &body) {
+                                                Ok(v) => {
+                                                    (if action == "propose" { 201 } else { 200 }, v)
+                                                }
+                                                Err(e) => (
+                                                    400,
+                                                    json!({"error":"invalid_request","message":e}),
+                                                ),
+                                            }
+                                        }
+                                    } else if path == "/v1/history/tasks"
+                                        || path == "/v1/history/usage"
+                                    {
                                         if !is_owner {
                                             (403, json!({"error":"forbidden"}))
                                         } else if method != "GET" {

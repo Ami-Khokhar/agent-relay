@@ -42,7 +42,7 @@ In a second shell, set `AGENT_RELAY_URL=http://127.0.0.1:43125` and `AGENT_RELAY
 
 The daemon also accepts `AGENT_RELAY_MAX_BODY_BYTES` (default 1048576). `A2A_RELAY_*` aliases are supported for server settings. `GET /healthz` is unauthenticated; `/v1/` endpoints require the configured token. Keep this daemon's state directory separate from the Python relay's state: they do not coordinate tasks or share lifecycle. It has no autostart or cutover mechanism.
 
-The Rust service implements a limited registry schema (`agents` with command/stdio/http targets and the supported fields in its validator). Unknown registry or agent fields are rejected. Delegation preferences are not implemented: the default preferences file may be absent or have an empty `policies` object, but configured policies are rejected. Workflow, team, and cloud integrations are unsupported. The Python relay remains the full implementation; this daemon is not a drop-in replacement.
+The Rust service implements a limited registry schema (`agents` with command/stdio/http targets and the supported fields in its validator). Unknown registry or agent fields are rejected. Delegation preferences are loaded and enforced by the daemon. Set `AGENT_RELAY_PREFERENCES_FILE` to select the preferences file; it defaults to `~/.config/agent-relay/delegation.json`. Workflow, team, and cloud integrations are unsupported. The Python relay remains the full implementation; this daemon is not a drop-in replacement.
 
 ## Examples
 
@@ -54,12 +54,16 @@ cargo run --locked -- sessions list
 cargo run --locked -- inbox peek --as my-agent --json
 cargo run --locked -- inspect tasks --limit 50 --json
 cargo run --locked -- inspect usage --json
+cargo run --locked -- preferences show
+cargo run --locked -- preferences history
 cargo run --locked -- mcp
 ```
 
+`preferences` supports `show`, `set`, `reset`, `history`, `proposals`, `approve`, `dismiss`, and interactive `configure` or `wizard` commands. Policy proposals require owner review; approval and dismissal are available through the owner CLI.
+
 `inspect tasks` and `inspect usage` query the local execution ledger without contacting the relay. The ledger defaults to `~/.local/state/agent-relay/executions.sqlite3`; set `AGENT_RELAY_STATE_DIR` (or `A2A_RELAY_STATE_DIR`) to select its directory. These queries open SQLite read-only and reject symlinks in the path.
 
-`mcp` runs a line-oriented JSON-RPC stdio server. It exposes 16 tools to the owner: eight relay status/history/inbox tools and eight task tools. In worker context, only the eight task tools are exposed; calls use the worker's bound credentials and are scoped by the relay. Team context is unsupported.
+`mcp` runs a line-oriented JSON-RPC stdio server. It exposes 18 tools to the owner: eight relay status/history/inbox tools, two policy proposal/history tools, and eight task tools. In worker context, only the eight task tools are exposed; calls use the worker's bound credentials and are scoped by the relay. Team context is unsupported.
 
 Task MCP tools include `list_agents`, `delegate`, `get_task`, `list_tasks`, `wait_task`, `cancel_task`, `get_usage`, and `get_delegation_policy`. For example, call `delegate` with `agentId` and `input` (optionally `waitMs`) to submit work, then call `wait_task` with the returned `taskId` and optional `maxWaitMs` to check for completion. Wait requests above the daemon's supported limit are rejected; the Rust client does not automatically clamp or retry them. A timeout or failed wait does not retry task submission, so use `get_task` or `wait_task` to check an already-created task.
 

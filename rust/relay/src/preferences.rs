@@ -1,0 +1,605 @@
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const LIMITS: [(&str, i64, i64); 6] = [
+    ("concurrency", 1, 100),
+    ("maxTasks", 1, 1000),
+    ("maxDepth", 0, 20),
+    ("timeoutMs", 1, 86400000),
+    ("retries", 0, 100),
+    ("reviewers", 0, 100),
+];
+fn preset(name: &str) -> Value {
+    match name {
+        "conservative" => {
+            json!({"mode":"explicit","concurrency":1,"maxTasks":2,"maxDepth":0,"timeoutMs":300000,"retries":0,"reviewers":0})
+        }
+        "aggressive" => {
+            json!({"mode":"proactive","concurrency":6,"maxTasks":15,"maxDepth":2,"timeoutMs":1800000,"retries":2,"reviewers":2})
+        }
+        _ => {
+            json!({"mode":"balanced","concurrency":3,"maxTasks":6,"maxDepth":1,"timeoutMs":900000,"retries":1,"reviewers":1})
+        }
+    }
+}
+fn validate(v: &Value) -> Result<(), String> {
+    let m = v
+        .as_object()
+        .filter(|m| !m.is_empty())
+        .ok_or("changes must be a nonempty object")?;
+    let mut unknown: Vec<_> = m
+        .keys()
+        .filter(|k| {
+            !["profile", "mode", "routing", "guidance"].contains(&k.as_str())
+                && !LIMITS.iter().any(|(n, _, _)| n == &k.as_str())
+        })
+        .cloned()
+        .collect();
+    unknown.sort();
+    if !unknown.is_empty() {
+        return Err(format!("unknown preference: {}", unknown.join(", ")));
+    }
+    if m.contains_key("profile")
+        && !matches!(
+            m["profile"].as_str(),
+            Some("conservative" | "medium" | "aggressive")
+        )
+    {
+        return Err("invalid profile".into());
+    }
+    if m.contains_key("mode")
+        && !matches!(
+            m["mode"].as_str(),
+            Some("explicit" | "balanced" | "proactive")
+        )
+    {
+        return Err("invalid mode".into());
+    }
+    for (key, lo, hi) in LIMITS {
+        if let Some(v) = m.get(key) {
+            if !v.as_i64().is_some_and(|n| n >= lo && n <= hi) {
+                return Err(format!("invalid {key}"));
+            }
+        }
+    }
+    if let Some(v) = m.get("guidance") {
+        if !v.as_str().is_some_and(|s| s.chars().count() <= 10000) {
+            return Err("invalid guidance".into());
+        }
+    }
+    if let Some(v) = m.get("routing") {
+        let routes = v.as_object().ok_or("invalid routing")?;
+        if routes
+            .keys()
+            .any(|k| !["light", "scoped", "review"].contains(&k.as_str()))
+        {
+            return Err("invalid routing".into());
+        }
+        if routes.values().any(|v| {
+            !v.is_null()
+                && !v
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 256)
+        }) {
+            return Err("invalid routing agent".into());
+        }
+    }
+    Ok(())
+}
+fn scope(kind: &str, value: &str) -> Result<String, String> {
+    if value.trim().is_empty() || value.chars().count() > 4096 {
+        return Err("scope must be a nonempty string".into());
+    }
+    if kind != "workspace" {
+        if value.chars().count() > 128 {
+            return Err("scope must be a nonempty string of at most 128 characters".into());
+        }
+        return Ok(format!("{kind}:{value}"));
+    }
+    let expanded = if value == "~" || value.starts_with("~/") {
+        format!(
+            "{}{}",
+            std::env::var("HOME").map_err(|_| "invalid workspace path")?,
+            &value[1..]
+        )
+    } else {
+        value.to_owned()
+    };
+    let p = Path::new(&expanded);
+    if !p.is_absolute() {
+        return Err("workspace must be an absolute path".into());
+    }
+    // Resolve existing ancestors, while allowing paths that do not yet exist.
+    let mut ancestor = p;
+    let mut tail = Vec::new();
+    while !ancestor.exists() {
+        if let Some(name) = ancestor.file_name() {
+            tail.push(name.to_owned());
+        }
+        ancestor = ancestor.parent().ok_or("invalid workspace path")?;
+    }
+    let mut resolved = ancestor
+        .canonicalize()
+        .map_err(|_| "invalid workspace path")?;
+    for part in tail.iter().rev() {
+        resolved.push(part);
+    }
+    let mut normalized = PathBuf::new();
+    for c in resolved.components() {
+        match c {
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            std::path::Component::CurDir => {}
+            x => normalized.push(x.as_os_str()),
+        }
+    }
+    Ok(format!("workspace:{}", normalized.display()))
+}
+fn read() -> Result<Value, String> {
+    let path = std::env::var_os("AGENT_RELAY_PREFERENCES_FILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+                .join(".config/agent-relay/delegation.json")
+        });
+    let path = if path.starts_with("~") {
+        PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+            .join(path.strip_prefix("~").unwrap())
+    } else {
+        path
+    };
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(json!({"version":1,"revision":0,"policies":{},"history":[],"proposals":[]}))
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    let data: Value =
+        serde_json::from_slice(&bytes).map_err(|_| "invalid delegation preferences file")?;
+    let invalid = || "invalid delegation preferences file".to_string();
+    if data["version"] != 1
+        || !data["revision"].is_i64()
+        || !data["policies"].is_object()
+        || !data["history"].is_array()
+        || !data["proposals"].is_array()
+    {
+        return Err(invalid());
+    }
+    for entry in data["policies"].as_object().unwrap().values() {
+        if !entry.is_object() || (!entry["expiresAt"].is_null() && !entry["expiresAt"].is_number())
+        {
+            return Err(invalid());
+        }
+        validate(&entry["changes"])?;
+    }
+    for item in data["proposals"].as_array().unwrap() {
+        if !item.is_object()
+            || !item["id"].is_string()
+            || !matches!(
+                item["status"].as_str(),
+                Some("pending" | "approved" | "dismissed")
+            )
+            || !item["scope"].is_string()
+            || !item["revision"].is_i64()
+            || !item["reason"].is_string()
+        {
+            return Err(invalid());
+        }
+        let s = item["scope"].as_str().unwrap();
+        if s != "global" {
+            let (k, v) = s.split_once(':').ok_or_else(invalid)?;
+            if !["workspace", "session", "task"].contains(&k) {
+                return Err(invalid());
+            }
+            scope(k, v)?;
+        }
+        validate(&item["changes"])?;
+    }
+    Ok(data)
+}
+fn scopes(
+    workspace: Option<&str>,
+    session: Option<&str>,
+    task: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let mut out = vec!["global".into()];
+    if let Some(w) = workspace {
+        let s = scope("workspace", w)?;
+        let p = Path::new(&s[10..]);
+        let mut parents: Vec<_> = p
+            .ancestors()
+            .map(|p| format!("workspace:{}", p.display()))
+            .collect();
+        parents.reverse();
+        out.extend(parents);
+    }
+    if let Some(s) = session {
+        out.push(scope("session", s)?);
+    }
+    if let Some(t) = task {
+        out.push(scope("task", t)?);
+    }
+    Ok(out)
+}
+fn resolve(data: &Value, scopes: &[String]) -> Option<Value> {
+    let mut result = preset("medium");
+    result["profile"] = json!("medium");
+    result["routing"] = json!({"light":null,"scoped":null,"review":null});
+    let mut ceilings = HashMap::new();
+    let mut found = false;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64();
+    for s in scopes {
+        let Some(entry) = data["policies"].get(s) else {
+            continue;
+        };
+        if entry["expiresAt"].as_f64().is_some_and(|t| t <= now) {
+            continue;
+        }
+        found = true;
+        let changes = entry["changes"].as_object().unwrap();
+        if let Some(profile) = changes.get("profile").and_then(Value::as_str) {
+            for (k, v) in preset(profile).as_object().unwrap() {
+                result[k] = v.clone();
+            }
+        }
+        for (k, v) in changes {
+            if k == "routing" {
+                for (route, value) in v.as_object().unwrap() {
+                    result["routing"][route] = value.clone();
+                }
+            } else {
+                result[k] = v.clone();
+            }
+        }
+        for (k, ceiling) in &ceilings {
+            let n = result[*k].as_i64().unwrap().min(*ceiling);
+            result[*k] = json!(n);
+        }
+        for (k, _, _) in LIMITS {
+            if changes.contains_key(k) {
+                ceilings.insert(k, result[k].as_i64().unwrap());
+            }
+        }
+    }
+    found.then_some(result)
+}
+pub fn resolved(
+    workspace: Option<&str>,
+    session: Option<&str>,
+    task: Option<&str>,
+) -> Result<Option<Value>, String> {
+    let data = read()?;
+    Ok(resolve(&data, &scopes(workspace, session, task)?))
+}
+pub fn effective(
+    workspace: Option<&str>,
+    session: Option<&str>,
+    task: Option<&str>,
+) -> Result<Value, String> {
+    Ok(resolved(workspace, session, task)?.unwrap_or_else(|| {
+        let mut v = preset("medium");
+        v["profile"] = json!("medium");
+        v["routing"] = json!({"light":null,"scoped":null,"review":null});
+        v
+    }))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn overlays_and_ceilings() {
+        let data = json!({"policies":{"global":{"changes":{"concurrency":2,"routing":{"light":"a"}}},"session:s":{"changes":{"profile":"aggressive","routing":{"review":"b"}}}}});
+        let v = resolve(&data, &["global".into(), "session:s".into()]).unwrap();
+        assert_eq!(v["concurrency"], 2);
+        assert_eq!(v["maxTasks"], 15);
+        assert_eq!(
+            v["routing"],
+            json!({"light":"a","scoped":null,"review":"b"})
+        );
+    }
+    #[test]
+    fn validation() {
+        assert!(validate(&json!({"concurrency":true})).is_err());
+        assert!(validate(&json!({"routing":{"light":null}})).is_ok());
+    }
+}
+
+fn write_path() -> PathBuf {
+    let p = std::env::var_os("AGENT_RELAY_PREFERENCES_FILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+                .join(".config/agent-relay/delegation.json")
+        });
+    if p.starts_with("~") {
+        PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+            .join(p.strip_prefix("~").unwrap())
+    } else {
+        p
+    }
+}
+fn now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+fn active(entry: &Value) -> bool {
+    entry["expiresAt"].as_f64().is_none_or(|t| t > now())
+}
+fn apply(target: &mut Value, changes: &Value) {
+    let m = changes.as_object().unwrap();
+    if let Some(p) = m.get("profile").and_then(Value::as_str) {
+        for (k, v) in preset(p).as_object().unwrap() {
+            target[k] = v.clone();
+        }
+    }
+    for (k, v) in m {
+        if k == "routing" {
+            if !target["routing"].is_object() {
+                target["routing"] = json!({});
+            }
+            for (r, x) in v.as_object().unwrap() {
+                target["routing"][r] = x.clone();
+            }
+        } else {
+            target[k] = v.clone();
+        }
+    }
+}
+fn audit(data: &mut Value, action: &str, scope: &str, details: Value) {
+    let h = data["history"].as_array_mut().unwrap();
+    h.push(json!({"action":action,"scope":scope,"at":now(),"details":details}));
+    if h.len() > 200 {
+        h.drain(..h.len() - 200);
+    }
+}
+fn set(data: &mut Value, scope: &str, changes: &Value) {
+    let old = &data["policies"][scope];
+    let mut combined = if old.is_object() && active(old) {
+        old["changes"].clone()
+    } else {
+        json!({})
+    };
+    apply(&mut combined, changes);
+    data["policies"][scope] = json!({"changes":combined,"expiresAt": if scope.starts_with("session:") || scope.starts_with("task:") { Some(now()+86400.0) } else { None }});
+    data["revision"] = json!(data["revision"].as_i64().unwrap().saturating_add(1));
+    audit(data, "set", scope, changes.clone());
+}
+type Context<'a> = (Option<&'a str>, Option<&'a str>, Option<&'a str>);
+fn context(args: &Value) -> Result<Context<'_>, String> {
+    fn arg<'a>(v: &'a Value, k: &str) -> Result<Option<&'a str>, String> {
+        match v.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s)),
+            _ => Err("scope must be a nonempty string".into()),
+        }
+    }
+    Ok((
+        arg(args, "workspace")?,
+        arg(args, "sessionId")?,
+        arg(args, "taskId")?,
+    ))
+}
+fn one_scope(args: &Value) -> Result<String, String> {
+    let (w, s, t) = context(args)?;
+    if [w, s, t].iter().filter(|v| v.is_some()).count() > 1 {
+        return Err("choose only one scope".into());
+    }
+    if let Some(v) = w {
+        scope("workspace", v)
+    } else if let Some(v) = s {
+        scope("session", v)
+    } else if let Some(v) = t {
+        scope("task", v)
+    } else {
+        Ok("global".into())
+    }
+}
+fn effective_data(
+    data: &Value,
+    w: Option<&str>,
+    s: Option<&str>,
+    t: Option<&str>,
+) -> Result<Value, String> {
+    Ok(resolve(data, &scopes(w, s, t)?).unwrap_or_else(|| {
+        let mut v = preset("medium");
+        v["profile"] = json!("medium");
+        v["routing"] = json!({"light":null,"scoped":null,"review":null});
+        v
+    }))
+}
+fn proposal_context(s: &str) -> (Option<&str>, Option<&str>, Option<&str>) {
+    if let Some(v) = s.strip_prefix("workspace:") {
+        (Some(v), None, None)
+    } else if let Some(v) = s.strip_prefix("session:") {
+        (None, Some(v), None)
+    } else if let Some(v) = s.strip_prefix("task:") {
+        (None, None, Some(v))
+    } else {
+        (None, None, None)
+    }
+}
+fn decide_index(data: &Value, id: &str) -> Result<usize, String> {
+    data["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|p| p["id"] == id && p["status"] == "pending")
+        .ok_or_else(|| "proposal not found or already decided".into())
+}
+fn mutate(data: &mut Value, action: &str, args: &Value) -> Result<Value, String> {
+    match action {
+        "set" => {
+            let sc = one_scope(args)?;
+            let changes = &args["changes"];
+            validate(changes)?;
+            set(data, &sc, changes);
+            let (w, s, t) = context(args)?;
+            effective_data(data, w, s, t)
+        }
+        "reset" => {
+            let sc = one_scope(args)?;
+            data["policies"].as_object_mut().unwrap().remove(&sc);
+            data["revision"] = json!(data["revision"].as_i64().unwrap().saturating_add(1));
+            audit(data, "reset", &sc, Value::Null);
+            let (w, s, t) = context(args)?;
+            effective_data(data, w, s, t)
+        }
+        "propose" => {
+            let sc = one_scope(args)?;
+            let changes = &args["changes"];
+            validate(changes)?;
+            let reason = args["reason"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty() && s.chars().count() <= 10000)
+                .ok_or("reason must be a nonempty string")?;
+            let id = uuid::Uuid::new_v4().simple().to_string();
+            let p = json!({"id":id,"status":"pending","scope":sc,"changes":changes,"reason":reason,"revision":data["revision"],"at":now()});
+            let ps = data["proposals"].as_array_mut().unwrap();
+            ps.push(p.clone());
+            if ps.len() > 200 {
+                ps.drain(..ps.len() - 200);
+            }
+            audit(data, "propose", &sc, json!({"id":id}));
+            Ok(p)
+        }
+        "approve" | "dismiss" => {
+            let id = args["proposalId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("invalid proposal id")?;
+            let i = decide_index(data, id)?;
+            let p = data["proposals"][i].clone();
+            if action == "approve" {
+                if p["revision"] != data["revision"] {
+                    return Err("proposal is stale; create a new proposal".into());
+                }
+                validate(&p["changes"])?;
+                set(data, p["scope"].as_str().unwrap(), &p["changes"]);
+            }
+            let status = if action == "approve" {
+                "approved"
+            } else {
+                "dismissed"
+            };
+            data["proposals"][i]["status"] = json!(status);
+            audit(data, status, p["scope"].as_str().unwrap(), json!({"id":id}));
+            Ok(data["proposals"][i].clone())
+        }
+        _ => Err("unknown preference action".into()),
+    }
+}
+#[cfg(unix)]
+fn with_write(action: &str, args: &Value) -> Result<Value, String> {
+    use std::io::Write;
+    use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
+    let path = write_path();
+    let parent = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let lockpath = std::ffi::OsString::from(format!("{}.lock", path.display()));
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(lockpath)
+        .map_err(|e| e.to_string())?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let result = (|| {
+        let mut data = read()?;
+        data["policies"]
+            .as_object_mut()
+            .unwrap()
+            .retain(|_, v| active(v));
+        let value = mutate(&mut data, action, args)?;
+        let temp = parent.join(format!(".delegation-{}", uuid::Uuid::new_v4().simple()));
+        let res = (|| {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temp)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_writer(&mut f, &data).map_err(|e| e.to_string())?;
+            f.write_all(b"\n").map_err(|e| e.to_string())?;
+            f.sync_all().map_err(|e| e.to_string())?;
+            std::fs::rename(&temp, &path).map_err(|e| e.to_string())?;
+            Ok(value)
+        })();
+        if res.is_err() {
+            let _ = std::fs::remove_file(temp);
+        }
+        res
+    })();
+    unsafe {
+        libc::flock(lock.as_raw_fd(), libc::LOCK_UN);
+    }
+    result
+}
+#[cfg(not(unix))]
+fn with_write(_action: &str, _args: &Value) -> Result<Value, String> {
+    Err("preference writes unsupported on this platform".into())
+}
+pub fn execute(action: &str, args: &Value) -> Result<Value, String> {
+    match action {
+        "history" => Ok(read()?["history"].clone()),
+        "proposals" => Ok(read()?["proposals"].clone()),
+        "preview" => {
+            let mut data = read()?;
+            let id = args["proposalId"].as_str().unwrap_or("");
+            let i = decide_index(&data, id)?;
+            let p = data["proposals"][i].clone();
+            if p["revision"] != data["revision"] {
+                return Err("proposal is stale; create a new proposal".into());
+            }
+            let sc = p["scope"].as_str().unwrap();
+            let (w, s, t) = proposal_context(sc);
+            let before = effective_data(&data, w, s, t)?;
+            set(&mut data, sc, &p["changes"]);
+            let after = effective_data(&data, w, s, t)?;
+            Ok(json!({"proposal":p,"before":before,"after":after}))
+        }
+        "set" | "reset" | "propose" | "approve" | "dismiss" => with_write(action, args),
+        _ => Err("unknown preference action".into()),
+    }
+}
+#[cfg(test)]
+mod write_tests {
+    use super::*;
+    #[test]
+    fn proposal_lifecycle_and_staleness() {
+        let mut d = json!({"revision":0,"policies":{},"history":[],"proposals":[]});
+        let p = mutate(
+            &mut d,
+            "propose",
+            &json!({"changes":{"concurrency":2},"reason":"test"}),
+        )
+        .unwrap();
+        mutate(&mut d, "approve", &json!({"proposalId":p["id"]})).unwrap();
+        assert_eq!(d["policies"]["global"]["changes"]["concurrency"], 2);
+        let p = mutate(
+            &mut d,
+            "propose",
+            &json!({"changes":{"retries":2},"reason":"test"}),
+        )
+        .unwrap();
+        mutate(&mut d, "reset", &json!({})).unwrap();
+        assert!(mutate(&mut d, "approve", &json!({"proposalId":p["id"]})).is_err());
+    }
+}

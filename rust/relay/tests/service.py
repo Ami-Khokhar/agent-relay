@@ -27,14 +27,38 @@ class ServiceTest(unittest.TestCase):
             self.port = sock.getsockname()[1]
         agents = Path(self.tmp.name) / 'agents.json'
         worker = Path(self.tmp.name) / 'worker.py'
-        worker.write_text('''import json, os, sys, time, urllib.request
+        worker.write_text('''import json, os, sys, time, urllib.request, urllib.error
 request = json.load(sys.stdin)
 token = os.environ["AGENT_RELAY_WORKER_TOKEN"]
 parent = os.environ["AGENT_RELAY_PARENT_TASK_ID"]
 body = json.dumps({"agentId": "echo", "input": "child"}).encode()
 req = urllib.request.Request(os.environ["RELAY_URL"] + "/v1/tasks", data=body, headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
-with urllib.request.urlopen(req) as response:
-    child = json.load(response)
+try:
+    with urllib.request.urlopen(req) as response:
+        child = json.load(response)
+except urllib.error.HTTPError as exc:
+    if request["task"]["input"] != "expect-depth-rejection":
+        raise
+    child = {"status": exc.code, "body": json.load(exc)}
+    checks = {}
+    for method, path, data in [("GET", "/v1/delegation/history", None),
+                               ("POST", "/v1/delegation/proposals", b'{}')]:
+        restricted = urllib.request.Request(os.environ["RELAY_URL"] + path, data=data,
+                    headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"}, method=method)
+        try:
+            urllib.request.urlopen(restricted).close()
+            checks[path] = 200
+        except urllib.error.HTTPError as denied:
+            checks[path] = denied.code
+    for suffix in ["?taskId=" + parent, "?taskId=wrong", "?sessionId=other"]:
+        query = urllib.request.Request(os.environ["RELAY_URL"] + "/v1/delegation/policy" + suffix,
+                    headers={"Authorization": "Bearer " + token})
+        try:
+            with urllib.request.urlopen(query) as response:
+                checks[suffix] = response.status
+        except urllib.error.HTTPError as denied:
+            checks[suffix] = denied.code
+    child["restricted"] = checks
 with open(os.environ["RESULT_FILE"], "w") as f:
     json.dump({"token": token, "parent": parent, "child": child}, f)
 print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", "output": request["task"]["input"]}))
@@ -71,7 +95,8 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.env = dict(os.environ, AGENT_RELAY_STATE_DIR=self.tmp.name,
                         AGENT_RELAY_TOKEN=TOKEN, AGENT_RELAY_PORT=str(self.port),
                         AGENT_RELAY_AGENTS_FILE=str(agents), A2A_AGENTS_FILE=str(agents),
-                        AGENT_RELAY_MAX_ACTIVE='1')
+                        AGENT_RELAY_MAX_ACTIVE='1',
+                        AGENT_RELAY_PREFERENCES_FILE=str(Path(self.tmp.name) / 'preferences.json'))
         self.proc = None
         self.addCleanup(self.stop)
         self.start()
@@ -128,6 +153,77 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                 return value
             time.sleep(.05)
         self.fail('task did not reach %s: %s' % (statuses, value))
+
+    def set_python_policy(self, changes):
+        script = "import delegation_preferences as p; p.set_policy(" + repr(changes) + ")"
+        env = dict(self.env, PYTHONPATH=str(Path(__file__).resolve().parents[3] / 'src'))
+        subprocess.run([sys.executable, '-c', script], env=env, check=True)
+
+    def test_python_preferences_enforce_timeout_and_concurrency(self):
+        self.set_python_policy({'concurrency': 1, 'timeoutMs': 500})
+        self.assertEqual(self.request('POST', '/v1/tasks',
+                                     {'agentId': 'slow', 'input': 'x', 'timeoutMs': 501})[0], 400)
+        first = self.submit('slow')
+        self.wait(first, ('running',))
+        second = self.submit('slow')
+        self.assertEqual(self.request('GET', '/v1/tasks/' + second['id'])[1]['status'], 'queued')
+        self.assertEqual(self.wait(first)['status'], 'timed_out')
+        self.assertEqual(self.wait(second)['status'], 'timed_out')
+
+    def test_python_depth_policy_and_worker_owner_restrictions(self):
+        self.set_python_policy({'maxDepth': 0})
+        root = self.submit('lead', 'expect-depth-rejection')
+        self.assertEqual(self.wait(root)['status'], 'completed')
+        info = json.loads(self.worker_result.read_text())
+        child = info['child']
+        self.assertEqual(child['status'], 409)
+        self.assertEqual(child['body']['error'], 'delegation_depth_exceeded')
+        self.assertEqual(child['restricted'], {'/v1/delegation/history': 403,
+                                               '/v1/delegation/proposals': 403,
+                                               '?taskId=' + info['parent']: 200,
+                                               '?taskId=wrong': 403, '?sessionId=other': 403})
+
+    def test_proposal_round_trip_with_python(self):
+        self.set_python_policy({'concurrency': 1})
+        status, proposal = self.request('POST', '/v1/delegation/proposals',
+                                        {'changes': {'timeoutMs': 250}, 'reason': 'test'})
+        self.assertEqual(status, 201)
+        status, history = self.request('GET', '/v1/delegation/history')
+        self.assertEqual(status, 200)
+        self.assertIn(proposal['id'], json.dumps(history))
+        self.assertIn(self.request('POST', '/v1/delegation/approve',
+                                   {'proposalId': proposal['id']})[0], (404, 405))
+        env = dict(self.env, PYTHONPATH=str(Path(__file__).resolve().parents[3] / 'src'))
+        script = ("import delegation_preferences as p; "
+                  "assert p.proposals()[-1]['id'] == " + repr(proposal['id']) + "; "
+                  "p.approve(" + repr(proposal['id']) + ")")
+        subprocess.run([sys.executable, '-c', script], env=env, check=True)
+        self.assertEqual(self.wait(self.submit('slow'))['status'], 'timed_out')
+
+    def test_replay_after_timeout_cap_tightens(self):
+        self.set_python_policy({'timeoutMs': 2000})
+        original = self.submit('slow', requestId='policy-replay', timeoutMs=1500)
+        self.set_python_policy({'timeoutMs': 100})
+        replay = self.submit('slow', requestId='policy-replay', timeoutMs=1500)
+        self.assertEqual(replay['id'], original['id'])
+
+    def test_workspace_and_session_policy_overrides(self):
+        env = dict(self.env, PYTHONPATH=str(Path(__file__).resolve().parents[3] / 'src'))
+        script = ("import delegation_preferences as p; "
+                  "p.set_policy({'timeoutMs': 900}); "
+                  "p.set_policy({'timeoutMs': 600}, workspace=" + repr(self.tmp.name) + "); "
+                  "p.set_policy({'timeoutMs': 300}, session_id='scope-test')")
+        subprocess.run([sys.executable, '-c', script], env=env, check=True)
+        from urllib.parse import urlencode
+        path = '/v1/delegation/policy?'
+        status, value = self.request('GET', path + urlencode({'workspace': self.tmp.name}))
+        self.assertEqual(status, 200)
+        self.assertEqual(value['policy']['timeoutMs'], 600)
+        status, value = self.request('GET', path + urlencode({'workspace': self.tmp.name, 'sessionId': 'scope-test'}))
+        self.assertEqual(status, 200)
+        self.assertEqual(value['policy']['timeoutMs'], 300)
+        self.assertEqual(self.request('POST', '/v1/tasks', {'agentId': 'slow', 'input': 'x',
+                         'sessionId': 'scope-test', 'timeoutMs': 301})[0], 400)
 
     def test_named_sessions(self):
         status, session = self.request('POST', '/v1/sessions', {'name': ' First '})
