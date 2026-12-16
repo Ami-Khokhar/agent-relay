@@ -5,6 +5,8 @@ mod http_adapter;
 mod journal;
 mod ledger;
 mod mcp;
+mod preferences;
+mod preferences_cli;
 mod service;
 mod sessions;
 mod tasks;
@@ -34,6 +36,7 @@ enum Command {
     },
     Inspect(Inspect),
     Mcp,
+    Preferences(preferences_cli::Preferences),
 }
 #[derive(Args)]
 struct Inbox {
@@ -298,6 +301,10 @@ fn run() -> Result<(), String> {
         Command::Status { json } => {
             owner()?;
             (client::request("GET", "/v1/status", None)?, !json)
+        }
+        Command::Preferences(p) => {
+            preferences_cli::run(p)?;
+            return Ok(());
         }
         Command::Mcp => {
             let is_worker = client::worker_context()?;
