@@ -20,6 +20,23 @@ const CONV: &[&str] = &[
 ];
 fn spec(name: &str) -> Option<(&'static str, Vec<&'static str>, Vec<&'static str>)> {
     Some(match name {
+        "run_workflow" => ("workflows_run", vec!["spec", "waitMs"], vec!["spec"]),
+        "get_workflow" => (
+            "workflows_get",
+            vec!["workflowId", "view", "step", "maxWaitMs"],
+            vec!["workflowId"],
+        ),
+        "list_workflows" => (
+            "workflows_list",
+            vec!["sessionId", "status", "limit"],
+            vec![],
+        ),
+        "cancel_workflow" => ("workflows_cancel", vec!["workflowId"], vec!["workflowId"]),
+        "resume_workflow" => (
+            "workflows_resume",
+            vec!["workflowId", "waitMs"],
+            vec!["workflowId"],
+        ),
         "get_relay_status" => ("status", vec![], vec![]),
         "propose_policy_change" => (
             "proposals",
@@ -61,6 +78,12 @@ fn tool(name: &str) -> Value {
             key.into(),
             match key {
                 "changes" => json!({"type":"object","minProperties":1,"additionalProperties":false,"properties":{"profile":{"enum":["conservative","medium","aggressive"]},"mode":{"enum":["explicit","balanced","proactive"]},"concurrency":{"type":"integer","minimum":1,"maximum":100},"maxTasks":{"type":"integer","minimum":1,"maximum":1000},"maxDepth":{"type":"integer","minimum":0,"maximum":20},"timeoutMs":{"type":"integer","minimum":1,"maximum":86400000},"retries":{"type":"integer","minimum":0,"maximum":100},"reviewers":{"type":"integer","minimum":0,"maximum":100},"routing":{"type":"object","additionalProperties":false,"properties":{"light":{"type":["string","null"],"minLength":1,"maxLength":256},"scoped":{"type":["string","null"],"minLength":1,"maxLength":256},"review":{"type":["string","null"],"minLength":1,"maxLength":256}}},"guidance":{"type":"string","maxLength":10000}}}),
+                "spec" => json!({"type":"object","additionalProperties":false,"required":["steps"],"properties":{"name":{"type":"string","minLength":1,"maxLength":128},"sessionId":{"type":"string","minLength":1,"maxLength":128},"requestId":{"type":"string","minLength":1,"maxLength":128},"steps":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","additionalProperties":false,"required":["id","agentId","input"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9_.~-]+$"},"agentId":{"type":"string","minLength":1,"maxLength":128},"input":{"type":"string","minLength":1},"needs":{"type":"array","items":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9_.~-]+$"}},"needsPolicy":{"enum":["any","all"]},"foreach":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":1024}},"retries":{"type":"integer","minimum":0,"maximum":5},"failIfOutputMatches":{"type":"string","minLength":1},"repeat":{"type":"object","additionalProperties":false,"required":["max","untilOutputMatches"],"properties":{"max":{"type":"integer","minimum":1,"maximum":10},"untilOutputMatches":{"type":"string","minLength":1}}},"timeoutMs":{"type":"integer","minimum":1}}}}}}),
+                "waitMs" | "maxWaitMs" => json!({"type":"integer","minimum":1}),
+                "view" => json!({"type":"string","enum":["summary"]}),
+                "status" if name == "list_workflows" => json!({"type":"string","enum":["queued","running","completed","failed","cancelled"]}),
+                "workflowId" => json!({"type":"string","minLength":1,"maxLength":128}),
+                "step" => json!({"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9_.~-]+$"}),
                 "limit" => json!({"type":"integer","minimum":1}),
                 "lease" => json!({"type":"integer","minimum":2,"maximum":300,"description":"Claim lease in seconds (default 30). Unacknowledged deliveries can be redelivered after it expires."}),
                 "recipient" => json!({"type":"string","minLength":1,"description":"Recipient identity, for example codex."}),
@@ -71,6 +94,11 @@ fn tool(name: &str) -> Value {
         );
     }
     let description = match name {
+        "run_workflow" => "Submit a workflow spec and optionally wait for completion.",
+        "get_workflow" => "Read a workflow, optionally selecting a step or summary and waiting for completion.",
+        "list_workflows" => "List workflow runs, optionally filtered by session and status.",
+        "cancel_workflow" => "Cancel a workflow and its tasks.",
+        "resume_workflow" => "Resume a workflow from its journal, optionally waiting for completion.",
         "propose_policy_change" => "Propose a delegation policy change for owner review.",
         "list_policy_changes" => "List global delegation policy change history.",
         "get_relay_status" => "Read a local overview of relay availability and activity.",
@@ -95,6 +123,11 @@ fn handle(r: &Value, owner: bool) -> Result<Value, (i32, String)> {
         "tools/list" => {
             let mut tools: Vec<_> = if owner {
                 [
+                    "run_workflow",
+                    "get_workflow",
+                    "list_workflows",
+                    "cancel_workflow",
+                    "resume_workflow",
                     "get_relay_status",
                     "propose_policy_change",
                     "list_policy_changes",
@@ -149,6 +182,24 @@ fn handle(r: &Value, owner: bool) -> Result<Value, (i32, String)> {
                     return Err(invalid("Unknown argument"));
                 }
                 let valid = match k.as_str() {
+                    "spec" => v.is_object(),
+                    "waitMs" | "maxWaitMs" => v.as_u64().is_some_and(|n| n > 0),
+                    "view" => v == "summary",
+                    "status" if endpoint == "workflows_list" => v.as_str().is_some_and(|s| {
+                        ["queued", "running", "completed", "failed", "cancelled"].contains(&s)
+                    }),
+                    "workflowId" if endpoint.starts_with("workflows_") => v
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty() && s.len() <= 128 && s != "." && s != ".."),
+                    "sessionId" if endpoint.starts_with("workflows_") => {
+                        v.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 128)
+                    }
+                    "step" => v.as_str().is_some_and(|s| {
+                        !s.is_empty()
+                            && s.len() <= 128
+                            && s.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"_.~-".contains(&b))
+                    }),
                     "changes" => v.as_object().is_some_and(|o| !o.is_empty()),
                     "limit" => v.as_u64().is_some_and(|n| n > 0),
                     "lease" => v.as_u64().is_some_and(|n| (2..=300).contains(&n)),
@@ -158,6 +209,9 @@ fn handle(r: &Value, owner: bool) -> Result<Value, (i32, String)> {
                 if !valid {
                     return Err(invalid(&format!("Invalid {k}")));
                 }
+            }
+            if endpoint.starts_with("workflows_") {
+                return workflow_call(endpoint, args);
             }
             let inbox = ["peek", "claim", "ack", "release"].contains(&endpoint);
             let proposal = endpoint == "proposals";
@@ -200,6 +254,126 @@ fn handle(r: &Value, owner: bool) -> Result<Value, (i32, String)> {
         }
         _ => Err((-32601, "Method not found".into())),
     }
+}
+fn workflow_call(
+    endpoint: &str,
+    args: &serde_json::Map<String, Value>,
+) -> Result<Value, (i32, String)> {
+    let encode = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
+    let mut selectors = url::form_urlencoded::Serializer::new(String::new());
+    if endpoint == "workflows_list" {
+        for (k, v) in args {
+            selectors.append_pair(
+                k,
+                &v.as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| v.to_string()),
+            );
+        }
+    } else {
+        for k in ["view", "step"] {
+            if let Some(v) = args.get(k).and_then(Value::as_str) {
+                selectors.append_pair(k, v);
+            }
+        }
+    }
+    let query = selectors.finish();
+    let path = if endpoint == "workflows_run" || endpoint == "workflows_list" {
+        "/v1/workflows".to_owned()
+    } else {
+        format!(
+            "/v1/workflows/{}",
+            encode(args["workflowId"].as_str().unwrap())
+        )
+    };
+    let path = if endpoint == "workflows_resume" {
+        format!("{path}/resume")
+    } else {
+        path
+    };
+    let path = if query.is_empty() {
+        path
+    } else {
+        format!("{path}?{query}")
+    };
+    let method = match endpoint {
+        "workflows_run" | "workflows_resume" => "POST",
+        "workflows_cancel" => "DELETE",
+        _ => "GET",
+    };
+    let result = crate::client::request(
+        method,
+        &path,
+        if method == "POST" {
+            args.get("spec")
+        } else {
+            None
+        },
+    );
+    let mut value = match result {
+        Ok(v) => v,
+        Err(e) => return Ok(json!({"content":[{"type":"text","text":e}],"isError":true})),
+    };
+    let wait = args
+        .get(
+            if endpoint == "workflows_run" || endpoint == "workflows_resume" {
+                "waitMs"
+            } else {
+                "maxWaitMs"
+            },
+        )
+        .and_then(Value::as_u64);
+    if let Some(ms) = wait {
+        let id = if endpoint == "workflows_run" {
+            value["id"].as_str().unwrap_or("").to_owned()
+        } else {
+            args["workflowId"].as_str().unwrap().to_owned()
+        };
+        let start = std::time::Instant::now();
+        let limit = ms.min(600_000);
+        while !id.is_empty()
+            && matches!(value["status"].as_str(), Some("queued" | "running"))
+            && start.elapsed().as_millis() < limit as u128
+        {
+            let remaining = limit
+                .saturating_sub(start.elapsed().as_millis() as u64)
+                .clamp(1, 5000);
+            let mut p = format!("/v1/workflows/{}?waitMs={remaining}", encode(&id));
+            if !query.is_empty() {
+                p.push('&');
+                p.push_str(&query);
+            }
+            match crate::client::request("GET", &p, None) {
+                Ok(v) => value = v,
+                Err(e) => {
+                    if endpoint == "workflows_run" || endpoint == "workflows_resume" {
+                        if let Some(o) = value.as_object_mut() {
+                            o.insert("waitFailed".into(), json!(true));
+                            o.insert(
+                                "waitError".into(),
+                                json!(format!("{e}; call get_workflow with workflowId {id}")),
+                            );
+                        }
+                        break;
+                    }
+                    return Ok(json!({"content":[{"type":"text","text":e}],"isError":true}));
+                }
+            }
+        }
+        if let Some(o) = value.as_object_mut() {
+            if matches!(
+                o.get("status").and_then(Value::as_str),
+                Some("queued" | "running")
+            ) {
+                o.insert("waitExpired".into(), json!(true));
+            }
+            if ms > limit {
+                o.insert("waitMs".into(), json!(limit));
+                o.insert("waitClamped".into(), json!(true));
+            }
+        }
+    }
+    Ok(json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value}))
 }
 fn valid_id(id: &Value) -> bool {
     id.is_null() || id.is_string() || id.is_number()
@@ -260,6 +434,56 @@ use std::io::Read;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn workflow_tools_are_owner_only_and_validate_arguments() {
+        let owner = handle(&json!({"method":"tools/list"}), true).unwrap();
+        let worker = handle(&json!({"method":"tools/list"}), false).unwrap();
+        for name in [
+            "run_workflow",
+            "get_workflow",
+            "list_workflows",
+            "cancel_workflow",
+            "resume_workflow",
+        ] {
+            assert!(owner["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == name));
+            assert!(!worker["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == name));
+            assert_eq!(
+                handle(
+                    &json!({"method":"tools/call","params":{"name":name}}),
+                    false
+                )
+                .unwrap_err()
+                .0,
+                -32602
+            );
+        }
+        for (name, args) in [
+            ("get_workflow", json!({"workflowId":"x","view":"bad"})),
+            ("get_workflow", json!({"workflowId":"x","step":"bad/step"})),
+            ("run_workflow", json!({"spec":{},"waitMs":0})),
+            ("list_workflows", json!({"status":"bad"})),
+            ("get_workflow", json!({"workflowId":".."})),
+            ("resume_workflow", json!({"workflowId":"."})),
+        ] {
+            assert_eq!(
+                handle(
+                    &json!({"method":"tools/call","params":{"name":name,"arguments":args}}),
+                    true
+                )
+                .unwrap_err()
+                .0,
+                -32602
+            );
+        }
+    }
     #[test]
     fn schemas_are_closed() {
         for n in ["get_inbox", "get_task_history"] {

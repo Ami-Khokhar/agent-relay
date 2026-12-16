@@ -89,6 +89,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                      'RESULT_FILE': str(self.worker_result)}},
             {'id': 'http', 'type': 'http', 'url': 'http://127.0.0.1:%d/' % server.server_port},
             {'id': 'echo', 'type': 'command', 'command': '/bin/echo'},
+            {'id': 'fail', 'type': 'command', 'command': '/bin/false'},
             {'id': 'slow', 'type': 'command', 'command': '/bin/sh',
              'args': ['-c', 'sleep 2; echo "$0"']},
         ]}))
@@ -158,6 +159,105 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         script = "import delegation_preferences as p; p.set_policy(" + repr(changes) + ")"
         env = dict(self.env, PYTHONPATH=str(Path(__file__).resolve().parents[3] / 'src'))
         subprocess.run([sys.executable, '-c', script], env=env, check=True)
+
+    def wait_workflow(self, workflow_id):
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            status, value = self.request('GET', '/v1/workflows/' + workflow_id)
+            self.assertEqual(status, 200)
+            if value['status'] in ('completed', 'failed', 'cancelled'):
+                return value
+            time.sleep(.05)
+        self.fail('workflow did not finish: %s' % value)
+
+    def test_workflow_interpolation_replay_and_cycle(self):
+        spec = {'requestId': 'workflow-replay', 'steps': [
+            {'id': 'first', 'agentId': 'echo', 'input': 'hello'},
+            {'id': 'second', 'agentId': 'echo', 'needs': ['first'],
+             'input': 'result: {{first.output}}'}]}
+        self.assertEqual(self.request('POST', '/v1/workflows', spec, token=None)[0], 401)
+        status, run = self.request('POST', '/v1/workflows', spec)
+        self.assertIn(status, (200, 202))
+        status, replay = self.request('POST', '/v1/workflows', spec)
+        self.assertIn(status, (200, 202))
+        self.assertEqual(replay['id'], run['id'])
+        conflict = dict(spec, name='different')
+        self.assertEqual(self.request('POST', '/v1/workflows', conflict)[0], 409)
+        result = self.wait_workflow(run['id'])
+        self.assertEqual(result['status'], 'completed')
+        self.assertIn('hello', result['steps'][1]['output'])
+        self.assertIn('result:', result['steps'][1]['output'])
+        _, before = self.request('GET', '/v1/tasks')
+        cycle = {'steps': [{'id': 'self', 'agentId': 'echo', 'input': 'x', 'needs': ['self']}]}
+        self.assertEqual(self.request('POST', '/v1/workflows', cycle)[0], 400)
+        _, after = self.request('GET', '/v1/tasks')
+        self.assertEqual(before, after)
+
+    def test_workflow_cancel_child(self):
+        status, run = self.request('POST', '/v1/workflows', {'steps': [
+            {'id': 'slow', 'agentId': 'slow', 'input': 'wait'}]})
+        self.assertIn(status, (200, 202))
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            _, current = self.request('GET', '/v1/workflows/' + run['id'])
+            if current['steps'][0]['taskIds']:
+                break
+            time.sleep(.05)
+        task_id = current['steps'][0]['taskIds'][0]
+        status, cancelled = self.request('DELETE', '/v1/workflows/' + run['id'])
+        self.assertEqual(status, 200)
+        self.assertEqual(cancelled['status'], 'cancelled')
+        self.assertEqual(self.wait({'id': task_id})['status'], 'cancelled')
+
+    def test_workflow_usage_and_spoof_rejection(self):
+        for field in ('workflowId', 'stepId'):
+            status, _ = self.request('POST', '/v1/tasks',
+                                     {'agentId': 'echo', 'input': 'x', field: 'spoof'})
+            self.assertEqual(status, 400)
+        status, run = self.request('POST', '/v1/workflows', {'steps': [
+            {'id': 'work', 'agentId': 'echo', 'input': 'hello'}]})
+        self.assertIn(status, (200, 202))
+        result = self.wait_workflow(run['id'])
+        self.assertEqual(result['status'], 'completed')
+        status, usage = self.request('GET', '/v1/history/usage?workflowId=' + run['id'])
+        self.assertEqual(status, 200)
+        self.assertEqual(usage['totals']['taskCount'], 1)
+        self.assertEqual(usage['byWorkflow'][0]['workflowId'], run['id'])
+
+    def test_workflow_resume_completed_after_restart(self):
+        status, run = self.request('POST', '/v1/workflows', {'steps': [
+            {'id': 'work', 'agentId': 'echo', 'input': 'persisted'}]})
+        self.assertIn(status, (200, 202))
+        completed = self.wait_workflow(run['id'])
+        self.assertEqual(completed['status'], 'completed')
+        self.stop()
+        self.start()
+        status, _ = self.request('POST', '/v1/workflows/' + run['id'] + '/resume')
+        self.assertIn(status, (200, 202))
+        restored = self.wait_workflow(run['id'])
+        self.assertEqual(restored['status'], 'completed')
+        self.assertEqual(restored['steps'][0]['output'], completed['steps'][0]['output'])
+        self.assertEqual(restored['steps'][0]['taskIds'], completed['steps'][0]['taskIds'])
+
+    def test_workflow_foreach_retry_and_failed_predecessor(self):
+        spec = {'steps': [
+            {'id': 'fan', 'agentId': 'echo', 'input': '{{index}}:{{item}}',
+             'foreach': ['alpha', 'beta']},
+            {'id': 'failure', 'agentId': 'fail', 'input': 'fail', 'retries': 1},
+            {'id': 'dependent', 'agentId': 'echo', 'input': 'never', 'needs': ['failure']}]}
+        status, run = self.request('POST', '/v1/workflows', spec)
+        self.assertIn(status, (200, 202))
+        result = self.wait_workflow(run['id'])
+        self.assertEqual(result['status'], 'failed')
+        steps = {step['id']: step for step in result['steps']}
+        self.assertEqual(steps['fan']['status'], 'completed')
+        outputs = json.loads(steps['fan']['output'])
+        self.assertIn('0:alpha', outputs[0])
+        self.assertIn('1:beta', outputs[1])
+        self.assertEqual(steps['failure']['status'], 'failed')
+        self.assertEqual(steps['failure']['attempts'], 2)
+        self.assertEqual(steps['dependent']['status'], 'skipped')
+        self.assertEqual(steps['dependent']['taskIds'], [])
 
     def test_python_preferences_enforce_timeout_and_concurrency(self):
         self.set_python_policy({'concurrency': 1, 'timeoutMs': 500})

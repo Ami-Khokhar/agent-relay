@@ -1,0 +1,340 @@
+use crate::engine::Engine;
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
+
+fn stamp() -> String {
+    chrono::Utc::now().to_rfc3339()
+}
+fn terminal(s: &str) -> bool {
+    matches!(s, "completed" | "failed" | "skipped" | "cancelled")
+}
+fn task_terminal(s: &str) -> bool {
+    matches!(s, "completed" | "failed" | "timed_out" | "cancelled")
+}
+fn save(run: &Arc<Mutex<Value>>, f: impl FnOnce(&mut Value)) -> bool {
+    let mut v = run.lock().unwrap();
+    if v["status"] == "cancelled" || v["_cancel"] == true {
+        return false;
+    }
+    f(&mut v);
+    let _ = crate::workflows::persist(&v);
+    true
+}
+fn cancel(engine: &Arc<Engine>, ids: &[Value]) {
+    for id in ids {
+        if let Some(id) = id.as_str() {
+            engine.route(
+                "DELETE",
+                &format!("/v1/tasks/{id}"),
+                &BTreeMap::new(),
+                Value::Null,
+                None,
+            );
+        }
+    }
+}
+
+pub fn run(engine: Arc<Engine>, run: Arc<Mutex<Value>>) {
+    save(&run, |v| {
+        if v["status"] != "cancelled" {
+            v["status"] = json!("running");
+            v["startedAt"] = json!(stamp());
+        }
+    });
+    loop {
+        let snapshot = run.lock().unwrap().clone();
+        let steps = snapshot["steps"].as_array().cloned().unwrap_or_default();
+        if snapshot["_persistence_failed"] == true {
+            for s in &steps {
+                cancel(
+                    &engine,
+                    s["_current"].as_array().map(Vec::as_slice).unwrap_or(&[]),
+                );
+            }
+            return;
+        }
+        if snapshot["status"] == "cancelled" || snapshot["_cancel"] == true {
+            for s in &steps {
+                cancel(
+                    &engine,
+                    s["_current"].as_array().map(Vec::as_slice).unwrap_or(&[]),
+                );
+            }
+            {
+                let mut v = run.lock().unwrap();
+                for s in v["steps"].as_array_mut().unwrap() {
+                    if !terminal(s["status"].as_str().unwrap_or("")) {
+                        s["status"] = json!("cancelled");
+                        s["error"] = json!("workflow_cancelled");
+                        s["finishedAt"] = json!(stamp());
+                    }
+                }
+                v["finishedAt"] = json!(stamp());
+                v["status"] = json!("cancelled");
+                let _ = crate::workflows::persist(&v);
+            }
+            return;
+        }
+        if steps
+            .iter()
+            .all(|s| terminal(s["status"].as_str().unwrap_or("")))
+        {
+            save(&run, |v| {
+                let ss = v["steps"].as_array().unwrap();
+                let culprit = ss
+                    .iter()
+                    .find(|s| s["status"] == "failed")
+                    .or_else(|| ss.iter().find(|s| s["status"] == "skipped"));
+                let status = if ss.iter().any(|s| s["status"] == "cancelled") {
+                    "cancelled"
+                } else if culprit.is_some() {
+                    "failed"
+                } else {
+                    "completed"
+                };
+                let error = culprit.map(|s| {
+                    format!(
+                        "step {} {}{}",
+                        s["id"].as_str().unwrap_or(""),
+                        s["status"].as_str().unwrap_or(""),
+                        s["error"]
+                            .as_str()
+                            .map(|e| format!(": {e}"))
+                            .unwrap_or_default()
+                    )
+                });
+                v["status"] = json!(status);
+                if let Some(e) = error {
+                    v["error"] = json!(e);
+                }
+                v["finishedAt"] = json!(stamp());
+            });
+            return;
+        }
+        for (i, step) in steps.iter().enumerate() {
+            let status = step["status"].as_str().unwrap_or("pending");
+            if status == "pending" || status == "ready" {
+                let deps: Vec<_> = step["needs"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|d| steps.iter().find(|s| s["id"] == *d))
+                    .collect();
+                let any = step["needsPolicy"] == "any";
+                let ready = if any {
+                    deps.iter()
+                        .all(|d| terminal(d["status"].as_str().unwrap_or("")))
+                        && deps.iter().any(|d| d["status"] == "completed")
+                } else {
+                    deps.iter().all(|d| d["status"] == "completed")
+                };
+                let skip = if any {
+                    deps.iter()
+                        .all(|d| terminal(d["status"].as_str().unwrap_or("")))
+                        && !ready
+                } else {
+                    deps.iter().any(|d| {
+                        matches!(
+                            d["status"].as_str().unwrap_or(""),
+                            "failed" | "skipped" | "cancelled"
+                        )
+                    })
+                };
+                if skip {
+                    save(&run, |v| {
+                        v["steps"][i]["status"] = json!("skipped");
+                        v["steps"][i]["error"] = json!("dependency_not_completed");
+                    });
+                    continue;
+                }
+                if !ready {
+                    continue;
+                }
+                let items = step["foreach"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_else(|| vec![Value::Null]);
+                let mut ids = Vec::new();
+                let mut error = None;
+                for (index, item) in items.iter().enumerate() {
+                    {
+                        let current = run.lock().unwrap();
+                        if current["status"] == "cancelled"
+                            || current["_cancel"] == true
+                            || current["_persistence_failed"] == true
+                        {
+                            error = Some("workflow_cancelled".to_string());
+                            break;
+                        }
+                    }
+                    let input = match crate::workflow_spec::render(
+                        step["input"].as_str().unwrap_or(""),
+                        &steps,
+                        item.as_str(),
+                        index,
+                        any,
+                    ) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            error = Some(format!("unresolved template reference: {e}"));
+                            break;
+                        }
+                    };
+                    let mut body = json!({"agentId":step["agentId"],"input":input,"sessionId":snapshot["sessionId"]});
+                    for key in ["timeoutMs", "cwd", "options", "readOnly"] {
+                        if !step[key].is_null() {
+                            body[key] = step[key].clone();
+                        }
+                    }
+                    let (code, result) = engine.submit_step(
+                        body,
+                        snapshot["id"].as_str().unwrap_or(""),
+                        step["id"].as_str().unwrap_or(""),
+                    );
+                    if code != 200 && code != 202 {
+                        error = Some(
+                            result["message"]
+                                .as_str()
+                                .or_else(|| result["error"].as_str())
+                                .unwrap_or("task_rejected")
+                                .to_string(),
+                        );
+                        break;
+                    }
+                    ids.push(result["id"].clone());
+                }
+                if error.is_some() {
+                    cancel(&engine, &ids);
+                }
+                let cancel_ids = ids.clone();
+                let accepted = save(&run, |v| {
+                    let s = &mut v["steps"][i];
+                    if s["startedAt"].is_null() {
+                        s["startedAt"] = json!(stamp());
+                    }
+                    if let Some(e) = error {
+                        s["status"] = json!("failed");
+                        s["error"] = json!(e);
+                        s["finishedAt"] = json!(stamp());
+                    } else {
+                        s["status"] = json!("running");
+                        s["attempts"] = json!(s["attempts"].as_u64().unwrap_or(0) + 1);
+                        if !s["taskIds"].is_array() {
+                            s["taskIds"] = json!([]);
+                        }
+                        s["taskIds"].as_array_mut().unwrap().extend(ids.clone());
+                        s["_current"] = json!(ids);
+                        if !s["attemptTimes"].is_array() {
+                            s["attemptTimes"] = json!([]);
+                        }
+                        s["attemptTimes"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(json!({"startedAt":stamp(),"finishedAt":null}));
+                    }
+                });
+                if !accepted {
+                    cancel(&engine, &cancel_ids);
+                }
+            } else if status == "running" {
+                let ids = step["_current"].as_array().cloned().unwrap_or_default();
+                let tasks: Vec<_> = ids
+                    .iter()
+                    .map(|id| {
+                        engine.route(
+                            "GET",
+                            &format!("/v1/tasks/{}", id.as_str().unwrap_or("")),
+                            &BTreeMap::new(),
+                            Value::Null,
+                            None,
+                        )
+                    })
+                    .collect();
+                if tasks.iter().any(|(code, _)| *code != 200) || tasks.is_empty() {
+                    save(&run, |v| {
+                        v["steps"][i]["status"] = json!("failed");
+                        v["steps"][i]["error"] = json!("task_evicted_from_the_relay_store");
+                    });
+                    continue;
+                }
+                if tasks
+                    .iter()
+                    .any(|(_, t)| !task_terminal(t["status"].as_str().unwrap_or("")))
+                {
+                    continue;
+                }
+                save(&run, |v| {
+                    let s = &mut v["steps"][i];
+                    let failure = tasks.iter().find(|(_, t)| {
+                        matches!(t["status"].as_str().unwrap_or(""), "failed" | "timed_out")
+                    });
+                    let retries = s["_retries"].as_u64().unwrap_or(0);
+                    if let Some((_, t)) = failure {
+                        if retries < s["retries"].as_u64().unwrap_or(0).min(5) {
+                            s["_retries"] = json!(retries + 1);
+                            s["status"] = json!("ready");
+                        } else {
+                            s["status"] = json!("failed");
+                            s["error"] = t["error"].clone();
+                            s["errorDetail"] = t["error"].clone();
+                        }
+                    } else if tasks.iter().any(|(_, t)| t["status"] == "cancelled") {
+                        s["status"] = json!("cancelled");
+                        s["error"] = json!("task_cancelled");
+                    } else {
+                        let outputs: Vec<String> = tasks
+                            .iter()
+                            .map(|(_, t)| t["output"].as_str().unwrap_or("").to_string())
+                            .collect();
+                        let output = if s["foreach"].is_array() {
+                            serde_json::to_string(&outputs).unwrap()
+                        } else {
+                            outputs[0].clone()
+                        };
+                        s["output"] = json!(output);
+                        let fail = s["failIfOutputMatches"]
+                            .as_str()
+                            .and_then(|p| regex::Regex::new(p).ok())
+                            .map(|r| outputs.iter().any(|o| r.is_match(o)))
+                            .unwrap_or(false);
+                        if fail {
+                            s["status"] = json!("failed");
+                            s["error"] = json!("output_matched_fail_pattern");
+                        } else if let Some(p) = s["repeat"]["untilOutputMatches"].as_str() {
+                            if !regex::Regex::new(p)
+                                .map(|r| r.is_match(&output))
+                                .unwrap_or(false)
+                            {
+                                if s["attempts"].as_u64().unwrap_or(0)
+                                    < s["repeat"]["max"].as_u64().unwrap_or(0)
+                                {
+                                    s["status"] = json!("ready");
+                                } else {
+                                    s["status"] = json!("failed");
+                                    s["error"] = json!("repeat_limit_reached");
+                                }
+                            } else {
+                                s["status"] = json!("completed");
+                            }
+                        } else {
+                            s["status"] = json!("completed");
+                        }
+                    }
+                    if let Some(last) = s["attemptTimes"].as_array_mut().and_then(|a| a.last_mut())
+                    {
+                        last["finishedAt"] = json!(stamp());
+                    }
+                    if terminal(s["status"].as_str().unwrap_or("")) {
+                        s["finishedAt"] = json!(stamp());
+                    }
+                });
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
