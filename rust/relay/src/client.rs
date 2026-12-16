@@ -9,7 +9,7 @@ fn env_first(names: &[&str]) -> Option<String> {
         .find(|v| !v.is_empty())
 }
 
-fn token() -> Result<String, String> {
+pub(crate) fn token() -> Result<String, String> {
     if let Some(v) = env_first(&["AGENT_RELAY_TOKEN", "A2A_RELAY_TOKEN"]) {
         if !v.trim().is_empty() {
             return Ok(v.trim().to_owned());
