@@ -20,6 +20,30 @@ Set `AGENT_RELAY_URL` to an HTTP origin using a numeric loopback IP address (`12
 
 Owner API commands are unavailable when `AGENT_RELAY_WORKER_TOKEN`, `AGENT_RELAY_TEAM_TOKEN`, or `AGENT_RELAY_PARENT_TASK_ID` is set.
 
+## Run the native daemon
+
+The Rust daemon is a separate, opt-in service. Build it, then launch `serve` with its own registry and state directory. This example creates a private temporary directory, generates a token, and uses `/bin/echo` as a local command agent. Keep the shell open while the daemon runs; the exported variables let a second shell configure clients for this daemon:
+
+```sh
+cargo build --locked
+RELAY_DIR=$(mktemp -d)
+chmod 700 "$RELAY_DIR"
+RELAY_TOKEN=$(openssl rand -hex 32)
+printf '%s\n' '{"agents":[{"id":"echo","command":"/bin/echo"}]}' > "$RELAY_DIR/agents.json"
+export AGENT_RELAY_HOST=127.0.0.1
+export AGENT_RELAY_PORT=43125
+export AGENT_RELAY_TOKEN="$RELAY_TOKEN"
+export AGENT_RELAY_AGENTS_FILE="$RELAY_DIR/agents.json"
+export AGENT_RELAY_STATE_DIR="$RELAY_DIR/state"
+target/debug/agent-relay serve
+```
+
+In a second shell, set `AGENT_RELAY_URL=http://127.0.0.1:43125` and `AGENT_RELAY_TOKEN` to the generated token to use this daemon.
+
+The daemon also accepts `AGENT_RELAY_MAX_BODY_BYTES` (default 1048576). `A2A_RELAY_*` aliases are supported for server settings. `GET /healthz` is unauthenticated; `/v1/` endpoints require the configured token. Keep this daemon's state directory separate from the Python relay's state: they do not coordinate tasks or share lifecycle. It has no autostart or cutover mechanism.
+
+The Rust service implements a limited registry schema (`agents` with command/stdio/http targets and the supported fields in its validator). Unknown registry or agent fields are rejected. Delegation preferences are not implemented: the default preferences file may be absent or have an empty `policies` object, but configured policies are rejected. Workflow, team, and cloud integrations are unsupported. The Python relay remains the full implementation; this daemon is not a drop-in replacement.
+
 ## Examples
 
 ```sh
