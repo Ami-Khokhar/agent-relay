@@ -237,6 +237,21 @@ impl Engine {
             });
         }
     }
+    pub fn submit_step(
+        self: &Arc<Self>,
+        body: Value,
+        workflow_id: &str,
+        step_id: &str,
+    ) -> (u16, Value) {
+        self.route_inner(
+            "POST",
+            "/v1/tasks",
+            &BTreeMap::new(),
+            body,
+            None,
+            Some((workflow_id, step_id)),
+        )
+    }
     pub fn route(
         self: &Arc<Self>,
         method: &str,
@@ -244,6 +259,17 @@ impl Engine {
         query: &BTreeMap<String, String>,
         body: Value,
         worker: Option<&str>,
+    ) -> (u16, Value) {
+        self.route_inner(method, path, query, body, worker, None)
+    }
+    fn route_inner(
+        self: &Arc<Self>,
+        method: &str,
+        path: &str,
+        query: &BTreeMap<String, String>,
+        body: Value,
+        worker: Option<&str>,
+        workflow: Option<(&str, &str)>,
     ) -> (u16, Value) {
         let worker_id =
             if let Some(token) = worker {
@@ -424,6 +450,10 @@ impl Engine {
                 return (400, json!({"error":"invalid_timeout"}));
             }
             let mut request = body.clone();
+            if let Some((workflow_id, step_id)) = workflow {
+                request["workflowId"] = json!(workflow_id);
+                request["stepId"] = json!(step_id);
+            }
             request.as_object_mut().unwrap().remove("waitMs");
             if let Some(v) = body.get("waitMs") {
                 if v.as_u64().filter(|n| (1..=600000).contains(n)).is_none() {
@@ -475,6 +505,11 @@ impl Engine {
                         return (409, json!({"error":"delegation_cycle"}));
                     }
                     cursor = t.data["parentTaskId"].as_str();
+                }
+                for key in ["workflowId", "stepId"] {
+                    if let Some(v) = p.data.get(key) {
+                        request[key] = v.clone();
+                    }
                 }
                 request["parentTaskId"] = json!(parent);
                 request["rootTaskId"] = json!(root);
