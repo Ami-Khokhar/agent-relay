@@ -21,6 +21,12 @@ const CONV: &[&str] = &[
 fn spec(name: &str) -> Option<(&'static str, Vec<&'static str>, Vec<&'static str>)> {
     Some(match name {
         "get_relay_status" => ("status", vec![], vec![]),
+        "propose_policy_change" => (
+            "proposals",
+            vec!["workspace", "sessionId", "taskId", "changes", "reason"],
+            vec!["changes", "reason"],
+        ),
+        "list_policy_changes" => ("policy_history", vec![], vec![]),
         "get_task_history" => ("tasks", [TASK, &["limit", "cursor"]].concat(), vec![]),
         "get_conversation_history" => (
             "conversations",
@@ -54,6 +60,7 @@ fn tool(name: &str) -> Value {
         props.insert(
             key.into(),
             match key {
+                "changes" => json!({"type":"object","minProperties":1,"additionalProperties":false,"properties":{"profile":{"enum":["conservative","medium","aggressive"]},"mode":{"enum":["explicit","balanced","proactive"]},"concurrency":{"type":"integer","minimum":1,"maximum":100},"maxTasks":{"type":"integer","minimum":1,"maximum":1000},"maxDepth":{"type":"integer","minimum":0,"maximum":20},"timeoutMs":{"type":"integer","minimum":1,"maximum":86400000},"retries":{"type":"integer","minimum":0,"maximum":100},"reviewers":{"type":"integer","minimum":0,"maximum":100},"routing":{"type":"object","additionalProperties":false,"properties":{"light":{"type":["string","null"],"minLength":1,"maxLength":256},"scoped":{"type":["string","null"],"minLength":1,"maxLength":256},"review":{"type":["string","null"],"minLength":1,"maxLength":256}}},"guidance":{"type":"string","maxLength":10000}}}),
                 "limit" => json!({"type":"integer","minimum":1}),
                 "lease" => json!({"type":"integer","minimum":2,"maximum":300,"description":"Claim lease in seconds (default 30). Unacknowledged deliveries can be redelivered after it expires."}),
                 "recipient" => json!({"type":"string","minLength":1,"description":"Recipient identity, for example codex."}),
@@ -64,6 +71,8 @@ fn tool(name: &str) -> Value {
         );
     }
     let description = match name {
+        "propose_policy_change" => "Propose a delegation policy change for owner review.",
+        "list_policy_changes" => "List global delegation policy change history.",
         "get_relay_status" => "Read a local overview of relay availability and activity.",
         "get_task_history" => "Read owner task history, optionally filtered and paginated.",
         "get_conversation_history" => "Read owner conversation history, optionally filtered and paginated.",
@@ -87,6 +96,8 @@ fn handle(r: &Value, owner: bool) -> Result<Value, (i32, String)> {
             let mut tools: Vec<_> = if owner {
                 [
                     "get_relay_status",
+                    "propose_policy_change",
+                    "list_policy_changes",
                     "get_task_history",
                     "get_conversation_history",
                     "get_usage_summary",
@@ -138,6 +149,7 @@ fn handle(r: &Value, owner: bool) -> Result<Value, (i32, String)> {
                     return Err(invalid("Unknown argument"));
                 }
                 let valid = match k.as_str() {
+                    "changes" => v.as_object().is_some_and(|o| !o.is_empty()),
                     "limit" => v.as_u64().is_some_and(|n| n > 0),
                     "lease" => v.as_u64().is_some_and(|n| (2..=300).contains(&n)),
                     "unreadOnly" => v.is_boolean(),
@@ -148,14 +160,19 @@ fn handle(r: &Value, owner: bool) -> Result<Value, (i32, String)> {
                 }
             }
             let inbox = ["peek", "claim", "ack", "release"].contains(&endpoint);
-            let mut path = if inbox {
+            let proposal = endpoint == "proposals";
+            let mut path = if proposal {
+                "/v1/delegation/proposals".into()
+            } else if endpoint == "policy_history" {
+                "/v1/delegation/history".into()
+            } else if inbox {
                 format!("/v1/inbox/{endpoint}")
             } else if endpoint == "status" {
                 "/v1/status".into()
             } else {
                 format!("/v1/history/{endpoint}")
             };
-            if !inbox && !args.is_empty() {
+            if !inbox && !proposal && !args.is_empty() {
                 let mut q = url::form_urlencoded::Serializer::new(String::new());
                 for (k, v) in args {
                     q.append_pair(
@@ -170,9 +187,9 @@ fn handle(r: &Value, owner: bool) -> Result<Value, (i32, String)> {
             }
             let body = Value::Object(args.clone());
             let value = match crate::client::request(
-                if inbox { "POST" } else { "GET" },
+                if inbox || proposal { "POST" } else { "GET" },
                 &path,
-                if inbox { Some(&body) } else { None },
+                if inbox || proposal { Some(&body) } else { None },
             ) {
                 Ok(v) => v,
                 Err(e) => return Ok(json!({"content":[{"type":"text","text":e}],"isError":true})),
