@@ -296,6 +296,16 @@ pub fn run() -> Result<(), String> {
                                                 &engine.task_snapshot(),
                                             )
                                         }
+                                    } else if path == "/v1/workflows"
+                                        || path.starts_with("/v1/workflows/")
+                                    {
+                                        if !is_owner {
+                                            (403, json!({"error":"forbidden"}))
+                                        } else {
+                                            crate::workflows::route(
+                                                &engine, &method, path, &query, &body,
+                                            )
+                                        }
                                     } else {
                                         engine.route(
                                             &method,
