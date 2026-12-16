@@ -1,0 +1,582 @@
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex,
+    },
+    time::{Duration, Instant},
+};
+
+struct Task {
+    data: Value,
+    request: Value,
+    cancel: Arc<AtomicBool>,
+    token: Option<String>,
+    active: bool,
+}
+struct State {
+    tasks: HashMap<String, Task>,
+    queue: VecDeque<String>,
+    active: usize,
+}
+pub struct Engine {
+    agents: Vec<Value>,
+    journal: crate::journal::Journal,
+    state: Mutex<State>,
+    changed: Condvar,
+    max_active: usize,
+}
+fn limit(name: &str, legacy: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .or_else(|_| std::env::var(legacy))
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+fn max_depth() -> u64 {
+    limit(
+        "AGENT_RELAY_MAX_DELEGATION_DEPTH",
+        "A2A_RELAY_MAX_DELEGATION_DEPTH",
+        2,
+    )
+}
+fn max_tasks() -> u64 {
+    limit(
+        "AGENT_RELAY_MAX_DELEGATED_TASKS",
+        "A2A_RELAY_MAX_DELEGATED_TASKS",
+        20,
+    )
+    .max(1)
+}
+fn make_room(s: &mut State, capacity: usize) -> bool {
+    while s.tasks.len() >= capacity {
+        let root = s
+            .tasks
+            .values()
+            .filter(|t| terminal(&t.data) && !t.active)
+            .filter_map(|t| t.data["rootTaskId"].as_str())
+            .filter(|root| {
+                s.tasks
+                    .values()
+                    .filter(|t| t.data["rootTaskId"] == *root)
+                    .all(|t| terminal(&t.data) && !t.active)
+            })
+            .min_by_key(|root| {
+                s.tasks
+                    .get(*root)
+                    .and_then(|t| t.data["createdAt"].as_str())
+                    .unwrap_or("")
+                    .to_owned()
+            })
+            .map(str::to_owned);
+        let Some(root) = root else { return false };
+        s.tasks.retain(|_, t| t.data["rootTaskId"] != root);
+        s.queue.retain(|id| s.tasks.contains_key(id));
+    }
+    true
+}
+fn now() -> String {
+    chrono::Utc::now().to_rfc3339()
+}
+fn terminal(v: &Value) -> bool {
+    !matches!(v["status"].as_str(), Some("queued" | "running"))
+}
+fn visible(v: &Value, include: bool) -> Value {
+    let mut v = v.clone();
+    let input = v["input"].as_str().unwrap_or("").to_string();
+    if let Some(o) = v.as_object_mut() {
+        o.insert("inputChars".into(), json!(input.chars().count()));
+        if !include {
+            o.remove("input");
+        }
+    }
+    v
+}
+fn waited(data: &Value, include: bool, ms: Option<u64>) -> Value {
+    let mut result = visible(data, include);
+    if let Some(ms) = ms {
+        if !terminal(data) {
+            result["waitExpired"] = json!(true);
+            result["waitedMs"] = json!(ms);
+            result["hint"]=json!("The wait expired before the task finished. Call wait_task again with the same taskId, or repeat this request.");
+        }
+    }
+    result
+}
+impl Engine {
+    pub fn task_snapshot(&self) -> Vec<Value> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tasks
+            .values()
+            .map(|t| t.data.clone())
+            .collect()
+    }
+
+    pub fn new(agents: Vec<Value>, journal: crate::journal::Journal) -> Result<Arc<Self>, String> {
+        let max_active = std::env::var("AGENT_RELAY_MAX_ACTIVE")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(4);
+        Ok(Arc::new(Self {
+            agents,
+            journal,
+            state: Mutex::new(State {
+                tasks: HashMap::new(),
+                queue: VecDeque::new(),
+                active: 0,
+            }),
+            changed: Condvar::new(),
+            max_active,
+        }))
+    }
+    fn drain(self: &Arc<Self>, s: &mut State) {
+        while s.active < self.max_active {
+            let Some(id) = s.queue.pop_front() else { break };
+            let Some(task) = s.tasks.get_mut(&id) else {
+                continue;
+            };
+            if task.data["status"] != "queued" {
+                continue;
+            }
+            task.data["status"] = json!("running");
+            task.data["startedAt"] = json!(now());
+            let token = uuid::Uuid::new_v4().to_string();
+            task.token = Some(token.clone());
+            task.active = true;
+            let data = task.data.clone();
+            let cancel = task.cancel.clone();
+            if let Some(session) = data["sessionId"].as_str() {
+                if crate::sessions::touch(session).is_err() {
+                    eprintln!("relay: failed to update session");
+                }
+            }
+            if self.journal.record(&data).is_err() {
+                eprintln!("relay: failed to record task transition");
+            }
+            let agent = self
+                .agents
+                .iter()
+                .find(|a| a["id"] == data["agentId"])
+                .cloned()
+                .unwrap_or(Value::Null);
+            s.active += 1;
+            let engine = self.clone();
+            std::thread::spawn(move || {
+                let result = crate::adapter::run(&agent, &data, &token, &cancel);
+                let mut s = engine.state.lock().unwrap();
+                if let Some(t) = s.tasks.get_mut(&id) {
+                    t.token = None;
+                    t.active = false;
+                    if !terminal(&t.data) {
+                        let status = result["status"].as_str().unwrap_or("failed");
+                        t.data["status"] = json!(status);
+                        t.data["finishedAt"] = json!(now());
+                        for key in ["output", "outputTruncated", "error", "usage"] {
+                            if let Some(v) = result.get(key) {
+                                t.data[key] = v.clone();
+                            }
+                        }
+                        if engine.journal.record(&t.data).is_err() {
+                            eprintln!("relay: failed to record task transition");
+                        }
+                    }
+                }
+                s.active -= 1;
+                engine.drain(&mut s);
+                engine.changed.notify_all();
+            });
+        }
+    }
+    pub fn route(
+        self: &Arc<Self>,
+        method: &str,
+        path: &str,
+        query: &BTreeMap<String, String>,
+        body: Value,
+        worker: Option<&str>,
+    ) -> (u16, Value) {
+        let worker_id =
+            if let Some(token) = worker {
+                let s = self.state.lock().unwrap();
+                match s.tasks.iter().find(|(_, t)| {
+                    t.token.as_deref() == Some(token) && t.data["status"] == "running"
+                }) {
+                    Some((id, _)) => Some(id.clone()),
+                    None => return (401, json!({"error":"unauthorized"})),
+                }
+            } else {
+                None
+            };
+        if worker_id.is_some()
+            && !((path == "/v1/tasks" && (method == "GET" || method == "POST"))
+                || path.starts_with("/v1/tasks/")
+                || (method == "GET"
+                    && (path == "/v1/delegation/usage" || path == "/v1/delegation/policy")))
+        {
+            return (403, json!({"error":"forbidden"}));
+        }
+        if method == "GET" && (path == "/v1/delegation/policy" || path == "/v1/delegation/usage") {
+            let policy = json!({"profile":null,"mode":null,"concurrency":self.max_active,"maxTasks":max_tasks(),"maxDepth":max_depth(),"timeoutMs":900000,"retries":null,"reviewers":null,"routing":null});
+            if path.ends_with("policy") {
+                return (200, json!({"configured":false,"policy":policy}));
+            }
+            let s = self.state.lock().unwrap();
+            let task_id = worker_id.as_ref().or_else(|| query.get("taskId"));
+            let tree = if let Some(id) = task_id {
+                let Some(t) = s.tasks.get(id) else {
+                    return (404, json!({"error":"unknown_task"}));
+                };
+                let root = t.data["rootTaskId"].as_str().unwrap_or(id);
+                let used = s
+                    .tasks
+                    .values()
+                    .filter(|t| {
+                        t.data["rootTaskId"] == root && t.data.get("parentTaskId").is_some()
+                    })
+                    .count() as u64;
+                let mut tree = json!({"used":used,"remaining":max_tasks().saturating_sub(used),"max":max_tasks()});
+                if worker_id.is_some() {
+                    let depth = t.data["depth"].as_u64().unwrap_or(0);
+                    tree["depth"] = json!(depth);
+                    tree["remainingDepth"] = json!(max_depth().saturating_sub(depth));
+                }
+                tree
+            } else {
+                Value::Null
+            };
+            return (
+                200,
+                json!({"active":s.active,"max":self.max_active,"tree":tree}),
+            );
+        }
+        if method == "GET" && path == "/v1/agents" {
+            return (
+                200,
+                json!({"agents":self.agents.iter().map(|a|json!({"id":a["id"],"type":a["type"]})).collect::<Vec<_>>()}),
+            );
+        }
+        if method == "GET" && path == "/v1/status" {
+            let s = self.state.lock().unwrap();
+            return (200, json!({"active":s.active,"queued":s.queue.len()}));
+        }
+        if path == "/v1/tasks" && method == "POST" {
+            let Some(obj) = body.as_object() else {
+                return (400, json!({"error":"invalid_request"}));
+            };
+            for k in obj.keys() {
+                if ![
+                    "agentId",
+                    "input",
+                    "sessionId",
+                    "requestId",
+                    "timeoutMs",
+                    "waitMs",
+                    "parentTaskId",
+                ]
+                .contains(&k.as_str())
+                {
+                    return (
+                        400,
+                        json!({"error":"unknown_field","message":format!("Unknown request field: {k}")}),
+                    );
+                }
+            }
+            let Some(agent) = body["agentId"].as_str() else {
+                return (404, json!({"error":"unknown_agent"}));
+            };
+            if !self.agents.iter().any(|a| a["id"] == agent) {
+                return (404, json!({"error":"unknown_agent"}));
+            }
+            if body["input"].as_str().filter(|s| !s.is_empty()).is_none() {
+                return (400, json!({"error":"input_required"}));
+            }
+            if body.get("timeoutMs").is_some()
+                && body["timeoutMs"].as_u64().filter(|n| *n > 0).is_none()
+            {
+                return (400, json!({"error":"invalid_timeout"}));
+            }
+            if worker_id.is_none() && body.get("parentTaskId").is_some() {
+                return (403, json!({"error":"forbidden"}));
+            }
+            if let Some(parent) = worker_id.as_ref() {
+                if body.get("parentTaskId").is_some() && body["parentTaskId"] != *parent {
+                    return (403, json!({"error":"forbidden"}));
+                }
+            }
+            for key in ["sessionId", "requestId"] {
+                if let Some(v) = body.get(key) {
+                    if !v.as_str().is_some_and(|s| {
+                        !s.is_empty()
+                            && s.len() <= 128
+                            && s.bytes()
+                                .all(|c| c.is_ascii_alphanumeric() || b"_.~-".contains(&c))
+                    }) {
+                        return (
+                            400,
+                            json!({"error":format!("invalid_{}",if key=="sessionId" {"session_id"} else {"request_id"})}),
+                        );
+                    }
+                }
+            }
+            let cap = limit("AGENT_RELAY_MAX_TIMEOUT_MS", "A2A_RELAY_MAX_TIMEOUT_MS", 0);
+            if body["timeoutMs"]
+                .as_u64()
+                .is_some_and(|n| n > i64::MAX as u64 || (cap > 0 && n > cap))
+            {
+                return (400, json!({"error":"invalid_timeout"}));
+            }
+            let mut request = body.clone();
+            request.as_object_mut().unwrap().remove("waitMs");
+            if let Some(v) = body.get("waitMs") {
+                if v.as_u64().filter(|n| (1..=600000).contains(n)).is_none() {
+                    return (400, json!({"error":"invalid_wait"}));
+                }
+            }
+            let mut s = self.state.lock().unwrap();
+            if let Some(parent) = worker_id.as_ref() {
+                let Some(p) = s.tasks.get(parent) else {
+                    return (401, json!({"error":"unauthorized"}));
+                };
+                if p.token.as_deref() != worker || p.data["status"] != "running" {
+                    return (401, json!({"error":"unauthorized"}));
+                }
+                let parent_agent = self.agents.iter().find(|a| a["id"] == p.data["agentId"]);
+                if !parent_agent
+                    .and_then(|a| a["delegateTo"].as_array())
+                    .is_some_and(|a| a.iter().any(|v| v == agent || v == "*"))
+                {
+                    return (403, json!({"error":"delegation_not_allowed"}));
+                }
+                let root = p.data["rootTaskId"].as_str().unwrap_or(parent).to_owned();
+                let depth = p.data["depth"].as_u64().unwrap_or(0) + 1;
+                if depth > max_depth() {
+                    return (409, json!({"error":"delegation_depth_exceeded"}));
+                }
+                let mut cursor = Some(parent.as_str());
+                while let Some(id) = cursor {
+                    let Some(t) = s.tasks.get(id) else { break };
+                    if t.data["agentId"] == agent {
+                        return (409, json!({"error":"delegation_cycle"}));
+                    }
+                    cursor = t.data["parentTaskId"].as_str();
+                }
+                request["parentTaskId"] = json!(parent);
+                request["rootTaskId"] = json!(root);
+                request["depth"] = json!(depth);
+                if request.get("sessionId").is_none() {
+                    request["sessionId"] = p.data["sessionId"].clone();
+                }
+            }
+            if let Some(req) = body["requestId"].as_str() {
+                if let Some(t) = s.tasks.values().find(|t| {
+                    t.data["agentId"] == agent
+                        && t.data["requestId"] == req
+                        && t.data.get("parentTaskId") == request.get("parentTaskId")
+                }) {
+                    if t.request != request {
+                        return (409, json!({"error":"request_id_conflict"}));
+                    }
+                    return (200, visible(&t.data, false));
+                }
+            }
+            if let Some(root) = request["rootTaskId"].as_str() {
+                if s.tasks
+                    .values()
+                    .filter(|t| {
+                        t.data["rootTaskId"] == root && t.data.get("parentTaskId").is_some()
+                    })
+                    .count() as u64
+                    >= max_tasks()
+                {
+                    return (429, json!({"error":"delegation_budget_exhausted"}));
+                }
+            }
+            let capacity =
+                limit("AGENT_RELAY_MAX_TASKS", "A2A_RELAY_MAX_TASKS", 1000).max(1) as usize;
+            if !make_room(&mut s, capacity) {
+                return (429, json!({"error":"queue_full"}));
+            }
+            let id = uuid::Uuid::new_v4().to_string();
+            let mut data = request.clone();
+            if data.get("timeoutMs").is_none() {
+                data["timeoutMs"] = self
+                    .agents
+                    .iter()
+                    .find(|a| a["id"] == agent)
+                    .and_then(|a| a.get("timeoutMs"))
+                    .cloned()
+                    .unwrap_or(json!(900000));
+            }
+            data["id"] = json!(id);
+            if data.get("rootTaskId").is_none() {
+                data["rootTaskId"] = json!(id);
+                data["depth"] = json!(0);
+            }
+            data["status"] = json!("queued");
+            data["createdAt"] = json!(now());
+            if data.get("sessionId").is_none() {
+                data["sessionId"] = json!(uuid::Uuid::new_v4().to_string());
+            }
+            if self.journal.record(&data).is_err() {
+                return (500, json!({"error":"journal_error"}));
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            s.tasks.insert(
+                id.clone(),
+                Task {
+                    data: data.clone(),
+                    request,
+                    cancel: cancel.clone(),
+                    token: None,
+                    active: false,
+                },
+            );
+            s.queue.push_back(id.clone());
+            self.drain(&mut s);
+            if let Some(ms) = body["waitMs"].as_u64() {
+                let deadline = Instant::now() + Duration::from_millis(ms);
+                while s.tasks.get(&id).is_some_and(|t| !terminal(&t.data)) {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let (next, _) = self.changed.wait_timeout(s, remaining).unwrap();
+                    s = next;
+                }
+                return s
+                    .tasks
+                    .get(&id)
+                    .map_or((404, json!({"error":"unknown_task"})), |t| {
+                        (200, waited(&t.data, false, Some(ms)))
+                    });
+            }
+            return (202, visible(&data, false));
+        }
+        if path == "/v1/tasks" && method == "GET" {
+            let s = self.state.lock().unwrap();
+            let mut tasks: Vec<Value> = s
+                .tasks
+                .values()
+                .filter(|t| {
+                    worker_id
+                        .as_ref()
+                        .is_none_or(|id| t.data["parentTaskId"] == *id)
+                        && query
+                            .get("sessionId")
+                            .is_none_or(|v| t.data["sessionId"] == *v)
+                        && query.get("status").is_none_or(|v| t.data["status"] == *v)
+                })
+                .map(|t| visible(&t.data, false))
+                .collect();
+            tasks.sort_by(|a, b| b["createdAt"].as_str().cmp(&a["createdAt"].as_str()));
+            tasks.truncate(
+                query
+                    .get("limit")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(100),
+            );
+            return (200, json!({"tasks":tasks}));
+        }
+        if let Some(rest) = path.strip_prefix("/v1/tasks/") {
+            let (id, cancel) = rest
+                .strip_suffix("/cancel")
+                .map(|v| (v, true))
+                .unwrap_or((rest, false));
+            let mut s = self.state.lock().unwrap();
+            if !s.tasks.contains_key(id) {
+                return (404, json!({"error":"unknown_task"}));
+            }
+            if worker_id
+                .as_ref()
+                .is_some_and(|parent| s.tasks[id].data["parentTaskId"] != *parent)
+            {
+                return (403, json!({"error":"forbidden"}));
+            }
+            if (cancel && method == "POST") || (!cancel && method == "DELETE") {
+                let t = s.tasks.get_mut(id).unwrap();
+                if !terminal(&t.data) {
+                    t.token = None;
+                    t.cancel.store(true, Ordering::SeqCst);
+                    t.data["status"] = json!("cancelled");
+                    t.data["finishedAt"] = json!(now());
+                    if self.journal.record(&t.data).is_err() {
+                        eprintln!("relay: failed to record task transition");
+                    }
+                    self.changed.notify_all();
+                }
+                let result = visible(&t.data, false);
+                s.queue.retain(|queued| queued != id);
+                return (200, result);
+            }
+            if !cancel && method == "GET" {
+                if query.get("waitMs").is_some_and(|v| {
+                    v.parse::<u64>()
+                        .ok()
+                        .filter(|n| (1..=600000).contains(n))
+                        .is_none()
+                }) {
+                    return (400, json!({"error":"invalid_wait"}));
+                }
+                if let Some(ms) = query.get("waitMs").and_then(|v| v.parse::<u64>().ok()) {
+                    let deadline = Instant::now() + Duration::from_millis(ms);
+                    while s.tasks.get(id).is_some_and(|t| !terminal(&t.data)) {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        let (next, _) = self.changed.wait_timeout(s, remaining).unwrap();
+                        s = next;
+                    }
+                }
+                return s
+                    .tasks
+                    .get(id)
+                    .map_or((404, json!({"error":"unknown_task"})), |t| {
+                        (
+                            200,
+                            waited(
+                                &t.data,
+                                query.get("includeInput").is_some_and(|v| v == "true"),
+                                query.get("waitMs").and_then(|v| v.parse().ok()),
+                            ),
+                        )
+                    });
+            }
+        }
+        (404, json!({"error":"not_found"}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn task(id: &str, root: &str, status: &str, active: bool) -> Task {
+        Task {
+            data: json!({"id":id,"rootTaskId":root,"status":status,"createdAt":id}),
+            request: json!({}),
+            cancel: Arc::new(AtomicBool::new(false)),
+            token: None,
+            active,
+        }
+    }
+    #[test]
+    fn retention_evicts_only_inactive_terminal_trees() {
+        let mut s = State {
+            tasks: HashMap::new(),
+            queue: VecDeque::new(),
+            active: 0,
+        };
+        s.tasks
+            .insert("a".into(), task("a", "a", "completed", false));
+        s.tasks.insert("b".into(), task("b", "a", "running", true));
+        assert!(!make_room(&mut s, 2));
+        s.tasks.get_mut("b").unwrap().data["status"] = json!("completed");
+        s.tasks.get_mut("b").unwrap().active = false;
+        assert!(make_room(&mut s, 2));
+        assert!(s.tasks.is_empty());
+    }
+}

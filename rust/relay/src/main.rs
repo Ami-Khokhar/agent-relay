@@ -1,6 +1,12 @@
+mod adapter;
 mod client;
+mod engine;
+mod http_adapter;
+mod journal;
 mod ledger;
 mod mcp;
+mod service;
+mod sessions;
 mod tasks;
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Value};
@@ -14,6 +20,7 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    Serve,
     Inbox(Inbox),
     History(History),
     Usage(Filters),
@@ -148,6 +155,10 @@ fn owner() -> Result<(), String> {
 fn run() -> Result<(), String> {
     let c = Cli::parse();
     let (value, pretty) = match c.command {
+        Command::Serve => {
+            owner()?;
+            return service::run();
+        }
         Command::Inbox(a) => {
             owner()?;
             let mut b = json!({"recipient":a.recipient});
