@@ -465,6 +465,22 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             reply = artifact_store.reply(comment['id'], 'New feedback', author='owner')
             self.assertEqual(call('peek', {'recipient': 'codex'})[1]['items'][0]['id'], reply['id'])
 
+    def test_cross_runtime_conversation_history(self):
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        with patch.object(artifact_store, 'state_dir', return_value=Path(self.env['AGENT_ARTIFACTS_DIR'])):
+            artifact_store.publish('<p>review</p>', slug='review')
+            comment = artifact_store.add_comment('review', 'Artifact feedback', to=['codex'])
+            reply = artifact_store.reply(comment['id'], 'New feedback', author='owner')
+            run = store.create_run('Review', 'lead', [{'id': 'codex'}])
+            store.post_message(run['id'], 'lead', 'codex', 'Team feedback')
+            status, thread = self.request('GET', '/v1/history/conversations?threadId=' + comment['id'])
+            self.assertEqual(status, 200, thread)
+            self.assertEqual({m['id'] for m in thread['messages']}, {'artifact:review:' + comment['id'], 'artifact:review:' + reply['id']})
+            first_page = self.request('GET', '/v1/history/conversations?limit=1')[1]
+            from urllib.parse import quote
+            second_page = self.request('GET', '/v1/history/conversations?limit=1&cursor=' + quote(first_page['nextCursor']))[1]
+            self.assertNotEqual(first_page['messages'][0]['id'], second_page['messages'][0]['id'])
+
     def test_modern_mcp_skills_embedded_bytes(self):
         def request(ident, method, params=None):
             return {'jsonrpc': '2.0', 'id': ident, 'method': method,

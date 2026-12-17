@@ -135,6 +135,68 @@ fn all() -> Result<Vec<Value>, String> {
     });
     Ok(out)
 }
+pub fn artifacts() -> Result<Vec<Value>, String> {
+    let _l = lock()?;
+    let mut result = all()?;
+    for artifact in &mut result {
+        let presence = artifact["presence"].clone();
+        if let Some(comments) = artifact["comments"].as_array_mut() {
+            for comment in comments {
+                decorate(comment, &presence);
+            }
+        }
+    }
+    Ok(result)
+}
+fn decorate(comment: &mut Value, presence: &Value) {
+    let claims = comment["claims"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, c)| live(c))
+        .collect::<serde_json::Map<_, _>>();
+    let targets = comment["to"].as_array().cloned().unwrap_or_default();
+    let handles: Vec<String> = if targets.is_empty() {
+        claims.keys().cloned().collect()
+    } else {
+        targets
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect()
+    };
+    let mut delivery = Vec::new();
+    for h in handles {
+        let is_live = presence[&h]["leaseUntil"].as_f64().unwrap_or(0.0) > now();
+        let native = claims.get(&h);
+        let transport = &comment["deliveryClaims"][&h];
+        let claim = native.or_else(|| {
+            if live(transport) {
+                Some(transport)
+            } else {
+                None
+            }
+        });
+        let state = if targets.is_empty() {
+            "claimed"
+        } else if comment["status"] == "resolved" || !comment["deliveryAcks"][&h].is_null() {
+            "resolved"
+        } else if claim.is_some() {
+            "claimed"
+        } else if is_live {
+            "queued"
+        } else {
+            "waiting"
+        };
+        delivery.push(json!({"handle":h,"state":state,"live":is_live,"session":claim.map(|v|v["session"].clone()),"at":claim.map(|v|v["at"].clone())}));
+    }
+    if let Some(obj) = comment.as_object_mut() {
+        obj.remove("deliveryClaims");
+        obj.remove("deliveryAcks");
+        obj.insert("claims".into(), Value::Object(claims));
+        obj.insert("delivery".into(), json!(delivery));
+    }
+}
 fn save(v: &mut Value) -> Result<(), String> {
     v["updated"] = json!(stamp());
     let slug = v["slug"].as_str().ok_or("missing slug")?;
@@ -259,4 +321,35 @@ pub fn finish(slug: &str, id: &str, h: &str, receipt: &str, action: &str) -> Res
         return Ok(true);
     }
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_delivery_hides_receipts_and_reports_states() {
+        let future = now() + 60.0;
+        let mut c = json!({"to":["@a","@b","@c"],"status":"open",
+            "claims":{"@a":{"until":future,"session":"s"},"@old":{"until":0}},
+            "deliveryClaims":{"@b":{"until":future,"receiptHash":"secret"}},
+            "deliveryAcks":{"@c":{"receiptHash":"secret"}}});
+        decorate(&mut c, &json!({"@b":{"leaseUntil":future}}));
+        assert!(c.get("deliveryClaims").is_none());
+        assert!(c.get("deliveryAcks").is_none());
+        assert!(c["claims"].get("@old").is_none());
+        assert_eq!(c["delivery"][0]["state"], "claimed");
+        assert_eq!(c["delivery"][1]["state"], "claimed");
+        assert_eq!(c["delivery"][2]["state"], "resolved");
+        assert!(c["delivery"][1]["live"].as_bool().unwrap());
+        assert!(!c.to_string().contains("secret"));
+    }
+
+    #[test]
+    fn broadcast_only_reports_live_native_claims() {
+        let mut c = json!({"claims":{"@a":{"until":now()+60.0},"@b":{"until":0}}});
+        decorate(&mut c, &json!({}));
+        assert_eq!(c["delivery"].as_array().unwrap().len(), 1);
+        assert_eq!(c["delivery"][0]["handle"], "@a");
+    }
 }
