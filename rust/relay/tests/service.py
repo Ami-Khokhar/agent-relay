@@ -581,6 +581,42 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(unchanged['revision'], 1)
         self.assertEqual(unchanged['text'], 'First assignment')
 
+    def test_owner_team_phase_approval_close_and_reopen(self):
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        run = store.create_run('Phase transitions', 'lead', [{'id': 'codex', 'agentId': 'echo'}])
+        run_id = run['id']
+        phase_url = '/v1/teams/' + run_id + '/phase'
+        status, _ = self.request('POST', phase_url, {'phase': 'build'})
+        self.assertEqual(status, 409)
+        current = store.get_run(run_id)
+        self.assertEqual(current['phase'], 'exploration')
+        self.assertFalse(current['approved'])
+
+        status, _ = self.request('POST', phase_url, {
+            'phase': 'specification', 'spec': 'Approved specification', 'approved': True,
+        })
+        self.assertEqual(status, 200)
+        current = store.get_run(run_id)
+        self.assertEqual(current['phase'], 'specification')
+        self.assertEqual(current['spec'], 'Approved specification')
+        self.assertTrue(current['approved'])
+
+        self.assertEqual(self.request('POST', phase_url, {'phase': 'build'})[0], 200)
+        self.assertEqual(store.get_run(run_id)['phase'], 'build')
+        self.assertEqual(self.request('POST', '/v1/teams/' + run_id + '/close', {
+            'summary': 'Build complete',
+        })[0], 200)
+        closed = store.get_run(run_id)
+        self.assertEqual(closed['phase'], 'complete')
+        self.assertTrue(closed['closed'])
+
+        self.assertEqual(self.request('POST', '/v1/teams/' + run_id + '/reopen', {
+            'phase': 'review', 'summary': 'Follow-up review',
+        })[0], 200)
+        reopened = store.get_run(run_id)
+        self.assertEqual(reopened['phase'], 'review')
+        self.assertFalse(reopened['closed'])
+
     def test_cross_runtime_conversation_history(self):
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
         with patch.object(artifact_store, 'state_dir', return_value=Path(self.env['AGENT_ARTIFACTS_DIR'])):

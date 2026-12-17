@@ -16,6 +16,7 @@ mod skills;
 mod tasks;
 mod team_assign;
 mod team_create;
+mod team_lifecycle;
 mod team_messages;
 mod teams;
 mod workflow_run;
