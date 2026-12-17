@@ -465,6 +465,33 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             reply = artifact_store.reply(comment['id'], 'New feedback', author='owner')
             self.assertEqual(call('peek', {'recipient': 'codex'})[1]['items'][0]['id'], reply['id'])
 
+    def test_owner_team_list_and_persisted_snapshot(self):
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        status, empty = self.request('GET', '/v1/teams')
+        self.assertEqual(status, 200)
+        self.assertEqual(empty, {'teams': []})
+
+        run = store.create_run('Persisted objective', 'lead', [
+            {'id': 'codex', 'agentId': 'echo', 'role': 'worker',
+             'harness': 'command', 'model': 'test-model'}])
+        store.assign(run['id'], 'lead', 'codex', 'Implement the persisted feature')
+        store.post_message(run['id'], 'lead', 'codex', 'Persisted message')
+        # Reopen the fixture store to ensure the route reads its durable snapshot.
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        status, listing = self.request('GET', '/v1/teams')
+        self.assertEqual(status, 200)
+        self.assertEqual(len(listing['teams']), 1)
+        self.assertEqual(listing['teams'][0]['id'], run['id'])
+        self.assertEqual(listing['teams'][0]['objective'], 'Persisted objective')
+
+        status, response = self.request('GET', '/v1/teams/' + run['id'])
+        self.assertEqual(status, 200)
+        snapshot = response['team']
+        expected = store.main_view(run['id'])
+        expected.pop('inbox', None)
+        self.assertEqual({key: snapshot[key] for key in expected}, expected)
+        self.assertEqual(self.request('GET', '/v1/teams/not-a-team')[0], 404)
+
     def test_cross_runtime_conversation_history(self):
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
         with patch.object(artifact_store, 'state_dir', return_value=Path(self.env['AGENT_ARTIFACTS_DIR'])):
