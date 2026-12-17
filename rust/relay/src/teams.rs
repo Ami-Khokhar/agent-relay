@@ -228,6 +228,36 @@ pub fn owner_route(
         [id, action @ ("phase" | "close" | "reopen")] if !id.is_empty() => {
             crate::team_lifecycle::route(method, id, action, body, state)
         }
+        [id, "history"] if !id.is_empty() => {
+            if method == "POST" {
+                crate::team_history::export(id, state)
+            } else {
+                (405, json!({"error":"method_not_allowed"}))
+            }
+        }
+        [id, "attempts"] if !id.is_empty() => {
+            if method != "GET" {
+                return (405, json!({"error":"method_not_allowed"}));
+            }
+            let db = Connection::open_with_flags(
+                state.join("teams.sqlite3"),
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            );
+            match db {
+                Ok(db) => match snapshot(&db, id, true) {
+                    Ok(Some(v)) => (200, json!({"attempts":v["attempts"]})),
+                    Ok(None) => (
+                        404,
+                        json!({"error":"run_not_found","message":"Team run was not found"}),
+                    ),
+                    Err(_) => (500, json!({"error":"internal_error"})),
+                },
+                Err(_) => (
+                    404,
+                    json!({"error":"run_not_found","message":"Team run was not found"}),
+                ),
+            }
+        }
         [id, "assignments"] if !id.is_empty() => {
             if method == "POST" {
                 crate::team_assign::assign(id, body, state)
