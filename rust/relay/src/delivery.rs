@@ -5,7 +5,7 @@ use std::path::PathBuf;
 fn now() -> f64 {
     chrono::Utc::now().timestamp_millis() as f64 / 1000.0
 }
-fn db() -> Result<Option<Connection>, String> {
+fn db(write: bool) -> Result<Option<Connection>, String> {
     let dir = std::env::var_os("AGENT_RELAY_STATE_DIR")
         .or_else(|| std::env::var_os("A2A_RELAY_STATE_DIR"));
     let Some(dir) = dir else { return Ok(None) };
@@ -13,13 +13,35 @@ fn db() -> Result<Option<Connection>, String> {
     if !path.exists() {
         return Ok(None);
     }
-    let mut c = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|e| e.to_string())?;
+    let flags = if write {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    };
+    let mut c = Connection::open_with_flags(&path, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)
+        .map_err(|e| e.to_string())?;
     c.busy_timeout(std::time::Duration::from_secs(5))
         .map_err(|e| e.to_string())?;
+    let complete = ["receipt", "lease_until", "ack_receipt"]
+        .iter()
+        .all(|name| {
+            c.prepare("SELECT name FROM pragma_table_info('deliveries') WHERE name=?1")
+                .and_then(|mut s| s.exists([name]))
+                .unwrap_or(false)
+        });
+    if complete {
+        return Ok(Some(c));
+    }
+    if !write {
+        drop(c);
+        c = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|e| e.to_string())?;
+        c.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| e.to_string())?;
+    }
     let tx = c
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
@@ -92,10 +114,7 @@ fn run(action: &str, body: &Value) -> Result<Value, String> {
         .and_then(Value::as_str)
         .ok_or("Invalid recipient")?;
     let h = h.strip_prefix('@').unwrap_or(h);
-    if h.is_empty()
-        || !h
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-')
+    if h.is_empty() || crate::artifact_delivery::handle(h).ok().as_deref() != Some(&format!("@{h}"))
     {
         return Err("Invalid recipient".into());
     }
@@ -120,7 +139,7 @@ fn run(action: &str, body: &Value) -> Result<Value, String> {
                 .ok_or("Invalid lease")?,
             None => 30,
         };
-        let c = db()?;
+        let c = db(action == "claim")?;
         let mut items = if let Some(c) = &c {
             team_items(c, h)?
         } else {
@@ -189,7 +208,7 @@ fn run(action: &str, body: &Value) -> Result<Value, String> {
     let receipt = get("receipt")?;
     let ok = match surface {
         "team" => {
-            if let Some(c) = db()? {
+            if let Some(c) = db(true)? {
                 finish(&c, source, id, h, receipt, action)?
             } else {
                 false
@@ -217,7 +236,7 @@ pub fn route(action: &str, body: &Value) -> (u16, Value) {
     match run(action, body) {
         Ok(v) if v.get("ok") == Some(&json!(false)) => (409, json!({"error":"stale_receipt"})),
         Ok(v) => (200, v),
-        Err(e) => (400, json!({"error":e})),
+        Err(e) => (400, json!({"error":"invalid_request","message":e})),
     }
 }
 
