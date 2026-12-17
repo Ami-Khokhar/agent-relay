@@ -19,6 +19,7 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'src'))
 import artifact_store
+import team_history
 from teams import TeamStore
 from mcp_skills import PREFIX, VERSION, EXTENSION, URI_ROOT, FILES
 
@@ -661,6 +662,48 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                           if event['kind'] == 'conclusion')
         self.assertEqual(conclusion['thread_id'], thread_id)
         self.assertEqual(json.loads(conclusion['body'])['summary'], 'Design reviewed')
+
+    def test_owner_team_history_export_and_attempts(self):
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        run = store.create_run('History export', 'lead', [{'id': 'codex', 'agentId': 'echo'}])
+        run_id = run['id']
+        store.set_phase(run_id, 'lead', 'specification', 'Persisted spec', approved=True)
+        external = Path(self.tmp.name) / 'outside-history'
+        external.mkdir()
+        history_repo = Path(self.tmp.name) / 'team-history'
+        history_repo.symlink_to(external, target_is_directory=True)
+        status, rejected = self.request('POST', '/v1/teams/' + run_id + '/history', {})
+        self.assertEqual(status, 500)
+        self.assertEqual(rejected['error'], 'history_export_failed')
+        self.assertEqual(list(external.iterdir()), [])
+
+        history_repo.unlink()
+        status, first = self.request('POST', '/v1/teams/' + run_id + '/history', {})
+        self.assertEqual(status, 200, first)
+        self.assertTrue(first['changed'])
+        self.assertEqual(first['paths'], ['runs/' + run_id + '/run.json',
+                                          'runs/' + run_id + '/specification.md'])
+        exported = team_history._records(store.get_run(run_id))
+        for relative, expected_bytes in exported.items():
+            self.assertEqual((history_repo / relative).read_bytes(), expected_bytes)
+
+        unrelated = history_repo / 'unrelated.txt'
+        unrelated.write_text('must not be committed')
+        subprocess.run(['git', '-C', str(history_repo), 'add', '--', 'unrelated.txt'], check=True)
+        status, refused = self.request('POST', '/v1/teams/' + run_id + '/history', {})
+        self.assertEqual(status, 500)
+        self.assertEqual(refused['error'], 'history_export_failed')
+        subprocess.run(['git', '-C', str(history_repo), 'reset', '--quiet', '--', 'unrelated.txt'], check=True)
+        unrelated.unlink()
+
+        status, second = self.request('POST', '/v1/teams/' + run_id + '/history', {})
+        self.assertEqual(status, 200, second)
+        self.assertFalse(second['changed'])
+        self.assertEqual(second['commit'], first['commit'])
+
+        status, attempts = self.request('GET', '/v1/teams/' + run_id + '/attempts')
+        self.assertEqual(status, 200)
+        self.assertEqual(attempts, {'attempts': store.main_view(run_id)['attempts']})
 
     def test_cross_runtime_conversation_history(self):
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
