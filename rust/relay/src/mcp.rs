@@ -153,14 +153,14 @@ fn handle(r: &Value, owner: bool) -> Result<Value, (i32, String)> {
                 .as_str()
                 .ok_or_else(|| invalid("Tool name must be a string"))?;
             let task_tools = crate::tasks::tools();
-            if task_tools.iter().any(|t| t["name"] == name) {
+            if let Some(schema) = task_tools.iter().find(|t| t["name"] == name) {
                 let empty = json!({});
                 let args = r["params"]
                     .get("arguments")
                     .unwrap_or(&empty)
                     .as_object()
                     .ok_or_else(|| invalid("arguments must be an object"))?;
-                return crate::tasks::call(name, args);
+                return crate::tasks::call(name, args, schema);
             }
             if !owner {
                 return Err(invalid("Unknown tool"));

@@ -589,3 +589,7 @@ This protects Relay routes from calls made with the worker credential, but it is
 ## Expose one read-only Relay status snapshot
 
 Operators need a quick view of Relay and adjacent components without starting services or reading task contents. `GET /v1/status` returns sanitized counts for agents, tasks, sessions, teams, workflows, active and queued work, with `null` for unavailable or dormant components. The CLI and owner MCP tool add delegation policy and optional artifact service state with next-step guidance. The worker or participant CLI context checks only unauthenticated health. Consequence: status is a safe entry point for understanding current work and attention items, while any action remains an explicit follow-up command or tool call.
+
+## Rust native task wait limits
+
+The opt-in Rust native client does not probe `/healthz`. It returns errors for waits above the relay limit and never retries a task submission. Callers can retry with a shorter wait or consult `/healthz` `limits.maxWaitMs` where available. The Python MCP continues to clamp waits until the port reaches parity.
