@@ -1,0 +1,201 @@
+use rusqlite::{types::ValueRef, Connection, OpenFlags};
+use serde_json::{json, Map, Value};
+use std::path::PathBuf;
+
+fn rows(db: &Connection, sql: &str, id: Option<&str>) -> Result<Vec<Value>, String> {
+    let mut stmt = db.prepare(sql).map_err(|e| e.to_string())?;
+    let names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+    let mut cursor = match id {
+        Some(id) => stmt.query([id]),
+        None => stmt.query([]),
+    }
+    .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    while let Some(row) = cursor.next().map_err(|e| e.to_string())? {
+        let mut obj = Map::new();
+        for (i, name) in names.iter().enumerate() {
+            let value = match row.get_ref(i).map_err(|e| e.to_string())? {
+                ValueRef::Null => Value::Null,
+                ValueRef::Integer(n) => json!(n),
+                ValueRef::Real(n) => json!(n),
+                ValueRef::Text(s) => json!(String::from_utf8_lossy(s).to_string()),
+                ValueRef::Blob(_) => Value::Null,
+            };
+            obj.insert(name.clone(), value);
+        }
+        out.push(Value::Object(obj));
+    }
+    Ok(out)
+}
+fn snapshot(db: &Connection, id: &str, full: bool) -> Result<Option<Value>, String> {
+    let Some(mut run) = rows(db, "SELECT * FROM runs WHERE id=?", Some(id))?.pop() else {
+        return Ok(None);
+    };
+    let o = run.as_object_mut().unwrap();
+    for key in ["approved", "closed"] {
+        let b = o[key].as_i64().unwrap_or(0) != 0;
+        o.insert(key.into(), json!(b));
+    }
+    parse(o, "limits")?;
+    let mut participants = rows(
+        db,
+        "SELECT * FROM participants WHERE run_id=? ORDER BY id",
+        Some(id),
+    )?;
+    for p in &mut participants {
+        let p = p.as_object_mut().unwrap();
+        if let Some(v) = p.remove("agent_id") {
+            p.insert("agentId".into(), v);
+        }
+    }
+    let mut assignments = rows(
+        db,
+        "SELECT * FROM assignments WHERE run_id=? ORDER BY updated,id",
+        Some(id),
+    )?;
+    for a in &mut assignments {
+        let a = a.as_object_mut().unwrap();
+        parse(a, "dependencies")?;
+        parse(a, "dependency_revisions")?;
+    }
+    let events = rows(
+        db,
+        "SELECT * FROM events WHERE run_id=? ORDER BY seq",
+        Some(id),
+    )?;
+    o.insert("participants".into(), json!(participants));
+    o.insert("assignments".into(), json!(assignments));
+    o.insert(
+        "artifacts".into(),
+        json!(rows(
+            db,
+            "SELECT * FROM artifacts WHERE run_id=? ORDER BY created,id",
+            Some(id)
+        )?),
+    );
+    o.insert("provenance".into(), json!(rows(db, "SELECT * FROM dispatch_provenance WHERE run_id=? ORDER BY created,assignment_id,assignment_revision", Some(id))?));
+    if full {
+        let summary = events
+            .iter()
+            .rev()
+            .find(|e| e["kind"] == "summary")
+            .map(|e| json!({"text":e["body"],"updated":e["created"]}));
+        let questions: Vec<Value> = events
+            .iter()
+            .filter(|e| {
+                e["kind"] == "user_question"
+                    && !events
+                        .iter()
+                        .any(|a| a["kind"] == "user_answer" && a["thread_id"] == e["id"])
+            })
+            .map(|e| {
+                let mut e = e.clone();
+                e["pending"] = json!(true);
+                e
+            })
+            .collect();
+        let mut attempts = rows(
+            db,
+            "SELECT * FROM attempts WHERE run_id=? ORDER BY created,id",
+            Some(id),
+        )?;
+        for a in &mut attempts {
+            let a = a.as_object_mut().unwrap();
+            if !a["result"].is_null() {
+                parse(a, "result")?;
+            }
+            for k in ["degraded", "role_unresolved"] {
+                if let Some(v) = a.remove(k) {
+                    a.insert(
+                        if k == "role_unresolved" {
+                            "roleUnresolved"
+                        } else {
+                            k
+                        }
+                        .into(),
+                        json!(v.as_i64().unwrap_or(0) != 0),
+                    );
+                }
+            }
+        }
+        let mut inbox = Map::new();
+        for p in &participants {
+            inbox.insert(p["id"].as_str().unwrap_or("").into(), json!([]));
+        }
+        for mut e in rows(db, "SELECT e.*, d.acknowledged, d.recipient AS delivery_recipient FROM deliveries d JOIN events e ON e.id=d.event_id WHERE e.run_id=? ORDER BY e.seq", Some(id))? {
+            let recipient = e.as_object_mut().unwrap().remove("delivery_recipient").unwrap();
+            inbox.entry(recipient.as_str().unwrap_or("").to_owned()).or_insert(json!([])).as_array_mut().unwrap().push(e);
+        }
+        o.insert("summary".into(), json!(summary));
+        o.insert("questions".into(), json!(questions));
+        o.insert("attempts".into(), json!(attempts));
+        o.insert("inbox".into(), json!(inbox));
+    }
+    o.insert("events".into(), json!(events));
+    Ok(Some(run))
+}
+fn parse(o: &mut Map<String, Value>, key: &str) -> Result<(), String> {
+    if let Some(Value::String(s)) = o.get(key) {
+        let v = serde_json::from_str(s).map_err(|e| format!("{e}"))?;
+        o.insert(key.into(), v);
+    }
+    Ok(())
+}
+pub fn route(method: &str, path: &str) -> (u16, Value) {
+    if method != "GET" {
+        return (405, json!({"error":"method_not_allowed"}));
+    }
+    let id = path.strip_prefix("/v1/teams/");
+    if id.is_some_and(|s| s.is_empty() || s.contains('/')) {
+        return (404, json!({"error":"not_found"}));
+    }
+    if id.is_some_and(|s| s.trim().is_empty()) {
+        return (
+            400,
+            json!({"error":"invalid_id","message":"Run, actor, participant, assignment, and thread IDs must be nonempty strings"}),
+        );
+    }
+    let dir = std::env::var_os("AGENT_RELAY_STATE_DIR")
+        .or_else(|| std::env::var_os("A2A_RELAY_STATE_DIR"))
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let path = dir.join("teams.sqlite3");
+    if std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return if id.is_some() {
+            (
+                404,
+                json!({"error":"run_not_found","message":"Team run was not found"}),
+            )
+        } else {
+            (200, json!({"teams":[]}))
+        };
+    }
+    let result = (|| -> Result<Value, String> {
+        let db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|e| e.to_string())?;
+        db.execute_batch("BEGIN").map_err(|e| e.to_string())?;
+        if let Some(id) = id {
+            Ok(snapshot(&db, id, true)?.unwrap_or(Value::Null))
+        } else {
+            let mut teams = Vec::new();
+            for r in rows(&db, "SELECT id FROM runs ORDER BY created,id", None)? {
+                if let Some(v) = snapshot(&db, r["id"].as_str().unwrap_or(""), false)? {
+                    teams.push(v);
+                }
+            }
+            Ok(json!({"teams":teams}))
+        }
+    })();
+    match result {
+        Ok(Value::Null) => (
+            404,
+            json!({"error":"run_not_found","message":"Team run was not found"}),
+        ),
+        Ok(v) if id.is_some() => (200, json!({"team":v})),
+        Ok(v) => (200, v),
+        Err(_) => (500, json!({"error":"internal_error"})),
+    }
+}
