@@ -304,6 +304,13 @@ pub fn run() -> Result<(), String> {
                                                 Err(e) => (400, json!({"error":e})),
                                             }
                                         }
+                                    } else if path == "/v1/teams" || path.starts_with("/v1/teams/")
+                                    {
+                                        if !is_owner {
+                                            (403, json!({"error":"forbidden"}))
+                                        } else {
+                                            crate::teams::route(&method, path)
+                                        }
                                     } else if path == "/v1/sessions"
                                         || path.starts_with("/v1/sessions/")
                                     {
