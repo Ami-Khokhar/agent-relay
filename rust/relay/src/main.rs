@@ -21,6 +21,7 @@ mod team_create;
 mod team_history;
 mod team_lifecycle;
 mod team_messages;
+mod team_tools;
 mod teams;
 mod workflow_run;
 mod workflow_spec;
