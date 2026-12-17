@@ -324,8 +324,19 @@ fn run() -> Result<(), String> {
             return Ok(());
         }
         Command::Mcp => {
-            let is_worker = client::worker_context()?;
-            mcp::run(!is_worker)?;
+            let participant = match std::env::var_os("AGENT_RELAY_TEAM_TOKEN") {
+                Some(v) if v.to_string_lossy().trim().is_empty() => {
+                    return Err("empty team token".into())
+                }
+                Some(_) => true,
+                None => false,
+            };
+            let owner = if participant {
+                false
+            } else {
+                !client::worker_context()?
+            };
+            mcp::run(owner, participant)?;
             return Ok(());
         }
         Command::Inspect(a) => {

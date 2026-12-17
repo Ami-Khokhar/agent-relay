@@ -369,3 +369,88 @@ mod task_tests {
         assert!(!task_path_allowed("GET", "/v1/tasks?unknown=1"));
     }
 }
+
+fn team_path_allowed(method: &str, path: &str) -> bool {
+    if path.contains(['#', '\\', '%']) || path.chars().any(char::is_control) {
+        return false;
+    }
+    let (pathname, query) = path
+        .split_once('?')
+        .map_or((path, None), |(p, q)| (p, Some(q)));
+    let Some(rest) = pathname.strip_prefix("/v1/teams/") else {
+        return false;
+    };
+    let parts: Vec<_> = rest.split('/').collect();
+    let id_ok = |id: &str| {
+        !id.is_empty()
+            && id != "."
+            && id != ".."
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-~.".contains(&b))
+    };
+    let allowed = match parts.as_slice() {
+        [id] => method == "GET" && id_ok(id),
+        [id, "inbox"] => method == "GET" && id_ok(id),
+        [id, "messages" | "ack"] => method == "POST" && id_ok(id),
+        _ => false,
+    };
+    allowed
+        && match query {
+            None => true,
+            Some(q) => {
+                parts.len() == 2
+                    && parts[1] == "inbox"
+                    && matches!(q, "unreadOnly=true" | "unreadOnly=false")
+            }
+        }
+}
+
+pub fn team_request(
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    if !team_path_allowed(method, path) {
+        return Err("invalid team path".into());
+    }
+    let token = std::env::var("AGENT_RELAY_TEAM_TOKEN").map_err(|_| "team token unavailable")?;
+    let token = token.trim();
+    if token.is_empty() {
+        return Err("empty team token".into());
+    }
+    send_request(
+        method,
+        path,
+        body,
+        token.to_owned(),
+        Duration::from_secs(10),
+    )
+    .map_err(|e| e.message)
+}
+
+#[cfg(test)]
+mod team_tests {
+    use super::team_path_allowed;
+    #[test]
+    fn participant_routes_are_strictly_scoped() {
+        for (m, p) in [
+            ("GET", "/v1/teams/abc"),
+            ("GET", "/v1/teams/abc/inbox?unreadOnly=true"),
+            ("POST", "/v1/teams/abc/messages"),
+            ("POST", "/v1/teams/abc/ack"),
+        ] {
+            assert!(team_path_allowed(m, p));
+        }
+        for (m, p) in [
+            ("GET", "/v1/teams"),
+            ("GET", "/v1/teams/../inbox"),
+            ("GET", "/v1/teams/%2e%2e/inbox"),
+            ("GET", "/v1/teams/a/inbox?unreadOnly=true&x=1"),
+            ("POST", "/v1/teams/a/phase"),
+            ("GET", "/v1/teams/a/messages"),
+        ] {
+            assert!(!team_path_allowed(m, p), "{m} {p}");
+        }
+    }
+}
