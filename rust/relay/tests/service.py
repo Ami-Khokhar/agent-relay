@@ -837,6 +837,41 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertNotIn('Private to hidden', json.dumps(scoped))
         self.assertNotIn('Unauthorized private reply', json.dumps(scoped))
 
+    def test_native_mcp_participant_tool_and_token_scope(self):
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        own = store.create_run('MCP participant', 'lead', [{'id': 'codex', 'agentId': 'echo'}])
+        other = store.create_run('MCP other team', 'lead', [{'id': 'codex', 'agentId': 'echo'}])
+        status, minted = self.request('POST', '/v1/teams/' + own['id'] + '/credentials', {
+            'participantId': 'codex',
+        })
+        self.assertEqual(status, 201)
+        participant_env = dict(self.env, AGENT_RELAY_TEAM_TOKEN=minted['token'],
+                               AGENT_RELAY_TOKEN=TOKEN)
+        requests = [
+            {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'},
+            {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call',
+             'params': {'name': 'get_team', 'arguments': {'teamId': own['id']}}},
+            {'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call',
+             'params': {'name': 'get_team', 'arguments': {'teamId': other['id']}}},
+            {'jsonrpc': '2.0', 'id': 4, 'method': 'tools/call',
+             'params': {'name': 'create_team', 'arguments': {
+                 'objective': 'Forbidden owner call', 'participants': [{'id': 'codex'}]}}},
+            {'jsonrpc': '2.0', 'id': 5, 'method': 'tools/call',
+             'params': {'name': 'delegate', 'arguments': {'agentId': 'echo', 'input': 'forbidden task'}}},
+        ]
+        result = subprocess.run([str(BIN), 'mcp'], input=''.join(json.dumps(item) + '\n' for item in requests),
+                                text=True, capture_output=True, env=participant_env, timeout=10, check=True)
+        responses = {item['id']: item for item in map(json.loads, result.stdout.splitlines())}
+        tools = responses[1]['result']['tools']
+        self.assertEqual({tool['name'] for tool in tools}, {
+            'get_team', 'get_team_inbox', 'post_team_message', 'ack_team_delivery',
+        })
+        self.assertNotIn('error', responses[2], responses[2])
+        self.assertIn(own['id'], json.dumps(responses[2]))
+        self.assertTrue(responses[3].get('error') or responses[3].get('result', {}).get('isError'), responses[3])
+        self.assertTrue(responses[4].get('error') or responses[4].get('result', {}).get('isError'), responses[4])
+        self.assertTrue(responses[5].get('error') or responses[5].get('result', {}).get('isError'), responses[5])
+
     def test_cross_runtime_conversation_history(self):
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
         with patch.object(artifact_store, 'state_dir', return_value=Path(self.env['AGENT_ARTIFACTS_DIR'])):
