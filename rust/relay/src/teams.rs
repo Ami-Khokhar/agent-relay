@@ -199,3 +199,48 @@ pub fn route(method: &str, path: &str) -> (u16, Value) {
         Err(_) => (500, json!({"error":"internal_error"})),
     }
 }
+
+/// Dispatch the supported owner team endpoints by their exact path components.
+pub fn owner_route(
+    method: &str,
+    path: &str,
+    query: &std::collections::BTreeMap<String, String>,
+    body: &Value,
+    registry: &[Value],
+    state: &std::path::Path,
+) -> (u16, Value) {
+    if path == "/v1/teams" {
+        return if method == "POST" {
+            crate::team_create::create(body, registry, state)
+        } else {
+            route(method, path)
+        };
+    }
+    let Some(rest) = path.strip_prefix("/v1/teams/") else {
+        return (404, json!({"error":"not_found"}));
+    };
+    let parts: Vec<_> = rest.split('/').collect();
+    match parts.as_slice() {
+        [id] if !id.is_empty() => route(method, path),
+        [id, "messages" | "inbox" | "ack"] if !id.is_empty() => {
+            crate::team_messages::route(method, path, query, body, state)
+        }
+        [id, action @ ("phase" | "close" | "reopen")] if !id.is_empty() => {
+            crate::team_lifecycle::route(method, id, action, body, state)
+        }
+        [id, "assignments"] if !id.is_empty() => {
+            if method == "POST" {
+                crate::team_assign::assign(id, body, state)
+            } else {
+                (405, json!({"error":"method_not_allowed"}))
+            }
+        }
+        [id, "summary" | "questions" | "artifacts" | "conclusions"] if !id.is_empty() => {
+            crate::team_board::route(method, path, body, state)
+        }
+        [id, "questions", question] if !id.is_empty() && !question.is_empty() => {
+            crate::team_board::route(method, path, body, state)
+        }
+        _ => (404, json!({"error":"not_found"})),
+    }
+}
