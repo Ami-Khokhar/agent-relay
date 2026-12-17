@@ -556,6 +556,31 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             'eventId': 'missing-event',
         })[0], 404)
 
+    def test_owner_assignment_persists_and_dependency_cycle_is_atomic(self):
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        run = store.create_run('Assignment route', 'lead', [{'id': 'codex', 'agentId': 'echo'}])
+        run_id = run['id']
+        status, created = self.request('POST', '/v1/teams/' + run_id + '/assignments', {
+            'participantId': 'codex', 'assignment': 'First assignment',
+        })
+        self.assertEqual(status, 200, created)
+        persisted = store.get_run(run_id)['assignments'][0]
+        self.assertEqual(persisted['text'], 'First assignment')
+        self.assertEqual(persisted['revision'], 1)
+        assignment_id = persisted['id']
+        self.assertEqual(created['team']['assignments'][0]['id'], assignment_id)
+
+        status, failed = self.request('POST', '/v1/teams/' + run_id + '/assignments', {
+            'participantId': 'codex', 'assignment': 'Should not replace',
+            'dependencies': [assignment_id],
+        })
+        self.assertEqual(status, 400)
+        self.assertEqual(failed['error'], 'invalid_dependencies')
+        unchanged = store.get_run(run_id)['assignments'][0]
+        self.assertEqual(unchanged['id'], assignment_id)
+        self.assertEqual(unchanged['revision'], 1)
+        self.assertEqual(unchanged['text'], 'First assignment')
+
     def test_cross_runtime_conversation_history(self):
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
         with patch.object(artifact_store, 'state_dir', return_value=Path(self.env['AGENT_ARTIFACTS_DIR'])):
