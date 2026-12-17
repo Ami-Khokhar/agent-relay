@@ -14,6 +14,7 @@ mod service;
 mod sessions;
 mod skills;
 mod tasks;
+mod team_assign;
 mod team_create;
 mod team_messages;
 mod teams;

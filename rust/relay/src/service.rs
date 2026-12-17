@@ -317,6 +317,12 @@ pub fn run() -> Result<(), String> {
                                             matches!((parts.next(), parts.next(), parts.next()), (Some(id), Some("messages" | "inbox" | "ack"), None) if !id.is_empty())
                                         }) {
                                             crate::team_messages::route(&method, path, &query, &body, &team_state)
+                                        } else if let Some(id) = path.strip_prefix("/v1/teams/").and_then(|rest| rest.strip_suffix("/assignments")).filter(|id| !id.is_empty() && !id.contains('/')) {
+                                            if method == "POST" {
+                                                crate::team_assign::assign(id, &body, &team_state)
+                                            } else {
+                                                (405, json!({"error":"method_not_allowed"}))
+                                            }
                                         } else if path == "/v1/teams" && method == "POST" {
                                             crate::team_create::create(
                                                 &body,
