@@ -145,6 +145,9 @@ fn handle(r: &Value, owner: bool) -> Result<Value, (i32, String)> {
             } else {
                 Vec::new()
             };
+            if owner {
+                tools.extend(crate::team_tools::tools());
+            }
             tools.extend(crate::tasks::tools());
             Ok(json!({"tools": tools}))
         }
@@ -164,6 +167,18 @@ fn handle(r: &Value, owner: bool) -> Result<Value, (i32, String)> {
             }
             if !owner {
                 return Err(invalid("Unknown tool"));
+            }
+            if let Some(schema) = crate::team_tools::tools()
+                .iter()
+                .find(|t| t["name"] == name)
+            {
+                let empty = json!({});
+                let args = r["params"]
+                    .get("arguments")
+                    .unwrap_or(&empty)
+                    .as_object()
+                    .ok_or_else(|| invalid("arguments must be an object"))?;
+                return crate::team_tools::call(name, args, schema);
             }
             let (endpoint, keys, required) = spec(name).ok_or_else(|| invalid("Unknown tool"))?;
             let empty = json!({});
