@@ -617,6 +617,51 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(reopened['phase'], 'review')
         self.assertFalse(reopened['closed'])
 
+    def test_owner_team_summary_artifact_question_and_conclusion(self):
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        run = store.create_run('Owner records', 'lead', [{'id': 'codex', 'agentId': 'echo'}])
+        run_id = run['id']
+        base = '/v1/teams/' + run_id
+        self.assertEqual(self.request('POST', base + '/summary', {
+            'summary': 'Current summary',
+        })[0], 200)
+        artifact_status, _ = self.request('POST', base + '/artifacts', {
+            'kind': 'document', 'title': 'Design', 'uri': 'file:///design.md',
+        })
+        self.assertEqual(artifact_status, 200)
+        question_status, _ = self.request('POST', base + '/questions', {
+            'question': 'Which platform should we target?',
+        })
+        self.assertEqual(question_status, 200)
+        view = store.main_view(run_id)
+        question = next(item for item in view['questions'] if item['pending'])
+        self.assertEqual(view['summary']['text'], 'Current summary')
+        self.assertEqual(view['artifacts'][0]['title'], 'Design')
+        self.assertEqual(question['body'], 'Which platform should we target?')
+
+        answer_status, _ = self.request('POST', base + '/questions/' + question['id'], {
+            'answer': 'Linux',
+        })
+        self.assertEqual(answer_status, 200)
+        answered = store.main_view(run_id)
+        self.assertFalse(any(item['pending'] for item in answered['questions']))
+        self.assertTrue(any(event['kind'] == 'user_answer' and event['body'] == 'Linux'
+                            for event in answered['events']))
+
+        _, message = self.request('POST', base + '/messages', {
+            'recipientId': 'codex', 'body': 'Please review the design',
+        })
+        thread_id = store.list_inbox(run_id, 'codex', unread_only=True)[0]['id']
+        conclusion_status, _ = self.request('POST', base + '/conclusions', {
+            'threadId': thread_id, 'summary': 'Design reviewed',
+            'rationale': 'It meets the requirements', 'action': 'proceed',
+        })
+        self.assertEqual(conclusion_status, 200)
+        conclusion = next(event for event in store.main_view(run_id)['events']
+                          if event['kind'] == 'conclusion')
+        self.assertEqual(conclusion['thread_id'], thread_id)
+        self.assertEqual(json.loads(conclusion['body'])['summary'], 'Design reviewed')
+
     def test_cross_runtime_conversation_history(self):
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
         with patch.object(artifact_store, 'state_dir', return_value=Path(self.env['AGENT_ARTIFACTS_DIR'])):
