@@ -9,6 +9,7 @@ mod preferences;
 mod preferences_cli;
 mod service;
 mod sessions;
+mod skills;
 mod tasks;
 mod workflow_run;
 mod workflow_spec;
