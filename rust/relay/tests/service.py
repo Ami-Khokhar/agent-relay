@@ -796,6 +796,47 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(self.request('POST', path + '/reopen', {'phase': 'review'})[0], 200)
         self.assertIn(self.request('GET', path, token=new_token)[0], (401, 403))
 
+    def test_participant_inbox_ack_and_message_scope(self):
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        run = store.create_run('Participant routes', 'lead', [
+            {'id': 'codex', 'agentId': 'echo'}, {'id': 'hidden', 'agentId': 'echo'},
+        ])
+        run_id = run['id']
+        owner_path = '/v1/teams/' + run_id
+        own_thread = store.post_message(run_id, 'lead', 'codex', 'Private to codex')
+        other_thread = store.post_message(run_id, 'lead', 'hidden', 'Private to hidden')
+        status, credential = self.request('POST', owner_path + '/credentials', {
+            'participantId': 'codex',
+        })
+        self.assertEqual(status, 201)
+        token = credential['token']
+        status, inbox = self.request('GET', owner_path + '/inbox', token=token)
+        self.assertEqual(status, 200)
+        self.assertEqual([event['id'] for event in inbox['events']], [own_thread])
+        self.assertNotIn('Private to hidden', json.dumps(inbox))
+
+        status, ack = self.request('POST', owner_path + '/ack', {'eventId': own_thread}, token=token)
+        self.assertEqual(status, 200)
+        self.assertEqual(ack['eventId'], own_thread)
+        self.assertEqual(self.request('POST', owner_path + '/ack', {'eventId': other_thread}, token=token)[0], 404)
+
+        status, sent = self.request('POST', owner_path + '/messages', {
+            'actor': 'hidden', 'recipientId': 'lead', 'body': 'Codex response',
+            'threadId': own_thread,
+        }, token=token)
+        self.assertEqual(status, 200, sent)
+        recorded = next(event for event in store.get_run(run_id)['events']
+                        if event['body'] == 'Codex response')
+        self.assertEqual(recorded['actor'], 'codex')
+        self.assertEqual(recorded['thread_id'], own_thread)
+        self.assertEqual(self.request('POST', owner_path + '/messages', {
+            'recipientId': 'lead', 'body': 'Unauthorized private reply',
+            'threadId': other_thread,
+        }, token=token)[0], 403)
+        scoped = self.request('GET', owner_path, token=token)[1]['team']
+        self.assertNotIn('Private to hidden', json.dumps(scoped))
+        self.assertNotIn('Unauthorized private reply', json.dumps(scoped))
+
     def test_cross_runtime_conversation_history(self):
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
         with patch.object(artifact_store, 'state_dir', return_value=Path(self.env['AGENT_ARTIFACTS_DIR'])):

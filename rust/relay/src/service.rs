@@ -325,6 +325,29 @@ pub fn run() -> Result<(), String> {
                                             {
                                                 guard.view(&run, &participant, &team_state)
                                             }
+                                            Some((run, participant))
+                                                if (method == "GET"
+                                                    && path
+                                                        == format!("/v1/teams/{run}/inbox"))
+                                                    || (method == "POST"
+                                                        && (path
+                                                            == format!(
+                                                                "/v1/teams/{run}/messages"
+                                                            )
+                                                            || path
+                                                                == format!(
+                                                                    "/v1/teams/{run}/ack"
+                                                                ))) =>
+                                            {
+                                                crate::team_messages::route_as(
+                                                    &method,
+                                                    path,
+                                                    &query,
+                                                    &body,
+                                                    &team_state,
+                                                    &participant,
+                                                )
+                                            }
                                             _ => (403, json!({"error":"forbidden"})),
                                         }
                                     } else if let Some(id) = path
