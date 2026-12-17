@@ -312,6 +312,11 @@ pub fn run() -> Result<(), String> {
                                     {
                                         if !is_owner {
                                             (403, json!({"error":"forbidden"}))
+                                        } else if path.strip_prefix("/v1/teams/").is_some_and(|rest| {
+                                            let mut parts = rest.split('/');
+                                            matches!((parts.next(), parts.next(), parts.next()), (Some(id), Some("messages" | "inbox" | "ack"), None) if !id.is_empty())
+                                        }) {
+                                            crate::team_messages::route(&method, path, &query, &body, &team_state)
                                         } else if path == "/v1/teams" && method == "POST" {
                                             crate::team_create::create(
                                                 &body,
