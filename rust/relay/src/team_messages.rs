@@ -22,6 +22,16 @@ pub fn route(
     body: &Value,
     state: &Path,
 ) -> (u16, Value) {
+    route_as(method, path, query, body, state, "lead")
+}
+pub fn route_as(
+    method: &str,
+    path: &str,
+    query: &BTreeMap<String, String>,
+    body: &Value,
+    state: &Path,
+    actor: &str,
+) -> (u16, Value) {
     let parts: Vec<_> = path.trim_start_matches("/v1/teams/").split('/').collect();
     if parts.len() != 2 {
         return (404, json!({"error":"not_found"}));
@@ -69,12 +79,12 @@ pub fn route(
         let Some((closed, limits, created, window)) = run else {
             return Ok(err(404, "run_not_found", "Team run was not found"));
         };
-        let actor: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM participants WHERE run_id=? AND id='lead')",
-            [id],
+        let participant: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM participants WHERE run_id=? AND id=?)",
+            params![id, actor],
             |r| r.get(0),
         )?;
-        if !actor {
+        if !participant {
             return Ok(err(
                 403,
                 "not_participant",
@@ -83,13 +93,13 @@ pub fn route(
         }
         if action == "inbox" {
             let sql = if query.get("unreadOnly").map(String::as_str) == Some("true") {
-                "SELECT e.*,d.acknowledged FROM deliveries d JOIN events e ON e.id=d.event_id WHERE e.run_id=? AND d.recipient='lead' AND d.acknowledged IS NULL ORDER BY e.seq"
+                "SELECT e.*,d.acknowledged FROM deliveries d JOIN events e ON e.id=d.event_id WHERE e.run_id=? AND d.recipient=? AND d.acknowledged IS NULL ORDER BY e.seq"
             } else {
-                "SELECT e.*,d.acknowledged FROM deliveries d JOIN events e ON e.id=d.event_id WHERE e.run_id=? AND d.recipient='lead' ORDER BY e.seq"
+                "SELECT e.*,d.acknowledged FROM deliveries d JOIN events e ON e.id=d.event_id WHERE e.run_id=? AND d.recipient=? ORDER BY e.seq"
             };
             let mut stmt = db.prepare(sql)?;
             let names: Vec<String> = stmt.column_names().iter().map(|x| x.to_string()).collect();
-            let mut rows = stmt.query([id])?;
+            let mut rows = stmt.query(params![id, actor])?;
             let mut events = vec![];
             while let Some(row) = rows.next()? {
                 let mut obj = Map::new();
@@ -118,7 +128,7 @@ pub fn route(
                     "Run, actor, participant, assignment, and thread IDs must be nonempty strings",
                 ));
             }
-            let n=db.execute("UPDATE deliveries SET acknowledged=COALESCE(acknowledged,?),receipt=NULL,lease_until=NULL,ack_receipt=NULL WHERE event_id=? AND recipient='lead' AND event_id IN (SELECT id FROM events WHERE run_id=?)",params![now(),e,id])?;
+            let n=db.execute("UPDATE deliveries SET acknowledged=COALESCE(acknowledged,?),receipt=NULL,lease_until=NULL,ack_receipt=NULL WHERE event_id=? AND recipient=? AND event_id IN (SELECT id FROM events WHERE run_id=?)",params![now(),e,actor,id])?;
             if n == 0 {
                 return Ok(err(
                     404,
@@ -127,8 +137,8 @@ pub fn route(
                 ));
             }
             let t: f64 = db.query_row(
-                "SELECT acknowledged FROM deliveries WHERE event_id=? AND recipient='lead'",
-                [e],
+                "SELECT acknowledged FROM deliveries WHERE event_id=? AND recipient=?",
+                params![e, actor],
                 |r| r.get(0),
             )?;
             db.execute_batch("COMMIT")?;
@@ -231,6 +241,34 @@ pub fn route(
                 ));
             }
         }
+        let lead: String = db.query_row("SELECT lead FROM runs WHERE id=?", [id], |r| r.get(0))?;
+        if actor != lead {
+            if let Some(t) = thread {
+                let allowed: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE run_id=? AND thread_id=? AND (actor=? OR recipient=?))", params![id,t,actor,actor], |r| r.get(0))?;
+                if !allowed {
+                    return Ok(err(
+                        403,
+                        "not_in_thread",
+                        "Workers may reply only in threads they started or were addressed in",
+                    ));
+                }
+            } else {
+                let own: Option<String> = db
+                    .query_row(
+                        "SELECT id FROM assignments WHERE run_id=? AND participant_id=?",
+                        params![id, actor],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if own.is_none() || own.as_deref() != assignment {
+                    return Ok(err(
+                        403,
+                        "assignment_required",
+                        "Workers must start a thread tied to their assignment",
+                    ));
+                }
+            }
+        }
         if let Some(t) = thread {
             let exists: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM events WHERE run_id=? AND (id=? OR thread_id=?))",
@@ -254,13 +292,16 @@ pub fn route(
         }
         let eid = uuid::Uuid::new_v4().simple().to_string();
         let time = now();
-        db.execute("INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created) VALUES(?,?,?,'lead',?,?,?,?,?)",params![eid,id,kind,recipient,thread.unwrap_or(&eid),assignment,text.trim(),time])?;
+        db.execute("INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created) VALUES(?,?,?,?,?,?,?,?,?)",params![eid,id,kind,actor,recipient,thread.unwrap_or(&eid),assignment,text.trim(),time])?;
         db.execute(
             "INSERT INTO deliveries(event_id,recipient) VALUES(?,?)",
             params![eid, recipient],
         )?;
         db.execute("UPDATE runs SET updated=? WHERE id=?", params![time, id])?;
-        let team = crate::teams::snapshot(&db, id, true)?.unwrap_or(Value::Null);
+        let mut team = crate::teams::snapshot(&db, id, true)?.unwrap_or(Value::Null);
+        if actor != "lead" {
+            crate::team_auth::filter_view(&mut team, actor);
+        }
         db.execute_batch("COMMIT")?;
         Ok((200, json!({"ok":true,"wake":[],"team":team})))
     })();
