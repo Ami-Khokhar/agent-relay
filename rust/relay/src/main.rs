@@ -1,6 +1,7 @@
 mod adapter;
 mod artifact_delivery;
 mod client;
+mod conversations;
 mod delivery;
 mod engine;
 mod http_adapter;
