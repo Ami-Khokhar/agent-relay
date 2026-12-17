@@ -203,6 +203,19 @@ class Parity(unittest.TestCase):
                            env=empty, capture_output=True, text=True, timeout=15)
         self.assertNotEqual(p.returncode, 0)
 
+    def test_team_schemas_match_python(self):
+        sys.path.insert(0, str(ROOT / 'src'))
+        try:
+            import mcp_server
+            native = self.mcp('tools/list')['result']['tools']
+            names = {tool['name'] for tool in json.loads((ROOT / 'rust/relay/src/team_schemas.json').read_text())}
+            expected = {tool['name']: tool['inputSchema'] for tool in mcp_server.TOOLS if tool['name'] in names}
+            actual = {tool['name']: tool['inputSchema'] for tool in native if tool['name'] in names}
+            self.assertEqual(len(names), 20)
+            self.assertEqual(actual, expected)
+        finally:
+            sys.path.remove(str(ROOT / 'src'))
+
     def test_mcp_tools(self):
         requests = [
             {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'},

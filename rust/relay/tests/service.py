@@ -705,6 +705,31 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(status, 200)
         self.assertEqual(attempts, {'attempts': store.main_view(run_id)['attempts']})
 
+    def test_native_mcp_owner_team_create_assign_and_get(self):
+        def call(name, arguments, env=None):
+            request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                       'params': {'name': name, 'arguments': arguments}}
+            result = subprocess.run([str(BIN), 'mcp'], input=json.dumps(request) + '\n',
+                                    text=True, capture_output=True, env=env or self.env,
+                                    timeout=10, check=True)
+            response = json.loads(result.stdout.splitlines()[0])
+            self.assertNotIn('error', response, response)
+            return response['result']
+
+        created = call('create_team', {'objective': 'Via native MCP',
+                                       'participants': [{'id': 'codex', 'agentId': 'echo'}]})
+        payload = json.loads(created['content'][0]['text'])
+        team_id = payload['team']['id']
+        assigned = call('assign_team_work', {'teamId': team_id, 'participantId': 'codex',
+                                             'assignment': 'MCP assignment'})
+        assigned_payload = json.loads(assigned['content'][0]['text'])
+        self.assertEqual(assigned_payload['team']['assignments'][0]['text'], 'MCP assignment')
+        fetched = call('get_team', {'teamId': team_id})
+        fetched_payload = json.loads(fetched['content'][0]['text'])
+        self.assertEqual(fetched_payload['team']['id'], team_id)
+        self.assertEqual(fetched_payload['team']['assignments'][0]['id'],
+                         assigned_payload['team']['assignments'][0]['id'])
+
     def test_cross_runtime_conversation_history(self):
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
         with patch.object(artifact_store, 'state_dir', return_value=Path(self.env['AGENT_ARTIFACTS_DIR'])):
