@@ -7,7 +7,12 @@ pub fn tools() -> Vec<Value> {
         .clone()
 }
 
-pub fn call(name: &str, args: &Map<String, Value>, schema: &Value) -> Result<Value, (i32, String)> {
+pub fn call(
+    name: &str,
+    args: &Map<String, Value>,
+    schema: &Value,
+    participant: bool,
+) -> Result<Value, (i32, String)> {
     let invalid = |s: String| (-32602, s);
     let input = &schema["inputSchema"];
     let props = input["properties"].as_object().unwrap();
@@ -79,11 +84,20 @@ pub fn call(name: &str, args: &Map<String, Value>, schema: &Value) -> Result<Val
     body.remove("teamId");
     body.remove("questionId");
     let body = Value::Object(body);
-    match crate::client::request(
-        method,
-        &path,
-        if method == "POST" { Some(&body) } else { None },
-    ) {
+    let result = if participant {
+        crate::client::team_request(
+            method,
+            &path,
+            if method == "POST" { Some(&body) } else { None },
+        )
+    } else {
+        crate::client::request(
+            method,
+            &path,
+            if method == "POST" { Some(&body) } else { None },
+        )
+    };
+    match result {
         Ok(v) => {
             Ok(json!({"content":[{"type":"text","text":v.to_string()}],"structuredContent":v}))
         }
