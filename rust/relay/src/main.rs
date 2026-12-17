@@ -15,6 +15,7 @@ mod sessions;
 mod skills;
 mod tasks;
 mod team_create;
+mod team_messages;
 mod teams;
 mod workflow_run;
 mod workflow_spec;
