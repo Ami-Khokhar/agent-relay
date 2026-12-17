@@ -132,6 +132,8 @@ pub fn run() -> Result<(), String> {
     }
     let server = Arc::new(Server::http((host.as_str(), port)).map_err(|e| e.to_string())?);
     fs::create_dir_all(&state).map_err(|e| e.to_string())?;
+    let team_registry = Arc::new(agents.clone());
+    let team_state = Arc::new(state.clone());
     let engine = crate::engine::Engine::new(agents, crate::journal::Journal::open(&state)?)?;
     let origins = Arc::new(
         env("AGENT_RELAY_ALLOWED_ORIGINS", "A2A_RELAY_ALLOWED_ORIGINS")
@@ -162,6 +164,8 @@ pub fn run() -> Result<(), String> {
         let engine = engine.clone();
         let owner = owner.clone();
         let origins = origins.clone();
+        let team_registry = team_registry.clone();
+        let team_state = team_state.clone();
         workers.push(std::thread::spawn(move || {
             while let Ok(mut req) = server.recv() {
                 let header = |name: &'static str| {
@@ -308,6 +312,12 @@ pub fn run() -> Result<(), String> {
                                     {
                                         if !is_owner {
                                             (403, json!({"error":"forbidden"}))
+                                        } else if path == "/v1/teams" && method == "POST" {
+                                            crate::team_create::create(
+                                                &body,
+                                                &team_registry,
+                                                &team_state,
+                                            )
                                         } else {
                                             crate::teams::route(&method, path)
                                         }

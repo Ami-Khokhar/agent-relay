@@ -488,9 +488,35 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(status, 200)
         snapshot = response['team']
         expected = store.main_view(run['id'])
-        expected.pop('inbox', None)
         self.assertEqual({key: snapshot[key] for key in expected}, expected)
         self.assertEqual(self.request('GET', '/v1/teams/not-a-team')[0], 404)
+
+    def test_owner_create_team_persists_and_rejects_invalid_input(self):
+        store_path = Path(self.tmp.name) / 'teams.sqlite3'
+        self.assertFalse(store_path.exists())
+        body = {
+            'objective': 'Create through Rust',
+            'participants': [{'id': 'codex', 'agentId': 'echo'}],
+            'limits': {'max_messages': 12, 'max_concurrency': 2},
+        }
+        status, response = self.request('POST', '/v1/teams', body)
+        self.assertEqual(status, 201, response)
+        store = TeamStore(store_path)
+        run_id = response['team']['id']
+        self.assertEqual(response['team'], store.get_run(run_id))
+
+        assignment = store.assign(run_id, 'lead', 'codex', 'Persisted from Python fixture')
+        status, snapshot = self.request('GET', '/v1/teams/' + run_id)
+        self.assertEqual(status, 200)
+        self.assertEqual(snapshot['team']['assignments'][0]['id'], assignment)
+        self.assertEqual(snapshot['team']['assignments'][0]['text'], 'Persisted from Python fixture')
+
+        count_before = len(store.list_runs())
+        invalid_agent = dict(body, participants=[{'id': 'bad-agent', 'agentId': 'missing'}])
+        self.assertEqual(self.request('POST', '/v1/teams', invalid_agent)[0], 400)
+        invalid_limits = dict(body, limits={'max_messages': 0})
+        self.assertEqual(self.request('POST', '/v1/teams', invalid_limits)[0], 400)
+        self.assertEqual(len(store.list_runs()), count_before)
 
     def test_cross_runtime_conversation_history(self):
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
