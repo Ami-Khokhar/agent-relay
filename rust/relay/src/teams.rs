@@ -27,7 +27,7 @@ fn rows(db: &Connection, sql: &str, id: Option<&str>) -> Result<Vec<Value>, Stri
     }
     Ok(out)
 }
-fn snapshot(db: &Connection, id: &str, full: bool) -> Result<Option<Value>, String> {
+pub(crate) fn snapshot(db: &Connection, id: &str, full: bool) -> Result<Option<Value>, String> {
     let Some(mut run) = rows(db, "SELECT * FROM runs WHERE id=?", Some(id))?.pop() else {
         return Ok(None);
     };

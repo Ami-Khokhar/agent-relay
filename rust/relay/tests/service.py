@@ -518,6 +518,44 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(self.request('POST', '/v1/teams', invalid_limits)[0], 400)
         self.assertEqual(len(store.list_runs()), count_before)
 
+    def test_owner_team_message_inbox_ack_round_trip(self):
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        run = store.create_run('Message round trip', 'lead', [{'id': 'codex', 'agentId': 'echo'}])
+        run_id = run['id']
+        status, sent = self.request('POST', '/v1/teams/' + run_id + '/messages', {
+            'recipientId': 'codex', 'body': 'Owner to worker',
+        })
+        self.assertEqual(status, 200, sent)
+        worker_inbox = store.list_inbox(run_id, 'codex', unread_only=True)
+        self.assertEqual(len(worker_inbox), 1)
+        self.assertEqual(worker_inbox[0]['body'], 'Owner to worker')
+        owner_event_id = worker_inbox[0]['id']
+
+        reply_id = store.post_message(run_id, 'codex', 'lead', 'Worker to owner',
+                                      thread_id=owner_event_id)
+        self.assertEqual(store.list_inbox(run_id, 'lead', unread_only=True)[0]['id'], reply_id)
+        status, inbox = self.request('GET', '/v1/teams/' + run_id + '/inbox?unreadOnly=true')
+        self.assertEqual(status, 200)
+        self.assertEqual([event['id'] for event in inbox['events']], [reply_id])
+
+        status, ack = self.request('POST', '/v1/teams/' + run_id + '/ack', {'eventId': reply_id})
+        self.assertEqual(status, 200)
+        self.assertEqual(ack['eventId'], reply_id)
+        self.assertIsNotNone(ack['acknowledged'])
+        self.assertEqual(self.request('GET', '/v1/teams/' + run_id + '/inbox?unreadOnly=true'),
+                         (200, {'events': []}))
+
+        status, _ = self.request('POST', '/v1/teams/' + run_id + '/messages', {
+            'recipientId': 'codex', 'body': 'Invalid thread', 'threadId': 'missing-thread',
+        })
+        self.assertEqual(status, 404)
+        self.assertEqual(self.request('POST', '/v1/teams/' + run_id + '/messages', {
+            'recipientId': 'missing-worker', 'body': 'Invalid recipient',
+        })[0], 400)
+        self.assertEqual(self.request('POST', '/v1/teams/' + run_id + '/ack', {
+            'eventId': 'missing-event',
+        })[0], 404)
+
     def test_cross_runtime_conversation_history(self):
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
         with patch.object(artifact_store, 'state_dir', return_value=Path(self.env['AGENT_ARTIFACTS_DIR'])):
