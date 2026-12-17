@@ -2,6 +2,7 @@
 """Integration tests for the native relay service (build agent-relay first)."""
 import json
 import hashlib
+from unittest.mock import patch
 import http.server
 import threading
 import os
@@ -17,6 +18,8 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'src'))
+import artifact_store
+from teams import TeamStore
 from mcp_skills import PREFIX, VERSION, EXTENSION, URI_ROOT, FILES
 
 BIN = Path(__file__).resolve().parents[1] / 'target/debug/agent-relay'
@@ -32,8 +35,7 @@ class ServiceTest(unittest.TestCase):
             self.port = sock.getsockname()[1]
         agents = Path(self.tmp.name) / 'agents.json'
         worker = Path(self.tmp.name) / 'worker.py'
-        worker.write_text('''import json
-import hashlib, os, sys, time, urllib.request, urllib.error
+        worker.write_text('''import json, os, sys, time, urllib.request, urllib.error
 request = json.load(sys.stdin)
 token = os.environ["AGENT_RELAY_WORKER_TOKEN"]
 parent = os.environ["AGENT_RELAY_PARENT_TASK_ID"]
@@ -101,6 +103,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         ]}))
         self.env = dict(os.environ, AGENT_RELAY_STATE_DIR=self.tmp.name,
                         AGENT_RELAY_TOKEN=TOKEN, AGENT_RELAY_PORT=str(self.port),
+                        AGENT_ARTIFACTS_DIR=str(Path(self.tmp.name) / 'artifacts'),
                         AGENT_RELAY_AGENTS_FILE=str(agents), A2A_AGENTS_FILE=str(agents),
                         AGENT_RELAY_MAX_ACTIVE='1',
                         AGENT_RELAY_PREFERENCES_FILE=str(Path(self.tmp.name) / 'preferences.json'))
@@ -431,6 +434,36 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         by_id = {row['id']: row for row in rows}
         self.assertEqual(by_id[running['id']]['status'], 'interrupted')
         self.assertEqual(by_id[queued['id']]['status'], 'interrupted')
+
+    def test_cross_runtime_delivery(self):
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        with patch.object(artifact_store, 'state_dir', return_value=Path(self.env['AGENT_ARTIFACTS_DIR'])):
+            artifact_store.publish('<p>review</p>', slug='review')
+            comment = artifact_store.add_comment('review', 'Artifact feedback', to=['codex'])
+            run = store.create_run('Review', 'lead', [{'id': 'codex'}])
+            store.post_message(run['id'], 'lead', 'codex', 'Team feedback')
+            def call(action, body):
+                return self.request('POST', '/v1/inbox/' + action, body)
+            def receipt(item):
+                return {'recipient': 'codex', **{k: item[k] for k in ('surface', 'sourceId', 'id', 'receipt')}}
+            status, peek = call('peek', {'recipient': 'codex'})
+            self.assertEqual(status, 200)
+            self.assertEqual({i['surface'] for i in peek['items']}, {'artifact', 'team'})
+            status, claimed = call('claim', {'recipient': 'codex', 'limit': 2, 'lease': 2})
+            self.assertEqual(status, 200)
+            first, second = claimed['items']
+            self.assertEqual(call('release', receipt(first))[0], 200)
+            self.assertEqual(call('ack', receipt(first))[0], 409)
+            self.assertEqual(call('ack', receipt(second))[0], 200)
+            replacement = call('claim', {'recipient': 'codex', 'lease': 2})[1]['items'][0]
+            self.assertNotEqual(first['receipt'], replacement['receipt'])
+            time.sleep(2.2)
+            self.assertEqual(call('ack', receipt(replacement))[0], 409)
+            fresh = call('claim', {'recipient': 'codex'})[1]['items'][0]
+            self.assertEqual(call('ack', receipt(fresh))[0], 200)
+            self.assertEqual(store.list_inbox(run['id'], 'codex', unread_only=True), [])
+            reply = artifact_store.reply(comment['id'], 'New feedback', author='owner')
+            self.assertEqual(call('peek', {'recipient': 'codex'})[1]['items'][0]['id'], reply['id'])
 
     def test_modern_mcp_skills_embedded_bytes(self):
         def request(ident, method, params=None):
