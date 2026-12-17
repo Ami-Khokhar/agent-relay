@@ -312,27 +312,15 @@ pub fn run() -> Result<(), String> {
                                     {
                                         if !is_owner {
                                             (403, json!({"error":"forbidden"}))
-                                        } else if path.strip_prefix("/v1/teams/").is_some_and(|rest| {
-                                            let mut parts = rest.split('/');
-                                            matches!((parts.next(), parts.next(), parts.next()), (Some(id), Some("messages" | "inbox" | "ack"), None) if !id.is_empty())
-                                        }) {
-                                            crate::team_messages::route(&method, path, &query, &body, &team_state)
-                                        } else if let Some((id, action)) = path.strip_prefix("/v1/teams/").and_then(|rest| rest.split_once('/')).filter(|(id, action)| !id.is_empty() && matches!(*action, "phase" | "close" | "reopen")) {
-                                            crate::team_lifecycle::route(&method, id, action, &body, &team_state)
-                                        } else if let Some(id) = path.strip_prefix("/v1/teams/").and_then(|rest| rest.strip_suffix("/assignments")).filter(|id| !id.is_empty() && !id.contains('/')) {
-                                            if method == "POST" {
-                                                crate::team_assign::assign(id, &body, &team_state)
-                                            } else {
-                                                (405, json!({"error":"method_not_allowed"}))
-                                            }
-                                        } else if path == "/v1/teams" && method == "POST" {
-                                            crate::team_create::create(
+                                        } else {
+                                            crate::teams::owner_route(
+                                                &method,
+                                                path,
+                                                &query,
                                                 &body,
                                                 &team_registry,
                                                 &team_state,
                                             )
-                                        } else {
-                                            crate::teams::route(&method, path)
                                         }
                                     } else if path == "/v1/sessions"
                                         || path.starts_with("/v1/sessions/")
