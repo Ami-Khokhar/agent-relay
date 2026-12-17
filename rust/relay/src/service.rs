@@ -220,7 +220,18 @@ pub fn run() -> Result<(), String> {
                             match body {
                                 Err(_) => (400, json!({"error":"invalid_json"})),
                                 Ok(body) => {
-                                    if path == "/v1/delegation/proposals"
+                                    if let Some(action) = path
+                                        .strip_prefix("/v1/inbox/")
+                                        .filter(|a| ["peek", "claim", "ack", "release"].contains(a))
+                                    {
+                                        if !is_owner {
+                                            (403, json!({"error":"forbidden"}))
+                                        } else if method != "POST" {
+                                            (405, json!({"error":"method_not_allowed"}))
+                                        } else {
+                                            crate::delivery::route(action, &body)
+                                        }
+                                    } else if path == "/v1/delegation/proposals"
                                         || path == "/v1/delegation/history"
                                     {
                                         if !is_owner {
