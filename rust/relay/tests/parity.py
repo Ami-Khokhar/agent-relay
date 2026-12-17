@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Exercise the native client against an isolated live relay."""
 import json
+import http.server
+import threading
 import os
 import subprocess
 import sys
@@ -97,6 +99,14 @@ class Parity(unittest.TestCase):
         self.mcp_tool('get_delegation_policy')
         task = self.mcp_tool('delegate', {'agentId': 'echo', 'input': 'owner'})
         task_id = task['id']
+        rejected = self.mcp('tools/call', {'name': 'wait_task', 'arguments': {'taskId': task_id, 'maxWaitMs': 900000}})
+        self.assertTrue(rejected['result']['isError'], rejected)
+        self.assertIn('invalid_wait', rejected['result']['content'][0]['text'])
+        args = {'agentId': 'echo', 'input': 'replay', 'requestId': 'parity-replay'}
+        first = self.mcp_tool('delegate', args)
+        second = self.mcp_tool('delegate', args)
+        self.assertEqual(first['id'], second['id'])
+        self.assertEqual(sum(t['id'] == first['id'] for t in self.mcp_tool('list_tasks')['tasks']), 1)
         self.assertEqual(self.mcp_tool('wait_task', {'taskId': task_id, 'maxWaitMs': 5000})['id'], task_id)
         self.assertEqual(self.mcp_tool('get_task', {'taskId': task_id})['id'], task_id)
         self.assertEqual(self.mcp_tool('get_task', {'taskId': task_id, 'includeInput': True})['input'], 'owner')
@@ -110,6 +120,44 @@ class Parity(unittest.TestCase):
         slow = self.mcp_tool('delegate', {'agentId': 'slow', 'input': 'cancel'})
         self.mcp_tool('cancel_task', {'taskId': slow['id']})
         self.assertEqual(self.relay.wait_task(slow['id'])['status'], 'cancelled')
+
+    def test_delegate_preserves_task_after_wait_failure(self):
+        requests = []
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                requests.append('POST')
+                self.rfile.read(int(self.headers['Content-Length']))
+                self.respond(202, {'id': 'task-1', 'status': 'queued'})
+
+            def do_GET(self):
+                requests.append('GET')
+                self.respond(400, {'error': 'invalid_wait', 'message': 'secret\nunsafe'})
+
+            def respond(self, status, value):
+                data = json.dumps(value).encode()
+                self.send_response(status)
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            env = dict(self.env, AGENT_RELAY_URL='http://127.0.0.1:%d' % server.server_port)
+            result = self.mcp_tool('delegate', {'agentId': 'echo', 'input': 'test', 'waitMs': 10}, env)
+            self.assertEqual(requests, ['POST', 'GET'])
+            self.assertEqual(result['id'], 'task-1')
+            self.assertTrue(result['waitFailed'])
+            self.assertEqual(result['waitError']['error'], 'invalid_wait')
+            self.assertNotIn('secret', result['waitError']['message'])
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
 
     def test_mcp_worker_scope(self):
         rendezvous = os.path.join(self.relay.dir, 'credential.json')

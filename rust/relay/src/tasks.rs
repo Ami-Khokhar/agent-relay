@@ -69,11 +69,7 @@ fn result(v: Value) -> Value {
 fn error(e: String) -> Value {
     json!({"content":[{"type":"text","text":e}],"isError":true})
 }
-pub fn call(name: &str, args: &Map<String, Value>) -> Result<Value, (i32, String)> {
-    let schema = tools()
-        .into_iter()
-        .find(|v| v["name"] == name)
-        .ok_or_else(|| invalid(format!("Unknown tool: {name}")))?;
+pub fn call(name: &str, args: &Map<String, Value>, schema: &Value) -> Result<Value, (i32, String)> {
     let props = schema["inputSchema"]["properties"].as_object().unwrap();
     for (k, v) in args {
         let p = props
@@ -263,7 +259,7 @@ pub fn call(name: &str, args: &Map<String, Value>) -> Result<Value, (i32, String
         wait,
     );
     match response {
-        Err(e) => Ok(error(e)),
+        Err(e) => Ok(error(e.to_string())),
         Ok(mut v) => {
             if name == "delegate"
                 && wait > 0
@@ -280,7 +276,8 @@ pub fn call(name: &str, args: &Map<String, Value>) -> Result<Value, (i32, String
                         Ok(w) => v = w,
                         Err(e) => {
                             v["waitFailed"] = json!(true);
-                            v["waitError"] = json!({"error":"wait_failed","message":format!("the task was created as {id} and its wait failed: {e}. Do not submit it again; call wait_task with this taskId")});
+                            let code = e.code.as_deref().unwrap_or("wait_failed");
+                            v["waitError"] = json!({"error":code,"message":format!("the task was created as {id} and its wait failed: {e}. Do not submit it again; call wait_task with this taskId")});
                         }
                     }
                 }
@@ -295,7 +292,12 @@ mod tests {
     #[test]
     fn schemas_and_validation() {
         assert_eq!(tools().len(), 8);
-        assert!(call("delegate", &Map::new()).is_err());
-        assert!(call("list_agents", &Map::from_iter([("extra".into(), json!(1))])).is_err());
+        assert!(call("delegate", &Map::new(), &tools()[1]).is_err());
+        assert!(call(
+            "list_agents",
+            &Map::from_iter([("extra".into(), json!(1))]),
+            &tools()[0]
+        )
+        .is_err());
     }
 }
