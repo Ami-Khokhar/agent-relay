@@ -40,7 +40,7 @@ target/debug/agent-relay serve
 
 In a second shell, set `AGENT_RELAY_URL=http://127.0.0.1:43125` and `AGENT_RELAY_TOKEN` to the generated token to use this daemon.
 
-The daemon also accepts `AGENT_RELAY_MAX_BODY_BYTES` (default 1048576). `A2A_RELAY_*` aliases are supported for server settings. `GET /healthz` is unauthenticated; `/v1/` endpoints require the configured token. Keep this daemon's state directory separate from the Python relay's state: they do not coordinate tasks or share lifecycle. It has no autostart or cutover mechanism.
+The daemon also accepts `AGENT_RELAY_MAX_BODY_BYTES` (default 1048576). `A2A_RELAY_*` aliases are supported for server settings. `GET /healthz` is unauthenticated; `/v1/` endpoints require the configured token. Keep tasks and lifecycle state separate from the Python relay; inbox stores are shared when the daemon points at the Python relay's state directory: they do not coordinate tasks or share lifecycle. It has no autostart or cutover mechanism.
 
 The Rust service implements a limited registry schema (`agents` with command/stdio/http targets and the supported fields in its validator). Unknown registry or agent fields are rejected. Delegation preferences are loaded and enforced by the daemon. Set `AGENT_RELAY_PREFERENCES_FILE` to select the preferences file; it defaults to `~/.config/agent-relay/delegation.json`. Team and cloud integrations are unsupported. The Python relay remains the full implementation; this daemon is not a drop-in replacement.
 

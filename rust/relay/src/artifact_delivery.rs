@@ -4,7 +4,8 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     os::unix::{fs::OpenOptionsExt, io::AsRawFd},
-    path::PathBuf,
+    path::{Path, PathBuf},
+    sync::OnceLock,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -38,7 +39,7 @@ fn now() -> f64 {
 fn stamp() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
-fn handle(s: &str) -> Result<String, String> {
+pub(crate) fn handle(s: &str) -> Result<String, String> {
     let s = s.trim().to_ascii_lowercase();
     let s = if s.is_empty() {
         "@owner".into()
@@ -47,8 +48,9 @@ fn handle(s: &str) -> Result<String, String> {
     } else {
         format!("@{s}")
     };
-    if regex::Regex::new(r"^@[a-z0-9](?:[a-z0-9._-]{0,38}[a-z0-9])?$")
-        .unwrap()
+    static HANDLE: OnceLock<regex::Regex> = OnceLock::new();
+    if HANDLE
+        .get_or_init(|| regex::Regex::new(r"^@[a-z0-9](?:[a-z0-9._-]{0,38}[a-z0-9])?$").unwrap())
         .is_match(&s)
     {
         Ok(s)
@@ -57,8 +59,8 @@ fn handle(s: &str) -> Result<String, String> {
     }
 }
 fn valid(s: &str) -> bool {
-    regex::Regex::new(r"^[a-z0-9][a-z0-9-]{0,63}$")
-        .unwrap()
+    static SLUG: OnceLock<regex::Regex> = OnceLock::new();
+    SLUG.get_or_init(|| regex::Regex::new(r"^[a-z0-9][a-z0-9-]{0,63}$").unwrap())
         .is_match(s)
 }
 struct Lock(std::fs::File);
@@ -72,7 +74,7 @@ impl Drop for Lock {
 fn lock() -> Result<Lock, String> {
     let p = root();
     fs::create_dir_all(&p).map_err(|e| e.to_string())?;
-    for ancestor in p.ancestors() {
+    for ancestor in p.ancestors().filter(|a| !a.as_os_str().is_empty()) {
         if fs::symlink_metadata(ancestor)
             .map_err(|e| e.to_string())?
             .file_type()
@@ -94,11 +96,11 @@ fn lock() -> Result<Lock, String> {
     }
     Ok(Lock(f))
 }
-fn load(slug: &str) -> Option<Value> {
+fn load(root: &Path, slug: &str) -> Option<Value> {
     if !valid(slug) {
         return None;
     }
-    let dir = root().join(slug);
+    let dir = root.join(slug);
     let p = dir.join("artifact.json");
     if fs::symlink_metadata(&dir).ok()?.file_type().is_symlink()
         || fs::symlink_metadata(&p).ok()?.file_type().is_symlink()
@@ -111,14 +113,14 @@ fn load(slug: &str) -> Option<Value> {
     }
     Some(v)
 }
-fn all() -> Result<Vec<Value>, String> {
+fn all(root: &Path) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
-    match fs::read_dir(root()) {
+    match fs::read_dir(root) {
         Ok(entries) => {
             for e in entries {
                 let e = e.map_err(|e| e.to_string())?;
                 if let Some(s) = e.file_name().to_str() {
-                    if let Some(v) = load(s) {
+                    if let Some(v) = load(root, s) {
                         out.push(v)
                     }
                 }
@@ -137,7 +139,7 @@ fn all() -> Result<Vec<Value>, String> {
 }
 pub fn artifacts() -> Result<Vec<Value>, String> {
     let _l = lock()?;
-    let mut result = all()?;
+    let mut result = all(&root())?;
     for artifact in &mut result {
         let presence = artifact["presence"].clone();
         if let Some(comments) = artifact["comments"].as_array_mut() {
@@ -235,7 +237,7 @@ pub fn items(h: &str) -> Result<Vec<Value>, String> {
     let h = handle(h)?;
     let _l = lock()?;
     let mut out = vec![];
-    for a in all()? {
+    for a in all(&root())? {
         for c in a["comments"].as_array().into_iter().flatten() {
             if c["status"] == "resolved" || !addressed(c, &h) {
                 continue;
@@ -261,7 +263,7 @@ pub fn items(h: &str) -> Result<Vec<Value>, String> {
 pub fn claim(slug: &str, id: &str, h: &str, lease: u64) -> Result<Option<String>, String> {
     let h = handle(h)?;
     let _l = lock()?;
-    let Some(mut a) = load(slug) else {
+    let Some(mut a) = load(&root(), slug) else {
         return Ok(None);
     };
     for c in a["comments"].as_array_mut().into_iter().flatten() {
@@ -295,7 +297,7 @@ pub fn finish(slug: &str, id: &str, h: &str, receipt: &str, action: &str) -> Res
     }
     let digest = hash(receipt);
     let _l = lock()?;
-    let Some(mut a) = load(slug) else {
+    let Some(mut a) = load(&root(), slug) else {
         return Ok(false);
     };
     for c in a["comments"].as_array_mut().into_iter().flatten() {

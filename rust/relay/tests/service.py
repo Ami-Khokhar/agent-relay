@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Integration tests for the native relay service (build agent-relay first)."""
 import json
+import sqlite3
 import hashlib
 from unittest.mock import patch
 import http.server
@@ -19,6 +20,7 @@ import urllib.request
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'src'))
 import artifact_store
+import delivery
 import team_history
 from teams import TeamStore
 from mcp_skills import PREFIX, VERSION, EXTENSION, URI_ROOT, FILES
@@ -450,6 +452,24 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             status, peek = call('peek', {'recipient': 'codex'})
             self.assertEqual(status, 200)
             self.assertEqual({i['surface'] for i in peek['items']}, {'artifact', 'team'})
+            self.assertEqual(peek, delivery.request(store, 'peek', {'recipient': 'codex'}))
+            for invalid in ({'recipient': '-abc'}, {'recipient': 'a.'},
+                            {'recipient': 'a' * 41}, {'recipient': 'codex', 'limit': 0}):
+                with self.assertRaises(ValueError) as error:
+                    delivery.request(store, 'peek', invalid)
+                status, response = call('peek', invalid)
+                self.assertEqual(status, 400)
+                self.assertEqual(response['error'], 'invalid_request')
+                if 'limit' in invalid:
+                    self.assertEqual(response['message'], str(error.exception))
+            stale = {'recipient': 'codex', 'surface': 'team', 'sourceId': run['id'],
+                     'id': 'missing', 'receipt': 'bad'}
+            self.assertEqual(delivery.request(store, 'ack', stale), {'ok': False})
+            self.assertEqual(call('ack', stale), (409, {'error': 'stale_receipt'}))
+            with sqlite3.connect(Path(self.tmp.name) / 'teams.sqlite3') as connection:
+                connection.execute('BEGIN IMMEDIATE')
+                self.assertEqual(call('peek', {'recipient': 'codex'}), (200, peek))
+                connection.rollback()
             status, claimed = call('claim', {'recipient': 'codex', 'limit': 2, 'lease': 2})
             self.assertEqual(status, 200)
             first, second = claimed['items']
@@ -465,6 +485,18 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             self.assertEqual(store.list_inbox(run['id'], 'codex', unread_only=True), [])
             reply = artifact_store.reply(comment['id'], 'New feedback', author='owner')
             self.assertEqual(call('peek', {'recipient': 'codex'})[1]['items'][0]['id'], reply['id'])
+
+    def test_delivery_relative_artifact_root(self):
+        self.stop()
+        relative = os.path.relpath(Path(self.tmp.name) / 'relative-artifacts', os.getcwd())
+        self.env['AGENT_ARTIFACTS_DIR'] = relative
+        self.start()
+        with patch.object(artifact_store, 'state_dir', return_value=Path(relative)):
+            artifact_store.publish('<p>review</p>', slug='review')
+            artifact_store.add_comment('review', 'Feedback', to=['codex'])
+            status, result = self.request('POST', '/v1/inbox/peek', {'recipient': 'codex'})
+            self.assertEqual(status, 200, result)
+            self.assertEqual(len(result['items']), 1)
 
     def test_owner_team_list_and_persisted_snapshot(self):
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
