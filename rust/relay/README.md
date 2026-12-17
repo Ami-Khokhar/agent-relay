@@ -12,7 +12,7 @@ cargo test --locked
 python3 tests/parity.py
 ```
 
-The parity test expects the relay test helpers in the repository (`test/relay_helpers.py`), Python, and a working Cargo build at `target/debug/agent-relay`. It exercises selected live API calls, offline inspection, worker-context refusal, and MCP tool listing.
+The parity test expects the relay test helpers in the repository (`test/relay_helpers.py`), Python, and a working Cargo build at `target/debug/agent-relay`. It exercises selected live API calls, offline inspection, worker-context refusal, MCP tool listing, task delegation, and bound-worker MCP.
 
 ## Configuration
 
