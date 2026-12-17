@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Integration tests for the native relay service (build agent-relay first)."""
 import json
+import hashlib
 import http.server
 import threading
 import os
@@ -13,6 +14,10 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / 'src'))
+from mcp_skills import PREFIX, VERSION, EXTENSION, URI_ROOT, FILES
 
 BIN = Path(__file__).resolve().parents[1] / 'target/debug/agent-relay'
 TOKEN = 'integration-test-token'
@@ -27,7 +32,8 @@ class ServiceTest(unittest.TestCase):
             self.port = sock.getsockname()[1]
         agents = Path(self.tmp.name) / 'agents.json'
         worker = Path(self.tmp.name) / 'worker.py'
-        worker.write_text('''import json, os, sys, time, urllib.request, urllib.error
+        worker.write_text('''import json
+import hashlib, os, sys, time, urllib.request, urllib.error
 request = json.load(sys.stdin)
 token = os.environ["AGENT_RELAY_WORKER_TOKEN"]
 parent = os.environ["AGENT_RELAY_PARENT_TASK_ID"]
@@ -425,6 +431,24 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         by_id = {row['id']: row for row in rows}
         self.assertEqual(by_id[running['id']]['status'], 'interrupted')
         self.assertEqual(by_id[queued['id']]['status'], 'interrupted')
+
+    def test_modern_mcp_skills_embedded_bytes(self):
+        def request(ident, method, params=None):
+            return {'jsonrpc': '2.0', 'id': ident, 'method': method,
+                    'params': {**(params or {}), '_meta': {PREFIX + 'protocolVersion': VERSION,
+                               PREFIX + 'clientCapabilities': {'extensions': {EXTENSION: {}}}}}}
+        calls = [request(1, 'server/discover'), request(2, 'skills/list')]
+        calls += [request(10 + i, 'resources/read', {'uri': URI_ROOT + path}) for i, path in enumerate(FILES)]
+        proc = subprocess.run([str(BIN), 'mcp'], input=''.join(json.dumps(c) + '\n' for c in calls),
+                              text=True, capture_output=True, env=dict(self.env, AGENT_RELAY_MCP_SKILLS='1'), timeout=10, check=True)
+        output = {v['id']: v for v in map(json.loads, proc.stdout.splitlines())}
+        self.assertEqual(output[1]['result']['supportedVersions'], [VERSION])
+        manifest, = output[2]['result']['skills']
+        for i, (path, item) in enumerate(zip(FILES, manifest['resources'])):
+            raw = (ROOT / 'skills' / 'agent-relay' / path).read_bytes()
+            content, = output[10 + i]['result']['contents']
+            self.assertEqual(content['text'].encode(), raw)
+            self.assertEqual(item['digest'], 'sha256:' + hashlib.sha256(raw).hexdigest())
 
     def test_mcp_delegate(self):
         request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',

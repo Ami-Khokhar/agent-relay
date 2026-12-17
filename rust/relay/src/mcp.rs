@@ -414,10 +414,29 @@ pub fn run(owner: bool) -> Result<(), String> {
                     None
                 } else {
                     let id = &r["id"];
-                    Some(match handle(&r, owner) {
+                    let modern_enabled = std::env::var("AGENT_RELAY_MCP_SKILLS")
+                        .unwrap_or_else(|_| "1".into())
+                        == "1";
+                    let listed = handle(&json!({"method":"tools/list"}), owner).unwrap();
+                    let tools = listed["tools"].as_array().unwrap();
+                    let result = match crate::skills::handle(&r, tools) {
+                        Some(result) => result,
+                        None => handle(&r, owner).map(|mut value| {
+                            if modern_enabled && crate::skills::modern(&r) {
+                                value["resultType"] = json!("complete");
+                                value["_meta"] = json!({"io.modelcontextprotocol/serverInfo":{"name":"agent-relay","version":env!("CARGO_PKG_VERSION")}});
+                            }
+                            value
+                        }),
+                    };
+                    Some(match result {
                         Ok(v) => json!({"jsonrpc":"2.0","id":id,"result":v}),
                         Err((code, message)) => {
-                            json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
+                            let mut error = json!({"code":code,"message":message});
+                            if code == -32022 {
+                                error["data"] = json!({"requested":r["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],"supported":["2026-07-28"]});
+                            }
+                            json!({"jsonrpc":"2.0","id":id,"error":error})
                         }
                     })
                 }
