@@ -231,6 +231,17 @@ pub fn run() -> Result<(), String> {
                                         } else {
                                             crate::delivery::route(action, &body)
                                         }
+                                    } else if path == "/v1/history/conversations" {
+                                        if !is_owner {
+                                            (403, json!({"error":"forbidden"}))
+                                        } else if method != "GET" {
+                                            (405, json!({"error":"method_not_allowed"}))
+                                        } else {
+                                            match crate::conversations::query(&query) {
+                                                Ok(v) => (200, v),
+                                                Err(e) => (400, json!({"error":e})),
+                                            }
+                                        }
                                     } else if path == "/v1/delegation/proposals"
                                         || path == "/v1/delegation/history"
                                     {
