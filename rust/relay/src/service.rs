@@ -317,6 +317,8 @@ pub fn run() -> Result<(), String> {
                                             matches!((parts.next(), parts.next(), parts.next()), (Some(id), Some("messages" | "inbox" | "ack"), None) if !id.is_empty())
                                         }) {
                                             crate::team_messages::route(&method, path, &query, &body, &team_state)
+                                        } else if let Some((id, action)) = path.strip_prefix("/v1/teams/").and_then(|rest| rest.split_once('/')).filter(|(id, action)| !id.is_empty() && matches!(*action, "phase" | "close" | "reopen")) {
+                                            crate::team_lifecycle::route(&method, id, action, &body, &team_state)
                                         } else if let Some(id) = path.strip_prefix("/v1/teams/").and_then(|rest| rest.strip_suffix("/assignments")).filter(|id| !id.is_empty() && !id.contains('/')) {
                                             if method == "POST" {
                                                 crate::team_assign::assign(id, &body, &team_state)
