@@ -14,6 +14,7 @@ mod service;
 mod sessions;
 mod skills;
 mod tasks;
+mod teams;
 mod workflow_run;
 mod workflow_spec;
 mod workflows;
