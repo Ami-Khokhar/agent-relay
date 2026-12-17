@@ -101,39 +101,41 @@ impl TeamAuth {
         if team["closed"] == true {
             return (403, json!({"error":"forbidden"}));
         }
-        let Some(obj) = team.as_object_mut() else {
-            return (500, json!({"error":"internal_error"}));
-        };
-        obj.remove("provenance");
-        let mut mine = HashSet::new();
-        if let Some(assignments) = obj.get_mut("assignments").and_then(Value::as_array_mut) {
-            assignments.retain(|a| a["participant_id"] == participant);
-            for a in assignments {
-                if let Some(id) = a["id"].as_str() {
-                    mine.insert(id.to_owned());
-                }
+        filter_view(&mut team, participant);
+        (200, json!({"team":team}))
+    }
+}
+
+pub fn filter_view(team: &mut Value, participant: &str) {
+    let Some(obj) = team.as_object_mut() else {
+        return;
+    };
+    obj.remove("provenance");
+    let mut mine = HashSet::new();
+    if let Some(assignments) = obj.get_mut("assignments").and_then(Value::as_array_mut) {
+        assignments.retain(|a| a["participant_id"] == participant);
+        for a in assignments {
+            if let Some(id) = a["id"].as_str() {
+                mine.insert(id.to_owned());
             }
         }
-        if let Some(attempts) = obj.get_mut("attempts").and_then(Value::as_array_mut) {
-            attempts.retain(|a| {
-                a["assignment_id"]
-                    .as_str()
-                    .is_some_and(|id| mine.contains(id))
-            });
-        }
-        if let Some(events) = obj.get_mut("events").and_then(Value::as_array_mut) {
-            events.retain(|e| {
-                (e["recipient"].is_null()
-                    || e["recipient"] == participant
-                    || e["actor"] == participant)
-                    && (e["actor"] == participant
-                        || e["actor"] == "lead"
-                        || e["recipient"] == participant)
-            });
-        }
-        if let Some(inbox) = obj.get_mut("inbox").and_then(Value::as_object_mut) {
-            inbox.retain(|key, _| key == participant);
-        }
-        (200, json!({"team":team}))
+    }
+    if let Some(attempts) = obj.get_mut("attempts").and_then(Value::as_array_mut) {
+        attempts.retain(|a| {
+            a["assignment_id"]
+                .as_str()
+                .is_some_and(|id| mine.contains(id))
+        });
+    }
+    if let Some(events) = obj.get_mut("events").and_then(Value::as_array_mut) {
+        events.retain(|e| {
+            (e["recipient"].is_null() || e["recipient"] == participant || e["actor"] == participant)
+                && (e["actor"] == participant
+                    || e["actor"] == "lead"
+                    || e["recipient"] == participant)
+        });
+    }
+    if let Some(inbox) = obj.get_mut("inbox").and_then(Value::as_object_mut) {
+        inbox.retain(|key, _| key == participant);
     }
 }
