@@ -153,12 +153,39 @@ fn task_path_allowed(method: &str, path: &str) -> bool {
     true
 }
 
+#[derive(Debug)]
+pub struct RequestError {
+    pub code: Option<String>,
+    pub message: String,
+}
+impl From<&str> for RequestError {
+    fn from(message: &str) -> Self {
+        Self {
+            code: None,
+            message: message.into(),
+        }
+    }
+}
+impl From<String> for RequestError {
+    fn from(message: String) -> Self {
+        Self {
+            code: None,
+            message,
+        }
+    }
+}
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 pub fn task_request(
     method: &str,
     path: &str,
     body: Option<&serde_json::Value>,
     wait_ms: u64,
-) -> Result<serde_json::Value, String> {
+) -> Result<serde_json::Value, RequestError> {
     if !task_path_allowed(method, path) {
         return Err("invalid task path".into());
     }
@@ -202,7 +229,7 @@ pub fn request(
     {
         return Err("invalid relay path".into());
     }
-    send_request(method, path, body, token()?, Duration::from_secs(10))
+    send_request(method, path, body, token()?, Duration::from_secs(10)).map_err(|e| e.message)
 }
 
 fn send_request(
@@ -211,7 +238,7 @@ fn send_request(
     body: Option<&serde_json::Value>,
     credential: String,
     timeout: Duration,
-) -> Result<serde_json::Value, String> {
+) -> Result<serde_json::Value, RequestError> {
     let base = base_url()?;
     let url = base.join(path).map_err(|_| "invalid relay path")?;
     if url.origin() != base.origin() {
@@ -231,7 +258,37 @@ fn send_request(
     };
     let response = match response {
         Ok(r) => r,
-        Err(ureq::Error::Status(code, _)) => return Err(format!("relay returned HTTP {code}")),
+        Err(ureq::Error::Status(code, response)) => {
+            let mut data = Vec::new();
+            let _ = response.into_reader().take(4097).read_to_end(&mut data);
+            let payload = if data.len() <= 4096 {
+                serde_json::from_slice::<serde_json::Value>(&data).ok()
+            } else {
+                None
+            };
+            let relay_code = payload
+                .as_ref()
+                .and_then(|v| v.get("error"))
+                .and_then(|v| v.as_str())
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 64
+                        && s.bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                        && !s.contains(&credential)
+                })
+                .map(str::to_owned);
+            // Only publish a known, actionable message. Arbitrary relay bodies can contain secrets.
+            let message = match relay_code.as_deref() {
+                Some("invalid_wait") => format!("relay returned HTTP {code}: invalid_wait - retry with a shorter wait and check /healthz limits.maxWaitMs where available"),
+                Some(c) => format!("relay returned HTTP {code}: {c}"),
+                None => format!("relay returned HTTP {code}"),
+            };
+            return Err(RequestError {
+                code: relay_code,
+                message,
+            });
+        }
         Err(_) => return Err("relay request failed".into()),
     };
     let mut data = Vec::new();
