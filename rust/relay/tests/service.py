@@ -762,6 +762,40 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(fetched_payload['team']['assignments'][0]['id'],
                          assigned_payload['team']['assignments'][0]['id'])
 
+    def test_team_participant_credentials_scope_rotation_and_revocation(self):
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        run = store.create_run('Credential scope', 'lead', [
+            {'id': 'codex', 'agentId': 'echo'}, {'id': 'hidden', 'agentId': 'echo'},
+        ])
+        other = store.create_run('Other team', 'lead', [{'id': 'codex', 'agentId': 'echo'}])
+        run_id, other_id = run['id'], other['id']
+        store.assign(run_id, 'lead', 'codex', 'Codex private assignment')
+        store.assign(run_id, 'lead', 'hidden', 'Hidden private assignment')
+        store.post_message(run_id, 'lead', 'hidden', 'Hidden private message')
+        path = '/v1/teams/' + run_id
+        status, minted = self.request('POST', path + '/credentials', {'participantId': 'codex'})
+        self.assertEqual(status, 201, minted)
+        old_token = minted['token']
+        status, view = self.request('GET', path, token=old_token)
+        self.assertEqual(status, 200)
+        serialized = json.dumps(view)
+        self.assertIn('Codex private assignment', serialized)
+        self.assertNotIn('Hidden private assignment', serialized)
+        self.assertNotIn('Hidden private message', serialized)
+        self.assertEqual(self.request('GET', '/v1/teams', token=old_token)[0], 403)
+        self.assertEqual(self.request('GET', '/v1/teams/' + other_id, token=old_token)[0], 403)
+
+        status, rotated = self.request('POST', path + '/credentials', {'participantId': 'codex'})
+        self.assertEqual(status, 201)
+        new_token = rotated['token']
+        self.assertNotEqual(old_token, new_token)
+        self.assertIn(self.request('GET', path, token=old_token)[0], (401, 403))
+        self.assertEqual(self.request('GET', path, token=new_token)[0], 200)
+
+        self.assertEqual(self.request('POST', path + '/close', {'summary': 'Done'})[0], 200)
+        self.assertEqual(self.request('POST', path + '/reopen', {'phase': 'review'})[0], 200)
+        self.assertIn(self.request('GET', path, token=new_token)[0], (401, 403))
+
     def test_cross_runtime_conversation_history(self):
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
         with patch.object(artifact_store, 'state_dir', return_value=Path(self.env['AGENT_ARTIFACTS_DIR'])):

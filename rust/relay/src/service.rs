@@ -134,6 +134,7 @@ pub fn run() -> Result<(), String> {
     fs::create_dir_all(&state).map_err(|e| e.to_string())?;
     let team_registry = Arc::new(agents.clone());
     let team_state = Arc::new(state.clone());
+    let team_auth = Arc::new(std::sync::Mutex::new(crate::team_auth::TeamAuth::default()));
     let engine = crate::engine::Engine::new(agents, crate::journal::Journal::open(&state)?)?;
     let origins = Arc::new(
         env("AGENT_RELAY_ALLOWED_ORIGINS", "A2A_RELAY_ALLOWED_ORIGINS")
@@ -166,6 +167,7 @@ pub fn run() -> Result<(), String> {
         let origins = origins.clone();
         let team_registry = team_registry.clone();
         let team_state = team_state.clone();
+        let team_auth = team_auth.clone();
         workers.push(std::thread::spawn(move || {
             while let Ok(mut req) = server.recv() {
                 let header = |name: &'static str| {
@@ -199,166 +201,213 @@ pub fn run() -> Result<(), String> {
                 let query: BTreeMap<String, String> = pairs.iter().cloned().collect();
                 let unique_query = pairs.len() == query.len();
                 let method = req.method().as_str().to_owned();
-                let (status, body) =
-                    if !unique_headers || !unique_query || !valid_host || !origin_ok {
-                        (403, json!({"error":"forbidden"}))
-                    } else if path == "/healthz" && method == "GET" {
-                        (200, json!({"ok":true}))
-                    } else if !path.starts_with("/v1/") {
-                        (404, json!({"error":"not_found"}))
-                    } else if auth.is_none() {
-                        (401, json!({"error":"unauthorized"}))
-                    } else if req.body_length().map(|n| n as u64 > max).unwrap_or(false) {
+                let (status, body) = if !unique_headers
+                    || !unique_query
+                    || !valid_host
+                    || !origin_ok
+                {
+                    (403, json!({"error":"forbidden"}))
+                } else if path == "/healthz" && method == "GET" {
+                    (200, json!({"ok":true}))
+                } else if !path.starts_with("/v1/") {
+                    (404, json!({"error":"not_found"}))
+                } else if auth.is_none() {
+                    (401, json!({"error":"unauthorized"}))
+                } else if req.body_length().map(|n| n as u64 > max).unwrap_or(false) {
+                    (413, json!({"error":"body_too_large"}))
+                } else {
+                    let mut bytes = Vec::new();
+                    let read = req.as_reader().take(max + 1).read_to_end(&mut bytes);
+                    if read.is_err() || bytes.len() as u64 > max {
                         (413, json!({"error":"body_too_large"}))
                     } else {
-                        let mut bytes = Vec::new();
-                        let read = req.as_reader().take(max + 1).read_to_end(&mut bytes);
-                        if read.is_err() || bytes.len() as u64 > max {
-                            (413, json!({"error":"body_too_large"}))
+                        let body = if bytes.is_empty() {
+                            Ok(json!({}))
                         } else {
-                            let body = if bytes.is_empty() {
-                                Ok(json!({}))
-                            } else {
-                                serde_json::from_slice::<Value>(&bytes)
-                            };
-                            match body {
-                                Err(_) => (400, json!({"error":"invalid_json"})),
-                                Ok(body) => {
-                                    if let Some(action) = path
-                                        .strip_prefix("/v1/inbox/")
-                                        .filter(|a| ["peek", "claim", "ack", "release"].contains(a))
-                                    {
-                                        if !is_owner {
-                                            (403, json!({"error":"forbidden"}))
-                                        } else if method != "POST" {
-                                            (405, json!({"error":"method_not_allowed"}))
-                                        } else {
-                                            crate::delivery::route(action, &body)
-                                        }
-                                    } else if path == "/v1/history/conversations" {
-                                        if !is_owner {
-                                            (403, json!({"error":"forbidden"}))
-                                        } else if method != "GET" {
-                                            (405, json!({"error":"method_not_allowed"}))
-                                        } else {
-                                            match crate::conversations::query(&query) {
-                                                Ok(v) => (200, v),
-                                                Err(e) => (400, json!({"error":e})),
-                                            }
-                                        }
-                                    } else if path == "/v1/delegation/proposals"
-                                        || path == "/v1/delegation/history"
-                                    {
-                                        if !is_owner {
-                                            (403, json!({"error":"forbidden"}))
-                                        } else if (path.ends_with("proposals") && method != "POST")
-                                            || (path.ends_with("history") && method != "GET")
-                                        {
-                                            (405, json!({"error":"method_not_allowed"}))
-                                        } else if path.ends_with("proposals")
-                                            && !body.as_object().is_some_and(|o| {
-                                                o.keys().all(|k| {
-                                                    [
-                                                        "changes",
-                                                        "reason",
-                                                        "workspace",
-                                                        "sessionId",
-                                                        "taskId",
-                                                    ]
-                                                    .contains(&k.as_str())
-                                                }) && o
-                                                    .get("changes")
-                                                    .and_then(Value::as_object)
-                                                    .is_some_and(|c| !c.is_empty())
-                                                    && o.get("reason")
-                                                        .and_then(Value::as_str)
-                                                        .is_some_and(|r| !r.trim().is_empty())
-                                            })
-                                        {
-                                            (400, json!({"error":"invalid_request"}))
-                                        } else {
-                                            let action = if path.ends_with("proposals") {
-                                                "propose"
-                                            } else {
-                                                "history"
-                                            };
-                                            match crate::preferences::execute(action, &body) {
-                                                Ok(v) => {
-                                                    (if action == "propose" { 201 } else { 200 }, v)
-                                                }
-                                                Err(e) => (
-                                                    400,
-                                                    json!({"error":"invalid_request","message":e}),
-                                                ),
-                                            }
-                                        }
-                                    } else if path == "/v1/history/tasks"
-                                        || path == "/v1/history/usage"
-                                    {
-                                        if !is_owner {
-                                            (403, json!({"error":"forbidden"}))
-                                        } else if method != "GET" {
-                                            (405, json!({"error":"method_not_allowed"}))
-                                        } else {
-                                            match crate::ledger::query(
-                                                path.rsplit('/').next().unwrap(),
-                                                &query,
-                                            ) {
-                                                Ok(v) => (200, v),
-                                                Err(e) => (400, json!({"error":e})),
-                                            }
-                                        }
-                                    } else if path == "/v1/teams" || path.starts_with("/v1/teams/")
-                                    {
-                                        if !is_owner {
-                                            (403, json!({"error":"forbidden"}))
-                                        } else {
-                                            crate::teams::owner_route(
-                                                &method,
-                                                path,
-                                                &query,
-                                                &body,
-                                                &team_registry,
-                                                &team_state,
-                                            )
-                                        }
-                                    } else if path == "/v1/sessions"
-                                        || path.starts_with("/v1/sessions/")
-                                    {
-                                        if !is_owner {
-                                            (403, json!({"error":"forbidden"}))
-                                        } else {
-                                            crate::sessions::route(
-                                                &method,
-                                                path,
-                                                &query,
-                                                &body,
-                                                &engine.task_snapshot(),
-                                            )
-                                        }
-                                    } else if path == "/v1/workflows"
-                                        || path.starts_with("/v1/workflows/")
-                                    {
-                                        if !is_owner {
-                                            (403, json!({"error":"forbidden"}))
-                                        } else {
-                                            crate::workflows::route(
-                                                &engine, &method, path, &query, &body,
-                                            )
-                                        }
+                            serde_json::from_slice::<Value>(&bytes)
+                        };
+                        match body {
+                            Err(_) => (400, json!({"error":"invalid_json"})),
+                            Ok(body) => {
+                                if let Some(action) = path
+                                    .strip_prefix("/v1/inbox/")
+                                    .filter(|a| ["peek", "claim", "ack", "release"].contains(a))
+                                {
+                                    if !is_owner {
+                                        (403, json!({"error":"forbidden"}))
+                                    } else if method != "POST" {
+                                        (405, json!({"error":"method_not_allowed"}))
                                     } else {
-                                        engine.route(
+                                        crate::delivery::route(action, &body)
+                                    }
+                                } else if path == "/v1/history/conversations" {
+                                    if !is_owner {
+                                        (403, json!({"error":"forbidden"}))
+                                    } else if method != "GET" {
+                                        (405, json!({"error":"method_not_allowed"}))
+                                    } else {
+                                        match crate::conversations::query(&query) {
+                                            Ok(v) => (200, v),
+                                            Err(e) => (400, json!({"error":e})),
+                                        }
+                                    }
+                                } else if path == "/v1/delegation/proposals"
+                                    || path == "/v1/delegation/history"
+                                {
+                                    if !is_owner {
+                                        (403, json!({"error":"forbidden"}))
+                                    } else if (path.ends_with("proposals") && method != "POST")
+                                        || (path.ends_with("history") && method != "GET")
+                                    {
+                                        (405, json!({"error":"method_not_allowed"}))
+                                    } else if path.ends_with("proposals")
+                                        && !body.as_object().is_some_and(|o| {
+                                            o.keys().all(|k| {
+                                                [
+                                                    "changes",
+                                                    "reason",
+                                                    "workspace",
+                                                    "sessionId",
+                                                    "taskId",
+                                                ]
+                                                .contains(&k.as_str())
+                                            }) && o
+                                                .get("changes")
+                                                .and_then(Value::as_object)
+                                                .is_some_and(|c| !c.is_empty())
+                                                && o.get("reason")
+                                                    .and_then(Value::as_str)
+                                                    .is_some_and(|r| !r.trim().is_empty())
+                                        })
+                                    {
+                                        (400, json!({"error":"invalid_request"}))
+                                    } else {
+                                        let action = if path.ends_with("proposals") {
+                                            "propose"
+                                        } else {
+                                            "history"
+                                        };
+                                        match crate::preferences::execute(action, &body) {
+                                            Ok(v) => {
+                                                (if action == "propose" { 201 } else { 200 }, v)
+                                            }
+                                            Err(e) => (
+                                                400,
+                                                json!({"error":"invalid_request","message":e}),
+                                            ),
+                                        }
+                                    }
+                                } else if path == "/v1/history/tasks" || path == "/v1/history/usage"
+                                {
+                                    if !is_owner {
+                                        (403, json!({"error":"forbidden"}))
+                                    } else if method != "GET" {
+                                        (405, json!({"error":"method_not_allowed"}))
+                                    } else {
+                                        match crate::ledger::query(
+                                            path.rsplit('/').next().unwrap(),
+                                            &query,
+                                        ) {
+                                            Ok(v) => (200, v),
+                                            Err(e) => (400, json!({"error":e})),
+                                        }
+                                    }
+                                } else if path == "/v1/teams" || path.starts_with("/v1/teams/") {
+                                    if !is_owner {
+                                        let guard = team_auth.lock().unwrap();
+                                        match auth
+                                            .as_deref()
+                                            .and_then(|token| guard.authenticate(token))
+                                        {
+                                            Some((run, participant))
+                                                if method == "GET"
+                                                    && path == format!("/v1/teams/{run}") =>
+                                            {
+                                                guard.view(&run, &participant, &team_state)
+                                            }
+                                            _ => (403, json!({"error":"forbidden"})),
+                                        }
+                                    } else if let Some(id) = path
+                                        .strip_prefix("/v1/teams/")
+                                        .and_then(|p| p.strip_suffix("/credentials"))
+                                        .filter(|id| !id.is_empty() && !id.contains('/'))
+                                    {
+                                        if method == "POST" {
+                                            team_auth.lock().unwrap().mint(id, &body, &team_state)
+                                        } else {
+                                            (405, json!({"error":"method_not_allowed"}))
+                                        }
+                                    } else if let Some(id) = path
+                                        .strip_prefix("/v1/teams/")
+                                        .and_then(|p| p.strip_suffix("/close"))
+                                        .filter(|id| !id.is_empty() && !id.contains('/'))
+                                    {
+                                        let mut auth = team_auth.lock().unwrap();
+                                        let result = crate::teams::owner_route(
                                             &method,
                                             path,
                                             &query,
-                                            body,
-                                            if is_owner { None } else { auth.as_deref() },
+                                            &body,
+                                            &team_registry,
+                                            &team_state,
+                                        );
+                                        if method == "POST" && result.0 == 200 {
+                                            auth.revoke(id);
+                                        }
+                                        result
+                                    } else {
+                                        crate::teams::owner_route(
+                                            &method,
+                                            path,
+                                            &query,
+                                            &body,
+                                            &team_registry,
+                                            &team_state,
                                         )
                                     }
+                                } else if path == "/v1/sessions"
+                                    || path.starts_with("/v1/sessions/")
+                                {
+                                    if !is_owner {
+                                        (403, json!({"error":"forbidden"}))
+                                    } else {
+                                        crate::sessions::route(
+                                            &method,
+                                            path,
+                                            &query,
+                                            &body,
+                                            &engine.task_snapshot(),
+                                        )
+                                    }
+                                } else if path == "/v1/workflows"
+                                    || path.starts_with("/v1/workflows/")
+                                {
+                                    if !is_owner {
+                                        (403, json!({"error":"forbidden"}))
+                                    } else {
+                                        crate::workflows::route(
+                                            &engine, &method, path, &query, &body,
+                                        )
+                                    }
+                                } else if !is_owner
+                                    && auth.as_deref().is_some_and(|token| {
+                                        team_auth.lock().unwrap().authenticate(token).is_some()
+                                    })
+                                {
+                                    (403, json!({"error":"forbidden"}))
+                                } else {
+                                    engine.route(
+                                        &method,
+                                        path,
+                                        &query,
+                                        body,
+                                        if is_owner { None } else { auth.as_deref() },
+                                    )
                                 }
                             }
                         }
-                    };
+                    }
+                };
                 let response = Response::from_string(body.to_string())
                     .with_status_code(StatusCode(status))
                     .with_header(
