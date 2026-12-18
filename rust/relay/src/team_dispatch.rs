@@ -74,12 +74,6 @@ pub fn dispatch(
     run: &str,
     body: &Value,
 ) -> (u16, Value) {
-    if body.get("sourceRepo").is_some() || body.get("baseCommit").is_some() {
-        return (
-            400,
-            json!({"error":"unsupported_provenance","message":"Dispatch provenance is not supported"}),
-        );
-    }
     if !body.is_object() {
         return (400, json!({"error":"invalid_request"}));
     }
@@ -96,46 +90,95 @@ pub fn dispatch(
         Some(Value::String(s)) if !s.trim().is_empty() => s.as_str(),
         _ => return (400, json!({"error":"invalid_request_id"})),
     };
+    let source = match body.get("sourceRepo") {
+        None => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        _ => return (400, json!({"error":"invalid_request"})),
+    };
+    let base = match body.get("baseCommit") {
+        None => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        _ => return (400, json!({"error":"invalid_request"})),
+    };
     let (attempt, new) =
-        match crate::team_attempt::prepare(state, run, assignment, request, registry) {
+        match crate::team_attempt::prepare(state, run, assignment, request, registry, source, base)
+        {
             Ok(v) => v,
             Err(e) => return e,
         };
     if !new {
         return (200, json!({"attempt":attempt}));
     }
-    let view = match snapshot(state, run) {
-        Ok(v) => v,
-        Err(e) => return (500, json!({"error":"internal_error","message":e})),
-    };
-    let Some(participant) = view["assignments"]
-        .as_array()
-        .and_then(|v| v.iter().find(|a| a["id"] == assignment))
-        .and_then(|a| a["participant_id"].as_str())
-    else {
-        return (
-            500,
-            json!({"error":"internal_error","message":"Assignment missing after preparation"}),
-        );
-    };
-    let Some(p) = view["participants"]
-        .as_array()
-        .and_then(|v| v.iter().find(|p| p["id"] == participant))
-    else {
-        return (
-            500,
-            json!({"error":"internal_error","message":"Participant missing after preparation"}),
-        );
-    };
     let Some(id) = attempt["id"].as_str() else {
         return (
             500,
             json!({"error":"internal_error","message":"Attempt ID missing"}),
         );
     };
+    let fail = |status: u16, error: &str, message: &str| {
+        let result = json!({"error":error,"message":message});
+        match persist(state, run, id, None, "failed", Some(&result)) {
+            Ok(()) => (status, result),
+            Err(e) => (500, json!({"error":"internal_error","message":e})),
+        }
+    };
+    let view = match snapshot(state, run) {
+        Ok(v) => v,
+        Err(_) => return fail(500, "internal_error", "Could not read prepared assignment"),
+    };
+    let Some(a) = view["assignments"]
+        .as_array()
+        .and_then(|v| v.iter().find(|a| a["id"] == assignment))
+    else {
+        return fail(
+            409,
+            "assignment_changed",
+            "Assignment missing after preparation",
+        );
+    };
+    if a["revision"] != attempt["assignment_revision"] || a["purpose"] != attempt["purpose"] {
+        return fail(
+            409,
+            "assignment_changed",
+            "Assignment changed after preparation",
+        );
+    }
+    let Some(participant) = a["participant_id"].as_str() else {
+        return fail(500, "internal_error", "Assignment participant missing");
+    };
+    let Some(p) = view["participants"]
+        .as_array()
+        .and_then(|v| v.iter().find(|p| p["id"] == participant))
+    else {
+        return fail(
+            500,
+            "internal_error",
+            "Participant missing after preparation",
+        );
+    };
     let hash = Sha256::digest(format!("{run}\0{request}").as_bytes());
     let request_id = format!("team:{hash:x}");
-    let (code, task) = engine.submit_team(json!({"agentId":p["agentId"],"input":attempt["prompt"],"requestId":request_id,"sessionId":run}),run,participant,assignment,id);
+    let worktree =
+        if ["prototype", "implementation"].contains(&attempt["purpose"].as_str().unwrap_or("")) {
+            let tree = view["provenance"]
+                .as_array()
+                .and_then(|entries| {
+                    entries.iter().find(|v| {
+                        v["assignment_id"] == assignment
+                            && v["assignment_revision"] == attempt["assignment_revision"]
+                    })
+                })
+                .and_then(|v| v["worktree"].as_str())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            match tree {
+                Some(tree) if tree.is_absolute() && tree.is_dir() => Some(tree),
+                _ => return fail(409, "worktree_required", "Prepared worktree is missing"),
+            }
+        } else {
+            None
+        };
+    let (code, task) = engine.submit_team(json!({"agentId":p["agentId"],"input":attempt["prompt"],"requestId":request_id,"sessionId":run}),run,participant,assignment,id,worktree.as_deref());
     let task_id = task["id"].as_str();
     if !(code == 200 || code == 202) || task_id.is_none() {
         let _ = persist(state, run, id, None, "failed", Some(&task));
