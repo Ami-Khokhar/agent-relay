@@ -94,6 +94,12 @@ with open(os.environ["RESULT_FILE"], "w") as f:
     json.dump({"token": token, "parent": parent, "child": child}, f)
 print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", "output": request["task"]["input"]}))
 ''')
+        slow_team_worker = Path(self.tmp.name) / 'slow-team-worker.py'
+        slow_team_worker.write_text('''import json, sys, time
+json.load(sys.stdin)
+time.sleep(30)
+print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","output":"late"}))
+''')
         self.worker_result = Path(self.tmp.name) / 'worker-result.json'
         self.received = []
         received = self.received
@@ -125,6 +131,8 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
              'args': ['-c', 'sleep 2; echo "$0"']},
             {'id': 'team-worker', 'type': 'stdio', 'command': sys.executable,
              'args': [str(team_worker)]},
+            {'id': 'slow-team-worker', 'type': 'stdio', 'command': sys.executable,
+             'args': [str(slow_team_worker)]},
         ]}))
         self.env = dict(os.environ, AGENT_RELAY_STATE_DIR=self.tmp.name,
                         AGENT_RELAY_TOKEN=TOKEN, AGENT_RELAY_PORT=str(self.port),
@@ -713,6 +721,42 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         python_attempts = store.list_attempts(run_id)
         self.assertEqual(len(python_attempts), 1, python_attempts)
         self.assertEqual(python_attempts[0]['id'], attempt_id)
+
+    def test_native_team_attempt_survives_restart_and_replay(self):
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        run = store.create_run('Restart dispatch', 'lead', [{'id': 'codex', 'agentId': 'slow-team-worker'}])
+        run_id = run['id']
+        assignment_id = store.assign(run_id, 'lead', 'codex', 'take a long time')
+        store.set_phase(run_id, 'lead', 'specification', 'Approved', approved=True)
+        store.set_phase(run_id, 'lead', 'build')
+        path = '/v1/teams/' + run_id
+        body = {'assignmentId': assignment_id, 'requestId': 'restart-stable-request'}
+        status, dispatched = self.request('POST', path + '/dispatch', body)
+        self.assertIn(status, (200, 202), dispatched)
+        attempt_id = dispatched['attempt']['id']
+        deadline = time.monotonic() + 5
+        current = []
+        while time.monotonic() < deadline:
+            current = store.list_attempts(run_id)
+            if current and current[0]['status'] == 'running':
+                break
+            time.sleep(.05)
+        self.assertTrue(current, 'dispatch did not create an attempt')
+        self.stop()
+        self.start()
+
+        status, attempts = self.request('GET', path + '/attempts')
+        self.assertEqual(status, 200)
+        matching = [item for item in attempts['attempts'] if item['id'] == attempt_id]
+        self.assertEqual(len(matching), 1, attempts)
+        self.assertEqual(matching[0]['status'], 'interrupted', matching[0])
+        status, replay = self.request('POST', path + '/dispatch', body)
+        self.assertEqual(status, 200, replay)
+        self.assertEqual(replay['attempt']['id'], attempt_id)
+        status, attempts = self.request('GET', path + '/attempts')
+        self.assertEqual(status, 200)
+        self.assertEqual([item['id'] for item in attempts['attempts']], [attempt_id])
+        self.assertEqual(len(store.list_attempts(run_id)), 1)
 
     def test_owner_team_summary_artifact_question_and_conclusion(self):
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
