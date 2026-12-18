@@ -315,10 +315,11 @@ pub fn run() -> Result<(), String> {
                                 } else if path == "/v1/teams" || path.starts_with("/v1/teams/") {
                                     if !is_owner {
                                         let guard = team_auth.lock().unwrap();
-                                        match auth
-                                            .as_deref()
-                                            .and_then(|token| guard.authenticate(token))
-                                        {
+                                        match auth.as_deref().and_then(|token| {
+                                            guard
+                                                .authenticate(token)
+                                                .or_else(|| engine.team_scope(token))
+                                        }) {
                                             Some((run, participant))
                                                 if method == "GET"
                                                     && path == format!("/v1/teams/{run}") =>
@@ -349,6 +350,22 @@ pub fn run() -> Result<(), String> {
                                                 )
                                             }
                                             _ => (403, json!({"error":"forbidden"})),
+                                        }
+                                    } else if let Some(id) = path
+                                        .strip_prefix("/v1/teams/")
+                                        .and_then(|p| p.strip_suffix("/dispatch"))
+                                        .filter(|id| !id.is_empty() && !id.contains('/'))
+                                    {
+                                        if method == "POST" {
+                                            crate::team_dispatch::dispatch(
+                                                &engine,
+                                                &team_state,
+                                                &team_registry,
+                                                id,
+                                                &body,
+                                            )
+                                        } else {
+                                            (405, json!({"error":"method_not_allowed"}))
                                         }
                                     } else if let Some(id) = path
                                         .strip_prefix("/v1/teams/")
