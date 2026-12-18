@@ -16,12 +16,16 @@ mod sessions;
 mod skills;
 mod tasks;
 mod team_assign;
+#[cfg(test)]
+mod team_attempt;
 mod team_auth;
 mod team_board;
 mod team_create;
 mod team_history;
 mod team_lifecycle;
 mod team_messages;
+#[cfg(test)]
+mod team_prompt;
 mod team_tools;
 mod teams;
 mod workflow_run;
