@@ -150,6 +150,8 @@ pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool)
         "A2A_RELAY_TOKEN_FILE",
         "AGENT_RELAY_WORKER_TOKEN",
         "AGENT_RELAY_TEAM_TOKEN",
+        "AGENT_RELAY_TEAM_ID",
+        "AGENT_RELAY_TEAM_PARTICIPANT_ID",
         "AGENT_RELAY_URL",
         "A2A_RELAY_URL",
         "AGENT_RELAY_PARENT_TASK_ID",
@@ -176,10 +178,19 @@ pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool)
             .filter(|p| *p > 0)
             .unwrap_or(43124);
         cmd.env("AGENT_RELAY_URL", format!("http://{host}:{port}"));
-        cmd.env("AGENT_RELAY_WORKER_TOKEN", worker_token).env(
-            "AGENT_RELAY_PARENT_TASK_ID",
-            task["id"].as_str().unwrap_or(""),
-        );
+        if let Some(team_id) = task["teamId"].as_str() {
+            cmd.env("AGENT_RELAY_TEAM_TOKEN", worker_token)
+                .env("AGENT_RELAY_TEAM_ID", team_id)
+                .env(
+                    "AGENT_RELAY_TEAM_PARTICIPANT_ID",
+                    task["participantId"].as_str().unwrap_or(""),
+                );
+        } else {
+            cmd.env("AGENT_RELAY_WORKER_TOKEN", worker_token).env(
+                "AGENT_RELAY_PARENT_TASK_ID",
+                task["id"].as_str().unwrap_or(""),
+            );
+        }
     }
     cmd.env("A2A_TASK_ID", task["id"].as_str().unwrap_or(""))
         .env("A2A_SESSION_ID", task["sessionId"].as_str().unwrap_or(""));

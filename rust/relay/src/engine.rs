@@ -8,6 +8,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+enum RouteContext<'a> {
+    Public,
+    Workflow(&'a str, &'a str),
+    Team(&'a str, &'a str, &'a str),
+}
+
 struct Task {
     data: Value,
     request: Value,
@@ -249,8 +255,48 @@ impl Engine {
             &BTreeMap::new(),
             body,
             None,
-            Some((workflow_id, step_id)),
+            RouteContext::Workflow(workflow_id, step_id),
         )
+    }
+    pub fn submit_team(
+        self: &Arc<Self>,
+        body: Value,
+        run: &str,
+        participant: &str,
+        attempt: &str,
+    ) -> (u16, Value) {
+        self.route_inner(
+            "POST",
+            "/v1/tasks",
+            &BTreeMap::new(),
+            body,
+            None,
+            RouteContext::Team(run, participant, attempt),
+        )
+    }
+    pub fn task_by_id(&self, id: &str) -> Option<Value> {
+        self.state
+            .lock()
+            .unwrap()
+            .tasks
+            .get(id)
+            .map(|t| visible(&t.data, false))
+    }
+    pub fn team_scope(&self, token: &str) -> Option<(String, String)> {
+        let s = self.state.lock().unwrap();
+        s.tasks
+            .values()
+            .find(|t| {
+                t.token.as_deref() == Some(token)
+                    && t.data["status"] == "running"
+                    && t.data["teamId"].is_string()
+            })
+            .and_then(|t| {
+                Some((
+                    t.data["teamId"].as_str()?.to_owned(),
+                    t.data["participantId"].as_str()?.to_owned(),
+                ))
+            })
     }
     pub fn route(
         self: &Arc<Self>,
@@ -260,7 +306,7 @@ impl Engine {
         body: Value,
         worker: Option<&str>,
     ) -> (u16, Value) {
-        self.route_inner(method, path, query, body, worker, None)
+        self.route_inner(method, path, query, body, worker, RouteContext::Public)
     }
     fn route_inner(
         self: &Arc<Self>,
@@ -269,20 +315,21 @@ impl Engine {
         query: &BTreeMap<String, String>,
         body: Value,
         worker: Option<&str>,
-        workflow: Option<(&str, &str)>,
+        context: RouteContext<'_>,
     ) -> (u16, Value) {
-        let worker_id =
-            if let Some(token) = worker {
-                let s = self.state.lock().unwrap();
-                match s.tasks.iter().find(|(_, t)| {
-                    t.token.as_deref() == Some(token) && t.data["status"] == "running"
-                }) {
-                    Some((id, _)) => Some(id.clone()),
-                    None => return (401, json!({"error":"unauthorized"})),
-                }
-            } else {
-                None
-            };
+        let worker_id = if let Some(token) = worker {
+            let s = self.state.lock().unwrap();
+            match s.tasks.iter().find(|(_, t)| {
+                t.token.as_deref() == Some(token)
+                    && t.data["status"] == "running"
+                    && t.data.get("teamId").is_none()
+            }) {
+                Some((id, _)) => Some(id.clone()),
+                None => return (401, json!({"error":"unauthorized"})),
+            }
+        } else {
+            None
+        };
         if worker_id.is_some()
             && !((path == "/v1/tasks" && (method == "GET" || method == "POST"))
                 || path.starts_with("/v1/tasks/")
@@ -430,10 +477,18 @@ impl Engine {
             for key in ["sessionId", "requestId"] {
                 if let Some(v) = body.get(key) {
                     if !v.as_str().is_some_and(|s| {
-                        !s.is_empty()
-                            && s.len() <= 128
-                            && s.bytes()
-                                .all(|c| c.is_ascii_alphanumeric() || b"_.~-".contains(&c))
+                        (key == "requestId"
+                            && matches!(context, RouteContext::Team(..))
+                            && s.strip_prefix("team:").is_some_and(|hex| {
+                                hex.len() == 64
+                                    && hex
+                                        .bytes()
+                                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+                            }))
+                            || !s.is_empty()
+                                && s.len() <= 128
+                                && s.bytes()
+                                    .all(|c| c.is_ascii_alphanumeric() || b"_.~-".contains(&c))
                     }) {
                         return (
                             400,
@@ -450,7 +505,12 @@ impl Engine {
                 return (400, json!({"error":"invalid_timeout"}));
             }
             let mut request = body.clone();
-            if let Some((workflow_id, step_id)) = workflow {
+            if let RouteContext::Team(run, participant, attempt) = context {
+                request["teamId"] = json!(run);
+                request["participantId"] = json!(participant);
+                request["attemptId"] = json!(attempt);
+            }
+            if let RouteContext::Workflow(workflow_id, step_id) = context {
                 request["workflowId"] = json!(workflow_id);
                 request["stepId"] = json!(step_id);
             }
@@ -522,6 +582,9 @@ impl Engine {
                 if let Some(t) = s.tasks.values().find(|t| {
                     t.data["agentId"] == agent
                         && t.data["requestId"] == req
+                        && t.request.get("teamId") == request.get("teamId")
+                        && t.request.get("participantId") == request.get("participantId")
+                        && t.request.get("attemptId") == request.get("attemptId")
                         && t.data.get("parentTaskId") == request.get("parentTaskId")
                 }) {
                     if t.request != request {
