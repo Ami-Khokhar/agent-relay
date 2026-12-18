@@ -21,7 +21,11 @@ fn persist(
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|e| e.to_string())?;
-    let tx = db.transaction().map_err(|e| e.to_string())?;
+    db.busy_timeout(Duration::from_secs(10))
+        .map_err(|e| e.to_string())?;
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -38,12 +42,21 @@ fn persist(
     if changed == 0 {
         return tx.commit().map_err(|e| e.to_string());
     }
-    let event = json!({"attemptId":attempt,"status":status,"taskId":task}).to_string();
+    let (assignment, request, actual_task): (String, String, Option<String>) = tx
+        .query_row(
+            "SELECT assignment_id,request_id,task_id FROM attempts WHERE id=? AND run_id=?",
+            params![attempt, run],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .map_err(|e| e.to_string())?;
+    let event = json!({"attemptId":attempt,"assignmentId":assignment,"requestId":request,"status":status,"taskId":actual_task}).to_string();
     tx.execute(
         "INSERT INTO events(id,run_id,kind,actor,body,created) VALUES(?,?,'attempt','relay',?,?)",
         params![uuid::Uuid::new_v4().to_string(), run, event, now],
     )
     .map_err(|e| e.to_string())?;
+    tx.execute("UPDATE runs SET updated=? WHERE id=?", params![now, run])
+        .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())
 }
 fn snapshot(state: &Path, run: &str) -> Result<Value, String> {
@@ -122,7 +135,7 @@ pub fn dispatch(
     };
     let hash = Sha256::digest(format!("{run}\0{request}").as_bytes());
     let request_id = format!("team:{hash:x}");
-    let (code, task) = engine.submit_team(json!({"agentId":p["agentId"],"input":attempt["prompt"],"requestId":request_id,"sessionId":run}),run,participant,id);
+    let (code, task) = engine.submit_team(json!({"agentId":p["agentId"],"input":attempt["prompt"],"requestId":request_id,"sessionId":run}),run,participant,assignment,id);
     let task_id = task["id"].as_str();
     if !(code == 200 || code == 202) || task_id.is_none() {
         let _ = persist(state, run, id, None, "failed", Some(&task));

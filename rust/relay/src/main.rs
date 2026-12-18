@@ -25,6 +25,7 @@ mod team_history;
 mod team_lifecycle;
 mod team_messages;
 mod team_prompt;
+mod team_recovery;
 mod team_tools;
 mod teams;
 mod workflow_run;

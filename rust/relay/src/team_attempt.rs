@@ -230,6 +230,16 @@ pub fn prepare(
     let prompt = crate::team_prompt::build(&view, a, p, communication).map_err(internal)?;
     let id = uuid::Uuid::new_v4().to_string();
     tx.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,communication,degraded,role_unresolved,created,updated) VALUES(?,?,?,?,?,?,?,'preparing',?,?,0,?,?)", params![id,run,assignment,a["revision"].as_i64().unwrap_or(1),request,prompt,purpose,communication,communication == "none",now,now]).map_err(internal)?;
+    tx.execute(
+        "CREATE TABLE IF NOT EXISTS native_attempt_owners (attempt_id TEXT PRIMARY KEY)",
+        [],
+    )
+    .map_err(internal)?;
+    tx.execute(
+        "INSERT INTO native_attempt_owners(attempt_id) VALUES(?)",
+        [&id],
+    )
+    .map_err(internal)?;
     let body = json!({"attemptId":id,"assignmentId":assignment,"requestId":request,"status":"preparing","taskId":null}).to_string();
     tx.execute(
         "INSERT INTO events(id,run_id,kind,actor,body,created) VALUES(?,?,'attempt','relay',?,?)",

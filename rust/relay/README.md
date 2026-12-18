@@ -81,7 +81,7 @@ Workflow placeholders resolve only to ancestor step output or foreach values. A 
 
 Workflow specs are limited to 64 steps and foreach lists to 32 items; retries are capped at five and repeat iterations at ten. Step `cwd`, `options`, and `readOnly` are rejected. Workflow execution is local to the Rust relay.
 
-Native team dispatch does not support worktree provenance (`sourceRepo` or `baseCommit`), resume, or wake. Attempts are stored in SQLite, but tasks and their completion monitors are in memory: a relay restart does not resume or reconcile an in-flight attempt. Inspect the attempt before taking further action.
+Native team dispatch does not support worktree provenance (`sourceRepo` or `baseCommit`), resume, or wake. Attempts are stored in SQLite. On restart, the native relay reconciles its own in-flight attempts without replaying tasks; it marks an attempt interrupted if its result cannot be confirmed. Existing Python-owned attempts are untouched. Inspect interrupted attempts before taking further action.
 
 ## Scope and limitations
 
