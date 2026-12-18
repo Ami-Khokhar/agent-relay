@@ -11,7 +11,7 @@ use std::{
 enum RouteContext<'a> {
     Public,
     Workflow(&'a str, &'a str),
-    Team(&'a str, &'a str, &'a str),
+    Team(&'a str, &'a str, &'a str, &'a str),
 }
 
 struct Task {
@@ -263,6 +263,7 @@ impl Engine {
         body: Value,
         run: &str,
         participant: &str,
+        assignment: &str,
         attempt: &str,
     ) -> (u16, Value) {
         self.route_inner(
@@ -271,7 +272,7 @@ impl Engine {
             &BTreeMap::new(),
             body,
             None,
-            RouteContext::Team(run, participant, attempt),
+            RouteContext::Team(run, participant, assignment, attempt),
         )
     }
     pub fn task_by_id(&self, id: &str) -> Option<Value> {
@@ -505,9 +506,10 @@ impl Engine {
                 return (400, json!({"error":"invalid_timeout"}));
             }
             let mut request = body.clone();
-            if let RouteContext::Team(run, participant, attempt) = context {
+            if let RouteContext::Team(run, participant, assignment, attempt) = context {
                 request["teamId"] = json!(run);
                 request["participantId"] = json!(participant);
+                request["assignmentId"] = json!(assignment);
                 request["attemptId"] = json!(attempt);
             }
             if let RouteContext::Workflow(workflow_id, step_id) = context {

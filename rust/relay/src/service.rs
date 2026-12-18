@@ -135,7 +135,9 @@ pub fn run() -> Result<(), String> {
     let team_registry = Arc::new(agents.clone());
     let team_state = Arc::new(state.clone());
     let team_auth = Arc::new(std::sync::Mutex::new(crate::team_auth::TeamAuth::default()));
-    let engine = crate::engine::Engine::new(agents, crate::journal::Journal::open(&state)?)?;
+    let journal = crate::journal::Journal::open(&state)?;
+    crate::team_recovery::recover(&state)?;
+    let engine = crate::engine::Engine::new(agents, journal)?;
     let origins = Arc::new(
         env("AGENT_RELAY_ALLOWED_ORIGINS", "A2A_RELAY_ALLOWED_ORIGINS")
             .unwrap_or_default()
