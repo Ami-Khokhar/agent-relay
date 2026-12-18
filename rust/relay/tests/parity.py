@@ -211,7 +211,7 @@ class Parity(unittest.TestCase):
             names = {tool['name'] for tool in json.loads((ROOT / 'rust/relay/src/team_schemas.json').read_text())}
             expected = {tool['name']: tool['inputSchema'] for tool in mcp_server.TOOLS if tool['name'] in names}
             actual = {tool['name']: tool['inputSchema'] for tool in native if tool['name'] in names}
-            self.assertEqual(len(names), 20)
+            self.assertEqual(len(names), 21)
             self.assertEqual(actual, expected)
         finally:
             sys.path.remove(str(ROOT / 'src'))
