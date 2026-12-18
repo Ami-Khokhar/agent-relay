@@ -38,6 +38,26 @@ class ServiceTest(unittest.TestCase):
             self.port = sock.getsockname()[1]
         agents = Path(self.tmp.name) / 'agents.json'
         worker = Path(self.tmp.name) / 'worker.py'
+        team_worker = Path(self.tmp.name) / 'team-worker.py'
+        team_worker.write_text('''import json, os, sys, urllib.request, urllib.error
+request = json.load(sys.stdin)
+token = os.environ["AGENT_RELAY_TEAM_TOKEN"]
+assert not any(os.environ.get(name) for name in ("AGENT_RELAY_TOKEN", "A2A_RELAY_TOKEN", "AGENT_RELAY_WORKER_TOKEN"))
+url = os.environ["AGENT_RELAY_URL"]
+team = os.environ["AGENT_RELAY_TEAM_ID"]
+participant = os.environ["AGENT_RELAY_TEAM_PARTICIPANT_ID"]
+headers = {"Authorization": "Bearer " + token}
+with urllib.request.urlopen(urllib.request.Request(url + "/v1/teams/" + team, headers=headers)) as response:
+    own_team_status = response.status
+    own_team = json.load(response)
+denied_req = urllib.request.Request(url + "/v1/tasks", data=json.dumps({"agentId":"echo","input":"forbidden"}).encode(), headers={**headers, "Content-Type":"application/json"})
+try:
+    urllib.request.urlopen(denied_req).close()
+    task_submit_status = 200
+except urllib.error.HTTPError as exc:
+    task_submit_status = exc.code
+print(json.dumps({"protocolVersion":"relay.adapter/v1", "status":"completed", "output":json.dumps({"ownTeamStatus":own_team_status,"participantMatches":any(p["id"] == participant for p in own_team["team"]["participants"]),"taskSubmitStatus":task_submit_status})}))
+''')
         worker.write_text('''import json, os, sys, time, urllib.request, urllib.error
 request = json.load(sys.stdin)
 token = os.environ["AGENT_RELAY_WORKER_TOKEN"]
@@ -103,6 +123,8 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             {'id': 'fail', 'type': 'command', 'command': '/bin/false'},
             {'id': 'slow', 'type': 'command', 'command': '/bin/sh',
              'args': ['-c', 'sleep 2; echo "$0"']},
+            {'id': 'team-worker', 'type': 'stdio', 'command': sys.executable,
+             'args': [str(team_worker)]},
         ]}))
         self.env = dict(os.environ, AGENT_RELAY_STATE_DIR=self.tmp.name,
                         AGENT_RELAY_TOKEN=TOKEN, AGENT_RELAY_PORT=str(self.port),
@@ -649,6 +671,48 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         reopened = store.get_run(run_id)
         self.assertEqual(reopened['phase'], 'review')
         self.assertFalse(reopened['closed'])
+
+    def test_native_team_dispatch_approval_and_request_replay(self):
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        run = store.create_run('Dispatch', 'lead', [{'id': 'codex', 'agentId': 'team-worker'}])
+        run_id = run['id']
+        base = '/v1/teams/' + run_id
+        assignment_id = store.assign(run_id, 'lead', 'codex', 'echo this assignment')
+
+        status, blocked = self.request('POST', base + '/dispatch', {
+            'assignmentId': assignment_id, 'requestId': 'dispatch-replay'})
+        self.assertEqual(status, 409, blocked)
+        self.assertEqual(blocked['error'], 'phase_gate')
+        self.assertEqual(store.list_attempts(run_id), [])
+
+        store.set_phase(run_id, 'lead', 'specification', 'Approved spec', approved=True)
+        store.set_phase(run_id, 'lead', 'build')
+        body = {'assignmentId': assignment_id, 'requestId': 'dispatch-replay'}
+        status, dispatched = self.request('POST', base + '/dispatch', body)
+        self.assertIn(status, (200, 202), dispatched)
+        attempt_id = dispatched['attempt']['id']
+        status, replay = self.request('POST', base + '/dispatch', body)
+        self.assertIn(status, (200, 202), replay)
+        self.assertEqual(replay['attempt']['id'], attempt_id)
+
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            status, attempts = self.request('GET', base + '/attempts')
+            self.assertEqual(status, 200)
+            matching = [item for item in attempts['attempts'] if item['id'] == attempt_id]
+            if matching and matching[0]['status'] in ('completed', 'failed', 'cancelled', 'timed_out'):
+                break
+            time.sleep(.05)
+        self.assertEqual(len(matching), 1, attempts)
+        self.assertEqual(matching[0]['status'], 'completed', matching[0].get('result'))
+        result = matching[0]['result']
+        output = json.loads(result['output'])
+        self.assertEqual(output['ownTeamStatus'], 200)
+        self.assertTrue(output['participantMatches'])
+        self.assertIn(output['taskSubmitStatus'], (401, 403))
+        python_attempts = store.list_attempts(run_id)
+        self.assertEqual(len(python_attempts), 1, python_attempts)
+        self.assertEqual(python_attempts[0]['id'], attempt_id)
 
     def test_owner_team_summary_artifact_question_and_conclusion(self):
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
