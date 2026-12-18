@@ -27,6 +27,7 @@ mod team_messages;
 mod team_prompt;
 mod team_recovery;
 mod team_tools;
+mod team_worktree;
 mod teams;
 mod workflow_run;
 mod workflow_spec;

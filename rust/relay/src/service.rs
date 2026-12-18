@@ -35,6 +35,7 @@ fn validate_registry(config: &Value) -> Result<Vec<Value>, String> {
                 "command",
                 "args",
                 "cwd",
+                "allowedRoots",
                 "env",
                 "inheritEnv",
                 "url",
@@ -77,6 +78,19 @@ fn validate_registry(config: &Value) -> Result<Vec<Value>, String> {
             .is_none()
         {
             return Err("invalid agent target".into());
+        }
+        if kind == "http" && obj.contains_key("cwd") {
+            return Err("http agent cannot have cwd".into());
+        }
+        if obj.get("allowedRoots").is_some_and(|v| {
+            !v.as_array().is_some_and(|a| {
+                a.iter().all(|v| {
+                    v.as_str()
+                        .is_some_and(|s| std::path::Path::new(s).is_absolute())
+                })
+            })
+        }) {
+            return Err("invalid allowedRoots".into());
         }
         obj.insert("type".into(), json!(kind));
         for key in ["args", "inheritEnv", "delegateTo"] {

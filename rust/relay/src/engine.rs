@@ -11,7 +11,13 @@ use std::{
 enum RouteContext<'a> {
     Public,
     Workflow(&'a str, &'a str),
-    Team(&'a str, &'a str, &'a str, &'a str),
+    Team(
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a str,
+        Option<&'a std::path::Path>,
+    ),
 }
 
 struct Task {
@@ -265,6 +271,7 @@ impl Engine {
         participant: &str,
         assignment: &str,
         attempt: &str,
+        cwd: Option<&std::path::Path>,
     ) -> (u16, Value) {
         self.route_inner(
             "POST",
@@ -272,7 +279,7 @@ impl Engine {
             &BTreeMap::new(),
             body,
             None,
-            RouteContext::Team(run, participant, assignment, attempt),
+            RouteContext::Team(run, participant, assignment, attempt, cwd),
         )
     }
     pub fn task_by_id(&self, id: &str) -> Option<Value> {
@@ -506,11 +513,24 @@ impl Engine {
                 return (400, json!({"error":"invalid_timeout"}));
             }
             let mut request = body.clone();
-            if let RouteContext::Team(run, participant, assignment, attempt) = context {
+            if let RouteContext::Team(run, participant, assignment, attempt, cwd) = context {
                 request["teamId"] = json!(run);
                 request["participantId"] = json!(participant);
                 request["assignmentId"] = json!(assignment);
                 request["attemptId"] = json!(attempt);
+                if let Some(cwd) = cwd {
+                    let Some(cwd) = cwd.to_str() else {
+                        return (400, json!({"error":"invalid_cwd"}));
+                    };
+                    if self
+                        .agents
+                        .iter()
+                        .any(|a| a["id"] == agent && a["type"] == "http")
+                    {
+                        return (400, json!({"error":"invalid_cwd"}));
+                    }
+                    request["cwd"] = json!(cwd);
+                }
             }
             if let RouteContext::Workflow(workflow_id, step_id) = context {
                 request["workflowId"] = json!(workflow_id);
@@ -524,17 +544,21 @@ impl Engine {
             }
             let mut s = self.state.lock().unwrap();
             let parent_scope = worker_id.as_ref().and_then(|id| s.tasks.get(id));
-            let workspace = parent_scope.and_then(|t| t.workspace.clone()).or_else(|| {
-                if worker_id.is_none() {
-                    self.agents
-                        .iter()
-                        .find(|a| a["id"] == agent)
-                        .and_then(|a| a["cwd"].as_str())
-                        .map(str::to_owned)
-                } else {
-                    None
-                }
-            });
+            let workspace = request["cwd"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| parent_scope.and_then(|t| t.workspace.clone()))
+                .or_else(|| {
+                    if worker_id.is_none() {
+                        self.agents
+                            .iter()
+                            .find(|a| a["id"] == agent)
+                            .and_then(|a| a["cwd"].as_str())
+                            .map(str::to_owned)
+                    } else {
+                        None
+                    }
+                });
             let session_scope = parent_scope
                 .and_then(|t| t.session_scope.clone())
                 .or_else(|| {
