@@ -21,6 +21,8 @@ pub fn prepare(
     assignment: &str,
     request: &str,
     registry: &[Value],
+    source: Option<&str>,
+    base: Option<&str>,
 ) -> Result<(Value, bool), (u16, Value)> {
     if run.trim().is_empty() || assignment.trim().is_empty() || request.trim().is_empty() {
         return Err((
@@ -215,19 +217,53 @@ pub fn prepare(
             "Team run active attempt limit has been reached",
         ));
     }
-    if view["provenance"].as_array().is_some_and(|entries| {
-        entries.iter().any(|v| {
-            v["assignment_id"] == assignment
-                && v["assignment_revision"] == a["revision"]
-                && (!v["worktree"].is_null() || !v["branch"].is_null())
-        })
-    }) {
-        return Err(err(
-            "unsupported_worktree",
-            "Worktree dispatch is not supported",
-        ));
-    }
     let prompt = crate::team_prompt::build(&view, a, p, communication).map_err(internal)?;
+    if ["prototype", "implementation"].contains(&purpose) {
+        let revision = a["revision"].as_i64().unwrap_or(1);
+        let existing = view["provenance"].as_array().and_then(|entries| {
+            entries
+                .iter()
+                .find(|v| v["assignment_id"] == assignment && v["assignment_revision"] == revision)
+        });
+        let (repo, commit) = if let Some(prior) = existing {
+            let repo = prior["source_repo"]
+                .as_str()
+                .ok_or_else(|| err("worktree_required", "Existing provenance is incomplete"))?;
+            let commit = prior["base_commit"]
+                .as_str()
+                .ok_or_else(|| err("worktree_required", "Existing provenance is incomplete"))?;
+            if source.is_some_and(|s| s != repo) || base.is_some_and(|s| s != commit) {
+                return Err(err(
+                    "provenance_conflict",
+                    "Provenance differs from the existing assignment revision",
+                ));
+            }
+            (repo, commit)
+        } else {
+            (source.filter(|s| !s.is_empty()).ok_or_else(|| (400,json!({"error":"worktree_required","message":"sourceRepo and baseCommit are required for editing work"})))?, base.filter(|s| !s.is_empty()).ok_or_else(|| (400,json!({"error":"worktree_required","message":"sourceRepo and baseCommit are required for editing work"})))?)
+        };
+        let (tree, branch) = crate::team_worktree::provision(
+            state,
+            run,
+            p["id"].as_str().unwrap_or(""),
+            entry,
+            repo,
+            commit,
+            revision,
+        )?;
+        if let Some(prior) = existing {
+            if prior["worktree"].as_str() != tree.to_str()
+                || prior["branch"].as_str() != Some(branch.as_str())
+            {
+                return Err(err(
+                    "provenance_conflict",
+                    "Existing worktree provenance does not match",
+                ));
+            }
+        } else {
+            tx.execute("INSERT INTO dispatch_provenance(run_id,assignment_id,assignment_revision,source_repo,base_commit,branch,worktree,created) VALUES(?,?,?,?,?,?,?,?)", params![run,assignment,revision,repo,commit,branch,tree.to_string_lossy(),now]).map_err(internal)?;
+        }
+    }
     let id = uuid::Uuid::new_v4().to_string();
     tx.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,communication,degraded,role_unresolved,created,updated) VALUES(?,?,?,?,?,?,?,'preparing',?,?,0,?,?)", params![id,run,assignment,a["revision"].as_i64().unwrap_or(1),request,prompt,purpose,communication,communication == "none",now,now]).map_err(internal)?;
     tx.execute(
@@ -275,26 +311,32 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs_f64();
-        db.execute("INSERT INTO runs VALUES('run','objective','lead','exploration',NULL,1,0,'{}',?,?,NULL)", params![now, now]).unwrap();
+        db.execute(
+            "INSERT INTO runs VALUES('run','objective','lead','build',NULL,1,0,'{}',?,?,NULL)",
+            params![now, now],
+        )
+        .unwrap();
         db.execute(
             "INSERT INTO participants VALUES('run','worker','worker','command',NULL,'agent')",
             [],
         )
         .unwrap();
-        db.execute("INSERT INTO assignments VALUES('assignment','run','worker','do work','[]',?,'implementation',1,'{}')", [now]).unwrap();
+        db.execute("INSERT INTO assignments VALUES('assignment','run','worker','do work','[]',?,'research',1,'{}')", [now]).unwrap();
         let registry = vec![json!({"id":"agent", "type":"command"})];
         assert_eq!(
-            prepare(&dir, "run", "assignment", "request", &registry)
+            prepare(&dir, "run", "assignment", "request", &registry, None, None)
                 .unwrap_err()
                 .1["error"],
             "phase_gate"
         );
-        db.execute("UPDATE runs SET phase='build' WHERE id='run'", [])
+        db.execute("UPDATE runs SET phase='exploration' WHERE id='run'", [])
             .unwrap();
-        let (created, is_new) = prepare(&dir, "run", "assignment", "request", &registry).unwrap();
+        let (created, is_new) =
+            prepare(&dir, "run", "assignment", "request", &registry, None, None).unwrap();
         assert!(is_new);
         assert_eq!(created["status"], "preparing");
-        let (replayed, is_new) = prepare(&dir, "run", "assignment", "request", &registry).unwrap();
+        let (replayed, is_new) =
+            prepare(&dir, "run", "assignment", "request", &registry, None, None).unwrap();
         assert!(!is_new);
         assert_eq!(created["id"], replayed["id"]);
         db.execute(
@@ -303,7 +345,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            prepare(&dir, "run", "assignment", "request", &registry)
+            prepare(&dir, "run", "assignment", "request", &registry, None, None)
                 .unwrap_err()
                 .1["error"],
             "request_id_conflict"

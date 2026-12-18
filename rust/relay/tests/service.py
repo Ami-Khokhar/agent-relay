@@ -37,6 +37,9 @@ class ServiceTest(unittest.TestCase):
             sock.bind(('127.0.0.1', 0))
             self.port = sock.getsockname()[1]
         agents = Path(self.tmp.name) / 'agents.json'
+        source_repo = Path(self.tmp.name) / 'source-repo'
+        self.source_repo = source_repo
+        self.source_commit = None
         worker = Path(self.tmp.name) / 'worker.py'
         team_worker = Path(self.tmp.name) / 'team-worker.py'
         team_worker.write_text('''import json, os, sys, urllib.request, urllib.error
@@ -56,7 +59,7 @@ try:
     task_submit_status = 200
 except urllib.error.HTTPError as exc:
     task_submit_status = exc.code
-print(json.dumps({"protocolVersion":"relay.adapter/v1", "status":"completed", "output":json.dumps({"ownTeamStatus":own_team_status,"participantMatches":any(p["id"] == participant for p in own_team["team"]["participants"]),"taskSubmitStatus":task_submit_status})}))
+print(json.dumps({"protocolVersion":"relay.adapter/v1", "status":"completed", "output":json.dumps({"ownTeamStatus":own_team_status,"participantMatches":any(p["id"] == participant for p in own_team["team"]["participants"]),"taskSubmitStatus":task_submit_status,"cwd":os.getcwd()})}))
 ''')
         worker.write_text('''import json, os, sys, time, urllib.request, urllib.error
 request = json.load(sys.stdin)
@@ -130,9 +133,9 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
             {'id': 'slow', 'type': 'command', 'command': '/bin/sh',
              'args': ['-c', 'sleep 2; echo "$0"']},
             {'id': 'team-worker', 'type': 'stdio', 'command': sys.executable,
-             'args': [str(team_worker)]},
+             'args': [str(team_worker)], 'allowedRoots': [str(source_repo)]},
             {'id': 'slow-team-worker', 'type': 'stdio', 'command': sys.executable,
-             'args': [str(slow_team_worker)]},
+             'args': [str(slow_team_worker)], 'allowedRoots': [str(source_repo)]},
         ]}))
         self.env = dict(os.environ, AGENT_RELAY_STATE_DIR=self.tmp.name,
                         AGENT_RELAY_TOKEN=TOKEN, AGENT_RELAY_PORT=str(self.port),
@@ -201,6 +204,16 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
         script = "import delegation_preferences as p; p.set_policy(" + repr(changes) + ")"
         env = dict(self.env, PYTHONPATH=str(Path(__file__).resolve().parents[3] / 'src'))
         subprocess.run([sys.executable, '-c', script], env=env, check=True)
+
+    def init_dispatch_repo(self):
+        self.source_repo.mkdir(exist_ok=True)
+        subprocess.run(['git', 'init', '-q', str(self.source_repo)], check=True)
+        subprocess.run(['git', '-C', str(self.source_repo), 'config', 'user.email', 'test@example.invalid'], check=True)
+        subprocess.run(['git', '-C', str(self.source_repo), 'config', 'user.name', 'Integration Test'], check=True)
+        (self.source_repo / 'README').write_text('dispatch fixture\n')
+        subprocess.run(['git', '-C', str(self.source_repo), 'add', 'README'], check=True)
+        subprocess.run(['git', '-C', str(self.source_repo), 'commit', '-qm', 'initial'], check=True)
+        self.source_commit = subprocess.check_output(['git', '-C', str(self.source_repo), 'rev-parse', 'HEAD'], text=True).strip()
 
     def wait_workflow(self, workflow_id):
         deadline = time.monotonic() + 8
@@ -681,6 +694,7 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
         self.assertFalse(reopened['closed'])
 
     def test_native_team_dispatch_approval_and_request_replay(self):
+        self.init_dispatch_repo()
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
         run = store.create_run('Dispatch', 'lead', [{'id': 'codex', 'agentId': 'team-worker'}])
         run_id = run['id']
@@ -692,10 +706,29 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
         self.assertEqual(status, 409, blocked)
         self.assertEqual(blocked['error'], 'phase_gate')
         self.assertEqual(store.list_attempts(run_id), [])
+        worktrees = Path(self.env['AGENT_RELAY_STATE_DIR']) / 'worktrees'
+        self.assertFalse(worktrees.exists() and any(worktrees.iterdir()))
 
         store.set_phase(run_id, 'lead', 'specification', 'Approved spec', approved=True)
         store.set_phase(run_id, 'lead', 'build')
-        body = {'assignmentId': assignment_id, 'requestId': 'dispatch-replay'}
+        no_provenance = self.request('POST', base + '/dispatch', {
+            'assignmentId': assignment_id, 'requestId': 'dispatch-missing-provenance'})
+        self.assertEqual(no_provenance[0], 400, no_provenance)
+        self.assertEqual(no_provenance[1]['error'], 'worktree_required')
+        outside = Path(self.tmp.name) / 'outside-repo'
+        subprocess.run(['git', 'clone', '--quiet', '--local', str(self.source_repo), str(outside)], check=True)
+        branch_before = subprocess.check_output(['git', '-C', str(outside), 'branch', '--list'], text=True)
+        worktrees_before = subprocess.check_output(['git', '-C', str(outside), 'worktree', 'list', '--porcelain'], text=True)
+        disallowed = self.request('POST', base + '/dispatch', {
+            'assignmentId': assignment_id, 'requestId': 'dispatch-disallowed-root',
+            'sourceRepo': str(outside), 'baseCommit': self.source_commit})
+        self.assertEqual(disallowed[0], 403, disallowed)
+        self.assertEqual(disallowed[1]['error'], 'source_repo_not_allowed')
+        self.assertEqual(subprocess.check_output(['git', '-C', str(outside), 'branch', '--list'], text=True), branch_before)
+        self.assertEqual(subprocess.check_output(['git', '-C', str(outside), 'worktree', 'list', '--porcelain'], text=True), worktrees_before)
+        self.assertEqual(store.list_attempts(run_id), [])
+        body = {'assignmentId': assignment_id, 'requestId': 'dispatch-replay',
+                'sourceRepo': str(self.source_repo), 'baseCommit': self.source_commit}
         status, dispatched = self.request('POST', base + '/dispatch', body)
         self.assertIn(status, (200, 202), dispatched)
         attempt_id = dispatched['attempt']['id']
@@ -718,11 +751,22 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
         self.assertEqual(output['ownTeamStatus'], 200)
         self.assertTrue(output['participantMatches'])
         self.assertIn(output['taskSubmitStatus'], (401, 403))
+        from team_worktrees import _owned_path
+        expected_cwd = _owned_path(Path(self.env['AGENT_RELAY_STATE_DIR']), run_id, 'codex').resolve()
+        worker_cwd = Path(output['cwd']).resolve()
+        self.assertEqual(worker_cwd, expected_cwd)
+        self.assertEqual(subprocess.check_output(['git', '-C', str(self.source_repo), 'rev-parse', 'HEAD'], text=True).strip(), self.source_commit)
+        self.assertEqual(replay['attempt']['id'], attempt_id)
+        linked_worktrees = subprocess.check_output(
+            ['git', '-C', str(self.source_repo), 'worktree', 'list', '--porcelain'], text=True)
+        self.assertEqual(sum(line.startswith('worktree ') for line in linked_worktrees.splitlines()), 2,
+                         linked_worktrees)
         python_attempts = store.list_attempts(run_id)
         self.assertEqual(len(python_attempts), 1, python_attempts)
         self.assertEqual(python_attempts[0]['id'], attempt_id)
 
     def test_native_team_attempt_survives_restart_and_replay(self):
+        self.init_dispatch_repo()
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
         run = store.create_run('Restart dispatch', 'lead', [{'id': 'codex', 'agentId': 'slow-team-worker'}])
         run_id = run['id']
@@ -730,7 +774,8 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
         store.set_phase(run_id, 'lead', 'specification', 'Approved', approved=True)
         store.set_phase(run_id, 'lead', 'build')
         path = '/v1/teams/' + run_id
-        body = {'assignmentId': assignment_id, 'requestId': 'restart-stable-request'}
+        body = {'assignmentId': assignment_id, 'requestId': 'restart-stable-request',
+                'sourceRepo': str(self.source_repo), 'baseCommit': self.source_commit}
         status, dispatched = self.request('POST', path + '/dispatch', body)
         self.assertIn(status, (200, 202), dispatched)
         attempt_id = dispatched['attempt']['id']
