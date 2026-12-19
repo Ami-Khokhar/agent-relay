@@ -42,6 +42,7 @@ fn validate_registry(config: &Value) -> Result<Vec<Value>, String> {
                 "delegateTo",
                 "inputSeparator",
                 "readOnly",
+                "sessionResume",
             ]
             .contains(&k.as_str())
         }) {
@@ -112,6 +113,19 @@ fn validate_registry(config: &Value) -> Result<Vec<Value>, String> {
             });
             if kind == "http" || !valid {
                 return Err("invalid readOnly profile".into());
+            }
+        }
+        if let Some(profile) = obj.get("sessionResume") {
+            let valid = profile.as_object().is_some_and(|p| {
+                p.keys()
+                    .all(|k| matches!(k.as_str(), "enabled" | "canSteer"))
+                    && p.get("enabled").is_some_and(Value::is_boolean)
+                    && p.get("canSteer").is_none_or(Value::is_boolean)
+                    && !(p.get("enabled") == Some(&json!(false))
+                        && p.get("canSteer") == Some(&json!(true)))
+            });
+            if !valid {
+                return Err("invalid sessionResume profile".into());
             }
         }
         obj.insert("type".into(), json!(kind));
@@ -317,6 +331,16 @@ fn route_api(
     } else if path == "/v1/sessions" || path.starts_with("/v1/sessions/") {
         if !is_owner {
             (403, json!({"error":"forbidden"}))
+        } else if path.contains("/harness-bindings") || path.ends_with("/capability") {
+            crate::session_capability::route(
+                method,
+                path,
+                query,
+                &body,
+                &engine.task_snapshot(),
+                context.team_registry.as_slice(),
+                context.team_state.as_path(),
+            )
         } else {
             crate::sessions::route(method, path, query, &body, &engine.task_snapshot())
         }
@@ -639,6 +663,17 @@ mod tests {
         ] {
             assert!(validate_registry(
                 &json!({"agents":[{"id":"a","command":"x","readOnly":profile}]})
+            )
+            .is_err());
+        }
+        assert!(validate_registry(&json!({"agents":[{"id":"a","type":"stdio","command":"x","sessionResume":{"enabled":true}}]})).is_ok());
+        for profile in [
+            json!({"enabled":"yes"}),
+            json!({"canSteer":true}),
+            json!({"enabled":false,"canSteer":true}),
+        ] {
+            assert!(validate_registry(
+                &json!({"agents":[{"id":"a","type":"stdio","command":"x","sessionResume":profile}]})
             )
             .is_err());
         }

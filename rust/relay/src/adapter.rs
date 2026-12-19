@@ -41,6 +41,74 @@ fn response(v: Value) -> Value {
     }
     result
 }
+pub fn probe_session(agent: &Value, sid: &str, href: &str, ws: &str) -> Option<Value> {
+    if agent["type"] != "stdio" || agent.get("args").is_some_and(|a| !a.is_array()) {
+        return None;
+    }
+    let mut cmd = Command::new(agent["command"].as_str()?);
+    for x in agent["args"].as_array().into_iter().flatten() {
+        cmd.arg(x.as_str()?);
+    }
+    cmd.env_clear();
+    for name in ["PATH", "HOME", "TMPDIR"] {
+        if let Some(v) = std::env::var_os(name) {
+            cmd.env(name, v);
+        }
+    }
+    for (k, v) in agent["env"].as_object().into_iter().flatten() {
+        if let Some(s) = v.as_str() {
+            cmd.env(k, s);
+        }
+    }
+    cmd.env("A2A_ADAPTER_PROTOCOL", "relay.adapter/v1")
+        .env("A2A_SESSION_ID", sid);
+    if let Some(cwd) = agent["cwd"].as_str() {
+        cmd.current_dir(cwd);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let mut child = cmd.spawn().ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let req = json!({"protocolVersion":"relay.adapter/v1","operation":"probeSession","sessionId":sid,"harnessRef":href,"workspace":ws,"timeoutMs":crate::session_capability::TIMEOUT_MS});
+        thread::spawn(move || {
+            let _ = writeln!(stdin, "{req}");
+        });
+    }
+    let stdout = child.stdout.take()?;
+    let out = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.take((LIMIT + 1) as u64).read_to_end(&mut bytes);
+        bytes
+    });
+    let kill_group = |id: u32| unsafe { libc::kill(-(id as i32), libc::SIGKILL) };
+    let deadline = Instant::now() + Duration::from_millis(crate::session_capability::TIMEOUT_MS);
+    let status = loop {
+        if let Ok(Some(s)) = child.try_wait() {
+            break Some(s);
+        }
+        if Instant::now() >= deadline {
+            kill_group(child.id());
+            let _ = child.wait();
+            break None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    kill_group(child.id());
+    let until = Instant::now() + Duration::from_millis(250);
+    while !out.is_finished() && Instant::now() < until {
+        thread::sleep(Duration::from_millis(5));
+    }
+    if !status?.success() || !out.is_finished() {
+        return None;
+    }
+    let bytes = out.join().ok()?;
+    if bytes.len() > LIMIT {
+        return None;
+    }
+    crate::session_capability::valid_probe(&serde_json::from_slice::<Value>(&bytes).ok()?)
+}
 pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool) -> Value {
     let kind = agent["type"].as_str().unwrap_or("command");
     if kind == "http" {
