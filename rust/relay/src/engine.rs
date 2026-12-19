@@ -8,16 +8,21 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy)]
+pub struct TeamContext<'a> {
+    pub run: &'a str,
+    pub participant: &'a str,
+    pub assignment: &'a str,
+    pub attempt: &'a str,
+    pub cwd: Option<&'a std::path::Path>,
+    pub source_repo: Option<&'a std::path::Path>,
+}
+
+#[derive(Clone, Copy)]
 enum RouteContext<'a> {
     Public,
     Workflow(&'a str, &'a str),
-    Team(
-        &'a str,
-        &'a str,
-        &'a str,
-        &'a str,
-        Option<&'a std::path::Path>,
-    ),
+    Team(TeamContext<'a>),
 }
 
 struct Task {
@@ -26,6 +31,7 @@ struct Task {
     cancel: Arc<AtomicBool>,
     token: Option<String>,
     active: bool,
+    team_revoked: bool,
     policy: Option<Value>,
     workspace: Option<String>,
     session_scope: Option<String>,
@@ -264,22 +270,14 @@ impl Engine {
             RouteContext::Workflow(workflow_id, step_id),
         )
     }
-    pub fn submit_team(
-        self: &Arc<Self>,
-        body: Value,
-        run: &str,
-        participant: &str,
-        assignment: &str,
-        attempt: &str,
-        cwd: Option<&std::path::Path>,
-    ) -> (u16, Value) {
+    pub fn submit_team(self: &Arc<Self>, body: Value, team: TeamContext<'_>) -> (u16, Value) {
         self.route_inner(
             "POST",
             "/v1/tasks",
             &BTreeMap::new(),
             body,
             None,
-            RouteContext::Team(run, participant, assignment, attempt, cwd),
+            RouteContext::Team(team),
         )
     }
     pub fn task_by_id(&self, id: &str) -> Option<Value> {
@@ -290,6 +288,13 @@ impl Engine {
             .get(id)
             .map(|t| visible(&t.data, false))
     }
+    // Called while holding team_auth, the same lock used by dispatch and authentication.
+    pub fn revoke_team(&self, run: &str) {
+        let mut state = self.state.lock().unwrap();
+        for task in state.tasks.values_mut().filter(|t| t.data["teamId"] == run) {
+            task.team_revoked = true;
+        }
+    }
     pub fn team_scope(&self, token: &str) -> Option<(String, String)> {
         let s = self.state.lock().unwrap();
         s.tasks
@@ -297,6 +302,7 @@ impl Engine {
             .find(|t| {
                 t.token.as_deref() == Some(token)
                     && t.data["status"] == "running"
+                    && !t.team_revoked
                     && t.data["teamId"].is_string()
             })
             .and_then(|t| {
@@ -443,16 +449,17 @@ impl Engine {
                 return (400, json!({"error":"invalid_request"}));
             };
             for k in obj.keys() {
-                if ![
-                    "agentId",
-                    "input",
-                    "sessionId",
-                    "requestId",
-                    "timeoutMs",
-                    "waitMs",
-                    "parentTaskId",
-                ]
-                .contains(&k.as_str())
+                if !(k == "readOnly" && matches!(context, RouteContext::Team(..)))
+                    && ![
+                        "agentId",
+                        "input",
+                        "sessionId",
+                        "requestId",
+                        "timeoutMs",
+                        "waitMs",
+                        "parentTaskId",
+                    ]
+                    .contains(&k.as_str())
                 {
                     return (
                         400,
@@ -513,12 +520,12 @@ impl Engine {
                 return (400, json!({"error":"invalid_timeout"}));
             }
             let mut request = body.clone();
-            if let RouteContext::Team(run, participant, assignment, attempt, cwd) = context {
-                request["teamId"] = json!(run);
-                request["participantId"] = json!(participant);
-                request["assignmentId"] = json!(assignment);
-                request["attemptId"] = json!(attempt);
-                if let Some(cwd) = cwd {
+            if let RouteContext::Team(team) = context {
+                request["teamId"] = json!(team.run);
+                request["participantId"] = json!(team.participant);
+                request["assignmentId"] = json!(team.assignment);
+                request["attemptId"] = json!(team.attempt);
+                if let Some(cwd) = team.cwd {
                     let Some(cwd) = cwd.to_str() else {
                         return (400, json!({"error":"invalid_cwd"}));
                     };
@@ -544,9 +551,15 @@ impl Engine {
             }
             let mut s = self.state.lock().unwrap();
             let parent_scope = worker_id.as_ref().and_then(|id| s.tasks.get(id));
-            let workspace = request["cwd"]
-                .as_str()
-                .map(str::to_owned)
+            let team_workspace = match context {
+                RouteContext::Team(team) => team
+                    .source_repo
+                    .and_then(std::path::Path::to_str)
+                    .map(str::to_owned),
+                _ => None,
+            };
+            let workspace = team_workspace
+                .or_else(|| request["cwd"].as_str().map(str::to_owned))
                 .or_else(|| parent_scope.and_then(|t| t.workspace.clone()))
                 .or_else(|| {
                     if worker_id.is_none() {
@@ -716,6 +729,7 @@ impl Engine {
                     cancel: cancel.clone(),
                     token: None,
                     active: false,
+                    team_revoked: false,
                     policy,
                     workspace,
                     session_scope,
@@ -847,10 +861,58 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             token: None,
             active,
+            team_revoked: false,
             policy: None,
             workspace: None,
             session_scope: None,
         }
+    }
+    #[test]
+    fn closing_team_revokes_running_and_queued_task_credentials_permanently() {
+        let dir = std::env::temp_dir().join(format!("relay-revoke-{}", uuid::Uuid::new_v4()));
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let engine = Engine::new(vec![], journal).unwrap();
+        {
+            let mut state = engine.state.lock().unwrap();
+            for (id, run, status) in [
+                ("running", "closed", "running"),
+                ("queued", "closed", "queued"),
+                ("other", "other", "running"),
+            ] {
+                let mut t = task(id, id, status, status == "running");
+                t.data["teamId"] = json!(run);
+                t.data["participantId"] = json!("worker");
+                t.token = Some(id.to_owned());
+                state.tasks.insert(id.to_owned(), t);
+            }
+        }
+        assert!(engine.team_scope("running").is_some());
+        engine.revoke_team("closed");
+        assert!(engine.team_scope("running").is_none());
+        {
+            // A queued task may start after closure and receive a fresh token.
+            let mut state = engine.state.lock().unwrap();
+            let queued = state.tasks.get_mut("queued").unwrap();
+            queued.data["status"] = json!("running");
+            queued.token = Some("fresh".to_owned());
+        }
+        assert!(engine.team_scope("fresh").is_none());
+        assert_eq!(
+            engine.team_scope("other"),
+            Some(("other".into(), "worker".into()))
+        );
+        // A task dispatched after reopening has a new, valid credential.
+        {
+            let mut state = engine.state.lock().unwrap();
+            let mut t = task("new", "new", "running", true);
+            t.data["teamId"] = json!("closed");
+            t.data["participantId"] = json!("worker");
+            t.token = Some("new".into());
+            state.tasks.insert("new".into(), t);
+        }
+        assert!(engine.team_scope("new").is_some());
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn retention_evicts_only_inactive_terminal_trees() {

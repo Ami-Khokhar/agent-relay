@@ -41,6 +41,7 @@ fn validate_registry(config: &Value) -> Result<Vec<Value>, String> {
                 "url",
                 "delegateTo",
                 "inputSeparator",
+                "readOnly",
             ]
             .contains(&k.as_str())
         }) {
@@ -91,6 +92,27 @@ fn validate_registry(config: &Value) -> Result<Vec<Value>, String> {
             })
         }) {
             return Err("invalid allowedRoots".into());
+        }
+        if let Some(profile) = obj.get("readOnly") {
+            let valid = profile.as_object().is_some_and(|p| {
+                p.keys()
+                    .all(|k| matches!(k.as_str(), "args" | "sandbox" | "inputSeparator"))
+                    && p.get("args").is_none_or(|v| {
+                        v.as_array().is_some_and(|a| a.iter().all(Value::is_string))
+                    })
+                    && p.get("sandbox").is_none_or(Value::is_boolean)
+                    && p.get("inputSeparator").is_none_or(|v| {
+                        kind == "command" && v.as_str().is_some_and(|s| !s.is_empty())
+                    })
+                    && (p
+                        .get("args")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty())
+                        || p.get("sandbox") == Some(&json!(true)))
+            });
+            if kind == "http" || !valid {
+                return Err("invalid readOnly profile".into());
+            }
         }
         obj.insert("type".into(), json!(kind));
         for key in ["args", "inheritEnv", "delegateTo"] {
@@ -373,6 +395,7 @@ pub fn run() -> Result<(), String> {
                                         .filter(|id| !id.is_empty() && !id.contains('/'))
                                     {
                                         if method == "POST" {
+                                            let _guard = team_auth.lock().unwrap();
                                             crate::team_dispatch::dispatch(
                                                 &engine,
                                                 &team_state,
@@ -409,6 +432,7 @@ pub fn run() -> Result<(), String> {
                                         );
                                         if method == "POST" && result.0 == 200 {
                                             auth.revoke(id);
+                                            engine.revoke_team(id);
                                         }
                                         result
                                     } else {
@@ -489,6 +513,21 @@ mod tests {
                 [0]["type"],
             "http"
         );
+        assert!(validate_registry(
+            &json!({"agents":[{"id":"a","command":"x","readOnly":{"args":["--read-only"]}}]})
+        )
+        .is_ok());
+        for profile in [
+            json!({}),
+            json!({"args":[1]}),
+            json!({"args":["x"],"unknown":true}),
+            json!({"sandbox":"yes"}),
+        ] {
+            assert!(validate_registry(
+                &json!({"agents":[{"id":"a","command":"x","readOnly":profile}]})
+            )
+            .is_err());
+        }
         assert!(validate_registry(&json!({"agents":[],"unknown":true})).is_err());
         assert!(
             validate_registry(&json!({"agents":[{"id":"a","command":"x","unknown":1}]})).is_err()

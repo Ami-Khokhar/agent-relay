@@ -1,4 +1,4 @@
-use crate::engine::Engine;
+use crate::engine::{Engine, TeamContext};
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -158,27 +158,58 @@ pub fn dispatch(
     };
     let hash = Sha256::digest(format!("{run}\0{request}").as_bytes());
     let request_id = format!("team:{hash:x}");
-    let worktree =
+    let (worktree, source_repo) =
         if ["prototype", "implementation"].contains(&attempt["purpose"].as_str().unwrap_or("")) {
-            let tree = view["provenance"]
-                .as_array()
-                .and_then(|entries| {
-                    entries.iter().find(|v| {
-                        v["assignment_id"] == assignment
-                            && v["assignment_revision"] == attempt["assignment_revision"]
-                    })
+            let provenance = view["provenance"].as_array().and_then(|entries| {
+                entries.iter().find(|v| {
+                    v["assignment_id"] == assignment
+                        && v["assignment_revision"] == attempt["assignment_revision"]
                 })
+            });
+            let tree = provenance
                 .and_then(|v| v["worktree"].as_str())
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from);
             match tree {
-                Some(tree) if tree.is_absolute() && tree.is_dir() => Some(tree),
+                Some(tree) if tree.is_absolute() && tree.is_dir() => {
+                    let source = provenance
+                        .and_then(|v| v["source_repo"].as_str())
+                        .map(PathBuf::from)
+                        .filter(|p| p.is_absolute())
+                        .and_then(|p| std::fs::canonicalize(p).ok())
+                        .filter(|p| p.is_dir() && p.to_str().is_some());
+                    match source {
+                        Some(source) => (Some(tree), Some(source)),
+                        None => {
+                            return fail(
+                                409,
+                                "worktree_required",
+                                "Prepared source repository is missing or invalid",
+                            )
+                        }
+                    }
+                }
                 _ => return fail(409, "worktree_required", "Prepared worktree is missing"),
             }
         } else {
-            None
+            (None, None)
         };
-    let (code, task) = engine.submit_team(json!({"agentId":p["agentId"],"input":attempt["prompt"],"requestId":request_id,"sessionId":run}),run,participant,assignment,id,worktree.as_deref());
+    let read_only = ["research", "review"].contains(&attempt["purpose"].as_str().unwrap_or(""));
+    let mut request = json!({"agentId":p["agentId"],"input":attempt["prompt"],"requestId":request_id,"sessionId":run});
+    if read_only {
+        request["readOnly"] = json!(true);
+    }
+    let (code, task) = engine.submit_team(
+        request,
+        TeamContext {
+            run,
+            participant,
+            assignment,
+            attempt: id,
+            cwd: worktree.as_deref(),
+            source_repo: source_repo.as_deref(),
+        },
+    );
     let task_id = task["id"].as_str();
     if !(code == 200 || code == 202) || task_id.is_none() {
         let _ = persist(state, run, id, None, "failed", Some(&task));
