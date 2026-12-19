@@ -190,10 +190,7 @@ pub fn inspect(state: &Path, registry: &[Value], run: &str, body: &Value) -> (u1
     let Some(assignment) = body.get("assignmentId").and_then(Value::as_str) else {
         return (400, json!({"error":"invalid_request"}));
     };
-    let db = match rusqlite::Connection::open_with_flags(
-        state.join("teams.sqlite3"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    ) {
+    let db = match crate::team_db::open_read(state.join("teams.sqlite3")) {
         Ok(db) => db,
         Err(_) => return (404, json!({"error":"run_not_found"})),
     };

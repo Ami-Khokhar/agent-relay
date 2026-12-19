@@ -1,4 +1,4 @@
-use rusqlite::{types::ValueRef, Connection, OpenFlags};
+use rusqlite::{types::ValueRef, Connection};
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
 
@@ -171,11 +171,7 @@ pub fn route(method: &str, path: &str) -> (u16, Value) {
         };
     }
     let result = (|| -> Result<Value, String> {
-        let db = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .map_err(|e| e.to_string())?;
+        let db = crate::team_db::open_read(path).map_err(|e| e.to_string())?;
         db.execute_batch("BEGIN").map_err(|e| e.to_string())?;
         if let Some(id) = id {
             Ok(snapshot(&db, id, true)?.unwrap_or(Value::Null))
@@ -239,10 +235,7 @@ pub fn owner_route(
             if method != "GET" {
                 return (405, json!({"error":"method_not_allowed"}));
             }
-            let db = Connection::open_with_flags(
-                state.join("teams.sqlite3"),
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-            );
+            let db = crate::team_db::open_read(state.join("teams.sqlite3"));
             match db {
                 Ok(db) => match snapshot(&db, id, true) {
                     Ok(Some(v)) => (200, json!({"attempts":v["attempts"]})),

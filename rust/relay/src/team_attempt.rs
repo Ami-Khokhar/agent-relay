@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::params;
 use serde_json::{json, Value};
 use std::{
     path::Path,
@@ -37,11 +37,7 @@ pub fn prepare(
             json!({"error":"run_not_found","message":"Team run was not found"}),
         ));
     }
-    let mut db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(internal)?;
+    let mut db = crate::team_db::open_write(path).map_err(internal)?;
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(internal)?;
@@ -328,7 +324,7 @@ mod tests {
     fn admission_and_request_replay() {
         let dir = std::env::temp_dir().join(format!("team-attempt-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
-        let db = Connection::open(dir.join("teams.sqlite3")).unwrap();
+        let db = rusqlite::Connection::open(dir.join("teams.sqlite3")).unwrap();
         db.execute_batch(include_str!("team_schema.sql")).unwrap();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)

@@ -1,4 +1,4 @@
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rusqlite::OptionalExtension;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -18,10 +18,7 @@ impl TeamAuth {
     }
 
     pub fn mint(&mut self, id: &str, body: &Value, state: &Path) -> (u16, Value) {
-        let db = match Connection::open_with_flags(
-            state.join("teams.sqlite3"),
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        ) {
+        let db = match crate::team_db::open_read(state.join("teams.sqlite3")) {
             Ok(db) => db,
             Err(_) => {
                 return (
@@ -83,10 +80,7 @@ impl TeamAuth {
     }
 
     pub fn view(&self, id: &str, participant: &str, state: &Path) -> (u16, Value) {
-        let db = match Connection::open_with_flags(
-            state.join("teams.sqlite3"),
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        ) {
+        let db = match crate::team_db::open_read(state.join("teams.sqlite3")) {
             Ok(db) => db,
             Err(_) => return (404, json!({"error":"run_not_found"})),
         };
