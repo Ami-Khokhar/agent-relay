@@ -30,31 +30,43 @@ fn save(state: &Path, map: &BTreeMap<String, Value>) -> Result<(), String> {
 fn err(status: u16, error: &str) -> (u16, Value) {
     (status, json!({"error": error}))
 }
-fn enabled_consent(state: &Path, sid: &str) -> Option<String> {
-    load(state).iter().find_map(|(k, v)| {
+fn enabled_consent(state: &Path, sid: &str, preferred: Option<&str>) -> Option<String> {
+    let map = load(state);
+    let enabled = |aid: &str| {
+        map.get(&format!("consent\u{1f}{sid}\u{1f}{aid}"))
+            .is_some_and(|c| c["enabled"] == true)
+    };
+    if let Some(aid) = preferred.filter(|aid| enabled(aid)) {
+        return Some(aid.to_owned());
+    }
+    map.keys().find_map(|k| {
         let rest = k.strip_prefix("consent\u{1f}")?;
         let (owner_sid, aid) = rest.split_once('\u{1f}')?;
-        (owner_sid == sid && v["enabled"] == true).then(|| aid.to_owned())
+        (owner_sid == sid && enabled(aid)).then(|| aid.to_owned())
     })
 }
 fn entry(trigger: &str, sid: &str, aid: &str, task_id: &str, state: &str, reason: &str) -> Value {
     json!({"triggerId": trigger, "eventId": trigger, "sessionId": sid, "agentId": aid,
            "taskId": task_id, "state": state, "reason": reason, "updatedAt": now()})
 }
-fn put(state: &Path, e: &Value) -> Result<(), String> {
+#[rustfmt::skip]
+fn current(state: &Path, trigger: &str) -> Option<Value> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    load(state).get(&format!("event\u{1f}{trigger}")).cloned()
+}
+#[rustfmt::skip]
+fn set_state(state: &Path, e: &Value, expected: Option<&str>, new_state: &str, reason: &str) -> Option<Value> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut map = load(state);
-    if let Some(trigger) = e["triggerId"].as_str() {
-        map.insert(format!("event\u{1f}{trigger}"), e.clone());
-    }
-    save(state, &map)
-}
-fn transition(state: &Path, mut e: Value, new_state: &str, reason: &str) -> Value {
-    e["state"] = json!(new_state);
-    e["reason"] = json!(reason);
-    e["updatedAt"] = json!(now());
-    let _ = put(state, &e);
-    e
+    let key = format!("event\u{1f}{}", e["triggerId"].as_str().unwrap_or(""));
+    let cur = map.get(&key).and_then(|v| v["state"].as_str()).unwrap_or("");
+    let allowed = expected.map_or(matches!(cur, "" | "pending"), |s| cur == s);
+    if !allowed { return None; }
+    let mut v = e.clone();
+    v["state"] = json!(new_state); v["reason"] = json!(reason); v["updatedAt"] = json!(now());
+    map.insert(key, v.clone());
+    save(state, &map).ok()?;
+    Some(v)
 }
 #[rustfmt::skip]
 pub fn recover(state: &Path) {
@@ -103,8 +115,12 @@ fn relay_busy(engine: &crate::engine::Engine, sid: &str) -> bool {
         .iter()
         .any(|t| t["sessionId"].as_str() == Some(sid) && active(t))
 }
-fn pending(state: &Path, e: Value, reason: &str) -> (u16, Value) {
-    (200, transition(state, e, "pending", reason))
+fn pending(state: &Path, e: Value, expected: Option<&str>, reason: &str) -> (u16, Value) {
+    let trigger = e["triggerId"].as_str().unwrap_or("").to_owned();
+    let view = set_state(state, &e, expected, "pending", reason)
+        .or_else(|| current(state, &trigger))
+        .unwrap_or(e);
+    (200, view)
 }
 fn synthetic(trigger: &str, task_id: &str, sid: &str, reason: &str) -> (u16, Value) {
     (200, entry(trigger, sid, "", task_id, "pending", reason))
@@ -142,11 +158,11 @@ fn cancelled_lineage(engine: &crate::engine::Engine, task_id: &str) -> bool {
 // Manual calls return 4xx for validation/no-consent; every persisted attempt returns 200 with its ledger state.
 // The outcome is acked only when the adapter accepts the resumeSession operation.
 #[rustfmt::skip]
-pub fn attempt(engine: &crate::engine::Engine, state: &Path, agents: &[Value], task_id: &str, hint: Option<&str>, manual: bool) -> (u16, Value) {
+pub fn attempt(engine: &crate::engine::Engine, state: &Path, agents: &[Value], task_id: &str, hint: Option<&str>, manual: bool, expected_sid: Option<&str>) -> (u16, Value) {
     let outcome = match engine.outcome_for_task(task_id) {
         Ok(Some(o)) => o,
         Ok(None) => return if manual { err(404, "unknown_task") } else { synthetic("", task_id, "", "unknown_task") },
-        Err(e) => return (500, json!({"error": "internal_error", "message": e})),
+        Err(_) => return (500, json!({"error": "internal_error"})),
     };
     let trigger = outcome["eventId"].as_str().unwrap_or("").to_owned();
     if trigger.is_empty() || outcome["status"].as_str().is_none() {
@@ -156,46 +172,35 @@ pub fn attempt(engine: &crate::engine::Engine, state: &Path, agents: &[Value], t
     if sid.is_empty() || !crate::sessions::exists(&sid) {
         return if manual { err(409, "no_session") } else { synthetic(&trigger, task_id, &sid, "no_session") };
     }
-    if let Some(ev) = load(state).get(&format!("event\u{1f}{trigger}")).cloned().filter(|e| e["state"] != "pending") {
-        return (200, ev);
-    }
-    let aid = match hint {
-        Some(a) => a.to_owned(),
-        None => match enabled_consent(state, &sid) {
-            Some(a) => a,
-            None => return synthetic(&trigger, task_id, &sid, "no_consent"),
-        },
-    };
+    if expected_sid.is_some_and(|s| s != sid) { return err(409, "session_mismatch"); }
+    if let Some(ev) = load(state).get(&format!("event\u{1f}{trigger}")).cloned().filter(|e| e["state"] != "pending") { return (200, ev); }
+    let aid = match hint { Some(a) => a.to_owned(), None => match enabled_consent(state, &sid, outcome["agentId"].as_str()) { Some(a) => a, None => return synthetic(&trigger, task_id, &sid, "no_consent") } };
     let base = entry(&trigger, &sid, &aid, task_id, "pending", "pending");
-    let suppress = if outcome["stale"].as_bool().unwrap_or(false) {
-        Some("stale")
-    } else if outcome["status"] == "cancelled" {
-        Some("cancelled")
-    } else if cancelled_lineage(engine, task_id) {
-        Some("cancelled_lineage")
-    } else {
-        None
-    };
+    let suppress = if outcome["stale"].as_bool().unwrap_or(false) { Some("stale") }
+        else if outcome["status"] == "cancelled" { Some("cancelled") }
+        else if cancelled_lineage(engine, task_id) { Some("cancelled_lineage") } else { None };
     if let Some(reason) = suppress {
-        return (200, transition(state, base, "suppressed", reason));
+        let view = set_state(state, &base, None, "suppressed", reason).or_else(|| current(state, &trigger)).unwrap_or(base);
+        return (200, view);
     }
     if !crate::preferences::alerts(outcome["notify"].as_str(), outcome["status"].as_str().unwrap_or("")) {
-        return (200, transition(state, base, "suppressed", "notify_filtered"));
+        let view = set_state(state, &base, None, "suppressed", "notify_filtered").or_else(|| current(state, &trigger)).unwrap_or(base);
+        return (200, view);
     }
     let Some(agent) = agents.iter().find(|a| a["id"].as_str() == Some(aid.as_str())).cloned() else {
-        return if manual { err(404, "unknown_agent") } else { pending(state, base, "unsupported") };
+        return if manual { err(404, "unknown_agent") } else { pending(state, base, None, "unsupported") };
     };
     if !crate::session_capability::stdio_supported(&agent) {
-        return pending(state, base, "unsupported");
+        return pending(state, base, None, "unsupported");
     }
     let binding = match consent_blocker(state, &sid, &aid) {
         Ok(b) => b,
         Err("no_consent") if manual => return (409, json!({"error": "resume_not_consented", "triggerId": trigger})),
         Err("no_consent") => return synthetic(&trigger, task_id, &sid, "no_consent"),
-        Err(reason) => return pending(state, base, reason),
+        Err(reason) => return pending(state, base, None, reason),
     };
     if relay_busy(engine, &sid) {
-        return pending(state, base, "relay_busy");
+        return pending(state, base, None, "relay_busy");
     }
     let claimed = entry(&trigger, &sid, &aid, task_id, "claimed", "claimed");
     match claim(state, &claimed) {
@@ -210,35 +215,33 @@ pub fn attempt(engine: &crate::engine::Engine, state: &Path, agents: &[Value], t
     }
     let probe = crate::session_capability::probe_outcome(&agent, &sid, &binding);
     if probe != "ok" {
-        return pending(state, claimed, probe);
+        return pending(state, claimed, Some("claimed"), probe);
     }
     let binding = match consent_blocker(state, &sid, &aid) {
         Ok(b) => b,
-        Err(reason) => return pending(state, claimed, reason),
+        Err(reason) => return pending(state, claimed, Some("claimed"), reason),
     };
-    if let Ok(Some(fresh)) = engine.outcome_for_task(task_id) {
-        if fresh["stale"].as_bool().unwrap_or(false) {
-            return (200, transition(state, claimed, "suppressed", "stale"));
+    match engine.outcome_for_task(task_id) {
+        Ok(Some(fresh)) => {
+            let reason = if fresh["stale"].as_bool().unwrap_or(false) { Some("stale") } else if fresh["status"] == "cancelled" { Some("cancelled") } else { None };
+            if let Some(reason) = reason {
+                return (200, set_state(state, &claimed, Some("claimed"), "suppressed", reason).or_else(|| current(state, &trigger)).unwrap_or(claimed));
+            }
         }
-        if fresh["status"] == "cancelled" {
-            return (200, transition(state, claimed, "suppressed", "cancelled"));
-        }
+        _ => return pending(state, claimed, Some("claimed"), "outcome_unavailable"),
     }
-    if relay_busy(engine, &sid) {
-        return pending(state, claimed, "relay_busy");
-    }
-    let dispatching = transition(state, claimed, "dispatching", "dispatching");
+    if relay_busy(engine, &sid) { return pending(state, claimed, Some("claimed"), "relay_busy"); }
+    let Some(dispatching) = set_state(state, &claimed, Some("claimed"), "dispatching", "dispatching") else { return (200, current(state, &trigger).unwrap_or(claimed)); };
     let status = outcome["status"].as_str().unwrap_or("");
     let message = format!("Delegated task {task_id} finished ({status}). Continue this session using the task outcome available through the relay.");
     let (href, ws) = (binding["harnessRef"].as_str().unwrap_or(""), binding["workspace"].as_str().unwrap_or(""));
-    match crate::adapter::resume_session(&agent, &sid, &aid, href, ws, &trigger, task_id, &message) {
-        Some(_) => {
-            let mut accepted = transition(state, dispatching, "accepted", "ok");
-            let delegator = outcome["delegator"].as_str().unwrap_or("");
-            accepted["acknowledged"] = json!(engine.acknowledge_outcome(delegator, &trigger).unwrap_or(false));
-            (200, accepted)
-        }
-        None => (200, transition(state, dispatching, "unknown", "submission_unknown")),
+    if crate::adapter::resume_session(&agent, &sid, &aid, href, ws, &trigger, task_id, &message).is_some() {
+        let mut accepted = set_state(state, &dispatching, Some("dispatching"), "accepted", "ok").or_else(|| current(state, &trigger)).unwrap_or(dispatching);
+        let delegator = outcome["delegator"].as_str().unwrap_or("");
+        accepted["acknowledged"] = json!(engine.acknowledge_outcome(delegator, &trigger).unwrap_or(false));
+        (200, accepted)
+    } else {
+        (200, set_state(state, &dispatching, Some("dispatching"), "unknown", "submission_unknown").or_else(|| current(state, &trigger)).unwrap_or(dispatching))
     }
 }
 #[rustfmt::skip]
@@ -302,7 +305,7 @@ pub fn route(engine: &crate::engine::Engine, method: &str, path: &str, query: &B
         if !valid {
             return err(400, "invalid_request");
         }
-        return attempt(engine, state, agents, body["taskId"].as_str().unwrap(), Some(body["agentId"].as_str().unwrap()), true);
+        return attempt(engine, state, agents, body["taskId"].as_str().unwrap(), Some(body["agentId"].as_str().unwrap()), true, Some(sid));
     }
     err(404, "not_found")
 }
