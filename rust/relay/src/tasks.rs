@@ -55,6 +55,39 @@ fn invalid(s: impl Into<String>) -> (i32, String) {
 fn enc(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
+pub(crate) fn valid_task_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+pub(crate) fn read_task(
+    task_id: &str,
+    include_input: bool,
+    wait_ms: u64,
+) -> Result<Value, client::RequestError> {
+    if !valid_task_id(task_id) {
+        return Err("invalid task id".into());
+    }
+    let mut query = Vec::new();
+    if wait_ms > 0 {
+        query.push(format!("waitMs={wait_ms}"));
+    }
+    if include_input {
+        query.push("includeInput=true".into());
+    }
+    let path = format!(
+        "/v1/tasks/{}{}",
+        enc(task_id),
+        if query.is_empty() {
+            String::new()
+        } else {
+            format!("?{}", query.join("&"))
+        }
+    );
+    client::task_request("GET", &path, None, wait_ms)
+}
 fn required<'a>(a: &'a Map<String, Value>, k: &str, max: usize) -> Result<&'a str, (i32, String)> {
     let s = a
         .get(k)
@@ -63,8 +96,18 @@ fn required<'a>(a: &'a Map<String, Value>, k: &str, max: usize) -> Result<&'a st
         .ok_or_else(|| invalid(format!("{k} must be a non-empty string")))?;
     Ok(s)
 }
-fn result(v: Value) -> Value {
-    json!({"content":[{"type":"text","text":v.to_string()}],"structuredContent":v})
+fn result(v: Value, task_id: Option<String>) -> Value {
+    let mut content = vec![json!({"type":"text","text":v.to_string()})];
+    if let Some(id) = task_id {
+        content.push(json!({
+            "type":"resource_link",
+            "uri":format!("relay://tasks/{id}"),
+            "name":format!("Task {id}"),
+            "description":"Subscribe to be notified when this task finishes, then read it with resources/read.",
+            "mimeType":"application/json"
+        }));
+    }
+    json!({"content":content,"structuredContent":v})
 }
 fn error(e: String) -> Value {
     json!({"content":[{"type":"text","text":e}],"isError":true})
@@ -134,32 +177,10 @@ pub fn call(name: &str, args: &Map<String, Value>, schema: &Value) -> Result<Val
             }
             ("POST", "/v1/tasks".into())
         }
-        "get_task" => (
-            "GET",
-            format!(
-                "/v1/tasks/{}{}",
-                id(),
-                if args.get("includeInput") == Some(&json!(true)) {
-                    "?includeInput=true"
-                } else {
-                    ""
-                }
-            ),
-        ),
+        "get_task" => ("GET", String::new()),
         "wait_task" => {
             wait = args.get("maxWaitMs").and_then(Value::as_u64).unwrap_or(0);
-            (
-                "GET",
-                format!(
-                    "/v1/tasks/{}{}",
-                    id(),
-                    if wait > 0 {
-                        format!("?waitMs={wait}")
-                    } else {
-                        String::new()
-                    }
-                ),
-            )
+            ("GET", String::new())
         }
         "cancel_task" => ("DELETE", format!("/v1/tasks/{}", id())),
         "list_tasks" => {
@@ -252,12 +273,20 @@ pub fn call(name: &str, args: &Map<String, Value>, schema: &Value) -> Result<Val
             )
         }
     };
-    let response = client::task_request(
-        method,
-        &path,
-        if method == "POST" { Some(&body) } else { None },
-        wait,
-    );
+    let response = match name {
+        "get_task" => read_task(
+            args["taskId"].as_str().unwrap(),
+            args.get("includeInput") == Some(&json!(true)),
+            0,
+        ),
+        "wait_task" => read_task(args["taskId"].as_str().unwrap(), false, wait),
+        _ => client::task_request(
+            method,
+            &path,
+            if method == "POST" { Some(&body) } else { None },
+            wait,
+        ),
+    };
     match response {
         Err(e) => Ok(error(e.to_string())),
         Ok(mut v) => {
@@ -282,7 +311,12 @@ pub fn call(name: &str, args: &Map<String, Value>, schema: &Value) -> Result<Val
                     }
                 }
             }
-            Ok(result(v))
+            let link = if name == "delegate" {
+                v["id"].as_str().map(str::to_owned)
+            } else {
+                None
+            };
+            Ok(result(v, link))
         }
     }
 }
@@ -299,5 +333,23 @@ mod tests {
             &tools()[0]
         )
         .is_err());
+    }
+    #[test]
+    fn task_ids_are_strict_path_segments() {
+        for id in ["abc", "task-1", "A_b9"] {
+            assert!(valid_task_id(id), "{id}");
+        }
+        for id in [
+            "",
+            "..",
+            "a/b",
+            "a?b",
+            "a%2e",
+            "a b",
+            "a:b",
+            &"x".repeat(129),
+        ] {
+            assert!(!valid_task_id(id), "{id}");
+        }
     }
 }

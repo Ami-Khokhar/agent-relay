@@ -1,5 +1,6 @@
 use serde_json::{json, Value};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead};
+use std::sync::Arc;
 
 const TASK: &[&str] = &[
     "taskId",
@@ -121,7 +122,7 @@ fn handle_context(r: &Value, owner: bool, participant: bool) -> Result<Value, (i
     let invalid = |s: &str| (-32602, s.to_string());
     match r["method"].as_str().unwrap_or("") {
         "initialize" => Ok(
-            json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"agent-relay","version":env!("CARGO_PKG_VERSION")}}),
+            json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false},"resources":{"subscribe":true,"listChanged":false}},"serverInfo":{"name":"agent-relay","version":env!("CARGO_PKG_VERSION")}}),
         ),
         "ping" => Ok(json!({})),
         "tools/list" => {
@@ -295,6 +296,14 @@ fn handle_context(r: &Value, owner: bool, participant: bool) -> Result<Value, (i
                 json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value}),
             )
         }
+        "resources/list" => {
+            if r["params"].get("cursor").is_some() {
+                return Err(invalid("No further page"));
+            }
+            Ok(json!({"resources":[]}))
+        }
+        "resources/templates/list" => crate::task_resources::templates(r),
+        "resources/read" => crate::task_resources::read(r),
         _ => Err((-32601, "Method not found".into())),
     }
 }
@@ -428,9 +437,9 @@ fn participant_tool(name: &str) -> bool {
     )
 }
 pub fn run(owner: bool, participant: bool) -> Result<(), String> {
+    let conn = Arc::new(crate::task_resources::Connection::new());
     let stdin = io::stdin();
     let mut input = stdin.lock();
-    let mut out = io::stdout().lock();
     loop {
         let mut buf = Vec::new();
         let n = (&mut input)
@@ -446,6 +455,7 @@ pub fn run(owner: bool, participant: bool) -> Result<(), String> {
         if buf.iter().all(|b| b.is_ascii_whitespace()) {
             continue;
         }
+        let mut action = crate::task_resources::Action::None;
         let response = match serde_json::from_slice::<Value>(&buf) {
             Err(_) => Some(
                 json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}),
@@ -463,23 +473,56 @@ pub fn run(owner: bool, participant: bool) -> Result<(), String> {
                     None
                 } else {
                     let id = &r["id"];
+                    let method = r["method"].as_str().unwrap_or("");
                     let modern_enabled = std::env::var("AGENT_RELAY_MCP_SKILLS")
                         .unwrap_or_else(|_| "1".into())
                         == "1";
-                    let listed =
-                        handle_context(&json!({"method":"tools/list"}), owner, participant)
-                            .unwrap();
-                    let tools = listed["tools"].as_array().unwrap();
-                    let result = match crate::skills::handle(&r, tools) {
-                        Some(result) => result,
-                        None => handle_context(&r, owner, participant).map(|mut value| {
-                            if modern_enabled && crate::skills::modern(&r) {
-                                value["resultType"] = json!("complete");
-                                value["_meta"] = json!({"io.modelcontextprotocol/serverInfo":{"name":"agent-relay","version":env!("CARGO_PKG_VERSION")}});
+                    let result = if method == "resources/subscribe" {
+                        match crate::task_resources::subscribe(&conn, &r) {
+                            Ok((value, next)) => {
+                                action = next;
+                                Ok(value)
                             }
-                            value
-                        }),
+                            Err(e) => Err(e),
+                        }
+                    } else if method == "resources/unsubscribe" {
+                        crate::task_resources::unsubscribe(&conn, &r)
+                    } else if method == "resources/templates/list" {
+                        crate::task_resources::templates(&r)
+                    } else if method == "resources/read"
+                        && r["params"]["uri"]
+                            .as_str()
+                            .is_none_or(|uri| uri.starts_with("relay://tasks"))
+                    {
+                        crate::task_resources::read(&r)
+                    } else {
+                        let listed =
+                            handle_context(&json!({"method":"tools/list"}), owner, participant)
+                                .unwrap();
+                        let tools = listed["tools"].as_array().unwrap();
+                        match crate::skills::handle(&r, tools) {
+                            Some(result) => result,
+                            None => handle_context(&r, owner, participant).map(|mut value| {
+                                if modern_enabled && crate::skills::modern(&r) {
+                                    value["resultType"] = json!("complete");
+                                    value["_meta"] = json!({"io.modelcontextprotocol/serverInfo":{"name":"agent-relay","version":env!("CARGO_PKG_VERSION")}});
+                                }
+                                value
+                            }),
+                        }
                     };
+                    let result = result.map(|mut value| {
+                        if modern_enabled
+                            && crate::skills::modern(&r)
+                            && matches!(method, "resources/templates/list" | "resources/read")
+                        {
+                            value["ttlMs"] = json!(0);
+                            value["cacheScope"] = json!("private");
+                            value["resultType"] = json!("complete");
+                            value["_meta"] = json!({"io.modelcontextprotocol/serverInfo":{"name":"agent-relay","version":env!("CARGO_PKG_VERSION")}});
+                        }
+                        value
+                    });
                     Some(match result {
                         Ok(v) => json!({"jsonrpc":"2.0","id":id,"result":v}),
                         Err((code, message)) => {
@@ -494,10 +537,11 @@ pub fn run(owner: bool, participant: bool) -> Result<(), String> {
             }
         };
         if let Some(v) = response {
-            writeln!(out, "{v}").map_err(|e| e.to_string())?;
-            out.flush().map_err(|e| e.to_string())?;
+            conn.write(&v)?;
+            crate::task_resources::emit(&conn, action);
         }
     }
+    conn.close();
     Ok(())
 }
 use std::io::Read;

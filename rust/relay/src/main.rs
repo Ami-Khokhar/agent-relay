@@ -15,6 +15,7 @@ mod release_discovery;
 mod service;
 mod sessions;
 mod skills;
+mod task_resources;
 mod tasks;
 mod team_assign;
 mod team_attempt;
