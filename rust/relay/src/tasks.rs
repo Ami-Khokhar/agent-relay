@@ -30,7 +30,7 @@ pub fn tools() -> Vec<Value> {
         ),
         (
             "cancel_task",
-            "Cancel a task",
+            "Cancel a task and its dependent descendants, revoke their worker access, and mark already-finished descendants stale. HTTP tasks report request_only cancellation with cancellationConfirmed=false because the remote adapter is not told to stop.",
             json!({"taskId":{"type":"string"}}),
             vec!["taskId"],
         ),

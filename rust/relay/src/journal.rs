@@ -128,7 +128,7 @@ impl Journal {
             db.execute_batch("ALTER TABLE tasks ADD COLUMN \"notify\" TEXT;")
                 .map_err(|e| e.to_string())?;
         }
-        db.execute_batch("CREATE TABLE IF NOT EXISTS task_outcomes (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, taskId TEXT NOT NULL UNIQUE, delegator TEXT NOT NULL, status TEXT NOT NULL, finishedAt TEXT, notify TEXT); CREATE INDEX IF NOT EXISTS task_outcomes_delegator ON task_outcomes (delegator, seq);").map_err(|e| e.to_string())?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS task_outcomes (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, taskId TEXT NOT NULL UNIQUE, delegator TEXT NOT NULL, status TEXT NOT NULL, finishedAt TEXT, notify TEXT, stale INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS task_outcomes_delegator ON task_outcomes (delegator, seq);").map_err(|e| e.to_string())?;
         let has_ack: bool = db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_outcomes') WHERE name='acknowledgedAt')",
@@ -150,6 +150,19 @@ impl Journal {
         if !outcome_notify {
             db.execute_batch("ALTER TABLE task_outcomes ADD COLUMN \"notify\" TEXT;")
                 .map_err(|e| e.to_string())?;
+        }
+        let has_stale: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_outcomes') WHERE name='stale')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !has_stale {
+            db.execute_batch(
+                "ALTER TABLE task_outcomes ADD COLUMN stale INTEGER NOT NULL DEFAULT 0;",
+            )
+            .map_err(|e| e.to_string())?;
         }
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS outcome_cursor_secret (id INTEGER PRIMARY KEY CHECK (id=1), secret TEXT NOT NULL);",
@@ -319,10 +332,26 @@ impl Journal {
         Ok(())
     }
 
+    pub fn mark_stale(&self, task_ids: &[String]) -> Result<(), String> {
+        if task_ids.is_empty() {
+            return Ok(());
+        }
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let marks = task_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        db.execute(
+            &format!(
+                "UPDATE task_outcomes SET stale=1 WHERE status != 'cancelled' AND taskId IN ({marks})"
+            ),
+            params_from_iter(task_ids.iter()),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn outcomes(&self, delegator: &str) -> Result<Vec<Value>, String> {
         let db = self.db.lock().map_err(|e| e.to_string())?;
         let mut stmt = db
-            .prepare("SELECT id, taskId, delegator, status, finishedAt, notify FROM task_outcomes WHERE delegator=?1 ORDER BY seq")
+            .prepare("SELECT id, taskId, delegator, status, finishedAt, notify, stale FROM task_outcomes WHERE delegator=?1 ORDER BY seq")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([delegator], |r| {
@@ -333,7 +362,8 @@ impl Journal {
                     "delegator": r.get::<_, String>(2)?,
                     "status": r.get::<_, String>(3)?,
                     "finishedAt": r.get::<_, Option<String>>(4)?,
-                    "notify": notify.unwrap_or_else(|| "all".into())
+                    "notify": notify.unwrap_or_else(|| "all".into()),
+                    "stale": r.get::<_, i64>(6)? != 0
                 }))
             })
             .map_err(|e| e.to_string())?;
@@ -573,9 +603,14 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                json!({"eventId":"task-outcome:child-1","taskId":"child-1","delegator":"lead-1","status":"completed","finishedAt":"2024-01-01T00:00:01Z","notify":"all"})
+                json!({"eventId":"task-outcome:child-1","taskId":"child-1","delegator":"lead-1","status":"completed","finishedAt":"2024-01-01T00:00:01Z","notify":"all","stale":false})
             ]
         );
+        j.mark_stale(&["child-1".to_owned()]).unwrap();
+        j.mark_stale(&["child-1".to_owned()]).unwrap();
+        let rows = j.outcomes("lead-1").unwrap();
+        assert_eq!(rows[0]["stale"], true);
+        assert_eq!(rows[0]["status"], "completed");
         assert!(j.outcomes("other").unwrap().is_empty());
         drop(j);
         let j = Journal::open(&p).unwrap();
@@ -693,9 +728,12 @@ mod tests {
         let p = dir();
         {
             let db = Connection::open(p.join("executions.sqlite3")).unwrap();
-            db.execute_batch("CREATE TABLE tasks (id TEXT PRIMARY KEY, parentTaskId TEXT, rootTaskId TEXT, depth INTEGER, sessionId TEXT, agentId TEXT, workflowId TEXT, stepId TEXT, teamId TEXT, assignmentId TEXT, participantId TEXT, status TEXT, createdAt TEXT, startedAt TEXT, finishedAt TEXT, runtimeMs INTEGER, inputChars INTEGER, outputChars INTEGER, inputTokens INTEGER, outputTokens INTEGER); INSERT INTO tasks(id,status) VALUES('old','queued');").unwrap();
+            db.execute_batch("CREATE TABLE tasks (id TEXT PRIMARY KEY, parentTaskId TEXT, rootTaskId TEXT, depth INTEGER, sessionId TEXT, agentId TEXT, workflowId TEXT, stepId TEXT, teamId TEXT, assignmentId TEXT, participantId TEXT, status TEXT, createdAt TEXT, startedAt TEXT, finishedAt TEXT, runtimeMs INTEGER, inputChars INTEGER, outputChars INTEGER, inputTokens INTEGER, outputTokens INTEGER); INSERT INTO tasks(id,status) VALUES('old','queued'); CREATE TABLE task_outcomes (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, taskId TEXT NOT NULL UNIQUE, delegator TEXT NOT NULL, status TEXT NOT NULL, finishedAt TEXT); INSERT INTO task_outcomes(id,taskId,delegator,status,finishedAt) VALUES('task-outcome:old2','old2','lead-old','completed','2024-01-01T00:00:01Z');").unwrap();
         }
         let j = Journal::open(&p).unwrap();
+        let old_outcomes = j.outcomes("lead-old").unwrap();
+        assert_eq!(old_outcomes[0]["status"], "completed");
+        assert_eq!(old_outcomes[0]["stale"], false);
         let db = j.db.lock().unwrap();
         assert_eq!(
             db.query_row("SELECT status FROM tasks WHERE id='old'", [], |r| r
