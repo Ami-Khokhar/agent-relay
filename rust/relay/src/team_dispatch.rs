@@ -85,6 +85,17 @@ pub fn dispatch(
     run: &str,
     body: &Value,
 ) -> (u16, Value) {
+    dispatch_inner(engine, state, registry, run, body, None)
+}
+
+pub fn dispatch_inner(
+    engine: &Arc<Engine>,
+    state: &Path,
+    registry: &[Value],
+    run: &str,
+    body: &Value,
+    resume: Option<&crate::team_attempt::Resume<'_>>,
+) -> (u16, Value) {
     if !body.is_object() {
         return (400, json!({"error":"invalid_request"}));
     }
@@ -111,12 +122,17 @@ pub fn dispatch(
         Some(Value::String(s)) => Some(s.as_str()),
         _ => return (400, json!({"error":"invalid_request"})),
     };
-    let (attempt, new) =
-        match crate::team_attempt::prepare(state, run, assignment, request, registry, source, base)
-        {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
+    let prepared = if resume.is_some() {
+        crate::team_attempt::prepare_inner(
+            state, run, assignment, request, registry, source, base, resume,
+        )
+    } else {
+        crate::team_attempt::prepare(state, run, assignment, request, registry, source, base)
+    };
+    let (attempt, new) = match prepared {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
     if !new {
         return (200, json!({"attempt":attempt}));
     }
@@ -128,10 +144,34 @@ pub fn dispatch(
     };
     let fail = |status: u16, error: &str, message: &str| {
         let result = json!({"error":error,"message":message});
-        match persist(state, run, id, None, "failed", Some(&result)) {
-            Ok(()) => (status, result),
-            Err(e) => (500, json!({"error":"internal_error","message":e})),
+        if let Err(e) = persist(state, run, id, None, "failed", Some(&result)) {
+            return (500, json!({"error":"internal_error","message":e}));
         }
+        if let Some(resume) = resume {
+            match crate::team_attempt::abort_resume(
+                state,
+                run,
+                assignment,
+                id,
+                attempt["assignment_revision"].as_i64().unwrap_or(0),
+                resume,
+            ) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return (
+                        500,
+                        json!({"error":"resume_rollback_incomplete","message":"Resume changed during admission; inspect the attempt before retrying"}),
+                    )
+                }
+                Err(e) => {
+                    return (
+                        500,
+                        json!({"error":"resume_rollback_incomplete","message":e}),
+                    )
+                }
+            }
+        }
+        (status, result)
     };
     let view = match snapshot(state, run) {
         Ok(v) => v,
@@ -223,8 +263,57 @@ pub fn dispatch(
     );
     let task_id = task["id"].as_str();
     if !(code == 200 || code == 202) || task_id.is_none() {
+        if let Some(task_id) = task_id {
+            if let Err(e) = persist(
+                state,
+                run,
+                id,
+                Some(task_id),
+                "submission_unknown",
+                Some(&task),
+            ) {
+                return (500, json!({"error":"submission_unknown","message":e}));
+            }
+            return (
+                502,
+                json!({"error":"submission_unknown","message":"Task submission returned an unexpected response"}),
+            );
+        }
+        if code < 400 {
+            if let Err(e) = persist(state, run, id, None, "submission_unknown", Some(&task)) {
+                return (500, json!({"error":"submission_unknown","message":e}));
+            }
+            return (
+                502,
+                json!({"error":"submission_unknown","message":"Task submission returned an unexpected response"}),
+            );
+        }
         if let Err(e) = persist(state, run, id, None, "failed", Some(&task)) {
             return (500, json!({"error":"team_persistence_error","message":e}));
+        }
+        if let Some(resume) = resume {
+            match crate::team_attempt::abort_resume(
+                state,
+                run,
+                assignment,
+                id,
+                attempt["assignment_revision"].as_i64().unwrap_or(0),
+                resume,
+            ) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return (
+                        500,
+                        json!({"error":"resume_rollback_incomplete","message":"Resume changed during admission; inspect the attempt before retrying"}),
+                    )
+                }
+                Err(e) => {
+                    return (
+                        500,
+                        json!({"error":"resume_rollback_incomplete","message":e}),
+                    )
+                }
+            }
         }
         return (if code >= 400 { code } else { 502 }, task);
     }
