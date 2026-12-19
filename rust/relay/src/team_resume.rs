@@ -1,0 +1,98 @@
+use crate::engine::Engine;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{path::Path, sync::Arc};
+
+pub fn resume(
+    engine: &Arc<Engine>,
+    state: &Path,
+    registry: &[Value],
+    run: &str,
+    body: &Value,
+) -> (u16, Value) {
+    let Some(assignment) = body.get("assignmentId").and_then(Value::as_str) else {
+        return (400, json!({"error":"invalid_request"}));
+    };
+    let db = match crate::team_db::open_read(state.join("teams.sqlite3")) {
+        Ok(db) => db,
+        Err(_) => return (404, json!({"error":"run_not_found"})),
+    };
+    let view = match crate::teams::snapshot(&db, run, true) {
+        Ok(Some(v)) => v,
+        Ok(None) => return (404, json!({"error":"run_not_found"})),
+        Err(e) => return (500, json!({"error":"internal_error","message":e})),
+    };
+    let Some(a) = view["assignments"]
+        .as_array()
+        .and_then(|xs| xs.iter().find(|v| v["id"] == assignment))
+    else {
+        return (404, json!({"error":"assignment_not_found"}));
+    };
+    if !["prototype", "implementation"].contains(&a["purpose"].as_str().unwrap_or("")) {
+        return (409, json!({"error":"resume_not_editing"}));
+    }
+    let Some(provenance) = view["provenance"].as_array().and_then(|xs| {
+        xs.iter()
+            .find(|v| v["assignment_id"] == assignment && v["assignment_revision"] == a["revision"])
+    }) else {
+        return (409, json!({"error":"resume_provenance_missing"}));
+    };
+    let Some(prior) = view["attempts"]
+        .as_array()
+        .and_then(|xs| xs.iter().rev().find(|v| v["assignment_id"] == assignment))
+    else {
+        return (409, json!({"error":"resume_not_interrupted"}));
+    };
+    if prior["status"] != "interrupted" {
+        return (409, json!({"error":"resume_not_interrupted"}));
+    }
+    let (status, inspected) = crate::team_checkpoint::inspect(state, registry, run, body);
+    if status != 200 {
+        return if status == 400 {
+            (
+                409,
+                json!({"error":"resume_no_checkpoint","message":inspected["message"]}),
+            )
+        } else {
+            (status, inspected)
+        };
+    }
+    let point = &inspected["checkpoint"];
+    if !point["unsafe"].as_array().is_some_and(|a| a.is_empty()) {
+        return (409, json!({"error":"checkpoint_unsafe"}));
+    }
+    if point["commit"] == provenance["base_commit"] {
+        return (409, json!({"error":"checkpoint_missing"}));
+    }
+    let Some(commit) = point["commit"].as_str() else {
+        return (500, json!({"error":"internal_error"}));
+    };
+    let Some(prior_id) = prior["id"].as_str() else {
+        return (500, json!({"error":"internal_error"}));
+    };
+    let request = format!(
+        "resume:{:x}",
+        Sha256::digest(format!("{run}\0{assignment}\0{prior_id}\0{commit}").as_bytes())
+    );
+    let dispatch = json!({"assignmentId":assignment,"requestId":request,"sourceRepo":provenance["source_repo"],"baseCommit":commit});
+    let resume = crate::team_attempt::Resume {
+        prior: prior_id,
+        provenance,
+        checkpoint: commit,
+    };
+    let (status, result) = crate::team_dispatch::dispatch_inner(
+        engine,
+        state,
+        registry,
+        run,
+        &dispatch,
+        Some(&resume),
+    );
+    if status != 200 && status != 202 {
+        return (status, result);
+    }
+    (
+        202,
+        json!({"attempt":result["attempt"],"checkpoint":commit,"revision":result["attempt"]["assignment_revision"],"priorAttempt":prior_id}),
+    )
+}

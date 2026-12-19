@@ -597,3 +597,13 @@ The opt-in Rust native client does not probe `/healthz`. It returns errors for w
 ## Python workflow history in the native relay
 
 Python workflow journals preserve completed steps but omit request IDs and some execution state. The native relay exposes them as read-only history, without rewriting the source or starting work. Incomplete runs are marked failed and native resume is refused; resuming remains the Python relay’s responsibility. This avoids guessing whether previously submitted work ran.
+
+## Resume interrupted native team edits at recorded checkpoints
+
+The native relay resumes an interrupted edit only after checking its recorded branch and
+rechecking the prior attempt during admission. It records the revision bump, provenance,
+and preparing attempt in one SQLite transaction. An explicit task admission refusal can
+undo that preparation only while it remains taskless and unchanged; an uncertain or accepted
+submission stays durable for recovery. A leftover worktree is reusable only if it is clean and
+still at the checkpoint. This prevents a retry from silently replaying work or reusing edits
+whose origin is unknown.
