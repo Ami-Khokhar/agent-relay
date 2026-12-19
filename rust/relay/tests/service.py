@@ -1008,6 +1008,72 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
         self.assertEqual(self.request('POST', path + '/resume', {'assignmentId': assignment})[1]['error'], 'resume_not_interrupted')
         self.assertEqual(len(store.list_attempts(run_id)), 2)
 
+    def _auto_resume_fixture(self, objective):
+        self.init_dispatch_repo()
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        run = store.create_run(objective, 'lead', [{'id': 'codex', 'agentId': 'slow-team-worker'}],
+                               limits={'auto_resume': True})
+        run_id = run['id']
+        assignment = store.assign(run_id, 'lead', 'codex', 'edit')
+        store.set_phase(run_id, 'lead', 'specification', 'Approved', approved=True)
+        store.set_phase(run_id, 'lead', 'build')
+        path = '/v1/teams/' + run_id
+        status, dispatched = self.request('POST', path + '/dispatch', {
+            'assignmentId': assignment, 'sourceRepo': str(self.source_repo),
+            'baseCommit': self.source_commit})
+        self.assertEqual(status, 202, dispatched)
+        from team_worktrees import _owned_path
+        tree = _owned_path(Path(self.tmp.name), run_id, 'codex')
+        (tree / 'checkpoint').write_text('checkpoint')
+        subprocess.run(['git', '-C', str(tree), 'add', 'checkpoint'], check=True)
+        subprocess.run(['git', '-C', str(tree), 'commit', '-qm', 'checkpoint'], check=True)
+        self.stop()
+        return store, run_id, assignment, path, dispatched['attempt']['id'], tree
+
+    def test_auto_resume_restarts_interrupted_native_attempt(self):
+        store, run_id, assignment, path, prior, tree = self._auto_resume_fixture('Auto resume')
+        agents_path = Path(self.env['AGENT_RELAY_AGENTS_FILE'])
+        agents = json.loads(agents_path.read_text())
+        next(a for a in agents['agents'] if a['id'] == 'slow-team-worker')['args'] = [
+            '-c', 'echo resumed']
+        agents_path.write_text(json.dumps(agents))
+        self.start()
+        attempts = store.list_attempts(run_id)
+        self.assertEqual(len(attempts), 2, attempts)
+        resumed = next(a for a in attempts if a['assignment_revision'] == 2)
+        original = next(a for a in attempts if a['id'] == prior)
+        self.assertIsNotNone(resumed['task_id'], resumed)
+        self.assertEqual(original['status'], 'interrupted')
+        self.assertTrue(any(e['kind'] == 'resumed' for e in store.get_run(run_id)['events']))
+
+    def test_auto_resume_permanent_block_is_recorded_once_across_restarts(self):
+        store, run_id, assignment, path, prior, tree = self._auto_resume_fixture('Blocked auto resume')
+        (tree / '.env').write_text('unsafe')
+        subprocess.run(['git', '-C', str(tree), 'add', '.env'], check=True)
+        subprocess.run(['git', '-C', str(tree), 'commit', '-qm', 'unsafe'], check=True)
+        self.start()
+        view = store.get_run(run_id)
+        blocks = [e for e in view['events'] if e['kind'] == 'resume_blocked']
+        self.assertEqual(len(blocks), 1, blocks)
+        self.assertEqual(json.loads(blocks[0]['body']), {
+            'priorAttemptId': prior, 'reason': 'checkpoint_unsafe'})
+        self.assertEqual(store.get_run(run_id)['assignments'][0]['revision'], 1)
+        self.stop()
+        self.start()
+        blocks = [e for e in store.get_run(run_id)['events'] if e['kind'] == 'resume_blocked']
+        self.assertEqual(len(blocks), 1, blocks)
+        self.assertEqual(store.get_run(run_id)['assignments'][0]['revision'], 1)
+
+    def test_auto_resume_skips_interrupted_non_native_attempt(self):
+        store, run_id, assignment, path, prior, tree = self._auto_resume_fixture('Non-native auto resume')
+        with sqlite3.connect(Path(self.tmp.name) / 'teams.sqlite3') as db:
+            db.execute('DELETE FROM native_attempt_owners WHERE attempt_id=?', (prior,))
+        self.start()
+        self.assertEqual(len(store.list_attempts(run_id)), 1)
+        self.assertEqual(store.list_attempts(run_id)[0]['status'], 'interrupted')
+        self.assertFalse(any(e['kind'] in ('resumed', 'resume_blocked')
+                             for e in store.get_run(run_id)['events']))
+
     def test_native_team_attempt_survives_restart_and_replay(self):
         self.init_dispatch_repo()
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
