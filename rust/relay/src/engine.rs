@@ -8,16 +8,21 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy)]
+pub struct TeamContext<'a> {
+    pub run: &'a str,
+    pub participant: &'a str,
+    pub assignment: &'a str,
+    pub attempt: &'a str,
+    pub cwd: Option<&'a std::path::Path>,
+    pub source_repo: Option<&'a std::path::Path>,
+}
+
+#[derive(Clone, Copy)]
 enum RouteContext<'a> {
     Public,
     Workflow(&'a str, &'a str),
-    Team(
-        &'a str,
-        &'a str,
-        &'a str,
-        &'a str,
-        Option<&'a std::path::Path>,
-    ),
+    Team(TeamContext<'a>),
 }
 
 struct Task {
@@ -264,22 +269,14 @@ impl Engine {
             RouteContext::Workflow(workflow_id, step_id),
         )
     }
-    pub fn submit_team(
-        self: &Arc<Self>,
-        body: Value,
-        run: &str,
-        participant: &str,
-        assignment: &str,
-        attempt: &str,
-        cwd: Option<&std::path::Path>,
-    ) -> (u16, Value) {
+    pub fn submit_team(self: &Arc<Self>, body: Value, team: TeamContext<'_>) -> (u16, Value) {
         self.route_inner(
             "POST",
             "/v1/tasks",
             &BTreeMap::new(),
             body,
             None,
-            RouteContext::Team(run, participant, assignment, attempt, cwd),
+            RouteContext::Team(team),
         )
     }
     pub fn task_by_id(&self, id: &str) -> Option<Value> {
@@ -513,12 +510,12 @@ impl Engine {
                 return (400, json!({"error":"invalid_timeout"}));
             }
             let mut request = body.clone();
-            if let RouteContext::Team(run, participant, assignment, attempt, cwd) = context {
-                request["teamId"] = json!(run);
-                request["participantId"] = json!(participant);
-                request["assignmentId"] = json!(assignment);
-                request["attemptId"] = json!(attempt);
-                if let Some(cwd) = cwd {
+            if let RouteContext::Team(team) = context {
+                request["teamId"] = json!(team.run);
+                request["participantId"] = json!(team.participant);
+                request["assignmentId"] = json!(team.assignment);
+                request["attemptId"] = json!(team.attempt);
+                if let Some(cwd) = team.cwd {
                     let Some(cwd) = cwd.to_str() else {
                         return (400, json!({"error":"invalid_cwd"}));
                     };
@@ -544,9 +541,15 @@ impl Engine {
             }
             let mut s = self.state.lock().unwrap();
             let parent_scope = worker_id.as_ref().and_then(|id| s.tasks.get(id));
-            let workspace = request["cwd"]
-                .as_str()
-                .map(str::to_owned)
+            let team_workspace = match context {
+                RouteContext::Team(team) => team
+                    .source_repo
+                    .and_then(std::path::Path::to_str)
+                    .map(str::to_owned),
+                _ => None,
+            };
+            let workspace = team_workspace
+                .or_else(|| request["cwd"].as_str().map(str::to_owned))
                 .or_else(|| parent_scope.and_then(|t| t.workspace.clone()))
                 .or_else(|| {
                     if worker_id.is_none() {

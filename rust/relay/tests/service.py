@@ -765,6 +765,26 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
         self.assertEqual(len(python_attempts), 1, python_attempts)
         self.assertEqual(python_attempts[0]['id'], attempt_id)
 
+    def test_native_team_dispatch_applies_source_workspace_policy(self):
+        self.init_dispatch_repo()
+        script = ("import delegation_preferences as p; "
+                  "p.set_policy({'timeoutMs': 200}, workspace=" + repr(str(self.source_repo)) + ")")
+        env = dict(self.env, PYTHONPATH=str(ROOT / 'src'))
+        subprocess.run([sys.executable, '-c', script], env=env, check=True)
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        run = store.create_run('Scoped dispatch', 'lead', [{'id': 'codex', 'agentId': 'slow-team-worker'}])
+        run_id = run['id']
+        assignment = store.assign(run_id, 'lead', 'codex', 'take a long time')
+        store.set_phase(run_id, 'lead', 'specification', 'Approved', approved=True)
+        store.set_phase(run_id, 'lead', 'build')
+        status, dispatched = self.request('POST', '/v1/teams/' + run_id + '/dispatch', {
+            'assignmentId': assignment, 'sourceRepo': str(self.source_repo), 'baseCommit': self.source_commit})
+        self.assertEqual(status, 202, dispatched)
+        task = self.request('GET', '/v1/tasks/' + dispatched['attempt']['task_id'])[1]
+        self.assertEqual(task['timeoutMs'], 200)
+        self.assertNotEqual(Path(task['cwd']).resolve(), self.source_repo.resolve())
+        self.assertEqual(self.wait(task)['status'], 'timed_out')
+
     def test_native_team_attempt_survives_restart_and_replay(self):
         self.init_dispatch_repo()
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
