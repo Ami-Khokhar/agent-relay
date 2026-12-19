@@ -165,6 +165,6 @@ pub(crate) fn status() -> Result<Value, String> {
         "recover"
     };
     Ok(
-        json!({"transaction": {"transactionId": id, "phase": phase, "revision": journal["revision"], "next": format!("python3 src/safe_update.py {command} -- {id}")}}),
+        json!({"transaction": {"transactionId": id, "phase": phase, "revision": journal["revision"], "next": format!("python3 src/safe_update.py {command} -- '{id}'")}}),
     )
 }
