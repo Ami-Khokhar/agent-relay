@@ -21,6 +21,7 @@ mod team_auth;
 mod team_board;
 mod team_checkpoint;
 mod team_create;
+mod team_db;
 mod team_dispatch;
 mod team_history;
 mod team_lifecycle;

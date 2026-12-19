@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
@@ -30,11 +30,7 @@ pub fn assign(id: &str, body: &Value, state: &Path) -> (u16, Value) {
         return error(404, "run_not_found", "Team run was not found");
     }
     let result = (|| -> Result<(u16, Value), String> {
-        let mut db = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .map_err(|e| e.to_string())?;
+        let mut db = crate::team_db::open_write(path).map_err(|e| e.to_string())?;
         let tx = db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
