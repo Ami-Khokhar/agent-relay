@@ -391,6 +391,21 @@ pub fn run() -> Result<(), String> {
                                         }
                                     } else if let Some(id) = path
                                         .strip_prefix("/v1/teams/")
+                                        .and_then(|p| p.strip_suffix("/checkpoint"))
+                                        .filter(|id| !id.is_empty() && !id.contains('/'))
+                                    {
+                                        if method == "POST" {
+                                            crate::team_checkpoint::inspect(
+                                                &team_state,
+                                                &team_registry,
+                                                id,
+                                                &body,
+                                            )
+                                        } else {
+                                            (405, json!({"error":"method_not_allowed"}))
+                                        }
+                                    } else if let Some(id) = path
+                                        .strip_prefix("/v1/teams/")
                                         .and_then(|p| p.strip_suffix("/dispatch"))
                                         .filter(|id| !id.is_empty() && !id.contains('/'))
                                     {

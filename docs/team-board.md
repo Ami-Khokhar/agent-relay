@@ -56,6 +56,7 @@ All API calls use `Authorization: Bearer <token>`. Use the Relay owner token for
 
 - `GET /v1/teams` and `POST /v1/teams`: list runs and create a run (owner).
 - `GET /v1/teams/{teamId}`: read the team view; participant views are scoped to their run.
+- `POST /v1/teams/{teamId}/checkpoint`: inspect an assignment’s recorded branch checkpoint with `assignmentId` (Rust owner only). The response includes the commit, changed paths, and paths matching the secret filename guard; it does not resume or dispatch work.
 - `POST /v1/teams/{teamId}/credentials`: create a participant credential, replacing that participant's earlier one (owner).
 - `POST /v1/teams/{teamId}/assignments`, `/phase`, `/dispatch`, `/resume`, `/close`, `/reopen`, `/summary`, `/artifacts`: lead operations.
 - `POST /v1/teams/{teamId}/messages` and `/conclusions`: record peer or lead discussion.
