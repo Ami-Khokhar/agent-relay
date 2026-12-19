@@ -808,6 +808,27 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
         self.assertEqual(len(python_attempts), 1, python_attempts)
         self.assertEqual(python_attempts[0]['id'], attempt_id)
 
+    def test_owner_inspects_checkpoint_without_changing_assignment(self):
+        self.init_dispatch_repo()
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        run = store.create_run('Checkpoint', 'lead', [{'id': 'codex', 'agentId': 'team-worker'}])
+        run_id = run['id']
+        assignment_id = store.assign(run_id, 'lead', 'codex', 'edit')
+        store.set_phase(run_id, 'lead', 'specification', 'Approved', approved=True)
+        store.set_phase(run_id, 'lead', 'build')
+        path = '/v1/teams/' + run_id
+        status, dispatched = self.request('POST', path + '/dispatch', {
+            'assignmentId': assignment_id, 'requestId': 'inspect',
+            'sourceRepo': str(self.source_repo), 'baseCommit': self.source_commit})
+        self.assertIn(status, (200, 202), dispatched)
+        before = store.get_run(run_id)
+        status, result = self.request('POST', path + '/checkpoint', {'assignmentId': assignment_id})
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result['checkpoint']['commit'], self.source_commit)
+        self.assertEqual(result['checkpoint']['unsafe'], [])
+        self.assertEqual(store.get_run(run_id)['assignments'], before['assignments'])
+        self.assertEqual(self.request('POST', path + '/checkpoint', {'assignmentId': 'missing'})[0], 404)
+
     def test_native_team_dispatch_applies_source_workspace_policy(self):
         self.init_dispatch_repo()
         script = ("import delegation_preferences as p; "
