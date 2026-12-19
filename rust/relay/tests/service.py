@@ -1103,6 +1103,77 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             self.assertEqual(outcomes[branch['id']], ('cancelled', 0))
             self.assertEqual(db.execute('SELECT count(*) FROM task_outcomes WHERE taskId=?', (info['child'],)).fetchone()[0], 1)
 
+    def test_alert_batching_routine_held_urgent_immediate(self):
+        def alerts(token=TOKEN):
+            return self.request('GET', '/v1/alerts', token=token)
+
+        def task_ids():
+            return [row['id'] for row in self.request('GET', '/v1/tasks?limit=1000')[1]['tasks']]
+
+        # An invalid urgency is rejected before any task exists.
+        before = task_ids()
+        status, body = self.request('POST', '/v1/tasks',
+                                     {'agentId': 'echo', 'input': 'x', 'urgency': 'whenever'})
+        self.assertEqual(status, 400, body)
+        self.assertEqual(body['error'], 'invalid_urgency')
+        self.assertEqual(task_ids(), before)
+
+        routine = [self.submit('echo', 'routine %d' % index) for index in range(3)]
+        for task in routine:
+            self.assertEqual(task['urgency'], 'routine')
+            self.assertEqual(self.wait(task)['status'], 'completed')
+        urgent = self.submit('echo', 'urgent now', urgency='urgent')
+        self.assertEqual(urgent['urgency'], 'urgent')
+        self.assertEqual(self.wait(urgent)['status'], 'completed')
+        silent_urgent = self.submit('echo', 'urgent but silent',
+                                    notify='silent', urgency='urgent')
+        self.assertEqual(self.wait(silent_urgent)['status'], 'completed')
+        mode_filtered = self.submit('echo', 'urgent but failure-only',
+                                    notify='failure', urgency='urgent')
+        self.assertEqual(self.wait(mode_filtered)['status'], 'completed')
+
+        status, body = alerts()
+        self.assertEqual(status, 200, body)
+        self.assertEqual([row['taskId'] for row in body['urgent']], [urgent['id']])
+        self.assertEqual(body['batches'], [])
+        self.assertEqual(body['pendingRoutine'], 3)
+        self.assertEqual(body['windowSeconds'], 60)
+        # The flat outcome inbox is unchanged: routine and urgent rows are
+        # present individually, suppressed rows are not.
+        _, outcome_body = self.request('GET', '/v1/outcomes')
+        self.assertEqual([row['taskId'] for row in outcome_body['outcomes']],
+                         [t['id'] for t in routine] + [urgent['id']])
+
+        # Age the routine outcomes past the batch window without sleeping:
+        # move their finishedAt two minutes into the past in the journal the
+        # running server reads.
+        import datetime
+        past = (datetime.datetime.now(datetime.timezone.utc)
+                - datetime.timedelta(seconds=120)).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+        with sqlite3.connect(Path(self.tmp.name) / 'executions.sqlite3') as connection:
+            connection.execute(
+                "UPDATE task_outcomes SET finishedAt=? WHERE taskId IN (%s)"
+                % ','.join('?' * len(routine)),
+                [past] + [t['id'] for t in routine])
+            connection.commit()
+        status, body = alerts()
+        self.assertEqual(status, 200, body)
+        self.assertEqual([row['taskId'] for row in body['urgent']], [urgent['id']])
+        self.assertEqual(body['pendingRoutine'], 0)
+        self.assertEqual(len(body['batches']), 1)
+        batch = body['batches'][0]
+        self.assertEqual(batch['kind'], 'summary')
+        self.assertEqual(batch['count'], 3)
+        self.assertEqual([row['taskId'] for row in batch['items']],
+                         [t['id'] for t in routine])
+        self.assertNotIn(urgent['id'], [row['taskId'] for row in batch['items']])
+
+        # Recipient access is rechecked on every read.
+        self.assertEqual(alerts(token=None)[0], 401)
+        self.assertEqual(alerts(token='wrong')[0], 401)
+        self.assertEqual(self.request('POST', '/v1/alerts', {})[0], 405)
+        self.assertEqual(self.request('GET', '/v1/alerts?limit=1')[0], 400)
+
     def test_cross_runtime_delivery(self):
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
         with patch.object(artifact_store, 'state_dir', return_value=Path(self.env['AGENT_ARTIFACTS_DIR'])):

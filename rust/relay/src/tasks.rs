@@ -7,7 +7,7 @@ pub fn tools() -> Vec<Value> {
         (
             "delegate",
             "Submit a task to an agent; optionally wait for completion. Supply a stable requestId for each task so an uncertain network failure can be recovered by retrying with the same requestId without creating a duplicate.",
-            json!({"agentId":{"type":"string"},"input":{"type":"string"},"sessionId":{"type":"string"},"requestId":{"type":"string"},"timeoutMs":{"type":"integer","minimum":1},"cwd":{"type":"string"},"options":{"type":"object","additionalProperties":{"type":"string"}},"readOnly":{"type":"boolean"},"waitMs":{"type":"integer","minimum":1},"notify":{"type":"string","enum":["automatic","silent","completion","failure","attention","all"]}}),
+            json!({"agentId":{"type":"string"},"input":{"type":"string"},"sessionId":{"type":"string"},"requestId":{"type":"string"},"timeoutMs":{"type":"integer","minimum":1},"cwd":{"type":"string"},"options":{"type":"object","additionalProperties":{"type":"string"}},"readOnly":{"type":"boolean"},"waitMs":{"type":"integer","minimum":1},"notify":{"type":"string","enum":["automatic","silent","completion","failure","attention","all"]},"urgency":{"type":"string","enum":["routine","urgent"]}}),
             vec!["agentId", "input"],
         ),
         (
@@ -134,6 +134,9 @@ pub fn call(name: &str, args: &Map<String, Value>, schema: &Value) -> Result<Val
                 )?;
                 if k == "notify" && !crate::preferences::valid_notify_mode(s) {
                     return Err(invalid("invalid notify"));
+                }
+                if k == "urgency" && !crate::preferences::valid_urgency(s) {
+                    return Err(invalid("invalid urgency"));
                 }
             }
             "integer" => {
@@ -342,6 +345,16 @@ mod tests {
                 ("agentId".into(), json!("echo")),
                 ("input".into(), json!("x")),
                 ("notify".into(), json!("sometimes")),
+            ]),
+            &tools()[1]
+        )
+        .is_err());
+        assert!(call(
+            "delegate",
+            &Map::from_iter([
+                ("agentId".into(), json!("echo")),
+                ("input".into(), json!("x")),
+                ("urgency".into(), json!("whenever")),
             ]),
             &tools()[1]
         )
