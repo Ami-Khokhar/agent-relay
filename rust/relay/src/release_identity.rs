@@ -149,6 +149,7 @@ pub fn inspect(tag: &str) -> Result<Value, String> {
 mod tests {
     use super::*;
     const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const TAG_OBJECT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     fn fixture(path: &str, _: bool) -> Result<Vec<u8>, String> {
         let v = if path.contains("releases/tags/") {
             json!({"tag_name":"1.2.3", "draft":false, "prerelease":false, "html_url":"https://github.com/Ami-Khokhar/agent-relay/releases/tag/1.2.3", "id":1, "published_at":"now", "assets":[{"name":"agent-relay-manifest.json", "id":2, "updated_at":"now"}]})
@@ -164,10 +165,11 @@ mod tests {
         assert_eq!(resolve("1.2.3", fixture).unwrap()["commit"], COMMIT);
         let result = resolve("1.2.3", |path, asset| {
             if path.contains("git/ref/") {
-                Ok(json!({"object":{"type":"tag", "sha":COMMIT}})
+                Ok(json!({"object":{"type":"tag", "sha":TAG_OBJECT}})
                     .to_string()
                     .into_bytes())
             } else if path.contains("git/tags/") {
+                assert!(path.ends_with(TAG_OBJECT));
                 Ok(json!({"object":{"type":"commit", "sha":COMMIT}})
                     .to_string()
                     .into_bytes())
@@ -177,6 +179,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(result["assetId"], 2);
+        assert_eq!(result["commit"], COMMIT);
     }
     #[test]
     fn refuses_invalid_inputs_and_metadata() {
@@ -185,11 +188,7 @@ mod tests {
             assert!(resolve("1.2.3", |_, _| Ok(body.as_bytes().to_vec())).is_err());
         }
         assert!(resolve("1.2.3", |path, asset| {
-            if path.contains("git/ref/") {
-                Ok(json!({"object":{"type":"tag", "sha":COMMIT}})
-                    .to_string()
-                    .into_bytes())
-            } else if path.contains("git/tags/") {
+            if path.contains("git/ref/") || path.contains("git/tags/") {
                 Ok(json!({"object":{"type":"tag", "sha":COMMIT}})
                     .to_string()
                     .into_bytes())
@@ -218,7 +217,7 @@ mod tests {
             let thread = std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut request = [0; 4096];
-                stream.read(&mut request).unwrap();
+                assert!(stream.read(&mut request).unwrap() > 0);
                 let _ = stream.write_all(response.as_bytes());
             });
             assert!(fetch(&url, asset).is_err());
