@@ -395,6 +395,7 @@ pub fn run() -> Result<(), String> {
                                         .filter(|id| !id.is_empty() && !id.contains('/'))
                                     {
                                         if method == "POST" {
+                                            let _guard = team_auth.lock().unwrap();
                                             crate::team_dispatch::dispatch(
                                                 &engine,
                                                 &team_state,
@@ -431,6 +432,7 @@ pub fn run() -> Result<(), String> {
                                         );
                                         if method == "POST" && result.0 == 200 {
                                             auth.revoke(id);
+                                            engine.revoke_team(id);
                                         }
                                         result
                                     } else {
