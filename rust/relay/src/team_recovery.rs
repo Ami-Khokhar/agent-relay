@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, OptionalExtension};
 use serde_json::json;
 use std::{
     path::Path,
@@ -10,11 +10,7 @@ pub fn recover(state: &Path) -> Result<(), String> {
     if !path.exists() {
         return Ok(());
     }
-    let mut db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|e| e.to_string())?;
+    let mut db = crate::team_db::open_write(path).map_err(|e| e.to_string())?;
     let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_attempt_owners')", [], |r| r.get(0)).map_err(|e| e.to_string())?;
     if !exists {
         return Ok(());
@@ -38,11 +34,8 @@ pub fn recover(state: &Path) -> Result<(), String> {
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?
     };
-    let ledger = Connection::open_with_flags(
-        state.join("executions.sqlite3"),
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|e| e.to_string())?;
+    let ledger =
+        crate::team_db::open_read(state.join("executions.sqlite3")).map_err(|e| e.to_string())?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?
@@ -91,7 +84,7 @@ mod tests {
     fn recovers_only_native_active_attempts() {
         let dir = std::env::temp_dir().join(format!("team-recovery-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
-        let db = Connection::open(dir.join("teams.sqlite3")).unwrap();
+        let db = rusqlite::Connection::open(dir.join("teams.sqlite3")).unwrap();
         db.execute_batch(include_str!("team_schema.sql")).unwrap();
         db.execute_batch("CREATE TABLE native_attempt_owners(attempt_id TEXT PRIMARY KEY); INSERT INTO runs VALUES('run','objective','lead','build',NULL,1,0,'{}',0,0,NULL);").unwrap();
         for (id, task, status, native) in [
@@ -106,7 +99,7 @@ mod tests {
                     .unwrap();
             }
         }
-        let ledger = Connection::open(dir.join("executions.sqlite3")).unwrap();
+        let ledger = rusqlite::Connection::open(dir.join("executions.sqlite3")).unwrap();
         ledger.execute_batch("CREATE TABLE tasks(id TEXT, teamId TEXT, assignmentId TEXT, status TEXT); INSERT INTO tasks VALUES('task','run','assignment','timed_out');").unwrap();
         recover(&dir).unwrap();
         for (id, expected) in [

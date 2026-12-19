@@ -1,4 +1,3 @@
-use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Map, Value};
 use std::{collections::BTreeMap, path::Path};
 
@@ -115,11 +114,7 @@ pub fn export(id: &str, state: &Path) -> (u16, Value) {
         );
     }
     let result = (|| -> Result<Option<Value>, String> {
-        let db = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .map_err(|e| e.to_string())?;
+        let db = crate::team_db::open_read(path).map_err(|e| e.to_string())?;
         db.execute_batch("BEGIN").map_err(|e| e.to_string())?;
         let Some(run) = crate::teams::snapshot(&db, id, true)? else {
             return Ok(None);

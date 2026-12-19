@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -260,6 +261,11 @@ class TeamMcpTests(unittest.TestCase):
                      "ask_team_user_question", "answer_team_user_question",
                      "add_team_artifact", "export_team_history"):
             self.assertIs(tools[name]["annotations"].get("destructiveHint"), False, name)
+
+    def test_native_team_schemas_match_generated_snapshot(self):
+        result = subprocess.run([sys.executable, "scripts/generate_team_schemas.py", "--check"],
+                                cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_create_team_schema_derives_harness_and_model(self):
         tool = next(item for item in mcp_server.TOOLS if item["name"] == "create_team")
