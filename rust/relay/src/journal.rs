@@ -336,6 +336,41 @@ impl Journal {
         };
         Ok((rows.into_iter().map(|(row, _)| row).collect(), next))
     }
+    pub fn stream_outcomes(
+        &self,
+        delegator: &str,
+        limit: usize,
+        after_seq: Option<i64>,
+    ) -> Result<Vec<(i64, String, Value)>, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let mut stmt = db
+            .prepare(
+                "SELECT id, taskId, delegator, status, finishedAt, seq FROM task_outcomes WHERE delegator=?1 AND acknowledgedAt IS NULL AND (?2 IS NULL OR seq>?2) ORDER BY seq LIMIT ?3",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![delegator, after_seq, limit as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(5)?,
+                    json!({
+                        "eventId": r.get::<_, String>(0)?,
+                        "taskId": r.get::<_, String>(1)?,
+                        "delegator": r.get::<_, String>(2)?,
+                        "status": r.get::<_, String>(3)?,
+                        "finishedAt": r.get::<_, Option<String>>(4)?
+                    }),
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let secret = cursor_secret(&db)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|(seq, row)| (seq, encode_cursor(&secret, delegator, seq), row))
+                    .collect()
+            })
+            .map_err(|e| e.to_string())
+    }
     pub fn decode_outcome_cursor(&self, delegator: &str, cursor: &str) -> Result<i64, String> {
         let db = self.db.lock().map_err(|e| e.to_string())?;
         decode_cursor(&cursor_secret(&db)?, delegator, cursor)
@@ -611,6 +646,33 @@ mod tests {
         assert!(j.acknowledge_outcome("lead-1", "task-outcome:a").unwrap());
         assert!(j.acknowledge_outcome("lead-1", "task-outcome:b").unwrap());
         assert!(j.pending_outcomes("lead-1", 10, None).unwrap().0.is_empty());
+        drop(j);
+        fs::remove_dir_all(p).unwrap();
+    }
+    #[test]
+    fn stream_outcomes_cursors_replay_until_acknowledged() {
+        let p = dir();
+        let j = Journal::open(&p).unwrap();
+        for id in ["a", "b"] {
+            j.record(
+                &json!({"id":id,"status":"completed","finishedAt":"2024-01-01T00:00:01Z"}),
+                "lead-1",
+            )
+            .unwrap();
+        }
+        let rows = j.stream_outcomes("lead-1", 10, None).unwrap();
+        let (seq_a, _cursor_a, row_a) = rows[0].clone();
+        assert_eq!(row_a["eventId"], "task-outcome:a");
+        // Inclusive resume is seq_a - 1 as the exclusive bound: A replays.
+        assert_eq!(
+            j.stream_outcomes("lead-1", 10, Some(seq_a - 1)).unwrap(),
+            rows
+        );
+        // Acknowledging A removes it from the replay without hiding B.
+        assert!(j.acknowledge_outcome("lead-1", "task-outcome:a").unwrap());
+        let rows = j.stream_outcomes("lead-1", 10, Some(seq_a - 1)).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].2["eventId"], "task-outcome:b");
         drop(j);
         fs::remove_dir_all(p).unwrap();
     }
