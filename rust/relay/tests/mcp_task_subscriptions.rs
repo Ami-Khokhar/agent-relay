@@ -12,16 +12,17 @@ use std::time::{Duration, Instant};
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
+#[rustfmt::skip]
 struct State {
     tasks: HashMap<String, Value>,
     deny: HashSet<String>,
     revoke_after_wait: HashSet<String>,
     denied_reads: usize,
-    worker_revoked: bool,
     shutdown: bool,
     next: usize,
 }
 
+#[rustfmt::skip]
 struct Fixture {
     url: String,
     shared: Arc<(Mutex<State>, Condvar)>,
@@ -29,14 +30,15 @@ struct Fixture {
     join: Option<thread::JoinHandle<()>>,
 }
 
+#[rustfmt::skip]
 impl Fixture {
     fn new() -> Self {
         let shared = Arc::new((Mutex::new(State::default()), Condvar::new()));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
         let stop = Arc::new(AtomicBool::new(false));
         let (shared_thread, stop_thread) = (shared.clone(), stop.clone());
+        let addr = listener.local_addr().unwrap();
         let join = thread::spawn(move || {
             while !stop_thread.load(Ordering::SeqCst) {
                 match listener.accept() {
@@ -51,70 +53,50 @@ impl Fixture {
                 }
             }
         });
-        Self {
-            url,
-            shared,
-            stop,
-            join: Some(join),
-        }
-    }
-
-    fn add_task(&self, id: &str, status: &str, parent: Option<&str>) {
-        let mut state = self.shared.0.lock().unwrap();
-        let mut task = json!({
-            "id": id,
-            "status": status,
-            "input": format!("prompt-secret-{id}"),
-            "output": format!("result-secret-{id}")
-        });
-        if let Some(parent) = parent {
-            task["parentTaskId"] = json!(parent);
-        } else {
-            task["rootTaskId"] = json!(id);
-        }
-        state.tasks.insert(id.to_owned(), task);
-        drop(state);
-        self.shared.1.notify_all();
-    }
-
-    fn complete(&self, id: &str, status: &str) {
-        let mut state = self.shared.0.lock().unwrap();
-        if let Some(task) = state.tasks.get_mut(id) {
-            task["status"] = json!(status);
-        }
-        drop(state);
-        self.shared.1.notify_all();
+        Self { url: format!("http://{addr}"), shared, stop, join: Some(join) }
     }
 
     fn update(&self, change: impl FnOnce(&mut State)) {
-        let mut state = self.shared.0.lock().unwrap();
-        change(&mut state);
-        drop(state);
+        {
+            let mut state = self.shared.0.lock().unwrap();
+            change(&mut state);
+        }
         self.shared.1.notify_all();
     }
 
-    fn wait_denied(&self, count: usize, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
+    fn add(&self, id: &str, status: &str, parent: Option<&str>) {
+        let mut task = json!({"id":id,"status":status,"input":format!("prompt-secret-{id}"),"output":format!("result-secret-{id}")});
+        if let Some(parent) = parent {
+            task["parentTaskId"] = json!(parent);
+        }
+        self.update(|state| {
+            state.tasks.insert(id.to_owned(), task);
+        });
+    }
+
+    fn set(&self, id: &str, status: &str) {
+        self.update(|state| state.tasks.get_mut(id).unwrap()["status"] = json!(status));
+    }
+
+    fn wait_denied(&self, count: usize) -> bool {
+        let deadline = Instant::now() + TIMEOUT;
         let mut state = self.shared.0.lock().unwrap();
         while state.denied_reads < count {
             let now = Instant::now();
             if now >= deadline {
                 return false;
             }
-            let (next, _) = self.shared.1.wait_timeout(state, deadline - now).unwrap();
-            state = next;
+            state = self.shared.1.wait_timeout(state, deadline - now).unwrap().0;
         }
         true
     }
 }
 
+#[rustfmt::skip]
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        {
-            let mut state = self.shared.0.lock().unwrap();
-            state.shutdown = true;
-        }
+        self.shared.0.lock().unwrap().shutdown = true;
         self.shared.1.notify_all();
         if let Some(join) = self.join.take() {
             let _ = join.join();
@@ -122,76 +104,52 @@ impl Drop for Fixture {
     }
 }
 
+#[rustfmt::skip]
 fn handle(mut stream: TcpStream, shared: Arc<(Mutex<State>, Condvar)>) {
     let _ = stream.set_read_timeout(Some(TIMEOUT));
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
     let end = loop {
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => return,
-            Ok(n) => {
-                buffer.extend_from_slice(&chunk[..n]);
-                if let Some(index) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break index + 4;
-                }
-            }
+        let n = match stream.read(&mut chunk) {
+            Ok(n) if n > 0 => n,
+            _ => return,
+        };
+        buffer.extend_from_slice(&chunk[..n]);
+        if let Some(index) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+            break index + 4;
         }
     };
-    let head = String::from_utf8_lossy(&buffer[..end]).to_string();
+    let head = String::from_utf8_lossy(&buffer[..end]).into_owned();
     let mut lines = head.split("\r\n");
-    let request_line = lines.next().unwrap_or("");
-    let mut parts = request_line.split(' ');
-    let method = parts.next().unwrap_or("");
-    let target = parts.next().unwrap_or("");
-    let mut content_length = 0;
-    let mut token = String::new();
+    let mut request = lines.next().unwrap_or("").split(' ');
+    let (method, target) = (request.next().unwrap_or(""), request.next().unwrap_or(""));
+    let (mut length, mut token) = (0usize, String::new());
     for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            match name.trim().to_ascii_lowercase().as_str() {
-                "content-length" => content_length = value.trim().parse().unwrap_or(0),
-                "authorization" => {
-                    token = value
-                        .trim()
-                        .strip_prefix("Bearer ")
-                        .unwrap_or("")
-                        .to_string()
-                }
+        if let Some((key, value)) = line.split_once(':') {
+            match key.trim().to_ascii_lowercase().as_str() {
+                "content-length" => length = value.trim().parse().unwrap_or(0),
+                "authorization" => token = value.trim().strip_prefix("Bearer ").unwrap_or("").into(),
                 _ => {}
             }
         }
     }
-    while buffer.len() < end + content_length {
+    while buffer.len() < end + length {
         match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+            Ok(n) if n > 0 => buffer.extend_from_slice(&chunk[..n]),
+            _ => break,
         }
     }
-    let body = &buffer[end..buffer.len().min(end + content_length)];
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    let guard = shared.0.lock().unwrap();
-    let (status, response) = route(guard, &shared.1, method, path, query, &token, body);
+    let body = &buffer[end..buffer.len().min(end + length)];
+    let (status, response) = route(shared.0.lock().unwrap(), &shared.1, method, path, query, &token, body);
     let payload = response.to_string();
-    let reason = match status {
-        200 => "OK",
-        202 => "Accepted",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        _ => "Error",
-    };
-    let _ = write!(
-        stream,
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-        payload.len()
-    );
+    let _ = write!(stream, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len());
     let _ = stream.flush();
 }
 
+#[rustfmt::skip]
 fn access(state: &mut State, token: &str, id: &str) -> Result<Value, (u16, Value)> {
     if token != "owner-token" && token != "worker-token" {
-        return Err((401, json!({"error":"unauthorized"})));
-    }
-    if token == "worker-token" && state.worker_revoked {
         return Err((401, json!({"error":"unauthorized"})));
     }
     let Some(task) = state.tasks.get(id).cloned() else {
@@ -207,31 +165,16 @@ fn access(state: &mut State, token: &str, id: &str) -> Result<Value, (u16, Value
     Ok(task)
 }
 
-fn route(
-    mut state: MutexGuard<'_, State>,
-    cond: &Condvar,
-    method: &str,
-    path: &str,
-    query: &str,
-    token: &str,
-    body: &[u8],
-) -> (u16, Value) {
-    if path == "/v1/tasks" && method == "POST" {
-        if token != "owner-token" && token != "worker-token" {
+#[rustfmt::skip]
+fn route(mut state: MutexGuard<'_, State>, cond: &Condvar, method: &str, path: &str, query: &str, token: &str, body: &[u8]) -> (u16, Value) {
+    if method == "POST" && path == "/v1/tasks" {
+        if !["owner-token", "worker-token"].contains(&token) {
             return (401, json!({"error":"unauthorized"}));
         }
         let request: Value = serde_json::from_slice(body).unwrap_or(json!({}));
         let id = format!("task-{}", state.next);
         state.next += 1;
-        state.tasks.insert(
-            id.clone(),
-            json!({
-                "id": id,
-                "status": "running",
-                "output": "",
-                "input": request["input"].as_str().unwrap_or("")
-            }),
-        );
+        state.tasks.insert(id.clone(), json!({"id":id,"status":"running","output":"","input":request["input"].as_str().unwrap_or("")}));
         return (202, json!({"id":id,"status":"running"}));
     }
     let Some(id) = path.strip_prefix("/v1/tasks/") else {
@@ -240,13 +183,10 @@ fn route(
     if method != "GET" || id.contains('/') {
         return (404, json!({"error":"not_found"}));
     }
-    let wait_ms: Option<u64> = query.split('&').find_map(|part| {
-        part.strip_prefix("waitMs=")
-            .and_then(|value| value.parse().ok())
-    });
-    let include_input = query.split('&').any(|part| part == "includeInput=true");
+    let wait_ms = query.split('&').find_map(|p| p.strip_prefix("waitMs=").and_then(|v| v.parse::<u64>().ok()));
+    let include_input = query.split('&').any(|p| p == "includeInput=true");
     let deadline = wait_ms.map(|ms| Instant::now() + Duration::from_millis(ms.min(20_000)));
-    let (mut task, timed_out) = loop {
+    let mut task = loop {
         if state.shutdown {
             return (503, json!({"error":"shutdown"}));
         }
@@ -257,96 +197,74 @@ fn route(
                 return error;
             }
         };
-        let Some(deadline) = deadline else {
-            break (task, false);
-        };
+        let Some(deadline) = deadline else { break task };
         if !matches!(task["status"].as_str(), Some("queued" | "running")) {
-            break (task, false);
+            break task;
         }
         let now = Instant::now();
         if now >= deadline {
-            break (task, true);
+            break task;
         }
-        let (next, _) = cond.wait_timeout(state, deadline - now).unwrap();
-        state = next;
+        state = cond.wait_timeout(state, deadline - now).unwrap().0;
     };
-    if wait_ms.is_some()
-        && !matches!(task["status"].as_str(), Some("queued" | "running"))
-        && state.revoke_after_wait.remove(id)
-    {
+    if wait_ms.is_some() && !matches!(task["status"].as_str(), Some("queued" | "running")) && state.revoke_after_wait.remove(id) {
         state.deny.insert(id.to_owned());
     }
     if let Some(object) = task.as_object_mut() {
         if !include_input {
             object.remove("input");
         }
-        if timed_out {
-            object.insert("waitExpired".into(), json!(true));
-        }
     }
     (200, task)
 }
 
+#[rustfmt::skip]
 struct Mcp {
     child: Child,
     stdin: Option<ChildStdin>,
     lines: Receiver<String>,
 }
 
+#[rustfmt::skip]
 impl Mcp {
     fn start(envs: &[(&str, &str)]) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_agent-relay"));
-        command
-            .arg("mcp")
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+        command.args(["mcp"]).env_clear().stdin(Stdio::piped()).stdout(Stdio::piped());
+        command.stderr(Stdio::inherit());
         for (key, value) in envs {
             command.env(key, value);
         }
-        let mut child = command.spawn().expect("start agent-relay mcp");
+        let mut child = command.spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let (sender, lines) = mpsc::channel();
         thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                match line {
-                    Ok(line) => {
-                        if sender.send(line).is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if sender.send(line).is_err() {
+                    break;
                 }
             }
         });
-        Self {
-            child,
-            stdin: Some(stdin),
-            lines,
-        }
+        Self { child, stdin: Some(stdin), lines }
     }
 
     fn send(&mut self, value: &Value) {
-        let stdin = self.stdin.as_mut().expect("stdin open");
+        let stdin = self.stdin.as_mut().unwrap();
         writeln!(stdin, "{value}").unwrap();
         stdin.flush().unwrap();
     }
 
-    fn read_raw(&self, timeout: Duration) -> String {
-        self.lines
-            .recv_timeout(timeout)
-            .expect("timed out waiting for MCP output")
+    fn raw(&self) -> String {
+        self.lines.recv_timeout(TIMEOUT).expect("MCP output")
     }
 
-    fn request(&mut self, id: u64, method: &str, params: Option<Value>) -> Value {
+    fn req(&mut self, id: u64, method: &str, params: Option<Value>) -> Value {
         let mut request = json!({"jsonrpc":"2.0","id":id,"method":method});
         if let Some(params) = params {
             request["params"] = params;
         }
         self.send(&request);
-        let reply: Value = serde_json::from_str(&self.read_raw(TIMEOUT)).expect("valid JSON");
+        let reply: Value = serde_json::from_str(&self.raw()).expect("valid JSON line");
         assert_eq!(reply["id"], json!(id), "{reply}");
         reply
     }
@@ -355,27 +273,22 @@ impl Mcp {
         self.stdin.take();
     }
 
-    fn wait_success(&mut self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        loop {
+    fn wait_ok(&mut self) -> bool {
+        for _ in 0..500 {
             if let Some(status) = self.child.try_wait().unwrap() {
                 return status.success();
             }
-            if Instant::now() >= deadline {
-                return false;
-            }
             thread::sleep(Duration::from_millis(10));
         }
+        false
     }
 
-    fn expect_quiet(&self, wait: Duration) {
-        assert!(
-            self.lines.recv_timeout(wait).is_err(),
-            "unexpected MCP output"
-        );
+    fn quiet(&self) {
+        assert!(self.lines.recv_timeout(Duration::from_millis(200)).is_err());
     }
 }
 
+#[rustfmt::skip]
 impl Drop for Mcp {
     fn drop(&mut self) {
         self.stdin.take();
@@ -386,333 +299,210 @@ impl Drop for Mcp {
     }
 }
 
+#[rustfmt::skip]
 fn owner(fixture: &Fixture) -> Mcp {
-    Mcp::start(&[
-        ("AGENT_RELAY_URL", fixture.url.as_str()),
-        ("AGENT_RELAY_TOKEN", "owner-token"),
-    ])
+    Mcp::start(&[("AGENT_RELAY_URL", fixture.url.as_str()), ("AGENT_RELAY_TOKEN", "owner-token")])
 }
 
+#[rustfmt::skip]
 fn worker(fixture: &Fixture) -> Mcp {
-    Mcp::start(&[
-        ("AGENT_RELAY_URL", fixture.url.as_str()),
-        ("AGENT_RELAY_WORKER_TOKEN", "worker-token"),
-        ("AGENT_RELAY_PARENT_TASK_ID", "parent-worker"),
-    ])
+    Mcp::start(&[("AGENT_RELAY_URL", fixture.url.as_str()), ("AGENT_RELAY_WORKER_TOKEN", "worker-token"), ("AGENT_RELAY_PARENT_TASK_ID", "parent-worker")])
+}
+
+#[rustfmt::skip]
+fn uri(task: &str) -> String {
+    format!("relay://tasks/{task}")
+}
+
+#[rustfmt::skip]
+fn sub(mcp: &mut Mcp, id: u64, task: &str) -> Value {
+    mcp.req(id, "resources/subscribe", Some(json!({"uri":uri(task)})))
+}
+
+#[rustfmt::skip]
+fn update(mcp: &Mcp) -> Value {
+    let value: Value = serde_json::from_str(&mcp.raw()).expect("valid JSON line");
+    assert_eq!(value["method"], "notifications/resources/updated");
+    value
+}
+
+#[rustfmt::skip]
+fn task_body(value: &Value) -> Value {
+    serde_json::from_str(value["result"]["contents"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+#[rustfmt::skip]
+fn sub_ok(m: &mut Mcp, id: u64, task: &str) {
+    assert_eq!(sub(m, id, task)["result"], json!({}));
+}
+
+#[rustfmt::skip]
+fn ping(m: &mut Mcp, id: u64) {
+    assert_eq!(m.req(id, "ping", None)["result"], json!({}));
+}
+
+#[rustfmt::skip]
+fn read_task(m: &mut Mcp, id: u64, task: &str) -> Value {
+    raw_uri(m, id, "resources/read", &uri(task))
+}
+
+#[rustfmt::skip]
+fn raw_uri(m: &mut Mcp, id: u64, method: &str, value: &str) -> Value {
+    m.req(id, method, Some(json!({"uri":value})))
+}
+
+#[rustfmt::skip]
+fn call(m: &mut Mcp, id: u64, name: &str, args: Value) -> Value {
+    m.req(id, "tools/call", Some(json!({"name":name,"arguments":args})))
+}
+
+#[rustfmt::skip]
+fn fail(v: &Value, code: i64) {
+    assert_eq!(v["error"]["code"], code, "{v}");
 }
 
 #[test]
+#[rustfmt::skip]
 fn subscribes_to_delegated_task_and_notifies_on_completion() {
     let fixture = Fixture::new();
     let mut mcp = owner(&fixture);
-    let init = mcp.request(1, "initialize", Some(json!({})));
-    assert_eq!(
-        init["result"]["capabilities"]["resources"]["subscribe"],
-        json!(true)
-    );
-    let templates = mcp.request(2, "resources/templates/list", None);
-    assert_eq!(
-        templates["result"]["resourceTemplates"][0]["uriTemplate"],
-        "relay://tasks/{taskId}"
-    );
-    assert_eq!(
-        mcp.request(3, "resources/list", None)["result"]["resources"],
-        json!([])
-    );
-    let delegated = mcp.request(
-        4,
-        "tools/call",
-        Some(json!({"name":"delegate","arguments":{"agentId":"echo","input":"subscribed prompt"}})),
-    );
-    let task = &delegated["result"]["structuredContent"];
-    let id = task["id"].as_str().unwrap().to_string();
-    let uri = format!("relay://tasks/{id}");
-    let link = delegated["result"]["content"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["type"] == "resource_link")
-        .expect("delegate result has a resource link");
-    assert_eq!(link["uri"].as_str(), Some(uri.as_str()));
+    let init = mcp.req(1, "initialize", Some(json!({})));
+    assert_eq!(init["result"]["capabilities"]["resources"]["subscribe"], true);
+    assert_eq!(mcp.req(2, "resources/templates/list", None)["result"]["resourceTemplates"][0]["uriTemplate"], "relay://tasks/{taskId}");
+    assert_eq!(mcp.req(3, "resources/list", None)["result"]["resources"], json!([]));
+    let delegated = call(&mut mcp, 4, "delegate", json!({"agentId":"echo","input":"subscribed prompt"}));
+    let id = delegated["result"]["structuredContent"]["id"].as_str().unwrap().to_string();
+    let item_uri = uri(&id);
+    let link = delegated["result"]["content"].as_array().unwrap().iter().find(|item| item["type"] == "resource_link").expect("resource link");
+    assert_eq!(link["uri"], item_uri.as_str());
     assert_eq!(link["mimeType"], "application/json");
-    assert_eq!(
-        mcp.request(5, "resources/subscribe", Some(json!({"uri":uri})))["result"],
-        json!({})
-    );
-    assert_eq!(
-        mcp.request(6, "resources/subscribe", Some(json!({"uri":uri})))["result"],
-        json!({})
-    );
-    let busy = mcp.request(
-        7,
-        "tools/call",
-        Some(json!({"name":"get_task","arguments":{"taskId":id}})),
-    );
-    assert_eq!(busy["result"]["structuredContent"]["status"], "running");
-    fixture.complete(&id, "completed");
-    let raw = mcp.read_raw(TIMEOUT);
-    let update: Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(
-        update,
-        json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":uri}})
-    );
-    assert!(!raw.contains("owner-token"));
-    assert!(!raw.contains("prompt-secret"));
-    assert!(!raw.contains("result-secret"));
-    let read = mcp.request(8, "resources/read", Some(json!({"uri":uri})));
+    sub_ok(&mut mcp, 5, &id);
+    sub_ok(&mut mcp, 6, &id);
+    assert_eq!(call(&mut mcp, 7, "get_task", json!({"taskId":id}))["result"]["structuredContent"]["status"], "running");
+    fixture.set(&id, "completed");
+    let raw = mcp.raw();
+    let notice: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(notice, json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":item_uri}}));
+    for secret in ["owner-token", "prompt-secret", "result-secret"] {
+        assert!(!raw.contains(secret), "notification leaked {secret}");
+    }
+    let read = raw_uri(&mut mcp, 8, "resources/read", &item_uri);
     let contents = read["result"]["contents"].as_array().unwrap();
     assert_eq!(contents.len(), 1);
-    assert_eq!(contents[0]["uri"].as_str(), Some(uri.as_str()));
+    assert_eq!(contents[0]["uri"], item_uri.as_str());
     assert_eq!(contents[0]["mimeType"], "application/json");
-    let read_task: Value = serde_json::from_str(contents[0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(read_task["id"], id.as_str());
-    assert_eq!(read_task["status"], "completed");
-    assert!(read_task.get("input").is_none());
-    assert_eq!(mcp.request(9, "ping", None)["result"], json!({}));
-    assert_eq!(
-        mcp.request(10, "resources/unsubscribe", Some(json!({"uri":uri})))["result"],
-        json!({})
-    );
-    assert_eq!(
-        mcp.request(11, "resources/subscribe", Some(json!({"uri":uri})))["result"],
-        json!({})
-    );
-    let late: Value = serde_json::from_str(&mcp.read_raw(TIMEOUT)).unwrap();
-    assert_eq!(late["method"], "notifications/resources/updated");
-    assert_eq!(late["params"]["uri"].as_str(), Some(uri.as_str()));
-    assert_eq!(mcp.request(12, "ping", None)["result"], json!({}));
-    for (index, uri) in [
-        "relay://tasks/",
-        "relay://tasks/..",
-        "relay://tasks/a/b",
-        "relay://tasks/a?waitMs=1",
-        "relay://tasks/%2e%2e",
-        "relay://other/task",
-        "",
-    ]
-    .iter()
-    .enumerate()
-    {
-        let offset = index as u64;
-        let reply = mcp.request(20 + offset, "resources/subscribe", Some(json!({"uri":uri})));
-        assert_eq!(reply["error"]["code"], -32602, "{uri}: {reply}");
-        let reply = mcp.request(40 + offset, "resources/read", Some(json!({"uri":uri})));
-        assert_eq!(reply["error"]["code"], -32602, "{uri}: {reply}");
+    let task = task_body(&read);
+    assert_eq!(task["id"], id.as_str());
+    assert_eq!(task["status"], "completed");
+    assert!(task.get("input").is_none());
+    let fetched = call(&mut mcp, 28, "get_task", json!({"taskId":id}));
+    assert_eq!(contents[0]["text"].as_str().unwrap(), fetched["result"]["structuredContent"].to_string());
+    ping(&mut mcp, 9);
+    assert_eq!(raw_uri(&mut mcp, 10, "resources/unsubscribe", &item_uri)["result"], json!({}));
+    sub_ok(&mut mcp, 11, &id);
+    assert_eq!(update(&mcp)["params"]["uri"], item_uri.as_str());
+    ping(&mut mcp, 12);
+    let bad = "relay://tasks/ relay://tasks/.. relay://tasks/a/b relay://tasks/a?waitMs=1 \
+               relay://tasks/%2e%2e relay://other/task";
+    for (index, value) in bad.split_whitespace().chain([""]).enumerate() {
+        let index = index as u64;
+        fail(&raw_uri(&mut mcp, 20 + index, "resources/subscribe", value), -32602);
+        fail(&raw_uri(&mut mcp, 40 + index, "resources/read", value), -32602);
     }
-    let missing_sub = mcp.request(
-        60,
-        "resources/subscribe",
-        Some(json!({"uri":"relay://tasks/missing"})),
-    );
-    let missing_read = mcp.request(
-        61,
-        "resources/read",
-        Some(json!({"uri":"relay://tasks/missing"})),
-    );
-    assert_eq!(missing_sub["error"]["code"], -32602);
-    assert_eq!(missing_sub["error"], missing_read["error"]);
-    assert_eq!(missing_sub["error"]["message"], "Task unavailable");
+    let denied = sub(&mut mcp, 60, "missing");
+    let denied_read = raw_uri(&mut mcp, 61, "resources/read", &uri("missing"));
+    assert_eq!(denied["error"], denied_read["error"]);
+    assert_eq!(denied["error"], json!({"code":-32602,"message":"Task unavailable"}));
     mcp.close_stdin();
-    assert!(mcp.wait_success(Duration::from_secs(3)));
+    assert!(mcp.wait_ok());
 }
 
 #[test]
-fn terminal_states_late_registration_and_worker_scope() {
+#[rustfmt::skip]
+fn terminal_states_worker_scope_and_revocation() {
     let fixture = Fixture::new();
-    for (id, status) in [
-        ("failed-task", "failed"),
-        ("cancelled-task", "cancelled"),
-        ("timed-out-task", "timed_out"),
-    ] {
-        fixture.add_task(id, status, None);
+    let states = [("failed-task", "failed"), ("cancelled-task", "cancelled"), ("timed-out-task", "timed_out")];
+    for (id, status) in states {
+        fixture.add(id, status, None);
     }
     let mut owner = owner(&fixture);
-    owner.request(1, "initialize", Some(json!({})));
+    owner.req(1, "initialize", Some(json!({})));
     let mut id = 2;
-    for (task, status) in [
-        ("failed-task", "failed"),
-        ("cancelled-task", "cancelled"),
-        ("timed-out-task", "timed_out"),
-    ] {
-        let uri = format!("relay://tasks/{task}");
-        assert_eq!(
-            owner.request(id, "resources/subscribe", Some(json!({"uri":uri})))["result"],
-            json!({})
-        );
+    for (task, status) in states {
+        sub_ok(&mut owner, id, task);
         id += 1;
-        let update: Value = serde_json::from_str(&owner.read_raw(TIMEOUT)).unwrap();
-        assert_eq!(update["method"], "notifications/resources/updated");
-        assert_eq!(update["params"]["uri"].as_str(), Some(uri.as_str()));
-        let read = owner.request(id, "resources/read", Some(json!({"uri":uri})));
+        assert_eq!(update(&owner)["params"]["uri"], uri(task).as_str());
+        assert_eq!(task_body(&read_task(&mut owner, id, task))["status"], status);
         id += 1;
-        let body: Value =
-            serde_json::from_str(read["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(body["status"], status);
-        assert_eq!(
-            owner.request(id, "resources/subscribe", Some(json!({"uri":uri})))["result"],
-            json!({})
-        );
-        id += 1;
-        assert_eq!(owner.request(id, "ping", None)["result"], json!({}));
-        id += 1;
+        sub_ok(&mut owner, id, task);
+        ping(&mut owner, id + 1);
+        id += 2;
     }
     owner.close_stdin();
-    assert!(owner.wait_success(Duration::from_secs(3)));
-
-    fixture.add_task("parent-1", "running", None);
-    fixture.add_task("child-1", "running", Some("parent-worker"));
-    fixture.add_task("child-2", "running", Some("parent-worker"));
-    fixture.add_task("child-3", "running", Some("parent-worker"));
+    assert!(owner.wait_ok());
+    fixture.add("parent-1", "running", None);
+    for id in ["child-1", "child-2", "child-3"] {
+        fixture.add(id, "running", Some("parent-worker"));
+    }
     let mut worker = worker(&fixture);
-    worker.request(1, "initialize", Some(json!({})));
-    assert_eq!(
-        worker.request(
-            2,
-            "resources/subscribe",
-            Some(json!({"uri":"relay://tasks/child-1"}))
-        )["result"],
-        json!({})
-    );
-    let denied = worker.request(
-        3,
-        "resources/subscribe",
-        Some(json!({"uri":"relay://tasks/parent-1"})),
-    );
-    assert_eq!(denied["error"]["code"], -32602);
-    assert_eq!(denied["error"]["message"], "Task unavailable");
-    let denied_read = worker.request(
-        4,
-        "resources/read",
-        Some(json!({"uri":"relay://tasks/parent-1"})),
-    );
-    assert_eq!(denied_read["error"], denied["error"]);
-    let missing = worker.request(
-        5,
-        "resources/subscribe",
-        Some(json!({"uri":"relay://tasks/missing"})),
-    );
-    assert_eq!(missing["error"], denied["error"]);
-    let child_read = worker.request(
-        6,
-        "resources/read",
-        Some(json!({"uri":"relay://tasks/child-1"})),
-    );
-    let body: Value = serde_json::from_str(
-        child_read["result"]["contents"][0]["text"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(body["id"], "child-1");
-    fixture.complete("child-1", "completed");
-    let update: Value = serde_json::from_str(&worker.read_raw(TIMEOUT)).unwrap();
-    assert_eq!(update["params"]["uri"], "relay://tasks/child-1");
-    assert_eq!(
-        worker.request(
-            7,
-            "resources/subscribe",
-            Some(json!({"uri":"relay://tasks/child-2"}))
-        )["result"],
-        json!({})
-    );
+    worker.req(1, "initialize", Some(json!({})));
+    sub_ok(&mut worker, 2, "child-1");
+    let denied = sub(&mut worker, 3, "parent-1");
+    assert_eq!(denied["error"], json!({"code":-32602,"message":"Task unavailable"}));
+    assert_eq!(raw_uri(&mut worker, 4, "resources/read", &uri("parent-1"))["error"], denied["error"]);
+    assert_eq!(sub(&mut worker, 5, "missing")["error"], denied["error"]);
+    assert_eq!(task_body(&read_task(&mut worker, 6, "child-1"))["id"], "child-1");
+    fixture.set("child-1", "completed");
+    assert_eq!(update(&worker)["params"]["uri"], uri("child-1").as_str());
+    sub_ok(&mut worker, 7, "child-2");
     fixture.update(|state| {
         state.deny.insert("child-2".into());
         state.tasks.get_mut("child-2").unwrap()["status"] = json!("completed");
     });
-    assert!(
-        fixture.wait_denied(1, TIMEOUT),
-        "watch did not stop on a denied wait"
-    );
-    assert_eq!(
-        worker.request(
-            8,
-            "resources/subscribe",
-            Some(json!({"uri":"relay://tasks/child-3"}))
-        )["result"],
-        json!({})
-    );
+    assert!(fixture.wait_denied(1), "watch did not stop on denied wait");
+    sub_ok(&mut worker, 8, "child-3");
     fixture.update(|state| {
         state.revoke_after_wait.insert("child-3".into());
         state.tasks.get_mut("child-3").unwrap()["status"] = json!("completed");
     });
-    assert!(
-        fixture.wait_denied(2, TIMEOUT),
-        "delivery did not recheck task authorization"
-    );
-    assert_eq!(worker.request(9, "ping", None)["result"], json!({}));
-    worker.expect_quiet(Duration::from_millis(200));
+    assert!(fixture.wait_denied(2), "delivery did not recheck authorization");
+    ping(&mut worker, 9);
+    worker.quiet();
     worker.close_stdin();
-    assert!(worker.wait_success(Duration::from_secs(3)));
+    assert!(worker.wait_ok());
 }
 
 #[test]
-fn bounds_watches_serializes_updates_and_shuts_down_promptly() {
+#[rustfmt::skip]
+fn bounds_watches_serializes_framing_and_stops_promptly() {
     let fixture = Fixture::new();
     for index in 0..17 {
-        fixture.add_task(&format!("task-{index}"), "running", None);
+        fixture.add(&format!("task-{index}"), "running", None);
     }
     let mut mcp = owner(&fixture);
-    mcp.request(1, "initialize", Some(json!({})));
+    mcp.req(1, "initialize", Some(json!({})));
     for index in 0..16u64 {
-        let uri = format!("relay://tasks/task-{index}");
-        let reply = mcp.request(2 + index, "resources/subscribe", Some(json!({"uri":uri})));
-        assert_eq!(reply["result"], json!({}), "task-{index}: {reply}");
+        sub_ok(&mut mcp, 2 + index, &format!("task-{index}"));
     }
-    assert_eq!(
-        mcp.request(
-            18,
-            "resources/subscribe",
-            Some(json!({"uri":"relay://tasks/task-0"}))
-        )["result"],
-        json!({})
-    );
-    let over = mcp.request(
-        19,
-        "resources/subscribe",
-        Some(json!({"uri":"relay://tasks/task-16"})),
-    );
-    assert_eq!(over["error"]["code"], -32603);
-    assert_eq!(
-        mcp.request(
-            20,
-            "resources/unsubscribe",
-            Some(json!({"uri":"relay://tasks/task-3"}))
-        )["result"],
-        json!({})
-    );
+    sub_ok(&mut mcp, 18, "task-0");
+    assert_eq!(sub(&mut mcp, 19, "task-16")["error"]["code"], -32603);
+    assert_eq!(raw_uri(&mut mcp, 20, "resources/unsubscribe", &uri("task-3"))["result"], json!({}));
     fixture.update(|state| {
         for id in ["task-0", "task-1", "task-2", "task-3", "task-4"] {
-            if let Some(task) = state.tasks.get_mut(id) {
-                task["status"] = json!("completed");
-            }
+            state.tasks.get_mut(id).unwrap()["status"] = json!("completed");
         }
         state.deny.insert("task-1".into());
         state.revoke_after_wait.insert("task-4".into());
     });
     let mut updates = Vec::new();
     while updates.len() < 2 {
-        let raw = mcp.read_raw(TIMEOUT);
-        let value: Value = serde_json::from_str(&raw).expect("valid JSON framing");
-        assert_eq!(value["method"], "notifications/resources/updated");
-        updates.push(value["params"]["uri"].as_str().unwrap().to_string());
+        updates.push(update(&mcp)["params"]["uri"].as_str().unwrap().to_string());
     }
     updates.sort();
-    assert_eq!(
-        updates,
-        vec![
-            "relay://tasks/task-0".to_string(),
-            "relay://tasks/task-2".to_string()
-        ]
-    );
-    assert!(
-        fixture.wait_denied(2, TIMEOUT),
-        "revoked watches did not stop"
-    );
-    assert_eq!(mcp.request(21, "ping", None)["result"], json!({}));
-    mcp.expect_quiet(Duration::from_millis(200));
+    assert_eq!(updates, vec![uri("task-0"), uri("task-2")]);
+    assert!(fixture.wait_denied(2), "revoked watches did not stop");
+    ping(&mut mcp, 21);
+    mcp.quiet();
     mcp.close_stdin();
-    assert!(
-        mcp.wait_success(Duration::from_secs(3)),
-        "MCP did not stop while watches were active"
-    );
+    assert!(mcp.wait_ok(), "MCP did not stop while watches were active");
 }
