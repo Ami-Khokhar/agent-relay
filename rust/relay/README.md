@@ -56,6 +56,7 @@ cargo run --locked -- inspect tasks --limit 50 --json
 cargo run --locked -- inspect usage --json
 cargo run --locked -- preferences show
 cargo run --locked -- preferences history
+cargo run --locked -- release check --installed 1.0.0
 cargo run --locked -- mcp
 ```
 
@@ -81,13 +82,13 @@ Workflow placeholders resolve only to ancestor step output or foreach values. A 
 
 Workflow specs are limited to 64 steps and foreach lists to 32 items; retries are capped at five and repeat iterations at ten. Step `cwd`, `options`, and `readOnly` are rejected. Workflow execution is local to the Rust relay.
 
-Prototype and implementation dispatch requires `sourceRepo` and a full `baseCommit`, unless provenance is already recorded for that assignment revision. The source must be a repository root within the agent’s `allowedRoots` or its configured `cwd`; the native relay creates a worktree at that commit and runs the worker there. HTTP agents cannot use this local worktree for editing dispatch. Native team dispatch does not automatically resume or wake work. Attempts are stored in SQLite. On restart, the native relay reconciles its own in-flight attempts without replaying tasks; it marks an attempt interrupted if its result cannot be confirmed. Existing Python-owned attempts are untouched. Inspect interrupted attempts before taking further action.
+Prototype and implementation dispatch requires `sourceRepo` and a full `baseCommit`, unless provenance is already recorded for that assignment revision. The source must be a repository root within the agent’s `allowedRoots` or its configured `cwd`; the native relay creates a worktree at that commit and runs the worker there. HTTP agents cannot use this local worktree for editing dispatch. With the run limit `auto_resume: true`, the native relay attempts to resume interrupted native-owned edits once at startup; permanent refusals receive one `resume_blocked` event, while transient failures can be retried on a later restart. Native team dispatch does not automatically wake work. Attempts are stored in SQLite. On restart, the native relay reconciles its own in-flight attempts without replaying tasks; it marks an attempt interrupted if its result cannot be confirmed. Existing Python-owned attempts are untouched. Automatic recovery never resumes Python-owned attempts.
 
 ## Scope and limitations
 
 This is an opt-in CLI with a subset of relay operations, not a drop-in replacement for every Python client feature. Live requests require the relay to be running and credentials to be configured. Local inspection depends on the compatible local SQLite execution ledger and its schema. Offline inspection currently supports tasks and usage; it does not provide a local snapshot of inbox, sessions, or conversation history. The parity script covers selected behavior rather than exhaustive API equivalence.
 
-## Offline release discovery
+## Release discovery
 
 `agent-relay release discover --installed VERSION [--include-prereleases]` reads a JSON array of release metadata from standard input and prints the newest eligible offer as JSON, or `null` if none is newer. For example:
 
@@ -95,7 +96,7 @@ This is an opt-in CLI with a subset of relay operations, not a drop-in replaceme
 cargo run --locked -- release discover --installed 1.0.0 < releases.json
 ```
 
-This opt-in command does not fetch releases, install updates, or change the release cache. It observes the same worker-context restrictions as other owner commands.
+`agent-relay release check --installed VERSION [--include-prereleases]` fetches metadata from the fixed GitHub API endpoint over TLS without credentials. It refuses redirects, limits requests to five seconds and responses to 512 KiB, and prints a JSON offer or `null`. It does not install updates or touch the notice cache. The offline discover command does not fetch releases, install updates, or change the release cache. It observes the same worker-context restrictions as other owner commands.
 
 `agent-relay release validate-manifest --tag TAG --commit SHA` reads up to 512 KiB of raw manifest JSON from standard input and checks the stable tag, commit, repository, schema and file inventory. It prints a JSON object with `sha256` of the exact input bytes and `fileCount`. It rejects duplicate JSON keys, duplicate or unsafe paths, and path aliases. The supplied tag and commit are expectations, not independently verified release identity; this command does not establish authenticity, fetch files, or install anything. It is restricted to the relay owner.
 
