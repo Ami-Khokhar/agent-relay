@@ -117,6 +117,15 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
         probe_worker = Path(self.tmp.name) / 'probe-worker.py'
         probe_worker.write_text('''import json, os, sys, time
 req = json.load(sys.stdin)
+if req.get("operation") == "steerSession":
+    entry = {k: req.get(k) for k in ("operation", "eventId", "harnessRef", "sessionId", "agentId", "urgency")}
+    with open(os.environ["STEER_LOG_FILE"], "a") as f:
+        f.write(json.dumps(entry) + "\\n")
+    if req["harnessRef"].startswith("steer-bad"):
+        print("garbage"); sys.exit()
+    status = "refused" if req["harnessRef"].startswith("steer-refuse") else "accepted"
+    print(json.dumps({"protocolVersion": "relay.adapter/v1", "operation": "steerSession", "status": status, "harnessRef": req["harnessRef"], "workspace": req["workspace"], "eventId": req["eventId"]}))
+    sys.exit()
 if req.get("operation") == "resumeSession":
     entry = {k: req.get(k) for k in ("operation", "triggerId", "taskId", "harnessRef", "sessionId", "agentId")}
     with open(os.environ["RESUME_LOG_FILE"], "a") as f:
@@ -146,6 +155,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "operation": "probeSess
         self.probe_control = Path(self.tmp.name) / 'probe-control.json'
         self.probe_control.write_text('{}')
         self.resume_log = Path(self.tmp.name) / 'resume-log.jsonl'
+        self.steer_log = Path(self.tmp.name) / 'steer-log.jsonl'
         self.worker_result = Path(self.tmp.name) / 'worker-result.json'
         cancel_branch = Path(self.tmp.name) / 'cancel-branch.py'
         cancel_branch.write_text('''import json, os, sys, time, urllib.request
@@ -241,10 +251,11 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             {'id': 'slow-team-worker', 'type': 'stdio', 'command': sys.executable,
              'args': [str(slow_team_worker)], 'allowedRoots': [str(source_repo)],
              'env': {'TEAM_TOKEN_FILE': str(self.team_token_file)}},
-            {'id': 'probe-stdio', 'type': 'stdio', 'command': sys.executable, 'args': [str(probe_worker)], 'sessionResume': {'enabled': True}, 'env': {'PROBE_CONTROL_FILE': str(self.probe_control), 'RESUME_LOG_FILE': str(self.resume_log)}},
-            {'id': 'probe-steer', 'type': 'stdio', 'command': sys.executable, 'args': [str(probe_worker)], 'sessionResume': {'enabled': True, 'canSteer': True}, 'env': {'PROBE_CONTROL_FILE': str(self.probe_control)}},
+            {'id': 'probe-stdio', 'type': 'stdio', 'command': sys.executable, 'args': [str(probe_worker)], 'sessionResume': {'enabled': True}, 'env': {'PROBE_CONTROL_FILE': str(self.probe_control), 'RESUME_LOG_FILE': str(self.resume_log), 'STEER_LOG_FILE': str(self.steer_log)}},
+            {'id': 'probe-steer', 'type': 'stdio', 'command': sys.executable, 'args': [str(probe_worker)], 'sessionResume': {'enabled': True, 'canSteer': True}, 'env': {'PROBE_CONTROL_FILE': str(self.probe_control), 'STEER_LOG_FILE': str(self.steer_log)}},
             {'id': 'probe-noopt', 'type': 'stdio', 'command': sys.executable, 'args': [str(probe_worker)], 'env': {'PROBE_CONTROL_FILE': str(self.probe_control)}},
             {'id': 'probe-http', 'type': 'http', 'url': 'http://127.0.0.1:%d/' % server.server_port, 'sessionResume': {'enabled': True}},
+            {'id': 'probe-http-steer', 'type': 'http', 'url': 'http://127.0.0.1:%d/' % server.server_port, 'sessionResume': {'enabled': True, 'canSteer': True}},
             {'id': 'cancel-branch', 'type': 'stdio', 'command': sys.executable,
              'args': [str(cancel_branch)], 'delegateTo': ['echo', 'cancel-child', 'cancel-remote'],
              'env': {'BRANCH_FILE': str(self.branch_file)}},
@@ -841,6 +852,136 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertIn(task_w['id'], pending_ids())
         time.sleep(.3)
         self.assertEqual(len(logged(task_w['id'])), 1)
+
+    def test_steering_opt_in_happy_and_fallbacks(self):
+        workspace = str(Path(self.tmp.name).resolve())
+        def named(name):
+            status, session = self.request('POST', '/v1/sessions', {'name': name})
+            self.assertEqual(status, 201, session)
+            return session['sessionId']
+        def bind(sid, ref, agent='probe-steer'):
+            status, body = self.request('POST', '/v1/sessions/%s/harness-bindings' % sid, {'agentId': agent, 'harnessRef': ref, 'workspace': workspace})
+            self.assertEqual(status, 201, body)
+            return body
+        def optin(sid, enabled=True, agent='probe-steer', token=TOKEN):
+            return self.request('POST', '/v1/sessions/%s/steering-opt-in' % sid, {'agentId': agent, 'enabled': enabled}, token=token)
+        def grant(sid, agent='probe-steer'):
+            status, body = optin(sid, agent=agent)
+            self.assertEqual((status, body.get('enabled')), (200, True), body)
+        def steer(sid, event, agent='probe-steer', token=TOKEN, **kw):
+            body = {'agentId': agent, 'eventId': event, 'message': kw.pop('message', 'urgent question?')}
+            body.update(kw)
+            return self.request('POST', '/v1/sessions/%s/steer' % sid, body, token=token)
+        def logged(event):
+            if not self.steer_log.exists():
+                return []
+            return [e for e in (json.loads(line) for line in self.steer_log.read_text().splitlines()) if e.get('eventId') == event]
+        def busy(ref):
+            ctl = json.loads(self.probe_control.read_text())
+            ctl[ref] = 'busy'
+            self.probe_control.write_text(json.dumps(ctl))
+        def ready(name, ref, agent='probe-steer'):
+            sid = named(name)
+            bind(sid, ref, agent)
+            grant(sid, agent)
+            busy(ref)
+            return sid
+        sid0 = ready('steer auth', 'steer-auth-ref')
+        self.assertEqual(steer(sid0, 'steer-auth-1', token='wrong')[0], 403)
+        self.assertEqual(steer(sid0, 'steer-auth-1', token=None)[0], 401)
+        self.assertEqual(optin(sid0, token='wrong')[0], 403)
+        self.assertEqual(steer(sid0, 'steer-auth-1', message='')[0], 400)
+        self.assertEqual(steer(sid0, 'bad event!')[0], 400)
+        self.assertEqual(steer(sid0, 'steer-auth-1', extra=1)[0], 400)
+        self.assertEqual(logged('steer-auth-1'), [])
+        sid_off = named('steer policy off')
+        bind(sid_off, 'steer-policyoff-ref', 'probe-stdio'); busy('steer-policyoff-ref')
+        self.assertEqual(optin(sid_off, agent='probe-stdio')[1]['error'], 'policy_disabled')
+        status, view = steer(sid_off, 'steer-off-1', agent='probe-stdio', urgency='urgent')
+        self.assertEqual((status, view['state'], view['reason'], view['fallback']), (200, 'pending', 'policy_disabled', 'inbox'))
+        self.assertEqual(logged('steer-off-1'), [])
+        sid_only = named('steer policy only')
+        bind(sid_only, 'steer-policyonly-ref'); busy('steer-policyonly-ref')
+        status, view = steer(sid_only, 'steer-only-1')
+        self.assertEqual((view['state'], view['reason']), ('pending', 'no_consent'))
+        self.assertEqual(logged('steer-only-1'), [])
+        sid_happy = named('steer happy')
+        bind(sid_happy, 'steer-happy-ref'); grant(sid_happy)
+        status, view = steer(sid_happy, 'steer-happy-1')
+        self.assertEqual((view['state'], view['reason']), ('pending', 'probe_idle'))
+        self.assertEqual(logged('steer-happy-1'), [])
+        busy('steer-happy-ref')
+        status, view = steer(sid_happy, 'steer-happy-1')
+        self.assertEqual((status, view['state'], view['duplicate'], view['fallback']), (200, 'accepted', False, None), view)
+        self.assertEqual(len(logged('steer-happy-1')), 1)
+        self.assertEqual(logged('steer-happy-1')[0]['urgency'], 'routine')
+        status, view = steer(sid_happy, 'steer-happy-1')
+        self.assertEqual((view['state'], view['duplicate']), ('accepted', True))
+        self.assertEqual(len(logged('steer-happy-1')), 1)
+        sid_r = ready('steer revoked', 'steer-revoked-ref')
+        self.assertEqual(self.request('POST', '/v1/sessions/%s/harness-bindings/probe-steer/revoke' % sid_r, {})[0], 200)
+        status, view = steer(sid_r, 'steer-revoked-1')
+        self.assertEqual((view['state'], view['reason']), ('pending', 'revoked'))
+        bind(sid_r, 'steer-revoked-ref')
+        status, view = steer(sid_r, 'steer-revoked-1')
+        self.assertEqual((view['state'], view['reason']), ('pending', 'consent_stale'))
+        self.assertEqual(logged('steer-revoked-1'), [])
+        grant(sid_r)
+        self.assertEqual(steer(sid_r, 'steer-revoked-1')[1]['state'], 'accepted')
+        self.assertEqual(len(logged('steer-revoked-1')), 1)
+        sid_c = ready('steer cancelled', 'steer-cancelled-ref')
+        task_c = self.submit('slow', 'cancel me', sessionId=sid_c)
+        self.wait(task_c, ('running',))
+        self.assertEqual(self.request('DELETE', '/v1/tasks/' + task_c['id'])[1]['status'], 'cancelled')
+        self.wait(task_c)
+        event_c = 'task-outcome:' + task_c['id']
+        status, view = steer(sid_c, event_c)
+        self.assertEqual((view['state'], view['reason'], view['fallback']), ('suppressed', 'cancelled', 'inbox'))
+        self.assertEqual(logged(event_c), [])
+        self.assertEqual(steer(sid_c, event_c)[1]['duplicate'], True)
+        _, pending = self.request('GET', '/v1/outcomes/pending?limit=100')
+        self.assertIn(event_c, [row['eventId'] for row in pending['outcomes']])
+        sid_st = ready('steer stale', 'steer-stale-ref')
+        self.env['AGENT_RELAY_MAX_ACTIVE'] = '3'
+        self.stop(); self.start()
+        root = self.submit('cancel-branch', 'branch', sessionId=sid_st)
+        deadline = time.monotonic() + 8
+        while not self.branch_file.exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertTrue(self.branch_file.exists(), 'branch fixture never started')
+        branch = json.loads(self.branch_file.read_text())
+        self.assertEqual(self.wait({'id': branch['quick']})['status'], 'completed')
+        self.request('DELETE', '/v1/tasks/' + root['id'])
+        self.wait(root)
+        event_st = 'task-outcome:' + branch['quick']
+        status, view = steer(sid_st, event_st)
+        self.assertEqual((view['state'], view['reason']), ('suppressed', 'stale'))
+        self.assertEqual(logged(event_st), [])
+        sid_f = ready('steer refused', 'steer-refuse-ref')
+        status, view = steer(sid_f, 'steer-refused-1')
+        self.assertEqual((view['state'], view['reason'], view['fallback']), ('refused', 'adapter_refused', 'inbox'))
+        self.assertEqual(steer(sid_f, 'steer-refused-1')[1]['duplicate'], True)
+        self.assertEqual(len(logged('steer-refused-1')), 1)
+        sid_b = ready('steer bad', 'steer-bad-ref')
+        status, view = steer(sid_b, 'steer-bad-1')
+        self.assertEqual((view['state'], view['reason']), ('unknown', 'submission_unknown'))
+        self.assertEqual(steer(sid_b, 'steer-bad-1')[1]['duplicate'], True)
+        self.assertEqual(len(logged('steer-bad-1')), 1)
+        sid_n = ready('steer harness no steer', 'busyplain-ref')
+        status, view = steer(sid_n, 'steer-nosteer-1')
+        self.assertEqual((view['state'], view['reason']), ('pending', 'harness_no_steer'))
+        self.assertEqual(logged('steer-nosteer-1'), [])
+        sid_h = named('steer http')
+        bind(sid_h, 'steer-http-ref', 'probe-http-steer')
+        self.assertEqual(optin(sid_h, agent='probe-http-steer')[1]['error'], 'unsupported_agent')
+        status, view = steer(sid_h, 'steer-http-1', agent='probe-http-steer')
+        self.assertEqual((view['state'], view['reason']), ('pending', 'unsupported'))
+        self.assertEqual(logged('steer-http-1'), [])
+        self.assertFalse(any(p.get('operation') == 'steerSession' for p, _ in self.received))
+        self.stop(); self.start()
+        status, view = steer(sid_happy, 'steer-happy-1')
+        self.assertEqual((view['state'], view['duplicate']), ('accepted', True))
+        self.assertEqual(len(logged('steer-happy-1')), 1)
 
     def test_http_adapter(self):
         task = self.submit('http', 'http input')

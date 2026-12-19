@@ -135,6 +135,30 @@ pub fn resume_session(
         && v["workspace"].as_str() == Some(ws);
     ok.then_some(v)
 }
+#[allow(clippy::too_many_arguments)]
+pub fn steer_session(
+    agent: &Value,
+    sid: &str,
+    aid: &str,
+    href: &str,
+    ws: &str,
+    event_id: &str,
+    message: &str,
+    urgency: &str,
+) -> Option<Value> {
+    if agent["type"] != "stdio" {
+        return None;
+    }
+    let req = json!({"protocolVersion":"relay.adapter/v1","operation":"steerSession","sessionId":sid,"agentId":aid,"harnessRef":href,"workspace":ws,"eventId":event_id,"message":message,"urgency":urgency,"timeoutMs":crate::session_capability::TIMEOUT_MS});
+    let v: Value = serde_json::from_slice(&stdio_call(agent, sid, &req)?).ok()?;
+    let ok = v["protocolVersion"] == "relay.adapter/v1"
+        && v["operation"] == "steerSession"
+        && matches!(v["status"].as_str(), Some("accepted" | "refused"))
+        && v["harnessRef"].as_str() == Some(href)
+        && v["workspace"].as_str() == Some(ws)
+        && v["eventId"].as_str() == Some(event_id);
+    ok.then_some(v)
+}
 pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool) -> Value {
     let kind = agent["type"].as_str().unwrap_or("command");
     if kind == "http" {

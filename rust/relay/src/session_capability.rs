@@ -36,6 +36,9 @@ pub fn binding(state: &Path, sid: &str, aid: &str) -> Option<Value> {
 pub fn stdio_supported(agent: &Value) -> bool {
     agent["type"] == "stdio" && flags(agent).0
 }
+pub fn steer_supported(agent: &Value) -> bool {
+    agent["type"] == "stdio" && flags(agent).1
+}
 #[rustfmt::skip]
 pub fn probe_outcome(agent: &Value, sid: &str, b: &Value) -> &'static str {
     let (href, ws) = (b["harnessRef"].as_str().unwrap_or(""), b["workspace"].as_str().unwrap_or(""));

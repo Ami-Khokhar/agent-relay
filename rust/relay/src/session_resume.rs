@@ -126,13 +126,13 @@ fn synthetic(trigger: &str, task_id: &str, sid: &str, reason: &str) -> (u16, Val
     (200, entry(trigger, sid, "", task_id, "pending", reason))
 }
 #[rustfmt::skip]
-fn consent_blocker(state: &Path, sid: &str, aid: &str) -> Result<Value, &'static str> {
+fn consent_blocker(state: &Path, sid: &str, aid: &str, prefix: &str) -> Result<Value, &'static str> {
     let binding = crate::session_capability::binding(state, sid, aid).ok_or("unbound")?;
     if binding["revoked"] == true {
         return Err("revoked");
     }
     let consents = load(state);
-    let consent = consents.get(&format!("consent\u{1f}{sid}\u{1f}{aid}")).filter(|c| c["enabled"] == true).ok_or("no_consent")?;
+    let consent = consents.get(&format!("{prefix}\u{1f}{sid}\u{1f}{aid}")).filter(|c| c["enabled"] == true).ok_or("no_consent")?;
     let stale = consent["harnessRef"] != binding["harnessRef"] || consent["workspace"] != binding["workspace"] || consent["bindingRevision"] != binding["revision"];
     if stale { return Err("consent_stale"); }
     Ok(binding)
@@ -193,7 +193,7 @@ pub fn attempt(engine: &crate::engine::Engine, state: &Path, agents: &[Value], t
     if !crate::session_capability::stdio_supported(&agent) {
         return pending(state, base, None, "unsupported");
     }
-    let binding = match consent_blocker(state, &sid, &aid) {
+    let binding = match consent_blocker(state, &sid, &aid, "consent") {
         Ok(b) => b,
         Err("no_consent") if manual => return (409, json!({"error": "resume_not_consented", "triggerId": trigger})),
         Err("no_consent") => return synthetic(&trigger, task_id, &sid, "no_consent"),
@@ -217,7 +217,7 @@ pub fn attempt(engine: &crate::engine::Engine, state: &Path, agents: &[Value], t
     if probe != "ok" {
         return pending(state, claimed, Some("claimed"), probe);
     }
-    let binding = match consent_blocker(state, &sid, &aid) {
+    let binding = match consent_blocker(state, &sid, &aid, "consent") {
         Ok(b) => b,
         Err(reason) => return pending(state, claimed, Some("claimed"), reason),
     };
@@ -242,6 +242,124 @@ pub fn attempt(engine: &crate::engine::Engine, state: &Path, agents: &[Value], t
         (200, accepted)
     } else {
         (200, set_state(state, &dispatching, Some("dispatching"), "unknown", "submission_unknown").or_else(|| current(state, &trigger)).unwrap_or(dispatching))
+    }
+}
+fn steer_base(
+    event: &str,
+    sid: &str,
+    aid: &str,
+    task_id: &str,
+    urgency: &str,
+    state: &str,
+    reason: &str,
+) -> Value {
+    let mut v = entry(&format!("steer:{event}"), sid, aid, task_id, state, reason);
+    v["eventId"] = json!(event);
+    v["kind"] = json!("steer");
+    v["urgency"] = json!(urgency);
+    v
+}
+fn steer_finish(state: &Path, e: Value, new_state: &str, reason: &str) -> (u16, Value) {
+    let mut v = transition(state, e, new_state, reason);
+    v["duplicate"] = json!(false);
+    v["fallback"] = if new_state == "accepted" {
+        Value::Null
+    } else {
+        json!("inbox")
+    };
+    (200, v)
+}
+fn steer_dup(mut v: Value) -> (u16, Value) {
+    v["duplicate"] = json!(true);
+    if v.get("fallback").is_none() {
+        v["fallback"] = if v["state"] == "accepted" {
+            Value::Null
+        } else {
+            json!("inbox")
+        };
+    }
+    (200, v)
+}
+fn steer_suppress(engine: &crate::engine::Engine, event: &str) -> (Option<&'static str>, String) {
+    let Some(task_id) = event.strip_prefix("task-outcome:") else {
+        return (None, String::new());
+    };
+    let task_id = task_id.to_owned();
+    if let Ok(Some(o)) = engine.outcome_for_task(&task_id) {
+        if o["stale"].as_bool().unwrap_or(false) {
+            return (Some("stale"), task_id);
+        }
+        if o["status"] == "cancelled" {
+            return (Some("cancelled"), task_id);
+        }
+    }
+    if cancelled_lineage(engine, &task_id) {
+        return (Some("cancelled_lineage"), task_id);
+    }
+    (None, task_id)
+}
+#[allow(clippy::too_many_arguments)]
+#[rustfmt::skip]
+pub fn steer_attempt(engine: &crate::engine::Engine, state: &Path, agents: &[Value], sid: &str, aid: &str, event: &str, message: &str, urgency: &str) -> (u16, Value) {
+    let Some(agent) = agents.iter().find(|a| a["id"].as_str() == Some(aid)).cloned() else {
+        return err(404, "unknown_agent");
+    };
+    if let Some(ev) = load(state).get(&format!("event\u{1f}steer:{event}")).cloned().filter(|e| e["state"] != "pending") {
+        return steer_dup(ev);
+    }
+    let (suppress, task_id) = steer_suppress(engine, event);
+    let base = steer_base(event, sid, aid, &task_id, urgency, "pending", "pending");
+    if let Some(reason) = suppress {
+        return steer_finish(state, base, "suppressed", reason);
+    }
+    if !crate::session_capability::stdio_supported(&agent) {
+        return steer_finish(state, base, "pending", "unsupported");
+    }
+    if !crate::session_capability::steer_supported(&agent) {
+        return steer_finish(state, base, "pending", "policy_disabled");
+    }
+    let binding = match consent_blocker(state, sid, aid, "steer-consent") {
+        Ok(b) => b,
+        Err(reason) => return steer_finish(state, base, "pending", reason),
+    };
+    let claimed = steer_base(event, sid, aid, &task_id, urgency, "claimed", "claimed");
+    match claim(state, &claimed) {
+        Claim::Claimed => {}
+        Claim::Existing(ev) => return steer_dup(ev),
+        Claim::LeaseHeld(held) => {
+            let mut view = steer_base(event, sid, aid, &task_id, urgency, "pending", "session_lease_held");
+            view["heldBy"] = held["triggerId"].clone();
+            view["duplicate"] = json!(false);
+            view["fallback"] = json!("inbox");
+            return (200, view);
+        }
+        Claim::Failed => return err(500, "internal_error"),
+    }
+    let (href, ws) = (binding["harnessRef"].as_str().unwrap_or(""), binding["workspace"].as_str().unwrap_or(""));
+    let probe = crate::session_capability::probe_fn(&agent, sid, href, ws);
+    let probe_reason = match &probe {
+        None => Some("probe_unknown"),
+        Some(p) if p["harnessRef"].as_str() != Some(href) || p["workspace"].as_str() != Some(ws) => Some("probe_mismatch"),
+        Some(p) if p["status"] != "busy" => Some("probe_idle"),
+        Some(p) if p["canSteer"] != true => Some("harness_no_steer"),
+        Some(_) => None,
+    };
+    if let Some(reason) = probe_reason {
+        return steer_finish(state, claimed, "pending", reason);
+    }
+    let binding = match consent_blocker(state, sid, aid, "steer-consent") {
+        Ok(b) => b,
+        Err(reason) => return steer_finish(state, claimed, "pending", reason),
+    };
+    if let Some(reason) = steer_suppress(engine, event).0 {
+        return steer_finish(state, claimed, "suppressed", reason);
+    }
+    let dispatching = transition(state, claimed, "dispatching", "dispatching");
+    let (href, ws) = (binding["harnessRef"].as_str().unwrap_or(""), binding["workspace"].as_str().unwrap_or(""));
+    match crate::adapter::steer_session(&agent, sid, aid, href, ws, event, message, urgency) {
+        Some(v) if v["status"] == "accepted" => steer_finish(state, dispatching, "accepted", "ok"),
+        Some(_) => steer_finish(state, dispatching, "refused", "adapter_refused"),
+        None => steer_finish(state, dispatching, "unknown", "submission_unknown"),
     }
 }
 #[rustfmt::skip]
@@ -306,6 +424,65 @@ pub fn route(engine: &crate::engine::Engine, method: &str, path: &str, query: &B
             return err(400, "invalid_request");
         }
         return attempt(engine, state, agents, body["taskId"].as_str().unwrap(), Some(body["agentId"].as_str().unwrap()), true, Some(sid));
+    }
+    if rest.len() == 1 && rest[0] == "steering-opt-in" {
+        if method != "POST" {
+            return err(405, "method_not_allowed");
+        }
+        let valid = body.as_object().is_some_and(|o| o.len() == 2)
+            && body["agentId"].as_str().is_some_and(crate::sessions::valid_id) && body["enabled"].is_boolean();
+        if !valid || !query.is_empty() {
+            return err(400, "invalid_request");
+        }
+        let (aid, enabled) = (body["agentId"].as_str().unwrap(), body["enabled"].as_bool().unwrap());
+        let Some(a) = agents.iter().find(|a| a["id"].as_str() == Some(aid)) else {
+            return err(404, "unknown_agent");
+        };
+        if enabled && !crate::session_capability::stdio_supported(a) {
+            return err(409, "unsupported_agent");
+        }
+        if enabled && !crate::session_capability::steer_supported(a) {
+            return err(409, "policy_disabled");
+        }
+        let binding = crate::session_capability::binding(state, sid, aid);
+        if enabled && binding.as_ref().is_none_or(|b| b["revoked"] == true) {
+            return (409, json!({"error": if binding.is_none() { "unbound_binding" } else { "binding_revoked" }}));
+        }
+        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = load(state);
+        let key = format!("steer-consent\u{1f}{sid}\u{1f}{aid}");
+        let previous = map.get(&key).and_then(|c| c["consentRevision"].as_i64()).unwrap_or(0);
+        let snapshot = |f: &str, b: &Option<Value>| b.as_ref().map(|b| b[f].clone());
+        let consent = json!({"owner": "owner", "enabled": enabled, "consentRevision": previous + 1,
+            "harnessRef": snapshot("harnessRef", &binding), "workspace": snapshot("workspace", &binding),
+            "bindingRevision": binding.as_ref().map(|b| b["revision"].clone())});
+        map.insert(key, consent.clone());
+        if save(state, &map).is_err() {
+            return err(500, "internal_error");
+        }
+        let mut out = consent;
+        out["sessionId"] = json!(sid);
+        out["agentId"] = json!(aid);
+        return (200, out);
+    }
+    if rest.len() == 1 && rest[0] == "steer" {
+        if method != "POST" {
+            return err(405, "method_not_allowed");
+        }
+        if !query.is_empty() {
+            return err(400, "invalid_request");
+        }
+        let valid_event = |s: &str| !s.is_empty() && s.len() <= 512 && s.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b':'));
+        let valid = body.as_object().is_some_and(|o| (o.len() == 3 || o.len() == 4) && o.keys().all(|k| ["agentId", "eventId", "message", "urgency"].contains(&k.as_str())))
+            && body["agentId"].as_str().is_some_and(crate::sessions::valid_id)
+            && body["eventId"].as_str().is_some_and(valid_event)
+            && body["message"].as_str().is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 4096)
+            && body.get("urgency").is_none_or(|v| v.as_str().is_some_and(crate::preferences::valid_urgency));
+        if !valid {
+            return err(400, "invalid_request");
+        }
+        let urgency = body["urgency"].as_str().unwrap_or("routine");
+        return steer_attempt(engine, state, agents, sid, body["agentId"].as_str().unwrap(), body["eventId"].as_str().unwrap(), body["message"].as_str().unwrap(), urgency);
     }
     err(404, "not_found")
 }
