@@ -96,6 +96,14 @@ This is an opt-in CLI with a subset of relay operations, not a drop-in replaceme
 cargo run --locked -- release discover --installed 1.0.0 < releases.json
 ```
 
+`agent-relay release inspect-checkout --installation PATH` inspects a clean,
+user-owned canonical source checkout and returns its root, commit, and origin as
+JSON. It runs locally without network access or checkout changes, and refuses
+linked worktrees, package-managed locations, unsafe Git configuration, tracked
+symlinks or submodules, and dirty trees. The command is owner-only and does not
+stage or install an update. Git is selected from trusted system paths or the
+absolute executable named by `AGENT_RELAY_GIT`; its environment is isolated.
+
 `agent-relay release check --installed VERSION [--include-prereleases]` fetches metadata from the fixed GitHub API endpoint over TLS without credentials. It refuses redirects, limits requests to five seconds and responses to 512 KiB, and prints a JSON offer or `null`. It does not install updates or touch the notice cache. The offline discover command does not fetch releases, install updates, or change the release cache. It observes the same worker-context restrictions as other owner commands.
 
 `agent-relay release validate-manifest --tag TAG --commit SHA` reads up to 512 KiB of raw manifest JSON from standard input and checks the stable tag, commit, repository, schema and file inventory. It prints a JSON object with `sha256` of the exact input bytes and `fileCount`. It rejects duplicate JSON keys, duplicate or unsafe paths, and path aliases. The supplied tag and commit are expectations, not independently verified release identity; this command does not establish authenticity, fetch files, or install anything. It is restricted to the relay owner.

@@ -12,6 +12,7 @@ mod mcp;
 mod preferences;
 mod preferences_cli;
 mod release_consent;
+mod release_checkout;
 mod release_discovery;
 mod release_identity;
 mod release_inventory;
@@ -97,6 +98,10 @@ enum Release {
         tag: String,
         #[arg(long)]
         commit: String,
+    },
+    InspectCheckout {
+        #[arg(long)]
+        installation: std::path::PathBuf,
     },
     Check {
         #[arg(long)]
@@ -266,6 +271,12 @@ fn run_with(
                 release_manifest::validate(io::stdin().lock(), &tag, &commit)?,
                 false,
             )
+        }
+        Command::Release {
+            action: Release::InspectCheckout { installation },
+        } => {
+            owner()?;
+            (release_checkout::inspect(&installation)?, false)
         }
         Command::Release {
             action:
