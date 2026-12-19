@@ -138,6 +138,7 @@ fn real_dir(path: &Path) -> Result<(), (u16, Value)> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(error)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn provision(
     state: &Path,
     run: &str,
@@ -146,6 +147,7 @@ pub fn provision(
     source: &str,
     base: &str,
     revision: i64,
+    require_clean: bool,
 ) -> Result<(PathBuf, String), (u16, Value)> {
     if run.is_empty()
         || participant.is_empty()
@@ -280,6 +282,24 @@ pub fn provision(
         .0 != 0
     {
         return Err(error("existing worktree mismatch"));
+    }
+    if require_clean
+        && (checked(&target, &hooks, &["rev-parse", "HEAD"])?.trim() != base
+            || !checked(
+                &target,
+                &hooks,
+                &[
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=all",
+                    "--ignored",
+                ],
+            )?
+            .is_empty())
+    {
+        return Err(error(
+            "unrecorded resume worktree is not clean at the checkpoint",
+        ));
     }
     Ok((target, branch))
 }
