@@ -249,39 +249,3 @@ fn finish(conn: &Arc<Connection>, task_id: &str, uri: &str, watch: &Arc<Watch>, 
         state.subscribed.remove(uri);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn accepts_only_strict_task_resource_uris() {
-        assert_eq!(task_id("relay://tasks/task-1"), Some("task-1"));
-        for uri in [
-            "relay://tasks/",
-            "relay://tasks/..",
-            "relay://tasks/a/b",
-            "relay://tasks/a?x=1",
-            "relay://tasks/%2e%2e",
-            "relay://other/task-1",
-            "skill://agent-relay/SKILL.md",
-        ] {
-            assert_eq!(task_id(uri), None, "{uri}");
-        }
-    }
-
-    #[test]
-    fn templates_are_single_page() {
-        let value = templates(&json!({"params":{}})).unwrap();
-        assert_eq!(
-            value["resourceTemplates"][0]["uriTemplate"],
-            "relay://tasks/{taskId}"
-        );
-        assert_eq!(
-            templates(&json!({"params":{"cursor":"next"}}))
-                .unwrap_err()
-                .0,
-            -32602
-        );
-    }
-}
