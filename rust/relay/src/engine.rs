@@ -31,6 +31,7 @@ struct Task {
     cancel: Arc<AtomicBool>,
     token: Option<String>,
     active: bool,
+    team_revoked: bool,
     policy: Option<Value>,
     workspace: Option<String>,
     session_scope: Option<String>,
@@ -287,6 +288,13 @@ impl Engine {
             .get(id)
             .map(|t| visible(&t.data, false))
     }
+    // Called while holding team_auth, the same lock used by dispatch and authentication.
+    pub fn revoke_team(&self, run: &str) {
+        let mut state = self.state.lock().unwrap();
+        for task in state.tasks.values_mut().filter(|t| t.data["teamId"] == run) {
+            task.team_revoked = true;
+        }
+    }
     pub fn team_scope(&self, token: &str) -> Option<(String, String)> {
         let s = self.state.lock().unwrap();
         s.tasks
@@ -294,6 +302,7 @@ impl Engine {
             .find(|t| {
                 t.token.as_deref() == Some(token)
                     && t.data["status"] == "running"
+                    && !t.team_revoked
                     && t.data["teamId"].is_string()
             })
             .and_then(|t| {
@@ -720,6 +729,7 @@ impl Engine {
                     cancel: cancel.clone(),
                     token: None,
                     active: false,
+                    team_revoked: false,
                     policy,
                     workspace,
                     session_scope,
@@ -851,10 +861,58 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             token: None,
             active,
+            team_revoked: false,
             policy: None,
             workspace: None,
             session_scope: None,
         }
+    }
+    #[test]
+    fn closing_team_revokes_running_and_queued_task_credentials_permanently() {
+        let dir = std::env::temp_dir().join(format!("relay-revoke-{}", uuid::Uuid::new_v4()));
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let engine = Engine::new(vec![], journal).unwrap();
+        {
+            let mut state = engine.state.lock().unwrap();
+            for (id, run, status) in [
+                ("running", "closed", "running"),
+                ("queued", "closed", "queued"),
+                ("other", "other", "running"),
+            ] {
+                let mut t = task(id, id, status, status == "running");
+                t.data["teamId"] = json!(run);
+                t.data["participantId"] = json!("worker");
+                t.token = Some(id.to_owned());
+                state.tasks.insert(id.to_owned(), t);
+            }
+        }
+        assert!(engine.team_scope("running").is_some());
+        engine.revoke_team("closed");
+        assert!(engine.team_scope("running").is_none());
+        {
+            // A queued task may start after closure and receive a fresh token.
+            let mut state = engine.state.lock().unwrap();
+            let queued = state.tasks.get_mut("queued").unwrap();
+            queued.data["status"] = json!("running");
+            queued.token = Some("fresh".to_owned());
+        }
+        assert!(engine.team_scope("fresh").is_none());
+        assert_eq!(
+            engine.team_scope("other"),
+            Some(("other".into(), "worker".into()))
+        );
+        // A task dispatched after reopening has a new, valid credential.
+        {
+            let mut state = engine.state.lock().unwrap();
+            let mut t = task("new", "new", "running", true);
+            t.data["teamId"] = json!("closed");
+            t.data["participantId"] = json!("worker");
+            t.token = Some("new".into());
+            state.tasks.insert("new".into(), t);
+        }
+        assert!(engine.team_scope("new").is_some());
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn retention_evicts_only_inactive_terminal_trees() {

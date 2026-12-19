@@ -97,9 +97,12 @@ with open(os.environ["RESULT_FILE"], "w") as f:
     json.dump({"token": token, "parent": parent, "child": child}, f)
 print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", "output": request["task"]["input"]}))
 ''')
+        self.team_token_file = Path(self.tmp.name) / 'team-token'
         slow_team_worker = Path(self.tmp.name) / 'slow-team-worker.py'
-        slow_team_worker.write_text('''import json, sys, time
+        slow_team_worker.write_text('''import json, os, sys, time
 json.load(sys.stdin)
+with open(os.environ['TEAM_TOKEN_FILE'], 'w') as f:
+    f.write(os.environ['AGENT_RELAY_TEAM_TOKEN'])
 time.sleep(30)
 print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","output":"late"}))
 ''')
@@ -146,7 +149,8 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
             {'id': 'team-worker', 'type': 'stdio', 'command': sys.executable,
              'args': [str(team_worker)], 'allowedRoots': [str(source_repo)]},
             {'id': 'slow-team-worker', 'type': 'stdio', 'command': sys.executable,
-             'args': [str(slow_team_worker)], 'allowedRoots': [str(source_repo)]},
+             'args': [str(slow_team_worker)], 'allowedRoots': [str(source_repo)],
+             'env': {'TEAM_TOKEN_FILE': str(self.team_token_file)}},
         ]}))
         self.env = dict(os.environ, AGENT_RELAY_STATE_DIR=self.tmp.name,
                         AGENT_RELAY_TOKEN=TOKEN, AGENT_RELAY_PORT=str(self.port),
@@ -823,6 +827,32 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
         self.assertEqual(task['timeoutMs'], 200)
         self.assertNotEqual(Path(task['cwd']).resolve(), self.source_repo.resolve())
         self.assertEqual(self.wait(task)['status'], 'timed_out')
+
+    def test_running_team_token_stays_revoked_after_reopen(self):
+        self.init_dispatch_repo()
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        run = store.create_run('Revoke running worker', 'lead', [
+            {'id': 'codex', 'agentId': 'slow-team-worker'}])
+        run_id = run['id']
+        assignment = store.assign(run_id, 'lead', 'codex', 'take a long time')
+        store.set_phase(run_id, 'lead', 'specification', 'Approved', approved=True)
+        store.set_phase(run_id, 'lead', 'build')
+        path = '/v1/teams/' + run_id
+        status, result = self.request('POST', path + '/dispatch', {
+            'assignmentId': assignment, 'sourceRepo': str(self.source_repo),
+            'baseCommit': self.source_commit})
+        self.assertIn(status, (200, 202), result)
+        deadline = time.monotonic() + 5
+        while not self.team_token_file.exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertTrue(self.team_token_file.exists(), 'worker did not start')
+        token = self.team_token_file.read_text()
+        self.assertEqual(self.request('GET', path, token=token)[0], 200)
+        self.assertEqual(self.request('POST', path + '/close', {'summary': 'Done'})[0], 200)
+        self.assertIn(self.request('GET', path, token=token)[0], (401, 403))
+        self.assertEqual(self.request('POST', path + '/reopen', {'phase': 'review'})[0], 200)
+        self.assertIn(self.request('GET', path, token=token)[0], (401, 403))
+        self.assertEqual(self.request('GET', path)[0], 200)
 
     def test_native_team_attempt_survives_restart_and_replay(self):
         self.init_dispatch_repo()
