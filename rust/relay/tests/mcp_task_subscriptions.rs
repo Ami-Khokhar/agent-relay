@@ -506,3 +506,30 @@ fn bounds_watches_serializes_framing_and_stops_promptly() {
     mcp.close_stdin();
     assert!(mcp.wait_ok(), "MCP did not stop while watches were active");
 }
+
+#[test]
+#[rustfmt::skip]
+fn stale_terminal_task_generates_no_notification() {
+    let fixture = Fixture::new();
+    fixture.add("stale-task", "completed", None);
+    fixture.update(|state| {
+        state.tasks.get_mut("stale-task").unwrap()["stale"] = json!(true);
+    });
+    let mut mcp = owner(&fixture);
+    mcp.req(1, "initialize", Some(json!({})));
+    sub_ok(&mut mcp, 2, "stale-task");
+    ping(&mut mcp, 3);
+    mcp.quiet();
+    assert_eq!(task_body(&read_task(&mut mcp, 4, "stale-task"))["stale"], true);
+    fixture.add("running-stale", "running", None);
+    sub_ok(&mut mcp, 5, "running-stale");
+    fixture.update(|state| {
+        let task = state.tasks.get_mut("running-stale").unwrap();
+        task["status"] = json!("completed");
+        task["stale"] = json!(true);
+    });
+    ping(&mut mcp, 6);
+    mcp.quiet();
+    mcp.close_stdin();
+    assert!(mcp.wait_ok());
+}
