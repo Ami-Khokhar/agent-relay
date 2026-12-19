@@ -1067,6 +1067,7 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
     def test_auto_resume_skips_interrupted_non_native_attempt(self):
         store, run_id, assignment, path, prior, tree = self._auto_resume_fixture('Non-native auto resume')
         with sqlite3.connect(Path(self.tmp.name) / 'teams.sqlite3') as db:
+            db.execute("UPDATE attempts SET status='interrupted' WHERE id=?", (prior,))
             db.execute('DELETE FROM native_attempt_owners WHERE attempt_id=?', (prior,))
         self.start()
         self.assertEqual(len(store.list_attempts(run_id)), 1)
