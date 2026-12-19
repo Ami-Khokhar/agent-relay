@@ -1,6 +1,7 @@
 """Exercise the native owner CLI against Python-written transaction state."""
 import json
 import os
+import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -46,6 +47,17 @@ class Status(unittest.TestCase):
                 self.assertIn('recover-abort' if phase in ('prepared', 'draining') else 'recover', output['next'])
                 self.assertNotIn('secret-capability', result.stdout + result.stderr)
             record['phase'] = 'prepared'
+            for transaction_id in ('~', '~root', '-option', 'a~b._-'):
+                with self.subTest(transaction_id=transaction_id):
+                    record['transactionId'] = transaction_id
+                    tx._write_journal(state, record)
+                    result = run()
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    instruction = json.loads(result.stdout)['transaction']['next']
+                    self.assertTrue(instruction.endswith("'" + transaction_id + "'"))
+                    self.assertEqual(shlex.split(instruction), ['python3', 'src/safe_update.py',
+                                                               'recover-abort', '--', transaction_id])
+            record['transactionId'] = 'txn-test'
             tx._write_journal(state, record)
             barrier = state / 'update' / tx.BARRIER_NAME
             barrier.unlink()  # A crash after the journal write is recoverable.

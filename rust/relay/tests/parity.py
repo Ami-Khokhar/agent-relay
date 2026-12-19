@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'test'))
 from relay_helpers import Relay, TOKEN, PYTHON  # noqa: E402
 from drain import Rehearsal  # noqa: E402,F401
+from transaction_status import Status  # noqa: E402,F401
 
 BINARY = ROOT / 'rust/relay/target/debug/agent-relay'
 
