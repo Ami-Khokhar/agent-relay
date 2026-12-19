@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the native client against an isolated live relay."""
 import json
+import hashlib
 import http.server
 import threading
 import os
@@ -261,6 +262,52 @@ class ReleaseDiscoveryParity(unittest.TestCase):
                                   input=json.dumps(no_update), capture_output=True, text=True, timeout=15)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(json.loads(proc.stdout), release_discovery.discover('1.0.0', False, no_update))
+        finally:
+            sys.path.remove(str(ROOT / 'src'))
+
+
+class ReleaseManifestParity(unittest.TestCase):
+    def test_manifest_schema_and_digest(self):
+        sys.path.insert(0, str(ROOT / 'src'))
+        try:
+            import release_identity
+            tag = 'v1.2.3'
+            commit = 'a' * 40
+            identity = {'repository': release_identity.REPOSITORY, 'tag': tag, 'commit': commit}
+            manifest = {'schema': release_identity.MANIFEST_SCHEMA, **identity, 'version': tag,
+                        'files': [{'path': 'src/main.rs', 'mode': '100644', 'sha256': 'b' * 64}]}
+            cases = [json.dumps(manifest, indent=2).encode()]
+            for key in ('schema', 'repository', 'tag', 'version', 'commit', 'files'):
+                changed = dict(manifest, **{key: None})
+                cases.append(json.dumps(changed).encode())
+            for key, value in (('path', '../bad'), ('mode', '100777'), ('sha256', 'A' * 64)):
+                entry = dict(manifest['files'][0], **{key: value})
+                cases.append(json.dumps(dict(manifest, files=[entry])).encode())
+            raw = cases[0]
+            cases.append(raw.replace(b'"schema":', b'"schema": "wrong", "schema":', 1))
+            env = os.environ.copy()
+            for key in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID'):
+                env.pop(key, None)
+            for raw in cases:
+                with self.subTest(raw=raw):
+                    try:
+                        parsed = release_identity.strict_json(raw, 'manifest')
+                        release_identity.validate_manifest(parsed, identity)
+                        accepted = True
+                    except release_identity.UpdateError:
+                        accepted = False
+                    proc = subprocess.run([str(BINARY), 'release', 'validate-manifest', '--tag', tag,
+                                           '--commit', commit], input=raw, capture_output=True, env=env, timeout=15)
+                    self.assertEqual(proc.returncode == 0, accepted, proc.stderr)
+                    if accepted:
+                        self.assertEqual(json.loads(proc.stdout),
+                                         {'sha256': hashlib.sha256(raw).hexdigest(), 'fileCount': 1})
+            for key in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID'):
+                proc = subprocess.run([str(BINARY), 'release', 'validate-manifest', '--tag', tag,
+                                       '--commit', commit], input=cases[0], capture_output=True,
+                                      env=dict(env, **{key: 'synthetic'}), timeout=15)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(b'owner', proc.stderr)
         finally:
             sys.path.remove(str(ROOT / 'src'))
 

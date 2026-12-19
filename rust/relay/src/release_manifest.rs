@@ -187,6 +187,48 @@ mod tests {
         }
     }
     #[test]
+    fn rejects_duplicate_files_key() {
+        let raw = manifest().to_string();
+        let files = manifest()["files"].to_string();
+        let invalid = raw.replacen("{", &format!("{{\"files\":{files},"), 1);
+        assert!(validate(invalid.as_bytes(), TAG, COMMIT)
+            .unwrap_err()
+            .contains("duplicate"));
+    }
+    #[test]
+    fn rejects_duplicate_nested_path_key() {
+        let raw = manifest().to_string();
+        let invalid = raw.replacen("\"path\":", "\"path\":\"../unsafe\",\"path\":", 1);
+        assert!(validate(invalid.as_bytes(), TAG, COMMIT)
+            .unwrap_err()
+            .contains("duplicate"));
+    }
+    #[test]
+    fn rejects_prereleases_and_long_tags() {
+        for tag in [
+            "v1.2.3-rc.1".to_string(),
+            format!("v{}.0.0", "1".repeat(252)),
+        ] {
+            let mut v = manifest();
+            v["tag"] = json!(tag);
+            v["version"] = json!(tag);
+            assert!(validate(v.to_string().as_bytes(), &tag, COMMIT).is_err());
+        }
+    }
+    #[test]
+    fn rejects_uppercase_file_hash() {
+        let mut v = manifest();
+        v["files"][0]["sha256"] = json!("A".repeat(64));
+        assert!(check(&v).is_err());
+    }
+    #[test]
+    fn rejects_uppercase_commit() {
+        let upper = "A".repeat(40);
+        let mut v = manifest();
+        v["commit"] = json!(upper);
+        assert!(validate(v.to_string().as_bytes(), TAG, &upper).is_err());
+    }
+    #[test]
     fn rejects_bad_files_and_aliases() {
         for path in [
             "", "/a", "~a", "./a", "a/../b", "a/./b", "a//b", "a/", "a\\b", "a\nb",
