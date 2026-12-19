@@ -610,3 +610,7 @@ undo that preparation only while it remains taskless and unchanged; an uncertain
 submission stays durable for recovery. A leftover worktree is reusable only if it is clean and
 still at the checkpoint. This prevents a retry from silently replaying work or reusing edits
 whose origin is unknown.
+
+## Native manifest validation uses caller-supplied expectations
+
+The native CLI checks a bounded manifest against the caller’s tag and commit, rejects duplicate JSON keys and duplicate or aliased paths, and hashes the exact input bytes. These expectations and the digest do not authenticate the manifest or its origin; later updater stages must independently establish release identity.
