@@ -32,6 +32,7 @@ struct Task {
     token: Option<String>,
     active: bool,
     team_revoked: bool,
+    delegator: String,
     policy: Option<Value>,
     workspace: Option<String>,
     session_scope: Option<String>,
@@ -348,13 +349,14 @@ impl Engine {
             task.active = true;
             let data = task.data.clone();
             let cancel = task.cancel.clone();
+            let delegator = task.delegator.clone();
             self.record_team(&data);
             if let Some(session) = data["sessionId"].as_str() {
                 if crate::sessions::touch(session).is_err() {
                     eprintln!("relay: failed to update session");
                 }
             }
-            if self.journal.record(&data).is_err() {
+            if self.journal.record(&data, &delegator).is_err() {
                 eprintln!("relay: failed to record task transition");
             }
             let agent = self
@@ -381,7 +383,7 @@ impl Engine {
                             }
                         }
                         engine.record_team(&t.data);
-                        if engine.journal.record(&t.data).is_err() {
+                        if engine.journal.record(&t.data, &t.delegator).is_err() {
                             eprintln!("relay: failed to record task transition");
                         }
                     }
@@ -423,6 +425,21 @@ impl Engine {
         for task in state.tasks.values_mut().filter(|t| t.data["teamId"] == run) {
             task.team_revoked = true;
         }
+    }
+    pub fn outcomes(&self, delegator: &str) -> Result<Vec<Value>, String> {
+        self.journal.outcomes(delegator)
+    }
+    pub fn delegator_for_token(&self, token: &str) -> Option<String> {
+        let state = self.state.lock().unwrap();
+        state
+            .tasks
+            .values()
+            .find(|t| {
+                t.token.as_deref() == Some(token)
+                    && t.data["status"] == "running"
+                    && t.data.get("teamId").is_none()
+            })
+            .and_then(|t| t.data["id"].as_str().map(str::to_owned))
     }
     pub fn team_scope(&self, token: &str) -> Option<(String, String)> {
         let s = self.state.lock().unwrap();
@@ -846,7 +863,8 @@ impl Engine {
             if data.get("sessionId").is_none() {
                 data["sessionId"] = json!(uuid::Uuid::new_v4().to_string());
             }
-            if self.journal.record(&data).is_err() {
+            let delegator = worker_id.clone().unwrap_or_else(|| "owner".into());
+            if self.journal.record(&data, &delegator).is_err() {
                 return (500, json!({"error":"journal_error"}));
             }
             self.record_team(&data);
@@ -860,6 +878,7 @@ impl Engine {
                     token: None,
                     active: false,
                     team_revoked: false,
+                    delegator,
                     policy,
                     workspace,
                     session_scope,
@@ -934,7 +953,7 @@ impl Engine {
                     t.data["status"] = json!("cancelled");
                     t.data["finishedAt"] = json!(now());
                     self.record_team(&t.data);
-                    if self.journal.record(&t.data).is_err() {
+                    if self.journal.record(&t.data, &t.delegator).is_err() {
                         eprintln!("relay: failed to record task transition");
                     }
                     self.changed.notify_all();
@@ -993,6 +1012,7 @@ mod tests {
             token: None,
             active,
             team_revoked: false,
+            delegator: "owner".into(),
             policy: None,
             workspace: None,
             session_scope: None,

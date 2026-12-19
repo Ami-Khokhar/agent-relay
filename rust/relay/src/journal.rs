@@ -1,5 +1,7 @@
-use rusqlite::{params_from_iter, types::Value as SqlValue, Connection, OpenFlags};
-use serde_json::Value;
+use rusqlite::{
+    params, params_from_iter, types::Value as SqlValue, Connection, OpenFlags, OptionalExtension,
+};
+use serde_json::{json, Value};
 use std::{
     fs::{self, File, OpenOptions},
     os::unix::{fs::OpenOptionsExt, io::AsRawFd},
@@ -7,7 +9,7 @@ use std::{
     sync::Mutex,
 };
 
-const FIELDS: [&str; 20] = [
+const FIELDS: [&str; 21] = [
     "id",
     "parentTaskId",
     "rootTaskId",
@@ -28,6 +30,7 @@ const FIELDS: [&str; 20] = [
     "outputChars",
     "inputTokens",
     "outputTokens",
+    "delegator",
 ];
 
 pub struct Journal {
@@ -91,6 +94,18 @@ impl Journal {
             .collect::<Vec<_>>()
             .join(", ");
         db.execute_batch(&format!("CREATE TABLE IF NOT EXISTS tasks ({columns}); CREATE INDEX IF NOT EXISTS tasks_created ON tasks (createdAt DESC, id DESC);" )).map_err(|e| e.to_string())?;
+        let has_delegator: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='delegator')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !has_delegator {
+            db.execute_batch("ALTER TABLE tasks ADD COLUMN \"delegator\" TEXT;")
+                .map_err(|e| e.to_string())?;
+        }
+        db.execute_batch("CREATE TABLE IF NOT EXISTS task_outcomes (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, taskId TEXT NOT NULL UNIQUE, delegator TEXT NOT NULL, status TEXT NOT NULL, finishedAt TEXT); CREATE INDEX IF NOT EXISTS task_outcomes_delegator ON task_outcomes (delegator, seq);").map_err(|e| e.to_string())?;
         for field in [
             "rootTaskId",
             "sessionId",
@@ -105,12 +120,37 @@ impl Journal {
             .map_err(|e| e.to_string())?;
         }
         db.execute("UPDATE tasks SET status='interrupted', finishedAt=strftime('%Y-%m-%dT%H:%M:%fZ','now'), runtimeMs=NULL WHERE status IN ('queued','running')", []).map_err(|e| e.to_string())?;
+        let terminal: Vec<(String, Option<String>, String, Option<String>)> = {
+            let mut stmt = db
+                .prepare("SELECT id, delegator, status, finishedAt FROM tasks WHERE status IN ('completed','failed','timed_out','cancelled','interrupted')")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        for (id, delegator, status, finished_at) in terminal {
+            if let Some(delegator) = delegator.filter(|d| !d.trim().is_empty()) {
+                insert_outcome(&db, &id, &delegator, &status, finished_at.as_deref())?;
+            }
+        }
         Ok(Self {
             _lock: lock,
             db: Mutex::new(db),
         })
     }
-    pub fn record(&self, task: &Value) -> Result<(), String> {
+    pub fn record(&self, task: &Value, delegator: &str) -> Result<(), String> {
+        if delegator.trim().is_empty() {
+            return Err("invalid delegator".into());
+        }
         let id = task
             .get("id")
             .and_then(Value::as_str)
@@ -135,12 +175,17 @@ impl Journal {
         let db = self.db.lock().map_err(|e| e.to_string())?;
         let mut row: Vec<SqlValue> = FIELDS
             .iter()
-            .map(|f| match task.get(*f) {
-                Some(Value::String(s)) => SqlValue::Text(s.clone()),
-                Some(Value::Number(n)) => {
-                    n.as_i64().map(SqlValue::Integer).unwrap_or(SqlValue::Null)
+            .map(|f| {
+                if *f == "delegator" {
+                    return SqlValue::Text(delegator.to_owned());
                 }
-                _ => SqlValue::Null,
+                match task.get(*f) {
+                    Some(Value::String(s)) => SqlValue::Text(s.clone()),
+                    Some(Value::Number(n)) => {
+                        n.as_i64().map(SqlValue::Integer).unwrap_or(SqlValue::Null)
+                    }
+                    _ => SqlValue::Null,
+                }
             })
             .collect();
         if row[2] == SqlValue::Null || row[2] == SqlValue::Text(String::new()) {
@@ -185,8 +230,68 @@ impl Journal {
         let _ = status;
         db.execute(&sql, params_from_iter(row.iter()))
             .map_err(|e| e.to_string())?;
+        let stored: Option<(String, Option<String>, Option<String>)> = db
+            .query_row(
+                "SELECT status, finishedAt, delegator FROM tasks WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some((stored_status, finished_at, Some(stored_delegator))) = stored {
+            if terminal_status(&stored_status) && !stored_delegator.trim().is_empty() {
+                insert_outcome(
+                    &db,
+                    id,
+                    &stored_delegator,
+                    &stored_status,
+                    finished_at.as_deref(),
+                )?;
+            }
+        }
         Ok(())
     }
+
+    pub fn outcomes(&self, delegator: &str) -> Result<Vec<Value>, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let mut stmt = db
+            .prepare("SELECT id, taskId, delegator, status, finishedAt FROM task_outcomes WHERE delegator=?1 ORDER BY seq")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([delegator], |r| {
+                Ok(json!({
+                    "eventId": r.get::<_, String>(0)?,
+                    "taskId": r.get::<_, String>(1)?,
+                    "delegator": r.get::<_, String>(2)?,
+                    "status": r.get::<_, String>(3)?,
+                    "finishedAt": r.get::<_, Option<String>>(4)?
+                }))
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
+    }
+}
+fn terminal_status(status: &str) -> bool {
+    matches!(
+        status,
+        "completed" | "failed" | "timed_out" | "cancelled" | "interrupted"
+    )
+}
+fn insert_outcome(
+    db: &Connection,
+    task_id: &str,
+    delegator: &str,
+    status: &str,
+    finished_at: Option<&str>,
+) -> Result<(), String> {
+    let event_id = format!("task-outcome:{task_id}");
+    db.execute(
+        "INSERT OR IGNORE INTO task_outcomes (id, taskId, delegator, status, finishedAt) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![event_id, task_id, delegator, status, finished_at],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 fn count(v: Option<&Value>) -> SqlValue {
     v.and_then(Value::as_u64)
@@ -214,7 +319,8 @@ mod tests {
         let p = dir();
         let j = Journal::open(&p).unwrap();
         assert!(Journal::open(&p).is_err());
-        j.record(&json!({"id":"a", "status":"running"})).unwrap();
+        j.record(&json!({"id":"a", "status":"running"}), "owner")
+            .unwrap();
         drop(j);
         let j = Journal::open(&p).unwrap();
         let db = j.db.lock().unwrap();
@@ -235,15 +341,63 @@ mod tests {
     fn metadata_and_terminal_persistence() {
         let p = dir();
         let j = Journal::open(&p).unwrap();
-        j.record(&json!({"id":"a","status":"completed","input":"é😀","output":"abc","usage":{"inputTokens":4,"outputTokens":7},"startedAt":"2024-01-01T00:00:00Z","finishedAt":"2024-01-01T00:00:01Z"})).unwrap();
-        j.record(&json!({"id":"a","status":"running","input":"changed"}))
-            .unwrap();
+        j.record(&json!({"id":"a","status":"completed","input":"é😀","output":"abc","usage":{"inputTokens":4,"outputTokens":7},"startedAt":"2024-01-01T00:00:00Z","finishedAt":"2024-01-01T00:00:01Z"}), "owner").unwrap();
+        j.record(
+            &json!({"id":"a","status":"running","input":"changed"}),
+            "owner",
+        )
+        .unwrap();
         let db = j.db.lock().unwrap();
         let row: (String,i64,i64,i64,i64,i64) = db.query_row("SELECT status,inputChars,outputChars,inputTokens,outputTokens,runtimeMs FROM tasks WHERE id='a'", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).unwrap();
         assert_eq!(row.0, "completed");
         assert_eq!((row.1, row.2, row.3, row.4), (2, 3, 4, 7));
         assert!((999..=1000).contains(&row.5));
         drop(db);
+        drop(j);
+        fs::remove_dir_all(p).unwrap();
+    }
+    #[test]
+    fn outcomes_are_idempotent_and_recipient_scoped() {
+        let p = dir();
+        let j = Journal::open(&p).unwrap();
+        let task = json!({"id":"child-1","status":"completed","finishedAt":"2024-01-01T00:00:01Z","input":"secret","output":"private"});
+        j.record(&task, "lead-1").unwrap();
+        j.record(&task, "lead-1").unwrap();
+        let rows = j.outcomes("lead-1").unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                json!({"eventId":"task-outcome:child-1","taskId":"child-1","delegator":"lead-1","status":"completed","finishedAt":"2024-01-01T00:00:01Z"})
+            ]
+        );
+        assert!(j.outcomes("other").unwrap().is_empty());
+        drop(j);
+        let j = Journal::open(&p).unwrap();
+        assert_eq!(j.outcomes("lead-1").unwrap(), rows);
+        drop(j);
+        fs::remove_dir_all(p).unwrap();
+    }
+    #[test]
+    fn startup_records_interrupted_outcomes_once() {
+        let p = dir();
+        {
+            let j = Journal::open(&p).unwrap();
+            j.record(&json!({"id":"job-1","status":"running"}), "lead-2")
+                .unwrap();
+            assert!(j.outcomes("lead-2").unwrap().is_empty());
+        }
+        let j = Journal::open(&p).unwrap();
+        let rows = j.outcomes("lead-2").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["eventId"], "task-outcome:job-1");
+        assert_eq!(rows[0]["delegator"], "lead-2");
+        assert_eq!(rows[0]["status"], "interrupted");
+        assert!(rows[0]["finishedAt"]
+            .as_str()
+            .is_some_and(|s| s.ends_with('Z')));
+        drop(j);
+        let j = Journal::open(&p).unwrap();
+        assert_eq!(j.outcomes("lead-2").unwrap(), rows);
         drop(j);
         fs::remove_dir_all(p).unwrap();
     }

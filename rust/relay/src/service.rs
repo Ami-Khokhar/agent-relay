@@ -221,6 +221,25 @@ fn route_api(
                 Err(e) => (400, json!({"error":e})),
             }
         }
+    } else if path == "/v1/outcomes" {
+        if method != "GET" {
+            (405, json!({"error":"method_not_allowed"}))
+        } else if !query.is_empty() {
+            (400, json!({"error":"invalid_request"}))
+        } else {
+            let delegator = if is_owner {
+                Some("owner".to_owned())
+            } else {
+                auth.and_then(|token| engine.delegator_for_token(token))
+            };
+            match delegator {
+                Some(delegator) => match engine.outcomes(&delegator) {
+                    Ok(outcomes) => (200, json!({"outcomes": outcomes})),
+                    Err(e) => (500, json!({"error":"outcomes_unavailable","message":e})),
+                },
+                None => (401, json!({"error":"unauthorized"})),
+            }
+        }
     } else if path == "/v1/teams" || path.starts_with("/v1/teams/") {
         route_teams(method, path, query, &body, auth, is_owner, context)
     } else if path == "/v1/sessions" || path.starts_with("/v1/sessions/") {
