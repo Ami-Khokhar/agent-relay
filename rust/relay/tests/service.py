@@ -1169,10 +1169,12 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(body['error'], 'invalid_urgency')
         self.assertEqual(task_ids(), before)
 
-        routine = [self.submit('echo', 'routine %d' % index) for index in range(3)]
-        for task in routine:
+        routine = []
+        for index in range(3):
+            task = self.submit('echo', 'routine %d' % index)
             self.assertEqual(task['urgency'], 'routine')
             self.assertEqual(self.wait(task)['status'], 'completed')
+            routine.append(task)
         urgent = self.submit('echo', 'urgent now', urgency='urgent')
         self.assertEqual(urgent['urgency'], 'urgent')
         self.assertEqual(self.wait(urgent)['status'], 'completed')

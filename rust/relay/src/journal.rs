@@ -430,7 +430,7 @@ impl Journal {
         let db = self.db.lock().map_err(|e| e.to_string())?;
         let mut stmt = db
             .prepare(
-                "SELECT id, taskId, delegator, status, finishedAt, seq FROM task_outcomes WHERE delegator=?1 AND acknowledgedAt IS NULL AND (?2 IS NULL OR seq>?2) ORDER BY seq LIMIT ?3",
+                "SELECT id, taskId, delegator, status, finishedAt, seq FROM task_outcomes WHERE delegator=?1 AND acknowledgedAt IS NULL AND (?2 IS NULL OR seq>?2) AND ((status='completed' AND COALESCE(notify,'all') IN ('all','automatic','completion')) OR (status IN ('failed','timed_out','interrupted') AND COALESCE(notify,'all') IN ('all','automatic','failure','attention')) OR (status='cancelled' AND COALESCE(notify,'all') IN ('all','automatic','attention'))) ORDER BY seq LIMIT ?3",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -469,7 +469,7 @@ impl Journal {
         let db = self.db.lock().map_err(|e| e.to_string())?;
         let mut stmt = db
             .prepare(
-                "SELECT id, taskId, delegator, status, finishedAt, seq FROM task_outcomes WHERE delegator=?1 AND acknowledgedAt IS NULL AND (?2 IS NULL OR seq>?2) ORDER BY seq LIMIT ?3",
+                "SELECT id, taskId, delegator, status, finishedAt, seq FROM task_outcomes WHERE delegator=?1 AND acknowledgedAt IS NULL AND (?2 IS NULL OR seq>?2) AND ((status='completed' AND COALESCE(notify,'all') IN ('all','automatic','completion')) OR (status IN ('failed','timed_out','interrupted') AND COALESCE(notify,'all') IN ('all','automatic','failure','attention')) OR (status='cancelled' AND COALESCE(notify,'all') IN ('all','automatic','attention'))) ORDER BY seq LIMIT ?3",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -769,6 +769,17 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["taskId"], "bad");
         assert_eq!(rows[0]["notify"], "failure");
+        let (pending, _) = j.pending_outcomes("lead", 10, None).unwrap();
+        assert_eq!(
+            pending
+                .iter()
+                .map(|r| r["taskId"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["bad"]
+        );
+        let streamed = j.stream_outcomes("lead", 10, None).unwrap();
+        assert_eq!(streamed.len(), 1);
+        assert_eq!(streamed[0].2["taskId"], "bad");
         let db = j.db.lock().unwrap();
         let stored: i64 = db
             .query_row("SELECT count(*) FROM task_outcomes", [], |r| r.get(0))
