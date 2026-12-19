@@ -433,7 +433,11 @@ fn valid_id(id: &Value) -> bool {
 fn participant_tool(name: &str) -> bool {
     matches!(
         name,
-        "get_team" | "get_team_inbox" | "post_team_message" | "ack_team_delivery"
+        "get_team"
+            | "get_team_inbox"
+            | "get_team_requests"
+            | "post_team_message"
+            | "ack_team_delivery"
     )
 }
 pub fn run(owner: bool, participant: bool) -> Result<(), String> {
@@ -618,7 +622,7 @@ mod tests {
         assert_eq!(handle(&json!({"method":"tools/call","params":{"name":"get_inbox","arguments":{"recipient":"x","bad":1}}}), true).unwrap_err().0,-32602)
     }
     #[test]
-    fn participants_only_see_and_call_four_team_tools() {
+    fn participants_only_see_and_call_five_team_tools() {
         let listed = handle_context(&json!({"method":"tools/list"}), false, true).unwrap();
         let names: Vec<_> = listed["tools"]
             .as_array()
@@ -626,10 +630,11 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names.len(), 4);
+        assert_eq!(names.len(), 5);
         for name in [
             "get_team",
             "get_team_inbox",
+            "get_team_requests",
             "post_team_message",
             "ack_team_delivery",
         ] {

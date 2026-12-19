@@ -792,10 +792,11 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual([(e['taskId'], e['delegator'], e['status']) for e in worker_events],
                          [(info['child'], root['id'], 'completed')])
         owner_events = outcomes()
-        self.assertEqual([(e['taskId'], e['delegator'], e['status']) for e in owner_events],
-                         [(first['id'], 'owner', 'completed'), (second['id'], 'owner', 'completed'),
+        # Completion order of concurrently running tasks is not submission order.
+        self.assertEqual({(e['taskId'], e['delegator'], e['status']) for e in owner_events},
+                         {(first['id'], 'owner', 'completed'), (second['id'], 'owner', 'completed'),
                           (failed['id'], 'owner', 'failed'), (cancelled['id'], 'owner', 'cancelled'),
-                          (timed['id'], 'owner', 'timed_out')])
+                          (timed['id'], 'owner', 'timed_out')})
         self.assertTrue(all(e['eventId'].startswith('task-outcome:') for e in owner_events + worker_events))
         self.assertTrue(all(e['eventId'] == 'task-outcome:' + e['taskId'] for e in owner_events + worker_events))
         self.assertNotIn('secret', json.dumps(owner_events + worker_events))
@@ -803,8 +804,8 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(self.wait(root)['status'], 'completed')
         self.assertEqual(self.request('GET', '/v1/outcomes', token=info['token'])[0], 401)
         before = outcomes()
-        self.assertEqual([e['taskId'] for e in before], [first['id'], second['id'], failed['id'],
-                                                        cancelled['id'], timed['id'], root['id']])
+        self.assertEqual({e['taskId'] for e in before}, {first['id'], second['id'], failed['id'],
+                                                        cancelled['id'], timed['id'], root['id']})
         self.stop()
         self.start()
         self.assertEqual(outcomes(), before)
@@ -1252,6 +1253,145 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(self.request('POST', '/v1/teams/' + run_id + '/ack', {
             'eventId': 'missing-event',
         })[0], 404)
+
+    def test_team_request_replies_resolve_only_their_target(self):
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        run = store.create_run('Request replies', 'lead', [
+            {'id': 'codex', 'agentId': 'echo'}, {'id': 'maya', 'agentId': 'echo'}])
+        run_id = run['id']
+        base = '/v1/teams/' + run_id
+        assignment_id = store.assign(run_id, 'lead', 'codex', 'Reply fixture work')
+
+        def mint(participant):
+            status, minted = self.request('POST', base + '/credentials',
+                                          {'participantId': participant})
+            self.assertEqual(status, 201, minted)
+            return minted['token']
+
+        def event_id(response, body):
+            matches = [e for e in response['team']['events'] if e['body'] == body]
+            self.assertEqual(len(matches), 1, response)
+            return matches[0]
+
+        def requests(token=TOKEN):
+            status, body = self.request('GET', base + '/requests', token=token)
+            self.assertEqual(status, 200, body)
+            return {r['id']: r for r in body['requests']}
+
+        def event_count():
+            return len(store.get_run(run_id)['events'])
+
+        codex_token = mint('codex')
+        maya_token = mint('maya')
+        status, sent = self.request('POST', base + '/messages', {
+            'recipientId': 'lead', 'body': 'Which API version?',
+            'kind': 'question', 'assignmentId': assignment_id,
+        }, token=codex_token)
+        self.assertEqual(status, 200, sent)
+        question = event_id(sent, 'Which API version?')
+        self.assertEqual(question['thread_id'], question['id'])
+
+        status, sent = self.request('POST', base + '/messages', {
+            'recipientId': 'lead', 'body': 'Blocked on credentials',
+            'requestKind': 'blocker', 'assignmentId': assignment_id,
+        }, token=codex_token)
+        self.assertEqual(status, 200, sent)
+        blocker = event_id(sent, 'Blocked on credentials')
+
+        status, sent = self.request('POST', base + '/messages', {
+            'recipientId': 'codex', 'body': 'Please review the diff',
+            'requestKind': 'review_request',
+        })
+        self.assertEqual(status, 200, sent)
+        review = event_id(sent, 'Please review the diff')
+
+        status, sent = self.request('POST', base + '/messages', {
+            'recipientId': 'codex', 'body': 'Plain note',
+        })
+        self.assertEqual(status, 200, sent)
+        plain = event_id(sent, 'Plain note')
+
+        with sqlite3.connect(Path(self.tmp.name) / 'teams.sqlite3') as db:
+            db.execute("INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,body,created)"
+                       " VALUES('auto-turn',?,'attempt','relay','lead','auto-turn','{}',0)", (run_id,))
+
+        lead_requests = requests()
+        self.assertEqual(set(lead_requests), {question['id'], blocker['id'], review['id']})
+        self.assertEqual(lead_requests[question['id']]['request_kind'], 'question')
+        self.assertEqual(lead_requests[blocker['id']]['request_kind'], 'blocker')
+        self.assertEqual(lead_requests[review['id']]['request_kind'], 'review_request')
+        self.assertEqual(set(requests(codex_token)), set(lead_requests))
+        self.assertEqual(requests(maya_token), {})
+        self.assertEqual(self.request('GET', base + '/requests', token='wrong')[0], 403)
+
+        before = event_count()
+        status, denied = self.request('POST', base + '/messages', {
+            'recipientId': 'codex', 'body': 'Maya answer', 'replyTo': question['id'],
+        }, token=maya_token)
+        self.assertEqual((status, denied['error']), (403, 'not_reply_recipient'), denied)
+        status, denied = self.request('POST', base + '/messages', {
+            'recipientId': 'lead', 'body': 'Bad kind', 'requestKind': 'urgent',
+            'assignmentId': assignment_id,
+        }, token=codex_token)
+        self.assertEqual((status, denied['error']), (400, 'invalid_request_kind'), denied)
+        status, denied = self.request('POST', base + '/messages', {
+            'recipientId': 'codex', 'body': 'Wrong thread', 'replyTo': blocker['id'],
+            'threadId': 'elsewhere',
+        })
+        self.assertEqual((status, denied['error']), (400, 'thread_mismatch'), denied)
+        status, denied = self.request('POST', base + '/messages', {
+            'recipientId': 'maya', 'body': 'Wrong recipient', 'replyTo': blocker['id'],
+        })
+        self.assertEqual((status, denied['error']), (400, 'reply_recipient_mismatch'), denied)
+        status, denied = self.request('POST', base + '/messages', {
+            'recipientId': 'lead', 'body': 'Not a request', 'replyTo': plain['id'],
+        }, token=codex_token)
+        self.assertEqual((status, denied['error']), (400, 'not_a_request'), denied)
+        self.assertEqual(event_count(), before)
+
+        other = store.create_run('Other team', 'lead', [{'id': 'codex', 'agentId': 'echo'}])
+        other_events = len(store.get_run(other['id'])['events'])
+        status, denied = self.request('POST', '/v1/teams/' + other['id'] + '/messages', {
+            'recipientId': 'lead', 'body': 'Cross-team answer', 'replyTo': question['id'],
+        })
+        self.assertEqual((status, denied['error']), (404, 'reply_not_found'), denied)
+        self.assertEqual(len(store.get_run(other['id'])['events']), other_events)
+        self.assertEqual(set(requests()), set(lead_requests))
+
+        status, answered = self.request('POST', base + '/messages', {
+            'recipientId': 'codex', 'body': 'Use v2', 'replyTo': question['id'],
+        })
+        self.assertEqual(status, 200, answered)
+        answer = event_id(answered, 'Use v2')
+        self.assertEqual(answer['thread_id'], question['thread_id'])
+        self.assertEqual(answer['reply_to'], question['id'])
+        self.assertEqual(set(requests()), {blocker['id'], review['id']})
+
+        before = event_count()
+        status, denied = self.request('POST', base + '/messages', {
+            'recipientId': 'codex', 'body': 'Second answer', 'replyTo': question['id'],
+        })
+        self.assertEqual((status, denied['error']), (409, 'request_resolved'), denied)
+        self.assertEqual(event_count(), before)
+
+        status, sent = self.request('POST', base + '/messages', {
+            'recipientId': 'lead', 'body': 'Review finished', 'replyTo': review['id'],
+        }, token=codex_token)
+        self.assertEqual(status, 200, sent)
+        review_reply = event_id(sent, 'Review finished')
+        self.assertEqual(review_reply['thread_id'], review['thread_id'])
+        self.assertEqual(review_reply['reply_to'], review['id'])
+        self.assertEqual(set(requests()), {blocker['id']})
+
+        status, history = self.request(
+            'GET', '/v1/history/conversations?teamId=' + run_id + '&limit=200')
+        self.assertEqual(status, 200, history)
+        by_id = {m['id']: m for m in history['messages']}
+        question_view = by_id['team:' + run_id + ':' + question['id']]
+        self.assertEqual(question_view['requestKind'], 'question')
+        self.assertEqual(question_view['status'], 'answered')
+        self.assertEqual(by_id['team:' + run_id + ':' + answer['id']]['replyTo'], question['id'])
+        self.assertEqual(by_id['team:' + run_id + ':' + blocker['id']]['status'], 'pending')
 
     def test_owner_assignment_persists_and_dependency_cycle_is_atomic(self):
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
@@ -1885,7 +2025,8 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         responses = {item['id']: item for item in map(json.loads, result.stdout.splitlines())}
         tools = responses[1]['result']['tools']
         self.assertEqual({tool['name'] for tool in tools}, {
-            'get_team', 'get_team_inbox', 'post_team_message', 'ack_team_delivery',
+            'get_team', 'get_team_inbox', 'get_team_requests', 'post_team_message',
+            'ack_team_delivery',
         })
         self.assertNotIn('error', responses[2], responses[2])
         self.assertIn(own['id'], json.dumps(responses[2]))

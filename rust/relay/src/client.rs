@@ -391,7 +391,7 @@ fn team_path_allowed(method: &str, path: &str) -> bool {
     };
     let allowed = match parts.as_slice() {
         [id] => method == "GET" && id_ok(id),
-        [id, "inbox"] => method == "GET" && id_ok(id),
+        [id, "inbox" | "requests"] => method == "GET" && id_ok(id),
         [id, "messages" | "ack"] => method == "POST" && id_ok(id),
         _ => false,
     };
@@ -437,6 +437,7 @@ mod team_tests {
         for (m, p) in [
             ("GET", "/v1/teams/abc"),
             ("GET", "/v1/teams/abc/inbox?unreadOnly=true"),
+            ("GET", "/v1/teams/abc/requests"),
             ("POST", "/v1/teams/abc/messages"),
             ("POST", "/v1/teams/abc/ack"),
         ] {
