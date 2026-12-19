@@ -131,11 +131,15 @@ pub fn fetch_releases() -> Result<Value, String> {
     fetch_from(API_URL)
 }
 
-fn fetch_from(url: &str) -> Result<Value, String> {
-    let agent = ureq::AgentBuilder::new()
+pub(crate) fn transport() -> ureq::Agent {
+    ureq::AgentBuilder::new()
         .redirects(0)
         .timeout(std::time::Duration::from_secs(5))
-        .build();
+        .build()
+}
+
+fn fetch_from(url: &str) -> Result<Value, String> {
+    let agent = transport();
     let response = match agent
         .get(url)
         .set("Accept", "application/vnd.github+json")
