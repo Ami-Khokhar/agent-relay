@@ -96,3 +96,11 @@ cargo run --locked -- release discover --installed 1.0.0 < releases.json
 ```
 
 This opt-in command does not fetch releases, install updates, or change the release cache. It observes the same worker-context restrictions as other owner commands.
+
+`agent-relay release inspect-checkout --installation PATH` inspects a clean,
+user-owned canonical source checkout and returns its root, commit, and origin as
+JSON. It runs locally without network access or checkout changes, and refuses
+linked worktrees, package-managed locations, unsafe Git configuration, tracked
+symlinks or submodules, and dirty trees. The command is owner-only and does not
+stage or install an update. Git is selected from trusted system paths or the
+absolute executable named by `AGENT_RELAY_GIT`; its environment is isolated.

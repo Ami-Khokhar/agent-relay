@@ -11,6 +11,7 @@ mod ledger;
 mod mcp;
 mod preferences;
 mod preferences_cli;
+mod release_checkout;
 mod release_discovery;
 mod service;
 mod sessions;
@@ -70,6 +71,10 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum Release {
+    InspectCheckout {
+        #[arg(long)]
+        installation: std::path::PathBuf,
+    },
     Discover {
         #[arg(long)]
         installed: String,
@@ -197,6 +202,12 @@ fn owner() -> Result<(), String> {
 fn run() -> Result<(), String> {
     let c = Cli::parse();
     let (value, pretty) = match c.command {
+        Command::Release {
+            action: Release::InspectCheckout { installation },
+        } => {
+            owner()?;
+            (release_checkout::inspect(&installation)?, false)
+        }
         Command::Release {
             action:
                 Release::Discover {
