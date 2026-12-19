@@ -194,9 +194,21 @@ pub fn dispatch(
         } else {
             (None, None)
         };
+    let read_only = ["research", "review"].contains(&attempt["purpose"].as_str().unwrap_or(""));
+    let mut request = json!({"agentId":p["agentId"],"input":attempt["prompt"],"requestId":request_id,"sessionId":run});
+    if read_only {
+        request["readOnly"] = json!(true);
+    }
     let (code, task) = engine.submit_team(
-        json!({"agentId":p["agentId"],"input":attempt["prompt"],"requestId":request_id,"sessionId":run}),
-        TeamContext { run, participant, assignment, attempt: id, cwd: worktree.as_deref(), source_repo: source_repo.as_deref() },
+        request,
+        TeamContext {
+            run,
+            participant,
+            assignment,
+            attempt: id,
+            cwd: worktree.as_deref(),
+            source_repo: source_repo.as_deref(),
+        },
     );
     let task_id = task["id"].as_str();
     if !(code == 200 || code == 202) || task_id.is_none() {

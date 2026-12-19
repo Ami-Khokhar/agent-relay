@@ -440,16 +440,17 @@ impl Engine {
                 return (400, json!({"error":"invalid_request"}));
             };
             for k in obj.keys() {
-                if ![
-                    "agentId",
-                    "input",
-                    "sessionId",
-                    "requestId",
-                    "timeoutMs",
-                    "waitMs",
-                    "parentTaskId",
-                ]
-                .contains(&k.as_str())
+                if !(k == "readOnly" && matches!(context, RouteContext::Team(..)))
+                    && ![
+                        "agentId",
+                        "input",
+                        "sessionId",
+                        "requestId",
+                        "timeoutMs",
+                        "waitMs",
+                        "parentTaskId",
+                    ]
+                    .contains(&k.as_str())
                 {
                     return (
                         400,
