@@ -1,12 +1,98 @@
 use serde_json::{json, Value};
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const ORIGIN: &str = "https://github.com/Ami-Khokhar/agent-relay";
 
 pub(crate) fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    run_git(root, args, false)
+}
+pub(crate) fn network_git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    run_git(root, args, true)
+}
+fn run_git(root: &Path, args: &[&str], network: bool) -> Result<Vec<u8>, String> {
+    let executable = git_path()?;
+    let mut child = Command::new(executable)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ALLOW_PROTOCOL", if network { "https" } else { "" })
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.eol=lf",
+            "-c",
+            "http.followRedirects=false",
+        ])
+        .args(args)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run trusted git: {e}"))?;
+    let mut stdout = child.stdout.take().ok_or("missing git stdout")?;
+    let mut stderr = child.stderr.take().ok_or("missing git stderr")?;
+    let out_thread = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        stdout.read_to_end(&mut b).map(|_| b)
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        stderr.read_to_end(&mut b).map(|_| b)
+    });
+    if network {
+        let start = std::time::Instant::now();
+        loop {
+            if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+                break;
+            }
+            if start.elapsed() >= std::time::Duration::from_secs(60) {
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+                let _ = child.wait();
+                let _ = out_thread.join();
+                let _ = err_thread.join();
+                return Err("git network operation timed out".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let stdout = out_thread
+        .join()
+        .map_err(|_| "git stdout reader failed")?
+        .map_err(|e| e.to_string())?;
+    let stderr = err_thread
+        .join()
+        .map_err(|_| "git stderr reader failed")?
+        .map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err(format!(
+            "git {} failed: {}",
+            args[0],
+            String::from_utf8_lossy(&stderr).trim()
+        ));
+    }
+    Ok(stdout)
+}
+
+pub(crate) fn git_path() -> Result<PathBuf, String> {
     let executable = match std::env::var_os("AGENT_RELAY_GIT") {
         Some(value) if !value.is_empty() => PathBuf::from(value),
         _ => ["/usr/bin/git", "/bin/git"]
@@ -19,38 +105,7 @@ pub(crate) fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     if !executable.is_absolute() || !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
         return Err("git must be an absolute path to an executable file".into());
     }
-    let output = Command::new(executable)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("LC_ALL", "C")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_ALLOW_PROTOCOL", "")
-        .args([
-            "--no-optional-locks",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.autocrlf=false",
-            "-c",
-            "core.eol=lf",
-        ])
-        .args(args)
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("cannot run trusted git: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "git {} failed: {}",
-            args[0],
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(output.stdout)
+    Ok(executable)
 }
 
 pub(crate) fn text(bytes: Vec<u8>) -> Result<String, String> {
