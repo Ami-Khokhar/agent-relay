@@ -11,7 +11,7 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
+VERSIONS = ("2025-06-18",)
 MAX_BODY = 4096
 TOOL = {
     "name": "reachability_probe",
@@ -80,9 +80,29 @@ class ProbeHandler(BaseHTTPRequestHandler):
             self.reply(401, headers=(("WWW-Authenticate", "Bearer"),))
         return False
 
+    def version_string(self):
+        return "relay-funnel-probe"
+
+    def __getattr__(self, name):
+        # BaseHTTPRequestHandler answers 501 for a verb with no do_ method,
+        # before Host, Origin and key checks run. Gate every verb instead.
+        if name.startswith("do_"):
+            return self._method_not_allowed
+        raise AttributeError(name)
+
+    def _method_not_allowed(self):
+        if self.allowed():
+            self.reply(405, headers=(("Allow", "GET, POST"),))
+
     def do_GET(self):
         if self.allowed():
             self.reply(405, headers=(("Allow", "POST"),))
+
+    do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_TRACE = _method_not_allowed
+
+    def do_HEAD(self):
+        if self.allowed():
+            self.reply(405, body=None, headers=(("Allow", "GET, POST"),))
 
     def do_POST(self):
         if not self.allowed():
