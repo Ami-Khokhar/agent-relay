@@ -49,6 +49,7 @@ pub struct Engine {
     changed: Condvar,
     max_active: usize,
     team_writer: std::sync::mpsc::Sender<TeamWrite>,
+    state_dir: std::path::PathBuf,
 }
 enum TeamWrite {
     Transition(Value),
@@ -340,6 +341,7 @@ impl Engine {
             changed: Condvar::new(),
             max_active,
             team_writer: team_writer(state_dir.to_owned()),
+            state_dir: state_dir.to_owned(),
         }))
     }
     fn record_team(&self, task: &Value) {
@@ -448,11 +450,13 @@ impl Engine {
             std::thread::spawn(move || {
                 let result = crate::adapter::run(&agent, &data, &token, &cancel);
                 let mut s = engine.state.lock().unwrap();
+                let mut finished: Option<String> = None;
                 if let Some(t) = s.tasks.get_mut(&id) {
                     t.token = None;
                     t.active = false;
                     if !terminal(&t.data) {
                         let status = result["status"].as_str().unwrap_or("failed");
+                        finished = Some(status.to_owned());
                         t.data["status"] = json!(status);
                         t.data["finishedAt"] = json!(now());
                         for key in ["output", "outputTruncated", "error", "usage"] {
@@ -481,6 +485,13 @@ impl Engine {
                 s.active -= 1;
                 engine.drain(&mut s);
                 engine.changed.notify_all();
+                drop(s);
+                if matches!(
+                    finished.as_deref(),
+                    Some("completed" | "failed" | "timed_out" | "interrupted")
+                ) {
+                    let _ = engine.attempt_session_resume(&id, None, false);
+                }
             });
         }
     }
@@ -543,6 +554,13 @@ impl Engine {
     }
     pub fn alerts(&self, delegator: &str, now: f64) -> Result<Value, String> {
         self.journal.alerts(delegator, now)
+    }
+    pub fn outcome_for_task(&self, task_id: &str) -> Result<Option<Value>, String> {
+        self.journal.outcome_for_task(task_id)
+    }
+    #[rustfmt::skip]
+    pub fn attempt_session_resume(&self, task_id: &str, agent: Option<&str>, manual: bool) -> (u16, Value) {
+        crate::session_resume::attempt(self, &self.state_dir, &self.agents, task_id, agent, manual)
     }
     pub fn delegator_for_token(&self, token: &str) -> Option<String> {
         let state = self.state.lock().unwrap();

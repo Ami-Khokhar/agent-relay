@@ -14,6 +14,7 @@ mod preferences_cli;
 mod release_discovery;
 mod service;
 mod session_capability;
+mod session_resume;
 mod sessions;
 mod skills;
 mod task_resources;

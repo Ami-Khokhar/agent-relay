@@ -30,6 +30,22 @@ pub fn probe_fn(agent: &Value, sid: &str, href: &str, ws: &str) -> Option<Value>
         crate::adapter::probe_session(agent, sid, href, ws)
     }
 }
+pub fn binding(state: &Path, sid: &str, aid: &str) -> Option<Value> {
+    existing(&load_all(state), sid, aid).filter(|b| b["owner"] == OWNER)
+}
+pub fn stdio_supported(agent: &Value) -> bool {
+    agent["type"] == "stdio" && flags(agent).0
+}
+#[rustfmt::skip]
+pub fn probe_outcome(agent: &Value, sid: &str, b: &Value) -> &'static str {
+    let (href, ws) = (b["harnessRef"].as_str().unwrap_or(""), b["workspace"].as_str().unwrap_or(""));
+    match probe_fn(agent, sid, href, ws) {
+        None => "probe_unknown",
+        Some(p) if p["harnessRef"].as_str() != Some(href) || p["workspace"].as_str() != Some(ws) => "probe_mismatch",
+        Some(p) if p["status"] == "busy" => "probe_busy",
+        Some(_) => "ok",
+    }
+}
 fn load_all(state: &Path) -> BTreeMap<String, Value> {
     std::fs::read(state.join("harness_sessions.json"))
         .ok()

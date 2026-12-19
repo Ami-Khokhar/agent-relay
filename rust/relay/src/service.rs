@@ -604,16 +604,32 @@ fn route_api(
     } else if path == "/v1/sessions" || path.starts_with("/v1/sessions/") {
         if !is_owner {
             (403, json!({"error":"forbidden"}))
-        } else if path.contains("/harness-bindings") || path.ends_with("/capability") {
-            crate::session_capability::route(
-                method,
-                path,
-                query,
-                &body,
-                &engine.task_snapshot(),
-                context.team_registry.as_slice(),
-                context.team_state.as_path(),
-            )
+        } else if path.contains("/harness-bindings")
+            || path.ends_with("/capability")
+            || path.contains("/resume-consent")
+            || path.ends_with("/resume-once")
+        {
+            if path.contains("/resume-consent") || path.ends_with("/resume-once") {
+                crate::session_resume::route(
+                    engine,
+                    method,
+                    path,
+                    query,
+                    &body,
+                    context.team_registry.as_slice(),
+                    context.team_state.as_path(),
+                )
+            } else {
+                crate::session_capability::route(
+                    method,
+                    path,
+                    query,
+                    &body,
+                    &engine.task_snapshot(),
+                    context.team_registry.as_slice(),
+                    context.team_state.as_path(),
+                )
+            }
         } else {
             crate::sessions::route(method, path, query, &body, &engine.task_snapshot())
         }
@@ -790,6 +806,7 @@ pub fn run() -> Result<(), String> {
     let team_state = Arc::new(state.clone());
     let team_auth = Arc::new(std::sync::Mutex::new(crate::team_auth::TeamAuth::default()));
     let journal = crate::journal::Journal::open(&state)?;
+    crate::session_resume::recover(&state);
     crate::team_recovery::recover(&state)?;
     let engine = crate::engine::Engine::new(agents, journal, &state)?;
     let origins = Arc::new(
