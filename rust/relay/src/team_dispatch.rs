@@ -1,5 +1,5 @@
 use crate::engine::{Engine, TeamContext};
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::params;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -16,13 +16,8 @@ fn persist(
     status: &str,
     result: Option<&Value>,
 ) -> Result<(), String> {
-    let mut db = Connection::open_with_flags(
-        state.join("teams.sqlite3"),
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|e| e.to_string())?;
-    db.busy_timeout(Duration::from_secs(10))
-        .map_err(|e| e.to_string())?;
+    let mut db =
+        crate::team_db::open_write(state.join("teams.sqlite3")).map_err(|e| e.to_string())?;
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
@@ -60,11 +55,7 @@ fn persist(
     tx.commit().map_err(|e| e.to_string())
 }
 fn snapshot(state: &Path, run: &str) -> Result<Value, String> {
-    let db = Connection::open_with_flags(
-        state.join("teams.sqlite3"),
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|e| e.to_string())?;
+    let db = crate::team_db::open_read(state.join("teams.sqlite3")).map_err(|e| e.to_string())?;
     crate::teams::snapshot(&db, run, true)?.ok_or_else(|| "run not found".to_owned())
 }
 pub fn dispatch(

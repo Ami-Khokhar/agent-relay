@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
     path::Path,
@@ -56,15 +56,11 @@ pub fn route(method: &str, id: &str, action: &str, body: &Value, state: &Path) -
             },
         );
     }
-    let db = match Connection::open_with_flags(
-        state.join("teams.sqlite3"),
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    ) {
+    let db = match crate::team_db::open_write(state.join("teams.sqlite3")) {
         Ok(db) => db,
         Err(_) => return err(404, "run_not_found", "Team run was not found"),
     };
     let result = (|| -> Result<(u16, Value), Box<dyn std::error::Error>> {
-        db.busy_timeout(std::time::Duration::from_secs(10))?;
         db.execute_batch("BEGIN IMMEDIATE")?;
         let run: Option<Run> = db.query_row("SELECT lead,closed,approved,spec,limits,created,window_started FROM runs WHERE id=?", [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional()?;
         let Some((lead, closed, approved, old_spec, limits, created, window)) = run else {
