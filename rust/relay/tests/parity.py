@@ -18,6 +18,24 @@ from relay_helpers import Relay, TOKEN, PYTHON  # noqa: E402
 BINARY = ROOT / 'rust/relay/target/debug/agent-relay'
 
 
+class ReleaseApproval(unittest.TestCase):
+    def test_approval_refuses_noninteractive_and_worker_invocations(self):
+        env = os.environ.copy()
+        variables = ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID')
+        for variable in variables:
+            env.pop(variable, None)
+        args = [str(BINARY), 'release', 'approve', '--tag', 'invalid', '--installation', '/nonexistent-installation']
+        for variable in (None, *variables):
+            with self.subTest(variable=variable):
+                child_env = dict(env)
+                if variable:
+                    child_env[variable] = 'synthetic'
+                result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
+                                        text=True, env=child_env, timeout=15)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('owner' if variable else 'interactive terminal', result.stderr)
+
+
 class Parity(unittest.TestCase):
     def setUp(self):
         self.relay = Relay({'id': 'echo', 'command': PYTHON, 'args': ['-c', "print('done')"]})
