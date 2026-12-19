@@ -946,8 +946,7 @@ token = os.environ["AGENT_RELAY_WORKER_TOKEN"]
 req = urllib.request.Request(url + "/v1/tasks", data=json.dumps({"agentId": "echo", "input": "worker child secret"}).encode(), headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
 with urllib.request.urlopen(req) as response:
     child = json.load(response)
-with open(os.environ["LEAD_FILE"], "w") as handle:
-    json.dump({"token": token, "parent": os.environ["AGENT_RELAY_PARENT_TASK_ID"], "child": child["id"]}, handle)
+open(os.environ["LEAD_FILE"] + ".tmp", "w").write(json.dumps({"token": token, "parent": os.environ["AGENT_RELAY_PARENT_TASK_ID"], "child": child["id"]})); os.replace(os.environ["LEAD_FILE"] + ".tmp", os.environ["LEAD_FILE"])
 while not os.path.exists(os.environ["LEAD_RELEASE"]):
     time.sleep(0.02)
 print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", "output": "lead done"}))
@@ -1023,8 +1022,7 @@ token = os.environ["AGENT_RELAY_WORKER_TOKEN"]
 req = urllib.request.Request(url + "/v1/tasks", data=json.dumps({"agentId": "echo", "input": "child secret"}).encode(), headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
 with urllib.request.urlopen(req) as response:
     child = json.load(response)
-with open(os.environ["LEAD_FILE"], "w") as handle:
-    json.dump({"token": token, "parent": os.environ["AGENT_RELAY_PARENT_TASK_ID"], "child": child["id"]}, handle)
+open(os.environ["LEAD_FILE"] + ".tmp", "w").write(json.dumps({"token": token, "parent": os.environ["AGENT_RELAY_PARENT_TASK_ID"], "child": child["id"]})); os.replace(os.environ["LEAD_FILE"] + ".tmp", os.environ["LEAD_FILE"])
 while not os.path.exists(os.environ["LEAD_RELEASE"]):
     time.sleep(0.02)
 print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", "output": "lead done"}))
@@ -1491,8 +1489,7 @@ def delegate(text):
         return json.load(response)
 def record(key):
     info[key] = delegate("child secret " + key)["id"]
-    with open(os.environ["LEAD_FILE"], "w") as handle:
-        json.dump(info, handle)
+    open(os.environ["LEAD_FILE"] + ".tmp", "w").write(json.dumps(info)); os.replace(os.environ["LEAD_FILE"] + ".tmp", os.environ["LEAD_FILE"])
 record("child1")
 while not os.path.exists(os.environ["LEAD_RELEASE1"]):
     time.sleep(0.02)
