@@ -601,6 +601,7 @@ Python workflow journals preserve completed steps but omit request IDs and some 
 ## Native release discovery uses a fixed metadata endpoint
 
 The native CLI previously selected releases only from metadata provided on standard input. `release check` now fetches the same canonical GitHub release list over TLS without credentials, refuses redirects, and bounds time and response size before passing it to the existing selection logic. The offline `release discover` command and other relay transports remain available; the check does not install releases or replace the scheduled Python checker.
+
 ## Resume interrupted native team edits at recorded checkpoints
 
 The native relay resumes an interrupted edit only after checking its recorded branch and
