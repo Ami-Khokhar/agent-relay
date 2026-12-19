@@ -17,6 +17,7 @@ mod release_discovery;
 mod release_identity;
 mod release_inventory;
 mod release_manifest;
+mod release_receipt;
 mod release_stage;
 mod service;
 mod sessions;
@@ -99,6 +100,10 @@ enum Release {
         tag: String,
         #[arg(long)]
         commit: String,
+    },
+    VerifyReceipt {
+        #[arg(long)]
+        stage: std::path::PathBuf,
     },
     VerifyStage {
         #[arg(long)]
@@ -280,6 +285,12 @@ fn run_with(
                 release_manifest::validate(io::stdin().lock(), &tag, &commit)?,
                 false,
             )
+        }
+        Command::Release {
+            action: Release::VerifyReceipt { stage },
+        } => {
+            owner()?;
+            (release_receipt::verify(io::stdin().lock(), &stage)?, false)
         }
         Command::Release {
             action: Release::VerifyStage { stage, commit, tag },

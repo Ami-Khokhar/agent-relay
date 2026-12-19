@@ -35,7 +35,7 @@ fn ascii_json(identity: &Value) -> String {
     }
     ascii
 }
-fn digest(identity: &Value) -> String {
+pub(crate) fn digest(identity: &Value) -> String {
     format!("{:x}", Sha256::digest(ascii_json(identity).as_bytes()))
 }
 fn private_file(file: &File) -> Result<(), String> {
