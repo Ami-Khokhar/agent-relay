@@ -21,7 +21,9 @@ less evidence than a migration or a change that can lose user data.
    request, a documented contract, a known example or a trusted reference.
    Avoid treating the code under test as its own oracle. Where useful, use a
    negative control that deliberately breaks or omits the behavior and confirm
-   the check fails for the intended reason. Restore the change and rerun it.
+   the check fails for the intended reason. Run negative controls only on
+   disposable copies without overwriting user changes. Rerun the check on the
+   intended change afterward.
 4. Confirm the evidence applies to the intended build, revision, configuration
    and state. Watch for stale processes, caches, fixtures and skipped checks.
    Use disposable data and safe boundaries. Do not trigger irreversible or
@@ -51,9 +53,20 @@ Use the repository's existing checks where relevant. From the checkout root,
 `python3 scripts/verify.py fast` gives quick feedback and
 `python3 scripts/verify.py delivery` runs the delivery group. Select other groups
 or a test file for the affected behavior as described in
-[development](../../../docs/development.md). For Rust changes, isolate build
-artifacts per worktree, for example with
-`CARGO_TARGET_DIR="$PWD/.cargo-target" cargo test --locked --manifest-path rust/Cargo.toml`.
+[development](../../../docs/development.md). For the Rust artifact service,
+run `cargo test --locked --manifest-path rust/Cargo.toml`. For the native Relay,
+use the checkout-local target so the reference checks exercise the fresh binary
+at `rust/relay/target/debug/agent-relay`.
+
+```sh
+( unset CARGO_TARGET_DIR
+  cargo test --locked --manifest-path rust/relay/Cargo.toml
+  cargo build --locked --manifest-path rust/relay/Cargo.toml
+  python3 rust/relay/tests/parity.py
+  python3 rust/relay/tests/service.py
+)
+```
+
 Compare behavior with the Python reference and its relevant tests when changing
 a Rust counterpart. Inspect differences against the documented contract rather
 than assuming either implementation is correct.
