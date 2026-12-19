@@ -201,7 +201,13 @@ fn owner() -> Result<(), String> {
     }
 }
 fn run() -> Result<(), String> {
-    let c = Cli::parse();
+    run_with(Cli::parse(), release_discovery::fetch_releases, print_value)
+}
+fn run_with(
+    c: Cli,
+    fetch: impl FnOnce() -> Result<Value, String>,
+    output: impl FnOnce(&Value, bool),
+) -> Result<(), String> {
     let (value, pretty) = match c.command {
         Command::Release {
             action:
@@ -226,7 +232,7 @@ fn run() -> Result<(), String> {
         } => {
             owner()?;
             release_discovery::validate_installed(&installed)?;
-            let releases = release_discovery::fetch_releases()?;
+            let releases = fetch()?;
             (
                 release_discovery::discover(&installed, include_prereleases, &releases)?,
                 false,
@@ -408,7 +414,7 @@ fn run() -> Result<(), String> {
             (ledger::query(&a.kind, &m)?, !a.filters.json)
         }
     };
-    print_value(&value, pretty);
+    output(&value, pretty);
     Ok(())
 }
 fn print_value(v: &Value, pretty: bool) {
@@ -426,5 +432,29 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("error: {e}");
         std::process::exit(2)
+    }
+}
+
+#[cfg(test)]
+mod release_command_tests {
+    use super::*;
+    #[test]
+    fn check_dispatch_includes_prereleases() {
+        let cli = Cli::try_parse_from([
+            "agent-relay",
+            "release",
+            "check",
+            "--installed",
+            "1.0.0",
+            "--include-prereleases",
+        ])
+        .unwrap();
+        let releases = json!([{ "tag_name": "v1.1.0-rc.1", "draft": false, "prerelease": true, "html_url": "https://github.com/Ami-Khokhar/agent-relay/releases/tag/v1.1.0-rc.1" }]);
+        run_with(
+            cli,
+            || Ok(releases),
+            |value, _| assert_eq!(value["version"], "v1.1.0-rc.1"),
+        )
+        .unwrap();
     }
 }
