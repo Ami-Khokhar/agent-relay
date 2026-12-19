@@ -560,7 +560,7 @@ impl Engine {
     }
     #[rustfmt::skip]
     pub fn attempt_session_resume(&self, task_id: &str, agent: Option<&str>, manual: bool) -> (u16, Value) {
-        crate::session_resume::attempt(self, &self.state_dir, &self.agents, task_id, agent, manual)
+        crate::session_resume::attempt(self, &self.state_dir, &self.agents, task_id, agent, manual, None)
     }
     pub fn delegator_for_token(&self, token: &str) -> Option<String> {
         let state = self.state.lock().unwrap();
