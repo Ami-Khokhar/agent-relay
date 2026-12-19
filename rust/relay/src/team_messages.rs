@@ -299,7 +299,7 @@ pub fn route_as(
         )?;
         db.execute("UPDATE runs SET updated=? WHERE id=?", params![time, id])?;
         let mut team = crate::teams::snapshot(&db, id, true)?.unwrap_or(Value::Null);
-        if actor != "lead" {
+        if actor != lead {
             crate::team_auth::filter_view(&mut team, actor);
         }
         db.execute_batch("COMMIT")?;
