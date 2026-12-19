@@ -22,7 +22,7 @@ enum Action {
     Set {
         #[command(flatten)]
         scope: Scope,
-        #[arg(value_parser=["profile","mode","concurrency","maxTasks","maxDepth","timeoutMs","retries","reviewers","routing","guidance"])]
+        #[arg(value_parser=["profile","mode","concurrency","maxTasks","maxDepth","timeoutMs","retries","reviewers","routing","guidance","notificationMode"])]
         field: String,
         value: String,
     },

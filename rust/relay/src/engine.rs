@@ -547,7 +547,7 @@ impl Engine {
                     }
                 }
             }
-            let mut policy = resolved.unwrap_or_else(|| json!({"profile":null,"mode":null,"concurrency":self.max_active,"maxTasks":max_tasks(),"maxDepth":max_depth(),"timeoutMs":900000,"retries":null,"reviewers":null,"routing":null}));
+            let mut policy = resolved.unwrap_or_else(|| json!({"profile":null,"mode":null,"notificationMode":null,"concurrency":self.max_active,"maxTasks":max_tasks(),"maxDepth":max_depth(),"timeoutMs":900000,"retries":null,"reviewers":null,"routing":null}));
             cap_policy(&mut policy);
             if path.ends_with("policy") {
                 return (200, json!({"configured":configured,"policy":policy}));
@@ -604,12 +604,24 @@ impl Engine {
                         "timeoutMs",
                         "waitMs",
                         "parentTaskId",
+                        "notify",
                     ]
                     .contains(&k.as_str())
                 {
                     return (
                         400,
                         json!({"error":"unknown_field","message":format!("Unknown request field: {k}")}),
+                    );
+                }
+            }
+            if let Some(v) = body.get("notify") {
+                if !v
+                    .as_str()
+                    .is_some_and(crate::preferences::valid_notify_mode)
+                {
+                    return (
+                        400,
+                        json!({"error":"invalid_notify","message":"notify must be one of automatic, silent, completion, failure, attention, all"}),
                     );
                 }
             }
@@ -833,6 +845,10 @@ impl Engine {
                     );
                 }
             }
+            let notify_mode = crate::preferences::effective_mode(
+                body.get("notify").and_then(Value::as_str),
+                policy.as_ref().and_then(|p| p["notificationMode"].as_str()),
+            );
             let capacity =
                 limit("AGENT_RELAY_MAX_TASKS", "A2A_RELAY_MAX_TASKS", 1000).max(1) as usize;
             if !make_room(&mut s, capacity) {
@@ -859,6 +875,7 @@ impl Engine {
                 data["depth"] = json!(0);
             }
             data["status"] = json!("queued");
+            data["notify"] = json!(notify_mode);
             data["createdAt"] = json!(now());
             if data.get("sessionId").is_none() {
                 data["sessionId"] = json!(uuid::Uuid::new_v4().to_string());

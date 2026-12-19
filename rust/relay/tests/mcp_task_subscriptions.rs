@@ -506,3 +506,33 @@ fn bounds_watches_serializes_framing_and_stops_promptly() {
     mcp.close_stdin();
     assert!(mcp.wait_ok(), "MCP did not stop while watches were active");
 }
+
+#[test]
+#[rustfmt::skip]
+fn notify_modes_filter_subscription_updates() {
+    let fixture = Fixture::new();
+    let add = |id: &str, status: &str, notify: &str| {
+        fixture.update(|state| {
+            state.tasks.insert(id.to_owned(), json!({"id":id,"status":status,"notify":notify,"output":format!("result-secret-{id}")}));
+        });
+    };
+    add("silent-done", "completed", "silent");
+    add("failure-done", "completed", "failure");
+    add("failure-bad", "failed", "failure");
+    add("completion-bad", "failed", "completion");
+    add("running-silent", "running", "silent");
+    let mut mcp = owner(&fixture);
+    mcp.req(1, "initialize", Some(json!({})));
+    sub_ok(&mut mcp, 2, "silent-done");
+    sub_ok(&mut mcp, 3, "failure-done");
+    sub_ok(&mut mcp, 4, "completion-bad");
+    sub_ok(&mut mcp, 5, "running-silent");
+    fixture.set("running-silent", "completed");
+    sub_ok(&mut mcp, 6, "failure-bad");
+    assert_eq!(update(&mcp)["params"]["uri"], uri("failure-bad").as_str());
+    ping(&mut mcp, 7);
+    mcp.quiet();
+    assert_eq!(task_body(&read_task(&mut mcp, 8, "silent-done"))["status"], "completed");
+    mcp.close_stdin();
+    assert!(mcp.wait_ok());
+}
