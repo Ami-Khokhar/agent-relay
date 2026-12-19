@@ -2,6 +2,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 use std::{cmp::Ordering, sync::OnceLock};
 
+const MAX_TAG: usize = 256;
 const API_URL: &str = "https://api.github.com/repos/Ami-Khokhar/agent-relay/releases?per_page=20";
 const RELEASE_URL: &str = "https://github.com/Ami-Khokhar/agent-relay/releases/tag/";
 
@@ -117,7 +118,7 @@ pub fn read_releases(input: impl std::io::Read) -> Result<Value, String> {
 }
 
 pub fn validate_stable(tag: &str) -> Result<(), String> {
-    if tag.chars().count() > 256 || !Version::parse(tag)?.pre.is_empty() {
+    if tag.chars().count() > MAX_TAG || !Version::parse(tag)?.pre.is_empty() {
         return Err("release tag must be a stable version of at most 256 characters".into());
     }
     Ok(())
@@ -195,7 +196,7 @@ pub fn discover(
         ) else {
             continue;
         };
-        if tag.chars().count() > 256 {
+        if tag.chars().count() > MAX_TAG {
             continue;
         }
         let Ok(version) = Version::parse(tag) else {
