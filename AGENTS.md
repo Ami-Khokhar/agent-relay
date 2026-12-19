@@ -11,7 +11,7 @@
 4. Before shipping run `python3 -m unittest discover -s test -p 'test_*.py'`
    and `git diff --check`. Record skips, platform limits and the actual results.
 
-Coding agents working in this repository can use
+Coding agents working in this repository should use
 [verify-work](.agents/skills/verify-work/SKILL.md) to assess evidence and product
 quality before delivery.
 

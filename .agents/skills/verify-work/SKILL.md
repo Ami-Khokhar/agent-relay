@@ -59,7 +59,8 @@ use the checkout-local target so the reference checks exercise the fresh binary
 at `rust/relay/target/debug/agent-relay`.
 
 ```sh
-( unset CARGO_TARGET_DIR
+( set -e
+  export CARGO_TARGET_DIR="$PWD/rust/relay/target"
   cargo test --locked --manifest-path rust/relay/Cargo.toml
   cargo build --locked --manifest-path rust/relay/Cargo.toml
   python3 rust/relay/tests/parity.py
