@@ -285,6 +285,24 @@ class ReleaseDiscoveryParity(unittest.TestCase):
 
 
 class ReleaseManifestParity(unittest.TestCase):
+    def test_verify_inventory_cli_and_owner_restriction(self):
+        import hashlib
+        import tempfile
+        tag, commit = 'v1.2.3', 'a' * 40
+        manifest = {'schema': 'agent-relay.update/v1', 'repository': 'Ami-Khokhar/agent-relay',
+                    'tag': tag, 'version': tag, 'commit': commit,
+                    'files': [{'path': 'a', 'mode': '100644', 'sha256': hashlib.sha256(b'hello').hexdigest()}]}
+        with tempfile.TemporaryDirectory() as stage:
+            Path(stage, 'a').write_bytes(b'hello')
+            args = [str(BINARY), 'release', 'verify-inventory', '--stage', stage, '--tag', tag, '--commit', commit]
+            proc = subprocess.run(args, input=json.dumps(manifest), text=True, capture_output=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(json.loads(proc.stdout)['fileCount'], 1)
+            env = dict(os.environ, AGENT_RELAY_WORKER_TOKEN='worker')
+            proc = subprocess.run(args, input=json.dumps(manifest), text=True, capture_output=True, env=env)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn('owner', proc.stderr)
+
     def test_manifest_schema_and_digest(self):
         sys.path.insert(0, str(ROOT / 'src'))
         try:
