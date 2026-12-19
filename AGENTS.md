@@ -11,6 +11,9 @@
 4. Before shipping run `python3 -m unittest discover -s test -p 'test_*.py'`
    and `git diff --check`. Record skips, platform limits and the actual results.
 
+Use [verify-work](.agents/skills/verify-work/SKILL.md) to assess evidence and
+product quality before delivery.
+
 Use synthetic agents, disposable state and loopback services. Routine checks
 need no live provider keys, Funnel, deployment or installer changes. Keep
 the managed review protocol and shared factory standard below intact.
