@@ -78,6 +78,60 @@ fn snapshot(state: &Path, run: &str) -> Result<Value, String> {
     let db = crate::team_db::open_read(state.join("teams.sqlite3")).map_err(|e| e.to_string())?;
     crate::teams::snapshot(&db, run, true)?.ok_or_else(|| "run not found".to_owned())
 }
+
+fn rollback(
+    state: &Path,
+    run: &str,
+    assignment: &str,
+    id: &str,
+    revision: i64,
+    resume: &crate::team_attempt::Resume<'_>,
+) -> Result<(), (u16, Value)> {
+    match crate::team_attempt::abort_resume(state, run, assignment, id, revision, resume) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err((
+            500,
+            json!({"error":"resume_rollback_incomplete","message":"Resume changed during admission; inspect the attempt before retrying"}),
+        )),
+        Err(e) => Err((
+            500,
+            json!({"error":"resume_rollback_incomplete","message":e}),
+        )),
+    }
+}
+
+fn record_submission_unknown(
+    state: &Path,
+    run: &str,
+    id: &str,
+    task_id: Option<&str>,
+    task: &Value,
+) -> (u16, Value) {
+    if let Err(e) = persist(state, run, id, task_id, "submission_unknown", Some(task)) {
+        return (500, json!({"error":"submission_unknown","message":e}));
+    }
+    (
+        502,
+        json!({"error":"submission_unknown","message":"Task submission returned an unexpected response"}),
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SubmissionResponse {
+    Accepted,
+    Unknown,
+    Refused,
+}
+
+fn classify_submission(code: u16, task_id: Option<&str>) -> SubmissionResponse {
+    if (code == 200 || code == 202) && task_id.is_some() {
+        SubmissionResponse::Accepted
+    } else if task_id.is_some() || code < 400 {
+        SubmissionResponse::Unknown
+    } else {
+        SubmissionResponse::Refused
+    }
+}
 pub fn dispatch(
     engine: &Arc<Engine>,
     state: &Path,
@@ -148,7 +202,7 @@ pub fn dispatch_inner(
             return (500, json!({"error":"internal_error","message":e}));
         }
         if let Some(resume) = resume {
-            match crate::team_attempt::abort_resume(
+            if let Err(response) = rollback(
                 state,
                 run,
                 assignment,
@@ -156,19 +210,7 @@ pub fn dispatch_inner(
                 attempt["assignment_revision"].as_i64().unwrap_or(0),
                 resume,
             ) {
-                Ok(true) => {}
-                Ok(false) => {
-                    return (
-                        500,
-                        json!({"error":"resume_rollback_incomplete","message":"Resume changed during admission; inspect the attempt before retrying"}),
-                    )
-                }
-                Err(e) => {
-                    return (
-                        500,
-                        json!({"error":"resume_rollback_incomplete","message":e}),
-                    )
-                }
+                return response;
             }
         }
         (status, result)
@@ -262,60 +304,29 @@ pub fn dispatch_inner(
         },
     );
     let task_id = task["id"].as_str();
-    if !(code == 200 || code == 202) || task_id.is_none() {
-        if let Some(task_id) = task_id {
-            if let Err(e) = persist(
-                state,
-                run,
-                id,
-                Some(task_id),
-                "submission_unknown",
-                Some(&task),
-            ) {
-                return (500, json!({"error":"submission_unknown","message":e}));
+    match classify_submission(code, task_id) {
+        SubmissionResponse::Accepted => {}
+        SubmissionResponse::Unknown => {
+            return record_submission_unknown(state, run, id, task_id, &task);
+        }
+        SubmissionResponse::Refused => {
+            if let Err(e) = persist(state, run, id, None, "failed", Some(&task)) {
+                return (500, json!({"error":"team_persistence_error","message":e}));
             }
-            return (
-                502,
-                json!({"error":"submission_unknown","message":"Task submission returned an unexpected response"}),
-            );
-        }
-        if code < 400 {
-            if let Err(e) = persist(state, run, id, None, "submission_unknown", Some(&task)) {
-                return (500, json!({"error":"submission_unknown","message":e}));
-            }
-            return (
-                502,
-                json!({"error":"submission_unknown","message":"Task submission returned an unexpected response"}),
-            );
-        }
-        if let Err(e) = persist(state, run, id, None, "failed", Some(&task)) {
-            return (500, json!({"error":"team_persistence_error","message":e}));
-        }
-        if let Some(resume) = resume {
-            match crate::team_attempt::abort_resume(
-                state,
-                run,
-                assignment,
-                id,
-                attempt["assignment_revision"].as_i64().unwrap_or(0),
-                resume,
-            ) {
-                Ok(true) => {}
-                Ok(false) => {
-                    return (
-                        500,
-                        json!({"error":"resume_rollback_incomplete","message":"Resume changed during admission; inspect the attempt before retrying"}),
-                    )
-                }
-                Err(e) => {
-                    return (
-                        500,
-                        json!({"error":"resume_rollback_incomplete","message":e}),
-                    )
+            if let Some(resume) = resume {
+                if let Err(response) = rollback(
+                    state,
+                    run,
+                    assignment,
+                    id,
+                    attempt["assignment_revision"].as_i64().unwrap_or(0),
+                    resume,
+                ) {
+                    return response;
                 }
             }
+            return (if code >= 400 { code } else { 502 }, task);
         }
-        return (if code >= 400 { code } else { 502 }, task);
     }
     if let Err(e) = engine.flush_team(id) {
         return (500, json!({"error":"team_persistence_error","message":e}));
@@ -326,5 +337,55 @@ pub fn dispatch_inner(
             json!({"attempt":v["attempts"].as_array().and_then(|items| items.iter().find(|a| a["id"] == id)).cloned().unwrap_or(attempt)}),
         ),
         Err(e) => (500, json!({"error":"internal_error","message":e})),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    fn state() -> (PathBuf, Connection) {
+        let dir = std::env::temp_dir().join(format!("team-dispatch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let db = Connection::open(dir.join("teams.sqlite3")).unwrap();
+        db.execute_batch(include_str!("team_schema.sql")).unwrap();
+        db.execute_batch("INSERT INTO runs VALUES('run','objective','lead','build',NULL,1,0,'{}',0,0,NULL); INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,created,updated) VALUES('attempt','run','assignment',1,'request','prompt','research','preparing',0,0);").unwrap();
+        (dir, db)
+    }
+
+    #[test]
+    fn ambiguous_submission_responses_remain_unknown() {
+        for (code, task_id, response) in [
+            (200, None, json!({"message":"unexpected success body"})),
+            (
+                409,
+                Some("task-1"),
+                json!({"id":"task-1","error":"unexpected refusal"}),
+            ),
+        ] {
+            let (dir, db) = state();
+            assert_eq!(
+                classify_submission(code, task_id),
+                SubmissionResponse::Unknown
+            );
+            let result = record_submission_unknown(&dir, "run", "attempt", task_id, &response);
+            assert_eq!(result.0, 502);
+            let (status, actual_task, stored_result): (String, Option<String>, String) = db
+                .query_row(
+                    "SELECT status,task_id,result FROM attempts WHERE id='attempt'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(status, "submission_unknown");
+            assert_eq!(actual_task.as_deref(), task_id);
+            assert_eq!(
+                serde_json::from_str::<Value>(&stored_result).unwrap(),
+                response
+            );
+            drop(db);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 }

@@ -232,6 +232,22 @@ class Parity(unittest.TestCase):
 
 
 class ReleaseDiscoveryParity(unittest.TestCase):
+    def test_check_refuses_worker_and_invalid_version(self):
+        env = os.environ.copy()
+        keys = ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID')
+        for key in keys:
+            env.pop(key, None)
+        for key in keys:
+            proc = subprocess.run([str(BINARY), 'release', 'check', '--installed', '1.0.0'],
+                                  env={**env, key: 'test'}, capture_output=True, text=True, timeout=15)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn('only to the relay owner', proc.stderr)
+        proc = subprocess.run([str(BINARY), 'release', 'check', '--installed', '01.0.0'],
+                              env=env, capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn('not semantic versioning', proc.stderr)
+
+
     def test_installed_release_discovery(self):
         sys.path.insert(0, str(ROOT / 'src'))
         try:
