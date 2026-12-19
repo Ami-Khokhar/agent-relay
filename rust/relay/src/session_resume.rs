@@ -260,7 +260,15 @@ fn steer_base(
     v
 }
 fn steer_finish(state: &Path, e: Value, new_state: &str, reason: &str) -> (u16, Value) {
-    let mut v = transition(state, e, new_state, reason);
+    let trigger = e["triggerId"].as_str().unwrap_or("").to_owned();
+    let expected = if e["state"] == "pending" {
+        None
+    } else {
+        e["state"].as_str()
+    };
+    let Some(mut v) = set_state(state, &e, expected, new_state, reason) else {
+        return current(state, &trigger).map(steer_dup).unwrap_or((200, e));
+    };
     v["duplicate"] = json!(false);
     v["fallback"] = if new_state == "accepted" {
         Value::Null
@@ -354,7 +362,9 @@ pub fn steer_attempt(engine: &crate::engine::Engine, state: &Path, agents: &[Val
     if let Some(reason) = steer_suppress(engine, event).0 {
         return steer_finish(state, claimed, "suppressed", reason);
     }
-    let dispatching = transition(state, claimed, "dispatching", "dispatching");
+    let Some(dispatching) = set_state(state, &claimed, Some("claimed"), "dispatching", "dispatching") else {
+        return current(state, &format!("steer:{event}")).map(steer_dup).unwrap_or((200, claimed));
+    };
     let (href, ws) = (binding["harnessRef"].as_str().unwrap_or(""), binding["workspace"].as_str().unwrap_or(""));
     match crate::adapter::steer_session(&agent, sid, aid, href, ws, event, message, urgency) {
         Some(v) if v["status"] == "accepted" => steer_finish(state, dispatching, "accepted", "ok"),
