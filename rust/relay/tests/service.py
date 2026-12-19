@@ -113,12 +113,44 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
 json.load(sys.stdin)
 print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","output":json.dumps(sys.argv[1:])}))
 ''')
+        probe_worker = Path(self.tmp.name) / 'probe-worker.py'
+        probe_worker.write_text('''import json, os, sys, time
+req = json.load(sys.stdin)
+if req.get("operation") != "probeSession":
+    print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", "output": req["task"]["input"]}))
+    sys.exit()
+ref = req["harnessRef"]
+ctl = {}
+cpath = os.environ.get("PROBE_CONTROL_FILE", "")
+if os.path.exists(cpath):
+    ctl = json.load(open(cpath))
+behavior = ctl.get(ref) or ("busy" if ref.startswith("busy-") else "garbage" if ref.startswith("garbage-") else "slow" if ref.startswith("slow-") else "expired" if ref.startswith("expired-") else "mismatch" if ref.startswith("mismatch-") else "ws-mismatch" if ref.startswith("ws-") else "idle")
+if behavior == "slow":
+    time.sleep(3)
+if behavior == "garbage":
+    print("not json")
+    sys.exit()
+print(json.dumps({"protocolVersion": "relay.adapter/v1", "operation": "probeSession", "status": "idle" if behavior in ("mismatch", "ws-mismatch") else behavior if behavior in ("idle", "busy", "expired") else "unknown", "harnessRef": "different-ref" if behavior == "mismatch" else ref, "workspace": "/different-workspace" if behavior == "ws-mismatch" else req["workspace"], "canSteer": ref.startswith("steer-")}))
+''')
+        self.probe_control = Path(self.tmp.name) / 'probe-control.json'
+        self.probe_control.write_text('{}')
         self.worker_result = Path(self.tmp.name) / 'worker-result.json'
         self.received = []
         received = self.received
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
-                received.append((json.loads(self.rfile.read(int(self.headers['Content-Length']))), dict(self.headers)))
+                parsed = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                if parsed.get('operation') == 'probeSession':
+                    ref = parsed.get('harnessRef', '')
+                    if ref.startswith('garbage-'):
+                        body, ctype = b'not json', 'text/plain'
+                    else:
+                        status = 'busy' if ref.startswith('busy-') else 'expired' if ref.startswith('expired-') else 'unknown' if ref.startswith('unknown-') else 'idle'
+                        body = json.dumps({'protocolVersion': 'relay.adapter/v1', 'operation': 'probeSession', 'status': status, 'harnessRef': 'different-ref' if ref.startswith('mismatch-') else ref, 'workspace': parsed.get('workspace', ''), 'canSteer': ref.startswith('steer-')}).encode()
+                        ctype = 'application/json'
+                    self.send_response(200); self.send_header('Content-Type', ctype); self.send_header('Content-Length', str(len(body)))
+                    self.end_headers(); self.wfile.write(body); return
+                received.append((parsed, dict(self.headers)))
                 body = json.dumps({'protocolVersion': 'relay.adapter/v1', 'status': 'completed', 'output': 'http success'}).encode()
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
@@ -153,6 +185,10 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
             {'id': 'slow-team-worker', 'type': 'stdio', 'command': sys.executable,
              'args': [str(slow_team_worker)], 'allowedRoots': [str(source_repo)],
              'env': {'TEAM_TOKEN_FILE': str(self.team_token_file)}},
+            {'id': 'probe-stdio', 'type': 'stdio', 'command': sys.executable, 'args': [str(probe_worker)], 'sessionResume': {'enabled': True}, 'env': {'PROBE_CONTROL_FILE': str(self.probe_control)}},
+            {'id': 'probe-steer', 'type': 'stdio', 'command': sys.executable, 'args': [str(probe_worker)], 'sessionResume': {'enabled': True, 'canSteer': True}, 'env': {'PROBE_CONTROL_FILE': str(self.probe_control)}},
+            {'id': 'probe-noopt', 'type': 'stdio', 'command': sys.executable, 'args': [str(probe_worker)], 'env': {'PROBE_CONTROL_FILE': str(self.probe_control)}},
+            {'id': 'probe-http', 'type': 'http', 'url': 'http://127.0.0.1:%d/' % server.server_port, 'sessionResume': {'enabled': True}},
         ]}))
         self.env = dict(os.environ, AGENT_RELAY_STATE_DIR=self.tmp.name,
                         AGENT_RELAY_TOKEN=TOKEN, AGENT_RELAY_PORT=str(self.port),
@@ -471,6 +507,86 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
         _, listing = self.request('GET', '/v1/sessions')
         self.assertEqual(listing['sessions'][0]['sessionId'], session_id)
         self.assertEqual(listing['sessions'][0]['name'], 'Second')
+
+    def test_session_capability_identifies_only_idle_bound_sessions(self):
+        workspace = str(Path(self.tmp.name).resolve())
+        def named(name):
+            status, session = self.request('POST', '/v1/sessions', {'name': name})
+            self.assertEqual(status, 201, session)
+            return session['sessionId']
+        def bind(sid, agent='probe-stdio', ref='ref', ws=None, token=TOKEN):
+            return self.request('POST', '/v1/sessions/%s/harness-bindings' % sid, {'agentId': agent, 'harnessRef': ref, 'workspace': ws or workspace}, token=token)
+        def cap(sid, agent='probe-stdio', token=TOKEN):
+            return self.request('GET', '/v1/sessions/%s/capability?agentId=%s' % (sid, agent), token=token)
+
+        idle_sid = named('cap idle')
+        self.assertEqual((cap(idle_sid)[1]['state'], cap(idle_sid)[1]['canResume']), ('unbound', False))
+        self.assertFalse(cap(idle_sid, 'probe-noopt')[1]['supported'])
+        self.assertEqual(bind(idle_sid, 'probe-noopt', 'idle-ref')[0], 409)
+        self.assertEqual(bind(idle_sid, 'echo', 'idle-ref')[1]['error'], 'unsupported_agent')
+        self.assertEqual(bind('missing-session', 'probe-stdio', 'idle-ref')[1]['error'], 'unknown_session')
+        self.assertEqual(bind(idle_sid, 'missing-agent', 'idle-ref')[0], 404)
+        for bad_ws in ('relative', '/definitely/missing'):
+            self.assertEqual(bind(idle_sid, 'probe-stdio', 'idle-ref', ws=bad_ws)[0], 400, bad_ws)
+        status, bound = bind(idle_sid, 'probe-stdio', 'idle-ref')
+        self.assertEqual((status, bound['owner'], bound['revision'], bound['revoked']), (201, 'owner', 1, False))
+        self.assertEqual(bind(idle_sid, 'probe-stdio', 'idle-ref')[0], 200)
+        self.assertEqual(bind(idle_sid, 'probe-stdio', 'other-ref')[0], 409)
+        Path(self.tmp.name, 'other-ws').mkdir()
+        self.assertEqual(bind(idle_sid, 'probe-stdio', 'idle-ref', ws=str(Path(self.tmp.name, 'other-ws').resolve()))[0], 409)
+        self.assertEqual(bind(named('cap other'), 'probe-stdio', 'idle-ref')[0], 409)
+        status, view = cap(idle_sid)
+        self.assertEqual((status, view['state'], view['reason'], view['canResume'], view['canSteer'], view['harnessRef'], view['workspace'], view['relayActiveTasks'], view['checkedAt'] is not None), (200, 'idle', 'ok', True, False, 'idle-ref', workspace, 0, True))
+        for agent, ref, expected in (('probe-steer', 'steer-ref', True), ('probe-stdio', 'steer-plain-ref', False)):
+            sid = named('cap ' + ref)
+            self.assertEqual(bind(sid, agent, ref)[0], 201)
+            self.assertEqual(cap(sid, agent)[1]['canSteer'], expected)
+        for ref, agent, state, reason in (
+                ('busy-ref', 'probe-stdio', 'busy', 'probe_busy'), ('http-idle-ref', 'probe-http', 'idle', 'ok'),
+                ('garbage-http-ref', 'probe-http', 'unknown', 'probe_unknown'), ('mismatch-ref', 'probe-stdio', 'unknown', 'probe_mismatch'),
+                ('ws-ref', 'probe-stdio', 'unknown', 'probe_mismatch'), ('expired-ref', 'probe-stdio', 'unknown', 'probe_unknown'),
+                ('garbage-ref', 'probe-stdio', 'unknown', 'probe_unknown'), ('slow-ref', 'probe-stdio', 'unknown', 'probe_unknown')):
+            sid = named('cap ' + ref)
+            self.assertEqual(bind(sid, agent, ref)[0], 201, ref)
+            view = cap(sid, agent)[1]
+            self.assertEqual((view['state'], view['reason'], view['canResume']), (state, reason, state == 'idle'), ref)
+        task = self.submit('slow', 'hold idle session', sessionId=idle_sid)
+        self.wait(task, ('running',))
+        view = cap(idle_sid)[1]
+        self.assertEqual((view['state'], view['reason'], view['relayActiveTasks']), ('busy', 'relay_busy', 1))
+        self.assertEqual(self.request('DELETE', '/v1/tasks/' + task['id'])[1]['status'], 'cancelled')
+        self.assertEqual(self.wait(task)['status'], 'cancelled')
+        self.assertEqual(cap(idle_sid)[1]['state'], 'idle')
+        hist_sid = named('cap history')
+        self.assertEqual(self.wait(self.submit('echo', 'done', sessionId=hist_sid))['status'], 'completed')
+        self.assertEqual(cap(hist_sid)[1]['state'], 'unbound')
+        self.assertEqual(cap(idle_sid, token=None)[0], 401)
+        status, denied = cap(idle_sid, token='wrong')
+        self.assertEqual((status, 'idle-ref' in json.dumps(denied)), (403, False))
+        self.assertEqual(bind(named('cap fresh'), 'probe-stdio', 'sneaky-ref', token='wrong')[0], 403)
+        self.assertEqual(self.wait(self.submit('lead', 'stdio input'))['status'], 'completed')
+        status, denied = cap(idle_sid, token=json.loads(self.worker_result.read_text())['token'])
+        self.assertEqual((status, 'idle-ref' in json.dumps(denied)), (403, False))
+        self.assertEqual(self.request('GET', '/v1/sessions/%s/capability' % idle_sid)[0], 400)
+        self.assertEqual(self.request('POST', '/v1/sessions/%s/capability?agentId=probe-stdio' % idle_sid, {})[0], 405)
+        revoke_path = '/v1/sessions/%s/harness-bindings/probe-stdio/revoke' % idle_sid
+        status, revoked = self.request('POST', revoke_path, {})
+        self.assertEqual((status, revoked['revoked'], revoked['revision']), (200, True, 2))
+        view = cap(idle_sid)[1]
+        self.assertEqual((view['state'], view['harnessRef'], view['canResume']), ('revoked', None, False))
+        self.assertEqual(self.request('POST', revoke_path, {})[1]['revision'], 2)
+        self.assertEqual(self.request('POST', '/v1/sessions/%s/harness-bindings/probe-http/revoke' % idle_sid, {})[0], 404)
+        self.assertEqual(bind(idle_sid, 'probe-stdio', 'idle-ref')[0], 201)
+        self.assertEqual(cap(idle_sid)[1]['state'], 'idle')
+        restart_sid = named('cap restart')
+        self.assertEqual(bind(restart_sid, 'probe-stdio', 'restart-ref')[0], 201)
+        self.assertEqual(cap(restart_sid)[1]['state'], 'idle')
+        self.probe_control.write_text(json.dumps({'restart-ref': 'mismatch'}))
+        self.stop(); self.start()
+        view = cap(restart_sid)[1]
+        self.assertEqual((view['state'], view['reason']), ('unknown', 'probe_mismatch'))
+        self.probe_control.write_text('{}')
+        self.assertEqual(cap(restart_sid)[1]['state'], 'idle')
 
     def test_http_adapter(self):
         task = self.submit('http', 'http input')

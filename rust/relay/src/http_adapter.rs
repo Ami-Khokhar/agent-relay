@@ -21,6 +21,43 @@ fn failure(status: &str, error: &str) -> Value {
     json!({"status":status,"output":"","error":error})
 }
 
+pub fn probe_session(agent: &Value, sid: &str, href: &str, ws: &str) -> Option<Value> {
+    let url = url::Url::parse(agent.get("url")?.as_str()?).ok()?;
+    let host = url.host_str().unwrap_or("").trim_matches(&['[', ']'][..]);
+    if url.scheme() != "http"
+        || !host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    if IN_FLIGHT.fetch_add(1, Ordering::SeqCst) >= 32 {
+        IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+        return None;
+    }
+    let _slot = Slot;
+    let client = ureq::AgentBuilder::new()
+        .redirects(0)
+        .try_proxy_from_env(false)
+        .timeout(Duration::from_millis(crate::session_capability::TIMEOUT_MS))
+        .build();
+    let document = json!({"protocolVersion":"relay.adapter/v1","operation":"probeSession","sessionId":sid,"harnessRef":href,"workspace":ws,"timeoutMs":crate::session_capability::TIMEOUT_MS});
+    let response = client
+        .post(url.as_str())
+        .set("content-type", "application/json")
+        .send_json(document)
+        .ok()?;
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .take((LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > LIMIT {
+        return None;
+    }
+    crate::session_capability::valid_probe(&serde_json::from_slice::<Value>(&bytes).ok()?)
+}
 pub fn run(agent: &Value, task: &Value, cancel: &AtomicBool) -> Value {
     if cancel.load(Ordering::Relaxed) {
         return failure("cancelled", "Task cancelled");
