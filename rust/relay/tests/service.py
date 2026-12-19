@@ -19,6 +19,8 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'src'))
+sys.path.insert(0, str(ROOT / 'test'))
+from relay_helpers import Relay, PYTHON
 import artifact_store
 import delivery
 import team_history
@@ -239,6 +241,61 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
                 return value
             time.sleep(.05)
         self.fail('workflow did not finish: %s' % value)
+
+    def test_imports_python_workflow_history_without_replaying(self):
+        self.stop()
+        python = Relay({'id': 'echo', 'command': PYTHON, 'args': ['-c', 'import sys; print(sys.argv[1])']},
+                       env={'AGENT_RELAY_STATE_DIR': self.tmp.name})
+        self.addCleanup(python.close)
+        status, submitted = python.request('POST', '/v1/workflows', {'name': 'legacy', 'steps': [
+            {'id': 'first', 'agentId': 'echo', 'input': 'original'},
+            {'id': 'second', 'agentId': 'echo', 'needs': ['first'], 'input': '{{first.output}}'},
+        ]})
+        self.assertEqual(status, 202)
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            _, original = python.request('GET', '/v1/workflows/' + submitted['id'])
+            if original['status'] == 'completed':
+                break
+            time.sleep(.02)
+        self.assertEqual(original['status'], 'completed')
+        python.close()
+        self.start()
+        path = Path(self.tmp.name) / 'workflows' / (submitted['id'] + '.jsonl')
+        journal = path.read_bytes()
+        before = self.request('GET', '/v1/history/tasks?workflowId=' + submitted['id'])[1]['tasks']
+        status, imported = self.request('GET', '/v1/workflows/' + submitted['id'])
+        self.assertEqual(status, 200, imported)
+        self.assertEqual(imported['status'], 'completed')
+        self.assertEqual([s['output'] for s in imported['steps']], [s['output'] for s in original['steps']])
+        self.assertEqual(self.request('GET', '/v1/workflows/' + submitted['id'])[1], imported)
+        self.assertIn(submitted['id'], [v['id'] for v in self.request('GET', '/v1/workflows')[1]['workflows']])
+        self.assertEqual(self.request('POST', '/v1/workflows/' + submitted['id'] + '/resume')[0], 409)
+        self.assertEqual(self.request('DELETE', '/v1/workflows/' + submitted['id'])[0], 409)
+        self.assertEqual(path.read_bytes(), journal)
+        self.assertFalse((Path(self.tmp.name) / 'workflows-native' / (submitted['id'] + '.json')).exists())
+        self.assertEqual(self.request('GET', '/v1/history/tasks?workflowId=' + submitted['id'])[1]['tasks'], before)
+
+        bad_id = 'wf-' + 'f' * 32
+        bad = path.parent / (bad_id + '.jsonl')
+        bad.write_bytes(journal + b'{broken')
+        status, result = self.request('GET', '/v1/workflows/' + bad_id)
+        self.assertEqual((status, result['error']), (500, 'python_workflow_import_error'))
+        self.assertEqual(self.request('GET', '/v1/workflows')[0], 500)
+        self.assertEqual(bad.read_bytes(), journal + b'{broken')
+        bad.unlink()
+        for kind in ('symlink', 'fifo', 'oversized'):
+            if kind == 'symlink':
+                bad.symlink_to(path)
+            elif kind == 'fifo':
+                os.mkfifo(bad)
+            else:
+                with bad.open('wb') as handle:
+                    handle.truncate(16 * 1024 * 1024 + 1)
+            with self.subTest(kind=kind):
+                status, result = self.request('GET', '/v1/workflows/' + bad_id)
+                self.assertEqual((status, result['error']), (500, 'python_workflow_import_error'))
+            bad.unlink()
 
     def test_workflow_interpolation_replay_and_cycle(self):
         spec = {'requestId': 'workflow-replay', 'steps': [

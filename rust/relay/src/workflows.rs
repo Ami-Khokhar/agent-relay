@@ -145,6 +145,180 @@ fn load(id: &str) -> Option<Run> {
     map.insert(id.into(), r.clone());
     Some(r)
 }
+fn read_python_journal(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind, Read};
+    const MAX_JOURNAL: u64 = 16 * 1024 * 1024;
+    #[cfg(unix)]
+    let file = {
+        use std::{
+            ffi::CString,
+            os::unix::{ffi::OsStrExt, io::FromRawFd},
+        };
+        let parent = CString::new(path.parent().unwrap().as_os_str().as_bytes())
+            .map_err(|_| ErrorKind::InvalidInput)?;
+        let name = CString::new(path.file_name().unwrap().as_bytes())
+            .map_err(|_| ErrorKind::InvalidInput)?;
+        let fd = unsafe {
+            libc::open(
+                parent.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(Error::last_os_error());
+        }
+        let directory = unsafe { std::fs::File::from_raw_fd(fd) };
+        let fd = unsafe {
+            libc::openat(
+                fd,
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        drop(directory);
+        if fd < 0 {
+            return Err(Error::last_os_error());
+        }
+        unsafe { std::fs::File::from_raw_fd(fd) }
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.file_type().is_file() {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "journal is not a regular file",
+            ));
+        }
+        std::fs::File::open(path)?
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > MAX_JOURNAL {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "journal is not a regular file or exceeds 16 MiB",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_JOURNAL + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_JOURNAL {
+        return Err(Error::new(ErrorKind::InvalidData, "journal exceeds 16 MiB"));
+    }
+    Ok(bytes)
+}
+// Python journals are evidence, not executable native snapshots. Parse every record
+// before exposing any of it; a partial final write must not look like a completion.
+fn python_history(id: &str) -> Result<Option<Value>, String> {
+    if !valid_id(id) {
+        return Ok(None);
+    }
+    let path = dir()
+        .parent()
+        .unwrap()
+        .join("workflows")
+        .join(format!("{id}.jsonl"));
+    let bytes = match read_python_journal(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("Cannot read Python workflow {id}: {e}")),
+    };
+    let text =
+        std::str::from_utf8(&bytes).map_err(|e| format!("Invalid Python workflow {id}: {e}"))?;
+    if !text.ends_with('\n') {
+        return Err(format!("Incomplete Python workflow journal {id}"));
+    }
+    let mut run: Option<Value> = None;
+    for line in text.lines() {
+        let record: Value =
+            serde_json::from_str(line).map_err(|e| format!("Invalid Python workflow {id}: {e}"))?;
+        let kind = record["type"]
+            .as_str()
+            .ok_or_else(|| format!("Invalid Python workflow record {id}"))?;
+        let at = record["at"]
+            .as_str()
+            .ok_or_else(|| format!("Missing timestamp in Python workflow {id}"))?;
+        match kind {
+            "created" if run.is_none() => {
+                let spec = &record["spec"];
+                let steps = spec["steps"]
+                    .as_array()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("Invalid Python workflow spec {id}"))?;
+                let mut ids = HashSet::new();
+                let mut converted = Vec::new();
+                for step in steps {
+                    let sid = step["id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| format!("Invalid Python workflow step {id}"))?;
+                    if !ids.insert(sid) || step["agentId"].as_str().is_none() {
+                        return Err(format!("Invalid Python workflow step {id}"));
+                    }
+                    converted.push(json!({"id":sid,"agentId":step["agentId"],"needs":step.get("needs").cloned().unwrap_or(json!([])),"needsPolicy":step.get("needsPolicy").cloned().unwrap_or(json!("all")),"status":"pending","attempts":0,"taskIds":[],"attemptTimes":[]}));
+                }
+                run = Some(
+                    json!({"id":id,"name":spec.get("name").cloned().unwrap_or(json!("workflow")),"sessionId":spec.get("sessionId").cloned().unwrap_or(json!(id)),"createdAt":at,"status":"failed","error":"python_journal_incomplete","steps":converted,"_python_history":true}),
+                );
+            }
+            "step" => {
+                let v = run
+                    .as_mut()
+                    .ok_or_else(|| format!("Python workflow {id} has no creation record"))?;
+                if record["status"] != "completed" || !record["output"].is_string() {
+                    return Err(format!("Invalid Python workflow completion {id}"));
+                }
+                let step = v["steps"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|s| s["id"] == record["step"])
+                    .ok_or_else(|| format!("Unknown Python workflow step {id}"))?;
+                for key in [
+                    "status",
+                    "output",
+                    "attempts",
+                    "startedAt",
+                    "finishedAt",
+                    "attemptTimes",
+                ] {
+                    step[key] = record[key].clone();
+                }
+            }
+            "finished" => {
+                let v = run
+                    .as_mut()
+                    .ok_or_else(|| format!("Python workflow {id} has no creation record"))?;
+                let status = record["status"]
+                    .as_str()
+                    .filter(|s| ["completed", "failed", "cancelled"].contains(s))
+                    .ok_or_else(|| format!("Invalid Python workflow status {id}"))?;
+                if status == "completed"
+                    && v["steps"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|s| s["status"] != "completed")
+                {
+                    return Err(format!("Incomplete Python workflow completion {id}"));
+                }
+                v["status"] = json!(status);
+                v["finishedAt"] = json!(at);
+                v["error"] = record["error"].clone();
+            }
+            "resumed" => {
+                let v = run
+                    .as_mut()
+                    .ok_or_else(|| format!("Python workflow {id} has no creation record"))?;
+                v["status"] = json!("failed");
+                v["finishedAt"] = Value::Null;
+                v["error"] = json!("python_journal_incomplete");
+            }
+            _ => return Err(format!("Unexpected Python workflow record {id}")),
+        }
+    }
+    run.map(Some)
+        .ok_or_else(|| format!("Python workflow {id} has no creation record"))
+}
 fn err(code: &str, message: &str) -> Value {
     json!({"error":code,"message":message})
 }
@@ -163,7 +337,7 @@ fn public(v: &Value, detail: bool, summary: bool) -> Value {
     out["steps"] = json!(steps);
     out
 }
-fn read_all() {
+fn read_all() -> Result<(), String> {
     if let Ok(entries) = std::fs::read_dir(dir()) {
         for e in entries.flatten() {
             if let Some(id) = e
@@ -176,6 +350,33 @@ fn read_all() {
             }
         }
     }
+    let source = dir().parent().unwrap().join("workflows");
+    match std::fs::read_dir(source) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|e| e.to_string())?;
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+                    continue;
+                }
+                let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !valid_id(id) || load(id).is_some() {
+                    continue;
+                }
+                if let Some(v) = python_history(id)? {
+                    runs()
+                        .lock()
+                        .unwrap()
+                        .insert(id.to_string(), Arc::new(Mutex::new(v)));
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.to_string()),
+    }
+    Ok(())
 }
 fn active_count() -> usize {
     runs()
@@ -270,7 +471,28 @@ pub fn route(
         if active_count() >= 100 {
             return (503, json!({"error":"workflow_capacity_reached"}));
         }
-        let id = format!("wf-{}", uuid::Uuid::new_v4().simple());
+        let id = {
+            let candidate = format!("wf-{}", uuid::Uuid::new_v4().simple());
+            let native = dir().join(format!("{candidate}.json"));
+            let legacy = dir()
+                .parent()
+                .unwrap()
+                .join("workflows")
+                .join(format!("{candidate}.jsonl"));
+            // A failed metadata lookup other than absence is not safe to overwrite.
+            let absent = |path| matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+            if !absent(native) || !absent(legacy) || runs().lock().unwrap().contains_key(&candidate)
+            {
+                return (
+                    500,
+                    err(
+                        "persistence_error",
+                        "Workflow ID collision or inaccessible history; retry the request",
+                    ),
+                );
+            }
+            candidate
+        };
         let mut v = body.clone();
         v["_requested_spec"] = body.clone();
         v["id"] = json!(id);
@@ -311,7 +533,9 @@ pub fn route(
         return (202, public(&v, false, false));
     }
     if path == "/v1/workflows" && method == "GET" {
-        read_all();
+        if let Err(e) = read_all() {
+            return (500, err("python_workflow_import_error", &e));
+        }
         let mut list: Vec<Value> = runs()
             .lock()
             .unwrap()
@@ -343,9 +567,27 @@ pub fn route(
     }
     let id = id.strip_suffix("/resume").unwrap_or(id);
     let id = id.strip_suffix("/wait").unwrap_or(id);
-    let Some(run) = load(id) else {
-        return (404, err("not_found", "Workflow not found"));
+    let run = match load(id) {
+        Some(run) => run,
+        None => match python_history(id) {
+            Ok(Some(v)) => {
+                let run = Arc::new(Mutex::new(v));
+                runs().lock().unwrap().insert(id.to_string(), run.clone());
+                run
+            }
+            Ok(None) => return (404, err("not_found", "Workflow not found")),
+            Err(e) => return (500, err("python_workflow_import_error", &e)),
+        },
     };
+    if run.lock().unwrap()["_python_history"] == true && (resume || method == "DELETE") {
+        return (
+            409,
+            err(
+                "python_workflow_read_only",
+                "Python workflow history cannot be resumed or changed by the native relay",
+            ),
+        );
+    }
     if resume && method == "POST" {
         let _admission = ADMISSION.lock().unwrap();
         if live().lock().unwrap().contains(id) {
