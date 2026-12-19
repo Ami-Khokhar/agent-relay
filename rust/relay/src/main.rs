@@ -11,12 +11,13 @@ mod ledger;
 mod mcp;
 mod preferences;
 mod preferences_cli;
-mod release_consent;
 mod release_checkout;
+mod release_consent;
 mod release_discovery;
 mod release_identity;
 mod release_inventory;
 mod release_manifest;
+mod release_stage;
 mod service;
 mod sessions;
 mod skills;
@@ -98,6 +99,14 @@ enum Release {
         tag: String,
         #[arg(long)]
         commit: String,
+    },
+    VerifyStage {
+        #[arg(long)]
+        stage: std::path::PathBuf,
+        #[arg(long)]
+        commit: String,
+        #[arg(long)]
+        tag: String,
     },
     InspectCheckout {
         #[arg(long)]
@@ -269,6 +278,15 @@ fn run_with(
             owner()?;
             (
                 release_manifest::validate(io::stdin().lock(), &tag, &commit)?,
+                false,
+            )
+        }
+        Command::Release {
+            action: Release::VerifyStage { stage, commit, tag },
+        } => {
+            owner()?;
+            (
+                release_stage::verify(io::stdin().lock(), &stage, &tag, &commit)?,
                 false,
             )
         }
