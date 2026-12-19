@@ -5,6 +5,9 @@ use the standard library. Integration tests need Git, temporary files, child
 processes and loopback sockets. Use synthetic fixtures and leave installed
 services alone.
 
+Use [verify-work](../.agents/skills/verify-work/SKILL.md) to check the
+requested outcome and product quality before delivery.
+
 ## First feedback
 
 ```sh
