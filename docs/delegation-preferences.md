@@ -31,6 +31,10 @@ On the native relay, a delegator may pass `notify` with `delegate` or `POST /v1/
 
 With neither a requested mode nor an owner policy, `automatic` is `all`, preserving the earlier behavior. Queued and running states never alert; they remain pull-only through task reads. Alerts cover the native outcome inbox (`GET /v1/outcomes`, which returns only alerting outcomes with their effective `notify`) and MCP task resource subscription updates. Every outcome is still persisted, and a suppressed task stays retrievable through `get_task`, `list_tasks`, and task history. An invalid `notify` is rejected with `400 invalid_notify` before a task is created, and an invalid stored `notificationMode` rejects submissions. Tasks recorded before modes existed alert as `all`. The Python relay has no `notify` field or outcomes route, so omit `notify` there. A notification is a hint to read the task. It starts no model turn and steers none.
 
+## Alert urgency and batches
+
+On the native relay, `delegate` and `POST /v1/tasks` also accept `urgency`: `routine` (default) or `urgent`. Urgency never widens `notify`: it only skips the batching wait, and only for outcomes the effective mode selects, so a silent effective mode stays silent. `GET /v1/alerts` returns immediate urgent outcomes plus ready routine summaries for the authenticated delegator. Routine outcomes batch per recipient in 60-second windows anchored at the earliest pending outcome's `finishedAt`; the response reports `pendingRoutine` until a window closes, and urgent outcomes never appear in a later batch. Reading alerts is a hint to read the task through `get_task` or `/v1/outcomes`; it starts no model turn and steers none. Omit `urgency` on the Python relay.
+
 ## Owner control
 
 Agents may read settings and propose a change, but cannot approve or apply it. Propose only for a concrete recurring problem and explain the tradeoff. The owner reviews proposals with `agent-relay preferences proposals`, then approves or dismisses them in an interactive terminal. Any policy change makes pending proposals stale. Direct CLI changes also require an interactive terminal and typing `yes`.

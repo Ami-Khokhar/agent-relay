@@ -26,6 +26,12 @@ pub fn valid_notify_mode(mode: &str) -> bool {
     NOTIFY_MODES.contains(&mode)
 }
 
+pub const URGENCIES: [&str; 2] = ["routine", "urgent"];
+
+pub fn valid_urgency(urgency: &str) -> bool {
+    URGENCIES.contains(&urgency)
+}
+
 fn notify_set(mode: &str) -> (bool, bool, bool) {
     match mode {
         "silent" => (false, false, false),
@@ -406,6 +412,9 @@ mod tests {
         assert!(alerts(Some("attention"), "cancelled"));
         assert!(!alerts(Some("attention"), "completed"));
         assert!(!alerts(Some("all"), "running"));
+        assert!(valid_urgency("routine"));
+        assert!(valid_urgency("urgent"));
+        assert!(!valid_urgency("whenever"));
     }
 }
 
