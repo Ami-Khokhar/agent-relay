@@ -434,6 +434,18 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
         self.assertNotIn('private prompt', json.dumps(self.request('GET', '/v1/tasks')[1]))
         self.assertNotIn('input', self.wait(task))
 
+    def test_owner_routes_require_owner_before_method_validation(self):
+        for path in ('/v1/inbox/peek', '/v1/history/conversations',
+                     '/v1/delegation/proposals', '/v1/history/tasks',
+                     '/v1/sessions', '/v1/workflows', '/v1/teams'):
+            with self.subTest(path=path):
+                self.assertEqual(self.request('DELETE', path, token=None)[0], 401)
+                self.assertEqual(self.request('DELETE', path, token='wrong')[0], 403)
+        for path in ('/v1/inbox/peek', '/v1/history/conversations',
+                     '/v1/delegation/proposals', '/v1/history/tasks'):
+            with self.subTest(owner_path=path):
+                self.assertEqual(self.request('DELETE', path)[0], 405)
+
     def test_echo_and_idempotency(self):
         task = self.submit(text='hello relay', requestId='stable-id')
         self.assertEqual(self.submit(text='hello relay', requestId='stable-id')['id'], task['id'])
@@ -822,6 +834,10 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
             'sourceRepo': str(self.source_repo), 'baseCommit': self.source_commit})
         self.assertIn(status, (200, 202), dispatched)
         before = store.get_run(run_id)
+        checkpoint = path + '/checkpoint'
+        self.assertEqual(self.request('POST', checkpoint, {}, token=None)[0], 401)
+        self.assertEqual(self.request('POST', checkpoint, {}, token='wrong')[0], 403)
+        self.assertEqual(self.request('GET', checkpoint)[0], 405)
         status, result = self.request('POST', path + '/checkpoint', {'assignmentId': assignment_id})
         self.assertEqual(status, 200, result)
         self.assertEqual(result['checkpoint']['commit'], self.source_commit)
@@ -1039,6 +1055,7 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
         status, minted = self.request('POST', path + '/credentials', {'participantId': 'codex'})
         self.assertEqual(status, 201, minted)
         old_token = minted['token']
+        self.assertEqual(self.request('POST', path + '/checkpoint', {}, token=old_token)[0], 403)
         status, view = self.request('GET', path, token=old_token)
         self.assertEqual(status, 200)
         serialized = json.dumps(view)
