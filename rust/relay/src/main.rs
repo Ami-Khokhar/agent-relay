@@ -20,6 +20,7 @@ mod release_inventory;
 mod release_manifest;
 mod release_receipt;
 mod release_stage;
+mod release_status;
 mod service;
 mod sessions;
 mod skills;
@@ -78,6 +79,7 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum Release {
+    Status,
     RehearseDrain {
         #[arg(long)]
         stage: std::path::PathBuf,
@@ -271,6 +273,12 @@ fn run_with(
     output: impl FnOnce(&Value, bool),
 ) -> Result<(), String> {
     let (value, pretty) = match c.command {
+        Command::Release {
+            action: Release::Status,
+        } => {
+            owner()?;
+            (release_status::status()?, false)
+        }
         Command::Release {
             action:
                 Release::RehearseDrain {
