@@ -508,7 +508,8 @@ fn route_api(
                 None => (401, json!({"error":"unauthorized"})),
             }
         }
-    } else if path == "/v1/outcomes" || path == "/v1/outcomes/pending" || path == "/v1/outcomes/ack" {
+    } else if path == "/v1/outcomes" || path == "/v1/outcomes/pending" || path == "/v1/outcomes/ack"
+    {
         let delegator = if is_owner {
             Some("owner".to_owned())
         } else {
