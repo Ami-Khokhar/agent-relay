@@ -147,6 +147,9 @@ pub fn subscribe(
     if state.closed {
         return Err((-32603, "Connection is closing".into()));
     }
+    if task["stale"] == true {
+        return Ok((json!({}), Action::None));
+    }
     if state.subscribed.contains(uri) {
         return Ok((json!({}), Action::None));
     }
@@ -224,6 +227,7 @@ fn watch_task(conn: Arc<Connection>, task_id: String, uri: String, watch: Arc<Wa
                 }
                 deliver = crate::tasks::read_task(&task_id, false, 0).is_ok_and(|fresh| {
                     terminal(fresh["status"].as_str())
+                        && fresh["stale"] != true
                         && crate::preferences::alerts(
                             fresh["notify"].as_str(),
                             fresh["status"].as_str().unwrap_or(""),

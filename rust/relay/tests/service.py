@@ -135,8 +135,49 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "operation": "probeSess
         self.probe_control = Path(self.tmp.name) / 'probe-control.json'
         self.probe_control.write_text('{}')
         self.worker_result = Path(self.tmp.name) / 'worker-result.json'
+        cancel_branch = Path(self.tmp.name) / 'cancel-branch.py'
+        cancel_branch.write_text('''import json, os, sys, time, urllib.request
+json.load(sys.stdin)
+url = os.environ["AGENT_RELAY_URL"]
+token = os.environ["AGENT_RELAY_WORKER_TOKEN"]
+def submit(agent, text):
+    req = urllib.request.Request(url + "/v1/tasks", data=json.dumps({"agentId": agent, "input": text}).encode(), headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    with urllib.request.urlopen(req) as response:
+        return json.load(response)
+quick = submit("echo", "quick child")
+child = submit("cancel-child", "child work")
+remote = submit("cancel-remote", "remote-slow")
+with open(os.environ["BRANCH_FILE"], "w") as f:
+    json.dump({"token": token, "parent": os.environ["AGENT_RELAY_PARENT_TASK_ID"], "quick": quick["id"], "child": child["id"], "remote": remote["id"]}, f)
+time.sleep(30)
+print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", "output": "branch late"}))
+''')
+        cancel_child = Path(self.tmp.name) / 'cancel-child.py'
+        cancel_child.write_text('''import json, os, sys, time, urllib.request
+json.load(sys.stdin)
+with open(os.environ["CHILD_TOKEN_FILE"], "w") as f:
+    f.write(os.environ["AGENT_RELAY_WORKER_TOKEN"])
+req = urllib.request.Request(os.environ["AGENT_RELAY_URL"] + "/v1/tasks", data=json.dumps({"agentId": "cancel-grandchild", "input": "grandchild work"}).encode(), headers={"Authorization": "Bearer " + os.environ["AGENT_RELAY_WORKER_TOKEN"], "Content-Type": "application/json"})
+with urllib.request.urlopen(req) as response:
+    json.load(response)
+time.sleep(30)
+print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", "output": "child late"}))
+''')
+        cancel_grandchild = Path(self.tmp.name) / 'cancel-grandchild.py'
+        cancel_grandchild.write_text('''import json, os, sys, time
+json.load(sys.stdin)
+with open(os.environ["GRANDCHILD_TOKEN_FILE"], "w") as f:
+    f.write(os.environ["AGENT_RELAY_WORKER_TOKEN"])
+time.sleep(30)
+print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", "output": "grandchild late"}))
+''')
+        self.branch_file = Path(self.tmp.name) / 'cancel-branch.json'
+        self.child_token_file = Path(self.tmp.name) / 'cancel-child-token'
+        self.grandchild_token_file = Path(self.tmp.name) / 'cancel-grandchild-token'
         self.received = []
+        self.remote_finished = []
         received = self.received
+        remote_finished = self.remote_finished
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
                 parsed = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
@@ -151,7 +192,10 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "operation": "probeSess
                     self.send_response(200); self.send_header('Content-Type', ctype); self.send_header('Content-Length', str(len(body)))
                     self.end_headers(); self.wfile.write(body); return
                 received.append((parsed, dict(self.headers)))
-                body = json.dumps({'protocolVersion': 'relay.adapter/v1', 'status': 'completed', 'output': 'http success'}).encode()
+                if parsed.get('task', {}).get('input') == 'remote-slow':
+                    time.sleep(2)
+                    remote_finished.append(parsed['task']['id'])
+                body = json.dumps({'protocolVersion': 'relay.adapter/v1', 'status': 'completed', 'output': 'remote late' if parsed.get('task', {}).get('input') == 'remote-slow' else 'http success'}).encode()
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
                 self.send_header('Content-Length', str(len(body)))
@@ -189,6 +233,16 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "operation": "probeSess
             {'id': 'probe-steer', 'type': 'stdio', 'command': sys.executable, 'args': [str(probe_worker)], 'sessionResume': {'enabled': True, 'canSteer': True}, 'env': {'PROBE_CONTROL_FILE': str(self.probe_control)}},
             {'id': 'probe-noopt', 'type': 'stdio', 'command': sys.executable, 'args': [str(probe_worker)], 'env': {'PROBE_CONTROL_FILE': str(self.probe_control)}},
             {'id': 'probe-http', 'type': 'http', 'url': 'http://127.0.0.1:%d/' % server.server_port, 'sessionResume': {'enabled': True}},
+            {'id': 'cancel-branch', 'type': 'stdio', 'command': sys.executable,
+             'args': [str(cancel_branch)], 'delegateTo': ['echo', 'cancel-child', 'cancel-remote'],
+             'env': {'BRANCH_FILE': str(self.branch_file)}},
+            {'id': 'cancel-child', 'type': 'stdio', 'command': sys.executable,
+             'args': [str(cancel_child)], 'delegateTo': ['cancel-grandchild'],
+             'env': {'CHILD_TOKEN_FILE': str(self.child_token_file)}},
+            {'id': 'cancel-grandchild', 'type': 'stdio', 'command': sys.executable,
+             'args': [str(cancel_grandchild)],
+             'env': {'GRANDCHILD_TOKEN_FILE': str(self.grandchild_token_file)}},
+            {'id': 'cancel-remote', 'type': 'http', 'url': 'http://127.0.0.1:%d/' % server.server_port},
         ]}))
         self.env = dict(os.environ, AGENT_RELAY_STATE_DIR=self.tmp.name,
                         AGENT_RELAY_TOKEN=TOKEN, AGENT_RELAY_PORT=str(self.port),
@@ -941,6 +995,112 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(self.request('POST', '/v1/tasks',
                                       {'agentId': 'echo', 'input': 'x', 'notify': 'all'})[0], 400)
         self.assertEqual(task_ids(), before)
+    def test_cancel_branch_cancels_descendants_not_sibling(self):
+        self.env['AGENT_RELAY_MAX_ACTIVE'] = '6'
+        self.stop()
+        self.start()
+        branch = self.submit('cancel-branch', 'branch work')
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline and not self.branch_file.exists():
+            time.sleep(.05)
+        self.assertTrue(self.branch_file.exists(), 'branch did not delegate')
+        info = json.loads(self.branch_file.read_text())
+        self.assertEqual(info['parent'], branch['id'])
+        quick = self.wait({'id': info['quick']})
+        self.assertEqual(quick['status'], 'completed')
+        child_running = self.wait({'id': info['child']}, ('running',))
+        self.assertEqual(child_running['status'], 'running')
+        remote_running = self.wait({'id': info['remote']}, ('running',))
+        self.assertEqual(remote_running['status'], 'running')
+        deadline = time.monotonic() + 8
+        grandchild_id = None
+        while time.monotonic() < deadline and not grandchild_id:
+            _, listing = self.request('GET', '/v1/tasks?limit=100')
+            grandchild_id = next((t['id'] for t in listing['tasks'] if t.get('parentTaskId') == info['child']), None)
+            time.sleep(.05)
+        self.assertIsNotNone(grandchild_id, 'child did not delegate grandchild')
+        self.assertEqual(self.wait({'id': grandchild_id}, ('running',))['status'], 'running')
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline and not (self.child_token_file.exists() and self.grandchild_token_file.exists()):
+            time.sleep(.05)
+        self.assertTrue(self.child_token_file.exists() and self.grandchild_token_file.exists())
+        sibling = self.submit('slow', 'sibling work')
+        self.assertEqual(self.wait(sibling, ('running',))['status'], 'running')
+
+        status, cancelled = self.request('DELETE', '/v1/tasks/' + branch['id'])
+        self.assertEqual(status, 200, cancelled)
+        self.assertEqual(cancelled['status'], 'cancelled')
+        self.assertEqual(cancelled['cancellation'], 'process_signal')
+        self.assertEqual(cancelled['cancellationConfirmed'], False)
+        for task_id in (info['child'], grandchild_id, info['remote']):
+            value = self.request('GET', '/v1/tasks/' + task_id)[1]
+            self.assertEqual(value['status'], 'cancelled', value)
+            self.assertEqual(value['cancelledBy'], branch['id'], value)
+        remote = self.request('GET', '/v1/tasks/' + info['remote'])[1]
+        self.assertEqual(remote['cancellation'], 'request_only')
+        self.assertEqual(remote['cancellationConfirmed'], False)
+        quick_after = self.request('GET', '/v1/tasks/' + info['quick'])[1]
+        self.assertEqual(quick_after['status'], 'completed')
+        self.assertEqual(quick_after['finishedAt'], quick['finishedAt'])
+        self.assertEqual(quick_after['stale'], True)
+        self.assertEqual(quick_after['supersededBy'], branch['id'])
+        sibling_owner = self.wait(sibling)
+        self.assertEqual(sibling_owner['status'], 'completed')
+        self.assertFalse(self.request('GET', '/v1/tasks/' + sibling['id'])[1].get('stale'))
+
+        def wait_confirmed(task_id):
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                value = self.request('GET', '/v1/tasks/' + task_id)[1]
+                if value.get('cancellationConfirmed') is True:
+                    return value
+                time.sleep(.05)
+            self.fail('local cancellation never confirmed for %s' % task_id)
+        self.assertEqual(wait_confirmed(branch['id'])['status'], 'cancelled')
+        self.assertEqual(wait_confirmed(info['child'])['status'], 'cancelled')
+
+        for token in (info['token'], self.child_token_file.read_text(), self.grandchild_token_file.read_text()):
+            self.assertEqual(self.request('POST', '/v1/tasks', {'agentId': 'echo', 'input': 'revoked'}, token=token)[0], 401)
+            self.assertEqual(self.request('GET', '/v1/tasks/' + info['child'], token=token)[0], 401)
+        self.assertEqual(self.request('GET', '/v1/outcomes', token=info['token'])[0], 401)
+
+        branch_finished = self.request('GET', '/v1/tasks/' + branch['id'])[1]['finishedAt']
+        child_finished = self.request('GET', '/v1/tasks/' + info['child'])[1]['finishedAt']
+        status, repeated = self.request('DELETE', '/v1/tasks/' + branch['id'])
+        self.assertEqual(status, 200, repeated)
+        self.assertEqual(repeated['status'], 'cancelled')
+        self.assertEqual(repeated['finishedAt'], branch_finished)
+        status, repeated_child = self.request('POST', '/v1/tasks/' + info['child'] + '/cancel', {})
+        self.assertEqual(status, 200, repeated_child)
+        self.assertEqual(repeated_child['finishedAt'], child_finished)
+        self.assertEqual(self.request('GET', '/v1/tasks/' + info['quick'])[1]['finishedAt'], quick['finishedAt'])
+
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline and info['remote'] not in self.remote_finished:
+            time.sleep(.05)
+        self.assertIn(info['remote'], self.remote_finished, 'remote adapter never finished its late result')
+        time.sleep(.3)
+        remote_late = self.request('GET', '/v1/tasks/' + info['remote'])[1]
+        self.assertEqual(remote_late['status'], 'cancelled')
+        self.assertEqual(remote_late['cancellationConfirmed'], False)
+        self.assertNotEqual(remote_late.get('output'), 'remote late')
+
+        with sqlite3.connect(Path(self.tmp.name) / 'executions.sqlite3') as db:
+            tasks = dict(db.execute('SELECT id,status FROM tasks').fetchall())
+            self.assertEqual(tasks[info['quick']], 'completed')
+            self.assertEqual(tasks[info['child']], 'cancelled')
+            self.assertEqual(tasks[info['remote']], 'cancelled')
+            self.assertEqual(tasks[grandchild_id], 'cancelled')
+            self.assertEqual(tasks[sibling['id']], 'completed')
+            outcomes = {task: (status, stale) for task, status, stale in
+                        db.execute('SELECT taskId,status,stale FROM task_outcomes')}
+            self.assertEqual(outcomes[info['quick']], ('completed', 1))
+            self.assertEqual(outcomes[info['child']], ('cancelled', 0))
+            self.assertEqual(outcomes[info['remote']], ('cancelled', 0))
+            self.assertEqual(outcomes[grandchild_id], ('cancelled', 0))
+            self.assertEqual(outcomes[sibling['id']], ('completed', 0))
+            self.assertEqual(outcomes[branch['id']], ('cancelled', 0))
+            self.assertEqual(db.execute('SELECT count(*) FROM task_outcomes WHERE taskId=?', (info['child'],)).fetchone()[0], 1)
 
     def test_cross_runtime_delivery(self):
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')

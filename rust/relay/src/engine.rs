@@ -232,6 +232,60 @@ fn now() -> String {
 fn terminal(v: &Value) -> bool {
     !matches!(v["status"].as_str(), Some("queued" | "running"))
 }
+fn cancelled_ancestor<'a>(
+    tasks: &'a HashMap<String, Task>,
+    mut cursor: Option<&'a str>,
+) -> Option<String> {
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = cursor {
+        if !seen.insert(id.to_owned()) {
+            return None;
+        }
+        let task = tasks.get(id)?;
+        if task.data["status"] == "cancelled" {
+            return Some(id.to_owned());
+        }
+        cursor = task.data["parentTaskId"].as_str();
+    }
+    None
+}
+fn subtree_ids(s: &State, root: &str) -> Vec<String> {
+    let mut children: HashMap<String, Vec<String>> = HashMap::new();
+    for task in s.tasks.values() {
+        if let Some(parent) = task.data["parentTaskId"].as_str() {
+            children
+                .entry(parent.to_owned())
+                .or_default()
+                .push(task.data["id"].as_str().unwrap_or_default().to_owned());
+        }
+    }
+    for ids in children.values_mut() {
+        ids.sort_by(|a, b| {
+            let created = |id: &String| {
+                s.tasks
+                    .get(id)
+                    .and_then(|t| t.data["createdAt"].as_str())
+                    .unwrap_or("")
+                    .to_owned()
+            };
+            created(a).cmp(&created(b)).then_with(|| a.cmp(b))
+        });
+    }
+    let mut order = Vec::new();
+    let mut queue = VecDeque::from([root.to_owned()]);
+    let mut seen = std::collections::HashSet::from([root.to_owned()]);
+    while let Some(id) = queue.pop_front() {
+        order.push(id.clone());
+        if let Some(kids) = children.get(&id) {
+            for kid in kids {
+                if seen.insert(kid.clone()) {
+                    queue.push_back(kid.clone());
+                }
+            }
+        }
+    }
+    order
+}
 fn visible(v: &Value, include: bool) -> Value {
     let mut v = v.clone();
     let input = v["input"].as_str().unwrap_or("").to_string();
@@ -336,6 +390,30 @@ impl Engine {
                 break;
             };
             let Some(id) = s.queue.remove(pos) else { break };
+            let blocked_by = s
+                .tasks
+                .get(&id)
+                .and_then(|t| cancelled_ancestor(&s.tasks, t.data["parentTaskId"].as_str()));
+            if let Some(cancelled_by) = blocked_by {
+                if let Some(task) = s.tasks.get_mut(&id) {
+                    if task.data["status"] == "queued" {
+                        task.token = None;
+                        if task.data.get("teamId").is_some() {
+                            task.team_revoked = true;
+                        }
+                        task.cancel.store(true, Ordering::SeqCst);
+                        task.data["status"] = json!("cancelled");
+                        task.data["finishedAt"] = json!(now());
+                        task.data["cancelledBy"] = json!(cancelled_by);
+                        task.data["cancellationConfirmed"] = json!(true);
+                        self.record_team(&task.data);
+                        if self.journal.record(&task.data, &task.delegator).is_err() {
+                            eprintln!("relay: failed to record task transition");
+                        }
+                    }
+                }
+                continue;
+            }
             let Some(task) = s.tasks.get_mut(&id) else {
                 continue;
             };
@@ -385,6 +463,18 @@ impl Engine {
                         engine.record_team(&t.data);
                         if engine.journal.record(&t.data, &t.delegator).is_err() {
                             eprintln!("relay: failed to record task transition");
+                        }
+                    } else if t.data["status"] == "cancelled" {
+                        let http = engine
+                            .agents
+                            .iter()
+                            .find(|a| a["id"] == t.data["agentId"])
+                            .is_some_and(|a| a["type"] == "http");
+                        if !http {
+                            t.data["cancellationConfirmed"] = json!(true);
+                        }
+                        if result["status"] != "cancelled" {
+                            t.data["lateResultSuppressed"] = json!(true);
                         }
                     }
                 }
@@ -452,6 +542,7 @@ impl Engine {
                 t.token.as_deref() == Some(token)
                     && t.data["status"] == "running"
                     && t.data.get("teamId").is_none()
+                    && cancelled_ancestor(&state.tasks, t.data["parentTaskId"].as_str()).is_none()
             })
             .and_then(|t| t.data["id"].as_str().map(str::to_owned))
     }
@@ -464,6 +555,7 @@ impl Engine {
                     && t.data["status"] == "running"
                     && !t.team_revoked
                     && t.data["teamId"].is_string()
+                    && cancelled_ancestor(&s.tasks, t.data["parentTaskId"].as_str()).is_none()
             })
             .and_then(|t| {
                 Some((
@@ -497,6 +589,7 @@ impl Engine {
                 t.token.as_deref() == Some(token)
                     && t.data["status"] == "running"
                     && t.data.get("teamId").is_none()
+                    && cancelled_ancestor(&s.tasks, t.data["parentTaskId"].as_str()).is_none()
             }) {
                 Some((id, _)) => Some(id.clone()),
                 None => return (401, json!({"error":"unauthorized"})),
@@ -757,7 +850,10 @@ impl Engine {
                 let Some(p) = s.tasks.get(parent) else {
                     return (401, json!({"error":"unauthorized"}));
                 };
-                if p.token.as_deref() != worker || p.data["status"] != "running" {
+                if p.token.as_deref() != worker
+                    || p.data["status"] != "running"
+                    || cancelled_ancestor(&s.tasks, p.data["parentTaskId"].as_str()).is_some()
+                {
                     return (401, json!({"error":"unauthorized"}));
                 }
                 let parent_agent = self.agents.iter().find(|a| a["id"] == p.data["agentId"]);
@@ -977,20 +1073,63 @@ impl Engine {
                 return (403, json!({"error":"forbidden"}));
             }
             if (cancel && method == "POST") || (!cancel && method == "DELETE") {
-                let t = s.tasks.get_mut(id).unwrap();
-                if !terminal(&t.data) {
-                    t.token = None;
-                    t.cancel.store(true, Ordering::SeqCst);
-                    t.data["status"] = json!("cancelled");
-                    t.data["finishedAt"] = json!(now());
-                    self.record_team(&t.data);
-                    if self.journal.record(&t.data, &t.delegator).is_err() {
-                        eprintln!("relay: failed to record task transition");
+                let order = subtree_ids(&s, id);
+                let wanted: std::collections::HashSet<&str> =
+                    order.iter().map(String::as_str).collect();
+                let finished = now();
+                let mut stale = Vec::new();
+                let mut result = Value::Null;
+                for task_id in &order {
+                    let Some(t) = s.tasks.get_mut(task_id) else {
+                        continue;
+                    };
+                    if terminal(&t.data) {
+                        if task_id != id && t.data["status"] != "cancelled" {
+                            t.data["stale"] = json!(true);
+                            t.data["supersededBy"] = json!(id);
+                            stale.push(task_id.clone());
+                        }
+                    } else {
+                        let was_running = t.data["status"] == "running";
+                        let http = self
+                            .agents
+                            .iter()
+                            .find(|a| a["id"] == t.data["agentId"])
+                            .is_some_and(|a| a["type"] == "http");
+                        t.token = None;
+                        if t.data.get("teamId").is_some() {
+                            t.team_revoked = true;
+                        }
+                        t.cancel.store(true, Ordering::SeqCst);
+                        t.data["status"] = json!("cancelled");
+                        t.data["finishedAt"] = json!(finished.clone());
+                        t.data["cancelledBy"] = json!(id);
+                        if was_running {
+                            t.data["cancellation"] = json!(if http {
+                                "request_only"
+                            } else {
+                                "process_signal"
+                            });
+                            t.data["cancellationConfirmed"] = json!(false);
+                        } else {
+                            t.data["cancellationConfirmed"] = json!(true);
+                        }
+                        self.record_team(&t.data);
+                        if self.journal.record(&t.data, &t.delegator).is_err() {
+                            eprintln!("relay: failed to record task transition");
+                        }
                     }
-                    self.changed.notify_all();
+                    if task_id == id {
+                        result = visible(&t.data, false);
+                    }
                 }
-                let result = visible(&t.data, false);
-                s.queue.retain(|queued| queued != id);
+                if !stale.is_empty() {
+                    if let Err(e) = self.journal.mark_stale(&stale) {
+                        eprintln!("relay: failed to mark stale outcomes: {e}");
+                    }
+                }
+                s.queue.retain(|queued| !wanted.contains(queued.as_str()));
+                self.changed.notify_all();
                 return (200, result);
             }
             if !cancel && method == "GET" {
@@ -1191,6 +1330,32 @@ mod tests {
             state.tasks.insert("new".into(), t);
         }
         assert!(engine.team_scope("new").is_some());
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn drain_cancels_queued_child_of_cancelled_parent_without_starting_it() {
+        let dir = std::env::temp_dir().join(format!("relay-drain-{}", uuid::Uuid::new_v4()));
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let engine = Engine::new(vec![], journal, &dir).unwrap();
+        {
+            let mut state = engine.state.lock().unwrap();
+            let mut parent = task("parent", "parent", "cancelled", false);
+            parent.data["finishedAt"] = json!("2024-01-01T00:00:00Z");
+            let mut child = task("child", "parent", "queued", false);
+            child.data["parentTaskId"] = json!("parent");
+            child.data["agentId"] = json!("missing");
+            state.tasks.insert("parent".into(), parent);
+            state.tasks.insert("child".into(), child);
+            state.queue.push_back("child".into());
+            engine.drain(&mut state);
+            let child = state.tasks.get("child").unwrap();
+            assert_eq!(child.data["status"], "cancelled");
+            assert_eq!(child.data["cancelledBy"], "parent");
+            assert_eq!(child.data["cancellationConfirmed"], true);
+            assert_eq!(state.active, 0);
+            assert!(state.queue.is_empty());
+        }
         drop(engine);
         std::fs::remove_dir_all(dir).unwrap();
     }
