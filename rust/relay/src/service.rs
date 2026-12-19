@@ -270,6 +270,17 @@ fn route_teams(
     }
     if let Some(id) = path
         .strip_prefix("/v1/teams/")
+        .and_then(|p| p.strip_suffix("/resume"))
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+    {
+        if method == "POST" {
+            let _guard = team_auth.lock().unwrap();
+            crate::team_resume::resume(engine, team_state, team_registry, id, body)
+        } else {
+            (405, json!({"error":"method_not_allowed"}))
+        }
+    } else if let Some(id) = path
+        .strip_prefix("/v1/teams/")
         .and_then(|p| p.strip_suffix("/checkpoint"))
         .filter(|id| !id.is_empty() && !id.contains('/'))
     {
