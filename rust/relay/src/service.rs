@@ -371,7 +371,9 @@ fn route_team_participant(
             guard.view(&run, &participant, team_state)
         }
         Some((run, participant))
-            if (method == "GET" && path == format!("/v1/teams/{run}/inbox"))
+            if (method == "GET"
+                && (path == format!("/v1/teams/{run}/inbox")
+                    || path == format!("/v1/teams/{run}/requests")))
                 || (method == "POST"
                     && (path == format!("/v1/teams/{run}/messages")
                         || path == format!("/v1/teams/{run}/ack"))) =>
