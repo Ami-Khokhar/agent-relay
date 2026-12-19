@@ -608,8 +608,14 @@ fn route_api(
             || path.ends_with("/capability")
             || path.contains("/resume-consent")
             || path.ends_with("/resume-once")
+            || path.contains("/steering-opt-in")
+            || path.ends_with("/steer")
         {
-            if path.contains("/resume-consent") || path.ends_with("/resume-once") {
+            if path.contains("/resume-consent")
+                || path.ends_with("/resume-once")
+                || path.contains("/steering-opt-in")
+                || path.ends_with("/steer")
+            {
                 crate::session_resume::route(
                     engine,
                     method,
