@@ -948,6 +948,66 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
         self.assertIn(self.request('GET', path, token=token)[0], (401, 403))
         self.assertEqual(self.request('GET', path)[0], 200)
 
+    def test_resume_after_restart_rolls_back_rejected_admission(self):
+        self.init_dispatch_repo()
+        (self.source_repo / '.git' / 'info' / 'exclude').write_text('ignored\n')
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        run = store.create_run('Resume', 'lead', [{'id': 'codex', 'agentId': 'slow-team-worker'}])
+        run_id = run['id']
+        assignment = store.assign(run_id, 'lead', 'codex', 'edit')
+        store.set_phase(run_id, 'lead', 'specification', 'Approved', approved=True)
+        store.set_phase(run_id, 'lead', 'build')
+        path = '/v1/teams/' + run_id
+        status, result = self.request('POST', path + '/dispatch', {
+            'assignmentId': assignment, 'sourceRepo': str(self.source_repo),
+            'baseCommit': self.source_commit})
+        self.assertIn(status, (200, 202), result)
+        prior = result['attempt']['id']
+        from team_worktrees import _owned_path
+        tree = _owned_path(Path(self.tmp.name), run_id, 'codex')
+        (tree / 'change').write_text('checkpoint')
+        subprocess.run(['git', '-C', str(tree), 'add', 'change'], check=True)
+        subprocess.run(['git', '-C', str(tree), 'commit', '-qm', 'checkpoint'], check=True)
+        checkpoint = subprocess.check_output(['git', '-C', str(tree), 'rev-parse', 'HEAD'], text=True).strip()
+        self.stop()
+        agents_path = Path(self.env['AGENT_RELAY_AGENTS_FILE'])
+        agents = json.loads(agents_path.read_text())
+        next(a for a in agents['agents'] if a['id'] == 'slow')['args'] = ['-c', 'sleep 30; echo "$0"']
+        agents_path.write_text(json.dumps(agents))
+        self.env['AGENT_RELAY_MAX_TASKS'] = '1'
+        self.start()
+        self.assertEqual(store.list_attempts(run_id)[0]['status'], 'interrupted')
+        (tree / '.env').write_text('synthetic')
+        subprocess.run(['git', '-C', str(tree), 'add', '.env'], check=True)
+        subprocess.run(['git', '-C', str(tree), 'commit', '-qm', 'unsafe'], check=True)
+        status, unsafe = self.request('POST', path + '/resume', {'assignmentId': assignment})
+        self.assertEqual((status, unsafe['error']), (409, 'checkpoint_unsafe'))
+        self.assertEqual(store.get_run(run_id)['assignments'][0]['revision'], 1)
+        subprocess.run(['git', '-C', str(tree), 'reset', '--hard', '-q', checkpoint], check=True)
+        occupying = self.submit('slow')
+        status, refused = self.request('POST', path + '/resume', {'assignmentId': assignment})
+        self.assertEqual((status, refused['error']), (429, 'queue_full'))
+        view = store.get_run(run_id)
+        self.assertEqual(view['assignments'][0]['revision'], 1)
+        self.assertEqual([a['id'] for a in store.list_attempts(run_id)], [prior])
+        self.assertFalse(any(e['kind'] == 'resumed' for e in view['events']))
+        orphan = _owned_path(Path(self.tmp.name), run_id, 'codex', revision=2)
+        (orphan / 'ignored').write_text('unexpected')
+        status, refused = self.request('POST', path + '/resume', {'assignmentId': assignment})
+        self.assertEqual((status, refused['error']), (400, 'worktree_error'))
+        self.assertEqual(store.get_run(run_id)['assignments'][0]['revision'], 1)
+        (orphan / 'ignored').unlink()
+        self.assertEqual(self.request('POST', '/v1/tasks/' + occupying['id'] + '/cancel', {})[0], 200)
+        self.wait(occupying)
+        status, resumed = self.request('POST', path + '/resume', {'assignmentId': assignment})
+        self.assertEqual(status, 202, resumed)
+        self.assertEqual(resumed['checkpoint'], checkpoint)
+        self.assertEqual(resumed['priorAttempt'], prior)
+        self.assertEqual(resumed['revision'], 2)
+        self.assertNotEqual(resumed['attempt']['id'], prior)
+        self.assertEqual(self.request('POST', path + '/resume', {'assignmentId': assignment})[1]['error'], 'resume_not_interrupted')
+        self.assertEqual(len(store.list_attempts(run_id)), 2)
+
     def test_native_team_attempt_survives_restart_and_replay(self):
         self.init_dispatch_repo()
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
