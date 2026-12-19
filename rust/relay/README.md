@@ -56,6 +56,7 @@ cargo run --locked -- inspect tasks --limit 50 --json
 cargo run --locked -- inspect usage --json
 cargo run --locked -- preferences show
 cargo run --locked -- preferences history
+cargo run --locked -- release check --installed 1.0.0
 cargo run --locked -- mcp
 ```
 
@@ -87,15 +88,13 @@ Prototype and implementation dispatch requires `sourceRepo` and a full `baseComm
 
 This is an opt-in CLI with a subset of relay operations, not a drop-in replacement for every Python client feature. Live requests require the relay to be running and credentials to be configured. Local inspection depends on the compatible local SQLite execution ledger and its schema. Offline inspection currently supports tasks and usage; it does not provide a local snapshot of inbox, sessions, or conversation history. The parity script covers selected behavior rather than exhaustive API equivalence.
 
-## Offline release discovery
+## Release discovery
 
 `agent-relay release discover --installed VERSION [--include-prereleases]` reads a JSON array of release metadata from standard input and prints the newest eligible offer as JSON, or `null` if none is newer. For example:
 
 ```sh
 cargo run --locked -- release discover --installed 1.0.0 < releases.json
 ```
-
-This opt-in command does not fetch releases, install updates, or change the release cache. It observes the same worker-context restrictions as other owner commands.
 
 `agent-relay release inspect-checkout --installation PATH` inspects a clean,
 user-owned canonical source checkout and returns its root, commit, and origin as
@@ -104,3 +103,5 @@ linked worktrees, package-managed locations, unsafe Git configuration, tracked
 symlinks or submodules, and dirty trees. The command is owner-only and does not
 stage or install an update. Git is selected from trusted system paths or the
 absolute executable named by `AGENT_RELAY_GIT`; its environment is isolated.
+
+`agent-relay release check --installed VERSION [--include-prereleases]` fetches metadata from the fixed GitHub API endpoint over TLS without credentials. It refuses redirects, limits requests to five seconds and responses to 512 KiB, and prints a JSON offer or `null`. It does not install updates or touch the notice cache. The offline discover command does not fetch releases, install updates, or change the release cache. It observes the same worker-context restrictions as other owner commands.

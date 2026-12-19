@@ -2,6 +2,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 use std::{cmp::Ordering, sync::OnceLock};
 
+const API_URL: &str = "https://api.github.com/repos/Ami-Khokhar/agent-relay/releases?per_page=20";
 const RELEASE_URL: &str = "https://github.com/Ami-Khokhar/agent-relay/releases/tag/";
 
 fn regex(pattern: &'static str) -> &'static Regex {
@@ -115,6 +116,56 @@ pub fn read_releases(input: impl std::io::Read) -> Result<Value, String> {
     serde_json::from_slice(&bytes).map_err(|e| format!("invalid release JSON: {e}"))
 }
 
+pub fn validate_installed(installed: &str) -> Result<(), String> {
+    Version::parse(installed).map(|_| ())
+}
+
+pub fn fetch_releases() -> Result<Value, String> {
+    fetch_from(API_URL)
+}
+
+fn fetch_from(url: &str) -> Result<Value, String> {
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout(std::time::Duration::from_secs(5))
+        .build();
+    let response = match agent
+        .get(url)
+        .set("Accept", "application/vnd.github+json")
+        .set("User-Agent", "agent-relay-release-check")
+        .call()
+    {
+        Ok(response) => response,
+        Err(ureq::Error::Status(code, _)) if (300..400).contains(&code) => {
+            return Err("release service redirected; refusing non-canonical metadata".into());
+        }
+        Err(ureq::Error::Status(code, _)) => {
+            return Err(format!(
+                "release service unavailable (HTTP {code}); try again later"
+            ));
+        }
+        Err(_) => {
+            return Err("release service unavailable; check connectivity and try again".into())
+        }
+    };
+    if (300..400).contains(&response.status()) {
+        return Err("release service redirected; refusing non-canonical metadata".into());
+    }
+    let releases = read_releases(response.into_reader()).map_err(|error| {
+        if error.starts_with("invalid release JSON") {
+            "release service returned invalid JSON".to_string()
+        } else if error.starts_with("cannot read release JSON") {
+            "release service returned an incomplete response; try again later".to_string()
+        } else {
+            error
+        }
+    })?;
+    if !releases.is_array() {
+        return Err("release service returned an invalid release list".into());
+    }
+    Ok(releases)
+}
+
 pub fn discover(
     installed: &str,
     include_prereleases: bool,
@@ -169,6 +220,61 @@ mod tests {
     use super::*;
     fn release(tag: &str, notes: &str) -> Value {
         json!({"tag_name": tag, "draft": false, "prerelease": false, "html_url": format!("{RELEASE_URL}{tag}"), "body": notes})
+    }
+    fn serve(response: Vec<u8>) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://{}/releases?per_page=20",
+            listener.local_addr().unwrap()
+        );
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            let n = stream.read(&mut request).unwrap();
+            stream.write_all(&response).unwrap();
+            String::from_utf8_lossy(&request[..n]).into_owned()
+        });
+        (url, handle)
+    }
+    fn response(status: &str, body: &[u8]) -> Vec<u8> {
+        let mut response = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(body);
+        response
+    }
+    #[test]
+    fn fetches_metadata_with_expected_headers_and_selects_offer() {
+        let body = json!([release("1.2.0", "hello"), release("1.3.0-rc.1", "preview")]).to_string();
+        let (url, server) = serve(response("200 OK", body.as_bytes()));
+        let data = fetch_from(&url).unwrap();
+        assert_eq!(discover("1.0.0", false, &data).unwrap()["version"], "1.2.0");
+        assert_eq!(
+            discover("1.0.0", true, &data).unwrap()["version"],
+            "1.3.0-rc.1"
+        );
+        let request = server.join().unwrap().to_ascii_lowercase();
+        assert!(request.starts_with("get /releases?per_page=20 "));
+        assert!(request.contains("accept: application/vnd.github+json"));
+        assert!(request.contains("user-agent: agent-relay-release-check"));
+        assert!(!request.contains("authorization:"));
+    }
+    #[test]
+    fn rejects_redirects_status_bad_json_and_oversized_responses() {
+        for (status, body, error) in [
+            ("302 Found", b"[]".to_vec(), "redirected"),
+            ("403 Forbidden", b"[]".to_vec(), "HTTP 403"),
+            ("200 OK", b"{".to_vec(), "invalid JSON"),
+            ("200 OK", b"{}".to_vec(), "invalid release list"),
+            ("200 OK", vec![b' '; 512 * 1024 + 1], "size limit"),
+        ] {
+            let (url, server) = serve(response(status, &body));
+            assert!(fetch_from(&url).unwrap_err().contains(error));
+            server.join().unwrap();
+        }
     }
     #[test]
     fn ordering_and_opt_in() {
