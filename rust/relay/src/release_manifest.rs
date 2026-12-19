@@ -72,6 +72,10 @@ fn hex(value: &str, len: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 pub fn validate(input: impl Read, tag: &str, commit: &str) -> Result<Value, String> {
+    let (manifest, digest) = parse(input, tag, commit)?;
+    Ok(json!({"sha256": digest, "fileCount": manifest["files"].as_array().unwrap().len()}))
+}
+pub(crate) fn parse(input: impl Read, tag: &str, commit: &str) -> Result<(Value, String), String> {
     crate::release_discovery::validate_stable(tag)?;
     if !hex(commit, 40) {
         return Err("commit must be 40 lowercase hexadecimal characters".into());
@@ -143,7 +147,7 @@ pub fn validate(input: impl Read, tag: &str, commit: &str) -> Result<Value, Stri
             return Err("invalid manifest file sha256".into());
         }
     }
-    Ok(json!({"sha256": format!("{:x}", Sha256::digest(&raw)), "fileCount": files.len()}))
+    Ok((manifest, format!("{:x}", Sha256::digest(&raw))))
 }
 
 #[cfg(test)]
