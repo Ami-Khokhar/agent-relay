@@ -384,16 +384,17 @@ impl Journal {
         Ok(())
     }
 
-    fn outcome_rows(&self, delegator: &str) -> Result<Vec<Value>, String> {
+    fn outcome_rows(&self, delegator: &str) -> Result<Vec<(Value, bool)>, String> {
         let db = self.db.lock().map_err(|e| e.to_string())?;
         let mut stmt = db
-            .prepare("SELECT id, taskId, delegator, status, finishedAt, notify, urgency, stale FROM task_outcomes WHERE delegator=?1 ORDER BY seq")
+            .prepare("SELECT id, taskId, delegator, status, finishedAt, notify, urgency, stale, acknowledgedAt FROM task_outcomes WHERE delegator=?1 ORDER BY seq")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([delegator], |r| {
                 let notify: Option<String> = r.get(5)?;
                 let urgency: Option<String> = r.get(6)?;
-                Ok(json!({
+                let acked: Option<String> = r.get(8)?;
+                Ok((json!({
                     "eventId": r.get::<_, String>(0)?,
                     "taskId": r.get::<_, String>(1)?,
                     "delegator": r.get::<_, String>(2)?,
@@ -402,7 +403,7 @@ impl Journal {
                     "notify": notify.unwrap_or_else(|| "all".into()),
                     "stale": r.get::<_, i64>(7)? != 0,
                     "urgency": if urgency.as_deref() == Some("urgent") { "urgent" } else { "routine" }
-                }))
+                }), acked.is_some()))
             })
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -413,12 +414,13 @@ impl Journal {
         Ok(self
             .outcome_rows(delegator)?
             .into_iter()
-            .filter(|row| {
+            .filter(|(row, _)| {
                 crate::preferences::alerts(
                     row["notify"].as_str(),
                     row["status"].as_str().unwrap_or(""),
                 )
             })
+            .map(|(row, _)| row)
             .collect())
     }
     pub fn pending_outcomes(
@@ -522,12 +524,15 @@ impl Journal {
         let rows: Vec<Value> = self
             .outcome_rows(delegator)?
             .into_iter()
-            .filter(|row| {
-                crate::preferences::alerts(
-                    row["notify"].as_str(),
-                    row["status"].as_str().unwrap_or(""),
-                )
+            .filter(|(row, acked)| {
+                !*acked
+                    && row["stale"] != true
+                    && crate::preferences::alerts(
+                        row["notify"].as_str(),
+                        row["status"].as_str().unwrap_or(""),
+                    )
             })
+            .map(|(row, _)| row)
             .collect();
         let mut urgent = Vec::new();
         let mut routine = Vec::new();
@@ -846,6 +851,19 @@ mod tests {
         assert!(revoked["urgent"].as_array().unwrap().is_empty());
         assert!(revoked["batches"].as_array().unwrap().is_empty());
         assert_eq!(revoked["pendingRoutine"], 0);
+        assert!(j
+            .acknowledge_outcome("lead-a", "task-outcome:urgent-1")
+            .unwrap());
+        for index in 0..10 {
+            assert!(j
+                .acknowledge_outcome("lead-a", &format!("task-outcome:routine-{index}"))
+                .unwrap());
+        }
+        let acked = j.alerts("lead-a", t0 + 61.0).unwrap();
+        assert!(acked["urgent"].as_array().unwrap().is_empty());
+        assert!(acked["batches"].as_array().unwrap().is_empty());
+        assert_eq!(acked["pendingRoutine"], 0);
+        assert_eq!(j.outcomes("lead-a").unwrap().len(), 11);
         drop(j);
         fs::remove_dir_all(p).unwrap();
     }
