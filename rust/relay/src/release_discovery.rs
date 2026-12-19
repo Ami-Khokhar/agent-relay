@@ -116,6 +116,13 @@ pub fn read_releases(input: impl std::io::Read) -> Result<Value, String> {
     serde_json::from_slice(&bytes).map_err(|e| format!("invalid release JSON: {e}"))
 }
 
+pub fn validate_stable(tag: &str) -> Result<(), String> {
+    if tag.chars().count() > 256 || !Version::parse(tag)?.pre.is_empty() {
+        return Err("release tag must be a stable version of at most 256 characters".into());
+    }
+    Ok(())
+}
+
 pub fn validate_installed(installed: &str) -> Result<(), String> {
     Version::parse(installed).map(|_| ())
 }
