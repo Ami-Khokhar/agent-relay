@@ -120,3 +120,99 @@ fn verifies_detached_stage_and_rejects_git_and_inventory_changes() {
         }
     }
 }
+
+#[test]
+fn verifies_python_receipt_and_rejects_identity_and_stage_tampering() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let stage = Stage::new();
+    let identity = serde_json::json!({"repository":"Ami-Khokhar/agent-relay", "releaseId":1, "tag":"v1.2.3", "commit":stage.commit, "assetId":2, "manifestDigest":format!("{:x}", Sha256::digest(stage.manifest.as_bytes())), "publishedAt":"é", "assetUpdatedAt":"now"});
+    let receipt_path = stage.path.join("stage-receipt.json");
+    let script = r#"import base64, json, sys
+sys.path.insert(0, sys.argv[1] + '/src')
+import release_identity
+identity = json.loads(sys.argv[3])
+receipt = dict(schema='agent-relay.stage/v1', identity=identity, identityDigest=release_identity.identity_digest(identity), manifestB64=base64.b64encode(sys.argv[4].encode()).decode(), sourceRoot='/tmp/source', sourceCommit=identity['commit'], stage=sys.argv[2], git='/usr/bin/git', createdAt=1)
+with open(sys.argv[2] + '/stage-receipt.json', 'w') as f: json.dump(receipt, f)
+"#;
+    assert!(Command::new("python3")
+        .arg("-c")
+        .arg(script)
+        .arg(format!("{}/../..", env!("CARGO_MANIFEST_DIR")))
+        .arg(&stage.path)
+        .arg(identity.to_string())
+        .arg(&stage.manifest)
+        .status()
+        .unwrap()
+        .success());
+    fs::set_permissions(&receipt_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let verify = |input: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_agent-relay"))
+            .args(["release", "verify-receipt", "--stage"])
+            .arg(&stage.path)
+            .env_remove("AGENT_RELAY_WORKER_TOKEN")
+            .env_remove("AGENT_RELAY_TEAM_TOKEN")
+            .env_remove("AGENT_RELAY_PARENT_TASK_ID")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let good = verify(&identity.to_string());
+    assert!(
+        good.status.success(),
+        "{}",
+        String::from_utf8_lossy(&good.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&good.stdout).unwrap()["fileCount"],
+        1
+    );
+    let original = fs::read(&receipt_path).unwrap();
+    let mut receipt: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    receipt["stage"] = "/wrong/path".into();
+    fs::write(&receipt_path, receipt.to_string()).unwrap();
+    assert!(!verify(&identity.to_string()).status.success());
+    fs::write(&receipt_path, &original).unwrap();
+    let worker = Command::new(env!("CARGO_BIN_EXE_agent-relay"))
+        .args(["release", "verify-receipt", "--stage"])
+        .arg(&stage.path)
+        .env("AGENT_RELAY_WORKER_TOKEN", "worker")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!worker.status.success());
+    assert!(String::from_utf8_lossy(&worker.stderr).contains("owner"));
+    let mut wrong = identity.clone();
+    wrong["assetId"] = 3.into();
+    assert!(!verify(&wrong.to_string()).status.success());
+    let duplicate = identity
+        .to_string()
+        .replacen("{", "{\"tag\":\"v1.2.3\",", 1);
+    let output = verify(&duplicate);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("duplicate JSON key"));
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let mut receipt: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    receipt["manifestB64"] = STANDARD.encode(format!("{} ", stage.manifest)).into();
+    fs::write(&receipt_path, receipt.to_string()).unwrap();
+    let output = verify(&identity.to_string());
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("manifest does not match"));
+    fs::write(&receipt_path, &original).unwrap();
+    fs::write(stage.path.join("file"), "tampered").unwrap();
+    assert!(!verify(&identity.to_string()).status.success());
+    fs::write(stage.path.join("file"), "content\n").unwrap();
+    fs::set_permissions(&receipt_path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(!verify(&identity.to_string()).status.success());
+    fs::remove_file(&receipt_path).unwrap();
+    symlink("file", &receipt_path).unwrap();
+    assert!(!verify(&identity.to_string()).status.success());
+}
