@@ -19,6 +19,7 @@ mod team_assign;
 mod team_attempt;
 mod team_auth;
 mod team_board;
+mod team_checkpoint;
 mod team_create;
 mod team_dispatch;
 mod team_history;
