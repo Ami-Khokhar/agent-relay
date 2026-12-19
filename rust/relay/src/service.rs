@@ -221,23 +221,95 @@ fn route_api(
                 Err(e) => (400, json!({"error":e})),
             }
         }
-    } else if path == "/v1/outcomes" {
-        if method != "GET" {
-            (405, json!({"error":"method_not_allowed"}))
-        } else if !query.is_empty() {
-            (400, json!({"error":"invalid_request"}))
+    } else if path == "/v1/outcomes" || path == "/v1/outcomes/pending" || path == "/v1/outcomes/ack"
+    {
+        let delegator = if is_owner {
+            Some("owner".to_owned())
         } else {
-            let delegator = if is_owner {
-                Some("owner".to_owned())
+            auth.and_then(|token| engine.delegator_for_token(token))
+        };
+        if path == "/v1/outcomes" {
+            if method != "GET" {
+                (405, json!({"error":"method_not_allowed"}))
+            } else if !query.is_empty() {
+                (400, json!({"error":"invalid_request"}))
             } else {
-                auth.and_then(|token| engine.delegator_for_token(token))
-            };
+                match delegator {
+                    Some(delegator) => match engine.outcomes(&delegator) {
+                        Ok(outcomes) => (200, json!({"outcomes": outcomes})),
+                        Err(e) => (500, json!({"error":"outcomes_unavailable","message":e})),
+                    },
+                    None => (401, json!({"error":"unauthorized"})),
+                }
+            }
+        } else if path == "/v1/outcomes/pending" {
+            if method != "GET" {
+                (405, json!({"error":"method_not_allowed"}))
+            } else {
+                match delegator {
+                    None => (401, json!({"error":"unauthorized"})),
+                    Some(delegator) => {
+                        let limit: Option<usize> = match query.get("limit") {
+                            None => Some(50),
+                            Some(value) => value
+                                .parse::<usize>()
+                                .ok()
+                                .filter(|n| (1..=100).contains(n)),
+                        };
+                        match limit {
+                            Some(limit) if query.keys().all(|k| k == "limit" || k == "cursor") => {
+                                let after = match query.get("cursor") {
+                                    None => Ok(None),
+                                    Some(cursor) => {
+                                        engine.decode_outcome_cursor(&delegator, cursor).map(Some)
+                                    }
+                                };
+                                match after {
+                                    Err(_) => (400, json!({"error":"invalid_cursor"})),
+                                    Ok(after) => {
+                                        match engine.pending_outcomes(&delegator, limit, after) {
+                                            Ok((outcomes, next_cursor)) => (
+                                                200,
+                                                json!({"outcomes": outcomes, "nextCursor": next_cursor}),
+                                            ),
+                                            Err(e) => (
+                                                500,
+                                                json!({"error":"outcomes_unavailable","message":e}),
+                                            ),
+                                        }
+                                    }
+                                }
+                            }
+                            _ => (400, json!({"error":"invalid_request"})),
+                        }
+                    }
+                }
+            }
+        } else if method != "POST" {
+            (405, json!({"error":"method_not_allowed"}))
+        } else {
             match delegator {
-                Some(delegator) => match engine.outcomes(&delegator) {
-                    Ok(outcomes) => (200, json!({"outcomes": outcomes})),
-                    Err(e) => (500, json!({"error":"outcomes_unavailable","message":e})),
-                },
                 None => (401, json!({"error":"unauthorized"})),
+                Some(delegator) => {
+                    let event_id = body.as_object().and_then(|object| {
+                        (object.len() == 1)
+                            .then(|| object.get("eventId"))
+                            .flatten()
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.is_empty() && id.len() <= 512)
+                    });
+                    match event_id {
+                        None => (400, json!({"error":"invalid_request"})),
+                        Some(event_id) => match engine.acknowledge_outcome(&delegator, event_id) {
+                            Ok(true) => (
+                                200,
+                                json!({"ok":true,"eventId":event_id,"acknowledged":true}),
+                            ),
+                            Ok(false) => (404, json!({"error":"not_found"})),
+                            Err(e) => (500, json!({"error":"outcomes_unavailable","message":e})),
+                        },
+                    }
+                }
             }
         }
     } else if path == "/v1/teams" || path.starts_with("/v1/teams/") {
