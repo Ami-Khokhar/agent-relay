@@ -16,8 +16,28 @@ pub(crate) fn persist(
     status: &str,
     result: Option<&Value>,
 ) -> Result<(), String> {
+    persist_with_timeout(
+        state,
+        run,
+        attempt,
+        task,
+        status,
+        result,
+        Duration::from_secs(10),
+    )
+}
+pub(crate) fn persist_with_timeout(
+    state: &Path,
+    run: &str,
+    attempt: &str,
+    task: Option<&str>,
+    status: &str,
+    result: Option<&Value>,
+    timeout: Duration,
+) -> Result<(), String> {
     let mut db =
         crate::team_db::open_write(state.join("teams.sqlite3")).map_err(|e| e.to_string())?;
+    db.busy_timeout(timeout).map_err(|e| e.to_string())?;
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
@@ -208,7 +228,7 @@ pub fn dispatch(
         }
         return (if code >= 400 { code } else { 502 }, task);
     }
-    if let Err(e) = engine.flush_team() {
+    if let Err(e) = engine.flush_team(id) {
         return (500, json!({"error":"team_persistence_error","message":e}));
     }
     match snapshot(state, run) {

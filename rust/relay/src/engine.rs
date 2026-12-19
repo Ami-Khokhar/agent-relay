@@ -51,51 +51,98 @@ pub struct Engine {
 }
 enum TeamWrite {
     Transition(Value),
-    Flush(std::sync::mpsc::Sender<()>),
+    Flush(String, std::sync::mpsc::Sender<()>),
+}
+struct PendingTeamWrite {
+    message: TeamWrite,
+    retry_at: Instant,
+    delay: Duration,
 }
 fn team_writer(state: std::path::PathBuf) -> std::sync::mpsc::Sender<TeamWrite> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        while let Ok(message) = rx.recv() {
-            match message {
-                TeamWrite::Flush(done) => {
-                    let _ = done.send(());
+        let mut pending: HashMap<String, VecDeque<PendingTeamWrite>> = HashMap::new();
+        loop {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(message) => {
+                    let id = match &message {
+                        TeamWrite::Transition(task) => {
+                            task["attemptId"].as_str().unwrap_or("").to_owned()
+                        }
+                        TeamWrite::Flush(id, _) => id.clone(),
+                    };
+                    pending.entry(id).or_default().push_back(PendingTeamWrite {
+                        message,
+                        retry_at: Instant::now(),
+                        delay: Duration::from_secs(1),
+                    });
                 }
-                TeamWrite::Transition(task) => {
-                    let (Some(run), Some(attempt), Some(id), Some(status)) = (
-                        task["teamId"].as_str(),
-                        task["attemptId"].as_str(),
-                        task["id"].as_str(),
-                        task["status"].as_str(),
-                    ) else {
-                        continue;
-                    };
-                    let result = if matches!(status, "queued" | "running") {
-                        None
-                    } else {
-                        let mut result = serde_json::Map::new();
-                        for key in ["output", "error", "outputTruncated", "finishedAt"] {
-                            if let Some(v) = task.get(key) {
-                                result.insert(key.to_owned(), v.clone());
-                            }
-                        }
-                        result.insert("task_status".to_owned(), json!(status));
-                        Some(Value::Object(result))
-                    };
-                    let mut retry_delay = Duration::from_secs(1);
-                    loop {
-                        match crate::team_dispatch::persist(&state, run, attempt, Some(id), status, result.as_ref()) {
-                            Ok(()) => break,
-                            Err(e) => eprintln!("relay: failed to persist team attempt {attempt} ({status}); retrying: {e}"),
-                        }
-                        std::thread::sleep(retry_delay);
-                        retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) if pending.is_empty() => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    std::thread::sleep(Duration::from_millis(100))
+                }
+                Err(_) => {}
+            }
+            pending.retain(|attempt, queue| {
+                let Some(item) = queue.front_mut() else {
+                    return false;
+                };
+                if item.retry_at > Instant::now() {
+                    return true;
+                }
+                let result = match &item.message {
+                    TeamWrite::Flush(_, done) => {
+                        let _ = done.send(());
+                        Ok(())
+                    }
+                    TeamWrite::Transition(task) => persist_team_task(&state, task),
+                };
+                match result {
+                    Ok(()) => {
+                        queue.pop_front();
+                    }
+                    Err(e) => {
+                        eprintln!("relay: failed to persist team attempt {attempt}; retrying: {e}");
+                        item.retry_at = Instant::now() + item.delay;
+                        item.delay = (item.delay * 2).min(Duration::from_secs(30));
                     }
                 }
-            }
+                !queue.is_empty()
+            });
         }
     });
     tx
+}
+fn persist_team_task(state: &std::path::Path, task: &Value) -> Result<(), String> {
+    let (Some(run), Some(attempt), Some(id), Some(status)) = (
+        task["teamId"].as_str(),
+        task["attemptId"].as_str(),
+        task["id"].as_str(),
+        task["status"].as_str(),
+    ) else {
+        return Err("team transition missing identity or status".into());
+    };
+    let result = if matches!(status, "queued" | "running") {
+        None
+    } else {
+        let mut result = serde_json::Map::new();
+        for key in ["output", "error", "outputTruncated", "finishedAt"] {
+            if let Some(v) = task.get(key) {
+                result.insert(key.to_owned(), v.clone());
+            }
+        }
+        result.insert("task_status".to_owned(), json!(status));
+        Some(Value::Object(result))
+    };
+    crate::team_dispatch::persist_with_timeout(
+        state,
+        run,
+        attempt,
+        Some(id),
+        status,
+        result.as_ref(),
+        Duration::from_millis(100),
+    )
 }
 fn limit(name: &str, legacy: &str, default: u64) -> u64 {
     std::env::var(name)
@@ -266,10 +313,10 @@ impl Engine {
             }
         }
     }
-    pub fn flush_team(&self) -> Result<(), String> {
+    pub fn flush_team(&self, attempt: &str) -> Result<(), String> {
         let (tx, rx) = std::sync::mpsc::channel();
         self.team_writer
-            .send(TeamWrite::Flush(tx))
+            .send(TeamWrite::Flush(attempt.to_owned(), tx))
             .map_err(|e| format!("team writer stopped: {e}"))?;
         rx.recv_timeout(Duration::from_secs(12))
             .map_err(|e| format!("team persistence pending: {e}"))
@@ -952,6 +999,62 @@ mod tests {
         }
     }
     #[test]
+    fn team_writer_isolates_attempt_failures_and_flushes_in_order() {
+        use rusqlite::Connection;
+        let dir =
+            std::env::temp_dir().join(format!("relay-team-isolation-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let db = Connection::open(dir.join("teams.sqlite3")).unwrap();
+        db.execute_batch(include_str!("team_schema.sql")).unwrap();
+        db.execute_batch("INSERT INTO runs VALUES('run','objective','lead','build',NULL,1,0,'{}',0,0,NULL); INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,created,updated) VALUES('bad','run','assignment',1,'bad','prompt','research','preparing',0,0),('good','run','assignment',1,'good','prompt','research','preparing',0,0); CREATE TRIGGER fail_bad BEFORE UPDATE ON attempts WHEN NEW.id='bad' BEGIN SELECT RAISE(FAIL,'forced failure'); END;").unwrap();
+        let writer = team_writer(dir.clone());
+        for (id, status) in [
+            ("bad", "queued"),
+            ("bad", "completed"),
+            ("good", "queued"),
+            ("good", "completed"),
+        ] {
+            writer
+                .send(TeamWrite::Transition(
+                    json!({"teamId":"run", "attemptId":id, "id":id, "status":status}),
+                ))
+                .unwrap();
+        }
+        let (bad_tx, bad_rx) = std::sync::mpsc::channel();
+        writer.send(TeamWrite::Flush("bad".into(), bad_tx)).unwrap();
+        let (good_tx, good_rx) = std::sync::mpsc::channel();
+        writer
+            .send(TeamWrite::Flush("good".into(), good_tx))
+            .unwrap();
+        good_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(bad_rx.recv_timeout(Duration::from_millis(100)).is_err());
+        let good: String = db
+            .query_row("SELECT status FROM attempts WHERE id='good'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(good, "completed");
+        db.execute_batch("DROP TRIGGER fail_bad").unwrap();
+        bad_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let bad: String = db
+            .query_row("SELECT status FROM attempts WHERE id='bad'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(bad, "completed");
+        let count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM events WHERE json_extract(body,'$.attemptId')='bad'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
+        drop(writer);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn team_writer_retries_contention_and_preserves_terminal_transition() {
         use rusqlite::{params, Connection};
         let dir = std::env::temp_dir().join(format!("relay-team-writer-{}", uuid::Uuid::new_v4()));
@@ -966,9 +1069,11 @@ mod tests {
             writer.send(TeamWrite::Transition(task(status))).unwrap();
         }
         let (done, finished) = std::sync::mpsc::channel();
-        writer.send(TeamWrite::Flush(done)).unwrap();
+        writer
+            .send(TeamWrite::Flush("attempt".into(), done))
+            .unwrap();
         assert!(finished.recv_timeout(Duration::from_millis(100)).is_err());
-        std::thread::sleep(Duration::from_secs(11));
+        std::thread::sleep(Duration::from_secs(2));
         db.execute_batch("COMMIT").unwrap();
         finished.recv_timeout(Duration::from_secs(5)).unwrap();
         let (status, result): (String, String) = db
