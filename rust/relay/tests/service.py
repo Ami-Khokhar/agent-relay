@@ -990,6 +990,26 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
         self.assertNotIn('Private to hidden', json.dumps(scoped))
         self.assertNotIn('Unauthorized private reply', json.dumps(scoped))
 
+    def test_participant_new_thread_requires_own_assignment(self):
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        run = store.create_run('Assignment scope', 'owner', [
+            {'id': 'lead', 'agentId': 'echo'}, {'id': 'peer', 'agentId': 'echo'},
+        ])
+        run_id = run['id']
+        own = store.assign(run_id, 'owner', 'lead', 'Own assignment')
+        peer = store.assign(run_id, 'owner', 'peer', 'Peer secret assignment')
+        store.post_message(run_id, 'owner', 'peer', 'Peer secret message')
+        path = '/v1/teams/' + run_id
+        status, credential = self.request('POST', path + '/credentials', {'participantId': 'lead'})
+        self.assertEqual(status, 201)
+        token = credential['token']
+        body = {'recipientId': 'owner', 'body': 'New thread'}
+        self.assertEqual(self.request('POST', path + '/messages', body, token=token)[0], 403)
+        self.assertEqual(self.request('POST', path + '/messages', dict(body, assignmentId=peer), token=token)[0], 403)
+        status, sent = self.request('POST', path + '/messages', dict(body, assignmentId=own), token=token)
+        self.assertEqual(status, 200, sent)
+        self.assertNotIn('Peer secret', json.dumps(sent))
+
     def test_native_mcp_participant_tool_and_token_scope(self):
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
         own = store.create_run('MCP participant', 'lead', [{'id': 'codex', 'agentId': 'echo'}])
