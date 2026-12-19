@@ -1,4 +1,4 @@
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
     path::Path,
@@ -24,6 +24,28 @@ pub fn prepare(
     source: Option<&str>,
     base: Option<&str>,
 ) -> Result<(Value, bool), (u16, Value)> {
+    prepare_inner(
+        state, run, assignment, request, registry, source, base, None,
+    )
+}
+
+pub struct Resume<'a> {
+    pub prior: &'a str,
+    pub provenance: &'a Value,
+    pub checkpoint: &'a str,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_inner(
+    state: &Path,
+    run: &str,
+    assignment: &str,
+    request: &str,
+    registry: &[Value],
+    source: Option<&str>,
+    base: Option<&str>,
+    resume: Option<&Resume<'_>>,
+) -> Result<(Value, bool), (u16, Value)> {
     if run.trim().is_empty() || assignment.trim().is_empty() || request.trim().is_empty() {
         return Err((
             400,
@@ -41,7 +63,7 @@ pub fn prepare(
     let tx = db
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(internal)?;
-    let view = crate::teams::snapshot(&tx, run, true)
+    let mut view = crate::teams::snapshot(&tx, run, true)
         .map_err(internal)?
         .ok_or_else(|| {
             (
@@ -49,6 +71,86 @@ pub fn prepare(
                 json!({"error":"run_not_found","message":"Team run was not found"}),
             )
         })?;
+    if let Some(resume) = resume {
+        if view["closed"] == true {
+            return Err(err("run_closed", "Closed team runs cannot resume work"));
+        }
+        let a = view["assignments"]
+            .as_array()
+            .and_then(|xs| xs.iter().find(|a| a["id"] == assignment))
+            .ok_or_else(|| (404, json!({"error":"assignment_not_found"})))?;
+        if !["prototype", "implementation"].contains(&a["purpose"].as_str().unwrap_or("")) {
+            return Err(err(
+                "resume_not_editing",
+                "Only editing assignments can resume",
+            ));
+        }
+        let revision = a["revision"]
+            .as_i64()
+            .ok_or_else(|| internal("invalid revision"))?;
+        let latest = view["attempts"]
+            .as_array()
+            .and_then(|xs| xs.iter().rev().find(|v| v["assignment_id"] == assignment))
+            .ok_or_else(|| {
+                err(
+                    "resume_not_interrupted",
+                    "Only an interrupted attempt can resume",
+                )
+            })?;
+        if latest["id"] != resume.prior || latest["assignment_revision"] != revision {
+            return Err(err("resume_stale", "The interrupted attempt has changed"));
+        }
+        if latest["status"] != "interrupted" {
+            return Err(err(
+                "resume_not_interrupted",
+                "Only an interrupted attempt can resume",
+            ));
+        }
+        if view["provenance"].as_array().and_then(|xs| {
+            xs.iter()
+                .find(|v| v["assignment_id"] == assignment && v["assignment_revision"] == revision)
+        }) != Some(resume.provenance)
+        {
+            return Err(err("resume_stale", "The recorded provenance has changed"));
+        }
+        if view["attempts"].as_array().unwrap().iter().any(|v| {
+            v["assignment_id"] == assignment
+                && ["preparing", "queued", "running", "submission_unknown"]
+                    .contains(&v["status"].as_str().unwrap_or(""))
+        }) {
+            return Err(err(
+                "assignment_active",
+                "This assignment already has an active execution",
+            ));
+        }
+        let count = view["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "resumed" && e["assignment_id"] == assignment)
+            .count() as u64;
+        let limit = match view["limits"].get("max_resumes") {
+            None => Some(1),
+            Some(value) => value.as_u64(),
+        };
+        if limit.is_some_and(|limit| count >= limit) {
+            return Err(err("resume_limit", "The run has reached its resume limit"));
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(internal)?
+            .as_secs_f64();
+        tx.execute(
+            "UPDATE assignments SET revision=?,updated=? WHERE run_id=? AND id=?",
+            params![revision + 1, now, run, assignment],
+        )
+        .map_err(internal)?;
+        let body = json!({"assignmentId":assignment,"priorAttemptId":resume.prior,"priorRevision":revision,"revision":revision+1,"checkpoint":resume.checkpoint,"priorBranch":resume.provenance["branch"]}).to_string();
+        tx.execute("INSERT INTO events(id,run_id,kind,actor,assignment_id,body,created) VALUES(?,?,'resumed','relay',?,?,?)", params![uuid::Uuid::new_v4().to_string(),run,assignment,body,now]).map_err(internal)?;
+        view = crate::teams::snapshot(&tx, run, true)
+            .map_err(internal)?
+            .ok_or_else(|| internal("run disappeared"))?;
+    }
     let a = view["assignments"]
         .as_array()
         .and_then(|v| v.iter().find(|a| a["id"] == assignment))
@@ -136,6 +238,24 @@ pub fn prepare(
                 "Assignment participant has no configured agent",
             )
         })?;
+    if let Some(resume) = resume {
+        let point =
+            crate::team_checkpoint::checkpoint(resume.provenance, entry).map_err(|(_, v)| {
+                (
+                    409,
+                    json!({"error":"resume_no_checkpoint","message":v["message"]}),
+                )
+            })?;
+        if point["commit"] != resume.checkpoint {
+            return Err(err(
+                "resume_stale",
+                "Checkpoint changed while preparing resume",
+            ));
+        }
+        if !point["unsafe"].as_array().is_some_and(|a| a.is_empty()) {
+            return Err(err("checkpoint_unsafe", "Checkpoint contains secret paths"));
+        }
+    }
     if ["research", "review"].contains(&purpose) {
         let kind = entry["type"].as_str().unwrap_or("command");
         let profile = entry["readOnly"].as_object();
@@ -269,6 +389,7 @@ pub fn prepare(
             repo,
             commit,
             revision,
+            resume.is_some() && existing.is_none(),
         )?;
         if let Some(prior) = existing {
             if prior["worktree"].as_str() != tree.to_str()
@@ -314,6 +435,50 @@ pub fn prepare(
         .clone();
     tx.commit().map_err(internal)?;
     Ok((result, true))
+}
+
+pub fn abort_resume(
+    state: &Path,
+    run: &str,
+    assignment: &str,
+    attempt: &str,
+    revision: i64,
+    resume: &Resume<'_>,
+) -> Result<bool, String> {
+    let mut db =
+        crate::team_db::open_write(state.join("teams.sqlite3")).map_err(|e| e.to_string())?;
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let valid: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM assignments a JOIN attempts t ON t.assignment_id=a.id AND t.run_id=a.run_id WHERE a.run_id=? AND a.id=? AND a.revision=? AND t.id=? AND t.assignment_revision=? AND t.task_id IS NULL AND t.status IN ('preparing','failed') AND EXISTS (SELECT 1 FROM dispatch_provenance p WHERE p.run_id=a.run_id AND p.assignment_id=a.id AND p.assignment_revision=a.revision AND p.source_repo=? AND p.base_commit=?) AND EXISTS (SELECT 1 FROM attempts prior WHERE prior.run_id=a.run_id AND prior.assignment_id=a.id AND prior.id=? AND prior.assignment_revision=a.revision-1 AND prior.status='interrupted') AND NOT EXISTS (SELECT 1 FROM attempts other WHERE other.run_id=a.run_id AND other.assignment_id=a.id AND other.assignment_revision=a.revision AND other.id != t.id))", params![run,assignment,revision,attempt,revision,resume.provenance["source_repo"].as_str(),resume.checkpoint,resume.prior], |r| r.get(0)).map_err(|e| e.to_string())?;
+    if !valid {
+        return Ok(false);
+    }
+    let event: Option<String> = tx.query_row("SELECT id FROM events WHERE run_id=? AND assignment_id=? AND kind='resumed' AND json_extract(body,'$.revision')=? AND json_extract(body,'$.priorAttemptId')=? AND json_extract(body,'$.checkpoint')=? ORDER BY seq DESC LIMIT 1", params![run,assignment,revision,resume.prior,resume.checkpoint], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+    let Some(event) = event else {
+        return Ok(false);
+    };
+    tx.execute("DELETE FROM events WHERE run_id=? AND kind='attempt' AND json_extract(body,'$.attemptId')=?", params![run,attempt]).map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM native_attempt_owners WHERE attempt_id=?",
+        [attempt],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "DELETE FROM attempts WHERE id=? AND run_id=?",
+        params![attempt, run],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM dispatch_provenance WHERE run_id=? AND assignment_id=? AND assignment_revision=?", params![run,assignment,revision]).map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM events WHERE id=?", [event])
+        .map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE assignments SET revision=? WHERE run_id=? AND id=? AND revision=?",
+        params![revision - 1, run, assignment, revision],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 #[cfg(test)]
