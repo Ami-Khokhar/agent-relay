@@ -140,6 +140,29 @@ pub fn prepare(
                 "Assignment participant has no configured agent",
             )
         })?;
+    if ["research", "review"].contains(&purpose) {
+        let kind = entry["type"].as_str().unwrap_or("command");
+        let profile = entry["readOnly"].as_object();
+        let valid = profile.is_some_and(|p| {
+            p.keys()
+                .all(|k| matches!(k.as_str(), "args" | "sandbox" | "inputSeparator"))
+                && p.get("args")
+                    .is_none_or(|v| v.as_array().is_some_and(|a| a.iter().all(Value::is_string)))
+                && p.get("sandbox").is_none_or(Value::is_boolean)
+                && p.get("inputSeparator")
+                    .is_none_or(|v| kind == "command" && v.as_str().is_some_and(|s| !s.is_empty()))
+                && p.get("args")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+                && !p.get("sandbox").and_then(Value::as_bool).unwrap_or(false)
+        });
+        if !matches!(kind, "command" | "stdio") || !valid {
+            return Err((
+                400,
+                json!({"error":"read_only_unsupported","message":"Research and review require a valid readOnly argument profile; native sandbox execution is unsupported"}),
+            ));
+        }
+    }
     let communication = entry["communication"].as_str().unwrap_or(
         if entry["type"] == "http" || (entry["type"].is_null() && entry["command"].is_null()) {
             "none"
@@ -322,7 +345,8 @@ mod tests {
         )
         .unwrap();
         db.execute("INSERT INTO assignments VALUES('assignment','run','worker','do work','[]',?,'research',1,'{}')", [now]).unwrap();
-        let registry = vec![json!({"id":"agent", "type":"command"})];
+        let registry =
+            vec![json!({"id":"agent", "type":"command", "readOnly":{"args":["--read-only"]}})];
         assert_eq!(
             prepare(&dir, "run", "assignment", "request", &registry, None, None)
                 .unwrap_err()
