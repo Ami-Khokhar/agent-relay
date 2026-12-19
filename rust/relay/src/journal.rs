@@ -1,7 +1,9 @@
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rusqlite::{
     params, params_from_iter, types::Value as SqlValue, Connection, OpenFlags, OptionalExtension,
 };
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     os::unix::{fs::OpenOptionsExt, io::AsRawFd},
@@ -106,6 +108,30 @@ impl Journal {
                 .map_err(|e| e.to_string())?;
         }
         db.execute_batch("CREATE TABLE IF NOT EXISTS task_outcomes (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, taskId TEXT NOT NULL UNIQUE, delegator TEXT NOT NULL, status TEXT NOT NULL, finishedAt TEXT); CREATE INDEX IF NOT EXISTS task_outcomes_delegator ON task_outcomes (delegator, seq);").map_err(|e| e.to_string())?;
+        let has_ack: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_outcomes') WHERE name='acknowledgedAt')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !has_ack {
+            db.execute_batch("ALTER TABLE task_outcomes ADD COLUMN \"acknowledgedAt\" TEXT;")
+                .map_err(|e| e.to_string())?;
+        }
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS outcome_cursor_secret (id INTEGER PRIMARY KEY CHECK (id=1), secret TEXT NOT NULL);",
+        )
+        .map_err(|e| e.to_string())?;
+        db.execute(
+            "INSERT OR IGNORE INTO outcome_cursor_secret (id, secret) VALUES (1, ?1)",
+            params![format!(
+                "{}{}",
+                uuid::Uuid::new_v4().simple(),
+                uuid::Uuid::new_v4().simple()
+            )],
+        )
+        .map_err(|e| e.to_string())?;
         for field in [
             "rootTaskId",
             "sessionId",
@@ -271,6 +297,132 @@ impl Journal {
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())
     }
+    pub fn pending_outcomes(
+        &self,
+        delegator: &str,
+        limit: usize,
+        after_seq: Option<i64>,
+    ) -> Result<(Vec<Value>, Option<String>), String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let mut stmt = db
+            .prepare(
+                "SELECT id, taskId, delegator, status, finishedAt, seq FROM task_outcomes WHERE delegator=?1 AND acknowledgedAt IS NULL AND (?2 IS NULL OR seq>?2) ORDER BY seq LIMIT ?3",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![delegator, after_seq, limit as i64 + 1], |r| {
+                Ok((
+                    json!({
+                        "eventId": r.get::<_, String>(0)?,
+                        "taskId": r.get::<_, String>(1)?,
+                        "delegator": r.get::<_, String>(2)?,
+                        "status": r.get::<_, String>(3)?,
+                        "finishedAt": r.get::<_, Option<String>>(4)?
+                    }),
+                    r.get::<_, i64>(5)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut rows: Vec<(Value, i64)> = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let next = if rows.len() > limit {
+            rows.truncate(limit);
+            let secret = cursor_secret(&db)?;
+            rows.last()
+                .map(|(_, seq)| encode_cursor(&secret, delegator, *seq))
+        } else {
+            None
+        };
+        Ok((rows.into_iter().map(|(row, _)| row).collect(), next))
+    }
+    pub fn decode_outcome_cursor(&self, delegator: &str, cursor: &str) -> Result<i64, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        decode_cursor(&cursor_secret(&db)?, delegator, cursor)
+    }
+    pub fn acknowledge_outcome(&self, delegator: &str, event_id: &str) -> Result<bool, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let exists: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM task_outcomes WHERE id=?1 AND delegator=?2)",
+                params![event_id, delegator],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !exists {
+            return Ok(false);
+        }
+        db.execute(
+            "UPDATE task_outcomes SET acknowledgedAt=COALESCE(acknowledgedAt, strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE id=?1 AND delegator=?2",
+            params![event_id, delegator],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+}
+fn cursor_secret(db: &Connection) -> Result<String, String> {
+    db.query_row(
+        "SELECT secret FROM outcome_cursor_secret WHERE id=1",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+fn encode_cursor(secret: &str, delegator: &str, seq: i64) -> String {
+    let expires = chrono::Utc::now().timestamp() + 7 * 86_400;
+    let encoded =
+        URL_SAFE_NO_PAD.encode(json!({"v":1,"d":delegator,"s":seq,"exp":expires}).to_string());
+    format!(
+        "{encoded}.{}",
+        hex(&hmac_sha256(secret.as_bytes(), encoded.as_bytes()))
+    )
+}
+fn decode_cursor(secret: &str, delegator: &str, cursor: &str) -> Result<i64, String> {
+    let invalid = || "invalid_cursor".to_owned();
+    let (encoded, signature) = cursor.split_once('.').ok_or_else(invalid)?;
+    let expected = hex(&hmac_sha256(secret.as_bytes(), encoded.as_bytes()));
+    if signature.len() != expected.len()
+        || signature
+            .bytes()
+            .zip(expected.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            != 0
+    {
+        return Err(invalid());
+    }
+    let payload = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| invalid())?;
+    let value: Value = serde_json::from_slice(&payload).map_err(|_| invalid())?;
+    if value.get("v") != Some(&json!(1)) || value.get("d") != Some(&json!(delegator)) {
+        return Err(invalid());
+    }
+    if value
+        .get("exp")
+        .and_then(Value::as_i64)
+        .is_none_or(|expires| expires <= chrono::Utc::now().timestamp())
+    {
+        return Err(invalid());
+    }
+    value
+        .get("s")
+        .and_then(Value::as_i64)
+        .filter(|seq| *seq > 0)
+        .ok_or_else(invalid)
+}
+fn hmac_sha256(key: &[u8], message: &[u8]) -> Vec<u8> {
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = block.iter().map(|b| b ^ 0x36).collect::<Vec<_>>();
+    inner.extend_from_slice(message);
+    let mut outer = block.iter().map(|b| b ^ 0x5c).collect::<Vec<_>>();
+    outer.extend_from_slice(&Sha256::digest(inner));
+    Sha256::digest(outer).to_vec()
+}
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 fn terminal_status(status: &str) -> bool {
     matches!(
@@ -398,6 +550,67 @@ mod tests {
         drop(j);
         let j = Journal::open(&p).unwrap();
         assert_eq!(j.outcomes("lead-2").unwrap(), rows);
+        drop(j);
+        fs::remove_dir_all(p).unwrap();
+    }
+    #[test]
+    fn pending_outcomes_replay_ack_and_cursor_binding() {
+        let p = dir();
+        let j = Journal::open(&p).unwrap();
+        for (id, delegator) in [("a", "lead-1"), ("b", "lead-1"), ("c", "other")] {
+            j.record(
+                &json!({"id":id,"status":"completed","finishedAt":"2024-01-01T00:00:01Z"}),
+                delegator,
+            )
+            .unwrap();
+        }
+        let (page, cursor) = j.pending_outcomes("lead-1", 1, None).unwrap();
+        assert_eq!(page[0]["eventId"], "task-outcome:a");
+        let cursor = cursor.unwrap();
+        let (replay, replay_cursor) = j.pending_outcomes("lead-1", 1, None).unwrap();
+        assert_eq!(replay, page);
+        assert_eq!(replay_cursor.as_deref(), Some(cursor.as_str()));
+        let after = j.decode_outcome_cursor("lead-1", &cursor).unwrap();
+        let (page, next) = j.pending_outcomes("lead-1", 1, Some(after)).unwrap();
+        assert_eq!(page[0]["eventId"], "task-outcome:b");
+        assert!(next.is_none());
+        assert!(j.decode_outcome_cursor("other", &cursor).is_err());
+        let mut tampered = cursor.clone();
+        tampered.pop();
+        tampered.push(if cursor.ends_with('0') { '1' } else { '0' });
+        assert!(j.decode_outcome_cursor("lead-1", &tampered).is_err());
+        assert!(j.decode_outcome_cursor("lead-1", "not-a-cursor").is_err());
+        assert!(j.decode_outcome_cursor("lead-1", "").is_err());
+        let secret = cursor_secret(&j.db.lock().unwrap()).unwrap();
+        let expired_payload =
+            URL_SAFE_NO_PAD.encode(json!({"v":1,"d":"lead-1","s":1,"exp":1}).to_string());
+        let expired = format!(
+            "{expired_payload}.{}",
+            hex(&hmac_sha256(secret.as_bytes(), expired_payload.as_bytes()))
+        );
+        assert!(j.decode_outcome_cursor("lead-1", &expired).is_err());
+        assert!(j.acknowledge_outcome("lead-1", "task-outcome:a").unwrap());
+        assert!(j.acknowledge_outcome("lead-1", "task-outcome:a").unwrap());
+        assert!(!j.acknowledge_outcome("lead-1", "task-outcome:c").unwrap());
+        assert!(!j
+            .acknowledge_outcome("lead-1", "task-outcome:missing")
+            .unwrap());
+        let (page, _) = j.pending_outcomes("lead-1", 10, None).unwrap();
+        assert_eq!(
+            page.iter()
+                .map(|r| r["eventId"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["task-outcome:b"]
+        );
+        assert_eq!(j.outcomes("lead-1").unwrap().len(), 2);
+        drop(j);
+        let j = Journal::open(&p).unwrap();
+        assert_eq!(j.decode_outcome_cursor("lead-1", &cursor).unwrap(), after);
+        let (page, _) = j.pending_outcomes("lead-1", 10, None).unwrap();
+        assert_eq!(page[0]["eventId"], "task-outcome:b");
+        assert!(j.acknowledge_outcome("lead-1", "task-outcome:a").unwrap());
+        assert!(j.acknowledge_outcome("lead-1", "task-outcome:b").unwrap());
+        assert!(j.pending_outcomes("lead-1", 10, None).unwrap().0.is_empty());
         drop(j);
         fs::remove_dir_all(p).unwrap();
     }
