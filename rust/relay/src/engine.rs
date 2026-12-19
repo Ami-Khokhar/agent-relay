@@ -429,6 +429,20 @@ impl Engine {
     pub fn outcomes(&self, delegator: &str) -> Result<Vec<Value>, String> {
         self.journal.outcomes(delegator)
     }
+    pub fn pending_outcomes(
+        &self,
+        delegator: &str,
+        limit: usize,
+        after_seq: Option<i64>,
+    ) -> Result<(Vec<Value>, Option<String>), String> {
+        self.journal.pending_outcomes(delegator, limit, after_seq)
+    }
+    pub fn decode_outcome_cursor(&self, delegator: &str, cursor: &str) -> Result<i64, String> {
+        self.journal.decode_outcome_cursor(delegator, cursor)
+    }
+    pub fn acknowledge_outcome(&self, delegator: &str, event_id: &str) -> Result<bool, String> {
+        self.journal.acknowledge_outcome(delegator, event_id)
+    }
     pub fn delegator_for_token(&self, token: &str) -> Option<String> {
         let state = self.state.lock().unwrap();
         state

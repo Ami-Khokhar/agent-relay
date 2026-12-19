@@ -592,10 +592,10 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.stop()
         self.start()
         first = self.submit('echo', 'secret owner first')
-        second = self.submit('echo', 'secret owner second')
-        failed = self.submit('fail', 'secret owner fail')
         self.assertEqual(self.wait(first)['status'], 'completed')
+        second = self.submit('echo', 'secret owner second')
         self.assertEqual(self.wait(second)['status'], 'completed')
+        failed = self.submit('fail', 'secret owner fail')
         self.assertEqual(self.wait(failed)['status'], 'failed')
         cancelled = self.submit('slow', 'cancel me')
         self.assertEqual(self.request('DELETE', '/v1/tasks/' + cancelled['id'])[1]['status'], 'cancelled')
@@ -639,6 +639,125 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.start()
         self.assertEqual(outcomes(), before)
         self.assertEqual(self.request('GET', '/v1/outcomes', token=info['token'])[0], 401)
+
+    def test_outcome_pending_replay_ack_cursor_and_recipient_isolation(self):
+        from urllib.parse import quote
+        release = Path(self.tmp.name) / 'replay-lead-release'
+        lead_file = Path(self.tmp.name) / 'replay-lead.json'
+        lead = Path(self.tmp.name) / 'replay-lead.py'
+        lead.write_text('''import json, os, sys, time, urllib.request
+json.load(sys.stdin)
+url = os.environ["AGENT_RELAY_URL"]
+token = os.environ["AGENT_RELAY_WORKER_TOKEN"]
+req = urllib.request.Request(url + "/v1/tasks", data=json.dumps({"agentId": "echo", "input": "child secret"}).encode(), headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+with urllib.request.urlopen(req) as response:
+    child = json.load(response)
+with open(os.environ["LEAD_FILE"], "w") as handle:
+    json.dump({"token": token, "parent": os.environ["AGENT_RELAY_PARENT_TASK_ID"], "child": child["id"]}, handle)
+while not os.path.exists(os.environ["LEAD_RELEASE"]):
+    time.sleep(0.02)
+print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", "output": "lead done"}))
+''')
+        agents_path = Path(self.env['AGENT_RELAY_AGENTS_FILE'])
+        agents = json.loads(agents_path.read_text())
+        agents['agents'].append({'id': 'replay-lead', 'type': 'stdio', 'command': sys.executable,
+                                 'args': [str(lead)], 'delegateTo': ['echo'],
+                                 'env': {'LEAD_FILE': str(lead_file), 'LEAD_RELEASE': str(release)}})
+        agents_path.write_text(json.dumps(agents))
+        self.env['AGENT_RELAY_MAX_ACTIVE'] = '2'
+        self.stop()
+        self.start()
+        first = self.submit('echo', 'secret A')
+        self.assertEqual(self.wait(first)['status'], 'completed')
+        second = self.submit('echo', 'secret B')
+        self.assertEqual(self.wait(second)['status'], 'completed')
+        event_a = 'task-outcome:' + first['id']
+        event_b = 'task-outcome:' + second['id']
+
+        def pending(query='', token=TOKEN):
+            return self.request('GET', '/v1/outcomes/pending' + query, token=token)
+
+        def pending_events(query='', token=TOKEN):
+            status, body = pending(query, token)
+            self.assertEqual(status, 200, body)
+            self.assertNotIn('secret', json.dumps(body))
+            return body
+
+        self.assertEqual(pending(token=None)[0], 401)
+        self.assertEqual(self.request('POST', '/v1/outcomes/pending', {})[0], 405)
+        self.assertEqual(self.request('GET', '/v1/outcomes/ack')[0], 405)
+        for bad in ('?limit=0', '?limit=101', '?limit=abc', '?foo=1', '?cursor='):
+            self.assertEqual(pending(bad)[0], 400, bad)
+        page = pending_events('?limit=1')
+        self.assertEqual([e['eventId'] for e in page['outcomes']], [event_a])
+        self.assertEqual(set(page['outcomes'][0]),
+                         {'eventId', 'taskId', 'delegator', 'status', 'finishedAt'})
+        cursor = page['nextCursor']
+        self.assertIsInstance(cursor, str)
+        self.assertTrue(cursor)
+        # Disconnect after reading A without acknowledging: a fresh poll replays A.
+        replay = pending_events('?limit=1')
+        self.assertEqual(replay['outcomes'], page['outcomes'])
+        self.assertEqual(replay['nextCursor'], cursor)
+        # The cursor pages forward to B; a tampered cursor is rejected with no data.
+        page2 = pending_events('?limit=1&cursor=' + quote(cursor, safe=''))
+        self.assertEqual([e['eventId'] for e in page2['outcomes']], [event_b])
+        self.assertIsNone(page2['nextCursor'])
+        tampered = cursor[:-1] + ('0' if cursor[-1] != '0' else '1')
+        status, body = pending('?cursor=' + quote(tampered, safe=''))
+        self.assertEqual((status, body), (400, {'error': 'invalid_cursor'}))
+        # Acknowledgement is idempotent, and the legacy read still lists every outcome.
+        for _ in range(2):
+            status, acked = self.request('POST', '/v1/outcomes/ack', {'eventId': event_a})
+            self.assertEqual((status, acked),
+                             (200, {'ok': True, 'eventId': event_a, 'acknowledged': True}))
+        self.assertEqual([e['eventId'] for e in pending_events()['outcomes']], [event_b])
+        status, legacy = self.request('GET', '/v1/outcomes')
+        self.assertEqual([e['eventId'] for e in legacy['outcomes']], [event_a, event_b])
+        self.assertEqual(self.request('POST', '/v1/outcomes/ack', {'eventId': 'task-outcome:missing'})[0], 404)
+        self.assertEqual(self.request('POST', '/v1/outcomes/ack', {})[0], 400)
+        self.assertEqual(self.request('POST', '/v1/outcomes/ack',
+                                      {'eventId': event_b, 'extra': 1})[0], 400)
+        # A worker recipient sees only its own child, cannot reuse the owner's
+        # cursor or acknowledge the owner's event, and loses access when revoked.
+        status, root = self.request('POST', '/v1/tasks', {'agentId': 'replay-lead', 'input': 'lead secret'})
+        self.assertEqual(status, 202, root)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline and not lead_file.exists():
+            time.sleep(.02)
+        if not lead_file.exists():
+            self.fail('lead did not delegate: ' + json.dumps(self.request('GET', '/v1/tasks/' + root['id'])[1]))
+        info = json.loads(lead_file.read_text())
+        self.assertEqual(info['parent'], root['id'])
+        self.assertEqual(self.wait({'id': info['child']})['status'], 'completed')
+        child_event = 'task-outcome:' + info['child']
+        worker_page = pending_events(token=info['token'])
+        self.assertEqual([e['eventId'] for e in worker_page['outcomes']], [child_event])
+        self.assertEqual(worker_page['outcomes'][0]['delegator'], root['id'])
+        status, body = pending('?cursor=' + quote(cursor, safe=''), token=info['token'])
+        self.assertEqual((status, body), (400, {'error': 'invalid_cursor'}))
+        self.assertEqual(self.request('POST', '/v1/outcomes/ack', {'eventId': event_a},
+                                      token=info['token'])[0], 404)
+        self.assertEqual([e['eventId'] for e in pending_events()['outcomes']], [event_b])
+        for _ in range(2):
+            self.assertEqual(self.request('POST', '/v1/outcomes/ack', {'eventId': child_event},
+                                          token=info['token'])[0], 200)
+        self.assertEqual(pending_events(token=info['token'])['outcomes'], [])
+        release.write_text('go')
+        self.assertEqual(self.wait(root)['status'], 'completed')
+        self.assertEqual(pending(token=info['token'])[0], 401)
+        self.assertEqual(self.request('POST', '/v1/outcomes/ack', {'eventId': child_event},
+                                      token=info['token'])[0], 401)
+        self.stop()
+        self.start()
+        self.assertEqual([e['eventId'] for e in pending_events()['outcomes']],
+                         [event_b, 'task-outcome:' + root['id']])
+        self.assertEqual(self.request('POST', '/v1/outcomes/ack', {'eventId': event_a})[0], 200)
+        status, legacy = self.request('GET', '/v1/outcomes')
+        self.assertEqual([e['eventId'] for e in legacy['outcomes']],
+                         [event_a, event_b, 'task-outcome:' + root['id']])
+        after = pending_events('?limit=1&cursor=' + quote(cursor, safe=''))
+        self.assertEqual([e['eventId'] for e in after['outcomes']], [event_b])
 
     def test_cross_runtime_delivery(self):
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
