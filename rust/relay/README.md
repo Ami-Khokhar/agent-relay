@@ -86,3 +86,13 @@ Prototype and implementation dispatch requires `sourceRepo` and a full `baseComm
 ## Scope and limitations
 
 This is an opt-in CLI with a subset of relay operations, not a drop-in replacement for every Python client feature. Live requests require the relay to be running and credentials to be configured. Local inspection depends on the compatible local SQLite execution ledger and its schema. Offline inspection currently supports tasks and usage; it does not provide a local snapshot of inbox, sessions, or conversation history. The parity script covers selected behavior rather than exhaustive API equivalence.
+
+## Offline release discovery
+
+`agent-relay release discover --installed VERSION [--include-prereleases]` reads a JSON array of release metadata from standard input and prints the newest eligible offer as JSON, or `null` if none is newer. For example:
+
+```sh
+cargo run --locked -- release discover --installed 1.0.0 < releases.json
+```
+
+This opt-in command does not fetch releases, install updates, or change the release cache. It observes the same worker-context restrictions as other owner commands.
