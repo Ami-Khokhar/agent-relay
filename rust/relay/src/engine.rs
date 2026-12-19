@@ -437,6 +437,14 @@ impl Engine {
     ) -> Result<(Vec<Value>, Option<String>), String> {
         self.journal.pending_outcomes(delegator, limit, after_seq)
     }
+    pub fn stream_outcomes(
+        &self,
+        delegator: &str,
+        limit: usize,
+        after_seq: Option<i64>,
+    ) -> Result<Vec<(i64, String, Value)>, String> {
+        self.journal.stream_outcomes(delegator, limit, after_seq)
+    }
     pub fn decode_outcome_cursor(&self, delegator: &str, cursor: &str) -> Result<i64, String> {
         self.journal.decode_outcome_cursor(delegator, cursor)
     }
