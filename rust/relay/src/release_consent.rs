@@ -145,6 +145,54 @@ pub(crate) fn record(
     atomic_write(&state.join("consent.json"), payload.as_bytes())?;
     Ok(consent)
 }
+pub(crate) fn check_consumed(
+    state: &Path,
+    installation: &Path,
+    identity: &Value,
+) -> Result<(), String> {
+    let device_file = open_private(&state.join("device-id"), false)?;
+    let mut device_id = String::new();
+    device_file
+        .take(129)
+        .read_to_string(&mut device_id)
+        .map_err(|_| "invalid device id")?;
+    let device_id = device_id.trim();
+    if device_id.len() != 32
+        || !device_id
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    {
+        return Err("invalid device id".into());
+    }
+    let file = open_private(&state.join("consent.json"), false)?;
+    let mut bytes = Vec::new();
+    file.take(65537)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "cannot read consent")?;
+    if bytes.len() > 65536 {
+        return Err("consent record exceeds size limit".into());
+    }
+    let crate::release_manifest::Strict(consent) =
+        serde_json::from_slice(&bytes).map_err(|_| "invalid consent")?;
+    let nonce = consent["nonce"].as_str().unwrap_or("");
+    if !(32..=128).contains(&nonce.len())
+        || !nonce
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        || consent["schema"] != "agent-relay.consent/v1"
+        || !consent["identity"].is_object()
+        || digest(&consent["identity"]) != digest(identity)
+        || consent["identityDigest"] != digest(identity)
+        || consent["tag"] != identity["tag"]
+        || consent["commit"] != identity["commit"]
+        || consent["installation"].as_str() != installation.to_str()
+        || consent["device"] != device_id
+        || consent["consumed"] != true
+    {
+        return Err("consumed consent does not match release and installation".into());
+    }
+    Ok(())
+}
 pub(crate) fn consume(
     state: &Path,
     installation: &Path,

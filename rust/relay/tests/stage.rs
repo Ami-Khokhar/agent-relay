@@ -234,3 +234,33 @@ fn worker_cannot_stage_or_reach_network() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("only to the relay owner"));
 }
+
+#[test]
+fn drain_rehearsal_is_owner_only_and_requires_a_stage() {
+    let binary = env!("CARGO_BIN_EXE_agent-relay");
+    for worker in [true, false] {
+        let mut command = Command::new(binary);
+        command
+            .args([
+                "release",
+                "rehearse-drain",
+                "--stage",
+                "/missing",
+                "--installation",
+                "/missing",
+            ])
+            .env_remove("AGENT_RELAY_TEAM_TOKEN")
+            .env_remove("AGENT_RELAY_PARENT_TASK_ID")
+            .stdin(Stdio::null());
+        if worker {
+            command.env("AGENT_RELAY_WORKER_TOKEN", "synthetic");
+        } else {
+            command.env_remove("AGENT_RELAY_WORKER_TOKEN");
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success());
+        if worker {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("owner"));
+        }
+    }
+}

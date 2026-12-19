@@ -619,3 +619,11 @@ The native CLI checks a bounded manifest against the caller’s tag and commit, 
 ## Native release staging consumes shared consent
 
 The owner-only native staging command consumes the Python-compatible consent under the same lock, then creates and verifies a private detached clone and receipt. Consent remains spent after a failure, so a retry requires a new interactive approval. Staging never activates the release or restarts a service.
+
+## Native drain rehearsal requires independent staged proof
+
+The native owner CLI can rehearse against a Python relay without installing an
+update. It requires an independently supplied identity, a verified stage under
+local state, consumed consent and the same source checkout and running revision.
+This keeps admission changes bound to the release the owner staged and limits
+release to a hold acquired or recovered by that invocation.
