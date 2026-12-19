@@ -16,6 +16,21 @@ Routing, retries, and reviewer counts are advisory planning hints. Submitted tas
 
 Settings layer global, workspace, session, then task. Workspace scope is the absolute, canonical workspace path, including the selected subdirectory. Session and task settings expire 24 hours after they are written. Explicit global numeric values cap narrower scopes. Applying a profile resets its numeric and mode values. Set routing separately.
 
+## Task notification modes
+
+On the native relay, a delegator may pass `notify` with `delegate` or `POST /v1/tasks` to choose when that task alerts its delegator: `automatic`, `silent`, `completion`, `failure`, `attention`, or `all`. The owner may set the same values as the `notificationMode` preference at any scope. The task stores the intersection of the two as its effective `notify`: the owner setting can only narrow the delegator's choice, and disjoint choices (for example `completion` against a `failure` policy) resolve to `silent`.
+
+| Mode | Completed | Failed, timed out or interrupted | Cancelled |
+| --- | --- | --- | --- |
+| `automatic` | alerts unless the owner policy narrows it | alerts unless the owner policy narrows it | alerts unless the owner policy narrows it |
+| `silent` | — | — | — |
+| `completion` | alerts | — | — |
+| `failure` | — | alerts | — |
+| `attention` | — | alerts | alerts |
+| `all` | alerts | alerts | alerts |
+
+With neither a requested mode nor an owner policy, `automatic` is `all`, preserving the earlier behavior. Queued and running states never alert; they remain pull-only through task reads. Alerts cover the native outcome inbox (`GET /v1/outcomes`, which returns only alerting outcomes with their effective `notify`) and MCP task resource subscription updates. Every outcome is still persisted, and a suppressed task stays retrievable through `get_task`, `list_tasks`, and task history. An invalid `notify` is rejected with `400 invalid_notify` before a task is created, and an invalid stored `notificationMode` rejects submissions. Tasks recorded before modes existed alert as `all`. The Python relay has no `notify` field or outcomes route, so omit `notify` there. A notification is a hint to read the task. It starts no model turn and steers none.
+
 ## Owner control
 
 Agents may read settings and propose a change, but cannot approve or apply it. Propose only for a concrete recurring problem and explain the tradeoff. The owner reviews proposals with `agent-relay preferences proposals`, then approves or dismisses them in an interactive terminal. Any policy change makes pending proposals stale. Direct CLI changes also require an interactive terminal and typing `yes`.
