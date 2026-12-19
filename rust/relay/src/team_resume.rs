@@ -10,6 +10,17 @@ pub fn resume(
     run: &str,
     body: &Value,
 ) -> (u16, Value) {
+    resume_expected(engine, state, registry, run, body, None)
+}
+
+pub(crate) fn resume_expected(
+    engine: &Arc<Engine>,
+    state: &Path,
+    registry: &[Value],
+    run: &str,
+    body: &Value,
+    expected: Option<&str>,
+) -> (u16, Value) {
     let Some(assignment) = body.get("assignmentId").and_then(Value::as_str) else {
         return (400, json!({"error":"invalid_request"}));
     };
@@ -43,6 +54,9 @@ pub fn resume(
     else {
         return (409, json!({"error":"resume_not_interrupted"}));
     };
+    if expected.is_some_and(|id| prior["id"] != id) {
+        return (409, json!({"error":"resume_stale"}));
+    }
     if prior["status"] != "interrupted" {
         return (409, json!({"error":"resume_not_interrupted"}));
     }
