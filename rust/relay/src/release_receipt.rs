@@ -59,6 +59,9 @@ fn identity(v: &Value) -> Result<(), String> {
     crate::release_discovery::validate_stable(v["tag"].as_str().ok_or("invalid identity tag")?)
 }
 pub fn verify(input: impl Read, stage: &Path) -> Result<Value, String> {
+    verify_bound(input, stage).map(|(_, result)| result)
+}
+pub(crate) fn verify_bound(input: impl Read, stage: &Path) -> Result<(Value, Value), String> {
     let expected = read_json(input, IDENTITY_LIMIT, "release identity")?;
     identity(&expected)?;
     let root = crate::release_checkout::private_dir(stage)?;
@@ -122,10 +125,11 @@ pub fn verify(input: impl Read, stage: &Path) -> Result<Value, String> {
     if format!("{:x}", Sha256::digest(&raw)) != expected["manifestDigest"] {
         return Err("stage receipt manifest does not match release identity".into());
     }
-    crate::release_stage::verify(
+    let verified = crate::release_stage::verify(
         raw.as_slice(),
         &root,
         expected["tag"].as_str().unwrap(),
         expected["commit"].as_str().unwrap(),
-    )
+    )?;
+    Ok((receipt, verified))
 }
