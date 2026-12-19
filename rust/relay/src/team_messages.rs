@@ -1,4 +1,4 @@
-use rusqlite::{params, types::ValueRef, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, types::ValueRef, OptionalExtension};
 use serde_json::{json, Map, Value};
 use std::{
     collections::BTreeMap,
@@ -55,15 +55,16 @@ pub fn route_as(
     {
         return (400, json!({"error":"invalid_unread_only"}));
     }
-    let db = match Connection::open_with_flags(
-        state.join("teams.sqlite3"),
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    ) {
+    let path = state.join("teams.sqlite3");
+    let db = match if action == "inbox" {
+        crate::team_db::open_read(path)
+    } else {
+        crate::team_db::open_write(path)
+    } {
         Ok(d) => d,
         Err(_) => return err(404, "run_not_found", "Team run was not found"),
     };
     let result = (|| -> Result<(u16, Value), Box<dyn std::error::Error>> {
-        db.busy_timeout(std::time::Duration::from_secs(10))?;
         db.execute_batch(if action == "inbox" {
             "BEGIN"
         } else {

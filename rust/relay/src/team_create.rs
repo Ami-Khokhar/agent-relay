@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::params;
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
@@ -133,10 +133,7 @@ fn persist(
         return Err("invalid database".into());
     }
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    let mut db = Connection::open_with_flags(
-        &path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
+    let mut db = crate::team_db::open_write(&path)?;
     let tx = db.transaction()?;
     tx.execute_batch(include_str!("team_schema.sql"))?;
     // Preparing these projections rejects legacy schemas before any records are written.
