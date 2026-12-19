@@ -425,6 +425,9 @@ pub fn run() -> Result<(), String> {
             return Err("invalid allowed origin".into());
         }
     }
+    if let Err(e) = crate::team_recovery::auto_resume(&engine, &team_state, &team_registry) {
+        eprintln!("relay: automatic team recovery failed: {e}");
+    }
     let mut workers = Vec::new();
     for _ in 0..8 {
         let server = server.clone();
