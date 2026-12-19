@@ -11,7 +11,7 @@ use std::{
     sync::Mutex,
 };
 
-const FIELDS: [&str; 21] = [
+const FIELDS: [&str; 22] = [
     "id",
     "parentTaskId",
     "rootTaskId",
@@ -33,7 +33,17 @@ const FIELDS: [&str; 21] = [
     "inputTokens",
     "outputTokens",
     "delegator",
+    "notify",
 ];
+
+type TerminalTask = (
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+    Option<String>,
+);
+type StoredTask = (String, Option<String>, Option<String>, Option<String>);
 
 pub struct Journal {
     _lock: File,
@@ -107,7 +117,18 @@ impl Journal {
             db.execute_batch("ALTER TABLE tasks ADD COLUMN \"delegator\" TEXT;")
                 .map_err(|e| e.to_string())?;
         }
-        db.execute_batch("CREATE TABLE IF NOT EXISTS task_outcomes (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, taskId TEXT NOT NULL UNIQUE, delegator TEXT NOT NULL, status TEXT NOT NULL, finishedAt TEXT); CREATE INDEX IF NOT EXISTS task_outcomes_delegator ON task_outcomes (delegator, seq);").map_err(|e| e.to_string())?;
+        let has_notify: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='notify')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !has_notify {
+            db.execute_batch("ALTER TABLE tasks ADD COLUMN \"notify\" TEXT;")
+                .map_err(|e| e.to_string())?;
+        }
+        db.execute_batch("CREATE TABLE IF NOT EXISTS task_outcomes (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, taskId TEXT NOT NULL UNIQUE, delegator TEXT NOT NULL, status TEXT NOT NULL, finishedAt TEXT, notify TEXT); CREATE INDEX IF NOT EXISTS task_outcomes_delegator ON task_outcomes (delegator, seq);").map_err(|e| e.to_string())?;
         let has_ack: bool = db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_outcomes') WHERE name='acknowledgedAt')",
@@ -117,6 +138,17 @@ impl Journal {
             .map_err(|e| e.to_string())?;
         if !has_ack {
             db.execute_batch("ALTER TABLE task_outcomes ADD COLUMN \"acknowledgedAt\" TEXT;")
+                .map_err(|e| e.to_string())?;
+        }
+        let outcome_notify: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_outcomes') WHERE name='notify')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !outcome_notify {
+            db.execute_batch("ALTER TABLE task_outcomes ADD COLUMN \"notify\" TEXT;")
                 .map_err(|e| e.to_string())?;
         }
         db.execute_batch(
@@ -146,9 +178,9 @@ impl Journal {
             .map_err(|e| e.to_string())?;
         }
         db.execute("UPDATE tasks SET status='interrupted', finishedAt=strftime('%Y-%m-%dT%H:%M:%fZ','now'), runtimeMs=NULL WHERE status IN ('queued','running')", []).map_err(|e| e.to_string())?;
-        let terminal: Vec<(String, Option<String>, String, Option<String>)> = {
+        let terminal: Vec<TerminalTask> = {
             let mut stmt = db
-                .prepare("SELECT id, delegator, status, finishedAt FROM tasks WHERE status IN ('completed','failed','timed_out','cancelled','interrupted')")
+                .prepare("SELECT id, delegator, status, finishedAt, notify FROM tasks WHERE status IN ('completed','failed','timed_out','cancelled','interrupted')")
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map([], |r| {
@@ -157,15 +189,23 @@ impl Journal {
                         r.get::<_, Option<String>>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
                     ))
                 })
                 .map_err(|e| e.to_string())?;
             rows.collect::<Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?
         };
-        for (id, delegator, status, finished_at) in terminal {
+        for (id, delegator, status, finished_at, notify) in terminal {
             if let Some(delegator) = delegator.filter(|d| !d.trim().is_empty()) {
-                insert_outcome(&db, &id, &delegator, &status, finished_at.as_deref())?;
+                insert_outcome(
+                    &db,
+                    &id,
+                    &delegator,
+                    &status,
+                    finished_at.as_deref(),
+                    notify.as_deref(),
+                )?;
             }
         }
         Ok(Self {
@@ -256,15 +296,15 @@ impl Journal {
         let _ = status;
         db.execute(&sql, params_from_iter(row.iter()))
             .map_err(|e| e.to_string())?;
-        let stored: Option<(String, Option<String>, Option<String>)> = db
+        let stored: Option<StoredTask> = db
             .query_row(
-                "SELECT status, finishedAt, delegator FROM tasks WHERE id=?1",
+                "SELECT status, finishedAt, delegator, notify FROM tasks WHERE id=?1",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        if let Some((stored_status, finished_at, Some(stored_delegator))) = stored {
+        if let Some((stored_status, finished_at, Some(stored_delegator), notify)) = stored {
             if terminal_status(&stored_status) && !stored_delegator.trim().is_empty() {
                 insert_outcome(
                     &db,
@@ -272,6 +312,7 @@ impl Journal {
                     &stored_delegator,
                     &stored_status,
                     finished_at.as_deref(),
+                    notify.as_deref(),
                 )?;
             }
         }
@@ -281,21 +322,33 @@ impl Journal {
     pub fn outcomes(&self, delegator: &str) -> Result<Vec<Value>, String> {
         let db = self.db.lock().map_err(|e| e.to_string())?;
         let mut stmt = db
-            .prepare("SELECT id, taskId, delegator, status, finishedAt FROM task_outcomes WHERE delegator=?1 ORDER BY seq")
+            .prepare("SELECT id, taskId, delegator, status, finishedAt, notify FROM task_outcomes WHERE delegator=?1 ORDER BY seq")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([delegator], |r| {
+                let notify: Option<String> = r.get(5)?;
                 Ok(json!({
                     "eventId": r.get::<_, String>(0)?,
                     "taskId": r.get::<_, String>(1)?,
                     "delegator": r.get::<_, String>(2)?,
                     "status": r.get::<_, String>(3)?,
-                    "finishedAt": r.get::<_, Option<String>>(4)?
+                    "finishedAt": r.get::<_, Option<String>>(4)?,
+                    "notify": notify.unwrap_or_else(|| "all".into())
                 }))
             })
             .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())
+        let rows: Vec<Value> = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .filter(|row| {
+                crate::preferences::alerts(
+                    row["notify"].as_str(),
+                    row["status"].as_str().unwrap_or(""),
+                )
+            })
+            .collect())
     }
     pub fn pending_outcomes(
         &self,
@@ -436,11 +489,12 @@ fn insert_outcome(
     delegator: &str,
     status: &str,
     finished_at: Option<&str>,
+    notify: Option<&str>,
 ) -> Result<(), String> {
     let event_id = format!("task-outcome:{task_id}");
     db.execute(
-        "INSERT OR IGNORE INTO task_outcomes (id, taskId, delegator, status, finishedAt) VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![event_id, task_id, delegator, status, finished_at],
+        "INSERT OR IGNORE INTO task_outcomes (id, taskId, delegator, status, finishedAt, notify) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![event_id, task_id, delegator, status, finished_at, notify],
     )
     .map_err(|e| e.to_string())?;
     Ok(())
@@ -519,13 +573,33 @@ mod tests {
         assert_eq!(
             rows,
             vec![
-                json!({"eventId":"task-outcome:child-1","taskId":"child-1","delegator":"lead-1","status":"completed","finishedAt":"2024-01-01T00:00:01Z"})
+                json!({"eventId":"task-outcome:child-1","taskId":"child-1","delegator":"lead-1","status":"completed","finishedAt":"2024-01-01T00:00:01Z","notify":"all"})
             ]
         );
         assert!(j.outcomes("other").unwrap().is_empty());
         drop(j);
         let j = Journal::open(&p).unwrap();
         assert_eq!(j.outcomes("lead-1").unwrap(), rows);
+        drop(j);
+        fs::remove_dir_all(p).unwrap();
+    }
+    #[test]
+    fn notification_modes_filter_alerts_but_keep_rows() {
+        let p = dir();
+        let j = Journal::open(&p).unwrap();
+        j.record(&json!({"id":"quiet","status":"completed","notify":"silent","finishedAt":"2024-01-01T00:00:01Z"}), "lead").unwrap();
+        j.record(&json!({"id":"loud","status":"completed","notify":"failure","finishedAt":"2024-01-01T00:00:02Z"}), "lead").unwrap();
+        j.record(&json!({"id":"bad","status":"failed","notify":"failure","finishedAt":"2024-01-01T00:00:03Z"}), "lead").unwrap();
+        let rows = j.outcomes("lead").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["taskId"], "bad");
+        assert_eq!(rows[0]["notify"], "failure");
+        let db = j.db.lock().unwrap();
+        let stored: i64 = db
+            .query_row("SELECT count(*) FROM task_outcomes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, 3);
+        drop(db);
         drop(j);
         fs::remove_dir_all(p).unwrap();
     }

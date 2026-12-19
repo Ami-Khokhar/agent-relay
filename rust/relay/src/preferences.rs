@@ -13,6 +13,52 @@ const LIMITS: [(&str, i64, i64); 6] = [
     ("retries", 0, 100),
     ("reviewers", 0, 100),
 ];
+pub const NOTIFY_MODES: [&str; 6] = [
+    "automatic",
+    "silent",
+    "completion",
+    "failure",
+    "attention",
+    "all",
+];
+
+pub fn valid_notify_mode(mode: &str) -> bool {
+    NOTIFY_MODES.contains(&mode)
+}
+
+fn notify_set(mode: &str) -> (bool, bool, bool) {
+    match mode {
+        "silent" => (false, false, false),
+        "completion" => (true, false, false),
+        "failure" => (false, true, false),
+        "attention" => (false, true, true),
+        _ => (true, true, true),
+    }
+}
+
+pub fn effective_mode(requested: Option<&str>, policy: Option<&str>) -> String {
+    let (rs, rf, ra) = notify_set(requested.unwrap_or("automatic"));
+    let (ps, pf, pa) = notify_set(policy.unwrap_or("automatic"));
+    match (rs && ps, rf && pf, ra && pa) {
+        (false, false, false) => "silent",
+        (true, false, false) => "completion",
+        (false, true, false) => "failure",
+        (false, true, true) => "attention",
+        _ => "all",
+    }
+    .into()
+}
+
+pub fn alerts(mode: Option<&str>, status: &str) -> bool {
+    let (success, failure, attention) = notify_set(mode.unwrap_or("automatic"));
+    match status {
+        "completed" => success,
+        "failed" | "timed_out" | "interrupted" => failure,
+        "cancelled" => attention,
+        _ => false,
+    }
+}
+
 fn preset(name: &str) -> Value {
     match name {
         "conservative" => {
@@ -34,7 +80,7 @@ fn validate(v: &Value) -> Result<(), String> {
     let mut unknown: Vec<_> = m
         .keys()
         .filter(|k| {
-            !["profile", "mode", "routing", "guidance"].contains(&k.as_str())
+            !["profile", "mode", "routing", "guidance", "notificationMode"].contains(&k.as_str())
                 && !LIMITS.iter().any(|(n, _, _)| n == &k.as_str())
         })
         .cloned()
@@ -58,6 +104,13 @@ fn validate(v: &Value) -> Result<(), String> {
         )
     {
         return Err("invalid mode".into());
+    }
+    if m.contains_key("notificationMode")
+        && !m["notificationMode"]
+            .as_str()
+            .is_some_and(valid_notify_mode)
+    {
+        return Err("invalid notificationMode".into());
     }
     for (key, lo, hi) in LIMITS {
         if let Some(v) = m.get(key) {
@@ -232,6 +285,7 @@ fn resolve(data: &Value, scopes: &[String]) -> Option<Value> {
     let mut result = preset("medium");
     result["profile"] = json!("medium");
     result["routing"] = json!({"light":null,"scoped":null,"review":null});
+    result["notificationMode"] = json!("automatic");
     let mut ceilings = HashMap::new();
     let mut found = false;
     let now = SystemTime::now()
@@ -290,6 +344,7 @@ pub fn effective(
         let mut v = preset("medium");
         v["profile"] = json!("medium");
         v["routing"] = json!({"light":null,"scoped":null,"review":null});
+        v["notificationMode"] = json!("automatic");
         v
     }))
 }
@@ -311,6 +366,46 @@ mod tests {
     fn validation() {
         assert!(validate(&json!({"concurrency":true})).is_err());
         assert!(validate(&json!({"routing":{"light":null}})).is_ok());
+        assert!(validate(&json!({"notificationMode":"failure"})).is_ok());
+        assert!(validate(&json!({"notificationMode":"sometimes"})).is_err());
+        assert!(validate(&json!({"notificationMode":1})).is_err());
+    }
+    #[test]
+    fn notification_modes_intersect_and_alert() {
+        for mode in NOTIFY_MODES {
+            assert!(valid_notify_mode(mode));
+        }
+        assert!(!valid_notify_mode("sometimes"));
+        assert_eq!(effective_mode(None, None), "all");
+        assert_eq!(effective_mode(Some("all"), Some("failure")), "failure");
+        assert_eq!(effective_mode(Some("automatic"), Some("silent")), "silent");
+        assert_eq!(
+            effective_mode(Some("completion"), Some("failure")),
+            "silent"
+        );
+        assert_eq!(
+            effective_mode(Some("attention"), Some("failure")),
+            "failure"
+        );
+        assert_eq!(effective_mode(Some("all"), None), "all");
+        for status in [
+            "completed",
+            "failed",
+            "timed_out",
+            "interrupted",
+            "cancelled",
+        ] {
+            assert!(alerts(None, status), "{status}");
+            assert!(!alerts(Some("silent"), status), "{status}");
+        }
+        assert!(alerts(Some("completion"), "completed"));
+        assert!(!alerts(Some("completion"), "failed"));
+        assert!(alerts(Some("failure"), "timed_out"));
+        assert!(!alerts(Some("failure"), "completed"));
+        assert!(!alerts(Some("failure"), "cancelled"));
+        assert!(alerts(Some("attention"), "cancelled"));
+        assert!(!alerts(Some("attention"), "completed"));
+        assert!(!alerts(Some("all"), "running"));
     }
 }
 
@@ -417,6 +512,7 @@ fn effective_data(
         let mut v = preset("medium");
         v["profile"] = json!("medium");
         v["routing"] = json!({"light":null,"scoped":null,"review":null});
+        v["notificationMode"] = json!("automatic");
         v
     }))
 }
