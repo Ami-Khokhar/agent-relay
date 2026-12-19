@@ -69,6 +69,12 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum Release {
+    Check {
+        #[arg(long)]
+        installed: String,
+        #[arg(long)]
+        include_prereleases: bool,
+    },
     Discover {
         #[arg(long)]
         installed: String,
@@ -205,6 +211,21 @@ fn run() -> Result<(), String> {
         } => {
             owner()?;
             let releases = release_discovery::read_releases(io::stdin().lock())?;
+            (
+                release_discovery::discover(&installed, include_prereleases, &releases)?,
+                false,
+            )
+        }
+        Command::Release {
+            action:
+                Release::Check {
+                    installed,
+                    include_prereleases,
+                },
+        } => {
+            owner()?;
+            release_discovery::validate_installed(&installed)?;
+            let releases = release_discovery::fetch_releases()?;
             (
                 release_discovery::discover(&installed, include_prereleases, &releases)?,
                 false,
