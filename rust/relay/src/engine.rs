@@ -429,6 +429,9 @@ impl Engine {
     pub fn outcomes(&self, delegator: &str) -> Result<Vec<Value>, String> {
         self.journal.outcomes(delegator)
     }
+    pub fn alerts(&self, delegator: &str, now: f64) -> Result<Value, String> {
+        self.journal.alerts(delegator, now)
+    }
     pub fn delegator_for_token(&self, token: &str) -> Option<String> {
         let state = self.state.lock().unwrap();
         state
@@ -605,6 +608,7 @@ impl Engine {
                         "waitMs",
                         "parentTaskId",
                         "notify",
+                        "urgency",
                     ]
                     .contains(&k.as_str())
                 {
@@ -622,6 +626,14 @@ impl Engine {
                     return (
                         400,
                         json!({"error":"invalid_notify","message":"notify must be one of automatic, silent, completion, failure, attention, all"}),
+                    );
+                }
+            }
+            if let Some(v) = body.get("urgency") {
+                if !v.as_str().is_some_and(crate::preferences::valid_urgency) {
+                    return (
+                        400,
+                        json!({"error":"invalid_urgency","message":"urgency must be one of routine, urgent"}),
                     );
                 }
             }
@@ -876,6 +888,10 @@ impl Engine {
             }
             data["status"] = json!("queued");
             data["notify"] = json!(notify_mode);
+            data["urgency"] = json!(body
+                .get("urgency")
+                .and_then(Value::as_str)
+                .unwrap_or("routine"));
             data["createdAt"] = json!(now());
             if data.get("sessionId").is_none() {
                 data["sessionId"] = json!(uuid::Uuid::new_v4().to_string());

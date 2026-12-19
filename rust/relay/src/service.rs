@@ -221,6 +221,31 @@ fn route_api(
                 Err(e) => (400, json!({"error":e})),
             }
         }
+    } else if path == "/v1/alerts" {
+        if method != "GET" {
+            (405, json!({"error":"method_not_allowed"}))
+        } else if !query.is_empty() {
+            (400, json!({"error":"invalid_request"}))
+        } else {
+            let delegator = if is_owner {
+                Some("owner".to_owned())
+            } else {
+                auth.and_then(|token| engine.delegator_for_token(token))
+            };
+            match delegator {
+                Some(delegator) => {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(0.0);
+                    match engine.alerts(&delegator, now) {
+                        Ok(alerts) => (200, alerts),
+                        Err(e) => (500, json!({"error":"alerts_unavailable","message":e})),
+                    }
+                }
+                None => (401, json!({"error":"unauthorized"})),
+            }
+        }
     } else if path == "/v1/outcomes" {
         if method != "GET" {
             (405, json!({"error":"method_not_allowed"}))
