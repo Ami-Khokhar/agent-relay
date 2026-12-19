@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
     path::Path,
@@ -36,15 +36,16 @@ pub fn route(method: &str, path: &str, body: &Value, state: &Path) -> (u16, Valu
     {
         return (405, json!({"error":"method_not_allowed"}));
     }
-    let db = match Connection::open_with_flags(
-        state.join("teams.sqlite3"),
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    ) {
+    let path = state.join("teams.sqlite3");
+    let db = match if method == "GET" {
+        crate::team_db::open_read(path)
+    } else {
+        crate::team_db::open_write(path)
+    } {
         Ok(v) => v,
         Err(_) => return error(404, "run_not_found", "Team run was not found"),
     };
     let result = (|| -> Result<(u16, Value), Box<dyn std::error::Error>> {
-        db.busy_timeout(std::time::Duration::from_secs(10))?;
         db.execute_batch(if method == "GET" {
             "BEGIN"
         } else {
