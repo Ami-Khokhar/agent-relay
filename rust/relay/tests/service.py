@@ -4,6 +4,7 @@ import json
 import sqlite3
 import hashlib
 from unittest.mock import patch
+import http.client
 import http.server
 import threading
 import os
@@ -216,6 +217,56 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
                 return value
             time.sleep(.05)
         self.fail('task did not reach %s: %s' % (statuses, value))
+
+    def open_stream(self, token=TOKEN, last_event_id=None,
+                    path='/v1/outcomes/stream', method='GET'):
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        headers = {}
+        if token is not None:
+            headers['Authorization'] = 'Bearer ' + token
+        if last_event_id is not None:
+            headers['Last-Event-ID'] = last_event_id
+        conn.request(method, path, headers=headers)
+        return conn, conn.getresponse()
+
+    def stream_error(self, **kwargs):
+        conn, response = self.open_stream(**kwargs)
+        try:
+            return response.status, json.loads(response.read())
+        finally:
+            response.close()
+            conn.close()
+
+    def read_sse_frame(self, response):
+        frame = {'id': None, 'event': None, 'data': None, 'comment': None}
+        while True:
+            line = response.readline()
+            if not line:
+                return None
+            text = line.decode().strip()
+            if not text:
+                return frame
+            if text.startswith(':'):
+                frame['comment'] = text[1:].strip()
+            elif text.startswith('id:'):
+                frame['id'] = text[3:].strip()
+            elif text.startswith('data:'):
+                frame['data'] = json.loads(text[5:].strip())
+            elif text.startswith('event:'):
+                frame['event'] = text[6:].strip()
+
+    def read_sse_event(self, response):
+        while True:
+            frame = self.read_sse_frame(response)
+            if frame is None or frame['data'] is not None:
+                return frame
+
+    @staticmethod
+    def close_stream(conn, response):
+        try:
+            response.close()
+        finally:
+            conn.close()
 
     def set_python_policy(self, changes):
         script = "import delegation_preferences as p; p.set_policy(" + repr(changes) + ")"
@@ -576,8 +627,7 @@ token = os.environ["AGENT_RELAY_WORKER_TOKEN"]
 req = urllib.request.Request(url + "/v1/tasks", data=json.dumps({"agentId": "echo", "input": "worker child secret"}).encode(), headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
 with urllib.request.urlopen(req) as response:
     child = json.load(response)
-with open(os.environ["LEAD_FILE"], "w") as handle:
-    json.dump({"token": token, "parent": os.environ["AGENT_RELAY_PARENT_TASK_ID"], "child": child["id"]}, handle)
+open(os.environ["LEAD_FILE"] + ".tmp", "w").write(json.dumps({"token": token, "parent": os.environ["AGENT_RELAY_PARENT_TASK_ID"], "child": child["id"]})); os.replace(os.environ["LEAD_FILE"] + ".tmp", os.environ["LEAD_FILE"])
 while not os.path.exists(os.environ["LEAD_RELEASE"]):
     time.sleep(0.02)
 print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", "output": "lead done"}))
@@ -652,8 +702,7 @@ token = os.environ["AGENT_RELAY_WORKER_TOKEN"]
 req = urllib.request.Request(url + "/v1/tasks", data=json.dumps({"agentId": "echo", "input": "child secret"}).encode(), headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
 with urllib.request.urlopen(req) as response:
     child = json.load(response)
-with open(os.environ["LEAD_FILE"], "w") as handle:
-    json.dump({"token": token, "parent": os.environ["AGENT_RELAY_PARENT_TASK_ID"], "child": child["id"]}, handle)
+open(os.environ["LEAD_FILE"] + ".tmp", "w").write(json.dumps({"token": token, "parent": os.environ["AGENT_RELAY_PARENT_TASK_ID"], "child": child["id"]})); os.replace(os.environ["LEAD_FILE"] + ".tmp", os.environ["LEAD_FILE"])
 while not os.path.exists(os.environ["LEAD_RELEASE"]):
     time.sleep(0.02)
 print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", "output": "lead done"}))
@@ -758,6 +807,174 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                          [event_a, event_b, 'task-outcome:' + root['id']])
         after = pending_events('?limit=1&cursor=' + quote(cursor, safe=''))
         self.assertEqual([e['eventId'] for e in after['outcomes']], [event_b])
+
+    def test_outcome_stream_reconnect_replays_unacked_without_gap(self):
+        self.env.update(AGENT_RELAY_STREAM_HEARTBEAT_MS='200', AGENT_RELAY_STREAM_POLL_MS='50')
+        self.stop()
+        self.start()
+        first = self.submit('echo', 'secret A')
+        self.assertEqual(self.wait(first)['status'], 'completed')
+        event_a = 'task-outcome:' + first['id']
+        self.assertEqual(self.stream_error(token=None), (401, {'error': 'unauthorized'}))
+        self.assertEqual(self.stream_error(token='wrong'), (401, {'error': 'unauthorized'}))
+        self.assertEqual(self.stream_error(method='POST'), (405, {'error': 'method_not_allowed'}))
+        self.assertEqual(self.stream_error(path='/v1/outcomes/stream?token=x')[0], 400)
+        self.assertEqual(self.stream_error(last_event_id='not-a-cursor'),
+                         (400, {'error': 'invalid_cursor'}))
+        conn, response = self.open_stream()
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.getheader('Content-Type'), 'text/event-stream')
+        frame_a = self.read_sse_event(response)
+        self.assertEqual(frame_a['event'], 'outcome')
+        self.assertEqual(frame_a['data'], {'eventId': event_a, 'taskId': first['id'],
+                                           'delegator': 'owner', 'status': 'completed',
+                                           'finishedAt': frame_a['data']['finishedAt']})
+        self.assertNotIn('secret', json.dumps(frame_a))
+        cursor_a = frame_a['id']
+        self.close_stream(conn, response)
+        # Streaming never acknowledges: A is still pending after disconnect.
+        self.assertEqual([e['eventId'] for e in
+                          self.request('GET', '/v1/outcomes/pending')[1]['outcomes']], [event_a])
+        second = self.submit('echo', 'secret B')
+        self.assertEqual(self.wait(second)['status'], 'completed')
+        event_b = 'task-outcome:' + second['id']
+        tampered = cursor_a[:-1] + ('0' if cursor_a[-1] != '0' else '1')
+        self.assertEqual(self.stream_error(last_event_id=tampered),
+                         (400, {'error': 'invalid_cursor'}))
+        # Reconnecting with A's id replays unacknowledged A (dedup by eventId), then B.
+        conn, response = self.open_stream(last_event_id=cursor_a)
+        replay_a = self.read_sse_event(response)
+        frame_b = self.read_sse_event(response)
+        self.assertEqual([replay_a['data']['eventId'], frame_b['data']['eventId']],
+                         [event_a, event_b])
+        self.assertEqual(replay_a['id'], cursor_a)
+        cursor_b = frame_b['id']
+        self.assertNotIn('secret', json.dumps(frame_b))
+        self.close_stream(conn, response)
+        for _ in range(2):
+            self.assertEqual(self.request('POST', '/v1/outcomes/ack', {'eventId': event_a})[0], 200)
+        # An acknowledged A is skipped on resume while unacknowledged B replays.
+        conn, response = self.open_stream(last_event_id=cursor_b)
+        self.assertEqual(self.read_sse_event(response)['data']['eventId'], event_b)
+        self.close_stream(conn, response)
+        self.assertEqual(self.request('POST', '/v1/outcomes/ack', {'eventId': event_b})[0], 200)
+        self.assertEqual(self.request('GET', '/v1/outcomes/pending')[1]['outcomes'], [])
+
+    def test_outcome_stream_caps_slow_reader_and_max_age(self):
+        self.env.update(AGENT_RELAY_STREAM_HEARTBEAT_MS='200', AGENT_RELAY_STREAM_POLL_MS='50',
+                        AGENT_RELAY_STREAM_MAX_PER_RECIPIENT='2')
+        self.stop()
+        self.start()
+        held = [self.open_stream() for _ in range(2)]
+        self.assertTrue(all(response.status == 200 for _, response in held))
+        self.assertEqual(self.stream_error(), (429, {'error': 'stream_limit'}))
+        # An unread stream does not block other requests or task completion.
+        task = self.submit('echo', 'secret slow reader')
+        self.assertEqual(self.wait(task)['status'], 'completed')
+        frame = self.read_sse_event(held[0][1])
+        self.assertEqual(frame['data']['eventId'], 'task-outcome:' + task['id'])
+        for conn, response in held:
+            self.close_stream(conn, response)
+        # The freed slot is reusable once the server notices the disconnects.
+        deadline = time.monotonic() + 5
+        while True:
+            conn, response = self.open_stream()
+            if response.status == 200:
+                self.close_stream(conn, response)
+                break
+            self.close_stream(conn, response)
+            if time.monotonic() > deadline:
+                self.fail('stream slot was not released after disconnect')
+            time.sleep(.05)
+        self.assertEqual(self.request('POST', '/v1/outcomes/ack',
+                                      {'eventId': 'task-outcome:' + task['id']})[0], 200)
+        self.env['AGENT_RELAY_STREAM_MAX_AGE_MS'] = '900'
+        self.stop()
+        self.start()
+        conn, response = self.open_stream()
+        self.assertEqual(response.status, 200)
+        frames = []
+        while True:
+            frame = self.read_sse_frame(response)
+            if frame is None:
+                break
+            frames.append(frame)
+            if len(frames) > 20:
+                self.fail('stream did not end at max age')
+        self.close_stream(conn, response)
+        self.assertTrue(frames)
+        self.assertTrue(all(f == {'id': None, 'event': None, 'data': None,
+                                   'comment': 'heartbeat'} for f in frames))
+
+    def test_outcome_stream_revocation_stops_worker_without_leaking(self):
+        self.env.update(AGENT_RELAY_STREAM_HEARTBEAT_MS='200', AGENT_RELAY_STREAM_POLL_MS='50')
+        release1 = Path(self.tmp.name) / 'stream-lead-release1'
+        release2 = Path(self.tmp.name) / 'stream-lead-release2'
+        lead_file = Path(self.tmp.name) / 'stream-lead.json'
+        lead = Path(self.tmp.name) / 'stream-lead.py'
+        lead.write_text('''import json, os, sys, time, urllib.request
+json.load(sys.stdin)
+url = os.environ["AGENT_RELAY_URL"]
+headers = {"Authorization": "Bearer " + os.environ["AGENT_RELAY_WORKER_TOKEN"], "Content-Type": "application/json"}
+info = {"token": os.environ["AGENT_RELAY_WORKER_TOKEN"], "parent": os.environ["AGENT_RELAY_PARENT_TASK_ID"]}
+def delegate(text):
+    req = urllib.request.Request(url + "/v1/tasks", data=json.dumps({"agentId": "echo", "input": text}).encode(), headers=headers)
+    with urllib.request.urlopen(req) as response:
+        return json.load(response)
+def record(key):
+    info[key] = delegate("child secret " + key)["id"]
+    open(os.environ["LEAD_FILE"] + ".tmp", "w").write(json.dumps(info)); os.replace(os.environ["LEAD_FILE"] + ".tmp", os.environ["LEAD_FILE"])
+record("child1")
+while not os.path.exists(os.environ["LEAD_RELEASE1"]):
+    time.sleep(0.02)
+record("child2")
+while not os.path.exists(os.environ["LEAD_RELEASE2"]):
+    time.sleep(0.02)
+print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", "output": "lead done"}))
+''')
+        agents_path = Path(self.env['AGENT_RELAY_AGENTS_FILE'])
+        agents = json.loads(agents_path.read_text())
+        agents['agents'].append({'id': 'stream-lead', 'type': 'stdio', 'command': sys.executable,
+                                  'args': [str(lead)], 'delegateTo': ['echo'],
+                                  'env': {'LEAD_FILE': str(lead_file), 'LEAD_RELEASE1': str(release1),
+                                          'LEAD_RELEASE2': str(release2)}})
+        agents_path.write_text(json.dumps(agents))
+        self.env['AGENT_RELAY_MAX_ACTIVE'] = '2'
+        self.stop()
+        self.start()
+        status, root = self.request('POST', '/v1/tasks', {'agentId': 'stream-lead', 'input': 'lead secret'})
+        self.assertEqual(status, 202, root)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline and not lead_file.exists():
+            time.sleep(.02)
+        info = json.loads(lead_file.read_text())
+        self.assertEqual(self.wait({'id': info['child1']})['status'], 'completed')
+        conn, response = self.open_stream(token=info['token'])
+        self.assertEqual(response.status, 200)
+        first = self.read_sse_event(response)
+        self.assertEqual(first['data']['eventId'], 'task-outcome:' + info['child1'])
+        self.assertEqual(first['data']['delegator'], root['id'])
+        self.assertNotIn('secret', json.dumps(first))
+        # The worker's cursor is recipient-bound: the owner cannot reuse it.
+        self.assertEqual(self.stream_error(last_event_id=first['id']),
+                         (400, {'error': 'invalid_cursor'}))
+        release1.write_text('go')
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline and 'child2' not in json.loads(lead_file.read_text()):
+            time.sleep(.02)
+        info = json.loads(lead_file.read_text())
+        self.assertEqual(self.wait({'id': info['child2']})['status'], 'completed')
+        second = self.read_sse_event(response)
+        self.assertEqual(second['data']['eventId'], 'task-outcome:' + info['child2'])
+        release2.write_text('go')
+        self.assertEqual(self.wait(root)['status'], 'completed')
+        # Revocation ends the stream cleanly; the owner's own lead outcome never arrives.
+        self.assertIsNone(self.read_sse_event(response))
+        self.assertEqual([first['data']['eventId'], second['data']['eventId']],
+                         ['task-outcome:' + info['child1'], 'task-outcome:' + info['child2']])
+        self.close_stream(conn, response)
+        self.assertEqual(self.stream_error(token=info['token']),
+                         (401, {'error': 'unauthorized'}))
 
     def test_cross_runtime_delivery(self):
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')

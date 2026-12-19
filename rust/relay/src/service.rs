@@ -1,5 +1,12 @@
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, fs, io::Read, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    io::{Read, Write},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use tiny_http::{Response, Server, StatusCode};
 
 fn env(a: &str, b: &str) -> Option<String> {
@@ -142,6 +149,247 @@ struct TeamContext<'a> {
     team_registry: &'a Arc<Vec<Value>>,
     team_state: &'a Arc<PathBuf>,
     team_auth: &'a Arc<std::sync::Mutex<crate::team_auth::TeamAuth>>,
+}
+
+#[derive(Clone, Copy)]
+struct StreamConfig {
+    global: usize,
+    per_recipient: usize,
+    heartbeat: Duration,
+    max_age: Duration,
+    poll: Duration,
+}
+
+fn stream_config() -> StreamConfig {
+    let number = |name: &str, default: u64, min: u64, max: u64| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(default)
+            .clamp(min, max)
+    };
+    let global = number("AGENT_RELAY_STREAM_MAX_GLOBAL", 16, 1, 256) as usize;
+    let per = number("AGENT_RELAY_STREAM_MAX_PER_RECIPIENT", 4, 1, 64) as usize;
+    StreamConfig {
+        global,
+        per_recipient: per.min(global),
+        heartbeat: Duration::from_millis(number(
+            "AGENT_RELAY_STREAM_HEARTBEAT_MS",
+            5000,
+            100,
+            60000,
+        )),
+        max_age: Duration::from_millis(number(
+            "AGENT_RELAY_STREAM_MAX_AGE_MS",
+            300000,
+            100,
+            3600000,
+        )),
+        poll: Duration::from_millis(number("AGENT_RELAY_STREAM_POLL_MS", 100, 10, 1000)),
+    }
+}
+
+type StreamCounts = Arc<Mutex<HashMap<String, usize>>>;
+
+struct StreamPermit {
+    counts: StreamCounts,
+    delegator: String,
+}
+
+impl Drop for StreamPermit {
+    fn drop(&mut self) {
+        if let Ok(mut counts) = self.counts.lock() {
+            match counts.get_mut(&self.delegator) {
+                Some(n) if *n > 1 => *n -= 1,
+                _ => {
+                    counts.remove(&self.delegator);
+                }
+            }
+        }
+    }
+}
+
+fn acquire_stream(
+    counts: &StreamCounts,
+    delegator: &str,
+    config: StreamConfig,
+) -> Option<StreamPermit> {
+    let mut guard = counts.lock().ok()?;
+    if guard.values().sum::<usize>() >= config.global
+        || guard.get(delegator).copied().unwrap_or(0) >= config.per_recipient
+    {
+        return None;
+    }
+    *guard.entry(delegator.to_owned()).or_insert(0) += 1;
+    Some(StreamPermit {
+        counts: counts.clone(),
+        delegator: delegator.to_owned(),
+    })
+}
+
+struct OutcomeStream {
+    engine: Arc<crate::engine::Engine>,
+    token: String,
+    owner: String,
+    delegator: String,
+    after: Option<i64>,
+    started: Instant,
+    last_send: Instant,
+    config: StreamConfig,
+    _permit: StreamPermit,
+}
+
+impl OutcomeStream {
+    fn authorized(&self) -> bool {
+        if self.token == self.owner {
+            self.delegator == "owner"
+        } else {
+            self.engine.delegator_for_token(&self.token).as_deref() == Some(self.delegator.as_str())
+        }
+    }
+}
+
+fn write_frame(writer: &mut dyn Write, chunked: bool, frame: &[u8]) -> std::io::Result<()> {
+    if frame.len() > 8192 {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    if chunked {
+        write!(writer, "{:x}\r\n", frame.len())?;
+        writer.write_all(frame)?;
+        writer.write_all(b"\r\n")?;
+    } else {
+        writer.write_all(frame)?;
+    }
+    writer.flush()
+}
+
+fn run_outcome_stream(mut writer: Box<dyn Write + Send>, chunked: bool, mut stream: OutcomeStream) {
+    while stream.started.elapsed() < stream.config.max_age {
+        match stream
+            .engine
+            .stream_outcomes(&stream.delegator, 1, stream.after)
+        {
+            Ok(mut rows) if !rows.is_empty() => {
+                if !stream.authorized() {
+                    break;
+                }
+                let (seq, cursor, value) = rows.remove(0);
+                let frame = format!("id: {cursor}\nevent: outcome\ndata: {value}\n\n");
+                stream.after = Some(seq);
+                stream.last_send = Instant::now();
+                if write_frame(&mut writer, chunked, frame.as_bytes()).is_err() {
+                    break;
+                }
+            }
+            Ok(_) => {
+                if stream.last_send.elapsed() >= stream.config.heartbeat {
+                    if !stream.authorized() {
+                        break;
+                    }
+                    stream.last_send = Instant::now();
+                    if write_frame(&mut writer, chunked, b": heartbeat\n\n").is_err() {
+                        break;
+                    }
+                } else {
+                    std::thread::sleep(stream.config.poll);
+                }
+            }
+            Err(e) => {
+                eprintln!("relay: outcome stream unavailable: {e}");
+                break;
+            }
+        }
+    }
+    if chunked {
+        let _ = writer.write_all(b"0\r\n\r\n");
+        let _ = writer.flush();
+    }
+}
+
+fn respond_stream_json(req: tiny_http::Request, status: u16, body: Value) {
+    let response = Response::from_string(body.to_string())
+        .with_status_code(StatusCode(status))
+        .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap());
+    let _ = req.respond(response);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_outcome_stream(
+    req: tiny_http::Request,
+    method: &str,
+    query_empty: bool,
+    last_event_id: Option<String>,
+    last_event_id_count: usize,
+    body_length: Option<usize>,
+    auth: String,
+    engine: Arc<crate::engine::Engine>,
+    owner: Arc<String>,
+    counts: StreamCounts,
+    config: StreamConfig,
+) {
+    let delegator = if auth == owner.as_str() {
+        Some("owner".to_owned())
+    } else {
+        engine.delegator_for_token(&auth)
+    };
+    let Some(delegator) = delegator else {
+        respond_stream_json(req, 401, json!({"error":"unauthorized"}));
+        return;
+    };
+    if method != "GET" {
+        respond_stream_json(req, 405, json!({"error":"method_not_allowed"}));
+        return;
+    }
+    if !query_empty || last_event_id_count > 1 || body_length.is_some_and(|n| n > 0) {
+        respond_stream_json(req, 400, json!({"error":"invalid_request"}));
+        return;
+    }
+    let after = match last_event_id {
+        None => None,
+        Some(cursor) => match engine.decode_outcome_cursor(&delegator, cursor.trim()) {
+            Ok(seq) => Some(seq.saturating_sub(1)),
+            Err(_) => {
+                respond_stream_json(req, 400, json!({"error":"invalid_cursor"}));
+                return;
+            }
+        },
+    };
+    let Some(permit) = acquire_stream(&counts, &delegator, config) else {
+        respond_stream_json(req, 429, json!({"error":"stream_limit"}));
+        return;
+    };
+    let chunked = (req.http_version().0, req.http_version().1) >= (1, 1);
+    let version = if chunked { "HTTP/1.1" } else { "HTTP/1.0" };
+    let mut writer = req.into_writer();
+    let headers = format!(
+        "{version} 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n{}\r\n",
+        if chunked {
+            "Transfer-Encoding: chunked\r\n"
+        } else {
+            ""
+        }
+    );
+    if writer.write_all(headers.as_bytes()).is_err() || writer.flush().is_err() {
+        return;
+    }
+    let now = Instant::now();
+    std::thread::spawn(move || {
+        run_outcome_stream(
+            writer,
+            chunked,
+            OutcomeStream {
+                engine,
+                token: auth,
+                owner: (*owner).clone(),
+                delegator,
+                after,
+                started: now,
+                last_send: now,
+                config,
+                _permit: permit,
+            },
+        );
+    });
 }
 
 fn route_api(
@@ -519,6 +767,8 @@ pub fn run() -> Result<(), String> {
     if let Err(e) = crate::team_recovery::auto_resume(&engine, &team_state, &team_registry) {
         eprintln!("relay: automatic team recovery failed: {e}");
     }
+    let stream_counts: StreamCounts = Arc::new(Mutex::new(HashMap::new()));
+    let stream_cfg = stream_config();
     let mut workers = Vec::new();
     for _ in 0..8 {
         let server = server.clone();
@@ -528,6 +778,7 @@ pub fn run() -> Result<(), String> {
         let team_registry = team_registry.clone();
         let team_state = team_state.clone();
         let team_auth = team_auth.clone();
+        let stream_counts = stream_counts.clone();
         workers.push(std::thread::spawn(move || {
             while let Ok(mut req) = server.recv() {
                 let header = |name: &'static str| {
@@ -561,6 +812,35 @@ pub fn run() -> Result<(), String> {
                 let query: BTreeMap<String, String> = pairs.iter().cloned().collect();
                 let unique_query = pairs.len() == query.len();
                 let method = req.method().as_str().to_owned();
+                if path == "/v1/outcomes/stream"
+                    && unique_headers
+                    && unique_query
+                    && valid_host
+                    && origin_ok
+                    && auth.is_some()
+                {
+                    let last_event_id = header("Last-Event-ID");
+                    let last_event_id_count = req
+                        .headers()
+                        .iter()
+                        .filter(|h| h.field.equiv("Last-Event-ID"))
+                        .count();
+                    let body_length = req.body_length();
+                    handle_outcome_stream(
+                        req,
+                        &method,
+                        pairs.is_empty(),
+                        last_event_id,
+                        last_event_id_count,
+                        body_length,
+                        auth.clone().unwrap_or_default(),
+                        engine.clone(),
+                        owner.clone(),
+                        stream_counts.clone(),
+                        stream_cfg,
+                    );
+                    continue;
+                }
                 let (status, body) =
                     if !unique_headers || !unique_query || !valid_host || !origin_ok {
                         (403, json!({"error":"forbidden"}))
@@ -650,5 +930,25 @@ mod tests {
             validate_registry(&json!({"agents":[{"id":"a","command":"x","delegateTo":[1]}]}))
                 .is_err()
         );
+    }
+    #[test]
+    fn stream_permits_enforce_global_and_recipient_caps() {
+        let config = StreamConfig {
+            global: 3,
+            per_recipient: 2,
+            heartbeat: Duration::from_millis(100),
+            max_age: Duration::from_secs(1),
+            poll: Duration::from_millis(10),
+        };
+        let counts: StreamCounts = Arc::new(Mutex::new(HashMap::new()));
+        let first = acquire_stream(&counts, "owner", config).unwrap();
+        let second = acquire_stream(&counts, "owner", config).unwrap();
+        assert!(acquire_stream(&counts, "owner", config).is_none());
+        let third = acquire_stream(&counts, "worker", config).unwrap();
+        assert!(acquire_stream(&counts, "other", config).is_none());
+        drop(second);
+        let replacement = acquire_stream(&counts, "owner", config).unwrap();
+        drop((first, third, replacement));
+        assert!(counts.lock().unwrap().is_empty());
     }
 }
