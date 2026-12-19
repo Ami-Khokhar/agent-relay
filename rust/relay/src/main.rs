@@ -12,6 +12,7 @@ mod mcp;
 mod preferences;
 mod preferences_cli;
 mod release_discovery;
+mod release_identity;
 mod release_manifest;
 mod service;
 mod sessions;
@@ -70,6 +71,10 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum Release {
+    Inspect {
+        #[arg(long)]
+        tag: String,
+    },
     ValidateManifest {
         #[arg(long)]
         tag: String,
@@ -209,6 +214,12 @@ fn owner() -> Result<(), String> {
 fn run() -> Result<(), String> {
     let c = Cli::parse();
     let (value, pretty) = match c.command {
+        Command::Release {
+            action: Release::Inspect { tag },
+        } => {
+            owner()?;
+            (release_identity::inspect(&tag)?, false)
+        }
         Command::Release {
             action: Release::ValidateManifest { tag, commit },
         } => {
