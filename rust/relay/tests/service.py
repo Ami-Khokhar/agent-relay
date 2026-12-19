@@ -983,6 +983,352 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual((view['state'], view['duplicate']), ('accepted', True))
         self.assertEqual(len(logged('steer-happy-1')), 1)
 
+    def test_async_coordination_end_to_end(self):
+        # Synthetic end-to-end scenario (#636) over the real native APIs: a
+        # lead delegates alpha+beta through MCP, keeps working with zero
+        # status polls, gets one URI-only hint for alpha, reads it once, and
+        # an authorized idle session resumes once. Beta is cancelled and
+        # never restarts. A worker question is answered and resolved. After
+        # a disconnect + daemon restart the unacked outcomes replay over
+        # pending and SSE, a tools-only client reads gamma once, and acks
+        # persist. HTTP and file waits below are fixture sync by this test
+        # harness, not lead-model status checks; only MCP transcripts count.
+        import queue
+        control = Path(self.tmp.name) / 'e2e-control'
+        control.mkdir()
+        gated = Path(self.tmp.name) / 'e2e-gated.py'
+        gated.write_text('''import json, os, sys, time
+req = json.load(sys.stdin)
+gate = req["task"]["input"].split()[0]
+ctl = os.environ["E2E_CONTROL_DIR"]
+with open(os.path.join(ctl, gate + ".started"), "w") as f:
+    f.write(req["task"]["id"])
+while not os.path.exists(os.path.join(ctl, gate + ".release")):
+    time.sleep(0.02)
+print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", "output": "done-" + gate + " SECRET_OUTPUT_" + gate}))
+''')
+        agents_path = Path(self.env['AGENT_RELAY_AGENTS_FILE'])
+        agents = json.loads(agents_path.read_text())
+        agents['agents'].append({'id': 'e2e-gated', 'type': 'stdio', 'command': sys.executable,
+                                 'args': [str(gated)], 'env': {'E2E_CONTROL_DIR': str(control)}})
+        agents_path.write_text(json.dumps(agents))
+        self.env['AGENT_RELAY_MAX_ACTIVE'] = '4'
+        self.stop()
+        self.start()
+        workspace = str(Path(self.tmp.name).resolve())
+
+        def fixture_wait(predicate, what):
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                if predicate():
+                    return
+                time.sleep(.02)
+            self.fail('fixture sync timed out waiting for ' + what)
+
+        def started(gate):
+            path = control / (gate + '.started')
+            return path.exists() and bool(path.read_text().strip())
+
+        def release(gate):
+            (control / (gate + '.release')).write_text('go')
+
+        def pending_ids():
+            status, body = self.request('GET', '/v1/outcomes/pending?limit=100')
+            self.assertEqual(status, 200, body)
+            return [row['eventId'] for row in body['outcomes']]
+
+        def log_entries(path, key, value):
+            if not path.exists():
+                return []
+            return [e for e in (json.loads(line) for line in path.read_text().splitlines()) if e.get(key) == value]
+
+        # Team setup through the owner HTTP API: a minted worker-participant
+        # token stands in for the synthetic worker harness, a bystander
+        # token covers the denied reply path.
+        status, created = self.request('POST', '/v1/teams', {
+            'objective': 'E2E coordination',
+            'participants': [{'id': 'worker', 'agentId': 'echo'}, {'id': 'bystander', 'agentId': 'echo'}]})
+        self.assertEqual(status, 201, created)
+        team_id = created['team']['id']
+        status, assigned = self.request('POST', '/v1/teams/%s/assignments' % team_id,
+                                        {'participantId': 'worker', 'assignment': 'E2E work'})
+        self.assertEqual(status, 200, assigned)
+        assignment_id = assigned['team']['assignments'][0]['id']
+
+        def mint(participant):
+            status, body = self.request('POST', '/v1/teams/%s/credentials' % team_id, {'participantId': participant})
+            self.assertEqual(status, 201, body)
+            return body['token']
+
+        worker_token, bystander_token = mint('worker'), mint('bystander')
+
+        # Lead session bound to the probe harness with resume consent, before
+        # alpha is delegated, so its completion can resume it exactly once.
+        status, session = self.request('POST', '/v1/sessions', {'name': 'e2e lead'})
+        self.assertEqual(status, 201, session)
+        sid = session['sessionId']
+        status, bound = self.request('POST', '/v1/sessions/%s/harness-bindings' % sid,
+                                     {'agentId': 'probe-stdio', 'harnessRef': 'e2e-ref', 'workspace': workspace})
+        self.assertEqual(status, 201, bound)
+        status, consent = self.request('POST', '/v1/sessions/%s/resume-consent' % sid,
+                                       {'agentId': 'probe-stdio', 'enabled': True})
+        self.assertEqual((status, consent['enabled']), (200, True), consent)
+
+        # Interactive owner MCP: the transcript holds every lead-model request.
+        mcp_env = {k: v for k, v in self.env.items()
+                   if k not in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID')}
+        proc = subprocess.Popen([str(BIN), 'mcp'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, env=mcp_env, bufsize=1)
+        inbox_lines = queue.Queue()
+
+        def pump():
+            for line in proc.stdout:
+                inbox_lines.put(line.rstrip('\n'))
+
+        threading.Thread(target=pump, daemon=True).start()
+        transcript, notifications = [], []
+
+        def send(obj):
+            transcript.append(obj)
+            proc.stdin.write(json.dumps(obj) + '\n')
+            proc.stdin.flush()
+
+        def read_obj(timeout=8):
+            raw = inbox_lines.get(timeout=timeout)
+            value = json.loads(raw)
+            if value.get('method') == 'notifications/resources/updated':
+                notifications.append((raw, value))
+            return value
+
+        def call(ident, method, params=None):
+            request = {'jsonrpc': '2.0', 'id': ident, 'method': method}
+            if params is not None:
+                request['params'] = params
+            send(request)
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                value = read_obj(max(0.1, deadline - time.monotonic()))
+                if value.get('id') == ident:
+                    return value
+            self.fail('no MCP reply for id %s' % ident)
+
+        def tool(ident, name, arguments):
+            reply = call(ident, 'tools/call', {'name': name, 'arguments': arguments})
+            self.assertNotIn('error', reply, reply)
+            return reply['result']
+
+        def polls():
+            return [r for r in transcript if r['method'] == 'tools/call'
+                    and r['params']['name'] in ('get_task', 'wait_task', 'list_tasks')]
+
+        try:
+            init = call(1, 'initialize', {})
+            self.assertEqual(init['result']['capabilities']['resources']['subscribe'], True)
+            alpha = tool(2, 'delegate', {'agentId': 'e2e-gated', 'input': 'alpha SECRET_PROMPT_ALPHA',
+                                         'sessionId': sid, 'requestId': 'e2e-alpha'})
+            alpha_id = alpha['structuredContent']['id']
+            alpha_uri = 'relay://tasks/' + alpha_id
+            link = next(item for item in alpha['content'] if item['type'] == 'resource_link')
+            self.assertEqual(link['uri'], alpha_uri)
+            beta = tool(3, 'delegate', {'agentId': 'e2e-gated', 'input': 'beta SECRET_PROMPT_BETA',
+                                        'requestId': 'e2e-beta'})
+            beta_id = beta['structuredContent']['id']
+            self.assertNotEqual(alpha_id, beta_id)
+            self.assertEqual(call(4, 'resources/subscribe', {'uri': alpha_uri})['result'], {})
+            self.assertEqual(call(5, 'resources/subscribe', {'uri': alpha_uri})['result'], {})
+            # The lead keeps working while both jobs run: unrelated requests only.
+            tool(6, 'list_agents', {})
+            self.assertEqual(call(7, 'ping')['result'], {})
+            self.assertEqual(polls(), [])
+            fixture_wait(lambda: started('alpha') and started('beta'), 'both jobs started')
+            self.assertEqual(polls(), [])  # fixture sync above is not a lead check
+
+            # The worker asks, a bystander is denied, the lead answers and
+            # resolves the question, and a second answer is refused.
+            status, sent = self.request('POST', '/v1/teams/%s/messages' % team_id, {
+                'recipientId': 'lead', 'body': 'Which version SECRET_QUESTION?',
+                'kind': 'question', 'assignmentId': assignment_id}, token=worker_token)
+            self.assertEqual(status, 200, sent)
+            question = next(e for e in sent['team']['events'] if e['body'] == 'Which version SECRET_QUESTION?')
+            status, denied = self.request('POST', '/v1/teams/%s/messages' % team_id, {
+                'recipientId': 'worker', 'body': 'Bystander answer', 'replyTo': question['id']}, token=bystander_token)
+            self.assertEqual((status, denied['error']), (403, 'not_reply_recipient'), denied)
+            status, answered = self.request('POST', '/v1/teams/%s/messages' % team_id, {
+                'recipientId': 'worker', 'body': 'Use v2', 'replyTo': question['id']})
+            self.assertEqual(status, 200, answered)
+            status, body = self.request('POST', '/v1/teams/%s/messages' % team_id, {
+                'recipientId': 'worker', 'body': 'Second answer', 'replyTo': question['id']})
+            self.assertEqual((status, body['error']), (409, 'request_resolved'), body)
+            status, reqs = self.request('GET', '/v1/teams/%s/requests' % team_id)
+            self.assertEqual((status, reqs.get('requests')), (200, []), reqs)
+
+            # Release alpha: exactly one URI-only hint, still zero lead polls,
+            # then exactly one authorized read of the result.
+            release('alpha')
+            deadline = time.monotonic() + 8
+            while not notifications and time.monotonic() < deadline:
+                try:
+                    read_obj(max(0.1, deadline - time.monotonic()))
+                except queue.Empty:
+                    break
+            self.assertEqual(len(notifications), 1, notifications)
+            raw_notice, notice = notifications[0]
+            self.assertEqual(notice, {'jsonrpc': '2.0', 'method': 'notifications/resources/updated',
+                                      'params': {'uri': alpha_uri}})
+            for secret in ('SECRET', TOKEN, 'done-alpha'):
+                self.assertNotIn(secret, raw_notice)
+            self.assertEqual(polls(), [])
+            read = call(8, 'resources/read', {'uri': alpha_uri})
+            task = json.loads(read['result']['contents'][0]['text'])
+            self.assertEqual((task['id'], task['status']), (alpha_id, 'completed'))
+            self.assertNotIn('input', task)
+            self.assertIn('done-alpha', task['output'])
+            reads = [r for r in transcript if r['method'] == 'resources/read' and r['params']['uri'] == alpha_uri]
+            self.assertEqual(len(reads), 1)
+            # A stable requestId replay creates no duplicate task.
+            replay = tool(9, 'delegate', {'agentId': 'e2e-gated', 'input': 'alpha SECRET_PROMPT_ALPHA',
+                                          'sessionId': sid, 'requestId': 'e2e-alpha'})
+            self.assertEqual(replay['structuredContent']['id'], alpha_id)
+
+            # The authorized idle session resumed once (automatic on
+            # completion) and that resume acknowledged alpha's outcome.
+            fixture_wait(lambda: log_entries(self.resume_log, 'taskId', alpha_id), 'automatic resume of alpha')
+            self.assertEqual(log_entries(self.resume_log, 'taskId', alpha_id)[0]['triggerId'],
+                             'task-outcome:' + alpha_id)
+            deadline = time.monotonic() + 8
+            view = {}
+            while view.get('state') != 'accepted' and time.monotonic() < deadline:
+                status, view = self.request('POST', '/v1/sessions/%s/resume-once' % sid,
+                                            {'agentId': 'probe-stdio', 'taskId': alpha_id})
+                time.sleep(.05)
+            self.assertEqual((status, view['state']), (200, 'accepted'), view)
+            status, view = self.request('POST', '/v1/sessions/%s/resume-once' % sid,
+                                        {'agentId': 'probe-stdio', 'taskId': alpha_id})
+            self.assertEqual(view['state'], 'accepted', view)
+            self.assertEqual(len(log_entries(self.resume_log, 'taskId', alpha_id)), 1)
+            fixture_wait(lambda: 'task-outcome:' + alpha_id not in pending_ids(), 'alpha acked by resume')
+
+            # Opt-in steering for the same event accepts once, then duplicates.
+            status, steer_session = self.request('POST', '/v1/sessions', {'name': 'e2e steer'})
+            self.assertEqual(status, 201, steer_session)
+            steer_sid = steer_session['sessionId']
+            self.assertEqual(self.request('POST', '/v1/sessions/%s/harness-bindings' % steer_sid,
+                                          {'agentId': 'probe-steer', 'harnessRef': 'steer-e2e-ref',
+                                           'workspace': workspace})[0], 201)
+            self.assertEqual(self.request('POST', '/v1/sessions/%s/steering-opt-in' % steer_sid,
+                                          {'agentId': 'probe-steer', 'enabled': True})[1]['enabled'], True)
+            ctl = json.loads(self.probe_control.read_text())
+            ctl['steer-e2e-ref'] = 'busy'
+            self.probe_control.write_text(json.dumps(ctl))
+            steer_body = {'agentId': 'probe-steer', 'eventId': 'task-outcome:' + alpha_id,
+                          'message': 'alpha finished'}
+            status, view = self.request('POST', '/v1/sessions/%s/steer' % steer_sid, steer_body)
+            self.assertEqual((status, view['state'], view['duplicate'], view['fallback']),
+                             (200, 'accepted', False, None), view)
+            status, view = self.request('POST', '/v1/sessions/%s/steer' % steer_sid, steer_body)
+            self.assertEqual((view['state'], view['duplicate']), ('accepted', True), view)
+            self.assertEqual(len(log_entries(self.steer_log, 'eventId', 'task-outcome:' + alpha_id)), 1)
+
+            # Cancel beta: confirmed locally, and releasing its gate cannot
+            # restart it. Steering for its event stays suppressed. (Beta has
+            # no lead session, so resume-once suppression for a cancelled
+            # in-session task is covered by test_resume_once_happy_race_and_fallbacks.)
+            cancelled = tool(10, 'cancel_task', {'taskId': beta_id})['structuredContent']
+            self.assertEqual(cancelled['status'], 'cancelled')
+            fixture_wait(lambda: self.request('GET', '/v1/tasks/' + beta_id)[1].get('cancellationConfirmed') is True,
+                         'beta cancellation confirmed')
+            release('beta')
+            beta_now = self.request('GET', '/v1/tasks/' + beta_id)[1]
+            self.assertEqual(beta_now['status'], 'cancelled')
+            self.assertNotIn('done-beta', beta_now.get('output') or '')
+            with sqlite3.connect(Path(self.tmp.name) / 'executions.sqlite3') as db:
+                self.assertEqual(db.execute('SELECT count(*) FROM task_outcomes WHERE taskId=?',
+                                            (beta_id,)).fetchone()[0], 1)
+            status, view = self.request('POST', '/v1/sessions/%s/steer' % steer_sid,
+                                        {'agentId': 'probe-steer', 'eventId': 'task-outcome:' + beta_id,
+                                         'message': 'beta cancelled'})
+            self.assertEqual((view['state'], view['reason'], view['fallback']),
+                             ('suppressed', 'cancelled', 'inbox'), view)
+            self.assertEqual(log_entries(self.steer_log, 'eventId', 'task-outcome:' + beta_id), [])
+            self.assertEqual(polls(), [])  # cancel and read-by-uri are not polls
+        finally:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            proc.stdout.close()
+            proc.stderr.close()
+
+        # Gamma completes before the disconnect/restart, urgent and unacked.
+        gamma = self.submit('e2e-gated', 'gamma SECRET_PROMPT_GAMMA', urgency='urgent', requestId='e2e-gamma')
+        fixture_wait(lambda: started('gamma'), 'gamma started')
+        release('gamma')
+        self.assertEqual(self.wait(gamma)['status'], 'completed')  # fixture sync
+
+        # Tools-only fallback, before disconnect: a separate MCP process that
+        # never subscribes reads gamma exactly once, with no wait/list polls.
+        # (Task reads are in-memory; after the restart below, the durable
+        # replay path is pending/SSE instead.)
+        fallback_requests = [
+            {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'},
+            {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call',
+             'params': {'name': 'get_task', 'arguments': {'taskId': gamma['id']}}}]
+        result = subprocess.run([str(BIN), 'mcp'],
+                                input=''.join(json.dumps(r) + '\n' for r in fallback_requests),
+                                text=True, capture_output=True, env=mcp_env, timeout=10, check=True)
+        replies = {r['id']: r for r in map(json.loads, result.stdout.splitlines())}
+        self.assertEqual(replies[2]['result']['structuredContent']['status'], 'completed')
+        self.assertIn('done-gamma', replies[2]['result']['structuredContent']['output'])
+        fallback_polls = [r for r in fallback_requests if r['method'] == 'tools/call'
+                          and r['params']['name'] in ('get_task', 'wait_task', 'list_tasks')]
+        self.assertEqual(len(fallback_polls), 1)
+        self.assertFalse(any(r['method'] == 'resources/subscribe' for r in fallback_requests))
+
+        self.stop()
+        self.start()
+
+        # After restart: beta and gamma replay identically twice, alpha's
+        # resume acknowledgement persisted, and nothing leaked. Streaming
+        # the same rows still does not acknowledge them.
+        expected_pending = ['task-outcome:' + beta_id, 'task-outcome:' + gamma['id']]
+        self.assertEqual(pending_ids(), expected_pending)
+        self.assertEqual(pending_ids(), expected_pending)
+        status, body = self.request('GET', '/v1/outcomes/pending?limit=100')
+        self.assertNotIn('SECRET', json.dumps(body))
+        self.assertTrue(all(set(row) == {'eventId', 'taskId', 'delegator', 'status', 'finishedAt'}
+                            for row in body['outcomes']))
+        status, alerts = self.request('GET', '/v1/alerts')
+        self.assertEqual([row['taskId'] for row in alerts['urgent']], [gamma['id']], alerts)
+        conn, response = self.open_stream()
+        frames = [self.read_sse_event(response), self.read_sse_event(response)]
+        self.assertEqual([f['data']['eventId'] for f in frames], expected_pending)
+        self.assertNotIn('SECRET', json.dumps(frames))
+        self.close_stream(conn, response)
+        self.assertEqual(pending_ids(), expected_pending)
+
+        for event_id in expected_pending:
+            for _ in range(2):  # acknowledgement is idempotent: no duplicate action
+                self.assertEqual(self.request('POST', '/v1/outcomes/ack', {'eventId': event_id})[0], 200)
+        self.assertEqual(pending_ids(), [])
+        status, legacy = self.request('GET', '/v1/outcomes')
+        self.assertEqual({row['taskId'] for row in legacy['outcomes']}, {alpha_id, beta_id, gamma['id']})
+
+        # The resume ledger and the answered question survive the restart too.
+        status, view = self.request('POST', '/v1/sessions/%s/resume-once' % sid,
+                                    {'agentId': 'probe-stdio', 'taskId': alpha_id})
+        self.assertEqual((status, view['state']), (200, 'accepted'), view)
+        self.assertEqual(len(log_entries(self.resume_log, 'taskId', alpha_id)), 1)
+        status, reqs = self.request('GET', '/v1/teams/%s/requests' % team_id)
+        self.assertEqual(reqs.get('requests'), [], reqs)
+        status, history = self.request('GET', '/v1/history/conversations?teamId=' + team_id + '&limit=200')
+        answer = next(m for m in history['messages'] if m['body'] == 'Use v2')
+        self.assertEqual(answer['replyTo'], question['id'])
+
     def test_http_adapter(self):
         task = self.submit('http', 'http input')
         result = self.wait(task)

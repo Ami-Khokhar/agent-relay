@@ -109,6 +109,53 @@ Workflow specs are limited to 64 steps and foreach lists to 32 items; retries ar
 
 Prototype and implementation dispatch requires `sourceRepo` and a full `baseCommit`, unless provenance is already recorded for that assignment revision. The source must be a repository root within the agent’s `allowedRoots` or its configured `cwd`; the native relay creates a worktree at that commit and runs the worker there. HTTP agents cannot use this local worktree for editing dispatch. With the run limit `auto_resume: true`, the native relay attempts to resume interrupted native-owned edits once at startup; permanent refusals receive one `resume_blocked` event, while transient failures can be retried on a later restart. Native team dispatch does not automatically wake work. Attempts are stored in SQLite. On restart, the native relay reconciles its own in-flight attempts without replaying tasks; it marks an attempt interrupted if its result cannot be confirmed. Existing Python-owned attempts are untouched. Automatic recovery never resumes Python-owned attempts.
 
+## Client capabilities and fallbacks
+
+The rows below describe this branch. Each feature landed here through an open
+pull request — nothing in this section is merged to `main` yet: MCP task
+subscriptions in PR #625 (#606), durable task outcomes in PR #644 (#626),
+pending replay/ack in PR #646 (#627), team request replies in PR #648 (#628),
+notification preferences in PR #645 (#629), batched alerts in PR #649 (#630),
+the HTTP outcome stream in PR #650 (#631), session capability reporting in
+PR #651 (#632), cascading cancellation in PR #647 (#633), resume-once in
+PR #652 (#634), and opt-in steering in PR #653 (#635). The synthetic
+end-to-end scenario `test_async_coordination_end_to_end` in `tests/service.py`
+exercises the owner, tools-only, team, HTTP, resume, steering, restart-replay
+and ack paths together against the native daemon.
+
+| Client | Live hint | After disconnect / restart | Questions | Continuation | Steering | Fallback read |
+| --- | --- | --- | --- | --- | --- | --- |
+| Native MCP owner, resource subscriptions | One URI-only `notifications/resources/updated` per subscribed task whose effective `notify` mode selects its terminal status; stale and `silent` tasks send none | MCP notifications are not replayed. Resubscribe (a terminal task sends one update) or read the task; durable replay needs the HTTP owner row below | Owner team tools: `get_team_requests` lists unresolved requests you may see; reply with `replyTo` to resolve exactly that request | Not an MCP tool. HTTP `resume-once` only, for a bound, consented, idle session (see HTTP owner) | Not an MCP tool. HTTP `steer` only (see HTTP owner) | One `resources/read` (or `get_task`) per hint — never a status-poll loop |
+| Native MCP tools-only (no subscribe) | None; no unsolicited output. `wait_task` waits only when the caller passes `maxWaitMs` | Same as above: read the task or history when ready; outcomes need the HTTP owner routes | Owner team tools as above | HTTP only | HTTP only | One `get_task` (or one explicit `wait_task`) per task when the lead is ready to read it |
+| Bound worker (worker token, 8 MCP task tools) | May subscribe to its own child tasks; URI-only, same `notify` filtering, revoked when the worker task finishes | `GET /v1/outcomes` and pending/ack cover only its delegated children, and only while its worker token is still running; after it finishes the parent/owner reads instead | None on a worker token — questions travel on team-participant credentials (next row) | None: harness bindings and resume consent are owner-only | None: steering opt-in is owner-only | One scoped `get_task`/`list_tasks` read inside its own subtree |
+| Team participant (5 MCP tools / participant HTTP) | No push: read the inbox when your turn runs | Team messages and unresolved requests persist in `teams.sqlite3` and survive a restart | `post_team_message` with `kind`/`requestKind` asks; `replyTo` answers the named request (first valid reply resolves it, a second gets `409 request_resolved`); only the addressed recipient or the lead may reply — see `docs/decisions.md` | None on a participant token | None on a participant token | One `get_team_inbox` / `get_team_requests` read per turn, then `ack_team_delivery` per event handled |
+| HTTP owner (native daemon) | SSE `GET /v1/outcomes/stream` (`Last-Event-ID` resume, deduplicate by `eventId`) and urgent rows in `GET /v1/alerts` immediately; routine alerts batch for 60s | `GET /v1/outcomes/pending` replays unacknowledged rows oldest-first across restarts; ack with `POST /v1/outcomes/ack` (idempotent). Streaming never acknowledges | Owner team HTTP messages/requests as above | `POST /v1/sessions/{id}/resume-once`: attempts automatically on completion and manually on request, at most once per outcome, only for a bound + consented idle session; cancelled, stale and notify-filtered outcomes are `suppressed` and stay in the pending inbox | `POST /v1/sessions/{id}/steer`: only with registry `canSteer`, a busy probe that reports `canSteer`, and steering opt-in matching the binding; every other outcome keeps `fallback: inbox` and reaches no model turn | One pending read (no cursor restarts the scan), then one ack per `eventId` handled |
+| Python relay (Python MCP/HTTP, or the native client against it) | The native MCP client can still subscribe: its watch bridge uses the daemon's `?waitMs=` task reads. Python's own MCP server has no `resources/subscribe` | No `/v1/outcomes*`, `/v1/alerts` or stream routes: read tasks directly (`get_task` while in memory, task history after) | Plain team messages only: no requests endpoint, and the Python server ignores `replyTo`/`requestKind` | None (native-only) | None (native-only) | One `get_task`, or one explicit `wait_task`, per task |
+| Offline inspect (native CLI) | None | Reads the local execution ledger only: `inspect tasks` / `inspect usage`. No local snapshot of inbox, outcomes, sessions or conversations | None | None | None | One offline ledger read; live questions still need the relay |
+
+Fallback rules that hold for every row:
+
+- A notification is a hint, never a result and never a turn: subscription
+  updates carry only `relay://tasks/{taskId}`, and outcome/alert/SSE rows
+  carry `eventId`, `taskId`, `delegator`, `status` and `finishedAt` only —
+  no prompts, output, errors or credentials. Reading the task is always an
+  authorized read of that one item.
+- Deduplicate on the stable IDs: delegate `requestId`, outcome `eventId`
+  (`task-outcome:<taskId>`), and the resume/steer ledger entries. Retrying a
+  subscription, resume, steer or ack returns the recorded result and does
+  not repeat the action.
+- Cancelled and stale outcomes stay readable for audit (`get_task`, history,
+  `/v1/outcomes`) but are suppressed by subscriptions, resume and steering,
+  so a late result cannot restart cancelled work. HTTP-adapter cancellation
+  stays `request_only` with `cancellationConfirmed: false`.
+- `notify: silent` (or a stricter owner `notificationMode`) suppresses every
+  alert surface including urgent streaming; the work remains retrievable by
+  direct task/history reads.
+- When a client cannot receive a hint (tools-only, disconnected, busy or
+  unsupported session), the outcome simply stays unacknowledged in the
+  pending inbox until the recipient reads and acks it. No fallback path
+  starts or steers a model turn by itself.
+
 ## Scope and limitations
 
 This is an opt-in CLI with a subset of relay operations, not a drop-in replacement for every Python client feature. Live requests require the relay to be running and credentials to be configured. Task resource subscriptions are connection-local and in-memory: there is no durable notification replay, ask for the task again after reconnecting. Local inspection depends on the compatible local SQLite execution ledger and its schema. Offline inspection currently supports tasks and usage; it does not provide a local snapshot of inbox, sessions, or conversation history. The parity script covers selected behavior rather than exhaustive API equivalence.
