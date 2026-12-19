@@ -218,7 +218,7 @@ pub fn owner_route(
     let parts: Vec<_> = rest.split('/').collect();
     match parts.as_slice() {
         [id] if !id.is_empty() => route(method, path),
-        [id, "messages" | "inbox" | "ack"] if !id.is_empty() => {
+        [id, "messages" | "inbox" | "ack" | "requests"] if !id.is_empty() => {
             crate::team_messages::route(method, path, query, body, state)
         }
         [id, action @ ("phase" | "close" | "reopen")] if !id.is_empty() => {
