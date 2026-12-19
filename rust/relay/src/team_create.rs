@@ -179,6 +179,6 @@ fn persist(
     tx.commit()?;
     roster.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     Ok(
-        json!({"id":id,"objective":objective,"lead":"lead","phase":"exploration","spec":null,"approved":false,"closed":false,"limits":limits,"created":now,"updated":now,"window_started":now,"participants":roster,"assignments":[],"events":[{"seq":seq,"id":event_id,"run_id":id,"kind":"created","actor":"lead","recipient":null,"thread_id":null,"assignment_id":null,"body":objective,"created":now}],"artifacts":[],"provenance":[]}),
+        json!({"id":id,"objective":objective,"lead":"lead","phase":"exploration","spec":null,"approved":false,"closed":false,"limits":limits,"created":now,"updated":now,"window_started":now,"participants":roster,"assignments":[],"events":[{"seq":seq,"id":event_id,"run_id":id,"kind":"created","actor":"lead","recipient":null,"thread_id":null,"assignment_id":null,"body":objective,"created":now,"request_kind":null,"reply_to":null}],"artifacts":[],"provenance":[]}),
     )
 }

@@ -217,7 +217,29 @@ pub fn query(filters: &BTreeMap<String, String>) -> Result<Value, String> {
                         questions.insert(a, b);
                     }
                 }
-                let mut st=db.prepare("SELECT id,run_id,thread_id,actor,recipient,kind,body,created,assignment_id FROM events ORDER BY seq").map_err(|e|e.to_string())?;
+                let has_request_cols = ["request_kind", "reply_to"].iter().all(|c| {
+                    db.prepare("SELECT 1 FROM pragma_table_info('events') WHERE name=?1")
+                        .and_then(|mut s| s.exists([*c]))
+                        .unwrap_or(false)
+                });
+                let mut replied: HashSet<String> = HashSet::new();
+                if has_request_cols {
+                    let mut st = db
+                        .prepare("SELECT reply_to FROM events WHERE reply_to IS NOT NULL")
+                        .map_err(|e| e.to_string())?;
+                    for row in st
+                        .query_map([], |r| r.get::<_, String>(0))
+                        .map_err(|e| e.to_string())?
+                    {
+                        replied.insert(row.map_err(|e| e.to_string())?);
+                    }
+                }
+                let extra = if has_request_cols {
+                    ",request_kind,reply_to"
+                } else {
+                    ",NULL,NULL"
+                };
+                let mut st=db.prepare(&format!("SELECT id,run_id,thread_id,actor,recipient,kind,body,created,assignment_id{extra} FROM events ORDER BY seq")).map_err(|e|e.to_string())?;
                 let rows = st
                     .query_map([], |r| {
                         Ok((
@@ -230,12 +252,25 @@ pub fn query(filters: &BTreeMap<String, String>) -> Result<Value, String> {
                             r.get::<_, String>(6)?,
                             r.get::<_, f64>(7)?,
                             r.get::<_, Option<String>>(8)?,
+                            r.get::<_, Option<String>>(9)?,
+                            r.get::<_, Option<String>>(10)?,
                         ))
                     })
                     .map_err(|e| e.to_string())?;
                 for row in rows {
-                    let (id, team, thread, actor, recipient, kind, body, created, assignment) =
-                        row.map_err(|e| e.to_string())?;
+                    let (
+                        id,
+                        team,
+                        thread,
+                        actor,
+                        recipient,
+                        kind,
+                        body,
+                        created,
+                        assignment,
+                        request_kind,
+                        reply_to_col,
+                    ) = row.map_err(|e| e.to_string())?;
                     if ![
                         "message",
                         "question",
@@ -243,6 +278,8 @@ pub fn query(filters: &BTreeMap<String, String>) -> Result<Value, String> {
                         "challenge",
                         "request",
                         "advice",
+                        "blocker",
+                        "review_request",
                         "conclusion",
                         "user_question",
                         "user_answer",
@@ -254,14 +291,28 @@ pub fn query(filters: &BTreeMap<String, String>) -> Result<Value, String> {
                     let thread = thread
                         .filter(|x| !x.is_empty())
                         .unwrap_or_else(|| id.clone());
-                    let status = questions.get(&id).map(|a| {
-                        if a.as_ref().is_some_and(|s| !s.is_empty()) {
-                            "answered"
-                        } else {
-                            "pending"
-                        }
-                    });
-                    messages.push(json!({"id":format!("team:{team}:{id}"),"threadId":thread,"replyTo":if thread!=id {Some(&thread)}else{None},"surface":"team","author":actor,"recipients":recipient.into_iter().filter(|s|!s.is_empty()).collect::<Vec<_>>(),"kind":kind,"body":body,"created":created,"context":{"teamId":team,"assignmentId":assignment},"status":status,"delivery":deliveries.get(&id).cloned().unwrap_or_default()}));
+                    let status = questions
+                        .get(&id)
+                        .map(|a| {
+                            if a.as_ref().is_some_and(|s| !s.is_empty()) {
+                                "answered"
+                            } else {
+                                "pending"
+                            }
+                        })
+                        .or_else(|| {
+                            request_kind.as_ref().map(|_| {
+                                if replied.contains(&id) {
+                                    "answered"
+                                } else {
+                                    "pending"
+                                }
+                            })
+                        });
+                    let reply_to = reply_to_col
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| (thread != id).then(|| thread.clone()));
+                    messages.push(json!({"id":format!("team:{team}:{id}"),"threadId":thread,"replyTo":reply_to,"surface":"team","author":actor,"recipients":recipient.into_iter().filter(|s|!s.is_empty()).collect::<Vec<_>>(),"kind":kind,"requestKind":request_kind,"body":body,"created":created,"context":{"teamId":team,"assignmentId":assignment},"status":status,"delivery":deliveries.get(&id).cloned().unwrap_or_default()}));
                 }
             }
         }
