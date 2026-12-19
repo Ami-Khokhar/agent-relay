@@ -565,6 +565,81 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
         self.assertEqual(by_id[running['id']]['status'], 'interrupted')
         self.assertEqual(by_id[queued['id']]['status'], 'interrupted')
 
+    def test_persisted_delegated_task_outcomes(self):
+        release = Path(self.tmp.name) / 'lead-release'
+        lead_file = Path(self.tmp.name) / 'lead-outcomes.json'
+        lead = Path(self.tmp.name) / 'outcome-lead.py'
+        lead.write_text('''import json, os, sys, time, urllib.request
+json.load(sys.stdin)
+url = os.environ["AGENT_RELAY_URL"]
+token = os.environ["AGENT_RELAY_WORKER_TOKEN"]
+req = urllib.request.Request(url + "/v1/tasks", data=json.dumps({"agentId": "echo", "input": "worker child secret"}).encode(), headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+with urllib.request.urlopen(req) as response:
+    child = json.load(response)
+with open(os.environ["LEAD_FILE"], "w") as handle:
+    json.dump({"token": token, "parent": os.environ["AGENT_RELAY_PARENT_TASK_ID"], "child": child["id"]}, handle)
+while not os.path.exists(os.environ["LEAD_RELEASE"]):
+    time.sleep(0.02)
+print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", "output": "lead done"}))
+''')
+        agents_path = Path(self.env['AGENT_RELAY_AGENTS_FILE'])
+        agents = json.loads(agents_path.read_text())
+        agents['agents'].append({'id': 'outcome-lead', 'type': 'stdio', 'command': sys.executable,
+                                 'args': [str(lead)], 'delegateTo': ['echo'],
+                                 'env': {'LEAD_FILE': str(lead_file), 'LEAD_RELEASE': str(release)}})
+        agents_path.write_text(json.dumps(agents))
+        self.env['AGENT_RELAY_MAX_ACTIVE'] = '2'
+        self.stop()
+        self.start()
+        first = self.submit('echo', 'secret owner first')
+        second = self.submit('echo', 'secret owner second')
+        failed = self.submit('fail', 'secret owner fail')
+        self.assertEqual(self.wait(first)['status'], 'completed')
+        self.assertEqual(self.wait(second)['status'], 'completed')
+        self.assertEqual(self.wait(failed)['status'], 'failed')
+        cancelled = self.submit('slow', 'cancel me')
+        self.assertEqual(self.request('DELETE', '/v1/tasks/' + cancelled['id'])[1]['status'], 'cancelled')
+        timed = self.submit('slow', 'timeout', timeoutMs=100)
+        self.assertEqual(self.wait(timed)['status'], 'timed_out')
+        status, root = self.request('POST', '/v1/tasks', {'agentId': 'outcome-lead', 'input': 'lead secret'})
+        self.assertEqual(status, 202, root)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline and not lead_file.exists():
+            time.sleep(.02)
+        if not lead_file.exists():
+            self.fail('lead did not delegate: ' + json.dumps(self.request('GET', '/v1/tasks/' + root['id'])[1]))
+        info = json.loads(lead_file.read_text())
+        self.assertEqual(info['parent'], root['id'])
+        self.assertEqual(self.wait({'id': info['child']})['status'], 'completed')
+        self.assertEqual(self.request('GET', '/v1/outcomes', token=None)[0], 401)
+        self.assertEqual(self.request('POST', '/v1/outcomes', {})[0], 405)
+        self.assertEqual(self.request('GET', '/v1/outcomes?limit=1')[0], 400)
+        def outcomes(token=TOKEN):
+            status, body = self.request('GET', '/v1/outcomes', token=token)
+            self.assertEqual(status, 200, body)
+            return body['outcomes']
+        worker_events = outcomes(info['token'])
+        self.assertEqual([(e['taskId'], e['delegator'], e['status']) for e in worker_events],
+                         [(info['child'], root['id'], 'completed')])
+        owner_events = outcomes()
+        self.assertEqual([(e['taskId'], e['delegator'], e['status']) for e in owner_events],
+                         [(first['id'], 'owner', 'completed'), (second['id'], 'owner', 'completed'),
+                          (failed['id'], 'owner', 'failed'), (cancelled['id'], 'owner', 'cancelled'),
+                          (timed['id'], 'owner', 'timed_out')])
+        self.assertTrue(all(e['eventId'].startswith('task-outcome:') for e in owner_events + worker_events))
+        self.assertTrue(all(e['eventId'] == 'task-outcome:' + e['taskId'] for e in owner_events + worker_events))
+        self.assertNotIn('secret', json.dumps(owner_events + worker_events))
+        release.write_text('go')
+        self.assertEqual(self.wait(root)['status'], 'completed')
+        self.assertEqual(self.request('GET', '/v1/outcomes', token=info['token'])[0], 401)
+        before = outcomes()
+        self.assertEqual([e['taskId'] for e in before], [first['id'], second['id'], failed['id'],
+                                                        cancelled['id'], timed['id'], root['id']])
+        self.stop()
+        self.start()
+        self.assertEqual(outcomes(), before)
+        self.assertEqual(self.request('GET', '/v1/outcomes', token=info['token'])[0], 401)
+
     def test_cross_runtime_delivery(self):
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
         with patch.object(artifact_store, 'state_dir', return_value=Path(self.env['AGENT_ARTIFACTS_DIR'])):
