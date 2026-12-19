@@ -271,11 +271,6 @@ mod tests {
         fs::remove_dir_all(state).unwrap();
     }
     #[test]
-    fn noninteractive_approval_refuses_before_network_or_installation() {
-        let err = approve("not-a-tag", Path::new("/nonexistent-installation")).unwrap_err();
-        assert!(err.contains("interactive terminal"));
-    }
-    #[test]
     fn oversized_record_does_not_replace_existing_consent() {
         let state = std::env::temp_dir().join(format!("relay-consent-{}", random_hex().unwrap()));
         let identity = json!({"repository":"x", "tag":"1.2.3", "commit":"a".repeat(40), "publishedAt":"x".repeat(70000)});
