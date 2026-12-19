@@ -230,5 +230,40 @@ class Parity(unittest.TestCase):
         self.assertEqual(replies[3]['result']['structuredContent'], self.relay.request('POST', '/v1/inbox/peek', {'recipient': 'owner'})[1])
 
 
+class ReleaseDiscoveryParity(unittest.TestCase):
+    def test_installed_release_discovery(self):
+        sys.path.insert(0, str(ROOT / 'src'))
+        try:
+            import release_discovery
+            releases = [
+                {'tag_name': 'v1.2.0', 'draft': False, 'prerelease': False,
+                 'html_url': 'https://github.com/Ami-Khokhar/agent-relay/releases/tag/v1.2.0', 'body': 'stable'},
+                {'tag_name': 'v1.3.0-rc.1', 'draft': False, 'prerelease': True,
+                 'html_url': 'https://github.com/Ami-Khokhar/agent-relay/releases/tag/v1.3.0-rc.1'},
+                {'tag_name': 'v9.0.0', 'draft': False, 'prerelease': False, 'html_url': 'https://evil.example/release'},
+                {'tag_name': 'not-semver', 'draft': False, 'prerelease': False, 'html_url': 'https://evil.example/release'},
+                {'tag_name': 'v1.1.0', 'draft': False, 'prerelease': False,
+                 'html_url': 'https://github.com/Ami-Khokhar/agent-relay/releases/tag/v1.1.0'},
+                None,
+            ]
+            for include in (False, True):
+                args = ['release', 'discover', '--installed', '1.0.0']
+                if include:
+                    args.append('--include-prereleases')
+                proc = subprocess.run([str(BINARY), *args], input=json.dumps(releases),
+                                      capture_output=True, text=True, timeout=15)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(json.loads(proc.stdout),
+                                 release_discovery.discover('1.0.0', include, releases))
+            no_update = [{'tag_name': 'v1.0.0', 'draft': False, 'prerelease': False,
+                          'html_url': 'https://github.com/Ami-Khokhar/agent-relay/releases/tag/v1.0.0'}]
+            proc = subprocess.run([str(BINARY), 'release', 'discover', '--installed', '1.0.0'],
+                                  input=json.dumps(no_update), capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(json.loads(proc.stdout), release_discovery.discover('1.0.0', False, no_update))
+        finally:
+            sys.path.remove(str(ROOT / 'src'))
+
+
 if __name__ == '__main__':
     unittest.main()

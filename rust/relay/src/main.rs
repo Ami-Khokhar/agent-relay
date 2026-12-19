@@ -11,6 +11,7 @@ mod ledger;
 mod mcp;
 mod preferences;
 mod preferences_cli;
+mod release_discovery;
 mod service;
 mod sessions;
 mod skills;
@@ -62,6 +63,19 @@ enum Command {
     Inspect(Inspect),
     Mcp,
     Preferences(preferences_cli::Preferences),
+    Release {
+        #[command(subcommand)]
+        action: Release,
+    },
+}
+#[derive(Subcommand)]
+enum Release {
+    Discover {
+        #[arg(long)]
+        installed: String,
+        #[arg(long)]
+        include_prereleases: bool,
+    },
 }
 #[derive(Args)]
 struct Inbox {
@@ -183,6 +197,20 @@ fn owner() -> Result<(), String> {
 fn run() -> Result<(), String> {
     let c = Cli::parse();
     let (value, pretty) = match c.command {
+        Command::Release {
+            action:
+                Release::Discover {
+                    installed,
+                    include_prereleases,
+                },
+        } => {
+            owner()?;
+            let releases = release_discovery::read_releases(io::stdin().lock())?;
+            (
+                release_discovery::discover(&installed, include_prereleases, &releases)?,
+                false,
+            )
+        }
         Command::Serve => {
             owner()?;
             return service::run();
