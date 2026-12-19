@@ -1,0 +1,209 @@
+use regex::Regex;
+use serde_json::{json, Value};
+use std::{cmp::Ordering, sync::OnceLock};
+
+const RELEASE_URL: &str = "https://github.com/Ami-Khokhar/agent-relay/releases/tag/";
+
+fn regex(pattern: &'static str) -> &'static Regex {
+    static VERSION: OnceLock<Regex> = OnceLock::new();
+    static DECIMAL: OnceLock<Regex> = OnceLock::new();
+    static CONTROL: OnceLock<Regex> = OnceLock::new();
+    match pattern {
+        "version" => VERSION.get_or_init(|| Regex::new(r"^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$").unwrap()),
+        "decimal" => DECIMAL.get_or_init(|| Regex::new(r"^\p{Nd}$").unwrap()),
+        _ => CONTROL.get_or_init(|| Regex::new(r"^[\p{Cc}\p{Cf}]$").unwrap()),
+    }
+}
+
+fn decimal(c: char) -> u32 {
+    if c.is_ascii_digit() {
+        return c as u32 - '0' as u32;
+    }
+    let mut start = c as u32;
+    while start > 0
+        && char::from_u32(start - 1).is_some_and(|p| regex("decimal").is_match(&p.to_string()))
+    {
+        start -= 1;
+    }
+    (c as u32 - start) % 10
+}
+
+fn number(s: &str) -> String {
+    let digits: String = s
+        .chars()
+        .map(|c| char::from_digit(decimal(c), 10).unwrap())
+        .collect();
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        "0".into()
+    } else {
+        trimmed.into()
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct Version {
+    core: [String; 3],
+    pre: Vec<String>,
+}
+impl Version {
+    fn parse(value: &str) -> Result<Self, String> {
+        let caps = regex("version")
+            .captures(value)
+            .ok_or("release version is not semantic versioning")?;
+        let pre: Vec<String> = caps.get(4).map_or_else(Vec::new, |m| {
+            m.as_str().split('.').map(str::to_owned).collect()
+        });
+        if pre
+            .iter()
+            .any(|s| s.len() > 1 && s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err("release version has a leading zero".into());
+        }
+        Ok(Self {
+            core: [number(&caps[1]), number(&caps[2]), number(&caps[3])],
+            pre,
+        })
+    }
+}
+fn numeric_cmp(a: &str, b: &str) -> Ordering {
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+impl Ord for Version {
+    fn cmp(&self, other: &Self) -> Ordering {
+        for (a, b) in self.core.iter().zip(&other.core) {
+            let cmp = numeric_cmp(a, b);
+            if cmp != Ordering::Equal {
+                return cmp;
+            }
+        }
+        if self.pre.is_empty() || other.pre.is_empty() {
+            return self.pre.is_empty().cmp(&other.pre.is_empty());
+        }
+        for (a, b) in self.pre.iter().zip(&other.pre) {
+            let an = a.bytes().all(|c| c.is_ascii_digit());
+            let bn = b.bytes().all(|c| c.is_ascii_digit());
+            let cmp = match (an, bn) {
+                (true, true) => numeric_cmp(&number(a), &number(b)),
+                (true, false) => Ordering::Less,
+                (false, true) => Ordering::Greater,
+                (false, false) => a.cmp(b),
+            };
+            if cmp != Ordering::Equal {
+                return cmp;
+            }
+        }
+        self.pre.len().cmp(&other.pre.len())
+    }
+}
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+pub fn read_releases(input: impl std::io::Read) -> Result<Value, String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    input
+        .take(512 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read release JSON: {e}"))?;
+    if bytes.len() > 512 * 1024 {
+        return Err("release metadata exceeded the response size limit".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|e| format!("invalid release JSON: {e}"))
+}
+
+pub fn discover(
+    installed: &str,
+    include_prereleases: bool,
+    releases: &Value,
+) -> Result<Value, String> {
+    let installed = Version::parse(installed)?;
+    let releases = releases
+        .as_array()
+        .ok_or("release input must be a JSON array")?;
+    let mut best: Option<(Version, Value)> = None;
+    for release in releases {
+        let (Some(false), Some(prerelease), Some(tag)) = (
+            release.get("draft").and_then(Value::as_bool),
+            release.get("prerelease").and_then(Value::as_bool),
+            release.get("tag_name").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        if tag.chars().count() > 256 {
+            continue;
+        }
+        let Ok(version) = Version::parse(tag) else {
+            continue;
+        };
+        if (!include_prereleases && (prerelease || !version.pre.is_empty()))
+            || release.get("html_url").and_then(Value::as_str)
+                != Some(&format!("{RELEASE_URL}{tag}"))
+            || version <= installed
+            || best.as_ref().is_some_and(|(v, _)| version <= *v)
+        {
+            continue;
+        }
+        let notes: String = release
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .chars()
+            .filter(|c| *c == '\n' || *c == '\t' || !regex("control").is_match(&c.to_string()))
+            .collect();
+        let truncated = notes.chars().count() > 2000;
+        let notes: String = notes.chars().take(2000).collect();
+        best = Some((
+            version,
+            json!({"version": tag, "url": format!("{RELEASE_URL}{tag}"), "notes": notes, "notesTruncated": truncated}),
+        ));
+    }
+    Ok(best.map_or(Value::Null, |(_, offer)| offer))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn release(tag: &str, notes: &str) -> Value {
+        json!({"tag_name": tag, "draft": false, "prerelease": false, "html_url": format!("{RELEASE_URL}{tag}"), "body": notes})
+    }
+    #[test]
+    fn ordering_and_opt_in() {
+        let releases = json!([
+            release("1.0.0-rc.2", ""),
+            release("1.0.0-rc.10", ""),
+            release("1.0.0", "")
+        ]);
+        assert_eq!(
+            discover("0.9.0", false, &releases).unwrap()["version"],
+            "1.0.0"
+        );
+        assert_eq!(
+            discover("1.0.0-rc.2", true, &json!([release("1.0.0-rc.10", "")])).unwrap()["version"],
+            "1.0.0-rc.10"
+        );
+        assert!(discover("1.0.0", true, &releases).unwrap().is_null());
+        assert!(discover("01.0.0", false, &releases).is_err());
+    }
+    #[test]
+    fn input_size_boundary() {
+        let mut input = b"[]".to_vec();
+        input.resize(512 * 1024, b' ');
+        assert_eq!(read_releases(input.as_slice()).unwrap(), json!([]));
+        input.push(b' ');
+        assert!(read_releases(input.as_slice()).is_err());
+    }
+    #[test]
+    fn filters_and_bounds_notes() {
+        let notes = format!("{}\u{200b}\u{1b}😀", "x".repeat(2000));
+        let mut invalid = release("9.0.0", "");
+        invalid["html_url"] = json!("https://example.com");
+        let offer = discover("1.0.0", false, &json!([invalid, release("1.1.0", &notes)])).unwrap();
+        assert_eq!(offer["version"], "1.1.0");
+        assert_eq!(offer["notes"].as_str().unwrap().chars().count(), 2000);
+        assert_eq!(offer["notesTruncated"], true);
+    }
+}
