@@ -117,6 +117,16 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
         probe_worker = Path(self.tmp.name) / 'probe-worker.py'
         probe_worker.write_text('''import json, os, sys, time
 req = json.load(sys.stdin)
+if req.get("operation") == "resumeSession":
+    entry = {k: req.get(k) for k in ("operation", "triggerId", "taskId", "harnessRef", "sessionId", "agentId")}
+    with open(os.environ["RESUME_LOG_FILE"], "a") as f:
+        f.write(json.dumps(entry) + "\\n")
+    if req["harnessRef"].startswith("slowresume-"):
+        time.sleep(10)
+    if req["harnessRef"].startswith("badresume-"):
+        print("garbage"); sys.exit()
+    print(json.dumps({"protocolVersion": "relay.adapter/v1", "operation": "resumeSession", "status": "accepted", "harnessRef": req["harnessRef"], "workspace": req["workspace"]}))
+    sys.exit()
 if req.get("operation") != "probeSession":
     print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", "output": req["task"]["input"]}))
     sys.exit()
@@ -135,6 +145,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "operation": "probeSess
 ''')
         self.probe_control = Path(self.tmp.name) / 'probe-control.json'
         self.probe_control.write_text('{}')
+        self.resume_log = Path(self.tmp.name) / 'resume-log.jsonl'
         self.worker_result = Path(self.tmp.name) / 'worker-result.json'
         cancel_branch = Path(self.tmp.name) / 'cancel-branch.py'
         cancel_branch.write_text('''import json, os, sys, time, urllib.request
@@ -230,7 +241,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             {'id': 'slow-team-worker', 'type': 'stdio', 'command': sys.executable,
              'args': [str(slow_team_worker)], 'allowedRoots': [str(source_repo)],
              'env': {'TEAM_TOKEN_FILE': str(self.team_token_file)}},
-            {'id': 'probe-stdio', 'type': 'stdio', 'command': sys.executable, 'args': [str(probe_worker)], 'sessionResume': {'enabled': True}, 'env': {'PROBE_CONTROL_FILE': str(self.probe_control)}},
+            {'id': 'probe-stdio', 'type': 'stdio', 'command': sys.executable, 'args': [str(probe_worker)], 'sessionResume': {'enabled': True}, 'env': {'PROBE_CONTROL_FILE': str(self.probe_control), 'RESUME_LOG_FILE': str(self.resume_log)}},
             {'id': 'probe-steer', 'type': 'stdio', 'command': sys.executable, 'args': [str(probe_worker)], 'sessionResume': {'enabled': True, 'canSteer': True}, 'env': {'PROBE_CONTROL_FILE': str(self.probe_control)}},
             {'id': 'probe-noopt', 'type': 'stdio', 'command': sys.executable, 'args': [str(probe_worker)], 'env': {'PROBE_CONTROL_FILE': str(self.probe_control)}},
             {'id': 'probe-http', 'type': 'http', 'url': 'http://127.0.0.1:%d/' % server.server_port, 'sessionResume': {'enabled': True}},
@@ -692,6 +703,144 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual((view['state'], view['reason']), ('unknown', 'probe_mismatch'))
         self.probe_control.write_text('{}')
         self.assertEqual(cap(restart_sid)[1]['state'], 'idle')
+
+    def test_resume_once_happy_race_and_fallbacks(self):
+        from concurrent.futures import ThreadPoolExecutor
+        workspace = str(Path(self.tmp.name).resolve())
+        def named(name):
+            status, session = self.request('POST', '/v1/sessions', {'name': name})
+            self.assertEqual(status, 201, session)
+            return session['sessionId']
+        def bind(sid, ref, agent='probe-stdio'):
+            status, body = self.request('POST', '/v1/sessions/%s/harness-bindings' % sid, {'agentId': agent, 'harnessRef': ref, 'workspace': workspace})
+            self.assertEqual(status, 201, body)
+            return body
+        def consent(sid, enabled=True, agent='probe-stdio', token=TOKEN):
+            return self.request('POST', '/v1/sessions/%s/resume-consent' % sid, {'agentId': agent, 'enabled': enabled}, token=token)
+        def grant(sid):
+            status, body = consent(sid)
+            self.assertEqual((status, body['enabled']), (200, True))
+        def resume(sid, task_id, agent='probe-stdio'):
+            return self.request('POST', '/v1/sessions/%s/resume-once' % sid, {'agentId': agent, 'taskId': task_id})
+        def pending_ids():
+            status, body = self.request('GET', '/v1/outcomes/pending?limit=100')
+            self.assertEqual(status, 200, body)
+            return {row['taskId'] for row in body['outcomes']}
+        def logged(task_id):
+            if not self.resume_log.exists():
+                return []
+            return [e for e in (json.loads(line) for line in self.resume_log.read_text().splitlines()) if e.get('taskId') == task_id]
+        def wait_logged(task_id):
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                if logged(task_id):
+                    return
+                time.sleep(.05)
+            self.fail('resume for %s never logged' % task_id)
+        def done(sid, **kw):
+            task = self.submit('probe-stdio', 'work', sessionId=sid, **kw)
+            self.assertEqual(self.wait(task)['status'], 'completed')
+            return task
+        def consented(name, ref, before=True, **kw):
+            sid = named(name)
+            if before:
+                bind(sid, ref); grant(sid)
+            task = done(sid, **kw)
+            if not before:
+                bind(sid, ref); grant(sid)
+            return sid, task
+        sid, task = consented('resume happy', 'happy-ref')
+        self.assertEqual(consent(sid, token='wrong')[0], 403)
+        wait_logged(task['id'])
+        self.assertEqual(logged(task['id'])[0]['triggerId'], 'task-outcome:' + task['id'])
+        deadline = time.monotonic() + 8
+        while resume(sid, task['id'])[1].get('state') != 'accepted' and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertEqual(resume(sid, task['id'])[1]['state'], 'accepted')
+        self.assertNotIn(task['id'], pending_ids())
+        self.assertEqual(len(logged(task['id'])), 1)
+        sid_nc = named('resume no consent')
+        task_nc = done(sid_nc)
+        bind(sid_nc, 'noconsent-ref')
+        status, denied = resume(sid_nc, task_nc['id'])
+        self.assertEqual((status, denied['error']), (409, 'resume_not_consented'))
+        self.assertIn(task_nc['id'], pending_ids())
+        self.assertEqual((logged(task_nc['id']), resume(sid_nc, 'missing-task')[0]), ([], 404))
+        sid_b, task_b = consented('resume relay busy', 'busyrelay-ref', before=False)
+        running = self.submit('slow', 'hold', sessionId=sid_b)
+        self.wait(running, ('running',))
+        status, view = resume(sid_b, task_b['id'])
+        self.assertEqual((status, view['state'], view['reason']), (200, 'pending', 'relay_busy'))
+        self.assertIn(task_b['id'], pending_ids())
+        self.assertEqual(logged(task_b['id']), [])
+        self.assertEqual(self.request('DELETE', '/v1/tasks/' + running['id'])[1]['status'], 'cancelled')
+        self.wait(running)
+        self.assertEqual(resume(sid_b, task_b['id'])[1]['state'], 'accepted')
+        wait_logged(task_b['id'])
+        sid_r, task_r = consented('resume race', 'race-ref', before=False)
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(lambda _: resume(sid_r, task_r['id']), range(2)))
+        self.assertTrue(all(r[0] == 200 for r in results), results)
+        wait_logged(task_r['id'])
+        self.assertEqual(len(logged(task_r['id'])), 1)
+        self.assertEqual(resume(sid_r, task_r['id'])[1]['state'], 'accepted')
+        self.assertEqual(len(logged(task_r['id'])), 1)
+        sid_v, task_v = consented('resume revoked', 'revoke-ref', before=False)
+        self.assertEqual(self.request('POST', '/v1/sessions/%s/harness-bindings/probe-stdio/revoke' % sid_v, {})[0], 200)
+        status, view = resume(sid_v, task_v['id'])
+        self.assertEqual((view['state'], view['reason']), ('pending', 'revoked'))
+        self.assertIn(task_v['id'], pending_ids())
+        self.assertEqual(logged(task_v['id']), [])
+        bind(sid_v, 'revoke-ref'); grant(sid_v)
+        self.assertEqual(resume(sid_v, task_v['id'])[1]['state'], 'accepted')
+        wait_logged(task_v['id'])
+        sid_u = named('resume unsupported')
+        task_u = done(sid_u)
+        self.assertEqual(consent(sid_u, agent='probe-http')[1]['error'], 'unsupported_agent')
+        status, view = resume(sid_u, task_u['id'], agent='probe-http')
+        self.assertEqual((view['state'], view['reason']), ('pending', 'unsupported'))
+        self.assertIn(task_u['id'], pending_ids())
+        self.assertEqual(logged(task_u['id']), [])
+        sid_s, task_s = consented('resume silent', 'silent-ref', notify='silent')
+        status, view = resume(sid_s, task_s['id'])
+        self.assertEqual((view['state'], view['reason']), ('suppressed', 'notify_filtered'))
+        self.assertEqual(logged(task_s['id']), [])
+        sid_c = named('resume cancelled')
+        task_c = self.submit('slow', 'cancel me', sessionId=sid_c)
+        self.wait(task_c, ('running',))
+        self.assertEqual(self.request('DELETE', '/v1/tasks/' + task_c['id'])[1]['status'], 'cancelled')
+        self.wait(task_c)
+        bind(sid_c, 'cancel-ref'); grant(sid_c)
+        status, view = resume(sid_c, task_c['id'])
+        self.assertEqual((view['state'], view['reason']), ('suppressed', 'cancelled'))
+        self.assertEqual(logged(task_c['id']), [])
+        self.assertIn(task_c['id'], pending_ids())
+        self.env['AGENT_RELAY_MAX_ACTIVE'] = '3'
+        self.stop(); self.start()
+        sid_st = named('resume stale')
+        root = self.submit('cancel-branch', 'branch', sessionId=sid_st)
+        deadline = time.monotonic() + 8
+        while not self.branch_file.exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertTrue(self.branch_file.exists(), 'branch fixture never started')
+        branch = json.loads(self.branch_file.read_text())
+        self.assertEqual(self.wait({'id': branch['quick']})['status'], 'completed')
+        self.request('DELETE', '/v1/tasks/' + root['id'])
+        self.wait(root)
+        bind(sid_st, 'stale-ref'); grant(sid_st)
+        status, view = resume(sid_st, branch['quick'])
+        self.assertEqual((view['state'], view['reason']), ('suppressed', 'stale'))
+        self.assertEqual(logged(branch['quick']), [])
+        sid_w = named('resume restart')
+        bind(sid_w, 'slowresume-ref'); grant(sid_w)
+        task_w = done(sid_w)
+        wait_logged(task_w['id'])
+        self.stop(); self.start()
+        status, view = resume(sid_w, task_w['id'])
+        self.assertEqual((status, view['state'], view['reason']), (200, 'unknown', 'restart_unknown'))
+        self.assertIn(task_w['id'], pending_ids())
+        time.sleep(.3)
+        self.assertEqual(len(logged(task_w['id'])), 1)
 
     def test_http_adapter(self):
         task = self.submit('http', 'http input')

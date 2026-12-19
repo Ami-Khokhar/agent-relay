@@ -41,7 +41,7 @@ fn response(v: Value) -> Value {
     }
     result
 }
-pub fn probe_session(agent: &Value, sid: &str, href: &str, ws: &str) -> Option<Value> {
+fn stdio_call(agent: &Value, sid: &str, req: &Value) -> Option<Vec<u8>> {
     if agent["type"] != "stdio" || agent.get("args").is_some_and(|a| !a.is_array()) {
         return None;
     }
@@ -71,7 +71,7 @@ pub fn probe_session(agent: &Value, sid: &str, href: &str, ws: &str) -> Option<V
         .process_group(0);
     let mut child = cmd.spawn().ok()?;
     if let Some(mut stdin) = child.stdin.take() {
-        let req = json!({"protocolVersion":"relay.adapter/v1","operation":"probeSession","sessionId":sid,"harnessRef":href,"workspace":ws,"timeoutMs":crate::session_capability::TIMEOUT_MS});
+        let req = req.to_string();
         thread::spawn(move || {
             let _ = writeln!(stdin, "{req}");
         });
@@ -104,10 +104,36 @@ pub fn probe_session(agent: &Value, sid: &str, href: &str, ws: &str) -> Option<V
         return None;
     }
     let bytes = out.join().ok()?;
-    if bytes.len() > LIMIT {
+    (bytes.len() <= LIMIT).then_some(bytes)
+}
+pub fn probe_session(agent: &Value, sid: &str, href: &str, ws: &str) -> Option<Value> {
+    let req = json!({"protocolVersion":"relay.adapter/v1","operation":"probeSession","sessionId":sid,"harnessRef":href,"workspace":ws,"timeoutMs":crate::session_capability::TIMEOUT_MS});
+    crate::session_capability::valid_probe(
+        &serde_json::from_slice::<Value>(&stdio_call(agent, sid, &req)?).ok()?,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub fn resume_session(
+    agent: &Value,
+    sid: &str,
+    aid: &str,
+    href: &str,
+    ws: &str,
+    trigger: &str,
+    task_id: &str,
+    message: &str,
+) -> Option<Value> {
+    if agent["type"] != "stdio" {
         return None;
     }
-    crate::session_capability::valid_probe(&serde_json::from_slice::<Value>(&bytes).ok()?)
+    let req = json!({"protocolVersion":"relay.adapter/v1","operation":"resumeSession","sessionId":sid,"agentId":aid,"harnessRef":href,"workspace":ws,"triggerId":trigger,"taskId":task_id,"message":message,"timeoutMs":crate::session_capability::TIMEOUT_MS});
+    let v: Value = serde_json::from_slice(&stdio_call(agent, sid, &req)?).ok()?;
+    let ok = v["protocolVersion"] == "relay.adapter/v1"
+        && v["operation"] == "resumeSession"
+        && v["status"] == "accepted"
+        && v["harnessRef"].as_str() == Some(href)
+        && v["workspace"].as_str() == Some(ws);
+    ok.then_some(v)
 }
 pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool) -> Value {
     let kind = agent["type"].as_str().unwrap_or("command");
