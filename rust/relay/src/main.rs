@@ -11,6 +11,7 @@ mod ledger;
 mod mcp;
 mod preferences;
 mod preferences_cli;
+mod release_consent;
 mod release_discovery;
 mod release_identity;
 mod release_manifest;
@@ -72,6 +73,12 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum Release {
+    Approve {
+        #[arg(long)]
+        tag: String,
+        #[arg(long)]
+        installation: std::path::PathBuf,
+    },
     Inspect {
         #[arg(long)]
         tag: String,
@@ -215,6 +222,12 @@ fn owner() -> Result<(), String> {
 fn run() -> Result<(), String> {
     let c = Cli::parse();
     let (value, pretty) = match c.command {
+        Command::Release {
+            action: Release::Approve { tag, installation },
+        } => {
+            owner()?;
+            return release_consent::approve(&tag, &installation);
+        }
         Command::Release {
             action: Release::Inspect { tag },
         } => {
