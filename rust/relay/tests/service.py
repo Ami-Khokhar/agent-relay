@@ -592,10 +592,10 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.stop()
         self.start()
         first = self.submit('echo', 'secret owner first')
-        second = self.submit('echo', 'secret owner second')
-        failed = self.submit('fail', 'secret owner fail')
         self.assertEqual(self.wait(first)['status'], 'completed')
+        second = self.submit('echo', 'secret owner second')
         self.assertEqual(self.wait(second)['status'], 'completed')
+        failed = self.submit('fail', 'secret owner fail')
         self.assertEqual(self.wait(failed)['status'], 'failed')
         cancelled = self.submit('slow', 'cancel me')
         self.assertEqual(self.request('DELETE', '/v1/tasks/' + cancelled['id'])[1]['status'], 'cancelled')
@@ -639,6 +639,74 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.start()
         self.assertEqual(outcomes(), before)
         self.assertEqual(self.request('GET', '/v1/outcomes', token=info['token'])[0], 401)
+
+    def test_notification_preferences_filter_outcome_alerts(self):
+        def outcomes():
+            status, body = self.request('GET', '/v1/outcomes')
+            self.assertEqual(status, 200, body)
+            return body['outcomes']
+
+        def task_ids():
+            return [row['id'] for row in self.request('GET', '/v1/tasks?limit=1000')[1]['tasks']]
+
+        # An invalid mode is rejected before any task exists.
+        before = task_ids()
+        status, body = self.request('POST', '/v1/tasks',
+                                     {'agentId': 'echo', 'input': 'x', 'notify': 'sometimes'})
+        self.assertEqual(status, 400, body)
+        self.assertEqual(body['error'], 'invalid_notify')
+        self.assertEqual(task_ids(), before)
+
+        silent_ok = self.submit('echo', 'silent success', notify='silent')
+        self.assertEqual(silent_ok['notify'], 'silent')
+        self.assertEqual(self.wait(silent_ok)['status'], 'completed')
+        failure_ok = self.submit('echo', 'failure-only success', notify='failure')
+        self.assertEqual(failure_ok['notify'], 'failure')
+        self.assertEqual(self.wait(failure_ok)['status'], 'completed')
+        failure_bad = self.submit('fail', 'failure-only failure', notify='failure')
+        self.assertEqual(self.wait(failure_bad)['status'], 'failed')
+        default_ok = self.submit('echo', 'default success')
+        self.assertEqual(default_ok['notify'], 'all')
+        self.assertEqual(self.wait(default_ok)['status'], 'completed')
+        attention_cancelled = self.submit('slow', 'cancel me', notify='attention')
+        self.assertEqual(self.request('DELETE', '/v1/tasks/' + attention_cancelled['id'])[1]['status'], 'cancelled')
+        failure_cancelled = self.submit('slow', 'cancel me too', notify='failure')
+        self.assertEqual(self.request('DELETE', '/v1/tasks/' + failure_cancelled['id'])[1]['status'], 'cancelled')
+
+        alerts = outcomes()
+        self.assertEqual([(e['taskId'], e['status'], e['notify']) for e in alerts],
+                         [(failure_bad['id'], 'failed', 'failure'),
+                          (default_ok['id'], 'completed', 'all'),
+                          (attention_cancelled['id'], 'cancelled', 'attention')])
+        # Suppressed alerts stay retrievable as tasks and in history.
+        silent = self.wait(silent_ok)
+        self.assertEqual(silent['status'], 'completed')
+        self.assertEqual(silent['output'], 'silent success')
+        status, history = self.request('GET', '/v1/history/tasks?limit=500')
+        self.assertEqual(status, 200)
+        self.assertIn(silent_ok['id'], {row['id'] for row in history['tasks']})
+
+        # A stricter owner policy narrows the delegator's wider choice.
+        preferences = Path(self.env['AGENT_RELAY_PREFERENCES_FILE'])
+        preferences.write_text(json.dumps({'version': 1, 'revision': 1, 'history': [], 'proposals': [],
+                                             'policies': {'global': {'changes': {'notificationMode': 'failure'},
+                                                                       'expiresAt': None}}}))
+        capped_ok = self.submit('echo', 'capped success', notify='all')
+        self.assertEqual(capped_ok['notify'], 'failure')
+        self.assertEqual(self.wait(capped_ok)['status'], 'completed')
+        capped_bad = self.submit('fail', 'capped failure', notify='all')
+        self.assertEqual(self.wait(capped_bad)['status'], 'failed')
+        self.assertEqual([e['taskId'] for e in outcomes()],
+                         [failure_bad['id'], default_ok['id'], attention_cancelled['id'], capped_bad['id']])
+
+        # An invalid owner policy value rejects new submissions without a task.
+        preferences.write_text(json.dumps({'version': 1, 'revision': 2, 'history': [], 'proposals': [],
+                                             'policies': {'global': {'changes': {'notificationMode': 'sometimes'},
+                                                                       'expiresAt': None}}}))
+        before = task_ids()
+        self.assertEqual(self.request('POST', '/v1/tasks',
+                                      {'agentId': 'echo', 'input': 'x', 'notify': 'all'})[0], 400)
+        self.assertEqual(task_ids(), before)
 
     def test_cross_runtime_delivery(self):
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')

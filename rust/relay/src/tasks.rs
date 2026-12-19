@@ -7,7 +7,7 @@ pub fn tools() -> Vec<Value> {
         (
             "delegate",
             "Submit a task to an agent; optionally wait for completion. Supply a stable requestId for each task so an uncertain network failure can be recovered by retrying with the same requestId without creating a duplicate.",
-            json!({"agentId":{"type":"string"},"input":{"type":"string"},"sessionId":{"type":"string"},"requestId":{"type":"string"},"timeoutMs":{"type":"integer","minimum":1},"cwd":{"type":"string"},"options":{"type":"object","additionalProperties":{"type":"string"}},"readOnly":{"type":"boolean"},"waitMs":{"type":"integer","minimum":1}}),
+            json!({"agentId":{"type":"string"},"input":{"type":"string"},"sessionId":{"type":"string"},"requestId":{"type":"string"},"timeoutMs":{"type":"integer","minimum":1},"cwd":{"type":"string"},"options":{"type":"object","additionalProperties":{"type":"string"}},"readOnly":{"type":"boolean"},"waitMs":{"type":"integer","minimum":1},"notify":{"type":"string","enum":["automatic","silent","completion","failure","attention","all"]}}),
             vec!["agentId", "input"],
         ),
         (
@@ -103,7 +103,7 @@ fn result(v: Value, task_id: Option<String>) -> Value {
             "type":"resource_link",
             "uri":format!("relay://tasks/{id}"),
             "name":format!("Task {id}"),
-            "description":"Subscribe to be notified when this task finishes, then read it with resources/read.",
+            "description":"Subscribe to be notified when this task reaches a state its notify mode selects, then read it with resources/read.",
             "mimeType":"application/json"
         }));
     }
@@ -120,7 +120,7 @@ pub fn call(name: &str, args: &Map<String, Value>, schema: &Value) -> Result<Val
             .ok_or_else(|| invalid(format!("Unknown argument: {k}")))?;
         match p["type"].as_str().unwrap_or("") {
             "string" => {
-                required(
+                let s = required(
                     args,
                     k,
                     if k == "workspace" {
@@ -132,6 +132,9 @@ pub fn call(name: &str, args: &Map<String, Value>, schema: &Value) -> Result<Val
                         usize::MAX
                     },
                 )?;
+                if k == "notify" && !crate::preferences::valid_notify_mode(s) {
+                    return Err(invalid("invalid notify"));
+                }
             }
             "integer" => {
                 if v.as_u64().filter(|n| *n > 0).is_none() {
@@ -311,7 +314,7 @@ pub fn call(name: &str, args: &Map<String, Value>, schema: &Value) -> Result<Val
                     }
                 }
             }
-            let link = if name == "delegate" {
+            let link = if name == "delegate" && v["notify"].as_str() != Some("silent") {
                 v["id"].as_str().map(str::to_owned)
             } else {
                 None
@@ -331,6 +334,16 @@ mod tests {
             "list_agents",
             &Map::from_iter([("extra".into(), json!(1))]),
             &tools()[0]
+        )
+        .is_err());
+        assert!(call(
+            "delegate",
+            &Map::from_iter([
+                ("agentId".into(), json!("echo")),
+                ("input".into(), json!("x")),
+                ("notify".into(), json!("sometimes")),
+            ]),
+            &tools()[1]
         )
         .is_err());
     }

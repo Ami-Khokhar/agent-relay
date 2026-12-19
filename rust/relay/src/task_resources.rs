@@ -114,7 +114,7 @@ pub fn templates(request: &Value) -> Result<Value, (i32, String)> {
         "resourceTemplates":[{
             "uriTemplate":"relay://tasks/{taskId}",
             "name":"Relay task",
-            "description":"Read a delegated task and subscribe to be notified when it finishes.",
+            "description":"Read a delegated task and subscribe to be notified when it reaches a state its notify mode selects.",
             "mimeType":"application/json"
         }]
     }))
@@ -155,7 +155,13 @@ pub fn subscribe(
     }
     state.subscribed.insert(uri.to_owned());
     if !active {
-        return Ok((json!({}), Action::Notify(uri.to_owned())));
+        if crate::preferences::alerts(
+            task["notify"].as_str(),
+            task["status"].as_str().unwrap_or(""),
+        ) {
+            return Ok((json!({}), Action::Notify(uri.to_owned())));
+        }
+        return Ok((json!({}), Action::None));
     }
     let watch = Arc::new(Watch {
         stop: AtomicBool::new(false),
@@ -216,8 +222,13 @@ fn watch_task(conn: Arc<Connection>, task_id: String, uri: String, watch: Arc<Wa
                 if watch.stop.load(Ordering::SeqCst) || conn.closed() {
                     break;
                 }
-                deliver = crate::tasks::read_task(&task_id, false, 0)
-                    .is_ok_and(|fresh| terminal(fresh["status"].as_str()));
+                deliver = crate::tasks::read_task(&task_id, false, 0).is_ok_and(|fresh| {
+                    terminal(fresh["status"].as_str())
+                        && crate::preferences::alerts(
+                            fresh["notify"].as_str(),
+                            fresh["status"].as_str().unwrap_or(""),
+                        )
+                });
                 break;
             }
             Ok(_) => continue,
