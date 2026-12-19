@@ -31,6 +31,7 @@ mod team_lifecycle;
 mod team_messages;
 mod team_prompt;
 mod team_recovery;
+mod team_resume;
 mod team_tools;
 mod team_worktree;
 mod teams;
