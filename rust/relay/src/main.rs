@@ -12,6 +12,7 @@ mod mcp;
 mod preferences;
 mod preferences_cli;
 mod release_discovery;
+mod release_manifest;
 mod service;
 mod sessions;
 mod skills;
@@ -70,6 +71,18 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum Release {
+    ValidateManifest {
+        #[arg(long)]
+        tag: String,
+        #[arg(long)]
+        commit: String,
+    },
+    Check {
+        #[arg(long)]
+        installed: String,
+        #[arg(long)]
+        include_prereleases: bool,
+    },
     Discover {
         #[arg(long)]
         installed: String,
@@ -198,6 +211,15 @@ fn run() -> Result<(), String> {
     let c = Cli::parse();
     let (value, pretty) = match c.command {
         Command::Release {
+            action: Release::ValidateManifest { tag, commit },
+        } => {
+            owner()?;
+            (
+                release_manifest::validate(io::stdin().lock(), &tag, &commit)?,
+                false,
+            )
+        }
+        Command::Release {
             action:
                 Release::Discover {
                     installed,
@@ -206,6 +228,21 @@ fn run() -> Result<(), String> {
         } => {
             owner()?;
             let releases = release_discovery::read_releases(io::stdin().lock())?;
+            (
+                release_discovery::discover(&installed, include_prereleases, &releases)?,
+                false,
+            )
+        }
+        Command::Release {
+            action:
+                Release::Check {
+                    installed,
+                    include_prereleases,
+                },
+        } => {
+            owner()?;
+            release_discovery::validate_installed(&installed)?;
+            let releases = release_discovery::fetch_releases()?;
             (
                 release_discovery::discover(&installed, include_prereleases, &releases)?,
                 false,

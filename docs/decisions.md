@@ -598,6 +598,9 @@ The opt-in Rust native client does not probe `/healthz`. It returns errors for w
 
 Python workflow journals preserve completed steps but omit request IDs and some execution state. The native relay exposes them as read-only history, without rewriting the source or starting work. Incomplete runs are marked failed and native resume is refused; resuming remains the Python relay’s responsibility. This avoids guessing whether previously submitted work ran.
 
+## Native release discovery uses a fixed metadata endpoint
+
+The native CLI previously selected releases only from metadata provided on standard input. `release check` now fetches the same canonical GitHub release list over TLS without credentials, refuses redirects, and bounds time and response size before passing it to the existing selection logic. The offline `release discover` command and other relay transports remain available; the check does not install releases or replace the scheduled Python checker.
 ## Resume interrupted native team edits at recorded checkpoints
 
 The native relay resumes an interrupted edit only after checking its recorded branch and
@@ -607,3 +610,7 @@ undo that preparation only while it remains taskless and unchanged; an uncertain
 submission stays durable for recovery. A leftover worktree is reusable only if it is clean and
 still at the checkpoint. This prevents a retry from silently replaying work or reusing edits
 whose origin is unknown.
+
+## Native manifest validation uses caller-supplied expectations
+
+The native CLI checks a bounded manifest against the caller’s tag and commit, rejects duplicate JSON keys and duplicate or aliased paths, and hashes the exact input bytes. These expectations and the digest do not authenticate the manifest or its origin; later updater stages must independently establish release identity.
