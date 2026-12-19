@@ -67,7 +67,10 @@ automatic formatting step.
 The separate Rust artifact daemon lives under `rust/`. Its tests run in CI on
 Rust changes. With Cargo installed, use `cargo test --locked --manifest-path rust/Cargo.toml`.
 Cargo may download locked dependencies on first use. Python development does
-not require Rust.
+not require Rust. After changing Python team MCP tool definitions, run
+`python3 scripts/generate_team_schemas.py` and commit the native snapshot. The
+team MCP tests check the complete snapshot, including native-specific overrides;
+Rust builds and runs without Python.
 
 ## Track first-round review results
 

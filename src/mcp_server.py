@@ -607,7 +607,7 @@ for _name, (_endpoint, _filters) in HISTORY_TOOLS.items():
 # Team operations are additive to the legacy task and workflow tools. There is
 # intentionally no tool for minting participant credentials: tokens are secrets,
 # and the owner provisions them out of band for the worker process.
-TOOLS.extend([
+TEAM_TOOLS = [
     {"name": "create_team", "description": "Create a durable team run with an objective and configured participants. This creates coordination records only; it does not dispatch agents.",
      "inputSchema": {"type": "object", "required": ["objective", "participants"], "additionalProperties": False,
                      "properties": {"objective": {"type": "string", "minLength": 1},
@@ -674,7 +674,8 @@ TOOLS.extend([
     {"name": "export_team_history", "description": "Export the durable team run history to its configured local Git history. Only the lead may export.",
      "inputSchema": {"type": "object", "required": ["teamId"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}}},
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
-])
+]
+TOOLS.extend(TEAM_TOOLS)
 
 TOOLS.extend([
     {"name": "publish_artifact",
