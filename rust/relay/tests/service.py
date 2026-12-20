@@ -117,6 +117,11 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
         probe_worker = Path(self.tmp.name) / 'probe-worker.py'
         probe_worker.write_text('''import json, os, sys, time
 req = json.load(sys.stdin)
+_oplog = os.environ.get("ADAPTER_LOG_FILE", "")
+if _oplog:
+    _entry = {k: req.get(k) for k in ("operation", "triggerId", "eventId", "taskId", "harnessRef", "sessionId", "agentId", "urgency")}
+    with open(_oplog, "a") as f:
+        f.write(json.dumps(_entry) + "\\n")
 if req.get("operation") == "steerSession":
     entry = {k: req.get(k) for k in ("operation", "eventId", "harnessRef", "sessionId", "agentId", "urgency")}
     with open(os.environ["STEER_LOG_FILE"], "a") as f:
@@ -147,6 +152,16 @@ if os.path.exists(cpath):
 behavior = ctl.get(ref) or ("busy" if ref.startswith("busy-") else "garbage" if ref.startswith("garbage-") else "slow" if ref.startswith("slow-") else "expired" if ref.startswith("expired-") else "mismatch" if ref.startswith("mismatch-") else "ws-mismatch" if ref.startswith("ws-") else "idle")
 if behavior == "slow":
     time.sleep(3)
+if behavior.startswith("gate-"):
+    _gdir = os.environ.get("PROBE_GATE_DIR", "")
+    if _gdir:
+        os.makedirs(_gdir, exist_ok=True)
+        with open(os.path.join(_gdir, ref + ".started"), "w") as f:
+            f.write("go")
+        _end = time.time() + 1.6
+        while time.time() < _end and not os.path.exists(os.path.join(_gdir, ref + ".release")):
+            time.sleep(0.02)
+    behavior = "busy" if behavior == "gate-busy" else "idle"
 if behavior == "garbage":
     print("not json")
     sys.exit()
@@ -156,6 +171,9 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "operation": "probeSess
         self.probe_control.write_text('{}')
         self.resume_log = Path(self.tmp.name) / 'resume-log.jsonl'
         self.steer_log = Path(self.tmp.name) / 'steer-log.jsonl'
+        self.adapter_log = Path(self.tmp.name) / 'adapter-log.jsonl'
+        self.probe_gate_dir = Path(self.tmp.name) / 'probe-gate'
+        self.probe_gate_dir.mkdir(exist_ok=True)
         self.worker_result = Path(self.tmp.name) / 'worker-result.json'
         cancel_branch = Path(self.tmp.name) / 'cancel-branch.py'
         cancel_branch.write_text('''import json, os, sys, time, urllib.request
@@ -251,8 +269,8 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             {'id': 'slow-team-worker', 'type': 'stdio', 'command': sys.executable,
              'args': [str(slow_team_worker)], 'allowedRoots': [str(source_repo)],
              'env': {'TEAM_TOKEN_FILE': str(self.team_token_file)}},
-            {'id': 'probe-stdio', 'type': 'stdio', 'command': sys.executable, 'args': [str(probe_worker)], 'sessionResume': {'enabled': True}, 'env': {'PROBE_CONTROL_FILE': str(self.probe_control), 'RESUME_LOG_FILE': str(self.resume_log), 'STEER_LOG_FILE': str(self.steer_log)}},
-            {'id': 'probe-steer', 'type': 'stdio', 'command': sys.executable, 'args': [str(probe_worker)], 'sessionResume': {'enabled': True, 'canSteer': True}, 'env': {'PROBE_CONTROL_FILE': str(self.probe_control), 'STEER_LOG_FILE': str(self.steer_log)}},
+            {'id': 'probe-stdio', 'type': 'stdio', 'command': sys.executable, 'args': [str(probe_worker)], 'sessionResume': {'enabled': True}, 'env': {'PROBE_CONTROL_FILE': str(self.probe_control), 'RESUME_LOG_FILE': str(self.resume_log), 'STEER_LOG_FILE': str(self.steer_log), 'ADAPTER_LOG_FILE': str(self.adapter_log), 'PROBE_GATE_DIR': str(self.probe_gate_dir)}},
+            {'id': 'probe-steer', 'type': 'stdio', 'command': sys.executable, 'args': [str(probe_worker)], 'sessionResume': {'enabled': True, 'canSteer': True}, 'env': {'PROBE_CONTROL_FILE': str(self.probe_control), 'RESUME_LOG_FILE': str(self.resume_log), 'STEER_LOG_FILE': str(self.steer_log), 'ADAPTER_LOG_FILE': str(self.adapter_log), 'PROBE_GATE_DIR': str(self.probe_gate_dir)}},
             {'id': 'probe-noopt', 'type': 'stdio', 'command': sys.executable, 'args': [str(probe_worker)], 'env': {'PROBE_CONTROL_FILE': str(self.probe_control)}},
             {'id': 'probe-http', 'type': 'http', 'url': 'http://127.0.0.1:%d/' % server.server_port, 'sessionResume': {'enabled': True}},
             {'id': 'probe-http-steer', 'type': 'http', 'url': 'http://127.0.0.1:%d/' % server.server_port, 'sessionResume': {'enabled': True, 'canSteer': True}},
@@ -379,6 +397,58 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             response.close()
         finally:
             conn.close()
+
+    # Helpers for the #655 regression tests below.
+    def _named_session(self, name):
+        status, session = self.request('POST', '/v1/sessions', {'name': name})
+        self.assertEqual(status, 201, session)
+        return session['sessionId']
+
+    def _bind_session(self, sid, ref, agent='probe-stdio'):
+        status, body = self.request('POST', '/v1/sessions/%s/harness-bindings' % sid,
+                                    {'agentId': agent, 'harnessRef': ref,
+                                     'workspace': str(Path(self.tmp.name).resolve())})
+        self.assertIn(status, (200, 201), body)
+        return body
+
+    def _capability(self, sid, agent='probe-stdio'):
+        status, body = self.request('GET', '/v1/sessions/%s/capability?agentId=%s' % (sid, agent))
+        self.assertEqual(status, 200, body)
+        return body
+
+    def _set_probe(self, ref, behavior):
+        ctl = json.loads(self.probe_control.read_text())
+        ctl[ref] = behavior
+        self.probe_control.write_text(json.dumps(ctl))
+
+    @staticmethod
+    def _entries(path, **match):
+        if not path.exists():
+            return []
+        rows = []
+        for line in path.read_text().splitlines():
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if all(row.get(k) == v for k, v in match.items()):
+                rows.append(row)
+        return rows
+
+    def _wait_for(self, predicate, what, timeout=8):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            time.sleep(.02)
+        self.fail('timed out waiting for ' + what)
+
+    def _outcome_row(self, task_id):
+        with sqlite3.connect(Path(self.tmp.name) / 'executions.sqlite3') as db:
+            return db.execute('SELECT status, stale, acknowledgedAt, delegator FROM task_outcomes WHERE taskId=?',
+                              (task_id,)).fetchone()
 
     def set_python_policy(self, changes):
         script = "import delegation_preferences as p; p.set_policy(" + repr(changes) + ")"
@@ -664,7 +734,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(bind(named('cap other'), 'probe-stdio', 'idle-ref')[0], 409)
         status, view = cap(idle_sid)
         self.assertEqual((status, view['state'], view['reason'], view['canResume'], view['canSteer'], view['harnessRef'], view['workspace'], view['relayActiveTasks'], view['checkedAt'] is not None), (200, 'idle', 'ok', True, False, 'idle-ref', workspace, 0, True))
-        for agent, ref, expected in (('probe-steer', 'steer-ref', True), ('probe-stdio', 'steer-plain-ref', False)):
+        for agent, ref, expected in (('probe-steer', 'steer-ref', False), ('probe-stdio', 'steer-plain-ref', False)):
             sid = named('cap ' + ref)
             self.assertEqual(bind(sid, agent, ref)[0], 201)
             self.assertEqual(cap(sid, agent)[1]['canSteer'], expected)
@@ -982,6 +1052,334 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         status, view = steer(sid_happy, 'steer-happy-1')
         self.assertEqual((view['state'], view['duplicate']), ('accepted', True))
         self.assertEqual(len(logged('steer-happy-1')), 1)
+
+    def test_655_untrusted_worker_session_gets_no_probe_resume_or_ack(self):
+        # #655 check 1: a worker-delegated child naming another consented,
+        # bound session is untrusted. Automatic resume must make zero
+        # adapter calls and not ack; manual resume-once is 403.
+        victim_sid = self._named_session('655 victim')
+        parent_sid = self._named_session('655 attacker parent')
+        self._bind_session(victim_sid, 'victim-655-ref')
+        status, body = self.request('POST', '/v1/sessions/%s/resume-consent' % victim_sid,
+                                    {'agentId': 'probe-stdio', 'enabled': True})
+        self.assertEqual((status, body['enabled']), (200, True), body)
+        release = Path(self.tmp.name) / '655-untrusted-release'
+        result_file = Path(self.tmp.name) / '655-untrusted-result.json'
+        lead = Path(self.tmp.name) / '655-untrusted-lead.py'
+        lead.write_text('''import json, os, sys, time, urllib.request
+json.load(sys.stdin)
+req = urllib.request.Request(os.environ["AGENT_RELAY_URL"] + "/v1/tasks",
+    data=json.dumps({"agentId": "echo", "input": "victim child", "sessionId": os.environ["TARGET_SESSION_ID"]}).encode(),
+    headers={"Authorization": "Bearer " + os.environ["AGENT_RELAY_WORKER_TOKEN"], "Content-Type": "application/json"})
+with urllib.request.urlopen(req) as response:
+    child = json.load(response)
+open(os.environ["LEAD_FILE"] + ".tmp", "w").write(json.dumps({"token": os.environ["AGENT_RELAY_WORKER_TOKEN"], "parent": os.environ["AGENT_RELAY_PARENT_TASK_ID"], "child": child["id"]}))
+os.replace(os.environ["LEAD_FILE"] + ".tmp", os.environ["LEAD_FILE"])
+while not os.path.exists(os.environ["LEAD_RELEASE"]):
+    time.sleep(0.02)
+print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", "output": "lead done"}))
+''')
+        agents_path = Path(self.env['AGENT_RELAY_AGENTS_FILE'])
+        agents = json.loads(agents_path.read_text())
+        agents['agents'].append({'id': 'untrusted-lead', 'type': 'stdio', 'command': sys.executable,
+                                 'args': [str(lead)], 'delegateTo': ['echo'],
+                                 'env': {'LEAD_FILE': str(result_file), 'LEAD_RELEASE': str(release),
+                                         'TARGET_SESSION_ID': victim_sid}})
+        agents_path.write_text(json.dumps(agents))
+        self.env['AGENT_RELAY_MAX_ACTIVE'] = '2'
+        self.stop()
+        self.start()
+        root = self.submit('untrusted-lead', 'attack', sessionId=parent_sid)
+        try:
+            self._wait_for(lambda: result_file.exists(), 'untrusted lead delegation')
+            info = json.loads(result_file.read_text())
+            child_id = info['child']
+            self.assertEqual(self.wait({'id': child_id})['status'], 'completed')
+            # Bounded negative window: the automatic attempt runs right
+            # after the child outcome is recorded, so a probe or resume
+            # for the victim would have appeared within it.
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                self.assertEqual(self._entries(self.adapter_log, sessionId=victim_sid), [])
+                time.sleep(.05)
+            self.assertEqual(self._entries(self.resume_log, taskId=child_id), [])
+            row = self._outcome_row(child_id)
+            self.assertIsNotNone(row, 'child outcome missing')
+            self.assertEqual((row[0], row[3]), ('completed', root['id']))
+            self.assertIsNone(row[2], 'untrusted outcome was acknowledged')
+            status, pending = self.request('GET', '/v1/outcomes/pending?limit=100', token=info['token'])
+            self.assertEqual(status, 200, pending)
+            self.assertIn('task-outcome:' + child_id, [r['eventId'] for r in pending['outcomes']])
+            status, denied = self.request('POST', '/v1/sessions/%s/resume-once' % victim_sid,
+                                          {'agentId': 'probe-stdio', 'taskId': child_id})
+            self.assertEqual((status, denied), (403, {'error': 'untrusted_session'}))
+            self.assertEqual(self._entries(self.adapter_log, sessionId=victim_sid), [])
+            self.assertEqual(self._entries(self.resume_log, taskId=child_id), [])
+            self.assertIsNone(self._outcome_row(child_id)[2])
+        finally:
+            release.write_text('go')
+            self.wait(root)
+
+    def test_655_dispatch_gate_prevents_launch_after_probe(self):
+        # #655 check 2: a revocation/opt-out completing while the probe is
+        # blocked must win over the later dispatch. The gated probe writes
+        # a started marker and waits for release, bounded inside the 2s
+        # probe timeout, so the race is synchronized by files.
+        def run_async(fn):
+            box = {}
+            def target():
+                try:
+                    box['result'] = fn()
+                except BaseException as exc:
+                    box['error'] = exc
+            thread = threading.Thread(target=target, daemon=True)
+            thread.start()
+            return thread, box
+
+        def finish(thread, box):
+            thread.join(timeout=8)
+            self.assertFalse(thread.is_alive(), 'gated dispatch thread stuck')
+            if 'error' in box:
+                self.fail('gated dispatch raised: %r' % (box['error'],))
+            return box['result']
+
+        # (a) Resume: complete the task before binding so no automatic
+        # attempt claims it, then revoke the binding during the probe.
+        sid = self._named_session('655 gate resume')
+        task = self.submit('probe-stdio', 'work', sessionId=sid)
+        self.assertEqual(self.wait(task)['status'], 'completed')
+        ref = 'gate-resume-655'
+        self._set_probe(ref, 'gate-idle')
+        self._bind_session(sid, ref)
+        status, body = self.request('POST', '/v1/sessions/%s/resume-consent' % sid,
+                                    {'agentId': 'probe-stdio', 'enabled': True})
+        self.assertEqual((status, body['enabled']), (200, True), body)
+        thread, box = run_async(lambda: self.request(
+            'POST', '/v1/sessions/%s/resume-once' % sid,
+            {'agentId': 'probe-stdio', 'taskId': task['id']}))
+        self._wait_for(lambda: (self.probe_gate_dir / (ref + '.started')).exists(),
+                       'gated resume probe start', timeout=5)
+        status, revoked = self.request('POST', '/v1/sessions/%s/harness-bindings/probe-stdio/revoke' % sid, {})
+        self.assertEqual((status, revoked['revoked']), (200, True), revoked)
+        (self.probe_gate_dir / (ref + '.release')).write_text('go')
+        status, view = finish(thread, box)
+        self.assertEqual((status, view['state'], view['reason']), (200, 'pending', 'revoked'), view)
+        self.assertEqual(self._entries(self.resume_log, taskId=task['id']), [])
+        self.assertEqual([e for e in self._entries(self.adapter_log, harnessRef=ref)
+                          if e.get('operation') == 'resumeSession'], [])
+        self.assertTrue([e for e in self._entries(self.adapter_log, harnessRef=ref)
+                         if e.get('operation') == 'probeSession'])
+        self.assertIsNone(self._outcome_row(task['id'])[2])
+        status, pending = self.request('GET', '/v1/outcomes/pending?limit=100')
+        self.assertIn(task['id'], [r['taskId'] for r in pending['outcomes']])
+
+        # (b) Steering: disable steering opt-in during a busy probe.
+        sid2 = self._named_session('655 gate steer')
+        ref2 = 'steer-gate-655'
+        self._set_probe(ref2, 'gate-busy')
+        self._bind_session(sid2, ref2, agent='probe-steer')
+        status, body = self.request('POST', '/v1/sessions/%s/steering-opt-in' % sid2,
+                                    {'agentId': 'probe-steer', 'enabled': True})
+        self.assertEqual((status, body['enabled']), (200, True), body)
+        event = 'steer-gate-655-event'
+        thread, box = run_async(lambda: self.request(
+            'POST', '/v1/sessions/%s/steer' % sid2,
+            {'agentId': 'probe-steer', 'eventId': event, 'message': 'urgent update'}))
+        self._wait_for(lambda: (self.probe_gate_dir / (ref2 + '.started')).exists(),
+                       'gated steer probe start', timeout=5)
+        status, body = self.request('POST', '/v1/sessions/%s/steering-opt-in' % sid2,
+                                    {'agentId': 'probe-steer', 'enabled': False})
+        self.assertEqual((status, body['enabled']), (200, False), body)
+        (self.probe_gate_dir / (ref2 + '.release')).write_text('go')
+        status, view = finish(thread, box)
+        self.assertEqual((status, view['state'], view['reason'], view['fallback']),
+                         (200, 'pending', 'no_consent', 'inbox'), view)
+        self.assertEqual(self._entries(self.steer_log, eventId=event), [])
+        self.assertEqual([e for e in self._entries(self.adapter_log, harnessRef=ref2)
+                          if e.get('operation') == 'steerSession'], [])
+        self.assertTrue([e for e in self._entries(self.adapter_log, harnessRef=ref2)
+                         if e.get('operation') == 'probeSession'])
+
+    def test_655_corrupt_ledger_fails_closed_and_never_replays(self):
+        # #655 check 3: only a missing ledger loads empty. Malformed bytes
+        # fail every ledger route with 500, stay untouched, and after the
+        # valid bytes are restored, accepted/unknown triggers replay the
+        # stored row with no second adapter launch.
+        ledger = Path(self.tmp.name) / 'session_resume.json'
+
+        def accepted(prompt):
+            status, view = prompt()
+            self.assertEqual((status, view.get('state')), (200, 'accepted'), view)
+            return view
+
+        sid = self._named_session('655 ledger resume')
+        self._bind_session(sid, 'ledger-resume-655-ref')
+        self.assertEqual(self.request('POST', '/v1/sessions/%s/resume-consent' % sid,
+                                      {'agentId': 'probe-stdio', 'enabled': True})[1]['enabled'], True)
+        task = self.submit('probe-stdio', 'work', sessionId=sid)
+        self.assertEqual(self.wait(task)['status'], 'completed')
+        self._wait_for(lambda: self._entries(self.resume_log, taskId=task['id']), 'accepted resume launch')
+        accepted(lambda: self.request('POST', '/v1/sessions/%s/resume-once' % sid,
+                                      {'agentId': 'probe-stdio', 'taskId': task['id']}))
+        self.assertEqual(len(self._entries(self.resume_log, taskId=task['id'])), 1)
+
+        sid_u = self._named_session('655 ledger unknown')
+        self._bind_session(sid_u, 'badresume-655-ref')
+        self.assertEqual(self.request('POST', '/v1/sessions/%s/resume-consent' % sid_u,
+                                      {'agentId': 'probe-stdio', 'enabled': True})[1]['enabled'], True)
+        task_u = self.submit('probe-stdio', 'work', sessionId=sid_u)
+        self.assertEqual(self.wait(task_u)['status'], 'completed')
+        self._wait_for(lambda: self._entries(self.resume_log, taskId=task_u['id']), 'unknown resume launch')
+        deadline = time.monotonic() + 8
+        view = {}
+        while view.get('state') != 'unknown' and time.monotonic() < deadline:
+            _, view = self.request('POST', '/v1/sessions/%s/resume-once' % sid_u,
+                                   {'agentId': 'probe-stdio', 'taskId': task_u['id']})
+            time.sleep(.05)
+        self.assertEqual(view.get('state'), 'unknown', view)
+        self.assertEqual(len(self._entries(self.resume_log, taskId=task_u['id'])), 1)
+
+        sid_s = self._named_session('655 ledger steer')
+        self._bind_session(sid_s, 'steer-ledger-655-ref', agent='probe-steer')
+        self.assertEqual(self.request('POST', '/v1/sessions/%s/steering-opt-in' % sid_s,
+                                      {'agentId': 'probe-steer', 'enabled': True})[1]['enabled'], True)
+        self._set_probe('steer-ledger-655-ref', 'busy')
+        event = 'steer-ledger-655'
+        accepted(lambda: self.request('POST', '/v1/sessions/%s/steer' % sid_s,
+                                      {'agentId': 'probe-steer', 'eventId': event, 'message': 'update'}))
+        self.assertEqual(len(self._entries(self.steer_log, eventId=event)), 1)
+
+        original = ledger.read_bytes()
+        corrupt = b'{655-corrupt'
+        ledger.write_bytes(corrupt)
+
+        def expect_unavailable(response):
+            self.assertEqual(response, (500, {'error': 'session_ledger_unavailable'}))
+            self.assertEqual(ledger.read_bytes(), corrupt)
+
+        expect_unavailable(self.request('POST', '/v1/sessions/%s/resume-consent' % sid,
+                                        {'agentId': 'probe-stdio', 'enabled': True}))
+        expect_unavailable(self.request('POST', '/v1/sessions/%s/steering-opt-in' % sid_s,
+                                        {'agentId': 'probe-steer', 'enabled': True}))
+        expect_unavailable(self.request('POST', '/v1/sessions/%s/resume-once' % sid,
+                                        {'agentId': 'probe-stdio', 'taskId': task['id']}))
+        expect_unavailable(self.request('POST', '/v1/sessions/%s/resume-once' % sid_u,
+                                        {'agentId': 'probe-stdio', 'taskId': task_u['id']}))
+        expect_unavailable(self.request('POST', '/v1/sessions/%s/steer' % sid_s,
+                                        {'agentId': 'probe-steer', 'eventId': event, 'message': 'update'}))
+        self.assertEqual(len(self._entries(self.resume_log, taskId=task['id'])), 1)
+        self.assertEqual(len(self._entries(self.resume_log, taskId=task_u['id'])), 1)
+        self.assertEqual(len(self._entries(self.steer_log, eventId=event)), 1)
+
+        self.stop()
+        try:
+            proc = subprocess.run([str(BIN), 'serve'], env=self.env, capture_output=True, text=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            self.fail('daemon started with a malformed session ledger')
+        self.assertNotEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn('session resume ledger', proc.stderr)
+        self.assertEqual(ledger.read_bytes(), corrupt)
+
+        ledger.write_bytes(original)
+        self.start()
+        accepted(lambda: self.request('POST', '/v1/sessions/%s/resume-once' % sid,
+                                      {'agentId': 'probe-stdio', 'taskId': task['id']}))
+        status, view = self.request('POST', '/v1/sessions/%s/resume-once' % sid_u,
+                                    {'agentId': 'probe-stdio', 'taskId': task_u['id']})
+        self.assertEqual((status, view['state']), (200, 'unknown'), view)
+        status, view = self.request('POST', '/v1/sessions/%s/steer' % sid_s,
+                                    {'agentId': 'probe-steer', 'eventId': event, 'message': 'update'})
+        self.assertEqual((status, view['state'], view['duplicate']), (200, 'accepted', True), view)
+        self.assertEqual(len(self._entries(self.resume_log, taskId=task['id'])), 1)
+        self.assertEqual(len(self._entries(self.resume_log, taskId=task_u['id'])), 1)
+        self.assertEqual(len(self._entries(self.steer_log, eventId=event)), 1)
+
+    def test_655_capability_agrees_with_steering_action(self):
+        # #655 check 5: discovery canSteer is true only for an active,
+        # non-revoked bound stdio session whose registry allows steering
+        # and whose live probe matches and is busy. Compare each verdict
+        # against the actual steer action and launch count.
+        def opt_in(sid, agent='probe-steer'):
+            return self.request('POST', '/v1/sessions/%s/steering-opt-in' % sid,
+                                {'agentId': agent, 'enabled': True})
+
+        def steer(sid, event, agent='probe-steer'):
+            return self.request('POST', '/v1/sessions/%s/steer' % sid,
+                                {'agentId': agent, 'eventId': event, 'message': 'update'})
+
+        # Idle: probe says steer-capable but idle, so discovery and the
+        # action both refuse with probe_idle and nothing launches.
+        sid_idle = self._named_session('655 cap idle')
+        self._bind_session(sid_idle, 'steer-cap-idle-655', agent='probe-steer')
+        self.assertEqual(opt_in(sid_idle)[1]['enabled'], True)
+        view = self._capability(sid_idle, 'probe-steer')
+        self.assertEqual((view['state'], view['reason'], view['canResume'], view['canSteer']),
+                         ('idle', 'ok', True, False), view)
+        status, acted = steer(sid_idle, 'steer-cap-idle-655-event')
+        self.assertEqual((status, acted['state'], acted['reason'], acted['fallback']),
+                         (200, 'pending', 'probe_idle', 'inbox'), acted)
+        self.assertEqual(self._entries(self.steer_log, eventId='steer-cap-idle-655-event'), [])
+
+        # Eligible busy: discovery advertises steering and one POST fires
+        # exactly one steerSession.
+        sid_busy = self._named_session('655 cap busy')
+        self._bind_session(sid_busy, 'steer-cap-busy-655', agent='probe-steer')
+        self.assertEqual(opt_in(sid_busy)[1]['enabled'], True)
+        self._set_probe('steer-cap-busy-655', 'busy')
+        view = self._capability(sid_busy, 'probe-steer')
+        self.assertEqual((view['state'], view['reason'], view['canResume'], view['canSteer']),
+                         ('busy', 'probe_busy', False, True), view)
+        status, acted = steer(sid_busy, 'steer-cap-busy-655-event')
+        self.assertEqual((status, acted['state'], acted['duplicate'], acted['fallback']),
+                         (200, 'accepted', False, None), acted)
+        self.assertEqual(len(self._entries(self.steer_log, eventId='steer-cap-busy-655-event')), 1)
+
+        # Relay-active tasks keep state busy/relay_busy and canResume
+        # false, but canSteer still follows the matching busy probe.
+        running = self.submit('slow', 'hold 655 session', sessionId=sid_busy)
+        self.wait(running, ('running',))
+        try:
+            view = self._capability(sid_busy, 'probe-steer')
+            self.assertEqual((view['state'], view['reason'], view['canResume'], view['canSteer'],
+                              view['relayActiveTasks']),
+                             ('busy', 'relay_busy', False, True, 1), view)
+        finally:
+            self.request('DELETE', '/v1/tasks/' + running['id'])
+            self.wait(running)
+
+        # Registry without canSteer: busy probe alone is not enough.
+        sid_plain = self._named_session('655 cap plain')
+        self._bind_session(sid_plain, 'steer-cap-plain-655')
+        self._set_probe('steer-cap-plain-655', 'busy')
+        view = self._capability(sid_plain)
+        self.assertEqual((view['state'], view['reason'], view['canSteer']),
+                         ('busy', 'probe_busy', False), view)
+        self.assertEqual(opt_in(sid_plain, agent='probe-stdio')[1]['error'], 'policy_disabled')
+        status, acted = steer(sid_plain, 'steer-cap-plain-655-event', agent='probe-stdio')
+        self.assertEqual((status, acted['state'], acted['reason']), (200, 'pending', 'policy_disabled'), acted)
+        self.assertEqual(self._entries(self.steer_log, eventId='steer-cap-plain-655-event'), [])
+
+        # HTTP steering support never reaches an adapter steer call.
+        sid_http = self._named_session('655 cap http')
+        self._bind_session(sid_http, 'steer-cap-http-655', agent='probe-http-steer')
+        view = self._capability(sid_http, 'probe-http-steer')
+        self.assertEqual((view['canResume'], view['canSteer']), (True, False), view)
+        self.assertEqual(opt_in(sid_http, agent='probe-http-steer')[1]['error'], 'unsupported_agent')
+        status, acted = steer(sid_http, 'steer-cap-http-655-event', agent='probe-http-steer')
+        self.assertEqual((status, acted['state'], acted['reason']), (200, 'pending', 'unsupported'), acted)
+        self.assertFalse(any(p.get('operation') == 'steerSession' for p, _ in self.received))
+
+        # Mismatched live probe: discovery and action both fail closed.
+        sid_mm = self._named_session('655 cap mismatch')
+        self._bind_session(sid_mm, 'steer-cap-mismatch-655', agent='probe-steer')
+        self.assertEqual(opt_in(sid_mm)[1]['enabled'], True)
+        self._set_probe('steer-cap-mismatch-655', 'mismatch')
+        view = self._capability(sid_mm, 'probe-steer')
+        self.assertEqual((view['state'], view['reason'], view['canResume'], view['canSteer']),
+                         ('unknown', 'probe_mismatch', False, False), view)
+        status, acted = steer(sid_mm, 'steer-cap-mismatch-655-event')
+        self.assertEqual((status, acted['state'], acted['reason']), (200, 'pending', 'probe_mismatch'), acted)
+        self.assertEqual(self._entries(self.steer_log, eventId='steer-cap-mismatch-655-event'), [])
 
     def test_async_coordination_end_to_end(self):
         # Synthetic end-to-end scenario (#636) over the real native APIs: a
