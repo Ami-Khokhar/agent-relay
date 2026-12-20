@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the native client against an isolated live relay."""
 from doorway_read import DoorwayRead
+from doorway_dispatch import DoorwayDispatch
 import json
 import http.server
 import threading
