@@ -3,6 +3,7 @@
 from abort import Abort
 from recover import Recover
 from update_state import UpdateState
+from revision_build import RevisionBuild
 import json
 import sqlite3
 import hashlib
@@ -1032,6 +1033,18 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
         subprocess.run(['git', '-C', str(tree), 'commit', '-qm', 'checkpoint'], check=True)
         self.stop()
         return store, run_id, assignment, path, dispatched['attempt']['id'], tree
+
+    def test_health_and_agents_report_the_same_build_revision(self):
+        health_status, health = self.request('GET', '/healthz', token=None)
+        agent_status, agents = self.request('GET', '/v1/agents')
+        self.assertEqual((health_status, agent_status), (200, 200))
+        commit = health['revision']['commit']
+        self.assertEqual(agents['revision']['commit'], commit)
+        if commit is not None:
+            self.assertRegex(commit, r'^[0-9a-f]{40}$')
+        expected = os.environ.get('RELAY_EXPECTED_BUILD_COMMIT')
+        if expected:
+            self.assertEqual(commit, expected)
 
     def test_update_refresh_does_not_wait_for_inflight_task_wait(self):
         import update_transaction as tx

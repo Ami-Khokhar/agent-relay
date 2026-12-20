@@ -511,7 +511,10 @@ pub fn run() -> Result<(), String> {
                     if !unique_headers || !unique_query || !valid_host || !origin_ok {
                         (403, json!({"error":"forbidden"}))
                     } else if path == "/healthz" && method == "GET" {
-                        (200, json!({"ok":true}))
+                        (
+                            200,
+                            json!({"ok":true,"revision":{"commit":crate::revision::commit()}}),
+                        )
                     } else if !path.starts_with("/v1/") {
                         (404, json!({"error":"not_found"}))
                     } else if auth.is_none() {
