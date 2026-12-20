@@ -15,6 +15,8 @@ use std::{
 pub(crate) struct Doorway {
     #[arg(long)]
     state: Option<PathBuf>,
+    #[arg(long, default_value_t = 43124)]
+    relay_port: u16,
     #[command(subcommand)]
     action: Action,
 }
@@ -22,6 +24,8 @@ pub(crate) struct Doorway {
 enum Action {
     Pending,
     Inspect { job: String },
+    Approve { job: String, digest: String },
+    Deny { job: String },
 }
 
 fn plain_path(path: &Path) -> Result<PathBuf, String> {
@@ -72,14 +76,14 @@ fn private_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     }
     Ok(bytes)
 }
-fn name(value: &str) -> bool {
+pub(crate) fn name(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 64
         && value
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
 }
-fn profiles(root: &Path) -> Result<Value, String> {
+pub(crate) fn profiles(root: &Path) -> Result<Value, String> {
     let path = root.join("lab-profiles.json");
     if !path.exists() && fs::symlink_metadata(&path).is_err() {
         return Ok(json!({}));
@@ -146,7 +150,7 @@ fn check_sidecars(root: &Path) -> Result<(), String> {
     }
     Ok(())
 }
-fn database(root: &Path) -> Result<Connection, String> {
+pub(crate) fn database(root: &Path, writable: bool) -> Result<Connection, String> {
     let path = root.join("lab.sqlite3");
     let mut file = OpenOptions::new()
         .read(true)
@@ -169,15 +173,22 @@ fn database(root: &Path) -> Result<Connection, String> {
     }
     let db = Connection::open_with_flags(
         &path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        (if writable {
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+        }) | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .map_err(|_| "cannot read doorway database")?;
     db.busy_timeout(std::time::Duration::from_millis(250))
         .map_err(|_| "cannot configure doorway database")?;
-    db.execute_batch("PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN;")
-        .map_err(|_| "cannot secure doorway database")?;
+    db.execute_batch(if writable {
+        "PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;"
+    } else {
+        "PRAGMA query_only=ON; PRAGMA trusted_schema=OFF; BEGIN;"
+    })
+    .map_err(|_| "cannot secure doorway database")?;
     let after = fs::symlink_metadata(&path).map_err(|_| "doorway database changed")?;
     if !after.is_file() || after.ino() != meta.ino() || after.dev() != meta.dev() {
         return Err("doorway database changed during open".into());
@@ -193,7 +204,7 @@ struct Job {
     expires: i64,
     status: String,
 }
-fn read(root: &Path, action: &Action, now: i64) -> Result<Value, String> {
+fn state(root: &Path) -> Result<PathBuf, String> {
     let root = plain_path(root)?;
     let meta = fs::metadata(&root).map_err(|_| "cannot inspect doorway state")?;
     if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
@@ -206,8 +217,17 @@ fn read(root: &Path, action: &Action, now: i64) -> Result<Value, String> {
             Err(_) => return Err("cannot inspect doorway state".into()),
         }
     }
+    Ok(root)
+}
+fn read(root: &Path, action: &Action, now: i64) -> Result<Value, String> {
+    let root = state(root)?;
     let profiles = profiles(&root)?;
-    let db = database(&root)?;
+    let db = database(&root, false)?;
+    let result = query(&db, &profiles, action, now);
+    check_sidecars(&root)?;
+    result
+}
+fn query(db: &Connection, profiles: &Value, action: &Action, now: i64) -> Result<Value, String> {
     let result: Result<Value, String> = match action {
         Action::Pending => {
             let mut stmt=db.prepare("SELECT id, profile, principal, expires FROM jobs WHERE status='pending' AND expires>? ORDER BY created").map_err(|_| "invalid doorway database")?;
@@ -216,6 +236,7 @@ fn read(root: &Path, action: &Action, now: i64) -> Result<Value, String> {
                 .map(Value::Array)
                 .map_err(|_| "invalid pending jobs".into())
         }
+        Action::Approve { .. } | Action::Deny { .. } => return Err("invalid read action".into()),
         Action::Inspect { job } => {
             let row = db
                 .query_row(
@@ -274,10 +295,24 @@ fn read(root: &Path, action: &Action, now: i64) -> Result<Value, String> {
             )
         }
     };
-    check_sidecars(&root)?;
     result
 }
-pub(crate) fn run(args: Doorway) -> Result<Value, String> {
+pub(crate) fn inspect_locked(
+    db: &Connection,
+    root: &Path,
+    job: &str,
+    now: i64,
+) -> Result<Value, String> {
+    query(
+        db,
+        &profiles(root)?,
+        &Action::Inspect {
+            job: job.to_owned(),
+        },
+        now,
+    )
+}
+pub(crate) fn run(args: Doorway) -> Result<Option<Value>, String> {
     let root = args
         .state
         .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".agent-relay/doorway")))
@@ -286,5 +321,16 @@ pub(crate) fn run(args: Doorway) -> Result<Value, String> {
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "invalid clock")?
         .as_secs() as i64;
-    read(&root, &args.action, now)
+    let root = state(&root)?;
+    match &args.action {
+        Action::Pending | Action::Inspect { .. } => read(&root, &args.action, now).map(Some),
+        Action::Approve { job, digest } => {
+            crate::doorway_dispatch::approve(&root, job, digest, args.relay_port)?;
+            Ok(None)
+        }
+        Action::Deny { job } => {
+            crate::doorway_dispatch::deny(&root, job)?;
+            Ok(None)
+        }
+    }
 }

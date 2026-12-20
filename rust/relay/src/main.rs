@@ -3,6 +3,7 @@ mod artifact_delivery;
 mod client;
 mod conversations;
 mod delivery;
+mod doorway_dispatch;
 mod doorway_read;
 mod engine;
 mod history_git;
@@ -382,7 +383,10 @@ fn run_with(
         }
         Command::Doorway(args) => {
             owner()?;
-            (doorway_read::run(args)?, true)
+            match doorway_read::run(args)? {
+                Some(value) => (value, true),
+                None => return Ok(()),
+            }
         }
         Command::Status { json } => {
             owner()?;
