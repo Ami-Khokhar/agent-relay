@@ -29,6 +29,8 @@ mod release_prepare;
 #[allow(dead_code)]
 mod release_proof;
 mod release_receipt;
+#[allow(dead_code)]
+mod release_service;
 mod release_stage;
 mod release_status;
 #[allow(dead_code)]
