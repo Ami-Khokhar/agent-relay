@@ -4,7 +4,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{mpsc, Arc, Mutex},
     time::{Duration, Instant},
 };
 use tiny_http::{Response, Server, StatusCode};
@@ -165,6 +165,9 @@ struct TeamContext<'a> {
     team_auth: &'a Arc<std::sync::Mutex<crate::team_auth::TeamAuth>>,
 }
 
+const ORDINARY_HTTP_WORKERS: usize = 8;
+const SSE_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
 #[derive(Clone, Copy)]
 struct StreamConfig {
     global: usize,
@@ -277,7 +280,49 @@ fn write_frame(writer: &mut dyn Write, chunked: bool, frame: &[u8]) -> std::io::
     writer.flush()
 }
 
-fn run_outcome_stream(mut writer: Box<dyn Write + Send>, chunked: bool, mut stream: OutcomeStream) {
+type FrameSender = mpsc::Sender<(Vec<u8>, mpsc::Sender<bool>)>;
+
+// The writer thread owns the socket and is detached: closing the channel makes
+// it write the terminating chunk and exit, but run_outcome_stream never joins
+// it, so a blocked write cannot hold the stream permit past its deadline.
+fn spawn_frame_writer(writer: Box<dyn Write + Send>, chunked: bool) -> FrameSender {
+    let (frame_tx, frame_rx) = mpsc::channel::<(Vec<u8>, mpsc::Sender<bool>)>();
+    std::thread::spawn(move || {
+        let mut writer = writer;
+        while let Ok((frame, ack)) = frame_rx.recv() {
+            let ok = write_frame(&mut writer, chunked, &frame).is_ok();
+            let _ = ack.send(ok);
+            if !ok {
+                break;
+            }
+        }
+        if chunked {
+            let _ = writer.write_all(b"0\r\n\r\n");
+            let _ = writer.flush();
+        }
+    });
+    frame_tx
+}
+
+fn send_frame(frame_tx: &FrameSender, started: Instant, max_age: Duration, frame: &[u8]) -> bool {
+    let Some(remaining) = max_age.checked_sub(started.elapsed()) else {
+        return false;
+    };
+    if remaining.is_zero() {
+        return false;
+    }
+    let (ack_tx, ack_rx) = mpsc::channel();
+    if frame_tx.send((frame.to_owned(), ack_tx)).is_err() {
+        return false;
+    }
+    matches!(
+        ack_rx.recv_timeout(remaining.min(SSE_WRITE_TIMEOUT)),
+        Ok(true)
+    )
+}
+
+fn run_outcome_stream(writer: Box<dyn Write + Send>, chunked: bool, mut stream: OutcomeStream) {
+    let frame_tx = spawn_frame_writer(writer, chunked);
     while stream.started.elapsed() < stream.config.max_age {
         match stream
             .engine
@@ -291,7 +336,12 @@ fn run_outcome_stream(mut writer: Box<dyn Write + Send>, chunked: bool, mut stre
                 let frame = format!("id: {cursor}\nevent: outcome\ndata: {value}\n\n");
                 stream.after = Some(seq);
                 stream.last_send = Instant::now();
-                if write_frame(&mut writer, chunked, frame.as_bytes()).is_err() {
+                if !send_frame(
+                    &frame_tx,
+                    stream.started,
+                    stream.config.max_age,
+                    frame.as_bytes(),
+                ) {
                     break;
                 }
             }
@@ -301,7 +351,12 @@ fn run_outcome_stream(mut writer: Box<dyn Write + Send>, chunked: bool, mut stre
                         break;
                     }
                     stream.last_send = Instant::now();
-                    if write_frame(&mut writer, chunked, b": heartbeat\n\n").is_err() {
+                    if !send_frame(
+                        &frame_tx,
+                        stream.started,
+                        stream.config.max_age,
+                        b": heartbeat\n\n",
+                    ) {
                         break;
                     }
                 } else {
@@ -314,10 +369,8 @@ fn run_outcome_stream(mut writer: Box<dyn Write + Send>, chunked: bool, mut stre
             }
         }
     }
-    if chunked {
-        let _ = writer.write_all(b"0\r\n\r\n");
-        let _ = writer.flush();
-    }
+    // Dropping frame_tx and stream on return releases the permit at once; the
+    // detached writer thread finishes (or fails on the broken pipe) on its own.
 }
 
 fn respond_stream_json(req: tiny_http::Request, status: u16, body: Value) {
@@ -844,7 +897,9 @@ pub fn run() -> Result<(), String> {
     let stream_counts: StreamCounts = Arc::new(Mutex::new(HashMap::new()));
     let stream_cfg = stream_config();
     let mut workers = Vec::new();
-    for _ in 0..8 {
+    // Blocking task watches (waitMs) get one extra worker each past the
+    // ordinary pool so they cannot starve ordinary requests.
+    for _ in 0..(ORDINARY_HTTP_WORKERS + crate::task_resources::MAX_WATCHES) {
         let server = server.clone();
         let engine = engine.clone();
         let owner = owner.clone();
@@ -974,6 +1029,7 @@ pub fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     #[test]
     fn registry_validation_and_type_defaults() {
         assert_eq!(
@@ -1035,5 +1091,72 @@ mod tests {
         let replacement = acquire_stream(&counts, "owner", config).unwrap();
         drop((first, third, replacement));
         assert!(counts.lock().unwrap().is_empty());
+    }
+
+    struct GateWriter {
+        released: Arc<AtomicBool>,
+        seen: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Write for GateWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            while !self.released.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            self.seen.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn blocked_writer_times_out_instead_of_holding_the_caller() {
+        let released = Arc::new(AtomicBool::new(false));
+        let writer = GateWriter {
+            released: released.clone(),
+            seen: Arc::new(Mutex::new(Vec::new())),
+        };
+        let frame_tx = spawn_frame_writer(Box::new(writer), true);
+        let begin = Instant::now();
+        let sent = send_frame(&frame_tx, begin, Duration::from_millis(200), b"hello");
+        released.store(true, Ordering::SeqCst);
+        assert!(!sent);
+        assert!(
+            begin.elapsed() < Duration::from_secs(2),
+            "send_frame blocked past its write deadline"
+        );
+    }
+
+    #[test]
+    fn frame_writer_delivers_chunk_and_terminator_on_close() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let writer = GateWriter {
+            released: Arc::new(AtomicBool::new(true)),
+            seen: seen.clone(),
+        };
+        let frame_tx = spawn_frame_writer(Box::new(writer), true);
+        assert!(send_frame(
+            &frame_tx,
+            Instant::now(),
+            Duration::from_secs(5),
+            b"hello",
+        ));
+        drop(frame_tx);
+        let expected = b"5\r\nhello\r\n0\r\n\r\n".to_vec();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let current = { seen.lock().unwrap().clone() };
+            if current == expected {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "writer did not finish: {:?}",
+                seen.lock().unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }

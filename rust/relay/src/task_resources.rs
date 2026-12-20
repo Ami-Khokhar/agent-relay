@@ -8,7 +8,7 @@ use std::thread;
 
 const PREFIX: &str = "relay://tasks/";
 const WAIT_MS: u64 = 10_000;
-const MAX_WATCHES: usize = 16;
+pub(crate) const MAX_WATCHES: usize = 16;
 
 pub struct Watch {
     stop: AtomicBool,
