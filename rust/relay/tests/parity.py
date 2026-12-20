@@ -2,6 +2,7 @@
 """Exercise the native client against an isolated live relay."""
 from doorway_read import DoorwayRead
 from doorway_dispatch import DoorwayDispatch
+from doorway_inbox import DoorwayInbox
 import json
 import http.server
 import threading

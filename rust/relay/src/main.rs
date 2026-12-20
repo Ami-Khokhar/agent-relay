@@ -4,6 +4,7 @@ mod client;
 mod conversations;
 mod delivery;
 mod doorway_dispatch;
+mod doorway_inbox;
 mod doorway_read;
 mod engine;
 mod history_git;

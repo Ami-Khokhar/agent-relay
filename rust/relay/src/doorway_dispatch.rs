@@ -41,7 +41,7 @@ fn lock(root: &Path) -> Result<File, String> {
     }
     Ok(f)
 }
-fn local_origin(db: &Connection, job: &str, principal: &str) -> Result<(), String> {
+fn origin(db: &Connection, job: &str, principal: &str) -> Result<bool, String> {
     let digest: Option<Option<String>> = db
         .query_row("SELECT digest FROM keys WHERE id=?", [principal], |r| {
             r.get(0)
@@ -60,8 +60,8 @@ fn local_origin(db: &Connection, job: &str, principal: &str) -> Result<(), Strin
         false
     };
     match digest {
-        Some(Some(_)) if !tracked => Ok(()),
-        Some(None) if tracked => Err("imported job requires inbox authorization".into()),
+        Some(Some(_)) if !tracked => Ok(false),
+        Some(None) if tracked => Ok(true),
         _ => Err("approval_origin_unresolved".into()),
     }
 }
@@ -205,9 +205,18 @@ fn submit(port: u16, token: &str, payload: &Value) -> Reply {
         Err(_) => Reply::Unknown,
     }
 }
-pub(crate) fn approve(root: &Path, job: &str, digest: &str, port: u16) -> Result<(), String> {
+pub(crate) fn approve(
+    root: &Path,
+    job: &str,
+    digest: &str,
+    port: u16,
+    inbox_port: Option<u16>,
+) -> Result<(), String> {
     if port == 0 {
         return Err("invalid relay port".into());
+    }
+    if inbox_port == Some(0) {
+        return Err("invalid loopback inbox port".into());
     }
     let token = std::env::var("AGENT_RELAY_TOKEN")
         .ok()
@@ -231,7 +240,15 @@ pub(crate) fn approve(root: &Path, job: &str, digest: &str, port: u16) -> Result
     let principal = inspected["connectorId"]
         .as_str()
         .ok_or("invalid connector")?;
-    local_origin(&tx, job, principal)?;
+    let imported = origin(&tx, job, principal)?;
+    if imported && !inbox_port.is_some_and(|p| p != 0) {
+        return Err("imported job requires the configured inbox (--inbox-port)".into());
+    }
+    let request_id: String = tx
+        .query_row("SELECT request_id FROM jobs WHERE id=?", [job], |r| {
+            r.get(0)
+        })
+        .map_err(|_| "invalid job")?;
     if tx
         .execute(
             "UPDATE jobs SET status='claimed' WHERE id=? AND status='pending'",
@@ -243,6 +260,29 @@ pub(crate) fn approve(root: &Path, job: &str, digest: &str, port: u16) -> Result
         return Err("job_not_pending".into());
     }
     tx.commit().map_err(|_| "cannot durably claim job")?;
+    if imported {
+        match crate::doorway_inbox::authorize(root, inbox_port.unwrap(), &inspected, &request_id) {
+            Ok(true) => (),
+            Ok(false) => {
+                if db
+                    .execute(
+                        "UPDATE jobs SET status='refused' WHERE id=? AND status='claimed'",
+                        [job],
+                    )
+                    .map_err(|_| "claim retained")?
+                    != 1
+                {
+                    return Err("claim state changed; inspect the job manually".into());
+                }
+                return Err("inbox did not authorize this job; no task was submitted".into());
+            }
+            Err(_) => {
+                return Err(
+                    "inbox unavailable or invalid; no task submitted; claim retained".into(),
+                )
+            }
+        }
+    }
     match submit(port, &token, &inspected["effective"]) {
         Reply::Refused => {
             if db
@@ -321,7 +361,9 @@ pub(crate) fn deny(root: &Path, job: &str) -> Result<(), String> {
     if current.1 != "pending" || current.2 <= now()? {
         return Err("job_not_pending".into());
     }
-    local_origin(&tx, job, &current.0)?;
+    if origin(&tx, job, &current.0)? {
+        return Err("imported job requires inbox authorization".into());
+    }
     if tx
         .execute(
             "UPDATE jobs SET status='denied' WHERE id=? AND status='pending'",

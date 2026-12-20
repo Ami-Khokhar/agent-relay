@@ -95,8 +95,10 @@ The owner can run `doorway --state PATH --relay-port PORT approve JOB DIGEST`
 to approve a local job, or `doorway --state PATH deny JOB` to deny it. Approval
 rechecks the job and digest under the owner lock, durably claims it, and sends
 one request to the loopback Relay using `AGENT_RELAY_TOKEN`. An uncertain
-response leaves the job claimed; do not replay it. Imported or unresolved jobs
-are refused by these commands.
+response leaves the job claimed; do not replay it. To approve an imported job,
+provide `--inbox-port PORT` and a private `runner.key` in the state directory.
+The inbox must authorize the claim before the local Relay is called. Imported
+denials and unresolved origins remain unavailable.
 
 ## Scope and limitations
 
