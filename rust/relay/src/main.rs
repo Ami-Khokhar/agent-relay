@@ -11,6 +11,7 @@ mod ledger;
 mod mcp;
 mod preferences;
 mod preferences_cli;
+mod release_abort;
 mod release_checkout;
 mod release_consent;
 mod release_discovery;
@@ -80,6 +81,9 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum Release {
+    RecoverAbort {
+        transaction_id: String,
+    },
     Status,
     Prepare {
         #[arg(long)]
@@ -282,6 +286,12 @@ fn run_with(
     output: impl FnOnce(&Value, bool),
 ) -> Result<(), String> {
     let (value, pretty) = match c.command {
+        Command::Release {
+            action: Release::RecoverAbort { transaction_id },
+        } => {
+            owner()?;
+            (release_abort::abort(&transaction_id)?, false)
+        }
         Command::Release {
             action:
                 Release::Prepare {

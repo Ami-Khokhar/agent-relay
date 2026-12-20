@@ -43,7 +43,7 @@ fn hex(value: &str, length: usize) -> bool {
             .bytes()
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
-fn record(path: &Path, schema: &str) -> Result<Option<Value>, String> {
+pub(crate) fn record(path: &Path, schema: &str) -> Result<Option<Value>, String> {
     let Some(bytes) = read(path, LIMIT)? else {
         return Ok(None);
     };
