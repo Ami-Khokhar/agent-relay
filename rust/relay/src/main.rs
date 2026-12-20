@@ -30,6 +30,7 @@ mod release_service;
 mod release_stage;
 mod release_status;
 mod release_transition;
+mod revision;
 mod service;
 mod sessions;
 mod skills;

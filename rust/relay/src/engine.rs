@@ -568,7 +568,7 @@ impl Engine {
         if method == "GET" && path == "/v1/agents" {
             return (
                 200,
-                json!({"agents":self.agents.iter().map(|a|json!({"id":a["id"],"type":a["type"]})).collect::<Vec<_>>()}),
+                json!({"agents":self.agents.iter().map(|a|json!({"id":a["id"],"type":a["type"]})).collect::<Vec<_>>(),"revision":{"commit":crate::revision::commit()}}),
             );
         }
         if method == "GET" && path == "/v1/status" {

@@ -178,3 +178,8 @@ live or invalid update state closes admission to new tasks, workflows and team
 work; existing work can finish. Owner-only `GET /v1/admin/update/state` inspects
 the loaded barrier, and `POST` refreshes it from disk after recovery. This
 update state is separate from the native task journal directory.
+
+The native server reports its build-time Git commit as `revision.commit` on
+`/healthz` and the owner `/v1/agents` endpoint. The value is `null` when the
+build could not verify clean native sources and lockfile against a Git commit.
+The server does not run Git to determine its revision at runtime.
