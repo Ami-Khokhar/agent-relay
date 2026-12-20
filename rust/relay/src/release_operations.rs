@@ -232,6 +232,12 @@ impl Operations for ReleaseOperations {
         crate::release_activation::activate(record).map(|_| ())
     }
     fn restart(&mut self, service: &Value) -> Result<(), String> {
+        #[cfg(test)]
+        if std::env::var_os("RELAY_ACTIVATE_CHILD").is_some() {
+            return Self::request("POST", "/fixture/restart", None, TIMEOUT)
+                .map(|_| ())
+                .map_err(|_| "injected restart failure".into());
+        }
         crate::release_service::restart(service)
     }
     fn prove_activated(&mut self, id: &str, target: &str) -> Result<(), String> {
@@ -434,5 +440,40 @@ mod tests {
         assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
         drop(ops);
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn activation_cli_fixture() {
+        if std::env::var_os("RELAY_ACTIVATE_CHILD").is_some() {
+            use clap::Parser;
+            let installation = std::env::var("RELAY_FIXTURE_INSTALLATION").unwrap();
+            let cli = crate::Cli::parse_from([
+                "agent-relay",
+                "release",
+                "activate",
+                "--transaction-id",
+                "txn-activate",
+                "--installation",
+                &installation,
+            ]);
+            let result = crate::run_with(cli, || panic!("unexpected release fetch"), |_, _| {});
+            if std::env::var_os("RELAY_FIXTURE_FAIL").is_some() {
+                assert!(result.unwrap_err().contains("prior revision was restored"));
+            } else {
+                result.unwrap();
+            }
+            return;
+        }
+        let script =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/activate_fixture.py");
+        let result = std::process::Command::new("python3")
+            .arg(script)
+            .arg(std::env::current_exe().unwrap())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
     }
 }
