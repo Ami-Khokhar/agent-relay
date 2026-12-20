@@ -16,6 +16,8 @@ mod release_abort;
 mod release_activation;
 mod release_checkout;
 mod release_consent;
+#[allow(dead_code)]
+mod release_coordinator;
 mod release_discovery;
 mod release_drain;
 mod release_identity;
