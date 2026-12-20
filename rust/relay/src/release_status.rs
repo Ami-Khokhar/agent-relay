@@ -79,6 +79,25 @@ pub(crate) fn record(path: &Path, schema: &str) -> Result<Option<Value>, String>
     Ok(Some(v))
 }
 
+pub(crate) fn recoverable_barrier_phase(journal: &str, barrier: &str) -> bool {
+    journal == barrier
+        || match journal {
+            "activated" | "rolled_back" => true,
+            "quiescent" => barrier == "draining",
+            "activating" => barrier == "quiescent",
+            "restarted" => barrier == "activating",
+            "recovery_required" => [
+                "prepared",
+                "draining",
+                "quiescent",
+                "activating",
+                "restarted",
+            ]
+            .contains(&barrier),
+            _ => false,
+        }
+}
+
 pub(crate) fn status() -> Result<Value, String> {
     let state = crate::release_consent::state_dir()?;
     // Missing state is normal and must not create any directories or files.
@@ -144,15 +163,14 @@ pub(crate) fn status() -> Result<Value, String> {
     let Some(journal) = journal else {
         return Err("stale admission barrier without a transaction; inspect manually".into());
     };
-    if journal["phase"] == "recovery_required" && barrier.is_none() {
-        return Err(
-            "recovery-required transaction has no admission barrier; inspect manually".into(),
-        );
-    }
     if let Some(barrier) = barrier {
-        if ["transactionId", "phase", "revision", "binding"]
+        if ["transactionId", "revision", "binding"]
             .iter()
             .any(|key| journal[*key] != barrier[*key])
+            || !recoverable_barrier_phase(
+                journal["phase"].as_str().unwrap_or(""),
+                barrier["phase"].as_str().unwrap_or(""),
+            )
         {
             return Err("transaction and admission barrier disagree; inspect manually".into());
         }
@@ -165,6 +183,6 @@ pub(crate) fn status() -> Result<Value, String> {
         "recover"
     };
     Ok(
-        json!({"transaction": {"transactionId": id, "phase": phase, "revision": journal["revision"], "next": format!("python3 src/safe_update.py {command} -- '{id}'")}}),
+        json!({"transaction": {"transactionId": id, "phase": phase, "revision": journal["revision"], "next": format!("agent-relay release {command} -- '{id}'")}}),
     )
 }

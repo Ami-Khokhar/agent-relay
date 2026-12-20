@@ -94,6 +94,9 @@ enum Release {
         #[arg(long)]
         installation: std::path::PathBuf,
     },
+    Recover {
+        transaction_id: String,
+    },
     RecoverAbort {
         transaction_id: String,
     },
@@ -299,6 +302,12 @@ fn run_with(
     output: impl FnOnce(&Value, bool),
 ) -> Result<(), String> {
     let (value, pretty) = match c.command {
+        Command::Release {
+            action: Release::Recover { transaction_id },
+        } => {
+            owner()?;
+            (release_operations::recover(&transaction_id)?, false)
+        }
         Command::Release {
             action:
                 Release::Activate {

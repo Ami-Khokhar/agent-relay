@@ -97,9 +97,12 @@ impl ReleaseOperations {
             return Err("missing recovery barrier; recovery required".into());
         }
         if let Some(barrier) = barrier {
-            if ["transactionId", "phase", "revision", "binding"]
+            if ["transactionId", "revision", "binding"]
                 .iter()
                 .any(|k| record[*k] != barrier[*k])
+                || (!(["activated", "rolled_back"]
+                    .contains(&record["phase"].as_str().unwrap_or("")))
+                    && record["phase"] != barrier["phase"])
             {
                 return Err("journal and barrier disagree; recovery required".into());
             }
@@ -124,7 +127,9 @@ impl ReleaseOperations {
             .as_str()
             .filter(|v| !v.is_empty())
             .ok_or("missing drain capability")?;
-        if drain["revision"] != revision || drain["transactionId"] != id {
+        if drain["revision"] != revision
+            || (!drain["transactionId"].is_null() && drain["transactionId"] != id)
+        {
             return Err("drain ownership differs; recovery required".into());
         }
         let query = url::form_urlencoded::Serializer::new(String::new())
@@ -307,7 +312,7 @@ impl Operations for ReleaseOperations {
             .as_str()
             .ok_or("missing transaction")?;
         let drain = &record["drain"];
-        if drain["transactionId"] != id
+        if (!drain["transactionId"].is_null() && drain["transactionId"] != id)
             || drain["revision"] != record["revision"]
             || drain["capability"]
                 .as_str()
@@ -318,9 +323,18 @@ impl Operations for ReleaseOperations {
         }
         let body = json!({"transactionId":id, "revision":drain["revision"], "capability":drain["capability"]});
         match Self::request("DELETE", DRAIN, Some(&body), TIMEOUT) {
-            Ok(v) if v["released"] == true && v["transactionId"] == id => Ok(()),
+            Ok(v) if v["released"] == true && v["transactionId"] == id => (),
+            Err(e) if e.code.as_deref() == Some("drain_not_held") => (),
+            _ => return Err("drain release failed; recovery required".into()),
+        }
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("transactionId", id)
+            .append_pair("revision", drain["revision"].as_str().unwrap())
+            .append_pair("capability", drain["capability"].as_str().unwrap())
+            .finish();
+        match Self::request("GET", &format!("{DRAIN}?{query}"), None, TIMEOUT) {
             Err(e) if e.code.as_deref() == Some("drain_not_held") => Ok(()),
-            _ => Err("drain release failed; recovery required".into()),
+            _ => Err("cannot prove drain is released; recovery required".into()),
         }
     }
     fn clear(&mut self, id: &str) -> Result<(), String> {
@@ -342,6 +356,127 @@ impl Operations for ReleaseOperations {
             .and_then(|f| f.sync_all())
             .map_err(|_| "cannot sync update directory".into())
     }
+}
+
+/// Finish a terminal transaction or roll back an interrupted activation.
+pub(crate) fn recover(id: &str) -> Result<Value, String> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.~-".contains(&c))
+    {
+        return Err("invalid transaction ID".into());
+    }
+    let state = crate::release_consent::state_dir()?;
+    let state = crate::release_checkout::private_dir(&state)?;
+    let initial = crate::release_status::record(&state.join("update/transaction.json"), JOURNAL)?
+        .ok_or("no update transaction recorded")?;
+    let phase = initial["phase"].as_str().ok_or("invalid phase")?;
+    let root = if ["activated", "rolled_back", "prepared", "draining"].contains(&phase) {
+        state.clone()
+    } else {
+        PathBuf::from(
+            initial["inventory"]["sourceRoot"]
+                .as_str()
+                .ok_or("transaction names no checkout")?,
+        )
+    };
+    let mut ops = ReleaseOperations::new(&state, &root, Duration::from_secs(120))?;
+    let journal_path = state.join("update/transaction.json");
+    let barrier_path = state.join("update/admission-barrier.json");
+    let journal =
+        crate::release_status::record(&journal_path, JOURNAL)?.ok_or("no transaction recorded")?;
+    if journal != initial {
+        return Err("transaction changed while acquiring lock; retry recovery".into());
+    }
+    if journal["transactionId"] != id {
+        return Err("transaction ID differs; refusing recovery".into());
+    }
+    let device =
+        crate::release_status::read(&state.join("device-id"), 128)?.ok_or("missing device ID")?;
+    let device = std::str::from_utf8(&device)
+        .map_err(|_| "invalid device ID")?
+        .trim();
+    let binding = json!({"device":device,"root":format!("{:x}",Sha256::digest(state.to_str().ok_or("invalid state path")?.as_bytes()))});
+    if journal["binding"] != binding {
+        return Err("transaction belongs to another installation".into());
+    }
+    let phase = journal["phase"].as_str().ok_or("invalid phase")?;
+    if ["prepared", "draining"].contains(&phase) {
+        return Err("use release recover-abort for prepared or draining transactions".into());
+    }
+    let barrier = crate::release_status::record(&barrier_path, BARRIER)?;
+    if let Some(b) = &barrier {
+        if ["transactionId", "revision", "binding"]
+            .iter()
+            .any(|key| b[*key] != journal[*key])
+        {
+            return Err("foreign admission barrier; recovery refused".into());
+        }
+        if !crate::release_status::recoverable_barrier_phase(
+            phase,
+            b["phase"].as_str().unwrap_or(""),
+        ) {
+            return Err("admission barrier disagrees with journal".into());
+        }
+    }
+    if !["activated", "rolled_back"].contains(&phase) {
+        if barrier.as_ref().is_none_or(|b| b["phase"] != phase) {
+            let b = json!({"schema":BARRIER,"transactionId":id,"revision":journal["revision"],"phase":phase,"binding":binding});
+            crate::release_consent::atomic_write(&barrier_path, b.to_string().as_bytes())?;
+        }
+        let result = ReleaseOperations::request("POST", "/v1/admin/update/state", None, TIMEOUT)
+            .map_err(|_| "barrier refresh failed; retry recovery")?;
+        if result["admissionClosed"] != true || result["barrier"]["transactionId"] != id {
+            return Err("relay did not confirm this transaction's barrier".into());
+        }
+    }
+    ops.read_checked()?.ok_or("missing transaction")?;
+    if ["activated", "rolled_back"].contains(&phase) {
+        if phase == "rolled_back" {
+            ops.release_drain(&journal)?;
+        }
+        let mut result =
+            ReleaseOperations::request("POST", "/v1/admin/update/state", None, TIMEOUT)
+                .map_err(|_| "admission refresh failed; retry recovery")?;
+        let closed = result["admissionClosed"]
+            .as_bool()
+            .ok_or("invalid admission refresh; retry recovery")?;
+        if !result["barrier"].is_null() && (result["barrier"]["transactionId"] != id || !closed) {
+            return Err("relay reports an inconsistent admission barrier".into());
+        }
+        if closed && barrier.is_none() {
+            return Err("admission closed by other update state".into());
+        }
+        if barrier.is_some() {
+            fs::remove_file(&barrier_path).map_err(|_| "cannot remove own stale barrier")?;
+            File::open(state.join("update"))
+                .and_then(|f| f.sync_all())
+                .map_err(|_| "cannot sync update state")?;
+        }
+        if closed {
+            result = ReleaseOperations::request("POST", "/v1/admin/update/state", None, TIMEOUT)
+                .map_err(|_| "admission refresh failed; retry recovery")?;
+        }
+        if result["admissionClosed"] != false || !result["barrier"].is_null() {
+            return Err("admission remains closed or inconsistent; retry recovery".into());
+        }
+        ops.clear(id)?;
+    } else {
+        if phase != "recovery_required" {
+            ops.transition(
+                id,
+                phase,
+                "recovery_required",
+                json!({"reason":"interrupted activation recovery"}),
+            )?;
+        }
+        let service = crate::release_service::inspect(&root)?;
+        crate::release_coordinator::rollback(&mut ops, id, &service)?;
+        ops.clear(id)?;
+    }
+    Ok(json!({"transactionId":id,"recovered":true}))
 }
 
 #[cfg(test)]
@@ -446,15 +581,19 @@ mod tests {
         if std::env::var_os("RELAY_ACTIVATE_CHILD").is_some() {
             use clap::Parser;
             let installation = std::env::var("RELAY_FIXTURE_INSTALLATION").unwrap();
-            let cli = crate::Cli::parse_from([
-                "agent-relay",
-                "release",
-                "activate",
-                "--transaction-id",
-                "txn-activate",
-                "--installation",
-                &installation,
-            ]);
+            let cli = if std::env::var_os("RELAY_FIXTURE_RECOVER").is_some() {
+                crate::Cli::parse_from(["agent-relay", "release", "recover", "txn-activate"])
+            } else {
+                crate::Cli::parse_from([
+                    "agent-relay",
+                    "release",
+                    "activate",
+                    "--transaction-id",
+                    "txn-activate",
+                    "--installation",
+                    &installation,
+                ])
+            };
             let result = crate::run_with(cli, || panic!("unexpected release fetch"), |_, _| {});
             if std::env::var_os("RELAY_FIXTURE_FAIL").is_some() {
                 assert!(result.unwrap_err().contains("prior revision was restored"));
