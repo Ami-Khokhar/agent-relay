@@ -12,6 +12,8 @@ mod mcp;
 mod preferences;
 mod preferences_cli;
 mod release_abort;
+#[cfg_attr(not(test), allow(dead_code))]
+mod release_activation;
 mod release_checkout;
 mod release_consent;
 mod release_discovery;
@@ -20,6 +22,8 @@ mod release_identity;
 mod release_inventory;
 mod release_manifest;
 mod release_prepare;
+#[allow(dead_code)]
+mod release_proof;
 mod release_receipt;
 mod release_stage;
 mod release_status;
