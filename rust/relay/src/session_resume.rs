@@ -2,9 +2,13 @@ use chrono::{SecondsFormat, Utc};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 static LOCK: Mutex<()> = Mutex::new(());
+static DISPATCH_GATE: Mutex<()> = Mutex::new(());
+pub(crate) fn lock_dispatch() -> MutexGuard<'static, ()> {
+    DISPATCH_GATE.lock().unwrap_or_else(|e| e.into_inner())
+}
 fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
