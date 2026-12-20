@@ -1298,6 +1298,68 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(len(self._entries(self.resume_log, taskId=task_u['id'])), 1)
         self.assertEqual(len(self._entries(self.steer_log, eventId=event)), 1)
 
+    def test_655_stale_outcome_absent_from_pending_and_sse_replay(self):
+        # #655 check 4: a completed child cancelled with its parent branch
+        # is stale in the journal. Pending and SSE replay must omit it
+        # (payloads stay the 5-field shape); legacy outcomes keep it.
+        self.env['AGENT_RELAY_MAX_ACTIVE'] = '3'
+        self.stop()
+        self.start()
+        sid = self._named_session('655 stale')
+        root = self.submit('cancel-branch', 'branch', sessionId=sid)
+        self._wait_for(lambda: self.branch_file.exists(), 'cancel branch delegation')
+        branch = json.loads(self.branch_file.read_text())
+        quick_id = branch['quick']
+        self.assertEqual(self.wait({'id': quick_id})['status'], 'completed')
+        self.assertEqual(self.request('DELETE', '/v1/tasks/' + root['id'])[1]['status'], 'cancelled')
+        self.assertEqual(self.wait(root)['status'], 'cancelled')
+        row = self._outcome_row(quick_id)
+        self.assertEqual(row, ('completed', 1, None, root['id']), row)
+
+        # Owner-visible stale/fresh pair inserted after the real rows, so
+        # the public owner replay surfaces are exercised directly: the
+        # stale row sits before the fresh control in replay order.
+        with sqlite3.connect(Path(self.tmp.name) / 'executions.sqlite3') as db:
+            db.executemany(
+                'INSERT INTO task_outcomes(id, taskId, delegator, status, finishedAt, notify, urgency, stale)'
+                ' VALUES(?,?,?,?,?,?,?,?)',
+                [('task-outcome:655-stale-owner', '655-stale-owner', 'owner', 'completed',
+                  '2026-12-20T00:00:00.000Z', 'all', 'routine', 1),
+                 ('task-outcome:655-fresh-owner', '655-fresh-owner', 'owner', 'completed',
+                  '2026-12-20T00:00:00.000Z', 'all', 'routine', 0)])
+            db.commit()
+
+        status, pending = self.request('GET', '/v1/outcomes/pending?limit=100')
+        self.assertEqual(status, 200, pending)
+        pending_ids = [r['taskId'] for r in pending['outcomes']]
+        self.assertNotIn('655-stale-owner', pending_ids)
+        self.assertNotIn(quick_id, pending_ids)
+        self.assertIn('655-fresh-owner', pending_ids)
+        self.assertTrue(all(set(r) == {'eventId', 'taskId', 'delegator', 'status', 'finishedAt'}
+                            for r in pending['outcomes']))
+
+        status, legacy = self.request('GET', '/v1/outcomes')
+        self.assertEqual(status, 200, legacy)
+        by_task = {r['taskId']: r for r in legacy['outcomes']}
+        self.assertEqual(by_task['655-stale-owner']['stale'], True)
+        self.assertEqual(by_task['655-fresh-owner']['stale'], False)
+
+        conn, response = self.open_stream()
+        try:
+            self.assertEqual(response.status, 200)
+            seen = []
+            for _ in range(10):
+                frame = self.read_sse_event(response)
+                self.assertIsNotNone(frame)
+                seen.append(frame['data']['taskId'])
+                if '655-fresh-owner' in seen:
+                    break
+            self.assertIn('655-fresh-owner', seen)
+            self.assertNotIn('655-stale-owner', seen)
+            self.assertNotIn(quick_id, seen)
+        finally:
+            self.close_stream(conn, response)
+
     def test_655_capability_agrees_with_steering_action(self):
         # #655 check 5: discovery canSteer is true only for an active,
         # non-revoked bound stdio session whose registry allows steering
@@ -1384,6 +1446,168 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         status, acted = steer(sid_mm, 'steer-cap-mismatch-655-event')
         self.assertEqual((status, acted['state'], acted['reason']), (200, 'pending', 'probe_mismatch'), acted)
         self.assertEqual(self._entries(self.steer_log, eventId='steer-cap-mismatch-655-event'), [])
+
+    def test_655_eight_blocking_watches_do_not_starve_http(self):
+        # #655 check 6: each resources/subscribe spawns a watch thread in
+        # the MCP process that blocks in GET /v1/tasks/{id}?waitMs=10000,
+        # occupying one daemon HTTP worker for up to 10s. Eight watches
+        # filled the old 8-worker pool; the pool is now 8 ordinary plus
+        # 16 watch workers, so ordinary requests stay prompt.
+        import queue
+        agents_path = Path(self.env['AGENT_RELAY_AGENTS_FILE'])
+        agents = json.loads(agents_path.read_text())
+        next(a for a in agents['agents'] if a['id'] == 'slow')['args'] = ['-c', 'sleep 30; echo done655']
+        agents_path.write_text(json.dumps(agents))
+        self.env['AGENT_RELAY_MAX_ACTIVE'] = '16'
+        self.stop()
+        self.start()
+        tasks = [self.submit('slow', 'watch655-%d' % i) for i in range(8)]
+        for task in tasks:
+            self.wait(task, ('running',))
+        mcp_env = {k: v for k, v in self.env.items()
+                   if k not in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID')}
+        proc = subprocess.Popen([str(BIN), 'mcp'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, env=mcp_env, bufsize=1)
+        inbox = queue.Queue()
+
+        def pump():
+            for line in proc.stdout:
+                inbox.put(line.rstrip('\n'))
+
+        threading.Thread(target=pump, daemon=True).start()
+
+        def call(ident, method, params=None, timeout=8):
+            request = {'jsonrpc': '2.0', 'id': ident, 'method': method}
+            if params is not None:
+                request['params'] = params
+            proc.stdin.write(json.dumps(request) + '\n')
+            proc.stdin.flush()
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                try:
+                    value = json.loads(inbox.get(timeout=max(.1, deadline - time.monotonic())))
+                except queue.Empty:
+                    self.fail('no MCP reply for %s id %s (mcp poll=%s)' % (method, ident, proc.poll()))
+                if value.get('id') == ident:
+                    return value
+            self.fail('no MCP reply for id %s' % ident)
+
+        def established():
+            try:
+                result = subprocess.run(['lsof', '-nP', '-a', '-p%d' % proc.pid,
+                                         '-iTCP:%d' % self.port, '-sTCP:ESTABLISHED'],
+                                        capture_output=True, text=True, timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                return None
+            if result.returncode != 0:
+                return None
+            return max(0, len(result.stdout.splitlines()) - 1)
+
+        try:
+            self.assertEqual(call(1, 'initialize', {})['result']['capabilities']['resources']['subscribe'], True)
+            # A subscribe can occasionally stall in the daemon's connection
+            # pool while watches cycle; resending the same subscribe is
+            # safe (subscriptions dedupe by URI) and waits bounded per try.
+            next_id = [10]
+            for task in tasks:
+                for _attempt in range(3):
+                    ident = next_id[0]
+                    next_id[0] += 1
+                    try:
+                        reply = call(ident, 'resources/subscribe', {'uri': 'relay://tasks/' + task['id']}, timeout=6)
+                    except AssertionError:
+                        continue
+                    if reply.get('result') == {}:
+                        break
+                else:
+                    self.fail('resources/subscribe never succeeded for task %s' % task['id'])
+            # Poll observable state (the MCP process's established watch
+            # connections) until the long polls are actually in flight.
+            deadline = time.monotonic() + 5
+            in_flight = False
+            unavailable = False
+            while time.monotonic() < deadline:
+                count = established()
+                if count is None:
+                    unavailable = True
+                    break
+                if count >= 8:
+                    in_flight = True
+                    break
+                time.sleep(.05)
+            if unavailable:
+                time.sleep(.3)  # lsof unavailable: bounded settle fallback
+            else:
+                self.assertTrue(in_flight, 'eight watch long-polls never established')
+            started = time.monotonic()
+            status, _ = self.request('GET', '/v1/status')
+            self.assertEqual(status, 200)
+            self.assertLess(time.monotonic() - started, 3, 'status starved by eight watches')
+            started = time.monotonic()
+            status, cancelled = self.request('DELETE', '/v1/tasks/' + tasks[0]['id'])
+            self.assertEqual((status, cancelled['status']), (200, 'cancelled'), cancelled)
+            self.assertLess(time.monotonic() - started, 3, 'cancel starved by eight watches')
+        finally:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            proc.stdout.close()
+            proc.stderr.close()
+            for task in tasks:
+                try:
+                    self.request('DELETE', '/v1/tasks/' + task['id'])
+                except Exception:
+                    pass
+
+    def test_655_unread_sse_client_releases_stream_permit_at_deadline(self):
+        # #655 check 7: a client that never reads fills the socket with
+        # replay frames and blocks the writer thread. The stream must
+        # still end at its short max age and release its per-recipient
+        # permit (cap 1) so a replacement stream is accepted promptly;
+        # the old code held the permit on the blocked write indefinitely.
+        self.env.update(AGENT_RELAY_STREAM_MAX_AGE_MS='900', AGENT_RELAY_STREAM_MAX_PER_RECIPIENT='1',
+                        AGENT_RELAY_STREAM_POLL_MS='10', AGENT_RELAY_STREAM_HEARTBEAT_MS='100')
+        self.stop()
+        self.start()
+        with sqlite3.connect(Path(self.tmp.name) / 'executions.sqlite3') as db:
+            db.executemany(
+                'INSERT INTO task_outcomes(id, taskId, delegator, status, finishedAt, notify, urgency, stale)'
+                ' VALUES(?,?,?,?,?,?,?,0)',
+                [('task-outcome:655-sse-%d' % i, '655-sse-%d' % i, 'owner', 'completed',
+                  '2026-12-20T00:00:00.000Z', 'all', 'routine') for i in range(20000)])
+            db.commit()
+        conn = response = replacement = None
+        try:
+            started = time.monotonic()
+            conn, response = self.open_stream()
+            self.assertEqual(response.status, 200)
+            # Deliberately never read the body: the server fills the
+            # socket send buffer with replay frames and blocks writing.
+            deadline = started + 6
+            accepted = False
+            while time.monotonic() < deadline:
+                repl_conn, repl_response = self.open_stream()
+                replacement = (repl_conn, repl_response)
+                if repl_response.status == 200:
+                    accepted = True
+                    break
+                self.close_stream(repl_conn, repl_response)
+                replacement = None
+                time.sleep(.05)
+            self.assertTrue(accepted, 'replacement stream never accepted after SSE deadline')
+            self.assertLess(time.monotonic() - started, 4,
+                            'replacement stream accepted too late after max age')
+        finally:
+            if replacement is not None:
+                self.close_stream(*replacement)
+            if conn is not None:
+                self.close_stream(conn, response)
 
     def test_async_coordination_end_to_end(self):
         # Synthetic end-to-end scenario (#636) over the real native APIs: a
