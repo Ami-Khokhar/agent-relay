@@ -161,13 +161,37 @@ fn route_api(
             return (403, json!({"error":"forbidden"}));
         }
         let barrier = match method {
-            "GET" => engine.update_gate.lock().clone(),
+            "GET" => engine.update_gate.lock().barrier.clone(),
             "POST" => engine.update_gate.refresh(),
             _ => return (405, json!({"error":"method_not_allowed"})),
         };
         return (
             200,
             json!({"admissionClosed":barrier.is_some(),"barrier":barrier}),
+        );
+    }
+    if path == "/v1/admin/update/drain" {
+        if !is_owner {
+            return (403, json!({"error":"forbidden"}));
+        }
+        if !["GET", "POST", "DELETE"].contains(&method) {
+            return (405, json!({"error":"method_not_allowed"}));
+        }
+        let mut guard = engine.update_gate.lock();
+        // Keep the live-workflow guard through the task snapshot: a finishing
+        // workflow cannot disappear while it may still submit a child.
+        let live = crate::workflows::live_guard();
+        let workflows = live.len();
+        let (active, queued) = engine.drain_counts();
+        drop(live);
+        return guard.drain.route(
+            method,
+            query,
+            &body,
+            crate::revision::commit(),
+            active,
+            queued,
+            workflows,
         );
     }
     let creates_work = method == "POST"
@@ -458,7 +482,7 @@ pub fn run() -> Result<(), String> {
     }
     {
         let guard = engine.update_gate.lock();
-        if guard.is_none() {
+        if crate::update_gate::Gate::refusal(&guard).is_none() {
             if let Err(e) = crate::team_recovery::auto_resume(&engine, &team_state, &team_registry)
             {
                 eprintln!("relay: automatic team recovery failed: {e}");

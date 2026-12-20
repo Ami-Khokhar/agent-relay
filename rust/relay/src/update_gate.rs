@@ -8,26 +8,39 @@ use std::{
     sync::{Mutex, MutexGuard},
 };
 
-pub(crate) struct Gate(Mutex<Option<Value>>);
+pub(crate) struct Admission {
+    pub(crate) barrier: Option<Value>,
+    pub(crate) drain: crate::update_drain::Drain,
+}
+pub(crate) struct Gate(Mutex<Admission>);
 impl Gate {
     pub(crate) fn new() -> Self {
-        Self(Mutex::new(None))
+        Self(Mutex::new(Admission {
+            barrier: None,
+            drain: crate::update_drain::Drain::default(),
+        }))
     }
-    pub(crate) fn lock(&self) -> MutexGuard<'_, Option<Value>> {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Admission> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
     pub(crate) fn refresh(&self) -> Option<Value> {
         let mut guard = self.lock();
-        *guard = match crate::release_consent::state_dir().and_then(|p| load(&p)) {
+        guard.barrier = match crate::release_consent::state_dir().and_then(|p| load(&p)) {
             Ok(value) => value,
             Err(_) => {
                 Some(json!({"transactionId":null,"reason":"update state is unreadable or invalid"}))
             }
         };
-        guard.clone()
+        guard.barrier.clone()
     }
-    pub(crate) fn refusal(guard: &Option<Value>) -> Option<(u16, Value)> {
-        guard.as_ref().map(|b| (503, json!({"error":"update_barrier_active", "message":"Update recovery holds admission closed", "transactionId":b["transactionId"]})))
+    pub(crate) fn refusal(guard: &Admission) -> Option<(u16, Value)> {
+        if guard.drain.is_held() {
+            return Some((
+                503,
+                json!({"error":"drain_active","message":"An update drain holds admission closed"}),
+            ));
+        }
+        guard.barrier.as_ref().map(|b| (503, json!({"error":"update_barrier_active", "message":"Update recovery holds admission closed", "transactionId":b["transactionId"]})))
     }
 }
 fn load(state: &Path) -> Result<Option<Value>, String> {

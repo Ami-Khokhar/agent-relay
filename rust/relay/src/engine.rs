@@ -255,6 +255,23 @@ fn waited(data: &Value, include: bool, ms: Option<u64>) -> Value {
     result
 }
 impl Engine {
+    pub(crate) fn drain_counts(&self) -> (usize, usize) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            state.active,
+            state
+                .queue
+                .iter()
+                .filter(|id| {
+                    state
+                        .tasks
+                        .get(*id)
+                        .is_some_and(|task| task.data["status"] == "queued")
+                })
+                .count(),
+        )
+    }
+
     pub fn task_snapshot(&self) -> Vec<Value> {
         self.state
             .lock()
