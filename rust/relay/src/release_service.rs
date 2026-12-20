@@ -226,6 +226,7 @@ fn restart_using(
     }
     Ok(())
 }
+#[cfg(test)]
 fn restart_with(
     receipt: &Value,
     uid: u32,

@@ -264,3 +264,36 @@ fn drain_rehearsal_is_owner_only_and_requires_a_stage() {
         }
     }
 }
+
+#[test]
+fn activate_rejects_workers_and_invalid_transaction_without_state_changes() {
+    let base = std::env::temp_dir().join(format!("relay-activate-denied-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&base).unwrap();
+    let run = |id: &str, worker: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-relay"));
+        cmd.args([
+            "release",
+            "activate",
+            "--transaction-id",
+            id,
+            "--installation",
+        ])
+        .arg(&base)
+        .env("XDG_STATE_HOME", &base)
+        .env_remove("AGENT_RELAY_TEAM_TOKEN")
+        .env_remove("AGENT_RELAY_WORKER_TOKEN")
+        .env_remove("AGENT_RELAY_PARENT_TASK_ID");
+        if worker {
+            cmd.env("AGENT_RELAY_WORKER_TOKEN", "synthetic");
+        }
+        cmd.output().unwrap()
+    };
+    let denied = run("test", true);
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("owner"));
+    let invalid = run("../invalid", false);
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid transaction"));
+    assert_eq!(fs::read_dir(&base).unwrap().count(), 0);
+    fs::remove_dir_all(base).unwrap();
+}

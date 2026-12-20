@@ -160,3 +160,11 @@ hold. It then records the rollback, releases any remaining hold and clears the
 journal after the relay confirms admission has reopened. If release or the final
 refresh fails, the terminal journal is retained; use `python3 src/safe_update.py
 recover TRANSACTION_ID` to finish recovery. No activation or restart is performed.
+
+`agent-relay release activate --transaction-id ID --installation PATH` activates
+a prepared transaction after checking the stage, checkout, owned quiescent drain,
+and per-user service definition. It restarts the validated service and verifies
+the exact new revision and admission barrier before completing. A failed attempt
+returns a nonzero status; if automatic rollback cannot finish, use the Python
+updater's `recover` command to inspect and finish recovery. Set `AGENT_RELAY_URL`
+and `AGENT_RELAY_TOKEN` for the loopback relay.
