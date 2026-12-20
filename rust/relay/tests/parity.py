@@ -3,6 +3,7 @@
 from doorway_read import DoorwayRead
 from doorway_dispatch import DoorwayDispatch
 from doorway_inbox import DoorwayInbox
+from doorway_lifecycle import DoorwayLifecycle
 import json
 import http.server
 import threading

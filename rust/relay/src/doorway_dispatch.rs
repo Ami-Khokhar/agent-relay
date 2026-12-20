@@ -21,7 +21,7 @@ fn now() -> Result<i64, String> {
         .map_err(|_| "invalid clock")?
         .as_secs() as i64)
 }
-fn lock(root: &Path) -> Result<File, String> {
+pub(crate) fn lock(root: &Path) -> Result<File, String> {
     let f = OpenOptions::new()
         .read(true)
         .write(true)

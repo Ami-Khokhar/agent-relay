@@ -100,6 +100,11 @@ provide `--inbox-port PORT` and a private `runner.key` in the state directory.
 The inbox must authorize the claim before the local Relay is called. Imported
 denials and unresolved origins remain unavailable.
 
+Use `doorway --state PATH key-add NAME PROFILE...` to issue a connector token;
+the token is printed once. `key-revoke NAME` revokes it and frees its name.
+`refresh JOB` reads a Relay task status without regressing it, and
+`resolve-unknown JOB` records an unresolved claim without dispatching it.
+
 ## Scope and limitations
 
 This is an opt-in CLI with a subset of relay operations, not a drop-in replacement for every Python client feature. Live requests require the relay to be running and credentials to be configured. Local inspection depends on the compatible local SQLite execution ledger and its schema. Offline inspection currently supports tasks and usage; it does not provide a local snapshot of inbox, sessions, or conversation history. The parity script covers selected behavior rather than exhaustive API equivalence.
