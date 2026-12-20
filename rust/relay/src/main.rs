@@ -25,6 +25,8 @@ mod release_drain;
 mod release_identity;
 mod release_inventory;
 mod release_manifest;
+#[allow(dead_code)]
+mod release_operations;
 mod release_prepare;
 #[allow(dead_code)]
 mod release_proof;
