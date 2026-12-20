@@ -49,6 +49,14 @@ pub fn probe_outcome(agent: &Value, sid: &str, b: &Value) -> &'static str {
         Some(_) => "ok",
     }
 }
+fn probe_can_steer(b: &Value, p: &Value, reg_steer_stdio: bool) -> bool {
+    reg_steer_stdio
+        && b["revoked"] != true
+        && p["harnessRef"] == b["harnessRef"]
+        && p["workspace"] == b["workspace"]
+        && p["status"] == "busy"
+        && p["canSteer"] == true
+}
 fn load_all(state: &Path) -> BTreeMap<String, Value> {
     std::fs::read(state.join("harness_sessions.json"))
         .ok()
@@ -100,6 +108,7 @@ pub fn bind(
     href: &str,
     ws: &str,
 ) -> Result<(u16, Value), (u16, Value)> {
+    let _dispatch = crate::session_resume::lock_dispatch();
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut map = load_all(state);
     let current = existing(&map, sid, aid);
@@ -130,6 +139,7 @@ pub fn bind(
     Ok((201, binding))
 }
 pub fn revoke(state: &Path, sid: &str, aid: &str) -> Result<Value, (u16, Value)> {
+    let _dispatch = crate::session_resume::lock_dispatch();
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut map = load_all(state);
     let Some(mut b) = existing(&map, sid, aid) else {
@@ -182,7 +192,8 @@ pub fn route(
         }
         let aid = &query["agentId"];
         let found = agent(aid);
-        let (is_supported, reg_steer) = found.map_or((false, false), flags);
+        let is_supported = found.is_some_and(|a| flags(a).0);
+        let reg_steer_stdio = found.is_some_and(steer_supported);
         let active = tasks
             .iter()
             .filter(|t| {
@@ -202,16 +213,20 @@ pub fn route(
             .and_then(|b| b["workspace"].as_str())
             .unwrap_or("");
         if let (Some(b), Some(a)) = (bound.as_ref(), found) {
-            if b["revoked"] != true && is_supported && active == 0 {
+            if b["revoked"] != true && is_supported && (active == 0 || reg_steer_stdio) {
                 probed = true;
                 probe = probe_fn(a, sid, href, ws);
             }
         }
+        let steer_match = match (bound.as_ref(), &probe) {
+            (Some(b), Some(p)) => probe_can_steer(b, p, reg_steer_stdio),
+            _ => false,
+        };
         let (phase, reason, resume, steer) = match (bound.as_ref(), &probe) {
             (None, _) => ("unbound", "unbound", false, false),
             (Some(b), _) if b["revoked"] == true => ("revoked", "revoked", false, false),
             (Some(_), _) if !is_supported => ("unsupported", "unsupported", false, false),
-            (Some(_), _) if active > 0 => ("busy", "relay_busy", false, false),
+            (Some(_), _) if active > 0 => ("busy", "relay_busy", false, steer_match),
             (_, None) => ("unknown", "probe_unknown", false, false),
             (Some(b), Some(p))
                 if p["harnessRef"].as_str() != b["harnessRef"].as_str()
@@ -219,13 +234,8 @@ pub fn route(
             {
                 ("unknown", "probe_mismatch", false, false)
             }
-            (_, Some(p)) if p["status"] == "busy" => ("busy", "probe_busy", false, false),
-            (_, Some(p)) => (
-                "idle",
-                "ok",
-                true,
-                reg_steer && p["canSteer"].as_bool().unwrap_or(false),
-            ),
+            (_, Some(p)) if p["status"] == "busy" => ("busy", "probe_busy", false, steer_match),
+            (_, Some(_)) => ("idle", "ok", true, false),
         };
         let checked = if probed { json!(now()) } else { Value::Null };
         return (
@@ -306,4 +316,29 @@ pub fn route(
         };
     }
     (404, json!({"error": "not_found"}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_can_steer_requires_matching_busy_probe() {
+        let b = json!({"harnessRef": "h1", "workspace": "/w", "revoked": false});
+        let busy =
+            json!({"harnessRef": "h1", "workspace": "/w", "status": "busy", "canSteer": true});
+        assert!(probe_can_steer(&b, &busy, true));
+        assert!(!probe_can_steer(&b, &busy, false));
+        let idle =
+            json!({"harnessRef": "h1", "workspace": "/w", "status": "idle", "canSteer": true});
+        assert!(!probe_can_steer(&b, &idle, true));
+        let mismatch =
+            json!({"harnessRef": "h2", "workspace": "/w", "status": "busy", "canSteer": true});
+        assert!(!probe_can_steer(&b, &mismatch, true));
+        let no_steer =
+            json!({"harnessRef": "h1", "workspace": "/w", "status": "busy", "canSteer": false});
+        assert!(!probe_can_steer(&b, &no_steer, true));
+        let revoked = json!({"harnessRef": "h1", "workspace": "/w", "revoked": true});
+        assert!(!probe_can_steer(&revoked, &busy, true));
+    }
 }
