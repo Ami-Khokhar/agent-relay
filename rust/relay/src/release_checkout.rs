@@ -9,12 +9,29 @@ use std::process::{Command, Stdio};
 const ORIGIN: &str = "https://github.com/Ami-Khokhar/agent-relay";
 
 pub(crate) fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    run_git(root, args, false)
+    run_git(root, args, "")
 }
 pub(crate) fn network_git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    run_git(root, args, true)
+    run_git(root, args, "https")
 }
-fn run_git(root: &Path, args: &[&str], network: bool) -> Result<Vec<u8>, String> {
+pub(crate) fn fetch_local(root: &Path, stage: &Path, commit: &str) -> Result<(), String> {
+    if !stage.is_absolute()
+        || commit.len() != 40
+        || !commit
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("local fetch requires an absolute stage and exact commit".into());
+    }
+    let stage = stage.to_str().ok_or("stage path is not UTF-8")?;
+    run_git(
+        root,
+        &["fetch", "--no-recurse-submodules", stage, commit],
+        "file",
+    )?;
+    Ok(())
+}
+fn run_git(root: &Path, args: &[&str], protocol: &str) -> Result<Vec<u8>, String> {
     let executable = git_path()?;
     let mut child = Command::new(executable)
         .env_clear()
@@ -23,7 +40,7 @@ fn run_git(root: &Path, args: &[&str], network: bool) -> Result<Vec<u8>, String>
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_ALLOW_PROTOCOL", if network { "https" } else { "" })
+        .env("GIT_ALLOW_PROTOCOL", protocol)
         .args([
             "--no-optional-locks",
             "-c",
@@ -55,7 +72,7 @@ fn run_git(root: &Path, args: &[&str], network: bool) -> Result<Vec<u8>, String>
         let mut b = Vec::new();
         stderr.read_to_end(&mut b).map(|_| b)
     });
-    if network {
+    if protocol == "https" || protocol == "file" {
         let start = std::time::Instant::now();
         loop {
             if child.try_wait().map_err(|e| e.to_string())?.is_some() {
@@ -68,7 +85,7 @@ fn run_git(root: &Path, args: &[&str], network: bool) -> Result<Vec<u8>, String>
                 let _ = child.wait();
                 let _ = out_thread.join();
                 let _ = err_thread.join();
-                return Err("git network operation timed out".into());
+                return Err("git transfer timed out".into());
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
