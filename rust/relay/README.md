@@ -151,3 +151,12 @@ remains held: use `agent-relay release status` and the Python updater's indicate
 `recover-abort` command to inspect or abort it. This command does not activate,
 install, or restart anything. If writing state fails, it attempts to release the
 hold and reports any surviving journal or unreleased hold.
+
+`agent-relay release recover-abort TRANSACTION_ID` aborts a prepared or draining
+transaction after checking its private journal and state references, the running
+revision, and its owned, quiescent drain. It restores and refreshes a missing
+barrier before checking the drain, and accepts a relay restart that has ended the
+hold. It then records the rollback, releases any remaining hold and clears the
+journal after the relay confirms admission has reopened. If release or the final
+refresh fails, the terminal journal is retained; use `python3 src/safe_update.py
+recover TRANSACTION_ID` to finish recovery. No activation or restart is performed.
