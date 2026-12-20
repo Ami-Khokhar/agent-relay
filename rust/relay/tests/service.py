@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Integration tests for the native relay service (build agent-relay first)."""
+from abort import Abort
 import json
 import sqlite3
 import hashlib

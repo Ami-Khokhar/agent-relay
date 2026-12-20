@@ -10,7 +10,7 @@ fn valid_id(id: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_.~-".contains(&b))
 }
-fn state(v: &Value, transaction: &str, revision: &str) -> Result<bool, String> {
+pub(crate) fn state(v: &Value, transaction: &str, revision: &str) -> Result<bool, String> {
     let q = v["quiesced"].as_bool().ok_or("invalid drain state")?;
     let mut idle = true;
     for key in ["active", "queued", "workflows"] {
