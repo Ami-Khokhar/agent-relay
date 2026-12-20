@@ -46,6 +46,15 @@ class Status(unittest.TestCase):
                 self.assertEqual(output['phase'], phase)
                 self.assertIn('recover-abort' if phase in ('prepared', 'draining') else 'recover', output['next'])
                 self.assertNotIn('secret-capability', result.stdout + result.stderr)
+            record['phase'] = 'restarted'
+            tx._write_journal(state, record)
+            stale = state / 'update' / tx.BARRIER_NAME
+            stale_data = json.loads(stale.read_text())
+            stale_data['phase'] = 'activating'
+            stale.write_text(json.dumps(stale_data))
+            result = run()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('release recover', json.loads(result.stdout)['transaction']['next'])
             record['phase'] = 'prepared'
             for transaction_id in ('~', '~root', '-option', 'a~b._-'):
                 with self.subTest(transaction_id=transaction_id):
@@ -55,7 +64,7 @@ class Status(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     instruction = json.loads(result.stdout)['transaction']['next']
                     self.assertTrue(instruction.endswith("'" + transaction_id + "'"))
-                    self.assertEqual(shlex.split(instruction), ['python3', 'src/safe_update.py',
+                    self.assertEqual(shlex.split(instruction), ['agent-relay', 'release',
                                                                'recover-abort', '--', transaction_id])
             record['transactionId'] = 'txn-test'
             tx._write_journal(state, record)

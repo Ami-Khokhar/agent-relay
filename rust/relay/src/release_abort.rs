@@ -55,7 +55,7 @@ pub(crate) fn abort(transaction: &str) -> Result<Value, String> {
         return Err("recorded transaction does not match; refusing abort".into());
     }
     if !["prepared", "draining"].contains(&record["phase"].as_str().unwrap_or("")) {
-        return Err("abort only accepts prepared or draining transactions; use Python recover for terminal or later phases".into());
+        return Err("abort only accepts prepared or draining transactions; use release recover for terminal or later phases".into());
     }
     if crate::release_status::record(&barrier_path, "agent-relay.update-barrier/v1")?.is_none() {
         let barrier = json!({"schema":"agent-relay.update-barrier/v1", "transactionId":transaction, "phase":record["phase"], "revision":record["revision"], "binding":record["binding"]});
@@ -136,13 +136,13 @@ pub(crate) fn abort(transaction: &str) -> Result<Value, String> {
     crate::release_consent::atomic_write(&journal_path, record.to_string().as_bytes())?;
     if held {
         crate::release_drain::release(transaction, &record["drain"])
-            .map_err(|_| "abort recorded but drain release failed; use Python recover to retry")?;
+            .map_err(|_| "abort recorded but drain release failed; use release recover to retry")?;
     }
     let reply = crate::client::request("POST", "/v1/admin/update/state", None)
-        .map_err(|_| "abort recorded but admission refresh failed; use Python recover to retry")?;
+        .map_err(|_| "abort recorded but admission refresh failed; use release recover to retry")?;
     if reply["admissionClosed"] != false {
         return Err(
-            "abort recorded but admission is still closed; use Python recover to retry".into(),
+            "abort recorded but admission is still closed; use release recover to retry".into(),
         );
     }
     remove(&journal_path)?;
