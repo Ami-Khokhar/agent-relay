@@ -12,30 +12,23 @@ mod mcp;
 mod preferences;
 mod preferences_cli;
 mod release_abort;
-#[cfg_attr(not(test), allow(dead_code))]
 mod release_activation;
 mod release_checkout;
 mod release_consent;
-#[allow(dead_code)]
 mod release_coordinator;
-#[allow(dead_code)]
 mod release_definition;
 mod release_discovery;
 mod release_drain;
 mod release_identity;
 mod release_inventory;
 mod release_manifest;
-#[allow(dead_code)]
 mod release_operations;
 mod release_prepare;
-#[allow(dead_code)]
 mod release_proof;
 mod release_receipt;
-#[allow(dead_code)]
 mod release_service;
 mod release_stage;
 mod release_status;
-#[allow(dead_code)]
 mod release_transition;
 mod service;
 mod sessions;
@@ -95,6 +88,12 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum Release {
+    Activate {
+        #[arg(long)]
+        transaction_id: String,
+        #[arg(long)]
+        installation: std::path::PathBuf,
+    },
     RecoverAbort {
         transaction_id: String,
     },
@@ -300,6 +299,41 @@ fn run_with(
     output: impl FnOnce(&Value, bool),
 ) -> Result<(), String> {
     let (value, pretty) = match c.command {
+        Command::Release {
+            action:
+                Release::Activate {
+                    transaction_id,
+                    installation,
+                },
+        } => {
+            owner()?;
+            if transaction_id.is_empty()
+                || transaction_id.len() > 128
+                || !transaction_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.~-".contains(&b))
+            {
+                return Err("invalid transaction ID".into());
+            }
+            let state = release_consent::state_dir()?;
+            let mut operations = release_operations::ReleaseOperations::new(
+                &state,
+                &installation,
+                std::time::Duration::from_secs(120),
+            )?;
+            match release_coordinator::activate(&mut operations, &transaction_id)? {
+                release_coordinator::Outcome::Activated => (
+                    json!({"transactionId":transaction_id,"phase":"activated"}),
+                    false,
+                ),
+                release_coordinator::Outcome::RolledBack => {
+                    return Err(
+                        "activation failed; the prior revision was restored and admission reopened"
+                            .into(),
+                    )
+                }
+            }
+        }
         Command::Release {
             action: Release::RecoverAbort { transaction_id },
         } => {
