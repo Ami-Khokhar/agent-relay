@@ -2,6 +2,7 @@
 """Integration tests for the native relay service (build agent-relay first)."""
 from abort import Abort
 from recover import Recover
+from update_state import UpdateState
 import json
 import sqlite3
 import hashlib
