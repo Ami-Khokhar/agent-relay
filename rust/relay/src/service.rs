@@ -156,6 +156,36 @@ fn route_api(
     let TeamContext {
         engine, team_auth, ..
     } = *context;
+    if path == "/v1/admin/update/state" {
+        if !is_owner {
+            return (403, json!({"error":"forbidden"}));
+        }
+        let barrier = match method {
+            "GET" => engine.update_gate.lock().clone(),
+            "POST" => engine.update_gate.refresh(),
+            _ => return (405, json!({"error":"method_not_allowed"})),
+        };
+        return (
+            200,
+            json!({"admissionClosed":barrier.is_some(),"barrier":barrier}),
+        );
+    }
+    let creates_work = method == "POST"
+        && is_owner
+        && ((path == "/v1/workflows"
+            || (path.starts_with("/v1/workflows/") && path.ends_with("/resume")))
+            || (path == "/v1/teams"
+                || (path.starts_with("/v1/teams/")
+                    && (path.ends_with("/dispatch") || path.ends_with("/resume")))));
+    let _admission = if creates_work {
+        let guard = engine.update_gate.lock();
+        if let Some(refusal) = crate::update_gate::Gate::refusal(&guard) {
+            return refusal;
+        }
+        Some(guard)
+    } else {
+        None
+    };
     if let Some(action) = path
         .strip_prefix("/v1/inbox/")
         .filter(|a| ["peek", "claim", "ack", "release"].contains(a))
@@ -402,6 +432,7 @@ pub fn run() -> Result<(), String> {
     let journal = crate::journal::Journal::open(&state)?;
     crate::team_recovery::recover(&state)?;
     let engine = crate::engine::Engine::new(agents, journal, &state)?;
+    engine.update_gate.refresh();
     let origins = Arc::new(
         env("AGENT_RELAY_ALLOWED_ORIGINS", "A2A_RELAY_ALLOWED_ORIGINS")
             .unwrap_or_default()
@@ -425,8 +456,14 @@ pub fn run() -> Result<(), String> {
             return Err("invalid allowed origin".into());
         }
     }
-    if let Err(e) = crate::team_recovery::auto_resume(&engine, &team_state, &team_registry) {
-        eprintln!("relay: automatic team recovery failed: {e}");
+    {
+        let guard = engine.update_gate.lock();
+        if guard.is_none() {
+            if let Err(e) = crate::team_recovery::auto_resume(&engine, &team_state, &team_registry)
+            {
+                eprintln!("relay: automatic team recovery failed: {e}");
+            }
+        }
     }
     let mut workers = Vec::new();
     for _ in 0..8 {

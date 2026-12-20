@@ -171,3 +171,10 @@ and `AGENT_RELAY_TOKEN` for the loopback relay.
 transaction, or rolls an interrupted activation back to its recorded prior
 revision. It verifies drain release and admission before clearing the journal.
 Prepared or draining transactions use `release recover-abort` instead.
+
+The native server reads the updater's persistent state from
+`$XDG_STATE_HOME/agent-relay` (or `~/.local/state/agent-relay`) at startup. A
+live or invalid update state closes admission to new tasks, workflows and team
+work; existing work can finish. Owner-only `GET /v1/admin/update/state` inspects
+the loaded barrier, and `POST` refreshes it from disk after recovery. This
+update state is separate from the native task journal directory.

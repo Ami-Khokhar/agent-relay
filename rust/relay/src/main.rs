@@ -51,6 +51,7 @@ mod team_resume;
 mod team_tools;
 mod team_worktree;
 mod teams;
+mod update_gate;
 mod workflow_run;
 mod workflow_spec;
 mod workflows;

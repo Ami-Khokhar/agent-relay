@@ -2,6 +2,7 @@
 """Integration tests for the native relay service (build agent-relay first)."""
 from abort import Abort
 from recover import Recover
+from update_state import UpdateState
 import json
 import sqlite3
 import hashlib
@@ -156,7 +157,7 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
              'args': [str(slow_team_worker)], 'allowedRoots': [str(source_repo)],
              'env': {'TEAM_TOKEN_FILE': str(self.team_token_file)}},
         ]}))
-        self.env = dict(os.environ, AGENT_RELAY_STATE_DIR=self.tmp.name,
+        self.env = dict(os.environ, XDG_STATE_HOME=self.tmp.name, AGENT_RELAY_STATE_DIR=self.tmp.name,
                         AGENT_RELAY_TOKEN=TOKEN, AGENT_RELAY_PORT=str(self.port),
                         AGENT_ARTIFACTS_DIR=str(Path(self.tmp.name) / 'artifacts'),
                         AGENT_RELAY_AGENTS_FILE=str(agents), A2A_AGENTS_FILE=str(agents),
@@ -1031,6 +1032,53 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
         subprocess.run(['git', '-C', str(tree), 'commit', '-qm', 'checkpoint'], check=True)
         self.stop()
         return store, run_id, assignment, path, dispatched['attempt']['id'], tree
+
+    def test_update_refresh_does_not_wait_for_inflight_task_wait(self):
+        import update_transaction as tx
+        result = []
+        thread = threading.Thread(target=lambda: result.append(self.request(
+            'POST', '/v1/tasks', {'agentId': 'slow', 'input': 'slow', 'waitMs': 4000})))
+        thread.start()
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if self.request('GET', '/v1/status')[1]['active']:
+                break
+            time.sleep(.02)
+        else:
+            self.fail('task never became active')
+        update_state = Path(self.tmp.name) / 'agent-relay'
+        update_state.mkdir(mode=0o700)
+        device = update_state / 'device-id'
+        device.write_text('a' * 32)
+        device.chmod(0o600)
+        tx._write_journal(update_state, dict(schema=tx.TRANSACTION_SCHEMA,
+                          transactionId='txn-test', phase='prepared', revision='b' * 40,
+                          binding=tx.install_fingerprint(update_state), evidence=[]))
+        status, state = self.request('POST', '/v1/admin/update/state')
+        self.assertEqual(status, 200)
+        self.assertTrue(state['admissionClosed'])
+        self.assertTrue(thread.is_alive(), 'refresh must not wait for the task response')
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(result[0][0], 200)
+        self.assertEqual(result[0][1]['status'], 'completed')
+
+    def test_auto_resume_waits_for_update_barrier(self):
+        import update_transaction as tx
+        store, run_id, assignment, path, prior, tree = self._auto_resume_fixture('Update barrier')
+        update_state = Path(self.tmp.name) / 'agent-relay'
+        update_state.mkdir(mode=0o700)
+        device = update_state / 'device-id'
+        device.write_text('a' * 32)
+        device.chmod(0o600)
+        tx._write_journal(update_state, dict(schema=tx.TRANSACTION_SCHEMA,
+                          transactionId='txn-test', phase='prepared', revision='b' * 40,
+                          binding=tx.install_fingerprint(update_state), evidence=[]))
+        self.start()
+        self.assertEqual(len(store.list_attempts(run_id)), 1)
+        self.assertEqual(store.list_attempts(run_id)[0]['status'], 'interrupted')
+        self.assertFalse(any(event['kind'] == 'resumed' for event in store.get_run(run_id)['events']))
+        self.assertEqual(self.request('POST', path + '/resume', {'assignmentId': assignment})[0], 503)
 
     def test_auto_resume_restarts_interrupted_native_attempt(self):
         store, run_id, assignment, path, prior, tree = self._auto_resume_fixture('Auto resume')
