@@ -183,3 +183,9 @@ The native server reports its build-time Git commit as `revision.commit` on
 `/healthz` and the owner `/v1/agents` endpoint. The value is `null` when the
 build could not verify clean native sources and lockfile against a Git commit.
 The server does not run Git to determine its revision at runtime.
+
+The native owner endpoint `/v1/admin/update/drain` acquires, inspects and
+releases an in-memory exact-revision drain. It rejects new external admissions
+while allowing accepted work to finish, and reports active task, queued task and
+live workflow counts. A release requires the owning capability; a persistent
+update barrier remains independent and can continue to block admission.
