@@ -28,6 +28,10 @@ enum Action {
     Inspect { job: String },
     Approve { job: String, digest: String },
     Deny { job: String },
+    Refresh { job: String },
+    ResolveUnknown { job: String },
+    KeyAdd { name: String, profiles: Vec<String> },
+    KeyRevoke { name: String },
 }
 
 fn plain_path(path: &Path) -> Result<PathBuf, String> {
@@ -142,7 +146,7 @@ pub(crate) fn fingerprint(value: &Value) -> Result<String, String> {
     }
     Ok(format!("{:x}", Sha256::digest(ascii.as_bytes())))
 }
-fn check_sidecars(root: &Path) -> Result<(), String> {
+pub(crate) fn check_sidecars(root: &Path) -> Result<(), String> {
     for suffix in ["-wal", "-shm", "-journal"] {
         match fs::symlink_metadata(root.join(format!("lab.sqlite3{suffix}"))) {
             Ok(_) => return Err("doorway database has active or unsafe sidecar state".into()),
@@ -238,7 +242,12 @@ fn query(db: &Connection, profiles: &Value, action: &Action, now: i64) -> Result
                 .map(Value::Array)
                 .map_err(|_| "invalid pending jobs".into())
         }
-        Action::Approve { .. } | Action::Deny { .. } => return Err("invalid read action".into()),
+        Action::Approve { .. }
+        | Action::Deny { .. }
+        | Action::Refresh { .. }
+        | Action::ResolveUnknown { .. }
+        | Action::KeyAdd { .. }
+        | Action::KeyRevoke { .. } => return Err("invalid read action".into()),
         Action::Inspect { job } => {
             let row = db
                 .query_row(
@@ -328,6 +337,22 @@ pub(crate) fn run(args: Doorway) -> Result<Option<Value>, String> {
         Action::Pending | Action::Inspect { .. } => read(&root, &args.action, now).map(Some),
         Action::Approve { job, digest } => {
             crate::doorway_dispatch::approve(&root, job, digest, args.relay_port, args.inbox_port)?;
+            Ok(None)
+        }
+        Action::Refresh { job } => {
+            crate::doorway_lifecycle::refresh(&root, job, args.relay_port)?;
+            Ok(None)
+        }
+        Action::ResolveUnknown { job } => {
+            crate::doorway_lifecycle::resolve(&root, job)?;
+            Ok(None)
+        }
+        Action::KeyAdd { name, profiles } => {
+            println!("{}", crate::doorway_lifecycle::add(&root, name, profiles)?);
+            Ok(None)
+        }
+        Action::KeyRevoke { name } => {
+            crate::doorway_lifecycle::revoke(&root, name)?;
             Ok(None)
         }
         Action::Deny { job } => {
