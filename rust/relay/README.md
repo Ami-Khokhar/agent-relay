@@ -138,3 +138,16 @@ running revision before acquiring. It waits up to 15 seconds to acquire and
 install or restart anything. If an acquire or release response is lost, a hold
 may remain; an unrecoverable hold without a prepared transaction ends when the
 relay restarts. Existing holds are left for their owners to recover.
+
+### Prepare an update transaction
+
+`agent-relay release prepare --tag TAG --stage PATH --installation PATH` resolves
+and verifies the release again, checks the staged receipt, consumed consent and
+clean installation, and acquires the running relay's exact-revision drain. It
+writes the Python updater's private transaction journal and admission barrier;
+the JSON result names the prepared transaction without exposing its capability.
+Set `AGENT_RELAY_URL` and `AGENT_RELAY_TOKEN` for the loopback relay. The drain
+remains held: use `agent-relay release status` and the Python updater's indicated
+`recover-abort` command to inspect or abort it. This command does not activate,
+install, or restart anything. If writing state fails, it attempts to release the
+hold and reports any surviving journal or unreleased hold.

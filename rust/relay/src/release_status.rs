@@ -10,7 +10,7 @@ use std::{
 
 const LIMIT: u64 = 256 * 1024;
 
-fn read(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
+pub(crate) fn read(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
