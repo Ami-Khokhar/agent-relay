@@ -1046,6 +1046,101 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
         if expected:
             self.assertEqual(commit, expected)
 
+    def test_native_drain_counts_ownership_replay_and_python_client(self):
+        import update_drain
+        import update_transaction as tx
+        from urllib.parse import urlencode
+        revision = self.request('GET', '/healthz', token=None)[1]['revision']['commit']
+        self.assertRegex(revision, r'^[0-9a-f]{40}$')
+        task_request = {'agentId': 'slow', 'input': 'first', 'requestId': 'drain-replay'}
+        status, first = self.request('POST', '/v1/tasks', task_request)
+        self.assertEqual(status, 202)
+        self.wait(first, ('running',))
+        second = self.submit('slow', 'second')
+        self.assertEqual(self.request('GET', '/v1/tasks/' + second['id'])[1]['status'], 'queued')
+        body = {'transactionId': 'txn', 'revision': revision, 'requestId': 'create'}
+        self.assertEqual(self.request('POST', '/v1/admin/update/drain', body, token='wrong')[0], 403)
+        status, hold = self.request('POST', '/v1/admin/update/drain', body)
+        self.assertEqual(status, 200)
+        self.assertEqual((hold['active'], hold['queued']), (1, 1))
+        self.assertFalse(hold['quiesced'])
+        self.assertNotIn('createdHere', hold)
+        replay = self.request('POST', '/v1/admin/update/drain', body)[1]
+        self.assertTrue(replay['reacquired'])
+        self.assertTrue(replay['recovered'])
+        self.assertEqual(replay['capability'], hold['capability'])
+        other = self.request('POST', '/v1/admin/update/drain', {**body, 'requestId': 'other'})[1]
+        self.assertTrue(other['reacquired'])
+        self.assertFalse(other['recovered'])
+        self.assertNotIn('capability', other)
+        self.assertEqual(self.request('POST', '/v1/admin/update/drain', {**body, 'transactionId': 'foreign'})[1]['error'], 'drain_held')
+        status, repeated = self.request('POST', '/v1/tasks', task_request)
+        self.assertEqual(status, 200)
+        self.assertEqual(repeated['id'], first['id'])
+        for path, data in [('/v1/tasks', {'agentId': 'echo', 'input': 'new'}),
+                           ('/v1/workflows', {'steps': []}), ('/v1/teams/run/dispatch', {})]:
+            status, blocked = self.request('POST', path, data)
+            self.assertEqual((status, blocked['error']), (503, 'drain_active'))
+        wrong = {'transactionId': 'txn', 'revision': revision, 'capability': '0' * 64}
+        self.assertEqual(self.request('DELETE', '/v1/admin/update/drain', wrong)[0], 403)
+        params = {'transactionId': 'txn', 'revision': revision, 'capability': hold['capability']}
+        self.assertEqual(self.request('GET', '/v1/admin/update/drain?' + urlencode(params))[1]['held'], True)
+        self.assertEqual(self.wait(first)['status'], 'completed')
+        self.assertEqual(self.wait(second)['status'], 'completed')
+        self.assertTrue(self.request('GET', '/v1/admin/update/drain?' + urlencode(params))[1]['quiesced'])
+        # Releasing a drain must not clear a separately persisted update barrier.
+        state = Path(self.tmp.name) / 'agent-relay'
+        state.mkdir(mode=0o700)
+        device = state / 'device-id'
+        device.write_text('a' * 32)
+        device.chmod(0o600)
+        tx._write_journal(state, dict(schema=tx.TRANSACTION_SCHEMA, transactionId='update',
+                          phase='prepared', revision=revision,
+                          binding=tx.install_fingerprint(state), evidence=[]))
+        self.assertTrue(self.request('POST', '/v1/admin/update/state')[1]['admissionClosed'])
+        self.assertEqual(self.request('DELETE', '/v1/admin/update/drain', params)[0], 200)
+        self.assertEqual(self.request('GET', '/v1/admin/update/drain?' + urlencode(params))[1]['error'], 'drain_not_held')
+        self.assertEqual(self.request('POST', '/v1/tasks', {'agentId': 'echo', 'input': 'new'})[1]['error'], 'update_barrier_active')
+        (state / 'update' / tx.JOURNAL_NAME).unlink()
+        (state / 'update' / tx.BARRIER_NAME).unlink()
+        self.assertFalse(self.request('POST', '/v1/admin/update/state')[1]['admissionClosed'])
+        base = 'http://127.0.0.1:%d' % self.port
+        acquired = update_drain.acquire_drain(base, 'python-client', token=TOKEN)
+        self.assertTrue(acquired['createdHere'])
+        self.assertTrue(update_drain.drain_status(base, 'python-client', token=TOKEN,
+                        revision=revision, capability=acquired['capability'])['quiesced'])
+        update_drain.release_drain(base, 'python-client', token=TOKEN,
+                                   revision=revision, capability=acquired['capability'])
+        self.assertEqual(self.request('POST', '/v1/tasks', {'agentId': 'echo', 'input': 'open'})[0], 202)
+
+    def test_native_drain_counts_live_workflows(self):
+        revision = self.request('GET', '/healthz', token=None)[1]['revision']['commit']
+        self.assertIsNotNone(revision)
+        status, workflow = self.request('POST', '/v1/workflows', {'steps': [
+            {'id': 'slow-step', 'agentId': 'slow', 'input': 'work'}]})
+        self.assertEqual(status, 202)
+        body = {'transactionId': 'workflow-drain', 'revision': revision, 'requestId': 'one'}
+        status, hold = self.request('POST', '/v1/admin/update/drain', body)
+        self.assertEqual(status, 200)
+        self.assertEqual(hold['workflows'], 1)
+        self.assertFalse(hold['quiesced'])
+        self.assertEqual(self.wait_workflow(workflow['id'])['status'], 'completed')
+        params = {'transactionId': body['transactionId'], 'revision': revision,
+                  'capability': hold['capability']}
+        from urllib.parse import urlencode
+        self.assertTrue(self.request('GET', '/v1/admin/update/drain?' + urlencode(params))[1]['quiesced'])
+        self.assertEqual(self.request('DELETE', '/v1/admin/update/drain', params)[0], 200)
+
+    def test_native_drain_refuses_unknown_or_foreign_revision(self):
+        revision = self.request('GET', '/healthz', token=None)[1]['revision']['commit']
+        if os.environ.get('RELAY_EXPECT_UNKNOWN_REVISION'):
+            self.assertIsNone(revision)
+        wrong = '0' * 40 if revision != '0' * 40 else '1' * 40
+        status, body = self.request('POST', '/v1/admin/update/drain',
+                                    {'transactionId': 'test', 'revision': wrong})
+        self.assertEqual((status, body['error']), (409, 'revision_mismatch'))
+        self.assertEqual(self.request('POST', '/v1/tasks', {'agentId': 'echo', 'input': 'open'})[0], 202)
+
     def test_update_refresh_does_not_wait_for_inflight_task_wait(self):
         import update_transaction as tx
         result = []
