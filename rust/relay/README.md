@@ -97,3 +97,10 @@ cargo run --locked -- release discover --installed 1.0.0 < releases.json
 ```
 
 `agent-relay release check --installed VERSION [--include-prereleases]` fetches metadata from the fixed GitHub API endpoint over TLS without credentials. It refuses redirects, limits requests to five seconds and responses to 512 KiB, and prints a JSON offer or `null`. It does not install updates or touch the notice cache. The offline discover command does not fetch releases, install updates, or change the release cache. It observes the same worker-context restrictions as other owner commands.
+
+`agent-relay doorway --state PATH pending` lists unexpired pending jobs in the
+private Python lab doorway; `doorway --state PATH inspect JOB` checks the current
+connector scope, expiry and profile fingerprint and shows the effective request
+and approval digest. These owner-only commands read the existing private state
+without creating files, approving jobs or contacting Relay. They require rollback-journal mode and refuse SQLite journal or WAL sidecars;
+retry after the writer has finished and the database is in rollback-journal mode. The default state is `~/.agent-relay/doorway`.
