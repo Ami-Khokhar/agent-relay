@@ -17,6 +17,8 @@ pub(crate) struct Doorway {
     state: Option<PathBuf>,
     #[arg(long, default_value_t = 43124)]
     relay_port: u16,
+    #[arg(long)]
+    inbox_port: Option<u16>,
     #[command(subcommand)]
     action: Action,
 }
@@ -57,7 +59,7 @@ fn plain_path(path: &Path) -> Result<PathBuf, String> {
     }
     Ok(current)
 }
-fn private_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn private_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -125,7 +127,7 @@ pub(crate) fn profiles(root: &Path) -> Result<Value, String> {
     Ok(value)
 }
 // Python json.dumps(..., ensure_ascii=True, sort_keys=True, separators=(",", ":"))
-fn fingerprint(value: &Value) -> Result<String, String> {
+pub(crate) fn fingerprint(value: &Value) -> Result<String, String> {
     let encoded = serde_json::to_string(value).map_err(|_| "cannot encode approval")?;
     let mut ascii = String::new();
     for c in encoded.chars() {
@@ -325,7 +327,7 @@ pub(crate) fn run(args: Doorway) -> Result<Option<Value>, String> {
     match &args.action {
         Action::Pending | Action::Inspect { .. } => read(&root, &args.action, now).map(Some),
         Action::Approve { job, digest } => {
-            crate::doorway_dispatch::approve(&root, job, digest, args.relay_port)?;
+            crate::doorway_dispatch::approve(&root, job, digest, args.relay_port, args.inbox_port)?;
             Ok(None)
         }
         Action::Deny { job } => {
