@@ -18,6 +18,8 @@ mod release_checkout;
 mod release_consent;
 #[allow(dead_code)]
 mod release_coordinator;
+#[allow(dead_code)]
+mod release_definition;
 mod release_discovery;
 mod release_drain;
 mod release_identity;
