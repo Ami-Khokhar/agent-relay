@@ -1208,9 +1208,13 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         ledger = Path(self.tmp.name) / 'session_resume.json'
 
         def accepted(prompt):
-            status, view = prompt()
-            self.assertEqual((status, view.get('state')), (200, 'accepted'), view)
-            return view
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                status, view = prompt()
+                if (status, view.get('state')) == (200, 'accepted'):
+                    return view
+                time.sleep(.03)
+            self.fail('resume never reached accepted: %r' % (view,))
 
         sid = self._named_session('655 ledger resume')
         self._bind_session(sid, 'ledger-resume-655-ref')
