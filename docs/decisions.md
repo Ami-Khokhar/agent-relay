@@ -637,3 +637,14 @@ receipt, manifest and inventory before the source swap; the primitives do not
 advance the journal or restart a service. The revision and owned admission
 barrier must be proven after a restart before activation can be finalized. No
 native activation command is exposed until that orchestration is implemented.
+
+## Native service boundaries keep environment values private
+
+Native activation infrastructure inspects one supported per-user systemd unit
+or launchd job and returns only its kind, label, path and definition digest.
+The restart boundary rechecks that digest, refuses root, and runs only the
+fixed per-user manager commands; callers must first establish quiescence. Unit
+and property-list environment values are validated but never added to the
+receipt or transaction journal. Unsupported definitions fail closed. The
+macOS property-list conversion uses the system `plutil` executable, and the
+service boundary remains internal until an owner workflow connects it.
