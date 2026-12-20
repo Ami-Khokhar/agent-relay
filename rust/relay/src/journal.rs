@@ -432,7 +432,7 @@ impl Journal {
         let db = self.db.lock().map_err(|e| e.to_string())?;
         let mut stmt = db
             .prepare(
-                "SELECT id, taskId, delegator, status, finishedAt, seq FROM task_outcomes WHERE delegator=?1 AND acknowledgedAt IS NULL AND (?2 IS NULL OR seq>?2) AND ((status='completed' AND COALESCE(notify,'all') IN ('all','automatic','completion')) OR (status IN ('failed','timed_out','interrupted') AND COALESCE(notify,'all') IN ('all','automatic','failure','attention')) OR (status='cancelled' AND COALESCE(notify,'all') IN ('all','automatic','attention'))) ORDER BY seq LIMIT ?3",
+                "SELECT id, taskId, delegator, status, finishedAt, seq FROM task_outcomes WHERE delegator=?1 AND acknowledgedAt IS NULL AND stale=0 AND (?2 IS NULL OR seq>?2) AND ((status='completed' AND COALESCE(notify,'all') IN ('all','automatic','completion')) OR (status IN ('failed','timed_out','interrupted') AND COALESCE(notify,'all') IN ('all','automatic','failure','attention')) OR (status='cancelled' AND COALESCE(notify,'all') IN ('all','automatic','attention'))) ORDER BY seq LIMIT ?3",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -471,7 +471,7 @@ impl Journal {
         let db = self.db.lock().map_err(|e| e.to_string())?;
         let mut stmt = db
             .prepare(
-                "SELECT id, taskId, delegator, status, finishedAt, seq FROM task_outcomes WHERE delegator=?1 AND acknowledgedAt IS NULL AND (?2 IS NULL OR seq>?2) AND ((status='completed' AND COALESCE(notify,'all') IN ('all','automatic','completion')) OR (status IN ('failed','timed_out','interrupted') AND COALESCE(notify,'all') IN ('all','automatic','failure','attention')) OR (status='cancelled' AND COALESCE(notify,'all') IN ('all','automatic','attention'))) ORDER BY seq LIMIT ?3",
+                "SELECT id, taskId, delegator, status, finishedAt, seq FROM task_outcomes WHERE delegator=?1 AND acknowledgedAt IS NULL AND stale=0 AND (?2 IS NULL OR seq>?2) AND ((status='completed' AND COALESCE(notify,'all') IN ('all','automatic','completion')) OR (status IN ('failed','timed_out','interrupted') AND COALESCE(notify,'all') IN ('all','automatic','failure','attention')) OR (status='cancelled' AND COALESCE(notify,'all') IN ('all','automatic','attention'))) ORDER BY seq LIMIT ?3",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -987,6 +987,97 @@ mod tests {
         let rows = j.stream_outcomes("lead-1", 10, Some(seq_a - 1)).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].2["eventId"], "task-outcome:b");
+        drop(j);
+        fs::remove_dir_all(p).unwrap();
+    }
+    #[test]
+    fn stale_rows_are_omitted_from_replay_but_kept_in_outcomes() {
+        let p = dir();
+        let j = Journal::open(&p).unwrap();
+        for (id, status) in [
+            ("fresh", "completed"),
+            ("stale-one", "completed"),
+            ("failed-fresh", "failed"),
+        ] {
+            j.record(
+                &json!({"id":id,"status":status,"finishedAt":"2024-01-01T00:00:01Z"}),
+                "lead-1",
+            )
+            .unwrap();
+        }
+        j.mark_stale(&["stale-one".to_owned()]).unwrap();
+        let rows = j.outcomes("lead-1").unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|r| r["taskId"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["fresh", "stale-one", "failed-fresh"]
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|r| r["stale"].as_bool().unwrap())
+                .collect::<Vec<_>>(),
+            vec![false, true, false]
+        );
+        let expected = vec!["fresh", "failed-fresh"];
+        let (pending, _) = j.pending_outcomes("lead-1", 10, None).unwrap();
+        assert_eq!(
+            pending
+                .iter()
+                .map(|r| r["taskId"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        for row in &pending {
+            let mut keys: Vec<&str> = row
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                vec!["delegator", "eventId", "finishedAt", "status", "taskId"]
+            );
+        }
+        let streamed = j.stream_outcomes("lead-1", 10, None).unwrap();
+        assert_eq!(
+            streamed
+                .iter()
+                .map(|r| r.2["taskId"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(streamed
+            .iter()
+            .all(|r| !r.2.as_object().unwrap().contains_key("stale")));
+        // Cursor pages skip the stale middle row without hiding the non-stale failure after it.
+        let (page, cursor) = j.pending_outcomes("lead-1", 1, None).unwrap();
+        assert_eq!(page[0]["taskId"], "fresh");
+        let after = j.decode_outcome_cursor("lead-1", &cursor.unwrap()).unwrap();
+        let (page, next) = j.pending_outcomes("lead-1", 1, Some(after)).unwrap();
+        assert_eq!(page[0]["taskId"], "failed-fresh");
+        assert!(next.is_none());
+        let streamed_after = j.stream_outcomes("lead-1", 10, Some(after)).unwrap();
+        assert_eq!(streamed_after.len(), 1);
+        assert_eq!(streamed_after[0].2["taskId"], "failed-fresh");
+        // Ack semantics unchanged: stale rows stay ackable, acked rows leave replay, durable outcomes remain.
+        assert!(j
+            .acknowledge_outcome("lead-1", "task-outcome:stale-one")
+            .unwrap());
+        assert!(j
+            .acknowledge_outcome("lead-1", "task-outcome:fresh")
+            .unwrap());
+        let (pending, _) = j.pending_outcomes("lead-1", 10, None).unwrap();
+        assert_eq!(
+            pending
+                .iter()
+                .map(|r| r["taskId"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["failed-fresh"]
+        );
+        assert_eq!(j.outcomes("lead-1").unwrap().len(), 3);
         drop(j);
         fs::remove_dir_all(p).unwrap();
     }
