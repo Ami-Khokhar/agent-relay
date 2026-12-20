@@ -3,6 +3,7 @@ mod artifact_delivery;
 mod client;
 mod conversations;
 mod delivery;
+mod doorway_read;
 mod engine;
 mod history_git;
 mod http_adapter;
@@ -48,6 +49,7 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    Doorway(doorway_read::Doorway),
     Serve,
     Inbox(Inbox),
     History(History),
@@ -377,6 +379,10 @@ fn run_with(
                     )
                 }
             }
+        }
+        Command::Doorway(args) => {
+            owner()?;
+            (doorway_read::run(args)?, true)
         }
         Command::Status { json } => {
             owner()?;
