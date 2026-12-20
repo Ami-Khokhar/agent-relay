@@ -27,6 +27,8 @@ mod release_proof;
 mod release_receipt;
 mod release_stage;
 mod release_status;
+#[allow(dead_code)]
+mod release_transition;
 mod service;
 mod sessions;
 mod skills;
