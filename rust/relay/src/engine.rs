@@ -42,6 +42,7 @@ struct State {
     active: usize,
 }
 pub struct Engine {
+    pub(crate) update_gate: crate::update_gate::Gate,
     agents: Vec<Value>,
     journal: crate::journal::Journal,
     state: Mutex<State>,
@@ -275,6 +276,7 @@ impl Engine {
             .filter(|n| *n > 0)
             .unwrap_or(4);
         Ok(Arc::new(Self {
+            update_gate: crate::update_gate::Gate::new(),
             agents,
             journal,
             state: Mutex::new(State {
@@ -678,6 +680,11 @@ impl Engine {
                     return (400, json!({"error":"invalid_wait"}));
                 }
             }
+            let admission = if matches!(context, RouteContext::Public) {
+                Some(self.update_gate.lock())
+            } else {
+                None
+            };
             let mut s = self.state.lock().unwrap();
             let parent_scope = worker_id.as_ref().and_then(|id| s.tasks.get(id));
             let team_workspace = match context {
@@ -759,6 +766,11 @@ impl Engine {
                         return (409, json!({"error":"request_id_conflict"}));
                     }
                     return (200, visible(&t.data, false));
+                }
+            }
+            if let Some(ref guard) = admission {
+                if let Some(refusal) = crate::update_gate::Gate::refusal(guard) {
+                    return refusal;
                 }
             }
             let mut policy = match crate::preferences::resolved(
@@ -866,6 +878,7 @@ impl Engine {
                 },
             );
             s.queue.push_back(id.clone());
+            drop(admission);
             self.drain(&mut s);
             if let Some(ms) = body["waitMs"].as_u64() {
                 let deadline = Instant::now() + Duration::from_millis(ms);
