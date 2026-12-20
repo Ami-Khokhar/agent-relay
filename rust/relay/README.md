@@ -84,6 +84,13 @@ Workflow specs are limited to 64 steps and foreach lists to 32 items; retries ar
 
 Prototype and implementation dispatch requires `sourceRepo` and a full `baseCommit`, unless provenance is already recorded for that assignment revision. The source must be a repository root within the agent’s `allowedRoots` or its configured `cwd`; the native relay creates a worktree at that commit and runs the worker there. HTTP agents cannot use this local worktree for editing dispatch. With the run limit `auto_resume: true`, the native relay attempts to resume interrupted native-owned edits once at startup; permanent refusals receive one `resume_blocked` event, while transient failures can be retried on a later restart. Native team dispatch does not automatically wake work. Attempts are stored in SQLite. On restart, the native relay reconciles its own in-flight attempts without replaying tasks; it marks an attempt interrupted if its result cannot be confirmed. Existing Python-owned attempts are untouched. Automatic recovery never resumes Python-owned attempts.
 
+`agent-relay doorway --state PATH pending` lists unexpired pending jobs in the
+private Python lab doorway; `doorway --state PATH inspect JOB` checks the current
+connector scope, expiry and profile fingerprint and shows the effective request
+and approval digest. These owner-only commands read the existing private state
+without creating files, approving jobs or contacting Relay. They require rollback-journal mode and refuse SQLite journal or WAL sidecars;
+retry after the writer has finished and the database is in rollback-journal mode. The default state is `~/.agent-relay/doorway`.
+
 ## Scope and limitations
 
 This is an opt-in CLI with a subset of relay operations, not a drop-in replacement for every Python client feature. Live requests require the relay to be running and credentials to be configured. Local inspection depends on the compatible local SQLite execution ledger and its schema. Offline inspection currently supports tasks and usage; it does not provide a local snapshot of inbox, sessions, or conversation history. The parity script covers selected behavior rather than exhaustive API equivalence.
@@ -97,10 +104,3 @@ cargo run --locked -- release discover --installed 1.0.0 < releases.json
 ```
 
 `agent-relay release check --installed VERSION [--include-prereleases]` fetches metadata from the fixed GitHub API endpoint over TLS without credentials. It refuses redirects, limits requests to five seconds and responses to 512 KiB, and prints a JSON offer or `null`. It does not install updates or touch the notice cache. The offline discover command does not fetch releases, install updates, or change the release cache. It observes the same worker-context restrictions as other owner commands.
-
-`agent-relay doorway --state PATH pending` lists unexpired pending jobs in the
-private Python lab doorway; `doorway --state PATH inspect JOB` checks the current
-connector scope, expiry and profile fingerprint and shows the effective request
-and approval digest. These owner-only commands read the existing private state
-without creating files, approving jobs or contacting Relay. They require rollback-journal mode and refuse SQLite journal or WAL sidecars;
-retry after the writer has finished and the database is in rollback-journal mode. The default state is `~/.agent-relay/doorway`.
