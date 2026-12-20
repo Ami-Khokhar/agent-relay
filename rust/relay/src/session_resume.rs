@@ -73,7 +73,7 @@ fn set_state(state: &Path, e: &Value, expected: Option<&str>, new_state: &str, r
     Some(v)
 }
 #[rustfmt::skip]
-pub fn recover(state: &Path) {
+pub fn recover(state: &Path) -> Result<(), String> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut map = load(state);
     let mut changed = false;
@@ -85,6 +85,7 @@ pub fn recover(state: &Path) {
     if changed {
         let _ = save(state, &map);
     }
+    Ok(())
 }
 enum Claim {
     Claimed,
