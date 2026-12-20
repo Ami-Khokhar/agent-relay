@@ -91,6 +91,13 @@ and approval digest. These owner-only commands read the existing private state
 without creating files, approving jobs or contacting Relay. They require rollback-journal mode and refuse SQLite journal or WAL sidecars;
 retry after the writer has finished and the database is in rollback-journal mode. The default state is `~/.agent-relay/doorway`.
 
+The owner can run `doorway --state PATH --relay-port PORT approve JOB DIGEST`
+to approve a local job, or `doorway --state PATH deny JOB` to deny it. Approval
+rechecks the job and digest under the owner lock, durably claims it, and sends
+one request to the loopback Relay using `AGENT_RELAY_TOKEN`. An uncertain
+response leaves the job claimed; do not replay it. Imported or unresolved jobs
+are refused by these commands.
+
 ## Scope and limitations
 
 This is an opt-in CLI with a subset of relay operations, not a drop-in replacement for every Python client feature. Live requests require the relay to be running and credentials to be configured. Local inspection depends on the compatible local SQLite execution ledger and its schema. Offline inspection currently supports tasks and usage; it does not provide a local snapshot of inbox, sessions, or conversation history. The parity script covers selected behavior rather than exhaustive API equivalence.
