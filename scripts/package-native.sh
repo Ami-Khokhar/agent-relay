@@ -66,7 +66,8 @@ binary="$target_dir/$host/$profile/agent-relay"
 "$binary" --help >/dev/null
 scratch=$(mktemp -d "$output_dir/.native-package.XXXXXXXX")
 trap 'rm -rf "$scratch"' EXIT
-mkdir "$scratch/$name"
+mkdir -m 700 "$scratch/$name"
+chmod 700 "$scratch/$name"
 cp "$binary" "$scratch/$name/agent-relay"
 chmod 755 "$scratch/$name/agent-relay"
 cp "$repo/LICENSE" "$scratch/$name/LICENSE"
