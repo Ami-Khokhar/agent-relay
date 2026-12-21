@@ -23,6 +23,16 @@ notes, and checksums for its contents. Use `--debug` for a development build.
 The binary does not require Python at runtime; it requires a compatible host OS,
 architecture, and system libraries. Building does not install or start a service.
 
+After extracting the archive, a non-root owner can opt in to a separate user
+service with `./install-native-service.sh install --token-file /absolute/token
+--agents-file /absolute/agents.json`. Provide an owner-only token file and a
+native agent registry before running it. The package must remain at the same
+path. The service uses loopback port 43125 by default (`--port` overrides it),
+a separate native state directory, and a separate service identity. The manager
+accepting the request does not prove the daemon started or authenticated; check
+its user service status. Run `./install-native-service.sh uninstall` to remove
+the service definition while retaining credentials and state.
+
 ## Configuration
 
 Set `AGENT_RELAY_URL` to an HTTP origin using a numeric loopback IP address (`127.0.0.1` or an address in `127.0.0.0/8`, or `::1`) and provide `AGENT_RELAY_TOKEN`, or configure `AGENT_RELAY_TOKEN_FILE`. The default URL is `http://127.0.0.1:43124`. The token file defaults to `~/.config/agent-relay/token`; it must be a regular file owned by the current user with no group or world permissions. The legacy `A2A_RELAY_*` names are also accepted. The client rejects hostnames such as `localhost` and non-loopback URLs, and does not follow redirects.

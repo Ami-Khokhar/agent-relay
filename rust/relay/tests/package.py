@@ -20,6 +20,7 @@ class NativePackage(unittest.TestCase):
             (crate / 'src').mkdir(parents=True)
             (root / 'scripts').mkdir()
             shutil.copy2(BUILDER, root / 'scripts/package-native.sh')
+            shutil.copy2(ROOT / 'scripts/install-native-service.sh', root / 'scripts/install-native-service.sh')
             (root / 'LICENSE').write_text('fixture license\n')
             (crate / 'Cargo.toml').write_text(
                 '[package]\nname="agent-relay"\nversion="0.1.0"\nedition="2021"\n')
@@ -70,10 +71,10 @@ class NativePackage(unittest.TestCase):
                 members = tar.getmembers()
                 top = archive.name.removesuffix('.tar.gz')
                 self.assertEqual({m.name for m in members},
-                                 {top, *(top + '/' + name for name in ('agent-relay', 'LICENSE', 'README.txt', 'SHA256SUMS'))})
+                                 {top, *(top + '/' + name for name in ('agent-relay', 'LICENSE', 'README.txt', 'SHA256SUMS', 'install-native-service.sh'))})
                 self.assertTrue(all(m.isdir() or m.isfile() for m in members))
                 checksums = tar.extractfile(top + '/SHA256SUMS').read().decode().splitlines()
-                self.assertEqual({line.split()[1] for line in checksums}, {'agent-relay', 'LICENSE', 'README.txt'})
+                self.assertEqual({line.split()[1] for line in checksums}, {'agent-relay', 'LICENSE', 'README.txt', 'install-native-service.sh'})
                 for line in checksums:
                     expected, name = line.split()
                     self.assertEqual(expected, hashlib.sha256(tar.extractfile(top + '/' + name).read()).hexdigest())
