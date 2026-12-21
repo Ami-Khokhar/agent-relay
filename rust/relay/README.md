@@ -33,6 +33,22 @@ accepting the request does not prove the daemon started or authenticated; check
 its user service status. Run `./install-native-service.sh uninstall` to remove
 the service definition while retaining credentials and state.
 
+For a manual switch, retain the old extracted package, token file, registry,
+port, and native state; back up the state before changing binaries. Stop and
+uninstall the native service with the old package's installer, then run the new
+package's installer with the same token, registry, and port. Check the user
+service status and authenticate before relying on it. If the new install fails,
+remove its service definition with its installer if it remains, then reinstall
+from the old package and verify the service and retained history. A rollback
+of the executable does not reverse any state changes or guarantee compatibility
+between versions; restore a suitable backup if needed. The included lifecycle
+test defaults to the same binary at both paths. To exercise two specific builds,
+run `RELAY_PREVIOUS_NATIVE_BINARY=/absolute/old/agent-relay
+RELAY_NATIVE_BINARY=/absolute/new/agent-relay python3
+rust/relay/tests/service_switch.py`; the previous binary must be distinct.
+This disposable test checks history across that particular switch and rollback;
+it does not establish general cross-version compatibility.
+
 ## Configuration
 
 Set `AGENT_RELAY_URL` to an HTTP origin using a numeric loopback IP address (`127.0.0.1` or an address in `127.0.0.0/8`, or `::1`) and provide `AGENT_RELAY_TOKEN`, or configure `AGENT_RELAY_TOKEN_FILE`. The default URL is `http://127.0.0.1:43124`. The token file defaults to `~/.config/agent-relay/token`; it must be a regular file owned by the current user with no group or world permissions. The legacy `A2A_RELAY_*` names are also accepted. The client rejects hostnames such as `localhost` and non-loopback URLs, and does not follow redirects.
