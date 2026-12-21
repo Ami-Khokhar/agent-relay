@@ -14,6 +14,15 @@ python3 tests/parity.py
 
 The parity test expects the relay test helpers in the repository (`test/relay_helpers.py`), Python, and a working Cargo build at `target/debug/agent-relay`. It exercises selected live API calls, offline inspection, worker-context refusal, MCP tool listing, task delegation, and bound-worker MCP.
 
+## Portable native archive
+
+From the repository root, run `scripts/package-native.sh --output-dir DIR` to
+build a host release with the locked Cargo dependencies and write a tarball plus
+its SHA-256 checksum. The archive contains the native binary, license, usage
+notes, and checksums for its contents. Use `--debug` for a development build.
+The binary does not require Python at runtime; it requires a compatible host OS,
+architecture, and system libraries. Building does not install or start a service.
+
 ## Configuration
 
 Set `AGENT_RELAY_URL` to an HTTP origin using a numeric loopback IP address (`127.0.0.1` or an address in `127.0.0.0/8`, or `::1`) and provide `AGENT_RELAY_TOKEN`, or configure `AGENT_RELAY_TOKEN_FILE`. The default URL is `http://127.0.0.1:43124`. The token file defaults to `~/.config/agent-relay/token`; it must be a regular file owned by the current user with no group or world permissions. The legacy `A2A_RELAY_*` names are also accepted. The client rejects hostnames such as `localhost` and non-loopback URLs, and does not follow redirects.
