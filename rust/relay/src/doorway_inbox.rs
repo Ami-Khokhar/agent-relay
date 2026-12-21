@@ -87,16 +87,7 @@ pub(crate) fn authorize(root: &Path, port: u16, job: &Value, request_id: &str) -
 }
 
 pub(crate) fn call(root: &Path, port: u16, body: &Value) -> Result<Vec<u8>, ()> {
-    let key = crate::doorway_read::private_file(&root.join("runner.key"), 128).map_err(|_| ())?;
-    let key = std::str::from_utf8(&key).map_err(|_| ())?.trim();
-    let suffix = key.strip_prefix("runner_").ok_or(())?;
-    if suffix.len() != 43
-        || !suffix
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
-    {
-        return Err(());
-    }
+    let key = runner_key(root)?;
     let agent = ureq::AgentBuilder::new()
         .try_proxy_from_env(false)
         .redirects(0)
@@ -134,6 +125,20 @@ pub(crate) fn call(root: &Path, port: u16, body: &Value) -> Result<Vec<u8>, ()> 
         return Err(());
     }
     Ok(bytes)
+}
+
+pub(crate) fn runner_key(root: &Path) -> Result<String, ()> {
+    let key = crate::doorway_read::private_file(&root.join("runner.key"), 128).map_err(|_| ())?;
+    let key = std::str::from_utf8(&key).map_err(|_| ())?.trim();
+    let suffix = key.strip_prefix("runner_").ok_or(())?;
+    if suffix.len() != 43
+        || !suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+    {
+        return Err(());
+    }
+    Ok(key.to_owned())
 }
 
 #[cfg(test)]

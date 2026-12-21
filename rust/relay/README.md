@@ -112,6 +112,10 @@ and reports local statuses; synchronization does not dispatch jobs.
 `doorway --state PATH serve --port PORT` serves scoped MCP tools on numeric
 IPv4 loopback. Submitted jobs remain pending for separate owner approval.
 
+For an inbox, create a private `inbox-profiles.json` containing only an array of
+aliases, initialize `runner.key`, and use `inbox-key-add NAME PROFILE...`.
+`serve-inbox --port PORT` exposes the scoped inbox and runner protocol on loopback.
+
 ## Scope and limitations
 
 This is an opt-in CLI with a subset of relay operations, not a drop-in replacement for every Python client feature. Live requests require the relay to be running and credentials to be configured. Local inspection depends on the compatible local SQLite execution ledger and its schema. Offline inspection currently supports tasks and usage; it does not provide a local snapshot of inbox, sessions, or conversation history. The parity script covers selected behavior rather than exhaustive API equivalence.

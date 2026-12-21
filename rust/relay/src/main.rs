@@ -3,6 +3,7 @@ mod artifact_delivery;
 mod client;
 mod conversations;
 mod delivery;
+mod doorway_authority;
 mod doorway_dispatch;
 mod doorway_inbox;
 mod doorway_lifecycle;
