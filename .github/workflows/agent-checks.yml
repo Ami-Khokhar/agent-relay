@@ -90,6 +90,7 @@ jobs:
           cargo build --locked --manifest-path rust/relay/Cargo.toml
           python3 rust/relay/tests/package.py NativePackage.test_configured_target_cannot_select_stale_binary
           python3 rust/relay/tests/service_install.py
+          python3 rust/relay/tests/service_switch.py
           python3 rust/relay/tests/parity.py
           python3 rust/relay/tests/service.py
 
