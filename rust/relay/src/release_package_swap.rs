@@ -4,8 +4,8 @@
 //! If an interrupted candidate copy is incomplete, resume prepare with the same
 //! candidate before rollback; a durable commit decision can only be finalized.
 use crate::release_package_files::{
-    checked, digest_ok, exists, hash, open_file, remove_private, rename_no_replace, sync_dir, BIN,
-    DONE, LIMIT, LOCK, SWAP,
+    checked, digest_ok, exists, hash, open_file, remove_private, rename_no_replace, sync_checksums,
+    sync_dir, BIN, DONE, LIMIT, LOCK, SWAP,
 };
 use std::{
     fs::{self, File, OpenOptions},
@@ -351,6 +351,7 @@ impl Swap {
             if exists(&self.tx().join("new"))? {
                 return Err("unexpected staged file".into());
             }
+            sync_checksums(&self.dir, &self.new)?;
             return Ok(());
         }
         if current != self.old {
@@ -382,6 +383,7 @@ impl Swap {
         sync_dir(&self.dir)?;
         sync_dir(&self.tx())?;
         checked(&self.dir.join(BIN), &self.new)?;
+        sync_checksums(&self.dir, &self.new)?;
         Ok(())
     }
     /// Restore the verified prior executable and remove only this transaction's artifacts.
@@ -399,6 +401,7 @@ impl Swap {
             {
                 return Err("unrecognized swap transaction".into());
             }
+            sync_checksums(&self.dir, &self.old)?;
             fs::remove_dir(self.tx()).map_err(|_| "cannot remove transaction")?;
             return sync_dir(&self.dir);
         }
@@ -412,6 +415,7 @@ impl Swap {
             {
                 return Err("swap marker mismatch".into());
             }
+            sync_checksums(&self.dir, &self.old)?;
             fs::remove_file(self.tx().join("journal")).map_err(|_| "cannot remove swap journal")?;
             sync_dir(&self.tx())?;
             fs::remove_dir(self.tx()).map_err(|_| "cannot remove transaction")?;
@@ -453,6 +457,7 @@ impl Swap {
             sync_dir(&self.tx())?;
             checked(&self.dir.join(BIN), &self.old)?;
         }
+        sync_checksums(&self.dir, &self.old)?;
         for (path, expected) in [(&backup, self.old.as_str()), (&stage, self.new.as_str())] {
             if exists(path)? {
                 checked(path, expected)?;
@@ -473,6 +478,7 @@ impl Swap {
             .map_err(|_| "cannot inspect executable")?
             .mode()
             & 0o777;
+        sync_checksums(&self.dir, &self.new)?;
         let done = self.dir.join(DONE);
         if exists(&done)? {
             if exists(&self.tx())? {
