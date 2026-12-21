@@ -23,9 +23,10 @@ notes, and checksums for its contents. Use `--debug` for a development build.
 The binary does not require Python at runtime; it requires a compatible host OS,
 architecture, and system libraries. Building does not install or start a service.
 
-The internal executable swap primitive requires the package directory to be
-private to its owner (mode 0700), including when an archive was extracted with
-broader directory permissions. It replaces only `agent-relay`; it does not
+The archive records its top directory as owner-only (mode 0700). The internal
+executable swap primitive requires that private mode. For older archives or
+extractors that change permissions, inspect the extracted directory and use
+`chmod 700` on it before any future swap. It replaces only `agent-relay`; it does not
 update `SHA256SUMS`, the installer, license, or other archive files. No CLI
 currently exposes this primitive, and it does not restart a service.
 
