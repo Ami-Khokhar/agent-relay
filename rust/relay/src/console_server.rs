@@ -1,0 +1,379 @@
+//! Explicit terminal-launched, read-only loopback owner console.
+use clap::Args;
+use serde_json::{json, Value};
+use std::{
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    os::unix::fs::MetadataExt,
+    path::PathBuf,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+const API: &str = "/api/console/v1";
+#[derive(Args)]
+pub(crate) struct Console {
+    #[arg(long)]
+    inbox_state: PathBuf,
+    #[arg(long)]
+    local_state: PathBuf,
+    #[arg(long, default_value_t = 43127)]
+    port: u16,
+    #[arg(long)]
+    team_db: Option<PathBuf>,
+    #[arg(long)]
+    show_conversation_text: bool,
+}
+struct Request {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+impl Request {
+    fn values(&self, key: &str) -> Vec<&str> {
+        self.headers
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+            .collect()
+    }
+    fn origin(&self, authority: &str, mutation: bool) -> bool {
+        let origin = self.values("origin");
+        let fetch = self.values("sec-fetch-site");
+        self.values("host") == [authority]
+            && (origin.is_empty() || origin == [format!("http://{authority}")])
+            && (fetch.is_empty() || fetch == ["same-origin"] || fetch == ["none"])
+            && (!mutation || origin == [format!("http://{authority}")])
+    }
+    fn cookie(&self) -> Option<&str> {
+        let cookies = self.values("cookie");
+        if cookies.len() != 1 {
+            return None;
+        }
+        let mut found = None;
+        for item in cookies[0].split(';') {
+            let (k, v) = item.trim().split_once('=')?;
+            if k.trim() == "relay_console" {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(v.trim());
+            }
+        }
+        found
+    }
+    fn payload(&self) -> Option<Value> {
+        let lengths = self.values("content-length");
+        let types = self.values("content-type");
+        if !self.values("transfer-encoding").is_empty()
+            || lengths.len() != 1
+            || lengths[0].is_empty()
+            || lengths[0].len() > 4
+            || lengths[0].starts_with('0')
+            || !lengths[0].bytes().all(|b| b.is_ascii_digit())
+            || types != ["application/json"]
+            || lengths[0].parse::<usize>().ok()? != self.body.len()
+            || self.body.is_empty()
+            || self.body.len() > 8192
+        {
+            return None;
+        }
+        let value = serde_json::from_slice::<crate::doorway_sync::Strict>(&self.body)
+            .ok()?
+            .0;
+        if !value.is_object() {
+            return None;
+        }
+        Some(value)
+    }
+}
+fn read_request(stream: &mut TcpStream) -> Result<Request, ()> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut raw = Vec::new();
+    let mut byte = [0u8; 1];
+    while !raw.ends_with(b"\r\n\r\n") {
+        let remain = deadline.checked_duration_since(Instant::now()).ok_or(())?;
+        stream.set_read_timeout(Some(remain)).map_err(|_| ())?;
+        if raw.len() >= 16384 || stream.read_exact(&mut byte).is_err() {
+            return Err(());
+        }
+        raw.push(byte[0]);
+    }
+    let text = std::str::from_utf8(&raw).map_err(|_| ())?;
+    let mut lines = text.split("\r\n");
+    let mut first = lines.next().ok_or(())?.split(' ');
+    let method = first.next().ok_or(())?.to_owned();
+    let path = first.next().ok_or(())?.to_owned();
+    let version = first.next().ok_or(())?;
+    if first.next().is_some() || !["HTTP/1.0", "HTTP/1.1"].contains(&version) {
+        return Err(());
+    }
+    let mut headers = Vec::new();
+    for line in lines.filter(|l| !l.is_empty()) {
+        let (k, v) = line.split_once(':').ok_or(())?;
+        if k.is_empty()
+            || !k
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+            || v.bytes().any(|b| b < 32 && b != b'\t')
+        {
+            return Err(());
+        }
+        headers.push((k.to_ascii_lowercase(), v.trim().to_owned()));
+    }
+    let lengths: Vec<_> = headers
+        .iter()
+        .filter(|(k, _)| k == "content-length")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    if headers.iter().any(|(k, _)| k == "transfer-encoding") || lengths.len() > 1 {
+        return Err(());
+    }
+    let len = if lengths.is_empty() {
+        0
+    } else {
+        let v = lengths[0];
+        if v.is_empty() || v.len() > 4 || !v.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(());
+        }
+        v.parse::<usize>().map_err(|_| ())?
+    };
+    if len > 8192 {
+        return Err(());
+    }
+    let mut body = vec![0; len];
+    let mut pos = 0;
+    while pos < len {
+        let remain = deadline.checked_duration_since(Instant::now()).ok_or(())?;
+        stream.set_read_timeout(Some(remain)).map_err(|_| ())?;
+        let n = stream.read(&mut body[pos..]).map_err(|_| ())?;
+        if n == 0 {
+            return Err(());
+        }
+        pos += n;
+    }
+    Ok(Request {
+        method,
+        path,
+        headers,
+        body,
+    })
+}
+fn respond(stream: &mut TcpStream, code: u16, mime: &str, body: &[u8], cookie: Option<&str>) {
+    let reason = match code {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        _ => "Service Unavailable",
+    };
+    let cookie=cookie.map(|v|format!("Set-Cookie: relay_console={v}; HttpOnly; SameSite=Strict; Path=/api/console/; Max-Age={}\r\n",if v.is_empty(){0}else{900})).unwrap_or_default();
+    let head=format!("HTTP/1.1 {code} {reason}\r\nContent-Type: {mime}; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'\r\n{cookie}Connection: close\r\n\r\n",body.len());
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let _ = stream
+        .write_all(head.as_bytes())
+        .and_then(|_| stream.write_all(body));
+}
+fn json_response(stream: &mut TcpStream, code: u16, body: Value, cookie: Option<&str>) {
+    respond(
+        stream,
+        code,
+        "application/json",
+        serde_json::to_string(&body).unwrap_or_default().as_bytes(),
+        cookie,
+    )
+}
+fn fail(stream: &mut TcpStream, code: u16, error: &str) {
+    json_response(stream, code, json!({"error":error}), None)
+}
+fn handle(
+    stream: &mut TcpStream,
+    cfg: &Console,
+    authority: &str,
+    session: &mut crate::console_session::Session,
+) {
+    let Ok(req) = read_request(stream) else {
+        fail(stream, 400, "invalid_request");
+        return;
+    };
+    let mutation = req.method == "POST" || req.method == "DELETE";
+    if !req.origin(authority, mutation) {
+        fail(stream, 403, "origin_not_allowed");
+        return;
+    }
+    if req.method == "GET" {
+        let asset = match req.path.as_str() {
+            "/console/" | "/console/index.html" => Some((
+                "text/html",
+                include_bytes!("../../../src/console/index.html").as_slice(),
+            )),
+            "/console/console.js" => Some((
+                "text/javascript",
+                include_bytes!("../../../src/console/console.js").as_slice(),
+            )),
+            "/console/console.css" => Some((
+                "text/css",
+                include_bytes!("../../../src/console/console.css").as_slice(),
+            )),
+            _ => None,
+        };
+        if let Some((mime, data)) = asset {
+            respond(stream, 200, mime, data, None);
+            return;
+        }
+        let suffix = req.path.strip_prefix(API).unwrap_or("");
+        if suffix != "/session" && suffix != "/summary" && !suffix.starts_with("/conversations/") {
+            fail(stream, 404, "not_found");
+            return;
+        }
+        let Some(csrf) = req.cookie().and_then(|c| session.valid(c, None)) else {
+            fail(stream, 401, "session_required");
+            return;
+        };
+        if suffix == "/session" {
+            json_response(stream, 200, json!({"csrf":csrf}), None);
+            return;
+        }
+        if suffix == "/summary" {
+            let result = (|| {
+                let advertised = crate::doorway_authority::advertised(&cfg.inbox_state)?;
+                let names = advertised
+                    .as_object()
+                    .ok_or("invalid profiles")?
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|_| "invalid clock")?
+                    .as_secs() as i64;
+                crate::console_data::summary(
+                    &cfg.inbox_state,
+                    &cfg.local_state,
+                    cfg.team_db.as_deref(),
+                    &names,
+                    now,
+                    cfg.show_conversation_text,
+                    false,
+                    false,
+                )
+            })();
+            match result {
+                Ok(value) => json_response(stream, 200, value, None),
+                Err(_) => fail(stream, 503, "lab_unavailable"),
+            };
+            return;
+        }
+        let parts = suffix
+            .trim_start_matches("/conversations/")
+            .split('/')
+            .collect::<Vec<_>>();
+        if parts.len() != 2 || !parts.iter().all(|s| crate::doorway_read::name(s)) {
+            fail(stream, 404, "not_found");
+            return;
+        }
+        if !cfg.show_conversation_text {
+            fail(stream, 403, "conversation_text_disabled");
+            return;
+        }
+        match cfg
+            .team_db
+            .as_deref()
+            .and_then(|p| crate::console_data::thread_messages(p, parts[0], parts[1], true).ok())
+        {
+            Some(value) => json_response(stream, 200, value, None),
+            None => fail(stream, 404, "not_found"),
+        };
+        return;
+    }
+    let suffix = req.path.strip_prefix(API).unwrap_or("");
+    if req.method == "POST" && suffix == "/session" {
+        let code = req.payload().and_then(|v| {
+            v.as_object()
+                .filter(|o| o.len() == 1)
+                .and_then(|o| o.get("code"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+        let Some(code) = code else {
+            fail(stream, 400, "invalid_request");
+            return;
+        };
+        match session.exchange(&code) {
+            Some((cookie, csrf)) => json_response(stream, 200, json!({"csrf":csrf}), Some(&cookie)),
+            None => fail(stream, 401, "invalid_or_expired_code"),
+        };
+        return;
+    }
+    if req.method == "POST"
+        && ["/keys", "/keys/replace", "/keys/revoke", "/jobs/deny"].contains(&suffix)
+    {
+        let csrf = req.values("x-console-csrf");
+        if csrf.len() != 1
+            || req
+                .cookie()
+                .and_then(|c| session.valid(c, Some(csrf[0])))
+                .is_none()
+        {
+            fail(stream, 403, "session_or_csrf_required");
+        } else {
+            fail(stream, 403, "mutation_disabled");
+        }
+        return;
+    }
+    if req.method == "DELETE" && suffix == "/session" {
+        let csrf = req.values("x-console-csrf");
+        if csrf.len() != 1
+            || req
+                .cookie()
+                .and_then(|c| session.valid(c, Some(csrf[0])))
+                .is_none()
+        {
+            fail(stream, 403, "session_or_csrf_required");
+            return;
+        }
+        session.logout();
+        json_response(stream, 200, json!({"ok":true}), Some(""));
+        return;
+    }
+    fail(stream, 404, "not_found");
+}
+pub(crate) fn serve(cfg: Console) -> Result<(), String> {
+    if unsafe { libc::isatty(libc::STDOUT_FILENO) } != 1 {
+        return Err("start the console manually in a private terminal".into());
+    }
+    if cfg.port == 0 {
+        return Err("invalid console port".into());
+    }
+    unsafe { libc::umask(0o077) };
+    let inbox = crate::doorway_read::state(&cfg.inbox_state)?;
+    let local = crate::doorway_read::state(&cfg.local_state)?;
+    let a = std::fs::metadata(&inbox).map_err(|_| "invalid inbox")?;
+    let b = std::fs::metadata(&local).map_err(|_| "invalid local state")?;
+    if a.dev() == b.dev() && a.ino() == b.ino() {
+        return Err("inbox and local state must be separate".into());
+    }
+    let _ = crate::doorway_read::database(&inbox, false)?;
+    let _ = crate::doorway_read::database(&local, false)?;
+    crate::doorway_authority::advertised(&inbox)?;
+    if cfg.show_conversation_text && cfg.team_db.is_none() {
+        return Err("conversation text requires an explicitly selected team database".into());
+    }
+    if let Some(path) = cfg.team_db.as_deref() {
+        let _ = crate::console_data::team_reader(path)?;
+    }
+    std::env::remove_var("AGENT_RELAY_TOKEN");
+    std::env::remove_var("A2A_RELAY_TOKEN");
+    let listener = TcpListener::bind(("127.0.0.1", cfg.port)).map_err(|_| "cannot bind console")?;
+    let authority = format!("127.0.0.1:{}", cfg.port);
+    let mut session = crate::console_session::Session::new()?;
+    println!(
+        "http://{authority}/console/\nOne-time code: {}",
+        session.bootstrap()
+    );
+    let _ = std::io::stdout().flush();
+    for mut stream in listener.incoming().flatten() {
+        handle(&mut stream, &cfg, &authority, &mut session);
+    }
+    Ok(())
+}

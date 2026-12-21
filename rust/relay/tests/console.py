@@ -1,0 +1,92 @@
+"""Owner console PTY bootstrap and read-only HTTP integration."""
+import http.client
+import json
+import os
+from pathlib import Path
+import pty
+import re
+import select
+import socket
+import subprocess
+import tempfile
+import time
+import unittest
+from doorway_dispatch import BINARY, door
+
+
+class ConsoleTests(unittest.TestCase):
+    def test_console_requires_tty_and_read_only_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inbox, local = root / 'inbox', root / 'local'
+            inbox.mkdir(mode=0o700)
+            local.mkdir(mode=0o700)
+            for state in (inbox, local):
+                db = door.connect(state / 'lab.sqlite3')
+                db.close()
+                (state / 'lab.sqlite3').chmod(0o600)
+            path = inbox / 'inbox-profiles.json'
+            path.write_text('["safe"]')
+            path.chmod(0o600)
+            with socket.socket() as sock:
+                sock.bind(('127.0.0.1', 0))
+                port = sock.getsockname()[1]
+            command = [str(BINARY), 'console', '--inbox-state', str(inbox), '--local-state', str(local), '--port', str(port)]
+            env = os.environ.copy()
+            for key in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID'):
+                env.pop(key, None)
+            result = subprocess.run(command, env=env, capture_output=True, timeout=5)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b'private terminal', result.stderr)
+            worker = subprocess.run(command, env=dict(env, AGENT_RELAY_WORKER_TOKEN='worker'), capture_output=True, timeout=5)
+            self.assertNotEqual(worker.returncode, 0)
+            self.assertIn(b'owner', worker.stderr)
+            master, slave = pty.openpty()
+            proc = subprocess.Popen(command, env=env, stdout=slave, stderr=slave)
+            os.close(slave)
+            try:
+                output = b''
+                deadline = time.monotonic() + 5
+                while b'One-time code:' not in output and time.monotonic() < deadline:
+                    if select.select([master], [], [], .2)[0]:
+                        output += os.read(master, 4096)
+                match = re.search(rb'One-time code: ([A-Za-z0-9_-]+)', output)
+                self.assertIsNotNone(match, output)
+                code = match.group(1).decode()
+                origin = f'http://127.0.0.1:{port}'
+                def request(method, path, data=None, headers=None):
+                    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=4)
+                    body = json.dumps(data).encode() if data is not None else None
+                    h = dict(headers or {})
+                    if body is not None:
+                        h['Content-Type'] = 'application/json'
+                    conn.request(method, path, body, h)
+                    response = conn.getresponse()
+                    contents = response.read()
+                    status, hdr = response.status, dict(response.getheaders())
+                    conn.close()
+                    return status, hdr, contents
+                api = '/api/console/v1'
+                self.assertEqual(request('GET', '/console/')[0], 200)
+                self.assertEqual(request('GET', api + '/summary')[0], 401)
+                self.assertEqual(request('POST', api + '/session', {'code': code})[0], 403)
+                status, headers, body = request('POST', api + '/session', {'code': code}, {'Origin': origin})
+                self.assertEqual(status, 200, body)
+                cookie = headers['Set-Cookie'].split(';')[0]
+                csrf = json.loads(body)['csrf']
+                self.assertEqual(request('POST', api + '/session', {'code': code}, {'Origin': origin})[0], 401)
+                self.assertEqual(request('GET', api + '/summary', headers={'Cookie': cookie + '; ' + cookie})[0], 401)
+                status, _, body = request('GET', api + '/summary', headers={'Cookie': cookie})
+                self.assertEqual(status, 200, body)
+                data = json.loads(body)
+                self.assertEqual(data['profiles'], ['safe'])
+                self.assertFalse(data['capabilities']['keysWrite'])
+                self.assertFalse(data['capabilities']['jobDeny'])
+                self.assertEqual(request('POST', api + '/keys', {}, {'Origin': origin, 'Cookie': cookie, 'X-Console-CSRF': csrf})[0], 403)
+                self.assertEqual(request('DELETE', api + '/session', headers={'Origin': origin, 'Cookie': cookie, 'X-Console-CSRF': 'wrong'})[0], 403)
+                self.assertEqual(request('DELETE', api + '/session', headers={'Origin': origin, 'Cookie': cookie, 'X-Console-CSRF': csrf})[0], 200)
+                self.assertEqual(request('GET', api + '/summary', headers={'Cookie': cookie})[0], 401)
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+                os.close(master)

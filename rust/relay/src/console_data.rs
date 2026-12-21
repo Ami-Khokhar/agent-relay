@@ -11,7 +11,7 @@ use std::{
 
 const KINDS: &str = "'message','question','proposal','challenge','request','advice','conclusion'";
 
-fn team_reader(path: &Path) -> Result<Connection, String> {
+pub(crate) fn team_reader(path: &Path) -> Result<Connection, String> {
     if path.file_name().and_then(|s| s.to_str()) != Some("teams.sqlite3") {
         return Err("no existing team database".into());
     }

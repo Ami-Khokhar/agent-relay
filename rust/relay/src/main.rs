@@ -1,9 +1,8 @@
 mod adapter;
 mod artifact_delivery;
 mod client;
-#[allow(dead_code)]
 mod console_data;
-#[allow(dead_code)]
+mod console_server;
 mod console_session;
 mod conversations;
 mod delivery;
@@ -60,6 +59,7 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    Console(console_server::Console),
     Doorway(doorway_read::Doorway),
     Serve,
     Inbox(Inbox),
@@ -390,6 +390,11 @@ fn run_with(
                     )
                 }
             }
+        }
+        Command::Console(args) => {
+            owner()?;
+            console_server::serve(args)?;
+            return Ok(());
         }
         Command::Doorway(args) => {
             owner()?;
