@@ -1,8 +1,10 @@
 //! File and durability helpers for private package swaps.
 use sha2::{Digest, Sha256};
 use std::{
+    ffi::CString,
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom},
+    os::unix::ffi::OsStrExt,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
 };
@@ -73,6 +75,28 @@ pub(crate) fn sync_dir(path: &Path) -> Result<(), String> {
     File::open(path)
         .and_then(|f| f.sync_all())
         .map_err(|_| "cannot sync swap directory".into())
+}
+pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> Result<(), String> {
+    let from = CString::new(from.as_os_str().as_bytes()).map_err(|_| "invalid swap path")?;
+    let to = CString::new(to.as_os_str().as_bytes()).map_err(|_| "invalid swap path")?;
+    #[cfg(target_os = "linux")]
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let result = -1;
+    if result != 0 {
+        return Err("cannot finalize swap without replacement".into());
+    }
+    Ok(())
 }
 pub(crate) fn remove_private(path: &Path) -> Result<(), String> {
     if exists(path)? {

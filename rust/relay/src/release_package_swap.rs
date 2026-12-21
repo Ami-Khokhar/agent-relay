@@ -1,9 +1,11 @@
 //! Internal executable-only swap. The caller authenticates both expected hashes.
 //! This does not update SHA256SUMS, other archive files, services, or admission.
 //! All operations require a private package directory and the held swap lock.
+//! If an interrupted candidate copy is incomplete, resume prepare with the same
+//! candidate before rollback; a durable commit decision can only be finalized.
 use crate::release_package_files::{
-    checked, digest_ok, exists, hash, open_file, remove_private, sync_dir, BIN, DONE, LIMIT, LOCK,
-    SWAP,
+    checked, digest_ok, exists, hash, open_file, remove_private, rename_no_replace, sync_dir, BIN,
+    DONE, LIMIT, LOCK, SWAP,
 };
 use std::{
     fs::{self, File, OpenOptions},
@@ -65,6 +67,9 @@ impl Swap {
     }
     fn marker(&self) -> String {
         format!("agent-relay-native-swap-v1\n{}\n{}\n", self.old, self.new)
+    }
+    fn committed(&self) -> String {
+        format!("commit\n{}\n{}\n", self.old, self.new)
     }
     fn verify_root(&self) -> Result<(), String> {
         let root = self
@@ -457,6 +462,104 @@ impl Swap {
         fs::remove_file(self.tx().join("journal")).map_err(|_| "cannot remove swap journal")?;
         sync_dir(&self.tx())?;
         fs::remove_dir(self.tx()).map_err(|_| "cannot remove swap transaction")?;
+        sync_dir(&self.dir)
+    }
+    /// Irreversibly finalize an activated swap; retries complete a durable commit decision.
+    pub(crate) fn commit(&self) -> Result<(), String> {
+        self.verify_root()?;
+        let installed = checked(&self.dir.join(BIN), &self.new)?;
+        let installed_mode = installed
+            .metadata()
+            .map_err(|_| "cannot inspect executable")?
+            .mode()
+            & 0o777;
+        let done = self.dir.join(DONE);
+        if exists(&done)? {
+            if exists(&self.tx())? {
+                return Err("ambiguous swap cleanup".into());
+            }
+            self.guard_path(&done)?;
+            for entry in fs::read_dir(&done).map_err(|_| "cannot inspect committed transaction")? {
+                if entry
+                    .map_err(|_| "cannot inspect committed transaction")?
+                    .file_name()
+                    != "commit"
+                {
+                    return Err("unexpected committed artifact".into());
+                }
+            }
+            let flag = done.join("commit");
+            if exists(&flag)? {
+                self.check_marker_at(&flag, &self.committed())?;
+                fs::remove_file(flag).map_err(|_| "cannot remove swap decision")?;
+                sync_dir(&done)?;
+            }
+            fs::remove_dir(done).map_err(|_| "cannot remove committed transaction")?;
+            return sync_dir(&self.dir);
+        }
+        self.guard()?;
+        let flag = self.tx().join("commit");
+        let journal = self.tx().join("journal");
+        let backup = self.tx().join("old");
+        if exists(&self.tx().join("new"))?
+            || exists(&self.tx().join("new.partial"))?
+            || exists(&self.tx().join("old.partial"))?
+        {
+            return Err("unexpected swap artifact".into());
+        }
+        if exists(&backup)? {
+            let saved = checked(&backup, &self.old)?;
+            if saved
+                .metadata()
+                .map_err(|_| "cannot inspect backup")?
+                .mode()
+                & 0o777
+                != installed_mode
+            {
+                return Err("swap mode changed".into());
+            }
+        }
+        if exists(&flag)? {
+            if self.check_marker("commit", &self.committed()).is_err() {
+                self.check_marker("journal", &self.marker())?;
+                checked(&backup, &self.old)?;
+                self.partial_marker(&flag, &self.committed())?;
+                fs::remove_file(&flag).map_err(|_| "cannot repair swap decision")?;
+                self.write_marker("commit", &self.committed())?;
+            }
+        } else {
+            self.check_marker("journal", &self.marker())?;
+            checked(&backup, &self.old)?;
+            self.write_marker("commit", &self.committed())?;
+        }
+        if exists(&journal)? {
+            self.check_marker("journal", &self.marker())?;
+        }
+        if exists(&backup)? {
+            let saved = checked(&backup, &self.old)?;
+            if saved
+                .metadata()
+                .map_err(|_| "cannot inspect backup")?
+                .mode()
+                & 0o777
+                != installed_mode
+            {
+                return Err("swap mode changed".into());
+            }
+            fs::remove_file(&backup).map_err(|_| "cannot remove swap backup")?;
+            sync_dir(&self.tx())?;
+        }
+        if exists(&journal)? {
+            fs::remove_file(journal).map_err(|_| "cannot remove swap journal")?;
+            sync_dir(&self.tx())?;
+        }
+        rename_no_replace(&self.tx(), &done)?;
+        sync_dir(&self.dir)?;
+        self.guard_path(&done)?;
+        self.check_marker_at(&done.join("commit"), &self.committed())?;
+        fs::remove_file(done.join("commit")).map_err(|_| "cannot remove swap decision")?;
+        sync_dir(&done)?;
+        fs::remove_dir(done).map_err(|_| "cannot remove swap transaction")?;
         sync_dir(&self.dir)
     }
 }
