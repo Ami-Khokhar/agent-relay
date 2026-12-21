@@ -70,17 +70,20 @@ mkdir "$scratch/$name"
 cp "$binary" "$scratch/$name/agent-relay"
 chmod 755 "$scratch/$name/agent-relay"
 cp "$repo/LICENSE" "$scratch/$name/LICENSE"
+cp "$repo/scripts/install-native-service.sh" "$scratch/$name/install-native-service.sh"
+chmod 755 "$scratch/$name/install-native-service.sh"
 cat > "$scratch/$name/README.txt" <<'EOF'
 Agent Relay native package
 
 Run ./agent-relay --help for available commands. This archive does not install
 or start a service. The native executable does not require Python at runtime.
+Use ./install-native-service.sh --help for opt-in per-user service setup.
 
 This host-built package requires a compatible operating system, architecture,
 and system libraries. Configure owner credentials and any external agents
 separately. See https://github.com/Ami-Khokhar/agent-relay for documentation.
 EOF
-(cd "$scratch/$name" && checksum agent-relay LICENSE README.txt > SHA256SUMS)
+(cd "$scratch/$name" && checksum agent-relay LICENSE README.txt install-native-service.sh > SHA256SUMS)
 (cd "$scratch" && tar -czf "$name.tar.gz" "$name")
 (cd "$scratch" && checksum "$name.tar.gz" > "$name.tar.gz.sha256")
 # Link into place without overwriting an existing package.
