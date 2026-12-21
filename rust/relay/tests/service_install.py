@@ -87,7 +87,7 @@ class NativeServiceInstall(unittest.TestCase):
                     self.assertEqual(config['EnvironmentVariables']['AGENT_RELAY_TOKEN'], '')
                     self.assertEqual(config['EnvironmentVariables']['A2A_RELAY_TOKEN'], '')
                     self.assertEqual(config['EnvironmentVariables']['AGENT_RELAY_TOKEN_FILE'], str(token))
-                    self.assertEqual(config['ProgramArguments'], [str(binary), 'serve'])
+                    self.assertEqual(config['ProgramArguments'], [str(binary.resolve()), 'serve'])
                 else:
                     self.assertIn('UnsetEnvironment=AGENT_RELAY_TOKEN A2A_RELAY_TOKEN', contents)
                     self.assertIn('AGENT_RELAY_PORT=43125', contents)
