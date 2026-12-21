@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import subprocess
 import shutil
+import stat
 import tarfile
 import tempfile
 import unittest
@@ -59,7 +60,8 @@ class NativePackage(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / 'output'
             proc = subprocess.run([str(BUILDER), '--debug', '--output-dir', str(output)],
-                                  cwd=ROOT, text=True, capture_output=True, timeout=300)
+                                  cwd=ROOT, text=True, capture_output=True, timeout=300,
+                                  preexec_fn=lambda: os.umask(0))
             self.assertEqual(proc.returncode, 0, proc.stderr)
             archives = list(output.glob('*.tar.gz'))
             self.assertEqual(len(archives), 1)
@@ -73,6 +75,7 @@ class NativePackage(unittest.TestCase):
                 self.assertEqual({m.name for m in members},
                                  {top, *(top + '/' + name for name in ('agent-relay', 'LICENSE', 'README.txt', 'SHA256SUMS', 'install-native-service.sh'))})
                 self.assertTrue(all(m.isdir() or m.isfile() for m in members))
+                self.assertEqual(tar.getmember(top).mode & 0o7777, 0o700)
                 checksums = tar.extractfile(top + '/SHA256SUMS').read().decode().splitlines()
                 self.assertEqual({line.split()[1] for line in checksums}, {'agent-relay', 'LICENSE', 'README.txt', 'install-native-service.sh'})
                 for line in checksums:
@@ -80,7 +83,9 @@ class NativePackage(unittest.TestCase):
                     self.assertEqual(expected, hashlib.sha256(tar.extractfile(top + '/' + name).read()).hexdigest())
                 extracted = Path(tmp) / 'extracted'
                 extracted.mkdir()
-                tar.extractall(extracted, filter='data')
+            subprocess.run(['tar', '-xzf', str(archive), '-C', str(extracted)],
+                           check=True, preexec_fn=lambda: os.umask(0))
+            self.assertEqual(stat.S_IMODE((extracted / top).stat().st_mode), 0o700)
             binary = extracted / top / 'agent-relay'
             empty_path = Path(tmp) / 'empty-path'
             empty_path.mkdir()
