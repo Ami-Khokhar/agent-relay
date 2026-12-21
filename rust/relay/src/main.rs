@@ -1,6 +1,10 @@
 mod adapter;
 mod artifact_delivery;
 mod client;
+#[allow(dead_code)]
+mod console_data;
+#[allow(dead_code)]
+mod console_session;
 mod conversations;
 mod delivery;
 mod doorway_authority;
