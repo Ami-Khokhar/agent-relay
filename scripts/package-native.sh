@@ -48,14 +48,19 @@ if [ -e "$archive" ] || [ -L "$archive" ] || [ -e "$archive.sha256" ] || [ -L "$
   printf 'Package output already exists\n' >&2
   exit 1
 fi
-if [ "$profile" = release ]; then
-  (cd "$crate" && cargo build --locked --release)
-else
-  (cd "$crate" && cargo build --locked)
-fi
 target_dir=${CARGO_TARGET_DIR:-"$crate/target"}
 case "$target_dir" in /*) ;; *) target_dir="$crate/$target_dir" ;; esac
-binary="$target_dir/$profile/agent-relay"
+host=$(rustc -vV | sed -n 's/^host: //p')
+case "$host" in
+  ''|*[!A-Za-z0-9_.-]*) printf 'Cannot determine the Rust host target\n' >&2; exit 1 ;;
+esac
+# Explicit flags override Cargo configuration and determine the exact artifact path.
+if [ "$profile" = release ]; then
+  (cd "$crate" && cargo build --locked --target "$host" --target-dir "$target_dir" --release)
+else
+  (cd "$crate" && cargo build --locked --target "$host" --target-dir "$target_dir")
+fi
+binary="$target_dir/$host/$profile/agent-relay"
 [ -f "$binary" ] && [ -x "$binary" ] || { printf 'Host binary was not produced\n' >&2; exit 1; }
 # Fail closed when Cargo configuration selected a binary that cannot run here.
 "$binary" --help >/dev/null
