@@ -1400,5 +1400,412 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
         self.assertIn('mcp echo', json.dumps(response))
 
 
+LEGACY_SECRET = 'synthetic-legacy-token-D1-702-marker'
+LEGACY_DEFAULT = {'profile': 'medium', 'mode': 'balanced', 'concurrency': 3,
+                  'maxTasks': 6, 'maxDepth': 1, 'timeoutMs': 900000,
+                  'retries': 1, 'reviewers': 1,
+                  'routing': {'light': None, 'scoped': None, 'review': None}}
+LEGACY_WORKER = '''import json, os, sys, time
+json.load(sys.stdin)
+with open(os.environ["RESULT_FILE"], "w") as f:
+    json.dump({"token": os.environ.get("AGENT_RELAY_WORKER_TOKEN", ""),
+               "parent": os.environ.get("AGENT_RELAY_PARENT_TASK_ID", "")}, f)
+time.sleep(30)
+print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", "output": "held"}))
+'''
+
+
+class LegacyHomeParity(unittest.TestCase):
+    """#702: a disposable legacy home behaves the same in Python and Rust.
+
+    Every case uses a synthetic home under a temp dir and loopback only.
+    The synthetic token value must never appear in output or responses.
+    Known divergences are asserted as observed: malformed preferences fail
+    Rust startup but only fail Python requests, and Python has no token
+    uid check (mode plus readability only).
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        # Resolve the /var symlink on macOS: the Rust sqlite open uses NOFOLLOW.
+        self.home = Path(self.tmp.name).resolve()
+        self.cfg = self.home / '.config' / 'agent-relay'
+        self.cfg.mkdir(parents=True)
+        self.worker_script = self.home / 'capture-worker.py'
+        self.worker_script.write_text(LEGACY_WORKER)
+        self.worker_result = self.home / 'worker-result.json'
+        self.write_registry()
+        self.write_token()
+        self._starts = 0
+        self._procs = []
+        self._output_handles = []
+        self.addCleanup(self._stop_all)
+
+    def write_registry(self):
+        (self.cfg / 'agents.json').write_text(json.dumps({'agents': [
+            {'id': 'lead', 'type': 'stdio', 'command': sys.executable,
+             'args': [str(self.worker_script)], 'delegateTo': ['echo'],
+             'env': {'RESULT_FILE': str(self.worker_result)}},
+            {'id': 'echo', 'command': '/bin/echo'}]}))
+
+    def write_token(self, value=LEGACY_SECRET, mode=0o600, kind='file'):
+        token = self.cfg / 'token'
+        if token.is_symlink() or token.is_file():
+            token.unlink()
+        elif token.is_dir():
+            token.rmdir()
+        real = self.cfg / 'real-token'
+        if real.exists() or real.is_symlink():
+            real.unlink()
+        if kind == 'file':
+            token.write_text(value + '\n' if value else '')
+            token.chmod(mode)
+        elif kind == 'symlink':
+            real.write_text(value + '\n')
+            real.chmod(0o600)
+            token.symlink_to(real)
+        elif kind == 'dir':
+            token.mkdir()
+            token.chmod(mode)
+        return token
+
+    def base_env(self):
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(('AGENT_RELAY_', 'A2A_'))}
+        env.update(HOME=str(self.home),
+                   AGENT_RELAY_TOKEN_FILE=str(self.cfg / 'token'),
+                   AGENT_RELAY_AGENTS_FILE=str(self.cfg / 'agents.json'),
+                   AGENT_RELAY_PREFERENCES_FILE=str(self.cfg / 'delegation.json'),
+                   PYTHONPATH=str(ROOT / 'src'), AGENT_RELAY_PRESSURE_GUARD='0')
+        return env
+
+    def start(self, kind):
+        self._starts += 1
+        label = '%s-%d' % (kind, self._starts)
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
+        out_path = self.home / (label + '.out')
+        err_path = self.home / (label + '.err')
+        out_handle, err_handle = open(out_path, 'w'), open(err_path, 'w')
+        env = dict(self.base_env(), AGENT_RELAY_PORT=str(port), A2A_RELAY_PORT=str(port),
+                   AGENT_RELAY_STATE_DIR=str(self.home / ('state-' + label)))
+        cmd = [str(BIN), 'serve'] if kind == 'rust' else [sys.executable, str(ROOT / 'src' / 'server.py')]
+        proc = subprocess.Popen(cmd, env=env, stdout=out_handle, stderr=err_handle, cwd=str(ROOT))
+        self._procs.append(proc)
+        self._output_handles.extend((out_handle, err_handle))
+        handle = {'kind': kind, 'proc': proc, 'port': port, 'out': out_path,
+                  'err': err_path, 'handles': (out_handle, err_handle), 'started': False}
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                return handle
+            status, _ = self.request(port, 'GET', '/healthz', token=None)
+            if status == 200:
+                handle['started'] = True
+                return handle
+            time.sleep(.05)
+        self.stop(handle)
+        return handle
+
+    def stop(self, handle):
+        proc = handle['proc']
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+    def _stop_all(self):
+        for proc in self._procs:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+        for stream in self._output_handles:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    def output(self, handle):
+        self.stop(handle)
+        for stream in handle['handles']:
+            try:
+                stream.close()
+            except OSError:
+                pass
+        return handle['err'].read_text(errors='replace') + handle['out'].read_text(errors='replace')
+
+    def assert_no_secret(self, text, extra=()):
+        self.assertNotIn(LEGACY_SECRET, text)
+        for value in extra:
+            if value:
+                self.assertNotIn(value, text)
+
+    def request(self, port, method, path, body=None, token=LEGACY_SECRET):
+        headers = {'Content-Type': 'application/json'}
+        if token is not None:
+            headers['Authorization'] = 'Bearer ' + token
+        req = urllib.request.Request('http://127.0.0.1:%d%s' % (port, path),
+                                     data=None if body is None else json.dumps(body).encode(),
+                                     headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as response:
+                return response.status, json.loads(response.read() or b'null')
+        except urllib.error.HTTPError as exc:
+            raw = exc.read()
+            return exc.code, json.loads(raw or b'null')
+        except (OSError, urllib.error.URLError):
+            return None, None
+
+    def python_prefs(self, script):
+        return subprocess.run([sys.executable, '-c', script], env=self.base_env(),
+                              capture_output=True, text=True, timeout=15)
+
+    def python_effective(self):
+        proc = self.python_prefs('import delegation_preferences as p, json; '
+                                  'print(json.dumps(p.effective(), sort_keys=True))')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def rust_effective(self):
+        proc = subprocess.run([str(BIN), 'preferences'], env=self.base_env(),
+                              capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return json.loads(proc.stdout)
+
+    def test_defaults_match_both_runtimes_and_servers_load_legacy_home(self):
+        self.assertEqual(self.python_effective(), LEGACY_DEFAULT)
+        self.assertEqual(self.rust_effective(), LEGACY_DEFAULT)
+        for kind in ('python', 'rust'):
+            with self.subTest(kind=kind):
+                handle = self.start(kind)
+                self.assertTrue(handle['started'])
+                status, body = self.request(handle['port'], 'GET', '/v1/agents')
+                self.assertEqual(status, 200, body)
+                self.assertIn('echo', [a['id'] for a in body['agents']])
+                for bad_token in (None, 'wrong-token'):
+                    status, refused = self.request(handle['port'], 'GET', '/v1/agents', token=bad_token)
+                    self.assertEqual(status, 401, refused)
+                    self.assert_no_secret(json.dumps(refused))
+                self.assert_no_secret(self.output(handle))
+
+    def test_explicit_override_survives_restart_in_both_runtimes(self):
+        (self.cfg / 'delegation.json').write_text(json.dumps({
+            'version': 1, 'revision': 3, 'history': [], 'proposals': [],
+            'policies': {'global': {'expiresAt': None, 'changes': {
+                'concurrency': 2, 'timeoutMs': 12345, 'routing': {'light': 'echo'}}}}}))
+        expected = dict(LEGACY_DEFAULT, concurrency=2, timeoutMs=12345,
+                        routing={'light': 'echo', 'scoped': None, 'review': None})
+        self.assertEqual(self.python_effective(), expected)
+        self.assertEqual(self.rust_effective(), expected)
+        for kind in ('python', 'rust'):
+            with self.subTest(restart_kind=kind):
+                handle = self.start(kind)
+                self.assertTrue(handle['started'])
+                status, body = self.request(handle['port'], 'GET', '/v1/delegation/policy')
+                self.assertEqual(status, 200, body)
+                self.assertEqual(body['policy']['concurrency'], 2)
+                self.assertEqual(body['policy']['timeoutMs'], 12345)
+                self.assertEqual(body['policy']['routing']['light'], 'echo')
+                self.assert_no_secret(json.dumps(body))
+                self.assert_no_secret(self.output(handle))
+        # Python rewrites the file; fresh Rust and Python readers see it.
+        proc = self.python_prefs("import delegation_preferences as p; "
+                                  "p.set_policy({'concurrency': 4})")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.python_effective()['concurrency'], 4)
+        self.assertEqual(self.rust_effective()['concurrency'], 4)
+        # Rust records a proposal; Python approves it; both readers see it.
+        handle = self.start('rust')
+        self.assertTrue(handle['started'])
+        status, proposal = self.request(handle['port'], 'POST', '/v1/delegation/proposals',
+                                         {'changes': {'timeoutMs': 23456}, 'reason': 'parity test'})
+        self.assertEqual(status, 201, proposal)
+        self.assert_no_secret(self.output(handle))
+        proc = self.python_prefs('import delegation_preferences as p; p.approve(%r)' % proposal['id'])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.rust_effective()['timeoutMs'], 23456)
+        self.assertEqual(self.python_effective()['timeoutMs'], 23456)
+        handle = self.start('python')
+        self.assertTrue(handle['started'])
+        status, body = self.request(handle['port'], 'GET', '/v1/delegation/policy')
+        self.assertEqual((status, body['policy']['timeoutMs']), (200, 23456), body)
+        self.assert_no_secret(self.output(handle))
+
+    @unittest.skipUnless(os.name == 'posix', 'file modes are POSIX-only')
+    def test_token_permission_matrix_both_runtimes(self):
+        cases = [
+            ('0600 owned token', dict(mode=0o600), True, None),
+            ('0644 world-readable', dict(mode=0o644), False,
+             {'python': 'accessible to other users', 'rust': 'unsafe relay token file'}),
+            ('0640 group-readable', dict(mode=0o640), False,
+             {'python': 'accessible to other users', 'rust': 'unsafe relay token file'}),
+            ('symlink to 0600 token', dict(kind='symlink'), False,
+             {'python': 'is a symlink', 'rust': 'relay token unavailable'}),
+            ('directory token path', dict(kind='dir', mode=0o700), False,
+             {'python': 'cannot load the API token', 'rust': 'unsafe relay token file'}),
+            ('empty token file', dict(value=''), False,
+             {'python': 'is empty', 'rust': 'relay token unavailable'}),
+        ]
+        for label, kwargs, accepted, errors in cases:
+            for kind in ('python', 'rust'):
+                with self.subTest(case=label, kind=kind):
+                    self.write_token(**kwargs)
+                    handle = self.start(kind)
+                    if accepted:
+                        self.assertTrue(handle['started'])
+                        status, body = self.request(handle['port'], 'GET', '/v1/agents')
+                        self.assertEqual(status, 200, body)
+                        self.assert_no_secret(json.dumps(body))
+                        self.assert_no_secret(self.output(handle))
+                    else:
+                        self.assertFalse(handle['started'])
+                        self.assertNotEqual(handle['proc'].poll(), None)
+                        text = self.output(handle)
+                        self.assertIn(errors[kind], text)
+                        self.assert_no_secret(text)
+
+    @unittest.skipUnless(os.name == 'posix', 'file ownership is POSIX-only')
+    def test_wrong_owner_token_refused(self):
+        # Constructing a readable other-owned 0600 file needs root. Without
+        # it, an other-owned world-readable system file still exercises the
+        # Rust uid check, and both loaders refuse the file.
+        token = self.write_token()
+        try:
+            os.chown(token, 65534 if os.geteuid() != 65534 else 0, -1)
+            token_path = str(token)
+        except PermissionError:
+            candidate = next((p for p in ('/etc/hosts', '/etc/passwd')
+                              if os.path.exists(p) and os.stat(p).st_uid != os.geteuid()), None)
+            if candidate is None:
+                self.skipTest('cannot construct an other-owned token without root')
+            token_path = candidate
+        for kind in ('python', 'rust'):
+            with self.subTest(kind=kind):
+                if kind == 'python' and os.geteuid() == 0 and token_path == str(token):
+                    continue  # root can read any 0600 file; Python has no uid check
+                handle = self.start(kind) if token_path == str(token) else None
+                if handle is None:
+                    # Restart with the system file as the token file.
+                    with socket.socket() as sock:
+                        sock.bind(('127.0.0.1', 0))
+                        free_port = sock.getsockname()[1]
+                    proc_env = dict(self.base_env(), AGENT_RELAY_TOKEN_FILE=token_path,
+                                    AGENT_RELAY_PORT=str(free_port), A2A_RELAY_PORT=str(free_port),
+                                    AGENT_RELAY_STATE_DIR=str(self.home / ('state-wrong-owner-' + kind)))
+                    proc = subprocess.run(
+                        [str(BIN), 'serve'] if kind == 'rust'
+                        else [sys.executable, str(ROOT / 'src' / 'server.py')],
+                        env=proc_env, capture_output=True, text=True, timeout=15)
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assert_no_secret(proc.stdout + proc.stderr)
+                    continue
+                self.assertFalse(handle['started'])
+                self.assert_no_secret(self.output(handle))
+
+    def test_worker_context_refused_owner_routes_both_runtimes(self):
+        owner_routes = [('GET', '/v1/delegation/history', None),
+                        ('POST', '/v1/inbox/peek', {'recipient': 'owner'}),
+                        ('GET', '/v1/sessions', None), ('GET', '/v1/workflows', None),
+                        ('GET', '/v1/status', None)]
+        for kind in ('python', 'rust'):
+            with self.subTest(kind=kind):
+                if self.worker_result.exists():
+                    self.worker_result.unlink()
+                handle = self.start(kind)
+                self.assertTrue(handle['started'])
+                status, task = self.request(handle['port'], 'POST', '/v1/tasks',
+                                             {'agentId': 'lead', 'input': 'hold'})
+                self.assertEqual(status, 202, task)
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline and not self.worker_result.exists():
+                    time.sleep(.05)
+                self.assertTrue(self.worker_result.exists(), 'worker credential not captured')
+                info = json.loads(self.worker_result.read_text())
+                self.assertTrue(info['token'] and info['parent'])
+                bodies = []
+                for method, path, body in owner_routes:
+                    worker_status, worker_body = self.request(
+                        handle['port'], method, path, body, token=info['token'])
+                    owner_status, owner_body = self.request(handle['port'], method, path, body)
+                    self.assertEqual(worker_status, 403, (method, path, worker_body))
+                    self.assertEqual(owner_status, 200, (method, path, owner_body))
+                    bodies.append((worker_body, owner_body))
+                worker_status, _ = self.request(handle['port'], 'GET', '/v1/history/tasks',
+                                                 token=info['token'])
+                self.assertEqual(worker_status, 403)
+                policy_status, policy_body = self.request(
+                    handle['port'], 'GET', '/v1/delegation/policy?taskId=' + info['parent'],
+                    token=info['token'])
+                self.assertEqual(policy_status, 200, policy_body)
+                bodies.append(policy_body)
+                self.assert_no_secret(json.dumps(bodies), (info['token'],))
+                self.request(handle['port'], 'DELETE', '/v1/tasks/' + info['parent'])
+                self.assert_no_secret(self.output(handle), (info['token'],))
+
+    def test_malformed_registry_refused_both_runtimes(self):
+        cases = [('broken json', '{broken', None),
+                 ('agents not an array', '{"agents": {}}', 'config.agents must be an array')]
+        for label, content, needle in cases:
+            (self.cfg / 'agents.json').write_text(content)
+            for kind in ('python', 'rust'):
+                with self.subTest(case=label, kind=kind):
+                    handle = self.start(kind)
+                    self.assertFalse(handle['started'])
+                    text = self.output(handle)
+                    self.assert_no_secret(text)
+                    if needle:
+                        self.assertIn(needle, text)
+                    elif kind == 'python':
+                        self.assertIn('Configuration error', text)
+                    else:
+                        self.assertIn('error:', text)
+        self.write_registry()
+
+    def test_malformed_preferences_refused_both_runtimes(self):
+        cases = [('broken json', '{broken', 'invalid delegation preferences file'),
+                 ('wrong version', json.dumps({'version': 2, 'revision': 0, 'policies': {},
+                                                'history': [], 'proposals': []}),
+                  'invalid delegation preferences file'),
+                 ('unknown preference', json.dumps({'version': 1, 'revision': 0, 'history': [],
+                                                     'proposals': [], 'policies': {'global': {
+                                                         'expiresAt': None,
+                                                         'changes': {'bogus': 1}}}}),
+                  'unknown preference: bogus')]
+        for label, content, needle in cases:
+            (self.cfg / 'delegation.json').write_text(content)
+            with self.subTest(case=label):
+                py = self.python_prefs('import delegation_preferences as p; p.effective()')
+                self.assertNotEqual(py.returncode, 0)
+                self.assertIn(needle, py.stderr)
+                self.assert_no_secret(py.stdout + py.stderr)
+                rs = subprocess.run([str(BIN), 'preferences'], env=self.base_env(),
+                                    capture_output=True, text=True, timeout=15)
+                self.assertNotEqual(rs.returncode, 0)
+                self.assertIn(needle, rs.stderr)
+                self.assert_no_secret(rs.stdout + rs.stderr)
+                rust = self.start('rust')
+                self.assertFalse(rust['started'])
+                rust_text = self.output(rust)
+                self.assertIn(needle, rust_text)
+                self.assert_no_secret(rust_text)
+                python = self.start('python')
+                self.assertTrue(python['started'])
+                status, body = self.request(python['port'], 'GET', '/v1/delegation/policy')
+                self.assertEqual(status, 400, body)
+                self.assertIn(needle, json.dumps(body))
+                self.assert_no_secret(json.dumps(body))
+                self.assert_no_secret(self.output(python))
+            (self.cfg / 'delegation.json').unlink()
+
+
 if __name__ == '__main__':
     unittest.main()
