@@ -46,6 +46,13 @@ fn watch(path: &Path) {
         println!("cargo:rerun-if-changed={}", path.display());
     }
 }
+fn watch_tree(path: &Path) {
+    // Watch an existing ancestor when an input directory is absent, so its
+    // later creation triggers a rebuild without watching a missing path.
+    if let Some(existing) = path.ancestors().find(|p| p.exists()) {
+        watch(existing);
+    }
+}
 fn main() {
     // Always override a caller-supplied value, including every failure path.
     println!("cargo:rustc-env=AGENT_RELAY_BUILD_COMMIT=");
@@ -59,6 +66,8 @@ fn main() {
     watch(&manifest.join("Cargo.lock"));
     watch(&manifest.join("build.rs"));
     watch(&manifest.join("src"));
+    watch_tree(&root.join("skills/agent-relay"));
+    watch_tree(&root.join("src/console"));
     let Some(top) = git(&root, &["rev-parse", "--show-toplevel"])
         .and_then(text)
         .and_then(|s| PathBuf::from(s).canonicalize().ok())
@@ -93,6 +102,8 @@ fn main() {
         "rust/relay/Cargo.lock",
         "rust/relay/build.rs",
         "rust/relay/src",
+        "skills/agent-relay",
+        "src/console",
     ];
     let mut diff = vec![
         "diff",

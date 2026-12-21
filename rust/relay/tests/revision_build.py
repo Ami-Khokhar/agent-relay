@@ -18,6 +18,11 @@ class RevisionBuild(unittest.TestCase):
             (crate / 'Cargo.toml').write_text('[package]\nname="fixture"\nversion="0.1.0"\n')
             (crate / 'Cargo.lock').write_text('lock\n')
             (crate / 'build.rs').write_bytes(SOURCE.read_bytes())
+            skill = root / 'skills/agent-relay/SKILL.md'
+            console = root / 'src/console/console.js'
+            for embedded in (skill, console):
+                embedded.parent.mkdir(parents=True, exist_ok=True)
+                embedded.write_text('original\n')
             source = crate / 'src/main.rs'
             source.write_text('fn main() {}\n')
 
@@ -44,10 +49,28 @@ class RevisionBuild(unittest.TestCase):
                 for line in output.splitlines():
                     if line.startswith('cargo:rerun-if-changed='):
                         self.assertTrue(Path(line.split('=', 1)[1]).exists(), line)
+                watched = {line.split('=', 1)[1] for line in output.splitlines()
+                           if line.startswith('cargo:rerun-if-changed=')}
+                if manifest == crate:
+                    self.assertIn(str(skill.parent), watched)
+                    self.assertIn(str(console.parent if console.parent.exists() else console.parent.parent), watched)
                 return values[-1]
 
             first = git('rev-parse', 'HEAD')
             self.assertEqual(probe(), first)
+            console.unlink()
+            console.parent.rmdir()
+            self.assertEqual(probe(), '')
+            console.parent.mkdir()
+            git('checkout', '--', str(console.relative_to(root)))
+            for embedded in (skill, console):
+                embedded.write_text('dirty\n')
+                self.assertEqual(probe(), '')
+                git('checkout', '--', str(embedded.relative_to(root)))
+                untracked_input = embedded.parent / 'added.txt'
+                untracked_input.write_text('new\n')
+                self.assertEqual(probe(), '')
+                untracked_input.unlink()
             source.write_text('dirty\n')
             self.assertEqual(probe(), '')
             git('checkout', '--', 'rust/relay/src/main.rs')
@@ -67,6 +90,45 @@ class RevisionBuild(unittest.TestCase):
             git('checkout', '-q', first)
             self.assertEqual(probe(), first)
             self.assertEqual(probe(root / 'missing'), '')
+
+
+    def test_cargo_rebuilds_when_embedded_inputs_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            crate = root / 'rust/relay'
+            (crate / 'src').mkdir(parents=True)
+            (crate / 'Cargo.toml').write_text('[package]\nname="fixture"\nversion="0.1.0"\nedition="2021"\n')
+            (crate / 'Cargo.lock').write_text('version = 4\n\n[[package]]\nname = "fixture"\nversion = "0.1.0"\n')
+            (crate / 'build.rs').write_bytes(SOURCE.read_bytes())
+            (crate / 'src/main.rs').write_text(
+                'const SKILL: &str = include_str!("../../../skills/agent-relay/SKILL.md");\n'
+                'const UI: &str = include_str!("../../../src/console/console.js");\n'
+                'fn main() { println!("{}:{}:{}", env!("AGENT_RELAY_BUILD_COMMIT"), SKILL.trim(), UI.trim()); }\n')
+            skill = root / 'skills/agent-relay/SKILL.md'
+            console = root / 'src/console/console.js'
+            for path in (skill, console):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('original\n')
+            def git(*args):
+                return subprocess.check_output(['/usr/bin/git', *args], cwd=root,
+                                               stderr=subprocess.DEVNULL).decode().strip()
+            git('init', '-q')
+            git('config', 'user.name', 'Synthetic')
+            git('config', 'user.email', 'synthetic@example.invalid')
+            git('add', '.')
+            git('commit', '-qm', 'initial')
+            env = dict(os.environ, CARGO_TARGET_DIR=str(root / '.git/target'), CARGO_INCREMENTAL='0')
+            def build():
+                subprocess.run(['cargo', 'build', '--locked', '--offline', '--manifest-path', str(crate / 'Cargo.toml')],
+                               env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return subprocess.check_output([str(root / '.git/target/debug/fixture')], text=True).strip()
+            commit = git('rev-parse', 'HEAD')
+            self.assertEqual(build(), commit + ':original:original')
+            for path in (skill, console):
+                path.write_text('changed\n')
+                self.assertTrue(build().startswith(':'), path)
+                git('checkout', '--', str(path.relative_to(root)))
+                self.assertEqual(build(), commit + ':original:original')
 
 
 if __name__ == '__main__':
