@@ -7,6 +7,7 @@ from doorway_lifecycle import DoorwayLifecycle
 from doorway_sync import DoorwaySync
 from doorway_mcp import DoorwayMcp
 from doorway_authority import DoorwayAuthority
+from console import ConsoleTests
 import json
 import http.server
 import threading
