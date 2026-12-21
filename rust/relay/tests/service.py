@@ -532,6 +532,39 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
         task = self.submit('slow', 'timeout', timeoutMs=100)
         self.assertEqual(self.wait(task)['status'], 'timed_out')
 
+    def test_release_check_running_against_native_service(self):
+        code, health = self.request('GET', '/healthz', token=None)
+        self.assertEqual(code, 200)
+        commit = health['revision']['commit']
+        env = dict(self.env, AGENT_RELAY_URL=f'http://127.0.0.1:{self.port}',
+                   AGENT_RELAY_TOKEN='unrelated-credential')
+        env.pop('A2A_RELAY_TOKEN', None)
+        run = subprocess.run([str(BIN), 'release', 'check-running'], env=env,
+                             capture_output=True, text=True, timeout=8)
+        if commit is None:
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn('unverified', run.stderr)
+        else:
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(json.loads(run.stdout), {'ready': True, 'commit': commit})
+            non_loopback = subprocess.run([str(BIN), 'release', 'check-running'],
+                                          env=dict(env, AGENT_RELAY_URL='http://192.0.2.1:43124'),
+                                          capture_output=True, text=True, timeout=8)
+            self.assertNotEqual(non_loopback.returncode, 0)
+            self.assertIn('loopback', non_loopback.stderr)
+            any_address = dict(env, AGENT_RELAY_HOST='0.0.0.0')
+            any_address.pop('AGENT_RELAY_URL', None)
+            any_address.pop('A2A_RELAY_URL', None)
+            refused = subprocess.run([str(BIN), 'release', 'check-running'], env=any_address,
+                                     capture_output=True, text=True, timeout=8)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn('loopback', refused.stderr)
+        worker = subprocess.run([str(BIN), 'release', 'check-running'],
+                                env=dict(env, AGENT_RELAY_WORKER_TOKEN='worker'),
+                                capture_output=True, text=True, timeout=8)
+        self.assertNotEqual(worker.returncode, 0)
+        self.assertIn('owner', worker.stderr)
+
     def test_python_rust_python_ledger_roundtrip(self):
         # Python creates the original ledger before the native process opens it.
         self.stop()
