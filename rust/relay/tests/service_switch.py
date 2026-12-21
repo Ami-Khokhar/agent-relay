@@ -1,4 +1,4 @@
-"""Exercise service path switching with one real binary and a fake manager."""
+"""Exercise service path switching with real binaries and a fake manager."""
 import json
 import os
 from pathlib import Path
@@ -22,7 +22,7 @@ INSTALLER = ROOT / 'scripts/install-native-service.sh'
 
 @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux systemd fixture')
 class NativeServiceSwitch(unittest.TestCase):
-    def test_same_binary_switch_and_failed_install_rollback(self):
+    def test_service_switch_and_failed_install_rollback(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             home = root / 'home'
@@ -35,14 +35,23 @@ class NativeServiceSwitch(unittest.TestCase):
             old_python_state = home / '.local/state/agent-relay'
             old_python_state.mkdir(parents=True)
             (old_python_state / 'keep').write_text('unchanged')
+            previous = os.environ.get('RELAY_PREVIOUS_NATIVE_BINARY')
+            if previous is not None:
+                self.assertTrue(previous, 'RELAY_PREVIOUS_NATIVE_BINARY must name a distinct binary')
+                old_binary = Path(previous)
+                self.assertNotEqual(old_binary.resolve(), BINARY.resolve(), 'previous binary path must be distinct')
+                self.assertNotEqual(old_binary.read_bytes(), BINARY.read_bytes(), 'previous binary contents must be distinct')
+            else:
+                old_binary = BINARY
             packages = []
-            for name in ('old-package', 'new-package'):
+            for name, binary in (('old-package', old_binary), ('new-package', BINARY)):
                 package = root / name
                 package.mkdir()
                 shutil.copy2(INSTALLER, package / 'install-native-service.sh')
-                shutil.copy2(BINARY, package / 'agent-relay')
+                shutil.copy2(binary, package / 'agent-relay')
                 packages.append(package)
-            self.assertEqual((packages[0] / 'agent-relay').read_bytes(), (packages[1] / 'agent-relay').read_bytes())
+            if previous is None:
+                self.assertEqual((packages[0] / 'agent-relay').read_bytes(), (packages[1] / 'agent-relay').read_bytes())
             with socket.socket() as sock:
                 sock.bind(('127.0.0.1', 0))
                 port = sock.getsockname()[1]
@@ -147,27 +156,30 @@ sys.exit(r['status'])
                 self.assertEqual(status, 200)
                 stored = next(item for item in history['tasks'] if item['id'] == task_id)
                 self.assertEqual(stored['status'], 'completed')
-            try:
-                result = install(packages[0])
-                self.assertEqual(result.returncode, 0, result.stderr)
-                ready()
-                self.assertEqual(request('GET', '/v1/agents', bearer='wrong-inherited-token')[0], 401)
-                status, task = request('POST', '/v1/tasks', {'agentId': 'echo', 'input': 'fixture'})
+            def submit_and_wait(text):
+                status, task = request('POST', '/v1/tasks', {'agentId': 'echo', 'input': text})
                 self.assertIn(status, (200, 202))
                 task_id = task['id']
                 deadline = time.monotonic() + 8
                 while time.monotonic() < deadline:
                     if request('GET', '/v1/tasks/' + task_id)[1]['status'] == 'completed':
-                        break
+                        return task_id
                     time.sleep(.05)
-                else:
-                    self.fail('fixture task did not complete')
+                self.fail('fixture task did not complete')
+            try:
+                result = install(packages[0])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                ready()
+                self.assertEqual(request('GET', '/v1/agents', bearer='wrong-inherited-token')[0], 401)
+                task_id = submit_and_wait('old revision task')
                 self.assertEqual(uninstall(packages[0]).returncode, 0)
                 result = install(packages[1])
                 self.assertEqual(result.returncode, 0, result.stderr)
                 ready()
                 self.assertIn(str(packages[1] / 'agent-relay'), unit.read_text())
                 check_persisted(task_id)
+                new_task_id = submit_and_wait('new revision task')
+                self.assertNotEqual(new_task_id, task_id)
                 self.assertEqual(uninstall(packages[1]).returncode, 0)
                 result = install(packages[1], fail=True)
                 self.assertNotEqual(result.returncode, 0)
@@ -178,6 +190,7 @@ sys.exit(r['status'])
                 ready()
                 self.assertIn(str(packages[0] / 'agent-relay'), unit.read_text())
                 check_persisted(task_id)
+                check_persisted(new_task_id)
                 self.assertEqual(uninstall(packages[0]).returncode, 0)
                 self.assertTrue((home / '.local/state/agent-relay-native-service').is_dir())
                 self.assertEqual((old_python_state / 'keep').read_text(), 'unchanged')
