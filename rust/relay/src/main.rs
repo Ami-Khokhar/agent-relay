@@ -22,6 +22,7 @@ mod release_drain;
 mod release_identity;
 mod release_inventory;
 mod release_manifest;
+mod release_native_service;
 mod release_operations;
 mod release_prepare;
 mod release_proof;
@@ -92,6 +93,7 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum Release {
+    InspectNativeService,
     CheckRunning,
     Activate {
         #[arg(long)]
@@ -450,6 +452,12 @@ fn run_with(
         } => {
             owner()?;
             (release_checkout::inspect(&installation)?, false)
+        }
+        Command::Release {
+            action: Release::InspectNativeService,
+        } => {
+            owner()?;
+            (release_native_service::inspect()?, false)
         }
         Command::Release {
             action: Release::CheckRunning,
