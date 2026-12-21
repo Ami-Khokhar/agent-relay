@@ -49,6 +49,12 @@ rust/relay/tests/service_switch.py`; the previous binary must be distinct.
 This disposable test checks history across that particular switch and rollback;
 it does not establish general cross-version compatibility.
 
+`agent-relay release inspect-native-service` inspects the current user's native
+package installer service definition against the running CLI executable. It
+accepts only the installer's supported per-user template and validates file
+ownership and permissions without invoking a service manager or revealing token
+or registry paths. It does not restart or update the service.
+
 `agent-relay release check-running` compares this binary's verified build commit
 with the native service's loopback `/healthz` revision. It sends no credential,
 does not follow redirects, and fails if either revision is unavailable or they

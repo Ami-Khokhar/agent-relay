@@ -13,6 +13,7 @@ import threading
 import os
 from pathlib import Path
 import socket
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -531,6 +532,54 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
     def test_timeout(self):
         task = self.submit('slow', 'timeout', timeoutMs=100)
         self.assertEqual(self.wait(task)['status'], 'timed_out')
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'systemd fixture')
+    def test_inspect_native_service_definition_without_manager_calls(self):
+        root = Path(self.tmp.name) / 'native identity'
+        home, package, fake = root / 'home', root / 'package %', root / 'fake'
+        for directory in (home, package, fake):
+            directory.mkdir(parents=True, mode=0o700)
+        binary = package / 'agent-relay'
+        shutil.copy2(BIN, binary)
+        installer = package / 'install-native-service.sh'
+        shutil.copy2(ROOT / 'scripts/install-native-service.sh', installer)
+        token, agents = home / 'private token', home / 'agents.json'
+        token.write_text('synthetic-secret')
+        token.chmod(0o600)
+        agents.write_text('{"agents": []}')
+        log = root / 'manager.log'
+        manager = fake / 'systemctl'
+        manager.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$FAKE_MANAGER_LOG"\n'
+                           'case "$*" in *" show "*) echo not-found;; esac\nexit 0\n')
+        manager.chmod(0o755)
+        env = dict(self.env, HOME=str(home), PATH=str(fake) + os.pathsep + os.environ['PATH'],
+                   FAKE_MANAGER_LOG=str(log))
+        for key in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID'):
+            env.pop(key, None)
+        installed = subprocess.run([str(installer), 'install', '--token-file', str(token),
+                                    '--agents-file', str(agents), '--port', '43512'],
+                                   env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        calls = log.read_text()
+        def inspect(exe=binary, context=env):
+            return subprocess.run([str(exe), 'release', 'inspect-native-service'], env=context,
+                                  capture_output=True, text=True, timeout=10)
+        result = inspect()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads(result.stdout)
+        self.assertEqual((receipt['kind'], receipt['label'], receipt['port']),
+                         ('systemd', 'agent-relay-native.service', 43512))
+        self.assertNotIn('synthetic-secret', result.stdout + result.stderr)
+        self.assertNotIn(str(token), result.stdout + result.stderr)
+        self.assertEqual(log.read_text(), calls)
+        foreign = package / 'another-binary'
+        shutil.copy2(binary, foreign)
+        self.assertNotEqual(inspect(foreign).returncode, 0)
+        self.assertNotEqual(inspect(context=dict(env, AGENT_RELAY_WORKER_TOKEN='worker')).returncode, 0)
+        unit = Path(receipt['path'])
+        unit.write_text(unit.read_text() + 'ExecStartPre=/bin/false\n')
+        self.assertNotEqual(inspect().returncode, 0)
+        self.assertEqual(log.read_text(), calls)
 
     def test_release_check_running_against_native_service(self):
         code, health = self.request('GET', '/healthz', token=None)
