@@ -160,6 +160,9 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
                         AGENT_RELAY_AGENTS_FILE=str(agents), A2A_AGENTS_FILE=str(agents),
                         AGENT_RELAY_MAX_ACTIVE='1',
                         AGENT_RELAY_PREFERENCES_FILE=str(Path(self.tmp.name) / 'preferences.json'))
+        # The daemon must start as owner; a caller shell's worker tokens and relay URL are not the test's.
+        for key in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID', 'AGENT_RELAY_URL'):
+            self.env.pop(key, None)
         self.proc = None
         self.addCleanup(self.stop)
         self.start()
@@ -612,6 +615,64 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
             self.assertEqual(store.list_inbox(run['id'], 'codex', unread_only=True), [])
             reply = artifact_store.reply(comment['id'], 'New feedback', author='owner')
             self.assertEqual(call('peek', {'recipient': 'codex'})[1]['items'][0]['id'], reply['id'])
+
+    def test_conversation_delivery_survives_restart_without_duplicates(self):
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        with patch.object(artifact_store, 'state_dir', return_value=Path(self.env['AGENT_ARTIFACTS_DIR'])):
+            artifact_store.publish('<p>review</p>', slug='review')
+            comment = artifact_store.add_comment('review', 'Restart feedback', to=['codex'])
+            reply = artifact_store.reply(comment['id'], 'New feedback', author='owner')
+            run = store.create_run('Restart review', 'lead', [{'id': 'codex'}])
+            first = store.post_message(run['id'], 'lead', 'codex', 'Team first')
+            second = store.post_message(run['id'], 'lead', 'codex', 'Team second', thread_id=first)
+        def call(action, body):
+            return self.request('POST', '/v1/inbox/' + action, body)
+        def receipt(item):
+            return {'recipient': 'codex', **{k: item[k] for k in ('surface', 'sourceId', 'id', 'receipt')}}
+        def conversation(thread_id):
+            status, value = self.request('GET', '/v1/history/conversations?threadId=' + thread_id)
+            self.assertEqual(status, 200, value)
+            return {message['id'] for message in value['messages']}
+        def pending():
+            status, value = call('peek', {'recipient': 'codex'})
+            self.assertEqual(status, 200, value)
+            return sorted((item['surface'], item['sourceId'], item['id'], item.get('threadId'), item['state'])
+                          for item in value['items'])
+        team_thread = {'team:%s:%s' % (run['id'], event) for event in (first, second)}
+        artifact_thread = {'artifact:review:' + comment['id'], 'artifact:review:' + reply['id']}
+        self.assertEqual(conversation(first), team_thread)
+        self.assertEqual(conversation(comment['id']), artifact_thread)
+        status, claimed = call('claim', {'recipient': 'codex', 'limit': 10})
+        self.assertEqual(status, 200, claimed)
+        by_id = {item['id']: item for item in claimed['items']}
+        self.assertEqual(set(by_id), {first, second, reply['id']})
+        self.assertEqual(by_id[second]['threadId'], first)
+        self.assertEqual(by_id[reply['id']]['threadId'], comment['id'])
+        self.assertEqual(call('ack', receipt(by_id[reply['id']]))[0], 200)
+        before_pending = pending()
+        self.assertEqual({row[2] for row in before_pending}, {first, second})
+        self.stop()
+        self.start()
+        self.assertEqual(conversation(first), team_thread)
+        self.assertEqual(conversation(comment['id']), artifact_thread)
+        self.assertEqual(pending(), before_pending)
+        # An acknowledgment retried after restart succeeds once and redelivers nothing.
+        self.assertEqual(call('ack', receipt(by_id[reply['id']]))[0], 200)
+        self.assertEqual(pending(), before_pending)
+        # A pending delivery released after restart is claimed and acked exactly once.
+        second_item = by_id[second]
+        self.assertEqual(call('release', receipt(second_item))[0], 200)
+        status, reclaimed = call('claim', {'recipient': 'codex', 'limit': 10})
+        self.assertEqual(status, 200, reclaimed)
+        redelivered = [item for item in reclaimed['items'] if item['id'] == second]
+        self.assertEqual(len(redelivered), 1)
+        self.assertNotEqual(redelivered[0]['receipt'], second_item['receipt'])
+        self.assertEqual(call('ack', receipt(redelivered[0]))[0], 200)
+        self.assertEqual(call('ack', receipt(second_item))[0], 409)
+        status, again = call('claim', {'recipient': 'codex', 'limit': 10})
+        self.assertEqual(status, 200, again)
+        self.assertEqual([item['id'] for item in again['items'] if item['id'] == second], [])
+        self.assertEqual({row[2] for row in pending()}, {first})
 
     def test_delivery_relative_artifact_root(self):
         self.stop()

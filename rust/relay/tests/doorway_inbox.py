@@ -105,6 +105,7 @@ class DoorwayInbox(unittest.TestCase):
                 result, _ = approve(jobs[1])
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(status(jobs[1]), 'refused')
+                self.assertEqual(len(Relay.calls), 1)
                 mode[0] = 'ambiguous'
                 result, _ = approve(jobs[2])
                 self.assertNotEqual(result.returncode, 0)
@@ -120,3 +121,7 @@ class DoorwayInbox(unittest.TestCase):
                 relay_thread.join(5)
                 relay.server_close()
                 local.close()
+
+
+if __name__ == '__main__':
+    unittest.main()

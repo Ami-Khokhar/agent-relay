@@ -83,6 +83,22 @@ class ConsoleTests(unittest.TestCase):
                 self.assertFalse(data['capabilities']['keysWrite'])
                 self.assertFalse(data['capabilities']['jobDeny'])
                 self.assertEqual(request('POST', api + '/keys', {}, {'Origin': origin, 'Cookie': cookie, 'X-Console-CSRF': csrf})[0], 403)
+                for path, payload in [('/keys', {'name': 'synthetic', 'profiles': ['safe'], 'ttlSeconds': 300}),
+                                      ('/keys/replace', {'name': 'synthetic', 'revision': '0' * 64, 'ttlSeconds': 300}),
+                                      ('/keys/revoke', {'name': 'synthetic', 'revision': '0' * 64}),
+                                      ('/jobs/deny', {'id': 'synthetic-job'})]:
+                    status, _, body = request('POST', api + path, payload, {'Origin': origin, 'Cookie': cookie, 'X-Console-CSRF': csrf})
+                    self.assertEqual(status, 403, body)
+                    self.assertEqual(json.loads(body), {'error': 'mutation_disabled'})
+                status, _, body = request('GET', api + '/summary', headers={'Cookie': cookie})
+                self.assertEqual(status, 200, body)
+                summary = json.loads(body)
+                self.assertFalse(summary['capabilities']['keysWrite'])
+                self.assertFalse(summary['capabilities']['jobDeny'])
+                for state in (inbox, local):
+                    with door.connect(state / 'lab.sqlite3') as db:
+                        self.assertEqual(db.execute('SELECT COUNT(*) FROM keys').fetchone()[0], 0)
+                        self.assertEqual(db.execute('SELECT COUNT(*) FROM jobs').fetchone()[0], 0)
                 self.assertEqual(request('DELETE', api + '/session', headers={'Origin': origin, 'Cookie': cookie, 'X-Console-CSRF': 'wrong'})[0], 403)
                 self.assertEqual(request('DELETE', api + '/session', headers={'Origin': origin, 'Cookie': cookie, 'X-Console-CSRF': csrf})[0], 200)
                 self.assertEqual(request('GET', api + '/summary', headers={'Cookie': cookie})[0], 401)
@@ -90,3 +106,7 @@ class ConsoleTests(unittest.TestCase):
                 proc.terminate()
                 proc.wait(timeout=5)
                 os.close(master)
+
+
+if __name__ == '__main__':
+    unittest.main()
