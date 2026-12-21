@@ -66,6 +66,14 @@ pub(crate) fn random<const N: usize>() -> Result<[u8; N], String> {
 }
 pub(crate) fn add(root: &Path, name: &str, scopes: &[String]) -> Result<String, String> {
     let profiles = crate::doorway_read::profiles(root)?;
+    add_with_profiles(root, name, scopes, &profiles)
+}
+pub(crate) fn add_with_profiles(
+    root: &Path,
+    name: &str,
+    scopes: &[String],
+    profiles: &serde_json::Value,
+) -> Result<String, String> {
     if !crate::doorway_read::name(name)
         || scopes.is_empty()
         || scopes.iter().any(|s| profiles.get(s).is_none())

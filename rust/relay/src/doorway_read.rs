@@ -50,6 +50,14 @@ enum Action {
     },
     InitRunnerKey,
     SyncOnce,
+    InboxKeyAdd {
+        name: String,
+        profiles: Vec<String>,
+    },
+    ServeInbox {
+        #[arg(long, default_value_t = 43129)]
+        port: u16,
+    },
     Serve {
         #[arg(long, default_value_t = 43128)]
         port: u16,
@@ -272,7 +280,9 @@ fn query(db: &Connection, profiles: &Value, action: &Action, now: i64) -> Result
         | Action::KeyRevoke { .. }
         | Action::InitRunnerKey
         | Action::SyncOnce
-        | Action::Serve { .. } => return Err("invalid read action".into()),
+        | Action::Serve { .. }
+        | Action::ServeInbox { .. }
+        | Action::InboxKeyAdd { .. } => return Err("invalid read action".into()),
         Action::Inspect { job } => {
             let row = db
                 .query_row(
@@ -360,8 +370,20 @@ pub(crate) fn run(args: Doorway) -> Result<Option<Value>, String> {
     let root = state(&root)?;
     match &args.action {
         Action::Pending | Action::Inspect { .. } => read(&root, &args.action, now).map(Some),
+        Action::InboxKeyAdd { name, profiles } => {
+            let advertised = crate::doorway_authority::advertised(&root)?;
+            println!(
+                "{}",
+                crate::doorway_lifecycle::add_with_profiles(&root, name, profiles, &advertised)?
+            );
+            Ok(None)
+        }
+        Action::ServeInbox { port } => {
+            crate::doorway_server::serve(&root, *port, true)?;
+            Ok(None)
+        }
         Action::Serve { port } => {
-            crate::doorway_server::serve(&root, *port)?;
+            crate::doorway_server::serve(&root, *port, false)?;
             Ok(None)
         }
         Action::InitRunnerKey => {

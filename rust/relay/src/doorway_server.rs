@@ -50,6 +50,7 @@ fn handle(
     stream: &mut TcpStream,
     root: &Path,
     authority: &str,
+    inbox: bool,
 ) -> Result<(i32, Option<Value>), i32> {
     let deadline = Instant::now() + Duration::from_secs(3);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
@@ -72,7 +73,8 @@ fn handle(
     if first.next().is_some() || !["HTTP/1.0", "HTTP/1.1"].contains(&version) {
         return Err(400);
     }
-    if path != "/mcp" {
+    let runner = inbox && path == "/runner/v1";
+    if path != "/mcp" && !runner {
         return Err(404);
     }
     if method == "GET" {
@@ -105,20 +107,21 @@ fn handle(
         return Err(403);
     }
     let versions = values("mcp-protocol-version");
-    if versions.len() > 1 || versions.first().is_some_and(|v| !VERSIONS.contains(v)) {
+    if !runner && (versions.len() > 1 || versions.first().is_some_and(|v| !VERSIONS.contains(v))) {
         return Err(400);
     }
     let lengths = values("content-length");
     if !values("transfer-encoding").is_empty()
         || lengths.len() != 1
         || lengths[0].is_empty()
-        || lengths[0].len() > 10
+        || lengths[0].len() > if runner { 4 } else { 10 }
         || !lengths[0].bytes().all(|b| b.is_ascii_digit())
     {
         return Err(400);
     }
     let types = values("content-type");
     if types.len() != 1
+        || (runner && types[0] != "application/json")
         || !types[0]
             .split(';')
             .next()
@@ -139,12 +142,26 @@ fn handle(
         .map_err(|_| 503)?
         .as_secs() as i64;
     let mut db = crate::doorway_lifecycle::db(root, true).map_err(|_| 503)?;
-    let principal =
+    let principal = if runner {
+        let key = crate::doorway_inbox::runner_key(root).map_err(|_| 503)?;
+        let expected = format!("Bearer {key}");
+        if auth[0].len() != expected.len()
+            || auth[0]
+                .bytes()
+                .zip(expected.bytes())
+                .fold(0u8, |x, (a, b)| x | (a ^ b))
+                != 0
+        {
+            return Err(401);
+        }
+        String::new()
+    } else {
         crate::doorway_tools::authenticate(&mut db, auth[0], now).map_err(|e| match e {
             "unauthorized" => 401,
             "rate_limited" => 429,
             _ => 503,
-        })?;
+        })?
+    };
     let mut data = vec![0; length];
     let mut offset = 0;
     while offset < length {
@@ -163,6 +180,9 @@ fn handle(
     let obj = serde_json::from_slice::<crate::doorway_sync::Strict>(&data)
         .map_err(|_| 400)?
         .0;
+    if runner {
+        return crate::doorway_authority::handle(&mut db, root, &obj, now).map(|v| (200, Some(v)));
+    }
     let obj = obj
         .as_object()
         .filter(|o| o.get("jsonrpc") == Some(&json!("2.0")))
@@ -195,7 +215,7 @@ fn handle(
             if !args.is_object() {
                 return Err(400);
             }
-            match crate::doorway_tools::call(&mut db, root, &principal, name, args, now) {
+            match crate::doorway_tools::call(&mut db, root, &principal, name, args, now, inbox) {
                 Ok(value) => {
                     json!({"result":{"content":[{"type":"text","text":serde_json::to_string(&value).map_err(|_|503)?}]}})
                 }
@@ -212,12 +232,17 @@ fn handle(
     result.insert("id".into(), id.clone());
     Ok((200, Some(Value::Object(result))))
 }
-pub(crate) fn serve(root: &Path, port: u16) -> Result<(), String> {
+pub(crate) fn serve(root: &Path, port: u16, inbox: bool) -> Result<(), String> {
     if port == 0 {
         return Err("invalid doorway port".into());
     }
     unsafe { libc::umask(0o077) };
-    crate::doorway_read::profiles(root)?;
+    if inbox {
+        crate::doorway_authority::advertised(root)?;
+        crate::doorway_inbox::runner_key(root).map_err(|_| "invalid runner credential")?;
+    } else {
+        crate::doorway_read::profiles(root)?;
+    }
     let _ = crate::doorway_lifecycle::db(root, true)?;
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|_| "cannot bind doorway")?;
     let authority = format!("127.0.0.1:{port}");
@@ -226,7 +251,7 @@ pub(crate) fn serve(root: &Path, port: u16) -> Result<(), String> {
     println!("Local pilot listening at http://{authority}/mcp");
     let _ = std::io::stdout().flush();
     for mut stream in listener.incoming().flatten() {
-        match handle(&mut stream, root, &authority) {
+        match handle(&mut stream, root, &authority, inbox) {
             Ok((code, body)) => reply(&mut stream, code, body),
             Err(code) => reply(&mut stream, code, None),
         }

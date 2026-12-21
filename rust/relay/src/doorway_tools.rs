@@ -58,9 +58,15 @@ pub(crate) fn call(
     name: &str,
     args: &Value,
     now: i64,
+    inbox: bool,
 ) -> Result<Value, &'static str> {
     crate::doorway_read::state(root).map_err(|_| "unavailable")?;
-    let profiles = crate::doorway_read::profiles(root).map_err(|_| "unavailable")?;
+    let profiles = if inbox {
+        crate::doorway_authority::advertised(root)
+    } else {
+        crate::doorway_read::profiles(root)
+    }
+    .map_err(|_| "unavailable")?;
     let obj = args.as_object().ok_or("invalid_arguments")?;
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
