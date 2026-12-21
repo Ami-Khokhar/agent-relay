@@ -25,10 +25,10 @@ jobs:
         name: Select platform checks from the PR merge diff
         run: |
           git diff --name-only --no-renames HEAD^1 HEAD > "$RUNNER_TEMP/paths"
-          if grep -Eq '^(rust/|\.github/workflows/agent-checks\.yml)' "$RUNNER_TEMP/paths"; then
+          if grep -Eq '^(rust/|scripts/package-native\.sh|\.github/workflows/agent-checks\.yml)' "$RUNNER_TEMP/paths"; then
             echo 'rust=true' >> "$GITHUB_OUTPUT"
           fi
-          if grep -Eq '^(rust/relay/|\.github/workflows/agent-checks\.yml)' "$RUNNER_TEMP/paths"; then
+          if grep -Eq '^(rust/relay/|scripts/package-native\.sh|\.github/workflows/agent-checks\.yml)' "$RUNNER_TEMP/paths"; then
             echo 'relay=true' >> "$GITHUB_OUTPUT"
           fi
           if grep -Eq '^(src/(server|native_worker|doorway_.*|funnel_doorway)\.py|test/(relay_helpers|test_(native_worker|readonly|queued_reload|doorway_.*|screened_intake|funnel_doorway))\.py|scripts/verify\.py|\.github/workflows/agent-checks\.yml)' "$RUNNER_TEMP/paths"; then
@@ -84,5 +84,6 @@ jobs:
         run: |
           cargo test --locked --manifest-path rust/relay/Cargo.toml
           cargo build --locked --manifest-path rust/relay/Cargo.toml
+          python3 rust/relay/tests/package.py NativePackage.test_configured_target_cannot_select_stale_binary
           python3 rust/relay/tests/parity.py
           python3 rust/relay/tests/service.py

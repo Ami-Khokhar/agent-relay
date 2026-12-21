@@ -3,6 +3,7 @@ import hashlib
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import tarfile
 import tempfile
 import unittest
@@ -12,6 +13,47 @@ BUILDER = ROOT / 'scripts/package-native.sh'
 
 
 class NativePackage(unittest.TestCase):
+    def test_configured_target_cannot_select_stale_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            crate = root / 'rust/relay'
+            (crate / 'src').mkdir(parents=True)
+            (root / 'scripts').mkdir()
+            shutil.copy2(BUILDER, root / 'scripts/package-native.sh')
+            (root / 'LICENSE').write_text('fixture license\n')
+            (crate / 'Cargo.toml').write_text(
+                '[package]\nname="agent-relay"\nversion="0.1.0"\nedition="2021"\n')
+            (crate / 'Cargo.lock').write_text(
+                'version = 4\n\n[[package]]\nname = "agent-relay"\nversion = "0.1.0"\n')
+            (crate / 'src/main.rs').write_text('fn main() { println!("fresh host binary"); }\n')
+            config = crate / '.cargo/config.toml'
+            config.parent.mkdir()
+            config.write_text('[build]\ntarget = "invalid-config-target"\ntarget-dir = "wrong-target"\n')
+            for shared in (False, True):
+                target = root / 'shared' if shared else crate / 'target'
+                stale = target / 'debug/agent-relay'
+                stale.parent.mkdir(parents=True, exist_ok=True)
+                stale.write_text('#!/bin/sh\necho stale\n')
+                stale.chmod(0o755)
+                env = os.environ.copy()
+                env.pop('CARGO_BUILD_TARGET', None)
+                env.pop('CARGO_TARGET_DIR', None)
+                if shared:
+                    env['CARGO_TARGET_DIR'] = str(target)
+                output = root / ('shared-output' if shared else 'default-output')
+                result = subprocess.run([str(root / 'scripts/package-native.sh'), '--debug', '--output-dir', str(output)],
+                                        cwd=root, env=env, capture_output=True, text=True, timeout=90)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                archive = next(output.glob('*.tar.gz'))
+                with tarfile.open(archive, 'r:gz') as tar:
+                    executable = next(m for m in tar.getmembers() if m.name.endswith('/agent-relay'))
+                    binary = root / ('shared-binary' if shared else 'default-binary')
+                    binary.write_bytes(tar.extractfile(executable).read())
+                binary.chmod(0o755)
+                self.assertEqual(subprocess.check_output([str(binary), '--help'], text=True).strip(),
+                                 'fresh host binary')
+                self.assertEqual(stale.read_text(), '#!/bin/sh\necho stale\n')
+
     def test_debug_archive_checksums_and_python_free_smoke(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / 'output'
