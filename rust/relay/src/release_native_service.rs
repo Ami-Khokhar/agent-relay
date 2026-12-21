@@ -212,7 +212,7 @@ fn owned_file(path: &Path, private: bool, executable: bool) -> Result<File, Stri
     }
     Ok(file)
 }
-fn inspect_with(home: &Path, exe: &Path, kind: &str) -> Result<Value, String> {
+pub(crate) fn inspect_with(home: &Path, exe: &Path, kind: &str) -> Result<Value, String> {
     if !home.is_absolute() || !exe.is_absolute() {
         return Err("service paths must be absolute".into());
     }
@@ -375,6 +375,27 @@ mod tests {
             let value = inspect_with(&home, &binary, kind).unwrap();
             assert_eq!(value["kind"], kind);
             assert_eq!(value["port"], 43512);
+            let boundary = crate::release_native_restart::NativeService::fixture(
+                &home,
+                &binary,
+                value.clone(),
+            );
+            let mut calls = Vec::new();
+            boundary
+                .fake_restart(|args| {
+                    calls.push(args.to_vec());
+                    Ok(())
+                })
+                .unwrap();
+            if kind == "systemd" {
+                assert_eq!(
+                    calls[0],
+                    ["--user", "restart", "agent-relay-native.service"]
+                );
+            } else {
+                assert_eq!(calls[0][0..2], ["kickstart", "-k"]);
+                assert!(calls[0][2].ends_with("/com.agent-relay.native"));
+            }
             let serialized = value.to_string();
             assert!(!serialized.contains("synthetic-secret"));
             assert!(!serialized.contains(token.to_str().unwrap()));
@@ -386,6 +407,14 @@ mod tests {
             )
             .unwrap();
             assert!(inspect_with(&home, &binary, kind).is_err());
+            let mut invoked = false;
+            assert!(boundary
+                .fake_restart(|_| {
+                    invoked = true;
+                    Ok(())
+                })
+                .is_err());
+            assert!(!invoked);
             fs::write(&path, &original).unwrap();
             let foreign = package.join("foreign");
             write_exe(&foreign, "#!/bin/sh\nexit 0\n");

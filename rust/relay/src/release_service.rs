@@ -71,7 +71,7 @@ fn inspect_with(
 }
 
 // Run only fixed trusted helpers; capture bounded output and kill their process group on timeout.
-fn run(
+pub(crate) fn run(
     exe: &Path,
     args: &[String],
     input: Option<&[u8]>,
@@ -146,7 +146,7 @@ fn run(
     }
     Ok(data)
 }
-fn manager(paths: &[&str]) -> Result<PathBuf, String> {
+pub(crate) fn manager(paths: &[&str]) -> Result<PathBuf, String> {
     paths
         .iter()
         .map(PathBuf::from)
