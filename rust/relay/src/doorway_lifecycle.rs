@@ -18,7 +18,7 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS keys (
  request_id TEXT NOT NULL, config_hash TEXT NOT NULL, created INTEGER NOT NULL,
  expires INTEGER NOT NULL, status TEXT NOT NULL, relay_id TEXT, UNIQUE(principal, request_id));";
 
-fn db(root: &Path, create: bool) -> Result<Connection, String> {
+pub(crate) fn db(root: &Path, create: bool) -> Result<Connection, String> {
     if create {
         crate::doorway_read::check_sidecars(root)?;
         let path = root.join("lab.sqlite3");
@@ -57,7 +57,7 @@ fn db(root: &Path, create: bool) -> Result<Connection, String> {
     }
     crate::doorway_read::database(root, true)
 }
-fn random<const N: usize>() -> Result<[u8; N], String> {
+pub(crate) fn random<const N: usize>() -> Result<[u8; N], String> {
     let mut bytes = [0; N];
     std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut bytes))

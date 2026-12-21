@@ -7,6 +7,7 @@ mod doorway_dispatch;
 mod doorway_inbox;
 mod doorway_lifecycle;
 mod doorway_read;
+mod doorway_sync;
 mod engine;
 mod history_git;
 mod http_adapter;
