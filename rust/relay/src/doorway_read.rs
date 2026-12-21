@@ -25,15 +25,35 @@ pub(crate) struct Doorway {
 #[derive(Subcommand)]
 enum Action {
     Pending,
-    Inspect { job: String },
-    Approve { job: String, digest: String },
-    Deny { job: String },
-    Refresh { job: String },
-    ResolveUnknown { job: String },
-    KeyAdd { name: String, profiles: Vec<String> },
-    KeyRevoke { name: String },
+    Inspect {
+        job: String,
+    },
+    Approve {
+        job: String,
+        digest: String,
+    },
+    Deny {
+        job: String,
+    },
+    Refresh {
+        job: String,
+    },
+    ResolveUnknown {
+        job: String,
+    },
+    KeyAdd {
+        name: String,
+        profiles: Vec<String>,
+    },
+    KeyRevoke {
+        name: String,
+    },
     InitRunnerKey,
     SyncOnce,
+    Serve {
+        #[arg(long, default_value_t = 43128)]
+        port: u16,
+    },
 }
 
 fn plain_path(path: &Path) -> Result<PathBuf, String> {
@@ -212,7 +232,7 @@ struct Job {
     expires: i64,
     status: String,
 }
-fn state(root: &Path) -> Result<PathBuf, String> {
+pub(crate) fn state(root: &Path) -> Result<PathBuf, String> {
     let root = plain_path(root)?;
     let meta = fs::metadata(&root).map_err(|_| "cannot inspect doorway state")?;
     if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
@@ -251,7 +271,8 @@ fn query(db: &Connection, profiles: &Value, action: &Action, now: i64) -> Result
         | Action::KeyAdd { .. }
         | Action::KeyRevoke { .. }
         | Action::InitRunnerKey
-        | Action::SyncOnce => return Err("invalid read action".into()),
+        | Action::SyncOnce
+        | Action::Serve { .. } => return Err("invalid read action".into()),
         Action::Inspect { job } => {
             let row = db
                 .query_row(
@@ -339,6 +360,10 @@ pub(crate) fn run(args: Doorway) -> Result<Option<Value>, String> {
     let root = state(&root)?;
     match &args.action {
         Action::Pending | Action::Inspect { .. } => read(&root, &args.action, now).map(Some),
+        Action::Serve { port } => {
+            crate::doorway_server::serve(&root, *port)?;
+            Ok(None)
+        }
         Action::InitRunnerKey => {
             crate::doorway_sync::init(&root)?;
             Ok(None)

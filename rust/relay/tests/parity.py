@@ -5,6 +5,7 @@ from doorway_dispatch import DoorwayDispatch
 from doorway_inbox import DoorwayInbox
 from doorway_lifecycle import DoorwayLifecycle
 from doorway_sync import DoorwaySync
+from doorway_mcp import DoorwayMcp
 import json
 import http.server
 import threading

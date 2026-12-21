@@ -11,7 +11,7 @@ use std::{
 };
 
 // Reject duplicate members at every depth, rather than silently keeping the last.
-struct Strict(Value);
+pub(crate) struct Strict(pub(crate) Value);
 impl<'de> Deserialize<'de> for Strict {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct V;
