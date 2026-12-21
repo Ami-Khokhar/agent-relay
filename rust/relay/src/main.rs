@@ -26,6 +26,7 @@ mod release_operations;
 mod release_prepare;
 mod release_proof;
 mod release_receipt;
+mod release_running;
 mod release_service;
 mod release_stage;
 mod release_status;
@@ -91,6 +92,7 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum Release {
+    CheckRunning,
     Activate {
         #[arg(long)]
         transaction_id: String,
@@ -448,6 +450,12 @@ fn run_with(
         } => {
             owner()?;
             (release_checkout::inspect(&installation)?, false)
+        }
+        Command::Release {
+            action: Release::CheckRunning,
+        } => {
+            owner()?;
+            (release_running::check()?, false)
         }
         Command::Release {
             action:

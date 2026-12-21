@@ -49,6 +49,13 @@ rust/relay/tests/service_switch.py`; the previous binary must be distinct.
 This disposable test checks history across that particular switch and rollback;
 it does not establish general cross-version compatibility.
 
+`agent-relay release check-running` compares this binary's verified build commit
+with the native service's loopback `/healthz` revision. It sends no credential,
+does not follow redirects, and fails if either revision is unavailable or they
+differ. This is an unauthenticated readiness signal: another local process can
+imitate the endpoint, so a match does not prove service identity, owner access,
+or upgrade success. It does not install, activate, or restart anything.
+
 ## Configuration
 
 Set `AGENT_RELAY_URL` to an HTTP origin using a numeric loopback IP address (`127.0.0.1` or an address in `127.0.0.0/8`, or `::1`) and provide `AGENT_RELAY_TOKEN`, or configure `AGENT_RELAY_TOKEN_FILE`. The default URL is `http://127.0.0.1:43124`. The token file defaults to `~/.config/agent-relay/token`; it must be a regular file owned by the current user with no group or world permissions. The legacy `A2A_RELAY_*` names are also accepted. The client rejects hostnames such as `localhost` and non-loopback URLs, and does not follow redirects.

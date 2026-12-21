@@ -2,7 +2,7 @@ use std::io::Read;
 use std::time::Duration;
 use url::Url;
 
-fn env_first(names: &[&str]) -> Option<String> {
+pub(crate) fn env_first(names: &[&str]) -> Option<String> {
     names
         .iter()
         .filter_map(|n| std::env::var(n).ok())
@@ -46,7 +46,7 @@ pub(crate) fn token() -> Result<String, String> {
     Ok(s.to_owned())
 }
 
-fn base_url() -> Result<Url, String> {
+pub(crate) fn base_url() -> Result<Url, String> {
     let raw = env_first(&["AGENT_RELAY_URL", "A2A_RELAY_URL"]).unwrap_or_else(|| {
         let host = env_first(&["AGENT_RELAY_HOST", "A2A_RELAY_HOST"])
             .unwrap_or_else(|| "127.0.0.1".into());
