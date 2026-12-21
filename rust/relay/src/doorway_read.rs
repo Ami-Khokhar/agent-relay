@@ -32,6 +32,8 @@ enum Action {
     ResolveUnknown { job: String },
     KeyAdd { name: String, profiles: Vec<String> },
     KeyRevoke { name: String },
+    InitRunnerKey,
+    SyncOnce,
 }
 
 fn plain_path(path: &Path) -> Result<PathBuf, String> {
@@ -247,7 +249,9 @@ fn query(db: &Connection, profiles: &Value, action: &Action, now: i64) -> Result
         | Action::Refresh { .. }
         | Action::ResolveUnknown { .. }
         | Action::KeyAdd { .. }
-        | Action::KeyRevoke { .. } => return Err("invalid read action".into()),
+        | Action::KeyRevoke { .. }
+        | Action::InitRunnerKey
+        | Action::SyncOnce => return Err("invalid read action".into()),
         Action::Inspect { job } => {
             let row = db
                 .query_row(
@@ -335,6 +339,21 @@ pub(crate) fn run(args: Doorway) -> Result<Option<Value>, String> {
     let root = state(&root)?;
     match &args.action {
         Action::Pending | Action::Inspect { .. } => read(&root, &args.action, now).map(Some),
+        Action::InitRunnerKey => {
+            crate::doorway_sync::init(&root)?;
+            Ok(None)
+        }
+        Action::SyncOnce => {
+            let port = args
+                .inbox_port
+                .filter(|p| *p != 0)
+                .ok_or("sync requires --inbox-port")?;
+            println!(
+                "Imported {} pending approval(s).",
+                crate::doorway_sync::sync(&root, port, now)?
+            );
+            Ok(None)
+        }
         Action::Approve { job, digest } => {
             crate::doorway_dispatch::approve(&root, job, digest, args.relay_port, args.inbox_port)?;
             Ok(None)

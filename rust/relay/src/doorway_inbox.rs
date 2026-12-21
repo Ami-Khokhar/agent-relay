@@ -50,6 +50,43 @@ impl<'de> Deserialize<'de> for Grant {
 }
 
 pub(crate) fn authorize(root: &Path, port: u16, job: &Value, request_id: &str) -> Result<bool, ()> {
+    let mut salt = [0u8; 32];
+    File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut salt))
+        .map_err(|_| ())?;
+    let salt = salt.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let binding =
+        crate::doorway_read::fingerprint(&json!([job["approvalDigest"], salt])).map_err(|_| ())?;
+    let body = json!({"operation":"authorize", "jobId":job["job"], "connectorId":job["connectorId"], "profile":job["profile"], "requestId":request_id, "expires":job["expires"], "binding":binding});
+    let bytes = call(root, port, &body)?;
+    let grant: Grant = serde_json::from_slice(&bytes).map_err(|_| ())?;
+    if !grant.authorized && grant.binding.is_none() && grant.valid_until.is_none() {
+        // Reject explicitly present null fields too.
+        let raw: Value = serde_json::from_slice(&bytes).map_err(|_| ())?;
+        return if raw.as_object().is_some_and(|o| o.len() == 1) {
+            Ok(false)
+        } else {
+            Err(())
+        };
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| ())?
+        .as_secs() as i64;
+    let expiry = job["expires"].as_i64().ok_or(())?;
+    if grant.authorized
+        && grant.binding.as_deref() == Some(&binding)
+        && grant
+            .valid_until
+            .is_some_and(|v| now < v && v <= expiry.min(now + 5))
+    {
+        Ok(true)
+    } else {
+        Err(())
+    }
+}
+
+pub(crate) fn call(root: &Path, port: u16, body: &Value) -> Result<Vec<u8>, ()> {
     let key = crate::doorway_read::private_file(&root.join("runner.key"), 128).map_err(|_| ())?;
     let key = std::str::from_utf8(&key).map_err(|_| ())?.trim();
     let suffix = key.strip_prefix("runner_").ok_or(())?;
@@ -60,14 +97,6 @@ pub(crate) fn authorize(root: &Path, port: u16, job: &Value, request_id: &str) -
     {
         return Err(());
     }
-    let mut salt = [0u8; 32];
-    File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut salt))
-        .map_err(|_| ())?;
-    let salt = salt.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let binding =
-        crate::doorway_read::fingerprint(&json!([job["approvalDigest"], salt])).map_err(|_| ())?;
-    let body = json!({"operation":"authorize", "jobId":job["job"], "connectorId":job["connectorId"], "profile":job["profile"], "requestId":request_id, "expires":job["expires"], "binding":binding});
     let agent = ureq::AgentBuilder::new()
         .try_proxy_from_env(false)
         .redirects(0)
@@ -104,31 +133,7 @@ pub(crate) fn authorize(root: &Path, port: u16, job: &Value, request_id: &str) -
     if bytes.len() != len {
         return Err(());
     }
-    let grant: Grant = serde_json::from_slice(&bytes).map_err(|_| ())?;
-    if !grant.authorized && grant.binding.is_none() && grant.valid_until.is_none() {
-        // Reject explicitly present null fields too.
-        let raw: Value = serde_json::from_slice(&bytes).map_err(|_| ())?;
-        return if raw.as_object().is_some_and(|o| o.len() == 1) {
-            Ok(false)
-        } else {
-            Err(())
-        };
-    }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| ())?
-        .as_secs() as i64;
-    let expiry = job["expires"].as_i64().ok_or(())?;
-    if grant.authorized
-        && grant.binding.as_deref() == Some(&binding)
-        && grant
-            .valid_until
-            .is_some_and(|v| now < v && v <= expiry.min(now + 5))
-    {
-        Ok(true)
-    } else {
-        Err(())
-    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
