@@ -109,6 +109,9 @@ the token is printed once. `key-revoke NAME` revokes it and frees its name.
 `doorway --state PATH --inbox-port PORT sync-once` imports pending inbox jobs
 and reports local statuses; synchronization does not dispatch jobs.
 
+`doorway --state PATH serve --port PORT` serves scoped MCP tools on numeric
+IPv4 loopback. Submitted jobs remain pending for separate owner approval.
+
 ## Scope and limitations
 
 This is an opt-in CLI with a subset of relay operations, not a drop-in replacement for every Python client feature. Live requests require the relay to be running and credentials to be configured. Local inspection depends on the compatible local SQLite execution ledger and its schema. Offline inspection currently supports tasks and usage; it does not provide a local snapshot of inbox, sessions, or conversation history. The parity script covers selected behavior rather than exhaustive API equivalence.
