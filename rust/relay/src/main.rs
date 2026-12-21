@@ -24,6 +24,10 @@ mod release_inventory;
 mod release_manifest;
 mod release_native_service;
 mod release_operations;
+#[allow(dead_code)]
+mod release_package_files;
+#[allow(dead_code)]
+mod release_package_swap;
 mod release_prepare;
 mod release_proof;
 mod release_receipt;
