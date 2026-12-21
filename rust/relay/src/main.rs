@@ -2,6 +2,7 @@ mod adapter;
 mod artifact_delivery;
 mod client;
 mod console_data;
+mod console_mutation;
 mod console_server;
 mod console_session;
 mod conversations;

@@ -8,6 +8,7 @@ from doorway_sync import DoorwaySync
 from doorway_mcp import DoorwayMcp
 from doorway_authority import DoorwayAuthority
 from console import ConsoleTests
+from console_controls import ConsoleControls
 import json
 import http.server
 import threading

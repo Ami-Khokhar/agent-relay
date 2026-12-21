@@ -21,6 +21,10 @@ pub(crate) struct Console {
     team_db: Option<PathBuf>,
     #[arg(long)]
     show_conversation_text: bool,
+    #[arg(long)]
+    allow_key_management: bool,
+    #[arg(long)]
+    allow_job_denial: bool,
 }
 struct Request {
     method: String,
@@ -254,8 +258,8 @@ fn handle(
                     &names,
                     now,
                     cfg.show_conversation_text,
-                    false,
-                    false,
+                    cfg.allow_key_management,
+                    cfg.allow_job_denial,
                 )
             })();
             match result {
@@ -316,8 +320,27 @@ fn handle(
                 .is_none()
         {
             fail(stream, 403, "session_or_csrf_required");
-        } else {
+            return;
+        }
+        if (suffix == "/jobs/deny" && !cfg.allow_job_denial)
+            || (suffix.starts_with("/keys") && !cfg.allow_key_management)
+        {
             fail(stream, 403, "mutation_disabled");
+            return;
+        }
+        let Some(data) = req.payload() else {
+            fail(stream, 400, "invalid_request");
+            return;
+        };
+        match crate::console_mutation::mutate(&cfg.inbox_state, &cfg.local_state, suffix, &data) {
+            Ok(value) => json_response(stream, 200, value, None),
+            Err(crate::console_mutation::Error::Invalid) => fail(stream, 400, "invalid_request"),
+            Err(crate::console_mutation::Error::Conflict) => {
+                fail(stream, 409, "operation_not_available")
+            }
+            Err(crate::console_mutation::Error::Unavailable) => {
+                fail(stream, 503, "lab_unavailable")
+            }
         }
         return;
     }

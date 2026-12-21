@@ -119,7 +119,9 @@ aliases, initialize `runner.key`, and use `inbox-key-add NAME PROFILE...`.
 Launch `agent-relay console --inbox-state PATH --local-state PATH` from a private
 terminal for the read-only owner console. Its one-use code starts a short-lived
 browser session. Conversation text requires `--team-db PATH` and
-`--show-conversation-text`; mutation controls are disabled.
+`--show-conversation-text`. Connector management and pending job denial remain
+disabled unless started with `--allow-key-management` and `--allow-job-denial`,
+respectively. Connector secrets appear only in the creation or replacement response.
 
 ## Scope and limitations
 
