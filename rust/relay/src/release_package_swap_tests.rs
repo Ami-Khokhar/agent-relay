@@ -10,8 +10,10 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("native-package-swap-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("native-package-swap-{}", uuid::Uuid::new_v4()));
         fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let candidate = dir.join("candidate");
         fs::write(dir.join(BIN), b"original executable").unwrap();
