@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT / 'src'))
 sys.path.insert(0, str(ROOT / 'test'))
 from relay_helpers import Relay, PYTHON
 import artifact_store
+from execution_history import ExecutionHistory
 import delivery
 import team_history
 from teams import TeamStore
@@ -530,6 +531,80 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
     def test_timeout(self):
         task = self.submit('slow', 'timeout', timeoutMs=100)
         self.assertEqual(self.wait(task)['status'], 'timed_out')
+
+    def test_python_rust_python_ledger_roundtrip(self):
+        # Python creates the original ledger before the native process opens it.
+        self.stop()
+        state = Path(self.tmp.name) / 'roundtrip-state'
+        state.mkdir(mode=0o700)
+        ledger_path = state / 'executions.sqlite3'
+        ledger = ExecutionHistory(ledger_path)
+        try:
+            ledger.record({'id': 'python-root', 'rootTaskId': 'python-root', 'depth': 0,
+                           'sessionId': 'session-fixture', 'agentId': 'echo',
+                           'workflowId': 'workflow-fixture', 'stepId': 'step-fixture',
+                           'teamId': 'team-fixture', 'assignmentId': 'assignment-fixture',
+                           'participantId': 'participant-fixture', 'status': 'completed',
+                           'createdAt': '2024-01-01T00:00:00.000Z',
+                           'startedAt': '2024-01-01T00:00:01.000Z',
+                           'finishedAt': '2024-01-01T00:00:03.000Z',
+                           'input': 'sensitive fixture input', 'output': 'sensitive fixture output',
+                           '_usage': {'inputTokens': 17, 'outputTokens': 9}})
+            ledger.record({'id': 'python-child', 'parentTaskId': 'python-root',
+                           'rootTaskId': 'python-root', 'depth': 1, 'agentId': 'echo',
+                           'sessionId': 'session-fixture', 'workflowId': 'workflow-fixture',
+                           'stepId': 'child-step', 'status': 'running',
+                           'createdAt': '2024-01-01T00:00:04.000Z',
+                           'startedAt': '2024-01-01T00:00:05.000Z',
+                           'inputChars': 12, '_usage': {'inputTokens': 5}})
+        finally:
+            ledger.close()
+        self.env['AGENT_RELAY_STATE_DIR'] = str(state)
+        self.env['XDG_STATE_HOME'] = str(state)
+        self.start()
+        code, native_history = self.request('GET', '/v1/history/tasks')
+        self.assertEqual(code, 200)
+        rows = {row['id']: row for row in native_history['tasks']}
+        self.assertEqual(set(rows), {'python-root', 'python-child'})
+        root, child = rows['python-root'], rows['python-child']
+        self.assertEqual(root['status'], 'completed')
+        self.assertEqual((root['inputTokens'], root['outputTokens'], root['runtimeMs']), (17, 9, 2000))
+        self.assertEqual((root['teamId'], root['assignmentId'], root['participantId']),
+                         ('team-fixture', 'assignment-fixture', 'participant-fixture'))
+        self.assertEqual((child['parentTaskId'], child['rootTaskId'], child['depth']),
+                         ('python-root', 'python-root', 1))
+        self.assertEqual((child['sessionId'], child['workflowId'], child['stepId']),
+                         ('session-fixture', 'workflow-fixture', 'child-step'))
+        self.assertEqual(child['status'], 'interrupted')
+        self.assertIsNotNone(child['finishedAt'])
+        self.assertIsNone(child['runtimeMs'])
+        self.assertEqual(child['inputTokens'], 5)
+        self.assertNotIn('sensitive fixture', json.dumps(native_history))
+        code, usage = self.request('GET', '/v1/history/usage?workflowId=workflow-fixture')
+        self.assertEqual(code, 200)
+        self.assertEqual((usage['totals']['taskCount'], usage['totals']['inputTokens'],
+                          usage['totals']['outputTokens']), (2, 22, 9))
+        self.assertEqual(usage['totals']['outputTokensMissing'], 1)
+        created = self.submit(text='new native fixture', requestId='roundtrip-native')
+        self.assertEqual(self.wait(created)['status'], 'completed')
+        self.stop()
+        ledger = ExecutionHistory(ledger_path)
+        try:
+            rows = {row['id']: row for row in ledger.tasks({})['tasks']}
+            self.assertEqual(set(rows), {'python-root', 'python-child', created['id']})
+            self.assertEqual(rows['python-root'], root)
+            self.assertEqual(rows['python-child'], child)
+            native = rows[created['id']]
+            self.assertEqual(native['status'], 'completed')
+            self.assertEqual(native['agentId'], 'echo')
+            self.assertEqual(native['rootTaskId'], created['id'])
+            self.assertEqual(native['inputChars'], len('new native fixture'))
+            self.assertNotIn('new native fixture', json.dumps(rows))
+            totals = ledger.usage({})['totals']
+            self.assertEqual((totals['taskCount'], totals['inputTokens'], totals['outputTokens']),
+                             (3, 22, 9))
+        finally:
+            ledger.close()
 
     def test_restart_history(self):
         task = self.submit(text='persisted', requestId='persisted-id')
