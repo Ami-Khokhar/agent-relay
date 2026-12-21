@@ -23,6 +23,12 @@ notes, and checksums for its contents. Use `--debug` for a development build.
 The binary does not require Python at runtime; it requires a compatible host OS,
 architecture, and system libraries. Building does not install or start a service.
 
+The internal executable swap primitive requires the package directory to be
+private to its owner (mode 0700), including when an archive was extracted with
+broader directory permissions. It replaces only `agent-relay`; it does not
+update `SHA256SUMS`, the installer, license, or other archive files. No CLI
+currently exposes this primitive, and it does not restart a service.
+
 After extracting the archive, a non-root owner can opt in to a separate user
 service with `./install-native-service.sh install --token-file /absolute/token
 --agents-file /absolute/agents.json`. Provide an owner-only token file and a
