@@ -26,6 +26,13 @@ impl NativeService {
         service.verify()?;
         Ok(service)
     }
+    pub(crate) fn capture_with(home: &Path, binary: &Path, kind: &str) -> Result<Self, String> {
+        let home = home.to_path_buf();
+        let binary = binary.canonicalize().map_err(|_| "current executable unavailable")?;
+        let receipt = crate::release_native_service::inspect_with(&home, &binary, kind)?;
+        let service = Self { home, binary, receipt };
+        service.verify()?; Ok(service)
+    }
     pub(crate) fn receipt(&self) -> &Value {
         &self.receipt
     }

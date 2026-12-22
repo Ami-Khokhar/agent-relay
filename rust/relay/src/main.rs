@@ -26,6 +26,7 @@ mod release_manifest;
 mod release_native_restart;
 mod release_native_service;
 mod release_operations;
+mod release_package_operations;
 #[allow(dead_code)]
 mod release_package_files;
 #[allow(dead_code)]
