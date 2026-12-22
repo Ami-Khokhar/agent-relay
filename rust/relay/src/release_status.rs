@@ -83,6 +83,7 @@ pub(crate) fn recoverable_barrier_phase(journal: &str, barrier: &str) -> bool {
     journal == barrier
         || match journal {
             "activated" | "rolled_back" => true,
+            "draining" => barrier == "prepared",
             "quiescent" => barrier == "draining",
             "activating" => barrier == "quiescent",
             "restarted" => barrier == "activating",

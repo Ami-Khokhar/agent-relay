@@ -20,6 +20,25 @@ const PHASES: &[&str] = &[
 const BARRIER_FREE: &[&str] = &["activated", "rolled_back"];
 const TRANSACTION_SCHEMA: &str = "agent-relay.update-transaction/v1";
 const BARRIER_SCHEMA: &str = "agent-relay.update-barrier/v1";
+#[cfg(test)]
+thread_local! {
+    static FAIL_BOUNDARY: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+pub(crate) fn inject_failure_at(boundary: u8) {
+    FAIL_BOUNDARY.with(|f| f.set(boundary));
+}
+#[cfg(test)]
+fn fail_at(boundary: u8) -> Result<(), String> {
+    FAIL_BOUNDARY.with(|f| {
+        if f.get() == boundary {
+            f.set(0);
+            Err(format!("injected failure at transition boundary {boundary}"))
+        } else {
+            Ok(())
+        }
+    })
+}
 
 pub(crate) fn transition(
     state: &Path,
@@ -110,8 +129,12 @@ pub(crate) fn transition(
     // journal before unlinking that barrier.
     if barrier_free && was_live {
         remove_barrier(&barrier_path, &update)?;
+        #[cfg(test)]
+        fail_at(2)?;
     }
     crate::release_consent::atomic_write(&journal_path, journal.to_string().as_bytes())?;
+    #[cfg(test)]
+    fail_at(1)?;
     if !barrier_free {
         let barrier_value = json!({
             "schema": BARRIER_SCHEMA,
