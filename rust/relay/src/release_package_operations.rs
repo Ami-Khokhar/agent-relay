@@ -12,6 +12,10 @@ const JOURNAL: &str = "agent-relay.update-transaction/v1";
 const BARRIER: &str = "agent-relay.update-barrier/v1";
 const INTENT: &str = "agent-relay.update-acquisition-intent/v1";
 const INTENT_FILE: &str = "acquisition-intent.json";
+// 64 KiB matches the release identity and service-definition record bounds. It
+// stays far above PATH_MAX-derived bindings (a long nested package path yields
+// a ~4.4 KiB intent) and bounds both writing and reading through one policy.
+pub(crate) const INTENT_LIMIT: u64 = 64 * 1024;
 const DRAIN: &str = "/v1/admin/update/drain";
 const STATE: &str = "/v1/admin/update/state";
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -106,7 +110,7 @@ impl PackageOperations {
         Ok(Self { host: ctx.host, home: ctx.home, installed: ctx.installed, state, installation, candidate, binding, config, boundary, endpoint, deadline: ctx.deadline, _lock: lock, #[cfg(test)] restart_fake: None })
     }
     fn read_intent(&self) -> Result<Option<Value>, String> {
-        let Some(bytes) = crate::release_status::read(&self.state.join("update").join(INTENT_FILE), 4096)? else { return Ok(None); };
+        let Some(bytes) = crate::release_status::read(&self.state.join("update").join(INTENT_FILE), INTENT_LIMIT)? else { return Ok(None); };
         let intent: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid acquisition intent".to_string())?;
         Self::validate_intent(&intent, &self.host)?;
         let binding = device_binding(&self.state, false)?;
@@ -469,7 +473,19 @@ impl Operations for PackageOperations {
         File::open(update).and_then(|f| f.sync_all()).map_err(|_| "cannot sync update directory".into())
     }
 }
+fn serialize_intent(intent: &Value) -> Result<Vec<u8>, String> {
+    let bytes = serde_json::to_vec(intent)
+        .map_err(|e| format!("cannot serialize acquisition intent: {e}"))?;
+    if bytes.len() as u64 > INTENT_LIMIT {
+        return Err(format!("acquisition intent is {} bytes, exceeding the {INTENT_LIMIT}-byte limit; shorten the package or service paths and retry", bytes.len()));
+    }
+    Ok(bytes)
+}
+fn template_intent(binding: &Value) -> Value {
+    json!({"schema": INTENT, "transactionId": format!("update-{}", "0".repeat(32)), "revision": binding["priorCommit"], "requestId": "0".repeat(32), "binding": {"device": "0".repeat(32), "root": "0".repeat(64)}, "bindingDigest": binding["bindingDigest"], "nativeBinding": binding})
+}
 fn prepare_with(ctx: Context, binding: &Value) -> Result<Value, String> {
+    serialize_intent(&template_intent(binding))?;
     let mut ops = PackageOperations::open_with(ctx, binding.clone(), true)?;
     let update = ops.state.join("update");
     for name in ["transaction.json", "admission-barrier.json", INTENT_FILE] {
@@ -482,7 +498,8 @@ fn prepare_with(ctx: Context, binding: &Value) -> Result<Value, String> {
     let request_id = uuid::Uuid::new_v4().simple().to_string();
     let fingerprint = device_binding(&ops.state, false)?;
     let intent = json!({"schema": INTENT, "transactionId": id, "revision": revision, "requestId": request_id, "binding": fingerprint, "bindingDigest": ops.binding["bindingDigest"], "nativeBinding": ops.binding});
-    crate::release_consent::atomic_write(&update.join(INTENT_FILE), intent.to_string().as_bytes())?;
+    let intent_bytes = serialize_intent(&intent)?;
+    crate::release_consent::atomic_write(&update.join(INTENT_FILE), &intent_bytes)?;
     let acquired = match ops.acquire_drain(&id, &revision, &request_id) {
         Ok(acquired) => acquired,
         Err((message, keep_intent)) => {
@@ -682,6 +699,24 @@ mod tests {
         let fingerprint = device_binding(&f.state, false).unwrap();
         let intent = json!({"schema": INTENT, "transactionId": id, "revision": PRIOR, "requestId": request, "binding": fingerprint, "bindingDigest": f.binding["bindingDigest"], "nativeBinding": f.binding});
         crate::release_consent::atomic_write(&intent_path(f), intent.to_string().as_bytes()).unwrap();
+    }
+    fn rehash_binding(mut binding: Value, package_path: String) -> Value {
+        binding["packagePath"] = json!(package_path);
+        binding.as_object_mut().unwrap().remove("bindingDigest");
+        let digest = crate::release_consent::digest(&binding);
+        binding["bindingDigest"] = json!(digest);
+        binding
+    }
+    fn intent_value(binding: &Value, fingerprint: &Value) -> Value {
+        json!({"schema": INTENT, "transactionId": "update-0123456789abcdef0123456789abcdef", "revision": PRIOR, "requestId": "0123456789abcdef0123456789abcdef", "binding": fingerprint, "bindingDigest": binding["bindingDigest"], "nativeBinding": binding})
+    }
+    fn valid_intent(binding: &Value, pad: &str) -> Value {
+        let mut intent = intent_value(
+            binding,
+            &json!({"device": "0".repeat(32), "root": "0".repeat(64)}),
+        );
+        intent["pad"] = json!(pad);
+        intent
     }
     fn set_phase(f: &F, name: &str, phase: &str) {
         let path = f.state.join("update").join(name);
@@ -964,6 +999,106 @@ mod tests {
         let before = fs::read(&barrier).unwrap();
         assert!(ops.read_checked().unwrap_err().contains("disagree"));
         assert_eq!(fs::read(&barrier).unwrap(), before);
+    }
+    #[test]
+    fn intent_size_limit_is_measured_in_bytes_with_actionable_error() {
+        let f = fixture();
+        let base = valid_intent(&f.binding, "");
+        let base_len = serde_json::to_vec(&base).unwrap().len();
+        let pad_len = INTENT_LIMIT as usize - base_len;
+
+        let mut exact = base.clone();
+        exact["pad"] = json!("a".repeat(pad_len));
+        assert_eq!(serialize_intent(&exact).unwrap().len() as u64, INTENT_LIMIT);
+
+        let mut over = base.clone();
+        over["pad"] = json!("a".repeat(pad_len + 1));
+        let err = serialize_intent(&over).unwrap_err();
+        assert_eq!(err, format!("acquisition intent is {} bytes, exceeding the {INTENT_LIMIT}-byte limit; shorten the package or service paths and retry", INTENT_LIMIT + 1));
+
+        // A 3-byte character keeps the char count below the limit while byte length decides.
+        let mut utf8_exact = base.clone();
+        let pad = format!("{}{}", "€".repeat(pad_len / 3), "a".repeat(pad_len % 3));
+        assert!(pad.chars().count() < pad_len);
+        utf8_exact["pad"] = json!(pad);
+        assert_eq!(
+            serialize_intent(&utf8_exact).unwrap().len() as u64,
+            INTENT_LIMIT
+        );
+
+        let mut utf8_over = base;
+        let pad = "€".repeat(pad_len / 3 + 1);
+        assert!(pad.chars().count() < pad_len);
+        let expected = base_len + pad.len();
+        assert!(expected > INTENT_LIMIT as usize);
+        utf8_over["pad"] = json!(pad);
+        let err = serialize_intent(&utf8_over).unwrap_err();
+        assert_eq!(err, format!("acquisition intent is {expected} bytes, exceeding the {INTENT_LIMIT}-byte limit; shorten the package or service paths and retry"));
+    }
+    #[test]
+    fn oversized_binding_is_rejected_before_any_state_or_pause() {
+        let f = fixture();
+        let fake = new_fake();
+        let binding = rehash_binding(f.binding.clone(), format!("/{}", "a/".repeat(40_000)));
+        let err = prepare_with(ctx(&f, fake.clone()), &binding).unwrap_err();
+        assert!(
+            err.contains("acquisition intent is")
+                && err.contains("exceeding the 65536-byte limit")
+                && err.contains("shorten the package or service paths and retry"),
+            "{err}"
+        );
+        assert_eq!(fake.borrow().requests, 0);
+        assert!(!f.state.exists());
+        let update = f.state.join("update");
+        assert!(!update.exists());
+        for name in [
+            INTENT_FILE,
+            "transaction.json",
+            "admission-barrier.json",
+            "transaction.lock",
+        ] {
+            assert!(!update.join(name).exists(), "{name} exists");
+        }
+        assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
+    }
+    #[test]
+    fn long_path_intent_above_4096_bytes_is_readable() {
+        let f = fixture();
+        let fake = new_fake();
+        let mut ops = open_ops(&f, fake.clone(), true).unwrap();
+        let fingerprint = device_binding(&f.state, false).unwrap();
+        let mut path = format!("/{}", "a/".repeat(1_407));
+        let mut binding = rehash_binding(f.binding.clone(), path.clone());
+        let size = serde_json::to_vec(&intent_value(&binding, &fingerprint))
+            .unwrap()
+            .len();
+        let diff = 4396usize.checked_sub(size).unwrap();
+        path.push_str(&"a".repeat(diff));
+        binding = rehash_binding(f.binding.clone(), path.clone());
+        let intent = intent_value(&binding, &fingerprint);
+        let bytes = serialize_intent(&intent).unwrap();
+        assert_eq!(bytes.len(), 4396);
+        assert!(bytes.len() > 4096);
+        crate::release_consent::atomic_write(&intent_path(&f), &bytes).unwrap();
+        ops.binding = binding;
+        let read = ops.read_intent().unwrap().unwrap();
+        assert_eq!(read, intent);
+        assert_eq!(read["nativeBinding"]["packagePath"], json!(path));
+    }
+    #[test]
+    fn normal_prepare_intent_is_within_limit_and_readable_through_read_intent() {
+        let f = fixture();
+        let fake = new_fake();
+        fake.borrow_mut().intent_path = Some(intent_path(&f));
+        let prepared = prep(&f, fake.clone()).unwrap();
+        let seen = fake.borrow().intent_seen.clone().unwrap();
+        let bytes = serialize_intent(&seen).unwrap();
+        assert!(bytes.len() as u64 <= INTENT_LIMIT);
+        assert_eq!(seen["transactionId"], prepared["transactionId"]);
+        assert!(!intent_path(&f).exists());
+        crate::release_consent::atomic_write(&intent_path(&f), &bytes).unwrap();
+        let ops = open_ops(&f, fake.clone(), false).unwrap();
+        assert_eq!(ops.read_intent().unwrap().unwrap(), seen);
     }
     #[test]
     fn repeated_recovery_repairs_interrupted_writes_without_duplicate_activation() {
