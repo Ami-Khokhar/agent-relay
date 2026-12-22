@@ -50,9 +50,10 @@ this document changing with it.
 
 ## 2. scripts/install-native-service.sh (native service installer)
 
-- **Current command:** none on `main` — the file does not exist there
-  (pinned by `test_native_installer_and_commands_are_absent_from_main`).
-  The current way to run a supervised relay is section 1.
+- **Current command:** none by default on `main` — the default installer
+  in section 1 installs the Python service and CLI wrapper and does not
+  invoke this script, whether or not it exists in the checkout (pinned by
+  `test_default_installer_installs_python_runtime_not_native`).
 - **Rust replacement:** on `feat/native-managed-restart` @ `1432ad3` only:
   `./install-native-service.sh install --token-file PATH --agents-file PATH [--port PORT]`
   and `... uninstall`, for the binary shipped by
@@ -68,7 +69,8 @@ this document changing with it.
   artifact service, timer, or CLI wrapper, the packaged binary must sit
   beside the script as `./agent-relay`, and uninstall deliberately retains
   state and credentials. Root and worker/team contexts are refused.
-- **Smoke command:** on `main`, `test ! -e scripts/install-native-service.sh`.
+- **Smoke command:** the pinned default-install test above (temporary
+  HOME, fake service manager) proves the native path is not the default.
   On the managed branch, the temporary-HOME, fake-manager run in
   `rust/relay/tests/service_install.py`.
 
@@ -269,6 +271,6 @@ this document changing with it.
   `--allow-job-denial`.
 - **Smoke command:** in a temp state dir, follow `docs/cloud-doorway.md`:
   `python3 -m src.cloud_doorway --state <temp> key-add toy-connector toy-check`
-  then `python3 -m src.cloud_doorway --state <temp> pending`; the port
-  map is pinned by `test_native_installer_and_commands_are_absent_from_main`
-  for the Rust side.
+  then `python3 -m src.cloud_doorway --state <temp> pending`; that this
+  Rust command is not the default is pinned by
+  `test_default_installer_installs_python_runtime_not_native`.

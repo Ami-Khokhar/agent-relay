@@ -242,15 +242,59 @@ class OnboardingPin(unittest.TestCase):
 
 
 class NativeNotOnMainPin(unittest.TestCase):
-    def test_native_installer_and_commands_are_absent_from_main(self):
-        # Cutover guard: when the Rust branches land, this test and the doc
-        # must change together. Nothing here switches a default.
-        self.assertFalse((ROOT / "scripts/install-native-service.sh").exists())
-        self.assertFalse((ROOT / "scripts/package-native.sh").exists())
-        main_rs = (ROOT / "rust/relay/src/main.rs").read_text(encoding="utf-8")
-        self.assertNotIn("release_native_service", main_rs)
-        self.assertNotIn("doorway_read", main_rs)
-        self.assertNotIn("console_server", main_rs)
+    def test_default_installer_installs_python_runtime_not_native(self):
+        # Finding 6 (#717): exercise the default launch path, not file
+        # absence. The no-flag install runs in a temp HOME with fake
+        # launchctl/systemctl shims first on PATH, so no real service
+        # manager is touched. The optional native installer/binary may
+        # exist in the checkout; the default must still select Python.
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+            fakebin = Path(tmp) / "fakebin"
+            fakebin.mkdir()
+            manager_log = Path(tmp) / "manager.log"
+            manager_log.write_text("", encoding="utf-8")
+            shim = '#!/bin/sh\nprintf "%s\\n" "$0 $*" >> "$FAKE_MANAGER_LOG"\n'
+            for name in ("launchctl", "systemctl"):
+                tool = fakebin / name
+                tool.write_text(shim, encoding="utf-8")
+                tool.chmod(0o755)
+            env = base_env(home)
+            env["AGENT_RELAY_DIR"] = str(ROOT)
+            env["FAKE_MANAGER_LOG"] = str(manager_log)
+            env["PATH"] = f"{fakebin}{os.pathsep}{env.get('PATH', '')}"
+            result = run(["bash", ROOT / "scripts/install-service.sh"], env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            definitions = {}
+            for folder in (home / "Library/LaunchAgents",
+                           home / ".config/systemd/user"):
+                if folder.is_dir():
+                    for path in folder.iterdir():
+                        if path.is_file():
+                            definitions[path.name] = path.read_text(encoding="utf-8")
+            self.assertTrue(definitions,
+                            "default install wrote no service/unit in temp HOME")
+            joined = "\n".join(definitions.values())
+            self.assertIn(str(ROOT / "src/server.py"), joined)
+            self.assertIn("release_discovery.py", joined)
+            self.assertNotIn("agent-relay-native", joined)
+            self.assertNotIn("install-native-service", joined)
+            wrapper = home / ".local/bin/agent-relay"
+            self.assertTrue(wrapper.is_file(),
+                            "default install wrote no agent-relay command")
+            # The installer %q-escapes the checkout path in the wrapper.
+            wrapper_text = wrapper.read_text(encoding="utf-8").replace("\\ ", " ")
+            self.assertIn(str(ROOT / "src/cli.py"), wrapper_text)
+            self.assertNotIn("native", wrapper_text)
+            info = run([wrapper, "info"], env)
+            self.assertEqual(info.returncode, 0, info.stdout + info.stderr)
+            self.assertIn("relay: http://127.0.0.1:43124", info.stdout)
+            self.assertIn(f"token: {home}/.config/agent-relay/token", info.stdout)
+            self.assertIn(f"checkout: {ROOT}", info.stdout)
+            manager = manager_log.read_text(encoding="utf-8")
+            self.assertIn("agent-relay", manager)
+            self.assertNotIn("native", manager)
 
 
 if __name__ == "__main__":
