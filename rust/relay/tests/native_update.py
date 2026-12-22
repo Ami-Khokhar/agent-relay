@@ -93,8 +93,8 @@ class NativeUpdate(unittest.TestCase):
         previous, target = os.environ.get('RELAY_PREVIOUS_NATIVE_BINARY'), os.environ.get('RELAY_NATIVE_BINARY')
         if bool(previous) != bool(target):
             self.fail('set both RELAY_PREVIOUS_NATIVE_BINARY and RELAY_NATIVE_BINARY, or neither')
-        for failing in (False, True):
-            with self.subTest(failing=failing), tempfile.TemporaryDirectory() as tmp:
+        for scenario in ('success', 'rollback', 'interrupted', 'uncertain'):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve()
                 home = root / 'home'
                 home.mkdir(mode=0o700)
@@ -120,8 +120,9 @@ class NativeUpdate(unittest.TestCase):
                 fake_bin.mkdir()
                 fake_bin.chmod(0o700)
                 control = root / 'manager.sock'
-                manager_log, failed_starts, children = [], [], []
-                active, fail_next = [None], [False]
+                manager_log, failed_starts, failed_binaries, children = [], [], [], []
+                active, fail_next, interrupt = [None], [False], [False]
+                trigger = root / 'interrupt-apply'
                 guard = threading.Lock()
                 service_state = home / '.local/state/agent-relay-native-service'
                 daemon_env = {'HOME': str(home), 'PATH': '/usr/bin:/bin', 'AGENT_RELAY_HOST': '127.0.0.1',
@@ -149,20 +150,30 @@ class NativeUpdate(unittest.TestCase):
                         children.append(child)
 
                 def restart():
+                    if interrupt[0]:
+                        stop_active()
+                        return 0, ''
                     if not fail_next[0]:
                         start_active()
                         return 0, ''
                     fail_next[0] = False
-                    broken = subprocess.Popen([str(old_package / 'agent-relay'), 'serve'], env=daemon_env,
-                                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    try:
-                        code = broken.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        broken.kill()
-                        code = broken.wait(timeout=5)
+                    # The old daemon exits here, so its in-memory pause is lost.
+                    stop_active()
+                    with socket.socket() as blocker:
+                        blocker.bind(('127.0.0.1', 0))
+                        blocker.listen()
+                        child_env = dict(daemon_env, AGENT_RELAY_PORT=str(blocker.getsockname()[1]))
+                        broken = subprocess.Popen([str(old_package / 'agent-relay'), 'serve'], env=child_env,
+                                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        try:
+                            code = broken.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            broken.kill()
+                            code = broken.wait(timeout=5)
                     with guard:
                         children.append(broken)
-                    failed_starts.append(code)
+                        failed_starts.append(code)
+                        failed_binaries.append((old_package / 'agent-relay').read_bytes())
                     return 1, ''
 
                 class Manager(socketserver.StreamRequestHandler):
@@ -188,11 +199,18 @@ class NativeUpdate(unittest.TestCase):
                 thread = threading.Thread(target=server.serve_forever, daemon=True)
                 thread.start()
                 manager = fake_bin / ('systemctl' if platform == 'linux' else 'launchctl')
-                manager.write_text(f'#!{sys.executable}\nimport json, socket, sys\n'
-                                   f's = socket.socket(socket.AF_UNIX)\ns.connect({str(control)!r})\n'
-                                   f's.sendall(json.dumps({{\'args\': sys.argv[1:]}}).encode() + b\'\\n\')\n'
-                                   f'r = json.loads(s.makefile(\'rb\').readline())\n'
-                                   f'sys.stdout.write(r[\'output\'])\nsys.exit(r[\'status\'])\n')
+                manager.write_text(
+                    f'#!{sys.executable}\n'
+                    'import json, os, signal, socket, sys\n'
+                    f's = socket.socket(socket.AF_UNIX)\ns.connect({str(control)!r})\n'
+                    "s.sendall(json.dumps({'args': sys.argv[1:]}).encode() + b'\\n')\n"
+                    "r = json.loads(s.makefile('rb').readline())\n"
+                    f'trigger = {str(trigger)!r}\n'
+                    "if os.path.exists(trigger) and (sys.argv[1:3] == ['--user', 'restart'] or sys.argv[1:2] == ['kickstart']):\n"
+                    '    os.unlink(trigger)\n'
+                    '    os.kill(os.getppid(), signal.SIGKILL)\n'
+                    '    sys.exit(137)\n'
+                    "sys.stdout.write(r['output'])\nsys.exit(r['status'])\n")
                 manager.chmod(0o755)
                 env = os.environ.copy()
                 for key in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID',
@@ -277,7 +295,7 @@ class NativeUpdate(unittest.TestCase):
                                 'publishedAt': '2026-01-01T00:00:00Z', 'assetUpdatedAt': '2026-01-01T00:00:00Z'}
                     write_private(root / 'identity.json', json.dumps(identity))
                     first_task = submit('before update')
-                    if not failing:
+                    if scenario == 'success':
                         recover_tx = prepare()
                         recovered = cli('release', 'recover-native', recover_tx, '--wait-seconds', '5', check=0)
                         self.assertEqual(json.loads(recovered.stdout)['phase'], 'rolled_back')
@@ -290,18 +308,55 @@ class NativeUpdate(unittest.TestCase):
                         self.assertEqual((old_package / 'agent-relay').read_bytes(), new_bytes)
                         self.assertIsNone(json.loads(cli('release', 'status-native', check=0).stdout)['transaction'])
                         self.assertNotEqual(submit('after successful update'), first_task)
-                    else:
+                    elif scenario == 'rollback':
                         transaction = prepare()
                         fail_next[0] = True
                         failed = cli('release', 'apply-native', '--transaction-id', transaction, '--wait-seconds', '2')
                         self.assertNotEqual(failed.returncode, 0)
                         self.assertIn('activation failed', failed.stderr)
+                        self.assertEqual(failed_binaries, [new_bytes])
+                        self.assertTrue(failed_starts and failed_starts[0] != 0)
                         self.assertEqual((old_package / 'agent-relay').read_bytes(), old_bytes)
                         self.assertIsNone(json.loads(cli('release', 'status-native', check=0).stdout)['transaction'])
                         self.assertEqual(wait_ready(prior_commit), prior_commit)
                         self.assertIsNone(active[0].poll())
+                        self.assertFalse((old_package / '.agent-relay-native-swap').exists())
                         submit('after failed update rollback')
-                        self.assertTrue(failed_starts and failed_starts[0] != 0)
+                        restarts = [a for a in manager_log if a[:2] == ['--user', 'restart'] or a[:1] == ['kickstart']]
+                        self.assertGreaterEqual(len(restarts), 2)
+                    else:
+                        transaction = prepare()
+                        interrupt[0] = True
+                        trigger.write_text('interrupt\n')
+                        killed = subprocess.run([str(old_package / 'agent-relay'), 'release', 'apply-native',
+                                                 '--transaction-id', transaction, '--wait-seconds', '2'],
+                                                env=env, capture_output=True, text=True, timeout=45)
+                        interrupt[0] = False
+                        self.assertLess(killed.returncode, 0)
+                        self.assertEqual((old_package / 'agent-relay').read_bytes(), new_bytes)
+                        update = service_state / 'xdg/agent-relay/update'
+                        journal, barrier = update / 'transaction.json', update / 'admission-barrier.json'
+                        swap = old_package / '.agent-relay-native-swap'
+                        backup = swap / 'old'
+                        self.assertTrue(journal.exists() and barrier.exists() and backup.exists())
+                        self.assertEqual(json.loads(cli('release', 'status-native', check=0).stdout)['transaction']['transactionId'], transaction)
+                        if scenario == 'uncertain':
+                            start_active()
+                            self.assertEqual(wait_ready(target_commit), target_commit)
+                            refused = cli('release', 'recover-native', transaction, '--wait-seconds', '2')
+                            self.assertNotEqual(refused.returncode, 0)
+                            self.assertIn('retry recovery', refused.stderr)
+                            self.assertTrue(journal.exists() and barrier.exists() and backup.exists())
+                            self.assertEqual((old_package / 'agent-relay').read_bytes(), new_bytes)
+                            self.assertEqual(json.loads(cli('release', 'status-native', check=0).stdout)['transaction']['transactionId'], transaction)
+                            stop_active()
+                        recovered = cli('release', 'recover-native', transaction, '--wait-seconds', '5', check=0)
+                        self.assertEqual(json.loads(recovered.stdout)['phase'], 'rolled_back')
+                        self.assertEqual((old_package / 'agent-relay').read_bytes(), old_bytes)
+                        self.assertFalse(swap.exists() and journal.exists() and barrier.exists())
+                        self.assertIsNone(json.loads(cli('release', 'status-native', check=0).stdout)['transaction'])
+                        self.assertEqual(wait_ready(prior_commit), prior_commit)
+                        submit('after interrupted activation recovery')
                         self.assertTrue(any('restart' in ' '.join(a) or 'kickstart' in ' '.join(a) for a in manager_log))
                 finally:
                     subprocess.run([str(old_package / 'install-native-service.sh'), 'uninstall'],
