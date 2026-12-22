@@ -1,8 +1,12 @@
 """Exercise the owner native package update workflow with two builds and a fake manager."""
+import fcntl
 import hashlib
+import http.client
+import http.server
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import socketserver
 import subprocess
@@ -367,6 +371,554 @@ class NativeUpdate(unittest.TestCase):
                     server.server_close()
                     self.assertTrue(all(child.poll() is not None for child in children))
 
+
+
+class _LoopbackProxy:
+    """Loopback HTTP proxy used to inject prepared crash boundaries."""
+    def __init__(self, proxy_port, real_port):
+        self.real_port = real_port
+        self.mode = 'pass'
+        self.lock = threading.Lock()
+        self.hit = threading.Event()
+        self.release = threading.Event()
+        self.records = []
+        outer = self
+        class Server(http.server.ThreadingHTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+            def handle_error(self, request, client_address):
+                pass
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+            def log_message(self, *args):
+                pass
+            def do_GET(self):
+                outer.handle(self, 'GET')
+            def do_POST(self):
+                outer.handle(self, 'POST')
+            def do_DELETE(self):
+                outer.handle(self, 'DELETE')
+        self.server = Server(('127.0.0.1', proxy_port), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+    def reset(self, mode):
+        with self.lock:
+            self.mode = mode
+        self.hit.clear()
+        self.release.clear()
+    def _close_without_response(self, handler):
+        handler.close_connection = True
+        try:
+            handler.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            handler.connection.close()
+        except OSError:
+            pass
+    def handle(self, handler, method):
+        length = int(handler.headers.get('Content-Length') or 0)
+        body = handler.rfile.read(length) if length else None
+        pathname = handler.path.split('?', 1)[0]
+        drain_post = method == 'POST' and pathname == '/v1/admin/update/drain'
+        with self.lock:
+            mode = self.mode
+        if drain_post and mode == 'hold_before':
+            self.hit.set()
+            self.release.wait(timeout=30)
+            self._close_without_response(handler)
+            return
+        try:
+            connection = http.client.HTTPConnection('127.0.0.1', self.real_port, timeout=15)
+            headers = {k: v for k, v in handler.headers.items()
+                       if k.lower() not in ('host', 'connection', 'proxy-connection', 'transfer-encoding', 'content-length')}
+            if body is not None:
+                headers['Content-Length'] = str(len(body))
+            connection.request(method, handler.path, body=body, headers=headers)
+            response = connection.getresponse()
+            data = response.read()
+            status, response_headers = response.status, response.getheaders()
+            connection.close()
+        except Exception:
+            self._close_without_response(handler)
+            return
+        self.records.append((method, pathname, status))
+        if drain_post and mode in ('withhold_after', 'drop_after'):
+            self.hit.set()
+            if mode == 'withhold_after':
+                self.release.wait(timeout=30)
+            self._close_without_response(handler)
+            return
+        try:
+            handler.send_response(status)
+            for key, value in response_headers:
+                if key.lower() in ('transfer-encoding', 'connection', 'content-length'):
+                    continue
+                handler.send_header(key, value)
+            handler.send_header('Content-Length', str(len(data)))
+            handler.end_headers()
+            handler.wfile.write(data)
+        except OSError:
+            handler.close_connection = True
+    def close(self):
+        self.release.set()
+        try:
+            self.server.shutdown()
+        finally:
+            self.thread.join(timeout=5)
+            self.server.server_close()
+
+
+def free_port(exclude=()):
+    while True:
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
+        if port not in exclude:
+            return port
+
+
+class NativeFixture:
+    """Real native package fixture: fake service manager and optional crash proxy."""
+    def __init__(self, test, root, installed_bytes, candidate_bytes, use_proxy=False):
+        self.test = test
+        self.root = root
+        self.installed_bytes, self.candidate_bytes = installed_bytes, candidate_bytes
+        self.home = root / 'home'
+        self.home.mkdir(mode=0o700)
+        self.home.chmod(0o700)
+        self.platform = 'linux' if sys.platform.startswith('linux') else 'macos'
+        self.arch = {'x86_64': 'x86_64', 'amd64': 'x86_64', 'arm64': 'arm64', 'aarch64': 'arm64'}[os.uname().machine]
+        self.old_package, self.candidate_package = root / 'old-package', root / 'candidate-package'
+        make_package(self.old_package, installed_bytes)
+        make_package(self.candidate_package, candidate_bytes)
+        self.installed = self.old_package / 'agent-relay'
+        self.token, self.agents = self.home / 'token', self.home / 'agents.json'
+        write_private(self.token, 'fixture-owner-token\n')
+        write_private(self.agents, json.dumps({'agents': [{'id': 'echo', 'type': 'command', 'command': '/bin/echo'}]}))
+        self.service_port = free_port()
+        self.daemon_port = free_port((self.service_port,)) if use_proxy else self.service_port
+        self.proxy = _LoopbackProxy(self.service_port, self.daemon_port) if use_proxy else None
+        self.fake_bin = root / 'fake-bin'
+        self.fake_bin.mkdir()
+        self.fake_bin.chmod(0o700)
+        self.control = root / 'manager.sock'
+        self.manager_log, self.children = [], []
+        self.active = [None]
+        self.guard = threading.Lock()
+        self.trigger = root / 'interrupt-apply'
+        self.service_state = self.home / '.local/state/agent-relay-native-service'
+        self.update_dir = self.service_state / 'xdg/agent-relay/update'
+        self.swap = self.old_package / '.agent-relay-native-swap'
+        self.daemon_env = {'HOME': str(self.home), 'PATH': '/usr/bin:/bin', 'AGENT_RELAY_HOST': '127.0.0.1',
+                           'AGENT_RELAY_PORT': str(self.daemon_port), 'AGENT_RELAY_STATE_DIR': str(self.service_state),
+                           'XDG_STATE_HOME': str(self.service_state / 'xdg'), 'AGENT_RELAY_AGENTS_FILE': str(self.agents),
+                           'AGENT_RELAY_TOKEN_FILE': str(self.token)}
+        outer = self
+        class Manager(socketserver.StreamRequestHandler):
+            def handle(self):
+                args = json.loads(self.rfile.readline())['args']
+                outer.manager_log.append(args)
+                status, output = 0, ''
+                if args[:2] == ['--user', 'restart'] or args[:1] == ['kickstart']:
+                    if outer.trigger.exists():
+                        outer.stop_active()
+                    else:
+                        outer.start_active()
+                elif args[:3] == ['--user', 'show', 'agent-relay-native.service']:
+                    output = 'not-found\n' if outer.active[0] is None else 'loaded\n'
+                elif args[:3] in (['--user', 'enable', '--now'], ['--user', 'disable', '--now']):
+                    (outer.start_active if 'enable' in args else outer.stop_active)()
+                elif args[:1] == ['bootstrap']:
+                    outer.start_active()
+                elif args[:1] == ['bootout']:
+                    outer.stop_active()
+                elif args[:1] == ['print'] and args[-1].endswith('/com.agent-relay.native'):
+                    status = 0 if outer.active[0] is not None else 1
+                self.wfile.write(json.dumps({'status': status, 'output': output}).encode() + b'\n')
+        self.server = socketserver.UnixStreamServer(str(self.control), Manager)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.manager = self.fake_bin / ('systemctl' if self.platform == 'linux' else 'launchctl')
+        self.manager.write_text(
+            f'#!{sys.executable}\n'
+            'import json, os, signal, socket, sys\n'
+            f's = socket.socket(socket.AF_UNIX)\ns.connect({str(self.control)!r})\n'
+            "s.sendall(json.dumps({'args': sys.argv[1:]}).encode() + b'\\n')\n"
+            "r = json.loads(s.makefile('rb').readline())\n"
+            f'trigger = {str(self.trigger)!r}\n'
+            "if os.path.exists(trigger) and (sys.argv[1:3] == ['--user', 'restart'] or sys.argv[1:2] == ['kickstart']):\n"
+            '    os.unlink(trigger)\n'
+            '    os.kill(os.getppid(), signal.SIGKILL)\n'
+            '    sys.exit(137)\n'
+            "sys.stdout.write(r['output'])\nsys.exit(r['status'])\n")
+        self.manager.chmod(0o755)
+        self.env = os.environ.copy()
+        for key in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID',
+                    'A2A_RELAY_TOKEN', 'A2A_RELAY_TOKEN_FILE', 'AGENT_RELAY_URL', 'A2A_RELAY_URL',
+                    'AGENT_RELAY_TOKEN_FILE'):
+            self.env.pop(key, None)
+        self.env.update(HOME=str(self.home), PATH=str(self.fake_bin) + os.pathsep + os.environ['PATH'],
+                        XDG_STATE_HOME=str(root / 'unrelated-shell-xdg'),
+                        AGENT_RELAY_URL=f'http://127.0.0.1:{self.service_port}', AGENT_RELAY_TOKEN='fixture-owner-token',
+                        AGENT_RELAY_TEST_SERVICE_MANAGER=str(self.manager))
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    def start_active(self):
+        self.stop_active()
+        child = subprocess.Popen([str(self.installed), 'serve'], env=self.daemon_env,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with self.guard:
+            self.active[0] = child
+            self.children.append(child)
+    def stop_active(self):
+        with self.guard:
+            child = self.active[0]
+            self.active[0] = None
+        if child is not None:
+            if child.poll() is None:
+                try:
+                    os.kill(child.pid, signal.SIGCONT)
+                except ProcessLookupError:
+                    pass
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=5)
+    def install(self):
+        result = subprocess.run([str(self.old_package / 'install-native-service.sh'), 'install', '--token-file', str(self.token),
+                                 '--agents-file', str(self.agents), '--port', str(self.service_port)],
+                                env=self.env, capture_output=True, text=True, timeout=15)
+        self.test.assertEqual(result.returncode, 0, result.stderr)
+    def cleanup(self):
+        try:
+            subprocess.run([str(self.old_package / 'install-native-service.sh'), 'uninstall'],
+                           env=self.env, capture_output=True, text=True, timeout=15)
+        finally:
+            self.stop_active()
+            if self.proxy is not None:
+                self.proxy.close()
+            self.server.shutdown()
+            self.thread.join(timeout=5)
+            self.server.server_close()
+            self.test.assertTrue(all(child.poll() is not None for child in self.children))
+    def request(self, method, path, body=None):
+        req = urllib.request.Request(f'http://127.0.0.1:{self.service_port}{path}', method=method,
+            headers={'Authorization': 'Bearer fixture-owner-token', 'Content-Type': 'application/json'},
+            data=json.dumps(body).encode() if body is not None else None)
+        try:
+            with self.opener.open(req, timeout=3) as response:
+                return response.status, json.load(response)
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+    def wait_ready(self, revision=None):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if self.active[0] is not None and self.active[0].poll() is not None:
+                self.test.fail('native daemon exited during startup')
+            try:
+                status, body = self.request('GET', '/v1/agents')
+                commit = body.get('revision', {}).get('commit') if status == 200 else None
+                if commit and (revision is None or commit == revision):
+                    return commit
+            except (OSError, urllib.error.URLError):
+                pass
+            time.sleep(0.05)
+        self.test.fail('native daemon did not become ready with a verified build revision')
+    def submit(self, text):
+        status, body = self.request('POST', '/v1/tasks', {'agentId': 'echo', 'input': text})
+        self.test.assertIn(status, (200, 202))
+        task_id = body['id']
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            if self.request('GET', '/v1/tasks/' + task_id)[1]['status'] == 'completed':
+                return task_id
+            time.sleep(0.05)
+        self.test.fail('task did not complete')
+    def cli_result(self, *args, timeout=45):
+        return subprocess.run([str(self.installed), *args], env=self.env,
+                              capture_output=True, text=True, timeout=timeout)
+    def cli(self, *args, check=0, timeout=45):
+        result = self.cli_result(*args, timeout=timeout)
+        if check is not None:
+            self.test.assertEqual(result.returncode, check, result.stdout + result.stderr)
+        return result
+    def write_release(self, tag='1.2.3'):
+        self.target_commit = probe_revision(self.candidate_package / 'agent-relay')
+        manifest_files = [{'path': f'native/{self.platform}-{self.arch}/{name}', 'mode': f'100{mode & 0o777:o}',
+                           'sha256': hashlib.sha256((self.candidate_package / name).read_bytes()).hexdigest()}
+                          for name, mode in FILES]
+        manifest = {'schema': 'agent-relay.update/v1', 'repository': 'Ami-Khokhar/agent-relay',
+                    'version': tag, 'tag': tag, 'commit': self.target_commit, 'files': manifest_files}
+        raw_manifest = json.dumps(manifest, separators=(',', ':')).encode()
+        write_private(self.root / 'manifest.json', raw_manifest)
+        identity = {'repository': 'Ami-Khokhar/agent-relay', 'releaseId': 1, 'tag': tag,
+                    'commit': self.target_commit, 'assetId': 2,
+                    'manifestDigest': hashlib.sha256(raw_manifest).hexdigest(),
+                    'publishedAt': '2026-01-01T00:00:00Z', 'assetUpdatedAt': '2026-01-01T00:00:00Z'}
+        write_private(self.root / 'identity.json', json.dumps(identity))
+    def prepare_args(self, tag='1.2.3'):
+        return ['release', 'prepare-native', '--tag', tag, '--package', str(self.candidate_package),
+                '--identity', str(self.root / 'identity.json'), '--manifest', str(self.root / 'manifest.json')]
+    def prepare(self, tag='1.2.3'):
+        result = self.cli(*self.prepare_args(tag), check=0)
+        transaction = json.loads(result.stdout)['transactionId']
+        status = json.loads(self.cli('release', 'status-native', check=0).stdout)['transaction']
+        self.test.assertEqual((status['transactionId'], status['phase']), (transaction, 'prepared'))
+        self.test.assertIn('recover-native', status['next'])
+        return transaction
+    def interrupt_apply(self):
+        transaction = self.prepare()
+        self.trigger.write_text('interrupt\n')
+        killed = self.cli_result('release', 'apply-native', '--transaction-id', transaction, '--wait-seconds', '2')
+        self.trigger.unlink(missing_ok=True)
+        self.test.assertLess(killed.returncode, 0, killed.stdout + killed.stderr)
+        self.test.assertEqual(self.installed.read_bytes(), self.candidate_bytes)
+        self.test.assertTrue((self.update_dir / 'transaction.json').exists())
+        self.test.assertTrue((self.update_dir / 'admission-barrier.json').exists())
+        self.test.assertTrue((self.swap / 'old').exists())
+        return transaction
+    def state_digests(self):
+        paths = {'installed': self.installed, 'backup': self.swap / 'old',
+                 'journal': self.update_dir / 'transaction.json',
+                 'barrier': self.update_dir / 'admission-barrier.json',
+                 'intent': self.update_dir / 'acquisition-intent.json'}
+        return {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in paths.items() if path.exists()}
+    def directory_digests(self, directory):
+        return {str(p.relative_to(directory)): hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in sorted(directory.rglob('*')) if p.is_file()}
+
+
+class NativeUpdateRegressions(unittest.TestCase):
+    def binaries(self):
+        current = Path(os.environ.get('RELAY_NATIVE_BINARY') or DEFAULT_BINARY)
+        return current
+
+    def f1_fixture(self, root):
+        current = self.binaries().read_bytes()
+        return NativeFixture(self, root, current, current + b'\n# native update regression candidate\n')
+
+    def test_recovery_refuses_unresponsive_live_daemon_and_preserves_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self.f1_fixture(Path(tmp).resolve())
+            try:
+                fixture.install()
+                fixture.wait_ready()
+                fixture.write_release()
+                transaction = fixture.interrupt_apply()
+                fixture.stop_active()
+                fixture.start_active()
+                fixture.wait_ready()
+                before = fixture.state_digests()
+                child = fixture.active[0]
+                self.assertIsNotNone(child)
+                os.kill(child.pid, signal.SIGSTOP)
+                try:
+                    refused = fixture.cli_result('release', 'recover-native', transaction, '--wait-seconds', '2')
+                    self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+                    self.assertIn('execution lock', refused.stderr)
+                    self.assertIn('retry recovery', refused.stderr)
+                    self.assertEqual(fixture.state_digests(), before)
+                finally:
+                    try:
+                        os.kill(child.pid, signal.SIGCONT)
+                    except ProcessLookupError:
+                        pass
+                self.assertEqual(json.loads(fixture.cli('release', 'status-native', check=0).stdout)['transaction']['transactionId'], transaction)
+            finally:
+                fixture.cleanup()
+
+    def test_recovery_restores_stopped_daemon_and_allows_work(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self.f1_fixture(Path(tmp).resolve())
+            try:
+                fixture.install()
+                fixture.wait_ready()
+                fixture.write_release()
+                transaction = fixture.interrupt_apply()
+                prior_commit = probe_revision(fixture.old_package / 'agent-relay')
+                fixture.stop_active()
+                recovered = fixture.cli('release', 'recover-native', transaction, '--wait-seconds', '5', check=0)
+                self.assertEqual(json.loads(recovered.stdout)['phase'], 'rolled_back')
+                self.assertEqual(fixture.installed.read_bytes(), fixture.installed_bytes)
+                self.assertFalse((fixture.swap).exists() and (fixture.update_dir / 'transaction.json').exists() and (fixture.update_dir / 'admission-barrier.json').exists())
+                self.assertIsNone(json.loads(fixture.cli('release', 'status-native', check=0).stdout)['transaction'])
+                self.assertEqual(fixture.wait_ready(prior_commit), prior_commit)
+                fixture.submit('after stopped daemon recovery')
+            finally:
+                fixture.cleanup()
+
+    def test_recovery_refuses_foreign_drain_and_leaves_it_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self.f1_fixture(Path(tmp).resolve())
+            try:
+                fixture.install()
+                fixture.wait_ready()
+                fixture.write_release()
+                transaction = fixture.interrupt_apply()
+                fixture.stop_active()
+                fixture.start_active()
+                revision = fixture.wait_ready()
+                status, foreign = fixture.request('POST', '/v1/admin/update/drain', {
+                    'transactionId': 'foreign-tx', 'revision': revision, 'requestId': 'foreign-req'})
+                self.assertEqual(status, 200, foreign)
+                capability = foreign['capability']
+                before = fixture.state_digests()
+                refused = fixture.cli_result('release', 'recover-native', transaction, '--wait-seconds', '2')
+                self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+                self.assertIn('retry recovery', refused.stderr)
+                self.assertEqual(fixture.state_digests(), before)
+                query = f'/v1/admin/update/drain?transactionId=foreign-tx&revision={revision}&capability={capability}'
+                status, held = fixture.request('GET', query)
+                self.assertEqual((status, held['held'], held['transactionId']), (200, True, 'foreign-tx'))
+                status, released = fixture.request('DELETE', '/v1/admin/update/drain', {
+                    'transactionId': 'foreign-tx', 'revision': revision, 'capability': capability})
+                self.assertEqual((status, released.get('released')), (200, True))
+                self.assertEqual(fixture.request('GET', query)[1].get('error'), 'drain_not_held')
+            finally:
+                fixture.cleanup()
+
+    def test_recovery_refuses_held_execution_lock_until_released(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self.f1_fixture(Path(tmp).resolve())
+            try:
+                fixture.install()
+                fixture.wait_ready()
+                fixture.write_release()
+                transaction = fixture.interrupt_apply()
+                prior_commit = probe_revision(fixture.old_package / 'agent-relay')
+                fixture.stop_active()
+                lock_path = fixture.service_state / 'executions.lock'
+                fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    before = fixture.state_digests()
+                    refused = fixture.cli_result('release', 'recover-native', transaction, '--wait-seconds', '2')
+                    self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+                    self.assertIn('execution lock', refused.stderr)
+                    self.assertIn('retry recovery', refused.stderr)
+                    self.assertEqual(fixture.state_digests(), before)
+                finally:
+                    os.close(fd)
+                recovered = fixture.cli('release', 'recover-native', transaction, '--wait-seconds', '5', check=0)
+                self.assertEqual(json.loads(recovered.stdout)['phase'], 'rolled_back')
+                self.assertEqual(fixture.installed.read_bytes(), fixture.installed_bytes)
+                self.assertEqual(fixture.wait_ready(prior_commit), prior_commit)
+                fixture.submit('after competing startup lock release')
+            finally:
+                fixture.cleanup()
+
+    def f2_fixture(self, root):
+        current_path = self.binaries()
+        current = current_path.read_bytes()
+        previous = os.environ.get('RELAY_PREVIOUS_NATIVE_BINARY')
+        if previous:
+            candidate = Path(previous).read_bytes()
+            self.assertNotEqual(candidate, current, 'the two builds must differ')
+        else:
+            candidate = current + b'\n# native update regression candidate\n'
+        return NativeFixture(self, root, current, candidate, use_proxy=True)
+
+    def crash_prepare(self, fixture, mode):
+        fixture.proxy.reset(mode)
+        proc = subprocess.Popen([str(fixture.installed), *fixture.prepare_args()], env=fixture.env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            self.assertTrue(fixture.proxy.hit.wait(timeout=15), 'drain POST boundary was not reached')
+            deadline = time.monotonic() + 5
+            intent_path = fixture.update_dir / 'acquisition-intent.json'
+            while time.monotonic() < deadline and not intent_path.exists():
+                time.sleep(0.02)
+            self.assertTrue(intent_path.exists(), 'acquisition intent was not persisted before the boundary')
+            proc.kill()
+            proc.wait(timeout=5)
+            stdout, stderr = proc.communicate(timeout=5)
+            self.assertLess(proc.returncode, 0, stdout + stderr)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            fixture.proxy.reset('pass')
+            fixture.proxy.release.set()
+        intent = json.loads(intent_path.read_text())
+        self.assertFalse((fixture.update_dir / 'transaction.json').exists())
+        self.assertFalse((fixture.update_dir / 'admission-barrier.json').exists())
+        return intent
+
+    def test_crash_before_and_after_pause_recovers_with_public_cli(self):
+        for scenario, mode in (('crash_before_pause', 'hold_before'),
+                               ('crash_after_pause', 'withhold_after'),
+                               ('lost_response_after_pause', 'drop_after')):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
+                fixture = self.f2_fixture(Path(tmp).resolve())
+                try:
+                    fixture.install()
+                    prior_commit = fixture.wait_ready()
+                    fixture.write_release()
+                    intent = self.crash_prepare(fixture, mode)
+                    transaction, revision = intent['transactionId'], intent['revision']
+                    self.assertEqual(revision, prior_commit)
+                    if mode == 'hold_before':
+                        self.assertFalse(any(r[0] == 'POST' and r[1] == '/v1/admin/update/drain' for r in fixture.proxy.records))
+                    else:
+                        self.assertTrue(any(r[0] == 'POST' and r[1] == '/v1/admin/update/drain' and r[2] == 200 for r in fixture.proxy.records))
+                    before_status = fixture.directory_digests(fixture.update_dir)
+                    status = json.loads(fixture.cli('release', 'status-native', check=0).stdout)['transaction']
+                    self.assertEqual((status['transactionId'], status['phase'], status['revision']),
+                                     (transaction, 'interrupted', revision))
+                    self.assertEqual(status['next'], f'agent-relay release recover-native {transaction}')
+                    self.assertEqual(fixture.directory_digests(fixture.update_dir), before_status)
+                    recovered = fixture.cli('release', 'recover-native', transaction, '--wait-seconds', '5', check=0)
+                    self.assertEqual(json.loads(recovered.stdout)['phase'], 'reconciled')
+                    self.assertFalse((fixture.update_dir / 'acquisition-intent.json').exists())
+                    self.assertIsNone(json.loads(fixture.cli('release', 'status-native', check=0).stdout)['transaction'])
+                    fixture.submit('work after interrupted acquisition recovery')
+                    cleared = fixture.cli('release', 'recover-native', transaction, '--wait-seconds', '5', check=0)
+                    self.assertEqual(json.loads(cleared.stdout)['phase'], 'cleared')
+                    self.assertIsNone(json.loads(fixture.cli('release', 'status-native', check=0).stdout)['transaction'])
+                    if scenario == 'crash_after_pause':
+                        second = fixture.prepare()
+                        applied = fixture.cli('release', 'apply-native', '--transaction-id', second, '--wait-seconds', '5', check=0)
+                        self.assertEqual(json.loads(applied.stdout)['phase'], 'activated')
+                        self.assertEqual(fixture.installed.read_bytes(), fixture.candidate_bytes)
+                        self.assertEqual(fixture.wait_ready(fixture.target_commit), fixture.target_commit)
+                        fixture.submit('work after subsequent update')
+                finally:
+                    fixture.cleanup()
+
+    def test_intent_recovery_refuses_and_preserves_foreign_drain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self.f2_fixture(Path(tmp).resolve())
+            try:
+                fixture.install()
+                revision = fixture.wait_ready()
+                fixture.write_release()
+                status, foreign = fixture.request('POST', '/v1/admin/update/drain', {
+                    'transactionId': 'foreign-tx', 'revision': revision, 'requestId': 'foreign-req'})
+                self.assertEqual(status, 200, foreign)
+                capability = foreign['capability']
+                intent = self.crash_prepare(fixture, 'hold_before')
+                transaction = intent['transactionId']
+                before = fixture.state_digests()
+                refused = fixture.cli_result('release', 'recover-native', transaction, '--wait-seconds', '2')
+                self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+                self.assertIn('foreign drain', refused.stderr)
+                self.assertIn('retry recovery', refused.stderr)
+                self.assertEqual(fixture.state_digests(), before)
+                query = f'/v1/admin/update/drain?transactionId=foreign-tx&revision={revision}&capability={capability}'
+                status, held = fixture.request('GET', query)
+                self.assertEqual((status, held['held'], held['transactionId']), (200, True, 'foreign-tx'))
+                status, released = fixture.request('DELETE', '/v1/admin/update/drain', {
+                    'transactionId': 'foreign-tx', 'revision': revision, 'capability': capability})
+                self.assertEqual((status, released.get('released')), (200, True))
+                self.assertEqual(fixture.request('GET', query)[1].get('error'), 'drain_not_held')
+                recovered = fixture.cli('release', 'recover-native', transaction, '--wait-seconds', '5', check=0)
+                self.assertEqual(json.loads(recovered.stdout)['phase'], 'reconciled')
+                self.assertFalse((fixture.update_dir / 'acquisition-intent.json').exists())
+                fixture.submit('work after foreign hold release')
+            finally:
+                fixture.cleanup()
 
 if __name__ == '__main__':
     unittest.main()

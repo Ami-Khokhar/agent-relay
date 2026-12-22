@@ -256,7 +256,7 @@ export AGENT_RELAY_TOKEN_FILE=/absolute/path/to/token
 agent-relay release prepare-native --tag 1.2.3 --package /absolute/extracted-package
 agent-relay release apply-native --transaction-id update-...
 agent-relay release status-native
-agent-relay release recover-native --transaction-id update-...
+agent-relay release recover-native update-...
 ```
 
 `prepare-native` resolves the stable release from the fixed GitHub metadata
@@ -274,6 +274,9 @@ admission and clears the journal, printing `"phase":"activated"`. Optional
 prior executable and returns nonzero; `status-native` reads the journal
 without side effects, and `recover-native` finishes or rolls back a transaction
 and is idempotent. Responses report `rolled_back`, `activated` or `cleared`.
+When acquisition was interrupted before the journal was written,
+`status-native` reports the persisted intent as `interrupted` with the
+`recover-native` command that reconciles it without touching the drain.
 
 Errors and recovery:
 
@@ -284,5 +287,5 @@ Errors and recovery:
 - `another updater owns the transaction lock`: wait for or recover the existing transaction.
 - `server stayed busy` or `drain is not quiescent`: active work prevented the pause; retry prepare when idle.
 - `activation failed; the prior executable was restored`: verified rollback completed; confirm `status-native` reports no transaction and submit work.
-- `recovery required; retry recovery`: the barrier, journal and backup were retained; fix the named condition and rerun `release recover-native --transaction-id ID` until it reports `recovered`. Never delete update state by hand.
+- `recovery required; retry recovery`: the barrier, journal and backup were retained; fix the named condition and rerun `release recover-native ID` until it reports `recovered`. Never delete update state by hand.
 - `refusing recovery without exclusive ownership` or `foreign drain is held`: a reachable daemon or another hold prevents proving the old pause is gone. Stop the reachable daemon or release the foreign hold, then rerun `recover-native`; the barrier, journal and verified backup remain in place until recovery proves exclusive ownership.

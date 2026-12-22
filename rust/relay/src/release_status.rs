@@ -145,6 +145,17 @@ fn status_at(state: &Path, native: bool) -> Result<Value, String> {
         "agent-relay.update-barrier/v1",
     )?;
     if journal.is_none() && barrier.is_none() {
+        if native {
+            if let Some(intent) = crate::release_package_operations::intent_for_status(&state)? {
+                let id = intent["transactionId"].as_str().unwrap();
+                return Ok(json!({"transaction": {
+                    "transactionId": id,
+                    "phase": "interrupted",
+                    "revision": intent["revision"],
+                    "next": format!("agent-relay release recover-native {id}")
+                }}));
+            }
+        }
         return Ok(json!({"transaction": null}));
     }
     let device = read(&state.join("device-id"), 128)?
