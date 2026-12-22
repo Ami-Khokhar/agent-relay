@@ -244,3 +244,44 @@ releases an in-memory exact-revision drain. It rejects new external admissions
 while allowing accepted work to finish, and reports active task, queued task and
 live workflow counts. A release requires the owning capability; a persistent
 update barrier remains independent and can continue to block admission.
+
+### Update a native package
+
+Run the installed package's `agent-relay` (the executable named by the service
+definition) with the native service's loopback URL and token:
+
+```sh
+export AGENT_RELAY_URL=http://127.0.0.1:43125
+export AGENT_RELAY_TOKEN_FILE=/absolute/path/to/token
+agent-relay release prepare-native --tag 1.2.3 --package /absolute/extracted-package
+agent-relay release apply-native --transaction-id update-...
+agent-relay release status-native
+agent-relay release recover-native --transaction-id update-...
+```
+
+`prepare-native` resolves the stable release from the fixed GitHub metadata
+(or reads an independently obtained release identity and manifest from private
+`--identity PATH --manifest PATH` files) and verifies the candidate package
+inventory, installed service definition, installed executable digest and
+running revision. It acquires the owned quiescent drain and writes the private
+journal and admission barrier; it does not swap or restart anything.
+
+`apply-native` takes the exclusive transaction lock, revalidates the service
+and candidate, swaps only the executable, restarts the service and verifies
+the exact target revision with this transaction's barrier. It refreshes
+admission and clears the journal, printing `"phase":"activated"`. Optional
+`--wait-seconds` (1-600, default 120) bounds proofs. On failure it restores the
+prior executable and returns nonzero; `status-native` reads the journal
+without side effects, and `recover-native` finishes or rolls back a transaction
+and is idempotent. Responses report `rolled_back`, `activated` or `cleared`.
+
+Errors and recovery:
+
+- `command is available only to the relay owner`: unset `AGENT_RELAY_WORKER_TOKEN`, `AGENT_RELAY_TEAM_TOKEN` and `AGENT_RELAY_PARENT_TASK_ID`.
+- `owner endpoint ... does not match`, `owner endpoint is unreachable` or `revision differs`: set `AGENT_RELAY_URL` to the service port and the token to the service's token file.
+- `stale install`, `candidate ...` or `package ...`: the installed executable or candidate changed; re-extract a private package and prepare again.
+- `native service definition changed` or `unsafe service`: restore the installer-owned definition before retrying; nothing was swapped.
+- `another updater owns the transaction lock`: wait for or recover the existing transaction.
+- `server stayed busy` or `drain is not quiescent`: active work prevented the pause; retry prepare when idle.
+- `activation failed; the prior executable was restored`: verified rollback completed; confirm `status-native` reports no transaction and submit work.
+- `recovery required; retry recovery`: the barrier, journal and backup were retained; fix the named condition and rerun `release recover-native --transaction-id ID` until it reports `recovered`. Never delete update state by hand.
