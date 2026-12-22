@@ -24,7 +24,10 @@ type TestRequest = Box<dyn FnMut(&str, &str, Option<&Value>, Duration) -> Result
 struct Endpoint { base: url::Url, token: String, state: PathBuf, #[cfg(test)] request: Option<TestRequest> }
 impl Endpoint {
     fn from_env() -> Result<Self, String> {
-        Ok(Self { base: crate::client::base_url()?, token: crate::client::token()?, state: crate::release_consent::state_dir()?, #[cfg(test)] request: None })
+        Self::from_env_at(crate::release_consent::state_dir()?)
+    }
+    fn from_env_at(state: PathBuf) -> Result<Self, String> {
+        Ok(Self { base: crate::client::base_url()?, token: crate::client::token()?, state, #[cfg(test)] request: None })
     }
     fn verify(&self, c: &NativeConfig) -> Result<(), String> {
         let expected = url::Url::parse(&format!("http://127.0.0.1:{}/", c.port)).map_err(|_| "invalid installed service URL")?;
@@ -42,15 +45,32 @@ impl Endpoint {
     }
 }
 struct Context { host: Host, home: PathBuf, installed: PathBuf, endpoint: Endpoint, deadline: Duration, #[cfg(test)] restart_fake: Option<Box<dyn FnMut(&[String]) -> Result<(), String>>> }
+fn native_kind() -> Result<&'static str, String> {
+    if cfg!(target_os = "linux") { Ok("systemd") }
+    else if cfg!(target_os = "macos") { Ok("launchd") }
+    else { Err("unsupported platform".into()) }
+}
+fn inspect_service() -> Result<(PathBuf, PathBuf, Value, NativeConfig), String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from).ok_or("home unavailable")?;
+    let installed = std::env::current_exe().and_then(|p| p.canonicalize()).map_err(|_| "current executable unavailable")?;
+    let (receipt, config) = inspect(&home, &installed, native_kind()?)?;
+    Ok((home, installed, receipt, config))
+}
 impl Context {
     fn from_env(deadline: Duration) -> Result<Self, String> {
         Ok(Self { host: binding::host()?, home: std::env::var_os("HOME").map(PathBuf::from).ok_or("home unavailable")?,
             installed: std::env::current_exe().and_then(|p| p.canonicalize()).map_err(|_| "current executable unavailable")?, endpoint: Endpoint::from_env()?, deadline, #[cfg(test)] restart_fake: None })
     }
+    fn with_config(config: NativeConfig, deadline: Duration) -> Result<Self, String> {
+        let home = std::env::var_os("HOME").map(PathBuf::from).ok_or("home unavailable")?;
+        let installed = std::env::current_exe().and_then(|p| p.canonicalize()).map_err(|_| "current executable unavailable")?;
+        Ok(Self { host: binding::host()?, home, installed, endpoint: Endpoint::from_env_at(config.xdg.join("agent-relay"))?, deadline, #[cfg(test)] restart_fake: None })
+    }
 }
 pub(crate) struct PackageOperations {
     host: Host, home: PathBuf, installed: PathBuf, state: PathBuf, installation: PathBuf, candidate: PathBuf,
     binding: Value, config: NativeConfig, boundary: NativeService, endpoint: Endpoint, deadline: Duration, _lock: File,
+    exclusion: Option<File>,
     #[cfg(test)] restart_fake: Option<Box<dyn FnMut(&[String]) -> Result<(), String>>>,
 }
 fn endpoint_revision(endpoint: &mut Endpoint) -> Result<String, String> {
@@ -72,6 +92,18 @@ fn device_binding(state: &Path, create: bool) -> Result<Value, String> {
     Ok(json!({"device":device, "root":format!("{:x}", Sha256::digest(state.to_str().ok_or("invalid state path")?.as_bytes()))}))
 }
 fn inspect(home: &Path, installed: &Path, kind: &str) -> Result<(Value, NativeConfig), String> { crate::release_native_service::inspect_config_with(home, installed, kind) }
+fn load_intent(state: &Path, host: &Host) -> Result<Option<Value>, String> {
+    let path = state.join("update").join(INTENT_FILE);
+    let bytes = crate::release_status::read(&path, 4096).map_err(|e| format!("invalid acquisition intent: {e}"))?;
+    let Some(bytes) = bytes else { return Ok(None); };
+    let intent: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid acquisition intent JSON".to_string())?;
+    PackageOperations::validate_intent(&intent, host)?;
+    let binding = device_binding(state, false).map_err(|e| format!("invalid acquisition intent: {e}"))?;
+    if intent["binding"] != binding {
+        return Err("acquisition intent differs from this installation; refusing recovery".into());
+    }
+    Ok(Some(intent))
+}
 impl PackageOperations {
     fn open_with(ctx: Context, binding: Value, create_device: bool) -> Result<Self, String> {
         Self::open_mode(ctx, binding, create_device, true)
@@ -108,14 +140,11 @@ impl PackageOperations {
         lock.set_permissions(fs::Permissions::from_mode(0o600)).map_err(|_| "cannot secure transaction lock")?;
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 { return Err("another updater owns the transaction lock".into()); }
         let installation = config.binary.parent().ok_or("installed executable has no package directory")?.to_path_buf();
-        Ok(Self { host: ctx.host, home: ctx.home, installed: ctx.installed, state, installation, candidate, binding, config, boundary, endpoint, deadline: ctx.deadline, _lock: lock, #[cfg(test)] restart_fake: ctx.restart_fake })
+        Ok(Self { host: ctx.host, home: ctx.home, installed: ctx.installed, state, installation, candidate, binding, config, boundary, endpoint, deadline: ctx.deadline, _lock: lock, exclusion: None, #[cfg(test)] restart_fake: ctx.restart_fake })
     }
     fn read_intent(&self) -> Result<Option<Value>, String> {
-        let Some(bytes) = crate::release_status::read(&self.state.join("update").join(INTENT_FILE), INTENT_LIMIT)? else { return Ok(None); };
-        let intent: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid acquisition intent".to_string())?;
-        Self::validate_intent(&intent, &self.host)?;
-        let binding = device_binding(&self.state, false)?;
-        if intent["binding"] != binding || intent["bindingDigest"] != self.binding["bindingDigest"] {
+        let Some(intent) = load_intent(&self.state, &self.host)? else { return Ok(None); };
+        if intent["bindingDigest"] != self.binding["bindingDigest"] {
             return Err("acquisition intent differs from this installation; refusing recovery".into());
         }
         Ok(Some(intent))
@@ -290,6 +319,14 @@ impl PackageOperations {
                 Ok(v) => break v,
                 Err(e) if e.code.as_deref() == Some("drain_held") => return Err("foreign drain is held; refusing recovery and leaving it untouched; retry recovery after the foreign hold ends".into()),
                 Err(e) if e.transport && Instant::now() < deadline => { std::thread::sleep(Duration::from_millis(20)); }
+                Err(e) if e.transport => {
+                    // The old daemon may have exited with its in-memory pause.
+                    // Prove exclusion with the daemon lifetime lock before
+                    // clearing the intent; a live unresponsive daemon keeps it.
+                    self.prove_exclusion().map_err(|err| format!("cannot reconcile interrupted acquisition: {err}"))?;
+                    self.remove_intent()?;
+                    return Ok(());
+                }
                 Err(_) => return Err("cannot reconcile interrupted acquisition; retry recovery".into()),
             }
         };
@@ -332,6 +369,22 @@ impl PackageOperations {
             match fs::remove_file(update.join(name)) { Ok(()) => {}, Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}, Err(_) => return Err("cannot clean prepared update state".into()) }
         }
         File::open(&update).and_then(|f| f.sync_all()).map_err(|_| "cannot sync update directory".into())
+    }
+    fn prove_exclusion(&mut self) -> Result<(), String> {
+        if self.exclusion.is_some() { return Ok(()); }
+        let path = self.config.state.join("executions.lock");
+        let file = OpenOptions::new().read(true).write(true).create(true).mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path)
+            .map_err(|_| "cannot open daemon execution lock; recovery required; retry recovery".to_string())?;
+        let meta = file.metadata().map_err(|_| "cannot inspect daemon execution lock; recovery required; retry recovery".to_string())?;
+        if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+            return Err("daemon execution lock must be a private user-owned regular file; refusing recovery; retry recovery".into());
+        }
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err("daemon still holds the execution lock; refusing recovery without an owned drain; retry recovery after stopping the daemon".into());
+        }
+        self.exclusion = Some(file);
+        Ok(())
     }
 }
 impl Operations for PackageOperations {
@@ -377,6 +430,8 @@ impl Operations for PackageOperations {
     fn restart(&mut self, _service: &Value) -> Result<(), String> {
         let (receipt, _) = inspect(&self.home, &self.installed, self.config.kind.as_str())?;
         if receipt != self.binding["service"] { return Err("native service definition changed; refusing restart".into()); }
+        // Release the daemon lifetime lock before the service manager starts the replacement.
+        self.exclusion = None;
         #[cfg(test)]
         if self.restart_fake.is_some() { let Self { boundary, restart_fake, .. } = self; let fake = restart_fake.as_mut().unwrap(); return boundary.fake_restart(|args| fake(args)); }
         self.boundary.restart()
@@ -410,15 +465,10 @@ impl Operations for PackageOperations {
                 Err(_) => Err("drain ownership differs; recovery required; retry recovery".into()),
             },
             Err(e) if e.transport => {
-                // The old daemon may have exited with its in-memory drain. The
-                // transaction lock, journal, barrier and binding are already
-                // proven; require the owner endpoint to be unavailable too so a
-                // reachable daemon or foreign hold is never bypassed.
-                match self.endpoint.send("GET", "/healthz", None, TIMEOUT) {
-                    Err(e) if e.transport => Ok(()),
-                    Ok(_) => Err("owner endpoint is reachable; refusing recovery without an owned drain; retry recovery after stopping the daemon or restoring its hold".into()),
-                    Err(_) => Err("cannot prove owner endpoint is unavailable; recovery required; retry recovery".into()),
-                }
+                // A transport failure is not proof the daemon exited: a live but
+                // unresponsive daemon returns one too. Prove exclusion with the
+                // daemon lifetime lock and hold it across destructive steps.
+                self.prove_exclusion()
             }
             Err(e) if e.code.as_deref() == Some("drain_not_held") => Err("drain is not held and the owner endpoint is reachable; refusing recovery without exclusive ownership; retry recovery".into()),
             Err(_) => Err("cannot prove owned drain or an exited daemon; recovery required; retry recovery".into()),
@@ -564,17 +614,30 @@ fn prepare_with(ctx: Context, binding: &Value) -> Result<Value, String> {
 }
 fn recover_with(ctx: Context, binding: &Value, id: &str) -> Result<Value, String> {
     if !PackageOperations::valid_id(id) { return Err("invalid transaction ID".into()); }
-    let mut ops = PackageOperations::open_recovery_with(ctx, binding.clone()).map_err(|e| format!("cannot establish exclusive recovery: {e}; retry recovery when the transaction lock is available"))?;
-    let update = ops.state.join("update");
-    if let Some(intent) = ops.read_intent().map_err(|e| format!("{e}; retry recovery after inspecting update state"))? {
-        if intent["transactionId"] != id { return Err("transaction ID differs; refusing recovery".into()); }
-        let journal = crate::release_status::record(&update.join("transaction.json"), JOURNAL).map_err(|e| format!("{e}; retry recovery after inspecting update state"))?;
-        if let Some(record) = journal {
-            if record["transactionId"] != id || intent["revision"] != record["revision"] || intent["binding"] != record["binding"] {
-                return Err("acquisition intent differs from transaction; refusing recovery; retry recovery after inspecting update state".into());
-            }
-            ops.remove_intent().map_err(|e| format!("{e}; retry recovery"))?;
+    let state = ctx.endpoint.state.clone();
+    let host = ctx.host;
+    // Validate any acquisition intent without in-memory state before opening
+    // the transaction or mutating anything.
+    let intent = load_intent(&state, &host).map_err(|e| format!("{e}; retry recovery after inspecting update state"))?;
+    let update_path = state.join("update");
+    let journal_before = crate::release_status::record(&update_path.join("transaction.json"), JOURNAL).map_err(|e| format!("{e}; retry recovery after inspecting update state"))?;
+    if journal_before.is_none() && crate::release_status::record(&update_path.join("admission-barrier.json"), BARRIER)?.is_some() {
+        return Err(if intent.is_some() {
+            "acquisition intent with barrier but no journal; recovery required; retry recovery after inspecting update state".into()
         } else {
+            "admission barrier without a transaction; recovery required; retry recovery after inspecting update state".into()
+        });
+    }
+    if let Some(intent) = &intent {
+        if intent["transactionId"] != id { return Err("transaction ID differs; refusing recovery".into()); }
+        if journal_before.is_none() {
+            let mut ops = PackageOperations::open_recovery_with(ctx, intent["nativeBinding"].clone()).map_err(|e| format!("cannot establish exclusive recovery: {e}; retry recovery when the transaction lock is available"))?;
+            let current = ops.read_intent().map_err(|e| format!("{e}; retry recovery after inspecting update state"))?.ok_or("acquisition intent disappeared; retry recovery after inspecting update state")?;
+            if &current != intent { return Err("acquisition intent changed; retry recovery after inspecting update state".into()); }
+            let update = ops.state.join("update");
+            if crate::release_status::record(&update.join("transaction.json"), JOURNAL)?.is_some() {
+                return Err("transaction journal appeared; retry recovery after inspecting update state".into());
+            }
             if crate::release_status::record(&update.join("admission-barrier.json"), BARRIER)?.is_some() {
                 return Err("acquisition intent with barrier but no journal; recovery required; retry recovery after inspecting update state".into());
             }
@@ -583,6 +646,31 @@ fn recover_with(ctx: Context, binding: &Value, id: &str) -> Result<Value, String
             ops.reconcile_intent_hold(id, revision, request_id)?;
             return Ok(json!({"transactionId": id, "phase": "reconciled", "recovered": true, "redone": false}));
         }
+    }
+    let mut ops = PackageOperations::open_recovery_with(ctx, binding.clone()).map_err(|e| format!("cannot establish exclusive recovery: {e}; retry recovery when the transaction lock is available"))?;
+    let update = ops.state.join("update");
+    let intent = ops.read_intent().map_err(|e| format!("{e}; retry recovery after inspecting update state"))?;
+    let record_raw = match journal_before {
+        Some(record) => Some(record),
+        None => crate::release_status::record(&update.join("transaction.json"), JOURNAL).map_err(|e| format!("{e}; retry recovery after inspecting update state"))?,
+    };
+    if let Some(record_raw) = &record_raw {
+        if record_raw["transactionId"] != id { return Err("transaction ID differs; refusing recovery".into()); }
+        let raw_phase = record_raw["phase"].as_str().ok_or("invalid transaction phase")?;
+        if !["activated", "rolled_back"].contains(&raw_phase) {
+            // Prove exclusion before any barrier repair, intent removal or
+            // journal transition so refused recovery leaves all state untouched.
+            ops.prove_recovery_drain(record_raw)?;
+        }
+    }
+    if let Some(intent) = intent {
+        let Some(record_raw) = &record_raw else {
+            return Err("acquisition intent changed during recovery; retry recovery after inspecting update state".into());
+        };
+        if intent["revision"] != record_raw["revision"] || intent["binding"] != record_raw["binding"] || record_raw["target"]["nativeBindingDigest"] != intent["bindingDigest"] {
+            return Err("acquisition intent differs from transaction; refusing recovery; retry recovery after inspecting update state".into());
+        }
+        ops.remove_intent().map_err(|e| format!("{e}; retry recovery"))?;
     }
     let Some(record) = ops.read_checked().map_err(|e| format!("{e}; retry recovery after inspecting update state"))? else {
         return Ok(json!({"transactionId": id, "phase": "cleared", "recovered": true, "redone": false}));
@@ -605,6 +693,37 @@ fn recover_with(ctx: Context, binding: &Value, id: &str) -> Result<Value, String
 }
 pub(crate) fn recover(transaction: &str, binding: &Value, deadline: Duration) -> Result<Value, String> {
     recover_with(Context::from_env(deadline)?, binding, transaction)
+}
+fn stored_binding(state: &Path) -> Result<Option<(Value, Value)>, String> {
+    let record = crate::release_status::record(&state.join("update/transaction.json"), JOURNAL)?;
+    let Some(record) = record else { return Ok(None) };
+    let binding = record["target"]["nativeBinding"].clone();
+    if !binding.is_object() { return Err("recorded transaction has no native binding; recovery required".into()); }
+    Ok(Some((record, binding)))
+}
+fn recover_native_at(state: &Path, transaction: &str, ctx: Context) -> Result<Value, String> {
+    if !PackageOperations::valid_id(transaction) { return Err("invalid transaction ID".into()); }
+    let host = ctx.host;
+    if let Some((record, binding)) = stored_binding(state)? {
+        if record["transactionId"] != transaction { return Err("transaction ID differs; refusing recovery".into()); }
+        return recover_with(ctx, &binding, transaction);
+    }
+    let intent = load_intent(state, &host).map_err(|e| format!("{e}; retry recovery after inspecting update state"))?;
+    if let Some(intent) = intent {
+        if intent["transactionId"] != transaction { return Err("transaction ID differs; refusing recovery".into()); }
+        return recover_with(ctx, &intent["nativeBinding"], transaction);
+    }
+    if crate::release_status::record(&state.join("update/admission-barrier.json"), BARRIER)?.is_some() {
+        return Err("admission barrier without a transaction; refusing recovery; retry recovery after inspecting update state".into());
+    }
+    Ok(json!({"transactionId": transaction, "phase": "cleared", "recovered": true, "redone": false}))
+}
+pub(crate) fn recover_native(transaction: &str, deadline: Duration) -> Result<Value, String> {
+    if !PackageOperations::valid_id(transaction) { return Err("invalid transaction ID".into()); }
+    let (_, _, _, config) = inspect_service()?;
+    let state = config.xdg.join("agent-relay");
+    let ctx = Context::with_config(config, deadline)?;
+    recover_native_at(&state, transaction, ctx)
 }
 pub(crate) fn prepare(binding: &Value, deadline: Duration) -> Result<Value, String> { prepare_with(Context::from_env(deadline)?, binding) }
 pub(crate) fn open(binding: &Value, deadline: Duration) -> Result<PackageOperations, String> { PackageOperations::open_with(Context::from_env(deadline)?, binding.clone(), false) }
@@ -659,6 +778,10 @@ mod tests {
         write(&candidate.join("SHA256SUMS"), &sum(b"target binary"), 0o644);
         let token_file = home.join("token"); write(&token_file, b"tok", 0o600);
         let agents = home.join("agents.json"); write(&agents, b"{}", 0o600);
+        let daemon_state = home.join(".local/state/agent-relay-native-service");
+        fs::create_dir_all(&daemon_state).unwrap();
+        fs::set_permissions(&daemon_state, fs::Permissions::from_mode(0o700)).unwrap();
+        write(&daemon_state.join("executions.lock"), b"", 0o600);
         let port = 43125;
         let service = crate::release_native_service::fixture_definition(&home, &binary, port, &token_file, &agents).unwrap();
         let h = host().unwrap();
@@ -739,6 +862,14 @@ mod tests {
     fn open_ops(f: &F, fake: Rc<RefCell<Fake>>, create: bool) -> Result<PackageOperations, String> { PackageOperations::open_with(ctx(f, fake), f.binding.clone(), create) }
     fn open_recovery_ops(f: &F, fake: Rc<RefCell<Fake>>) -> Result<PackageOperations, String> { PackageOperations::open_recovery_with(ctx(f, fake), f.binding.clone()) }
     fn intent_path(f: &F) -> PathBuf { f.state.join("update").join(INTENT_FILE) }
+    fn daemon_lock_path(f: &F) -> PathBuf { f.home.join(".local/state/agent-relay-native-service/executions.lock") }
+    fn try_daemon_lock(path: &Path) -> Result<File, String> {
+        let file = OpenOptions::new().read(true).write(true).create(true).mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).map_err(|e| e.to_string())?;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 { return Err("daemon execution lock is held".into()); }
+        Ok(file)
+    }
+    fn hold_daemon_lock(f: &F) -> File { try_daemon_lock(&daemon_lock_path(f)).unwrap() }
     fn seed_intent(f: &F, fake: Rc<RefCell<Fake>>, id: &str, request: &str) {
         let _ = open_ops(f, fake, true).unwrap();
         let fingerprint = device_binding(&f.state, false).unwrap();
@@ -1173,9 +1304,9 @@ mod tests {
         let err = recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap_err();
         assert!(err.contains("quiescent") || err.contains("recovery"), "{err}");
         let j: Value = serde_json::from_slice(&fs::read(update.join("transaction.json")).unwrap()).unwrap();
-        assert_eq!(j["phase"], "recovery_required");
+        assert_eq!(j["phase"], "draining");
         let b: Value = serde_json::from_slice(&fs::read(update.join("admission-barrier.json")).unwrap()).unwrap();
-        assert_eq!(b["phase"], "recovery_required");
+        assert_eq!(b["phase"], "prepared");
         assert!(fake.borrow().held);
         assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
         fake.borrow_mut().busy = false;
@@ -1353,13 +1484,13 @@ mod tests {
         assert_eq!(fs::read(&f.binary).unwrap(), b"target binary");
         assert!(swap.join("old").exists());
         let journal: Value = serde_json::from_slice(&fs::read(update.join("transaction.json")).unwrap()).unwrap();
-        assert_eq!(journal["phase"], "recovery_required");
+        assert_eq!(journal["phase"], "restarted");
         assert!(update.join("admission-barrier.json").exists());
         let refused = recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap_err();
         assert!(refused.contains("drain is not held") && refused.contains("retry recovery"), "{refused}");
         assert!(swap.join("old").exists());
         assert_eq!(fs::read(&f.binary).unwrap(), b"target binary");
-        assert_eq!(serde_json::from_slice::<Value>(&fs::read(update.join("transaction.json")).unwrap()).unwrap()["phase"], "recovery_required");
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(update.join("transaction.json")).unwrap()).unwrap()["phase"], "restarted");
         // The old daemon exited with its in-memory pause; do not fake a pause back.
         fake.borrow_mut().down = true;
         let recovery_restarts = Rc::new(Cell::new(0usize)); let rr = recovery_restarts.clone();
@@ -1835,6 +1966,268 @@ mod tests {
         // None of these repairs refreshed admission before a terminal transition.
         assert_eq!(fake.borrow().posts, posts);
         assert_eq!(fake.borrow().requests, requests);
+    }
+
+    #[test]
+    fn live_daemon_holding_execution_lock_refuses_recovery_without_side_effects() {
+        let f = fixture(); let fake = new_fake();
+        let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
+        let swap = activate_target(&f);
+        set_phase(&f, "transaction.json", "recovery_required");
+        set_phase(&f, "admission-barrier.json", "recovery_required");
+        { let mut s = fake.borrow_mut(); s.down = true; s.held = false; s.rev = TARGET.into(); }
+        let held = hold_daemon_lock(&f);
+        let update = f.state.join("update");
+        let files = [f.binary.clone(), swap.join("old"), update.join("transaction.json"), update.join("admission-barrier.json")];
+        let before: Vec<Vec<u8>> = files.iter().map(|p| fs::read(p).unwrap()).collect();
+        let (posts, deletes) = (fake.borrow().posts, fake.borrow().deletes);
+        let mut refusing = ctx(&f, fake.clone());
+        refusing.restart_fake = Some(Box::new(|_| Err("unexpected restart".into())));
+        let err = recover_with(refusing, &f.binding, &tx).unwrap_err();
+        assert!(err.contains("execution lock") && err.contains("retry recovery"), "{err}");
+        for (p, b) in files.iter().zip(before.iter()) { assert_eq!(&fs::read(p).unwrap(), b); }
+        assert!(swap.join("old").exists());
+        assert_eq!(fake.borrow().posts, posts);
+        assert_eq!(fake.borrow().deletes, deletes);
+        assert!(fake.borrow().down);
+        assert!(try_daemon_lock(&daemon_lock_path(&f)).is_err(), "live daemon lock must remain held");
+        drop(held);
+        // The daemon genuinely exited: the lock is free, so recovery restores,
+        // drops the lock before the service manager runs and verifies prior.
+        let path = daemon_lock_path(&f);
+        let inner = fake.clone();
+        let mut c = ctx(&f, fake.clone());
+        c.restart_fake = Some(Box::new(move |_| {
+            assert!(try_daemon_lock(&path).is_ok(), "execution lock must be released before restart");
+            let mut s = inner.borrow_mut(); s.down = false; s.rev = PRIOR.into(); Ok(())
+        }));
+        let out = recover_with(c, &f.binding, &tx).unwrap();
+        assert_eq!(out["phase"], "rolled_back");
+        assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
+        assert!(!swap.exists() && !update.join("transaction.json").exists() && !update.join("admission-barrier.json").exists());
+        assert!(try_daemon_lock(&daemon_lock_path(&f)).is_ok(), "exclusion lock must be free after recovery");
+        let requests = fake.borrow().requests;
+        let again = recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap();
+        assert_eq!(again["redone"], false);
+        assert_eq!(fake.borrow().requests, requests);
+    }
+
+    #[test]
+    fn recovery_holds_exclusion_across_restore_and_releases_before_restart() {
+        use crate::release_coordinator::Operations;
+        let f = fixture(); let fake = new_fake();
+        prep(&f, fake.clone()).unwrap();
+        activate_target(&f);
+        set_phase(&f, "transaction.json", "recovery_required");
+        set_phase(&f, "admission-barrier.json", "recovery_required");
+        { let mut s = fake.borrow_mut(); s.down = true; s.held = false; s.rev = TARGET.into(); }
+        let mut ops = open_recovery_ops(&f, fake.clone()).unwrap();
+        let record = ops.read_checked().unwrap().unwrap();
+        ops.prove_recovery_drain(&record).unwrap();
+        let path = daemon_lock_path(&f);
+        assert!(try_daemon_lock(&path).is_err(), "concurrent daemon startup must fail while recovery holds exclusion");
+        assert_eq!(ops.restore_source(&record).unwrap(), true);
+        assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
+        assert!(try_daemon_lock(&path).is_err(), "exclusion must be held across destructive restore");
+        let inner = fake.clone(); let p = path.clone();
+        ops.restart_fake = Some(Box::new(move |_| {
+            assert!(try_daemon_lock(&p).is_ok(), "exclusion must be dropped before service manager runs");
+            let mut s = inner.borrow_mut(); s.down = false; s.rev = PRIOR.into(); Ok(())
+        }));
+        ops.restart(&json!({})).unwrap();
+        drop(ops);
+        assert!(try_daemon_lock(&path).is_ok(), "exclusion must be released after recovery");
+    }
+
+    #[test]
+    fn intent_only_recovery_uses_persisted_binding_without_memory_and_is_idempotent() {
+        let f = fixture(); let fake = new_fake();
+        fake.borrow_mut().panic_after_accept = true;
+        let path = intent_path(&f);
+        let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { let _ = prep(&f, fake.clone()); }));
+        assert!(killed.is_err());
+        let intent: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let tx = intent["transactionId"].as_str().unwrap().to_owned();
+        assert!(fake.borrow().held);
+        assert!(!f.state.join("update/transaction.json").exists());
+        let out = recover_native_at(&f.state, &tx, ctx(&f, fake.clone())).unwrap();
+        assert_eq!(out["phase"], "reconciled");
+        assert_eq!(out["recovered"], true);
+        assert!(!path.exists());
+        assert!(!fake.borrow().held);
+        assert_eq!(fake.borrow().deletes, 1);
+        let requests = fake.borrow().requests;
+        let again = recover_native_at(&f.state, &tx, ctx(&f, fake.clone())).unwrap();
+        assert_eq!(again["phase"], "cleared");
+        assert_eq!(again["redone"], false);
+        assert_eq!(fake.borrow().requests, requests);
+        assert_eq!(fake.borrow().deletes, 1);
+
+        let f = fixture(); let fake = new_fake();
+        seed_intent(&f, fake.clone(), "update-nohold", "req-nohold");
+        let out = recover_native_at(&f.state, "update-nohold", ctx(&f, fake.clone())).unwrap();
+        assert_eq!(out["phase"], "reconciled");
+        assert!(!fake.borrow().held);
+        assert_eq!(fake.borrow().deletes, 1);
+        assert!(!intent_path(&f).exists());
+    }
+
+    #[test]
+    fn intent_only_recovery_refuses_foreign_or_unowned_pause_untouched() {
+        let f = fixture(); let fake = new_fake();
+        seed_intent(&f, fake.clone(), "update-foreign", "req-foreign");
+        { let mut s = fake.borrow_mut(); s.held = true; s.tx = Some("foreign-tx".into()); s.drain_rev = PRIOR.into(); s.request_id = Some("foreign-req".into()); s.capability = "b".repeat(64); }
+        let err = recover_native_at(&f.state, "update-foreign", ctx(&f, fake.clone())).unwrap_err();
+        assert!(err.contains("foreign drain") && err.contains("retry recovery"), "{err}");
+        assert!(fake.borrow().held);
+        assert_eq!(fake.borrow().tx.as_deref(), Some("foreign-tx"));
+        assert_eq!(fake.borrow().capability, "b".repeat(64));
+        assert_eq!(fake.borrow().deletes, 0);
+        assert!(intent_path(&f).exists());
+
+        let f = fixture(); let fake = new_fake();
+        seed_intent(&f, fake.clone(), "update-mismatch", "req-ours");
+        { let mut s = fake.borrow_mut(); s.held = true; s.tx = Some("update-mismatch".into()); s.drain_rev = PRIOR.into(); s.request_id = Some("req-other".into()); s.capability = "c".repeat(64); }
+        let err = recover_native_at(&f.state, "update-mismatch", ctx(&f, fake.clone())).unwrap_err();
+        assert!(err.contains("recorded request") && err.contains("retry recovery"), "{err}");
+        assert!(fake.borrow().held);
+        assert_eq!(fake.borrow().capability, "c".repeat(64));
+        assert_eq!(fake.borrow().deletes, 0);
+        assert!(intent_path(&f).exists());
+    }
+
+    #[test]
+    fn intent_only_recovery_unreachable_daemon_uses_execution_lock_proof() {
+        // Daemon exited: execution lock is free, so clear the intent and release the lock.
+        let f = fixture(); let fake = new_fake();
+        seed_intent(&f, fake.clone(), "update-down-free", "req-down-free");
+        fake.borrow_mut().down = true;
+        let out = recover_native_at(&f.state, "update-down-free", ctx(&f, fake.clone())).unwrap();
+        assert_eq!(out["phase"], "reconciled");
+        assert!(!intent_path(&f).exists());
+        assert!(try_daemon_lock(&daemon_lock_path(&f)).is_ok(), "exclusion lock must be released after clearing intent");
+        let requests = fake.borrow().requests;
+        let again = recover_native_at(&f.state, "update-down-free", ctx(&f, fake.clone())).unwrap();
+        assert_eq!(again["phase"], "cleared");
+        assert_eq!(fake.borrow().requests, requests);
+
+        // Live but unresponsive daemon holds the lock: refuse and keep the intent and lock.
+        let f = fixture(); let fake = new_fake();
+        seed_intent(&f, fake.clone(), "update-down-held", "req-down-held");
+        let before = fs::read(intent_path(&f)).unwrap();
+        fake.borrow_mut().down = true;
+        let held = hold_daemon_lock(&f);
+        let err = recover_native_at(&f.state, "update-down-held", ctx(&f, fake.clone())).unwrap_err();
+        assert!(err.contains("execution lock") && err.contains("retry recovery"), "{err}");
+        assert_eq!(fs::read(intent_path(&f)).unwrap(), before);
+        assert_eq!(fake.borrow().deletes, 0);
+        assert!(try_daemon_lock(&daemon_lock_path(&f)).is_err());
+        drop(held);
+        let out = recover_native_at(&f.state, "update-down-held", ctx(&f, fake.clone())).unwrap();
+        assert_eq!(out["phase"], "reconciled");
+        assert!(!intent_path(&f).exists());
+        assert!(try_daemon_lock(&daemon_lock_path(&f)).is_ok());
+    }
+
+    #[test]
+    fn invalid_intent_is_refused_without_side_effects() {
+        let f = fixture(); let fake = new_fake();
+        { let _ = open_ops(&f, fake.clone(), true).unwrap(); }
+        let base = || json!({"schema": INTENT, "transactionId": "update-bad", "revision": PRIOR, "requestId": "req-bad",
+            "binding": device_binding(&f.state, false).unwrap(), "bindingDigest": f.binding["bindingDigest"], "nativeBinding": f.binding});
+        let update = f.state.join("update");
+        let path = update.join(INTENT_FILE);
+        let requests = fake.borrow().requests;
+        let mut cases: Vec<(Vec<u8>, &str)> = vec![
+            (b"{not json".to_vec(), "invalid acquisition intent JSON"),
+            ([base().to_string().into_bytes(), vec![b' '; 5000]].concat(), "invalid acquisition intent"),
+        ];
+        let mut missing = base(); missing.as_object_mut().unwrap().remove("nativeBinding");
+        cases.push((missing.to_string().into_bytes(), "incomplete acquisition intent"));
+        let mut shape = base(); shape["nativeBinding"] = json!({"schema": "bad"});
+        cases.push((shape.to_string().into_bytes(), "incomplete acquisition intent"));
+        let mut digest = base(); digest["bindingDigest"] = json!("0".repeat(64));
+        cases.push((digest.to_string().into_bytes(), "inconsistent acquisition intent"));
+        let mut revision = base(); revision["revision"] = json!(TARGET);
+        cases.push((revision.to_string().into_bytes(), "inconsistent acquisition intent"));
+        let mut device = base(); device["binding"]["device"] = json!("b".repeat(32));
+        cases.push((device.to_string().into_bytes(), "acquisition intent differs from this installation"));
+        for (bytes, expected) in cases {
+            write(&path, &bytes, 0o600);
+            let err = recover_native_at(&f.state, "update-bad", ctx(&f, fake.clone())).unwrap_err();
+            assert!(err.contains(expected), "{expected}: {err}");
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            assert!(!update.join("transaction.json").exists() && !update.join("admission-barrier.json").exists());
+            assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
+            assert_eq!(fake.borrow().requests, requests);
+            assert_eq!(fake.borrow().deletes, 0);
+        }
+    }
+
+    #[test]
+    fn intent_recovery_refuses_mismatched_ids_barriers_and_foreign_journals_untouched() {
+        // Requested transaction ID differs from the persisted intent.
+        let f = fixture(); let fake = new_fake();
+        seed_intent(&f, fake.clone(), "update-target", "req-target");
+        let intent_before = fs::read(intent_path(&f)).unwrap();
+        let requests = fake.borrow().requests;
+        let err = recover_native_at(&f.state, "update-other", ctx(&f, fake.clone())).unwrap_err();
+        assert!(err.contains("transaction ID differs"), "{err}");
+        assert_eq!(fs::read(intent_path(&f)).unwrap(), intent_before);
+        assert_eq!(fake.borrow().requests, requests);
+        assert_eq!(fake.borrow().deletes, 0);
+
+        // Barrier without journal or intent.
+        let f = fixture(); let fake = new_fake();
+        { let _ = open_ops(&f, fake.clone(), true).unwrap(); }
+        let update = f.state.join("update");
+        let barrier_path = update.join("admission-barrier.json");
+        let barrier = json!({"schema": BARRIER, "transactionId": "tx-barrier", "phase": "prepared", "revision": PRIOR, "binding": device_binding(&f.state, false).unwrap()});
+        write(&barrier_path, barrier.to_string().as_bytes(), 0o600);
+        let before = fs::read(&barrier_path).unwrap();
+        let requests = fake.borrow().requests;
+        for err in [
+            recover_native_at(&f.state, "tx-barrier", ctx(&f, fake.clone())).unwrap_err(),
+            recover_with(ctx(&f, fake.clone()), &f.binding, "tx-barrier").unwrap_err(),
+        ] {
+            assert!(err.contains("admission barrier without a transaction"), "{err}");
+            assert_eq!(fs::read(&barrier_path).unwrap(), before);
+            assert!(!update.join("transaction.json").exists());
+            assert_eq!(fake.borrow().requests, requests);
+            assert_eq!(fake.borrow().deletes, 0);
+        }
+
+        // Intent and barrier without journal.
+        let f = fixture(); let fake = new_fake();
+        seed_intent(&f, fake.clone(), "update-intent-barrier", "req-barrier");
+        let barrier = json!({"schema": BARRIER, "transactionId": "update-intent-barrier", "phase": "prepared", "revision": PRIOR, "binding": device_binding(&f.state, false).unwrap()});
+        let update = f.state.join("update");
+        write(&update.join("admission-barrier.json"), barrier.to_string().as_bytes(), 0o600);
+        let intent_before = fs::read(intent_path(&f)).unwrap();
+        let barrier_before = fs::read(update.join("admission-barrier.json")).unwrap();
+        let requests = fake.borrow().requests;
+        let err = recover_native_at(&f.state, "update-intent-barrier", ctx(&f, fake.clone())).unwrap_err();
+        assert!(err.contains("acquisition intent with barrier but no journal"), "{err}");
+        assert_eq!(fs::read(intent_path(&f)).unwrap(), intent_before);
+        assert_eq!(fs::read(update.join("admission-barrier.json")).unwrap(), barrier_before);
+        assert!(!update.join("transaction.json").exists());
+        assert_eq!(fake.borrow().requests, requests);
+        assert_eq!(fake.borrow().deletes, 0);
+
+        // Journal belongs to another transaction.
+        let f = fixture(); let fake = new_fake();
+        prep(&f, fake.clone()).unwrap();
+        let update = f.state.join("update");
+        let journal_before = fs::read(update.join("transaction.json")).unwrap();
+        let barrier_before = fs::read(update.join("admission-barrier.json")).unwrap();
+        let requests = fake.borrow().requests;
+        let err = recover_native_at(&f.state, "update-other", ctx(&f, fake.clone())).unwrap_err();
+        assert!(err.contains("transaction ID differs"), "{err}");
+        assert_eq!(fs::read(update.join("transaction.json")).unwrap(), journal_before);
+        assert_eq!(fs::read(update.join("admission-barrier.json")).unwrap(), barrier_before);
+        assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
+        assert_eq!(fake.borrow().requests, requests);
+        assert_eq!(fake.borrow().deletes, 0);
     }
 
 }
