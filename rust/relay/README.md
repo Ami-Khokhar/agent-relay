@@ -288,4 +288,5 @@ Errors and recovery:
 - `server stayed busy` or `drain is not quiescent`: active work prevented the pause; retry prepare when idle.
 - `activation failed; the prior executable was restored`: verified rollback completed; confirm `status-native` reports no transaction and submit work.
 - `recovery required; retry recovery`: the barrier, journal and backup were retained; fix the named condition and rerun `release recover-native ID` until it reports `recovered`. Never delete update state by hand.
+- `acquisition intent is ... exceeding the 65536-byte limit` or `acquisition intent exceeds the 65536-byte limit`: shorten the package or service paths and retry; nothing was paused or swapped.
 - `refusing recovery without exclusive ownership` or `foreign drain is held`: a reachable daemon or another hold prevents proving the old pause is gone. Stop the reachable daemon or release the foreign hold, then rerun `recover-native`; the barrier, journal and verified backup remain in place until recovery proves exclusive ownership.

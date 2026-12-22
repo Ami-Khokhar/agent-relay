@@ -920,5 +920,216 @@ class NativeUpdateRegressions(unittest.TestCase):
             finally:
                 fixture.cleanup()
 
+    def _intent_digest(self, value):
+        raw = json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()
+        return hashlib.sha256(raw).hexdigest()
+
+    def _serialize_intent(self, intent):
+        return json.dumps(intent, separators=(',', ':'), ensure_ascii=True).encode()
+
+    def _write_sized_intent(self, fixture, base, size, transaction_id=None, request_id=None):
+        intent = json.loads(json.dumps(base))
+        if transaction_id is not None:
+            intent['transactionId'] = transaction_id
+        if request_id is not None:
+            intent['requestId'] = request_id
+        intent['pad'] = ''
+        base_len = len(self._serialize_intent(intent))
+        self.assertGreater(size, base_len)
+        intent['pad'] = 'a' * (size - base_len)
+        data = self._serialize_intent(intent)
+        self.assertEqual(len(data), size)
+        write_private(fixture.update_dir / 'acquisition-intent.json', data)
+        return intent, data
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'requires Linux PATH_MAX')
+    def test_long_path_intent_recovers_through_public_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self.f2_fixture(Path(tmp).resolve())
+            try:
+                directory = fixture.root
+                for _ in range(14):
+                    directory = directory / ('a' * 200)
+                    directory.mkdir(mode=0o700)
+                    directory.chmod(0o700)
+                deep = directory / 'candidate-package'
+                fixture.candidate_package.rename(deep)
+                fixture.candidate_package = deep
+                fixture.install()
+                prior_commit = fixture.wait_ready()
+                fixture.write_release()
+                intent = self.crash_prepare(fixture, 'withhold_after')
+                intent_file = fixture.update_dir / 'acquisition-intent.json'
+                raw = intent_file.read_bytes()
+                self.assertGreater(len(raw), 4096)
+                self.assertLessEqual(len(raw), 65536)
+                self.assertEqual(intent['nativeBinding']['packagePath'], str(deep))
+                self.assertEqual(intent['revision'], prior_commit)
+                self.assertIn(('POST', '/v1/admin/update/drain', 200), fixture.proxy.records)
+                self.assertFalse((fixture.update_dir / 'transaction.json').exists())
+                self.assertFalse((fixture.update_dir / 'admission-barrier.json').exists())
+                transaction = intent['transactionId']
+                status = json.loads(fixture.cli('release', 'status-native', check=0).stdout)['transaction']
+                self.assertEqual((status['transactionId'], status['phase'], status['revision']),
+                                 (transaction, 'interrupted', prior_commit))
+                self.assertEqual(status['next'], f'agent-relay release recover-native {transaction}')
+                recovered = fixture.cli('release', 'recover-native', transaction, '--wait-seconds', '5', check=0)
+                self.assertEqual(json.loads(recovered.stdout)['phase'], 'reconciled')
+                self.assertFalse(intent_file.exists())
+                self.assertIsNone(json.loads(fixture.cli('release', 'status-native', check=0).stdout)['transaction'])
+                again = fixture.cli('release', 'recover-native', transaction, '--wait-seconds', '5', check=0)
+                self.assertEqual(json.loads(again.stdout)['phase'], 'cleared')
+                fixture.submit('work after long path intent recovery')
+                self.assertNotEqual(fixture.prepare(), transaction)
+            finally:
+                fixture.cleanup()
+
+    def test_persisted_large_intent_recovery_through_public_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self.f2_fixture(Path(tmp).resolve())
+            try:
+                fixture.install()
+                revision = fixture.wait_ready()
+                fixture.write_release()
+                base = self.crash_prepare(fixture, 'hold_before')
+                native = base['nativeBinding']
+                self.assertEqual(self._intent_digest(native['identity']), native['identityDigest'])
+                unsigned = {k: v for k, v in native.items() if k != 'bindingDigest'}
+                self.assertEqual(self._intent_digest(unsigned), native['bindingDigest'])
+                intent = json.loads(json.dumps(base))
+                native = intent['nativeBinding']
+                def refresh(path):
+                    native['packagePath'] = path
+                    native['identityDigest'] = self._intent_digest(native['identity'])
+                    unsigned = {k: v for k, v in native.items() if k != 'bindingDigest'}
+                    native['bindingDigest'] = self._intent_digest(unsigned)
+                    intent['bindingDigest'] = native['bindingDigest']
+                    return self._serialize_intent(intent)
+                path = '/' + '/'.join(['a' * 200] * 14)
+                data = refresh(path)
+                delta = 4396 - len(data)
+                if delta > 0:
+                    path += 'a' * delta
+                elif delta < 0:
+                    path = path[:len(path) + delta]
+                data = refresh(path)
+                self.assertEqual(len(data), 4396)
+                self.assertGreater(len(data), 4096)
+                write_private(fixture.update_dir / 'acquisition-intent.json', data)
+                transaction, request = intent['transactionId'], intent['requestId']
+                status, held = fixture.request('POST', '/v1/admin/update/drain', {
+                    'transactionId': transaction, 'revision': revision, 'requestId': request})
+                self.assertEqual(status, 200, held)
+                capability = held['capability']
+                before = fixture.directory_digests(fixture.update_dir)
+                status_result = fixture.cli('release', 'status-native', check=0)
+                self.assertEqual(fixture.directory_digests(fixture.update_dir), before)
+                current = json.loads(status_result.stdout)['transaction']
+                self.assertEqual((current['transactionId'], current['phase'], current['revision']),
+                                 (transaction, 'interrupted', revision))
+                recovered = fixture.cli('release', 'recover-native', transaction, '--wait-seconds', '5', check=0)
+                self.assertEqual(json.loads(recovered.stdout)['phase'], 'reconciled')
+                self.assertFalse((fixture.update_dir / 'acquisition-intent.json').exists())
+                query = f'/v1/admin/update/drain?transactionId={transaction}&revision={revision}&capability={capability}'
+                self.assertEqual(fixture.request('GET', query)[1].get('error'), 'drain_not_held')
+                self.assertIsNone(json.loads(fixture.cli('release', 'status-native', check=0).stdout)['transaction'])
+                again = fixture.cli('release', 'recover-native', transaction, '--wait-seconds', '5', check=0)
+                self.assertEqual(json.loads(again.stdout)['phase'], 'cleared')
+                fixture.submit('work after persisted large intent recovery')
+            finally:
+                fixture.cleanup()
+
+    def test_oversized_identity_rejected_before_pause_and_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self.f2_fixture(Path(tmp).resolve())
+            try:
+                fixture.install()
+                fixture.wait_ready()
+                fixture.write_release()
+                identity_path = fixture.root / 'identity.json'
+                normal_identity = identity_path.read_bytes()
+                identity = json.loads(normal_identity)
+                empty = json.dumps(dict(identity, publishedAt=''), separators=(',', ':'), ensure_ascii=True).encode()
+                identity['publishedAt'] = 'a' * (65500 - len(empty))
+                padded = json.dumps(identity, separators=(',', ':'), ensure_ascii=True).encode()
+                self.assertEqual(len(padded), 65500)
+                self.assertLess(len(padded), 65536)
+                write_private(identity_path, padded)
+                with fixture.proxy.lock:
+                    fixture.proxy.records.clear()
+                refused = fixture.cli_result(*fixture.prepare_args())
+                self.assertNotEqual(refused.returncode, 0, refused.stdout + refused.stderr)
+                self.assertIn('acquisition intent is ', refused.stderr)
+                self.assertIn('exceeding the 65536-byte limit', refused.stderr)
+                self.assertIn('shorten the package or service paths and retry', refused.stderr)
+                with fixture.proxy.lock:
+                    records = list(fixture.proxy.records)
+                self.assertFalse(any(method == 'POST' and path == '/v1/admin/update/drain'
+                                     for method, path, status in records), records)
+                for name in ('acquisition-intent.json', 'transaction.json', 'admission-barrier.json'):
+                    self.assertFalse((fixture.update_dir / name).exists(), name)
+                self.assertEqual(fixture.installed.read_bytes(), fixture.installed_bytes)
+                fixture.submit('work after oversized prepare refusal')
+                write_private(identity_path, normal_identity)
+                self.assertTrue(fixture.prepare().startswith('update-'))
+            finally:
+                fixture.cleanup()
+
+    def test_intent_limit_boundary_status_and_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self.f2_fixture(Path(tmp).resolve())
+            try:
+                fixture.install()
+                revision = fixture.wait_ready()
+                fixture.write_release()
+                base = self.crash_prepare(fixture, 'hold_before')
+                self.assertEqual(base['revision'], revision)
+                exact_tx, exact_req = base['transactionId'], base['requestId']
+                _, exact_bytes = self._write_sized_intent(fixture, base, 65536, exact_tx, exact_req)
+                self.assertEqual(len(exact_bytes), 65536)
+                status, held = fixture.request('POST', '/v1/admin/update/drain', {
+                    'transactionId': exact_tx, 'revision': revision, 'requestId': exact_req})
+                self.assertEqual(status, 200, held)
+                capability = held['capability']
+                before = fixture.directory_digests(fixture.update_dir)
+                status_result = fixture.cli('release', 'status-native', check=0)
+                self.assertEqual(fixture.directory_digests(fixture.update_dir), before)
+                current = json.loads(status_result.stdout)['transaction']
+                self.assertEqual((current['transactionId'], current['phase'], current['revision']),
+                                 (exact_tx, 'interrupted', revision))
+                recovered = fixture.cli('release', 'recover-native', exact_tx, '--wait-seconds', '5', check=0)
+                self.assertEqual(json.loads(recovered.stdout)['phase'], 'reconciled')
+                self.assertFalse((fixture.update_dir / 'acquisition-intent.json').exists())
+                query = f'/v1/admin/update/drain?transactionId={exact_tx}&revision={revision}&capability={capability}'
+                self.assertEqual(fixture.request('GET', query)[1].get('error'), 'drain_not_held')
+                foreign_id, foreign_req = 'foreign-tx', 'foreign-req'
+                status, foreign = fixture.request('POST', '/v1/admin/update/drain', {
+                    'transactionId': foreign_id, 'revision': revision, 'requestId': foreign_req})
+                self.assertEqual(status, 200, foreign)
+                foreign_capability = foreign['capability']
+                over_tx, over_req = 'update-' + 'b' * 32, 'c' * 32
+                _, over_bytes = self._write_sized_intent(fixture, base, 65537, over_tx, over_req)
+                self.assertEqual(len(over_bytes), 65537)
+                before = fixture.directory_digests(fixture.update_dir)
+                refused_status = fixture.cli_result('release', 'status-native')
+                self.assertNotEqual(refused_status.returncode, 0, refused_status.stdout + refused_status.stderr)
+                self.assertIn('acquisition intent exceeds the 65536-byte limit', refused_status.stderr)
+                self.assertIn('shorten the package or service paths and retry', refused_status.stderr)
+                refused_recover = fixture.cli_result('release', 'recover-native', over_tx, '--wait-seconds', '2')
+                self.assertNotEqual(refused_recover.returncode, 0, refused_recover.stdout + refused_recover.stderr)
+                self.assertIn('acquisition intent exceeds the 65536-byte limit', refused_recover.stderr)
+                self.assertIn('retry recovery after inspecting update state', refused_recover.stderr)
+                self.assertEqual(fixture.directory_digests(fixture.update_dir), before)
+                self.assertEqual((fixture.update_dir / 'acquisition-intent.json').read_bytes(), over_bytes)
+                foreign_query = f'/v1/admin/update/drain?transactionId={foreign_id}&revision={revision}&capability={foreign_capability}'
+                status, foreign_held = fixture.request('GET', foreign_query)
+                self.assertEqual((status, foreign_held['held'], foreign_held['transactionId']), (200, True, foreign_id))
+                status, released = fixture.request('DELETE', '/v1/admin/update/drain', {
+                    'transactionId': foreign_id, 'revision': revision, 'capability': foreign_capability})
+                self.assertEqual((status, released.get('released')), (200, True))
+                self.assertEqual(fixture.request('GET', foreign_query)[1].get('error'), 'drain_not_held')
+            finally:
+                fixture.cleanup()
+
 if __name__ == '__main__':
     unittest.main()
