@@ -58,8 +58,8 @@ fn inspect_service() -> Result<(PathBuf, PathBuf, Value, NativeConfig), String> 
 }
 impl Context {
     fn from_env(deadline: Duration) -> Result<Self, String> {
-        Ok(Self { host: binding::host()?, home: std::env::var_os("HOME").map(PathBuf::from).ok_or("home unavailable")?,
-            installed: std::env::current_exe().and_then(|p| p.canonicalize()).map_err(|_| "current executable unavailable")?, endpoint: Endpoint::from_env()?, deadline, #[cfg(test)] restart_fake: None })
+        let (_, _, _, config) = inspect_service()?;
+        Context::with_config(config, deadline)
     }
     fn with_config(config: NativeConfig, deadline: Duration) -> Result<Self, String> {
         let home = std::env::var_os("HOME").map(PathBuf::from).ok_or("home unavailable")?;
@@ -109,6 +109,10 @@ fn load_intent(state: &Path, host: &Host) -> Result<Option<Value>, String> {
         return Err("acquisition intent differs from this installation; refusing recovery".into());
     }
     Ok(Some(intent))
+}
+pub(crate) fn intent_for_status(state: &Path) -> Result<Option<Value>, String> {
+    let host = binding::host()?;
+    load_intent(state, &host).map_err(|e| format!("{e}; inspect update state manually"))
 }
 impl PackageOperations {
     fn open_with(ctx: Context, binding: Value, create_device: bool) -> Result<Self, String> {
