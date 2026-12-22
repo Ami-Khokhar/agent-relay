@@ -94,7 +94,13 @@ fn device_binding(state: &Path, create: bool) -> Result<Value, String> {
 fn inspect(home: &Path, installed: &Path, kind: &str) -> Result<(Value, NativeConfig), String> { crate::release_native_service::inspect_config_with(home, installed, kind) }
 fn load_intent(state: &Path, host: &Host) -> Result<Option<Value>, String> {
     let path = state.join("update").join(INTENT_FILE);
-    let bytes = crate::release_status::read(&path, 4096).map_err(|e| format!("invalid acquisition intent: {e}"))?;
+    let bytes = crate::release_status::read(&path, INTENT_LIMIT).map_err(|e| {
+        if e == "update state exceeds size limit" {
+            format!("acquisition intent exceeds the {INTENT_LIMIT}-byte limit; shorten the package or service paths and retry")
+        } else {
+            format!("invalid acquisition intent: {e}")
+        }
+    })?;
     let Some(bytes) = bytes else { return Ok(None); };
     let intent: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid acquisition intent JSON".to_string())?;
     PackageOperations::validate_intent(&intent, host)?;
@@ -883,6 +889,27 @@ mod tests {
         binding["bindingDigest"] = json!(digest);
         binding
     }
+    fn long_path_intent(f: &F, fake: Rc<RefCell<Fake>>) -> (Value, Vec<u8>) {
+        let _ = open_ops(f, fake, true).unwrap();
+        let fingerprint = device_binding(&f.state, false).unwrap();
+        let mut path = format!("/{}", vec!["a".repeat(200); 14].join("/"));
+        let mut binding = rehash_binding(f.binding.clone(), path.clone());
+        let size = serde_json::to_vec(&intent_value(&binding, &fingerprint))
+            .unwrap()
+            .len();
+        path.push_str(&"a".repeat(4396usize.checked_sub(size).unwrap()));
+        binding = rehash_binding(f.binding.clone(), path);
+        assert_eq!(
+            binding["identityDigest"],
+            json!(crate::release_consent::digest(&binding["identity"]))
+        );
+        let intent = intent_value(&binding, &fingerprint);
+        let bytes = serialize_intent(&intent).unwrap();
+        assert_eq!(bytes.len(), 4396);
+        assert!(bytes.len() > 4096);
+        write(&intent_path(f), &bytes, 0o600);
+        (intent, bytes)
+    }
     fn intent_value(binding: &Value, fingerprint: &Value) -> Value {
         json!({"schema": INTENT, "transactionId": "update-0123456789abcdef0123456789abcdef", "revision": PRIOR, "requestId": "0123456789abcdef0123456789abcdef", "binding": fingerprint, "bindingDigest": binding["bindingDigest"], "nativeBinding": binding})
     }
@@ -1277,6 +1304,167 @@ mod tests {
         let read = ops.read_intent().unwrap().unwrap();
         assert_eq!(read, intent);
         assert_eq!(read["nativeBinding"]["packagePath"], json!(path));
+    }
+    #[test]
+    fn long_path_intent_above_4096_bytes_is_readable_and_recoverable() {
+        let f = fixture();
+        let fake = new_fake();
+        let (intent, bytes) = long_path_intent(&f, fake.clone());
+        assert_eq!(bytes.len(), 4396);
+        let update = f.state.join("update");
+        assert!(!update.join("transaction.json").exists());
+        assert!(!update.join("admission-barrier.json").exists());
+        let host = host().unwrap();
+        let read = load_intent(&f.state, &host).unwrap().unwrap();
+        assert_eq!(read, intent);
+        assert_eq!(read["nativeBinding"], intent["nativeBinding"]);
+        {
+            let mut ops = open_ops(&f, fake.clone(), false).unwrap();
+            ops.binding = intent["nativeBinding"].clone();
+            assert_eq!(ops.read_intent().unwrap().unwrap(), intent);
+        }
+
+        let tx = intent["transactionId"].as_str().unwrap().to_owned();
+        let request = intent["requestId"].as_str().unwrap().to_owned();
+        {
+            let mut s = fake.borrow_mut();
+            s.held = true;
+            s.tx = Some(tx.clone());
+            s.drain_rev = PRIOR.into();
+            s.request_id = Some(request);
+            s.capability = "a".repeat(64);
+        }
+        let out = recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap();
+        assert_eq!(out["phase"], "reconciled");
+        assert_eq!(out["recovered"], true);
+        assert!(!fake.borrow().held);
+        assert_eq!(fake.borrow().deletes, 1);
+        assert!(!intent_path(&f).exists());
+        let requests = fake.borrow().requests;
+        let again = recover_native_at(&f.state, &tx, ctx(&f, fake.clone())).unwrap();
+        assert_eq!(again["phase"], "cleared");
+        assert_eq!(again["redone"], false);
+        assert_eq!(fake.borrow().requests, requests);
+        assert_eq!(fake.borrow().deletes, 1);
+    }
+    #[test]
+    fn long_path_intent_recovery_unreachable_daemon_clears_with_free_lock() {
+        let f = fixture();
+        let fake = new_fake();
+        let (intent, bytes) = long_path_intent(&f, fake.clone());
+        assert!(bytes.len() > 4096);
+        fake.borrow_mut().down = true;
+        let tx = intent["transactionId"].as_str().unwrap().to_owned();
+        let out = recover_native_at(&f.state, &tx, ctx(&f, fake.clone())).unwrap();
+        assert_eq!(out["phase"], "reconciled");
+        assert_eq!(out["recovered"], true);
+        assert!(!intent_path(&f).exists());
+        assert!(!f.state.join("update/transaction.json").exists());
+        assert!(
+            try_daemon_lock(&daemon_lock_path(&f)).is_ok(),
+            "exclusion lock must be released after clearing intent"
+        );
+        let requests = fake.borrow().requests;
+        let again = recover_native_at(&f.state, &tx, ctx(&f, fake.clone())).unwrap();
+        assert_eq!(again["phase"], "cleared");
+        assert_eq!(again["redone"], false);
+        assert_eq!(fake.borrow().requests, requests);
+    }
+    #[test]
+    fn reader_limit_boundary_accepts_exact_limit_and_rejects_limit_plus_one() {
+        let f = fixture();
+        let fake = new_fake();
+        let _ = open_ops(&f, fake.clone(), true).unwrap();
+        let fingerprint = device_binding(&f.state, false).unwrap();
+        let mut base = intent_value(&f.binding, &fingerprint);
+        base["pad"] = json!("");
+        let base_len = serde_json::to_vec(&base).unwrap().len();
+        let pad_len = INTENT_LIMIT as usize - base_len;
+
+        let mut exact = base.clone();
+        exact["pad"] = json!("a".repeat(pad_len));
+        let exact_bytes = serialize_intent(&exact).unwrap();
+        assert_eq!(exact_bytes.len() as u64, INTENT_LIMIT);
+        write(&intent_path(&f), &exact_bytes, 0o600);
+        let host = host().unwrap();
+        assert_eq!(load_intent(&f.state, &host).unwrap().unwrap(), exact);
+        let ops = open_ops(&f, fake.clone(), false).unwrap();
+        assert_eq!(ops.read_intent().unwrap().unwrap(), exact);
+
+        let mut over = base;
+        over["pad"] = json!("a".repeat(pad_len + 1));
+        let over_bytes = serde_json::to_vec(&over).unwrap();
+        assert_eq!(over_bytes.len() as u64, INTENT_LIMIT + 1);
+        write(&intent_path(&f), &over_bytes, 0o600);
+        let err = load_intent(&f.state, &host).unwrap_err();
+        assert!(
+            err.contains(&format!("acquisition intent exceeds the {INTENT_LIMIT}-byte limit"))
+                && err.contains("shorten the package or service paths and retry"),
+            "{err}"
+        );
+        let requests = fake.borrow().requests;
+        let err = recover_native_at(&f.state, "update-0123456789abcdef0123456789abcdef", ctx(&f, fake.clone())).unwrap_err();
+        assert!(
+            err.contains(&format!("acquisition intent exceeds the {INTENT_LIMIT}-byte limit"))
+                && err.contains("retry recovery after inspecting update state"),
+            "{err}"
+        );
+        assert_eq!(fs::read(intent_path(&f)).unwrap(), over_bytes);
+        assert!(!f.state.join("update/transaction.json").exists());
+        assert!(!f.state.join("update/admission-barrier.json").exists());
+        assert_eq!(fake.borrow().requests, requests);
+        assert_eq!(fake.borrow().deletes, 0);
+    }
+    #[test]
+    fn oversized_intent_is_refused_without_side_effects_and_leaves_foreign_pause_untouched() {
+        let f = fixture();
+        let fake = new_fake();
+        let _ = open_ops(&f, fake.clone(), true).unwrap();
+        let fingerprint = device_binding(&f.state, false).unwrap();
+        let mut intent = intent_value(&f.binding, &fingerprint);
+        intent["pad"] = json!("");
+        let base_len = serde_json::to_vec(&intent).unwrap().len();
+        intent["pad"] = json!("a".repeat(INTENT_LIMIT as usize - base_len + 42));
+        let bytes = serde_json::to_vec(&intent).unwrap();
+        assert_eq!(bytes.len() as u64, INTENT_LIMIT + 42);
+        write(&intent_path(&f), &bytes, 0o600);
+        {
+            let mut s = fake.borrow_mut();
+            s.held = true;
+            s.tx = Some("foreign-tx".into());
+            s.drain_rev = PRIOR.into();
+            s.request_id = Some("foreign-req".into());
+            s.capability = "b".repeat(64);
+        }
+        let host = host().unwrap();
+        let err = load_intent(&f.state, &host).unwrap_err();
+        assert!(
+            err.contains(&format!("acquisition intent exceeds the {INTENT_LIMIT}-byte limit"))
+                && err.contains("shorten the package or service paths and retry"),
+            "{err}"
+        );
+        let tx = intent["transactionId"].as_str().unwrap().to_owned();
+        let requests = fake.borrow().requests;
+        for err in [
+            recover_native_at(&f.state, &tx, ctx(&f, fake.clone())).unwrap_err(),
+            recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap_err(),
+        ] {
+            assert!(
+                err.contains(&format!("acquisition intent exceeds the {INTENT_LIMIT}-byte limit"))
+                    && err.contains("retry recovery after inspecting update state"),
+                "{err}"
+            );
+            assert_eq!(fs::read(intent_path(&f)).unwrap(), bytes);
+            assert!(!f.state.join("update/transaction.json").exists());
+            assert!(!f.state.join("update/admission-barrier.json").exists());
+            let s = fake.borrow();
+            assert!(s.held);
+            assert_eq!(s.tx.as_deref(), Some("foreign-tx"));
+            assert_eq!(s.request_id.as_deref(), Some("foreign-req"));
+            assert_eq!(s.capability, "b".repeat(64));
+            assert_eq!(s.deletes, 0);
+            assert_eq!(s.requests, requests);
+        }
     }
     #[test]
     fn normal_prepare_intent_is_within_limit_and_readable_through_read_intent() {
@@ -2140,7 +2328,7 @@ mod tests {
         let requests = fake.borrow().requests;
         let mut cases: Vec<(Vec<u8>, &str)> = vec![
             (b"{not json".to_vec(), "invalid acquisition intent JSON"),
-            ([base().to_string().into_bytes(), vec![b' '; 5000]].concat(), "invalid acquisition intent"),
+            (b"[]".to_vec(), "invalid acquisition intent"),
         ];
         let mut missing = base(); missing.as_object_mut().unwrap().remove("nativeBinding");
         cases.push((missing.to_string().into_bytes(), "incomplete acquisition intent"));
