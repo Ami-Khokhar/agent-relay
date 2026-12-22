@@ -96,9 +96,10 @@ impl PackageOperations {
         let boundary = NativeService::capture_with(&ctx.home, &ctx.installed, kind)?;
         if boundary.receipt() != &binding["service"] { return Err("captured native service differs from the binding".into()); }
         let state = config.xdg.join("agent-relay");
-        crate::release_consent::prepare_state(&state)?;
+        let update = state.join("update");
+        if prepared { crate::release_consent::prepare_state(&state)?; crate::release_consent::prepare_state(&update)?; }
         let state = crate::release_checkout::private_dir(&state)?;
-        let update = crate::release_consent::prepare_state(&state.join("update")).and_then(|_| crate::release_checkout::private_dir(&state.join("update")))?;
+        let update = crate::release_checkout::private_dir(&update)?;
         device_binding(&state, create_device)?;
         let lock = OpenOptions::new().read(true).write(true).create(true).mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(update.join("transaction.lock")).map_err(|_| "cannot open transaction lock")?;
@@ -168,7 +169,7 @@ impl PackageOperations {
         for item in [&record, &barrier].into_iter().flatten() { if item["binding"] != binding { return Err("update state binding differs; recovery required".into()); } }
         let record = record.ok_or("barrier without transaction; recovery required")?;
         let target = &record["target"]; let native = &target["nativeBinding"];
-        if native["bindingDigest"] != target["nativeBindingDigest"] || native["identityDigest"] != target["identityDigest"] || native["identity"] != target["identity"] || record["revision"] != native["priorCommit"] { return Err("persisted native binding differs; recovery required".into()); }
+        if native["bindingDigest"] != target["nativeBindingDigest"] || native["bindingDigest"] != self.binding["bindingDigest"] || native["identityDigest"] != target["identityDigest"] || native["identity"] != target["identity"] || record["revision"] != native["priorCommit"] { return Err("persisted native binding differs; recovery required".into()); }
         binding::verify(native, &self.host).map_err(|e| format!("persisted native binding differs: {e}; recovery required"))?;
         let phase = record["phase"].as_str().unwrap_or("");
         let terminal = ["activated", "rolled_back"].contains(&phase);
@@ -220,11 +221,10 @@ impl PackageOperations {
     fn drain_query(id: &str, revision: &str, capability: &str) -> String {
         let query = url::form_urlencoded::Serializer::new(String::new()).append_pair("transactionId", id).append_pair("revision", revision).append_pair("capability", capability).finish(); format!("{DRAIN}?{query}")
     }
-    fn drain_status(&mut self, record: &Value, allow_absent: bool) -> Result<bool, String> {
+    fn drain_status(&mut self, record: &Value) -> Result<bool, String> {
         let (id, revision, capability) = Self::drain_parts(record)?;
         match self.endpoint.send("GET", &Self::drain_query(&id, &revision, &capability), None, TIMEOUT) {
             Ok(v) => crate::release_drain::state(&v, &id, &revision),
-            Err(e) if allow_absent && e.code.as_deref() == Some("drain_not_held") => Ok(true),
             Err(e) if e.code.as_deref() == Some("drain_not_held") => Err("drain is not held by this transaction; recovery required".into()),
             Err(_) => Err("cannot prove owned drain; recovery required".into()),
         }
@@ -343,7 +343,7 @@ impl Operations for PackageOperations {
         let revision = record["revision"].as_str().ok_or("missing revision")?;
         let receipt = self.revalidate_live(revision)?;
         let barrier = crate::release_status::record(&self.state.join("update/admission-barrier.json"), BARRIER)?.ok_or("missing admission barrier; refusing activation")?;
-        if barrier["transactionId"] != id || barrier["revision"] != revision { return Err("admission barrier belongs to another transaction".into()); }
+        if barrier["transactionId"] != id || barrier["revision"] != revision || barrier["phase"] != record["phase"] { return Err("admission barrier belongs to another transaction or phase".into()); }
         self.wait_quiescent(record, self.deadline)?; self.confirm_barrier(id)?; Ok(receipt)
     }
     fn transition(&mut self, id: &str, from: &str, to: &str, evidence: Value) -> Result<(), String> {
@@ -382,6 +382,10 @@ impl Operations for PackageOperations {
         self.boundary.restart()
     }
     fn prove_activated(&mut self, id: &str, target: &str) -> Result<(), String> {
+        let current = self.read_checked()?.ok_or("missing activation journal")?;
+        if current["transactionId"] != id || current["phase"] != "restarted" || current["target"]["identity"]["commit"] != target { return Err("activation journal is not ready to commit the target revision; recovery required".into()); }
+        let barrier = crate::release_status::record(&self.state.join("update/admission-barrier.json"), BARRIER)?.ok_or("missing admission barrier; refusing commit")?;
+        if barrier["transactionId"] != id || barrier["phase"] != "restarted" || barrier["revision"] != current["revision"] { return Err("admission barrier does not belong to this restarted transaction; refusing commit".into()); }
         let deadline = self.deadline; let endpoint = &mut self.endpoint;
         crate::release_proof::prove_with(id, target, deadline, |m, p, b, t| endpoint.send(m, p, b, t)).map(|_| ())
     }
@@ -398,7 +402,7 @@ impl Operations for PackageOperations {
         self.endpoint.verify(&config)
     }
     fn prove_recovery_drain(&mut self, record: &Value) -> Result<(), String> {
-        if self.drain_status(record, true)? { Ok(()) } else { Err("drain is not quiescent; recovery required".into()) }
+        if self.drain_status(record)? { Ok(()) } else { Err("drain is not quiescent; recovery required".into()) }
     }
     fn restore_source(&mut self, record: &Value) -> Result<bool, String> {
         let native = record["target"]["nativeBinding"].clone();
@@ -412,12 +416,14 @@ impl Operations for PackageOperations {
         let mut installed = crate::release_package_files::open_file(&config.binary, true)?;
         let current = crate::release_package_files::hash(&mut installed)?;
         let tx = installation.join(crate::release_package_files::SWAP);
-        if current == old {
+        let restored = if current == old {
             if crate::release_package_files::exists(&tx)? { crate::release_package_swap::Swap::open(installation, old, new)?.rollback()?; }
-            return Ok(false);
-        }
-        if current != new { return Err("installed executable changed; recovery required".into()); }
-        crate::release_package_swap::Swap::open(installation, old, new)?.rollback()?; Ok(true)
+            false
+        } else if current == new {
+            crate::release_package_swap::Swap::open(installation, old, new)?.rollback()?; true
+        } else { return Err("installed executable changed; recovery required".into()); };
+        binding::verify_installed(&native, &self.host, &self.installed, record["revision"].as_str())?;
+        Ok(restored)
     }
     fn running_revision(&mut self, revision: &str) -> Result<bool, String> {
         match self.endpoint.send("GET", "/v1/agents", None, TIMEOUT) {
@@ -583,12 +589,46 @@ pub(crate) fn activate(transaction: &str, binding: &Value, deadline: Duration) -
         crate::release_coordinator::Outcome::RolledBack => Err("activation failed; the prior executable was restored".into()),
     }
 }
+fn remove_own_terminal_barrier(ops: &PackageOperations, record: &Value, id: &str) -> Result<(), String> {
+    let update = ops.state.join("update");
+    let Some(barrier) = crate::release_status::record(&update.join("admission-barrier.json"), BARRIER)? else { return Ok(()); };
+    if barrier["transactionId"] != id || barrier["revision"] != record["revision"] || barrier["binding"] != record["binding"] {
+        return Err("foreign admission barrier; recovery refused; retry recovery after inspecting update state".into());
+    }
+    fs::remove_file(update.join("admission-barrier.json")).map_err(|_| "cannot remove own terminal barrier; retry recovery")?;
+    File::open(&update).and_then(|f| f.sync_all()).map_err(|_| "cannot sync update state; retry recovery".into())
+}
+fn recover_with(ctx: Context, binding: &Value, id: &str) -> Result<Value, String> {
+    if id.is_empty() || id.len() > 128 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.~-".contains(&b)) { return Err("invalid transaction ID".into()); }
+    let mut ops = PackageOperations::open_recovery_with(ctx, binding.clone()).map_err(|e| format!("cannot establish exclusive recovery: {e}; retry recovery when the transaction lock is available"))?;
+    let Some(record) = ops.read_checked().map_err(|e| format!("{e}; retry recovery after inspecting update state"))? else {
+        return Ok(json!({"transactionId": id, "phase": "cleared", "recovered": true, "redone": false}));
+    };
+    if record["transactionId"] != id { return Err("transaction ID differs; refusing recovery".into()); }
+    let phase = record["phase"].as_str().ok_or("invalid transaction phase")?.to_owned();
+    if ["activated", "rolled_back"].contains(&phase.as_str()) {
+        remove_own_terminal_barrier(&ops, &record, id)?;
+        if phase == "rolled_back" { ops.release_drain(&record).map_err(|e| format!("{e}; retry recovery"))?; }
+        ops.refresh_open().map_err(|e| format!("{e}; retry recovery"))?;
+        ops.clear(id).map_err(|e| format!("{e}; retry recovery"))?;
+        return Ok(json!({"transactionId": id, "phase": phase, "recovered": true, "redone": false}));
+    }
+    if phase != "recovery_required" {
+        ops.transition(id, &phase, "recovery_required", json!({"reason": "interrupted activation recovery"})).map_err(|e| format!("{e}; retry recovery"))?;
+    }
+    crate::release_coordinator::rollback(&mut ops, id, &json!({})).map_err(|e| format!("{e}; retry recovery after exclusive ownership is proven"))?;
+    ops.clear(id).map_err(|e| format!("{e}; retry recovery"))?;
+    Ok(json!({"transactionId": id, "phase": "rolled_back", "recovered": true, "redone": false}))
+}
+pub(crate) fn recover(transaction: &str, binding: &Value, deadline: Duration) -> Result<Value, String> {
+    recover_with(Context::from_env(deadline)?, binding, transaction)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::client::RequestError;
     use crate::release_identity::binding::{self, host};
-    use std::{cell::RefCell, os::unix::fs::PermissionsExt, rc::Rc};
+    use std::{cell::{Cell, RefCell}, os::unix::fs::PermissionsExt, rc::Rc};
     const TAG: &str = "1.2.3";
     const PRIOR: &str = "1111111111111111111111111111111111111111";
     const TARGET: &str = "2222222222222222222222222222222222222222";
@@ -632,6 +672,7 @@ mod tests {
         posts: usize, requests: usize, on_post: Option<Box<dyn FnMut(usize)>>,
         intent_path: Option<PathBuf>, intent_seen: Option<Value>,
         panic_after_accept: bool, lost_first_response: bool,
+        down: bool, fail_post_at: Option<usize>, state_tx_override: Option<String>,
     }
     fn new_fake() -> Rc<RefCell<Fake>> {
         Rc::new(RefCell::new(Fake {
@@ -639,6 +680,7 @@ mod tests {
             request_id: None, capability: "a".repeat(64), request_ids: Vec::new(), deletes: 0,
             posts: 0, requests: 0, on_post: None, intent_path: None, intent_seen: None,
             panic_after_accept: false, lost_first_response: false,
+            down: false, fail_post_at: None, state_tx_override: None,
         }))
     }
     fn endpoint(f: &F, fake: Rc<RefCell<Fake>>) -> Endpoint {
@@ -646,7 +688,8 @@ mod tests {
         Endpoint { base: url::Url::parse(&format!("http://127.0.0.1:{}/", f.port)).unwrap(), token: f.token.clone(), state: f.state.clone(), request: Some(Box::new(move |method, path, body, _| {
             let mut s = fake.borrow_mut();
             s.requests += 1;
-            let reply = || { let id = fs::read_to_string(&barrier).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["transactionId"].as_str().map(str::to_owned)); if let Some(id) = id { json!({"admissionClosed":true,"barrier":{"transactionId":id}}) } else { json!({"admissionClosed":false,"barrier":null}) } };
+            if s.down { return Err(RequestError { code: None, transport: true, message: "injected unreachable daemon".into() }); }
+            let reply = |s: &Fake| { if let Some(tx) = &s.state_tx_override { return json!({"admissionClosed":true,"barrier":{"transactionId":tx}}); } let id = fs::read_to_string(&barrier).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["transactionId"].as_str().map(str::to_owned)); if let Some(id) = id { json!({"admissionClosed":true,"barrier":{"transactionId":id}}) } else { json!({"admissionClosed":false,"barrier":null}) } };
             if method == "GET" && (path == "/healthz" || path == "/v1/agents") { return Ok(json!({"revision":{"commit":s.rev}})); }
             if method == "POST" && path == DRAIN {
                 let b = body.unwrap();
@@ -686,7 +729,7 @@ mod tests {
                 let b = s.busy;
                 return Ok(json!({"transactionId":s.tx.clone().unwrap(),"revision":s.drain_rev,"held":true,"quiesced":!b,"active":b as u8,"queued":0,"workflows":0,"capability":s.capability}));
             }
-            if path == STATE { if method == "POST" { s.posts += 1; let n = s.posts; if let Some(cb) = s.on_post.as_mut() { cb(n); } } return Ok(reply()); }
+            if path == STATE { if method == "POST" { s.posts += 1; let n = s.posts; if let Some(cb) = s.on_post.as_mut() { cb(n); } if s.fail_post_at == Some(n) { return Err(RequestError { code: Some("unavailable".into()), transport: false, message: "injected state failure".into() }); } } return Ok(reply(&s)); }
             Err(RequestError::from("unexpected request"))
         })) }
     }
@@ -1195,5 +1238,198 @@ mod tests {
         let again = recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap();
         assert_eq!(again["redone"], false);
         assert_eq!(fake.borrow().requests, requests);
+    }
+    #[test]
+    fn activation_requires_proven_target_and_own_barrier_before_commit() {
+        for mode in ["wrong-revision", "foreign-barrier"] {
+            let f = fixture(); let fake = new_fake();
+            let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
+            let mut ops = open_ops(&f, fake.clone(), false).unwrap();
+            let (inner, count) = (fake.clone(), Rc::new(Cell::new(0usize)));
+            let restarted = count.clone();
+            ops.restart_fake = Some(Box::new(move |_| {
+                let n = restarted.get(); restarted.set(n + 1);
+                let mut s = inner.borrow_mut();
+                if n == 0 {
+                    if mode == "wrong-revision" { s.rev = "3".repeat(40); }
+                    else { s.rev = TARGET.into(); s.state_tx_override = Some("foreign".into()); }
+                } else { s.rev = PRIOR.into(); s.state_tx_override = None; }
+                Ok(())
+            }));
+            assert_eq!(crate::release_coordinator::activate(&mut ops, &tx).unwrap(), crate::release_coordinator::Outcome::RolledBack, "{mode}");
+            drop(ops);
+            assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary", "{mode}");
+            assert!(!f.state.join("update/transaction.json").exists(), "{mode}");
+            assert!(!f.binary.parent().unwrap().join(crate::release_package_files::SWAP).exists(), "{mode}");
+            assert_eq!(count.get(), 2, "{mode}: rollback restarts once to verify prior");
+        }
+    }
+    #[test]
+    fn lost_pause_and_unreachable_daemon_refuse_before_replacement_and_recover() {
+        for mode in ["lost-pause", "unreachable"] {
+            let f = fixture(); let fake = new_fake();
+            let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
+            let mut ops = open_ops(&f, fake.clone(), false).unwrap();
+            if mode == "lost-pause" { fake.borrow_mut().held = false; } else { fake.borrow_mut().down = true; }
+            let err = crate::release_coordinator::activate(&mut ops, &tx).unwrap_err();
+            if mode == "lost-pause" { assert!(err.contains("drain is not held"), "{err}"); }
+            else { assert!(err.contains("unreachable before any side effect"), "{err}"); }
+            drop(ops);
+            let update = f.state.join("update");
+            let journal: Value = serde_json::from_slice(&fs::read(update.join("transaction.json")).unwrap()).unwrap();
+            assert_eq!(journal["phase"], "prepared", "{mode}");
+            assert!(update.join("admission-barrier.json").exists(), "{mode}");
+            assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary", "{mode}");
+            assert!(!f.binary.parent().unwrap().join(crate::release_package_files::SWAP).exists(), "{mode}");
+            fake.borrow_mut().held = true; fake.borrow_mut().drain_rev = PRIOR.into(); fake.borrow_mut().down = false;
+            let out = recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap();
+            assert_eq!(out["phase"], "rolled_back", "{mode}");
+            assert!(!update.join("transaction.json").exists() && !update.join("admission-barrier.json").exists(), "{mode}");
+            assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary", "{mode}");
+        }
+    }
+    #[test]
+    fn failed_startup_restores_prior_when_exclusive_pause_is_still_held() {
+        let f = fixture(); let fake = new_fake();
+        let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
+        let mut ops = open_ops(&f, fake.clone(), false).unwrap();
+        let restarts = Rc::new(Cell::new(0usize)); let r = restarts.clone();
+        ops.restart_fake = Some(Box::new(move |_| { r.set(r.get() + 1); Err("startup failed".into()) }));
+        assert_eq!(crate::release_coordinator::activate(&mut ops, &tx).unwrap(), crate::release_coordinator::Outcome::RolledBack);
+        drop(ops);
+        let update = f.state.join("update");
+        assert_eq!(restarts.get(), 1);
+        assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
+        assert!(!f.binary.parent().unwrap().join(crate::release_package_files::SWAP).exists());
+        assert!(!update.join("transaction.json").exists() && !update.join("admission-barrier.json").exists());
+        assert!(!fake.borrow().held);
+    }
+    #[test]
+    fn lost_pause_on_restart_retains_backup_until_exclusive_recovery_then_repeats_without_work() {
+        let f = fixture(); let fake = new_fake();
+        let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
+        let update = f.state.join("update"); let swap = f.binary.parent().unwrap().join(crate::release_package_files::SWAP);
+        let mut ops = open_ops(&f, fake.clone(), false).unwrap();
+        let (inner, count) = (fake.clone(), Rc::new(Cell::new(0usize)));
+        let restarted = count.clone();
+        ops.restart_fake = Some(Box::new(move |_| {
+            let n = restarted.get(); restarted.set(n + 1); let mut s = inner.borrow_mut();
+            if n == 0 { s.held = false; Err("startup failed".into()) }
+            else { s.rev = PRIOR.into(); Ok(()) }
+        }));
+        let err = crate::release_coordinator::activate(&mut ops, &tx).unwrap_err();
+        assert!(err.contains("automatic rollback failed") && err.contains("retry recovery"), "{err}");
+        drop(ops);
+        assert_eq!(fs::read(&f.binary).unwrap(), b"target binary");
+        assert!(swap.join("old").exists());
+        let journal: Value = serde_json::from_slice(&fs::read(update.join("transaction.json")).unwrap()).unwrap();
+        assert_eq!(journal["phase"], "recovery_required");
+        assert!(update.join("admission-barrier.json").exists());
+        let refused = recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap_err();
+        assert!(refused.contains("drain is not held") && refused.contains("retry recovery"), "{refused}");
+        assert!(swap.join("old").exists());
+        assert_eq!(fs::read(&f.binary).unwrap(), b"target binary");
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(update.join("transaction.json")).unwrap()).unwrap()["phase"], "recovery_required");
+        fake.borrow_mut().held = true; fake.borrow_mut().drain_rev = PRIOR.into();
+        let out = recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap();
+        assert_eq!(out["phase"], "rolled_back");
+        assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
+        assert!(!swap.exists() && !update.join("transaction.json").exists() && !update.join("admission-barrier.json").exists());
+        assert_eq!(count.get(), 1);
+        let requests = fake.borrow().requests;
+        let again = recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap();
+        assert_eq!(again["redone"], false);
+        assert_eq!(fake.borrow().requests, requests);
+        assert_eq!(count.get(), 1);
+        assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
+    }
+    #[test]
+    fn failure_after_replacement_before_restart_resumes_interrupted_journal_once() {
+        let f = fixture(); let fake = new_fake();
+        let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
+        let update = f.state.join("update"); let swap = f.binary.parent().unwrap().join(crate::release_package_files::SWAP);
+        let dir = update.clone();
+        fake.borrow_mut().on_post = Some(Box::new(move |n| if n == 3 { fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap(); }));
+        let mut ops = open_ops(&f, fake.clone(), false).unwrap();
+        let err = crate::release_coordinator::activate(&mut ops, &tx).unwrap_err();
+        fs::set_permissions(&update, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(err.contains("recovery required") && err.contains("retry recovery"), "{err}");
+        drop(ops);
+        assert_eq!(fs::read(&f.binary).unwrap(), b"target binary");
+        assert!(swap.join("old").exists());
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(update.join("transaction.json")).unwrap()).unwrap()["phase"], "activating");
+        assert!(update.join("admission-barrier.json").exists());
+        let out = recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap();
+        assert_eq!(out["phase"], "rolled_back");
+        assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
+        assert!(!swap.exists() && !update.join("transaction.json").exists() && !update.join("admission-barrier.json").exists());
+        let requests = fake.borrow().requests;
+        let again = recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap();
+        assert_eq!(again["redone"], false);
+        assert_eq!(fake.borrow().requests, requests);
+        assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
+    }
+    #[test]
+    fn rollback_failure_keeps_backup_and_retry_restores_once() {
+        let f = fixture(); let fake = new_fake();
+        let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
+        let update = f.state.join("update"); let swap = f.binary.parent().unwrap().join(crate::release_package_files::SWAP);
+        let backup = swap.join("old");
+        let mut ops = open_ops(&f, fake.clone(), false).unwrap();
+        let (inner, count) = (fake.clone(), Rc::new(Cell::new(0usize)));
+        let (restarted, backup_path) = (count.clone(), backup.clone());
+        ops.restart_fake = Some(Box::new(move |_| {
+            let n = restarted.get(); restarted.set(n + 1);
+            if n == 0 { fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o700)).unwrap(); Err("startup failed".into()) }
+            else { inner.borrow_mut().rev = PRIOR.into(); Ok(()) }
+        }));
+        let err = crate::release_coordinator::activate(&mut ops, &tx).unwrap_err();
+        assert!(err.contains("automatic rollback failed") && err.contains("retry recovery"), "{err}");
+        assert!(err.contains("swap mode changed"), "{err}");
+        drop(ops);
+        assert_eq!(fs::read(&f.binary).unwrap(), b"target binary");
+        assert!(backup.exists());
+        assert!(update.join("admission-barrier.json").exists());
+        assert_eq!(serde_json::from_slice::<Value>(&fs::read(update.join("transaction.json")).unwrap()).unwrap()["phase"], "recovery_required");
+        fs::set_permissions(&backup, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap();
+        assert_eq!(out["phase"], "rolled_back");
+        assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
+        assert!(!swap.exists() && !update.join("transaction.json").exists() && !update.join("admission-barrier.json").exists());
+        assert_eq!(count.get(), 1);
+        let requests = fake.borrow().requests;
+        let again = recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap();
+        assert_eq!(again["redone"], false);
+        assert_eq!(fake.borrow().requests, requests);
+        assert_eq!(count.get(), 1);
+    }
+    #[test]
+    fn interrupted_cleanup_after_commit_resumes_without_undoing_update() {
+        let f = fixture(); let fake = new_fake();
+        let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
+        let update = f.state.join("update"); let swap = f.binary.parent().unwrap().join(crate::release_package_files::SWAP);
+        fake.borrow_mut().fail_post_at = Some(4);
+        let mut ops = open_ops(&f, fake.clone(), false).unwrap();
+        let (inner, restarts) = (fake.clone(), Rc::new(Cell::new(0usize)));
+        let r = restarts.clone();
+        ops.restart_fake = Some(Box::new(move |_| { r.set(r.get() + 1); inner.borrow_mut().rev = TARGET.into(); Ok(()) }));
+        let err = crate::release_coordinator::activate(&mut ops, &tx).unwrap_err();
+        assert!(err.contains("durable as activated") && err.contains("retry recovery"), "{err}");
+        drop(ops);
+        assert_eq!(fs::read(&f.binary).unwrap(), b"target binary");
+        assert!(swap.exists());
+        assert!(update.join("transaction.json").exists() && !update.join("admission-barrier.json").exists());
+        assert_eq!(restarts.get(), 1);
+        let out = recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap();
+        assert_eq!(out["phase"], "activated");
+        assert_eq!(fs::read(&f.binary).unwrap(), b"target binary");
+        assert!(!swap.exists() && !update.join("transaction.json").exists() && !update.join("admission-barrier.json").exists());
+        assert_eq!(restarts.get(), 1);
+        let requests = fake.borrow().requests;
+        let again = recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap();
+        assert_eq!(again["redone"], false);
+        assert_eq!(fake.borrow().requests, requests);
+        assert_eq!(restarts.get(), 1);
+        assert_eq!(fs::read(&f.binary).unwrap(), b"target binary");
     }
 }
