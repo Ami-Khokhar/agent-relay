@@ -35,9 +35,6 @@ class ServiceTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        with socket.socket() as sock:
-            sock.bind(('127.0.0.1', 0))
-            self.port = sock.getsockname()[1]
         agents = Path(self.tmp.name) / 'agents.json'
         source_repo = Path(self.tmp.name) / 'source-repo'
         self.source_repo = source_repo
@@ -132,6 +129,15 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
         thread.start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
+        # Reserve the daemon port only after the adapter server has bound,
+        # and hold the reservation until just before the daemon binds it.
+        # Picking and freeing a port first let the adapter take the same
+        # ephemeral port on Linux. The daemon then could not bind, and
+        # /v1/status hit the adapter, whose 501 HTML reply is not JSON.
+        daemon_port_sock = socket.socket()
+        daemon_port_sock.bind(('127.0.0.1', 0))
+        self.port = daemon_port_sock.getsockname()[1]
+        self.addCleanup(daemon_port_sock.close)
         agents.write_text(json.dumps({'agents': [
             {'id': 'lead', 'type': 'stdio', 'command': sys.executable,
              'args': [str(worker)], 'delegateTo': ['echo'],
@@ -165,6 +171,7 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
             self.env.pop(key, None)
         self.proc = None
         self.addCleanup(self.stop)
+        daemon_port_sock.close()
         self.start()
 
     def start(self):
@@ -177,7 +184,7 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
             try:
                 self.request('GET', '/v1/status')
                 return
-            except (OSError, urllib.error.URLError):
+            except (OSError, urllib.error.URLError, json.JSONDecodeError):
                 time.sleep(.05)
         self.fail('daemon did not start')
 
