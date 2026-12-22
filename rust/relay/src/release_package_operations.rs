@@ -10,6 +10,8 @@ use std::{fs::{self, File, OpenOptions}, os::unix::{fs::{MetadataExt, OpenOption
 
 const JOURNAL: &str = "agent-relay.update-transaction/v1";
 const BARRIER: &str = "agent-relay.update-barrier/v1";
+const INTENT: &str = "agent-relay.update-acquisition-intent/v1";
+const INTENT_FILE: &str = "acquisition-intent.json";
 const DRAIN: &str = "/v1/admin/update/drain";
 const STATE: &str = "/v1/admin/update/state";
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -68,15 +70,23 @@ fn device_binding(state: &Path, create: bool) -> Result<Value, String> {
 fn inspect(home: &Path, installed: &Path, kind: &str) -> Result<(Value, NativeConfig), String> { crate::release_native_service::inspect_config_with(home, installed, kind) }
 impl PackageOperations {
     fn open_with(ctx: Context, binding: Value, create_device: bool) -> Result<Self, String> {
+        Self::open_mode(ctx, binding, create_device, true)
+    }
+    fn open_recovery_with(ctx: Context, binding: Value) -> Result<Self, String> {
+        Self::open_mode(ctx, binding, false, false)
+    }
+    fn open_mode(ctx: Context, binding: Value, create_device: bool, prepared: bool) -> Result<Self, String> {
         binding::verify(&binding, &ctx.host)?;
         let kind = binding["service"]["kind"].as_str().ok_or("native binding has no service kind")?;
         let (receipt, config) = inspect(&ctx.home, &ctx.installed, kind)?;
         if receipt != binding["service"] { return Err("native service definition differs from the binding".into()); }
         ctx.endpoint.verify(&config)?;
-        let prior = binding["priorCommit"].as_str().ok_or("invalid prior commit")?;
         let mut endpoint = ctx.endpoint;
-        if endpoint_revision(&mut endpoint)? != prior { return Err("owner endpoint revision does not match the bound prior commit".into()); }
-        binding::verify_installed(&binding, &ctx.host, &ctx.installed, Some(prior))?;
+        if prepared {
+            let prior = binding["priorCommit"].as_str().ok_or("invalid prior commit")?;
+            if endpoint_revision(&mut endpoint)? != prior { return Err("owner endpoint revision does not match the bound prior commit".into()); }
+            binding::verify_installed(&binding, &ctx.host, &ctx.installed, Some(prior))?;
+        }
         let candidate = PathBuf::from(binding["packagePath"].as_str().ok_or("invalid package path")?);
         binding::verify_candidate(&binding, &candidate)?;
         let boundary = NativeService::capture_with(&ctx.home, &ctx.installed, kind)?;
@@ -95,22 +105,97 @@ impl PackageOperations {
         let installation = config.binary.parent().ok_or("installed executable has no package directory")?.to_path_buf();
         Ok(Self { host: ctx.host, home: ctx.home, installed: ctx.installed, state, installation, candidate, binding, config, boundary, endpoint, deadline: ctx.deadline, _lock: lock, #[cfg(test)] restart_fake: None })
     }
+    fn read_intent(&self) -> Result<Option<Value>, String> {
+        let Some(bytes) = crate::release_status::read(&self.state.join("update").join(INTENT_FILE), 4096)? else { return Ok(None); };
+        let intent: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid acquisition intent".to_string())?;
+        Self::validate_intent(&intent)?;
+        let binding = device_binding(&self.state, false)?;
+        if intent["binding"] != binding || intent["bindingDigest"] != self.binding["bindingDigest"] {
+            return Err("acquisition intent differs from this installation; refusing recovery".into());
+        }
+        Ok(Some(intent))
+    }
+    fn validate_intent(intent: &Value) -> Result<(), String> {
+        let id = intent["transactionId"].as_str().unwrap_or("");
+        let revision = intent["revision"].as_str().unwrap_or("");
+        let request = intent["requestId"].as_str().unwrap_or("");
+        if intent["schema"] != INTENT || !Self::valid_id(id) || !Self::valid_id(request)
+            || revision.len() != 40 || !revision.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            || !intent["binding"].is_object() || !intent["bindingDigest"].is_string() {
+            return Err("invalid acquisition intent".into());
+        }
+        Ok(())
+    }
+    fn valid_id(value: &str) -> bool {
+        !value.is_empty() && value.len() <= 128 && value.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.~-".contains(&c))
+    }
+    fn remove_intent(&self) -> Result<(), String> {
+        let update = self.state.join("update");
+        match fs::remove_file(update.join(INTENT_FILE)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err("cannot remove acquisition intent; retry recovery".into()),
+        }
+        File::open(&update).and_then(|f| f.sync_all()).map_err(|_| "cannot sync update directory".into())
+    }
+    fn write_barrier(&self, record: &Value, phase: &str) -> Result<(), String> {
+        let barrier = json!({"schema": BARRIER, "transactionId": record["transactionId"], "phase": phase, "revision": record["revision"], "binding": record["binding"]});
+        crate::release_consent::atomic_write(&self.state.join("update/admission-barrier.json"), barrier.to_string().as_bytes())
+    }
     fn read_checked(&self) -> Result<Option<Value>, String> {
         let update = self.state.join("update");
         let record = crate::release_status::record(&update.join("transaction.json"), JOURNAL)?;
         let barrier = crate::release_status::record(&update.join("admission-barrier.json"), BARRIER)?;
-        if record.is_none() && barrier.is_none() { return Ok(None); }
+        let intent = self.read_intent()?;
+        if record.is_none() && barrier.is_none() {
+            if intent.is_some() { return Err("interrupted acquisition intent; recovery required".into()); }
+            return Ok(None);
+        }
+        if intent.is_some() { return Err("acquisition intent outlived prepared state; recovery required".into()); }
         let binding = device_binding(&self.state, false)?;
         for item in [&record, &barrier].into_iter().flatten() { if item["binding"] != binding { return Err("update state binding differs; recovery required".into()); } }
         let record = record.ok_or("barrier without transaction; recovery required")?;
         let target = &record["target"]; let native = &target["nativeBinding"];
-        if native["bindingDigest"] != target["nativeBindingDigest"] || native["identityDigest"] != target["identityDigest"] || native["identity"] != target["identity"] { return Err("persisted native binding differs; recovery required".into()); }
+        if native["bindingDigest"] != target["nativeBindingDigest"] || native["identityDigest"] != target["identityDigest"] || native["identity"] != target["identity"] || record["revision"] != native["priorCommit"] { return Err("persisted native binding differs; recovery required".into()); }
         binding::verify(native, &self.host).map_err(|e| format!("persisted native binding differs: {e}; recovery required"))?;
-        if record["phase"] == "recovery_required" && barrier.is_none() { return Err("missing recovery barrier; recovery required".into()); }
+        let phase = record["phase"].as_str().unwrap_or("");
+        let terminal = ["activated", "rolled_back"].contains(&phase);
         if let Some(barrier) = barrier {
-            if ["transactionId", "revision", "binding"].iter().any(|k| record[*k] != barrier[*k]) || (!["activated", "rolled_back"].contains(&record["phase"].as_str().unwrap_or("")) && record["phase"] != barrier["phase"]) { return Err("journal and barrier disagree; recovery required".into()); }
+            if ["transactionId", "revision", "binding"].iter().any(|k| record[*k] != barrier[*k]) { return Err("journal and barrier disagree; recovery required".into()); }
+            let barrier_phase = barrier["phase"].as_str().unwrap_or("");
+            if barrier_phase != phase {
+                // Proven durable-write intermediates for this exact transaction,
+                // revision and binding: a live journal one step ahead of its
+                // barrier, or recovery_required beside the previous live barrier.
+                // A terminal journal may only finish removal of its own
+                // recovery_required barrier. Anything else stays refused.
+                if phase == "rolled_back" && barrier_phase == "recovery_required" {
+                    fs::remove_file(update.join("admission-barrier.json")).map_err(|_| "cannot finish terminal barrier removal; retry recovery")?;
+                    File::open(&update).and_then(|f| f.sync_all()).map_err(|_| "cannot sync update directory; retry recovery")?;
+                } else if phase == "recovery_required" && ["prepared", "draining", "quiescent", "activating", "restarted"].contains(&barrier_phase) {
+                    self.write_barrier(&record, phase)?;
+                } else if Self::previous_live(phase) == Some(barrier_phase) {
+                    self.write_barrier(&record, phase)?;
+                } else {
+                    return Err("journal and barrier disagree; recovery required".into());
+                }
+            }
+        } else if phase == "recovery_required" {
+            return Err("missing recovery barrier; recovery required".into());
+        } else if !terminal {
+            // A live journal alone holds admission closed; restore its matching barrier.
+            self.write_barrier(&record, phase)?;
         }
         Ok(Some(record))
+    }
+    fn previous_live(phase: &str) -> Option<&'static str> {
+        match phase {
+            "draining" => Some("prepared"),
+            "quiescent" => Some("draining"),
+            "activating" => Some("quiescent"),
+            "restarted" => Some("activating"),
+            _ => None,
+        }
     }
     fn drain_parts(record: &Value) -> Result<(String, String, String), String> {
         let id = record["transactionId"].as_str().ok_or("missing transaction")?.to_owned();
@@ -152,11 +237,11 @@ impl PackageOperations {
             }
         }
     }
-    fn acquire_drain(&mut self, id: &str, revision: &str) -> Result<Value, String> {
-        let health = self.endpoint.send("GET", "/healthz", None, TIMEOUT).map_err(|_| "drain health check failed")?;
-        let running = health["revision"]["commit"].as_str().or_else(|| health["revision"].as_str()).ok_or("relay revision unknown")?;
-        if running != revision { return Err("running relay revision does not match the bound prior commit".into()); }
-        let body = json!({"transactionId":id, "revision":revision, "requestId":uuid::Uuid::new_v4().simple().to_string()});
+    fn acquire_drain(&mut self, id: &str, revision: &str, request_id: &str) -> Result<Value, (String, bool)> {
+        let health = self.endpoint.send("GET", "/healthz", None, TIMEOUT).map_err(|_| ("drain health check failed".to_string(), false))?;
+        let running = health["revision"]["commit"].as_str().or_else(|| health["revision"].as_str()).ok_or(("relay revision unknown".to_string(), false))?;
+        if running != revision { return Err(("running relay revision does not match the bound prior commit".into(), false)); }
+        let body = json!({"transactionId":id, "revision":revision, "requestId":request_id});
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut ambiguous = false;
         let acquired = loop {
@@ -164,14 +249,52 @@ impl PackageOperations {
             match self.endpoint.send("POST", DRAIN, Some(&body), t) {
                 Ok(v) => break v,
                 Err(e) if (e.transport || e.code.as_deref() == Some("drain_held")) && Instant::now() < deadline => { ambiguous |= e.transport; std::thread::sleep(Duration::from_millis(20)); }
-                Err(_) => return Err("acquire failed; an existing hold was left in place".into()),
+                Err(e) => return Err(("acquire failed; an existing hold was left in place".into(), ambiguous || e.transport)),
             }
         };
         let ownership = (acquired["reacquired"].as_bool(), acquired["recovered"].as_bool());
-        if ownership != (Some(false), Some(false)) && !(ambiguous && ownership == (Some(true), Some(true))) { return Err("acquire did not establish a new hold; existing hold left in place".into()); }
-        if !acquired["capability"].as_str().is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))) { return Err("acquire returned invalid capability".into()); }
-        if acquired["transactionId"] != id || acquired["revision"] != revision || acquired["held"] != true { return Err("acquire returned invalid ownership".into()); }
+        if ownership != (Some(false), Some(false)) && !(ambiguous && ownership == (Some(true), Some(true))) { return Err(("acquire did not establish a new hold; existing hold left in place".into(), true)); }
+        if !acquired["capability"].as_str().is_some_and(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))) { return Err(("acquire returned invalid capability".into(), true)); }
+        if acquired["transactionId"] != id || acquired["revision"] != revision || acquired["held"] != true { return Err(("acquire returned invalid ownership".into(), true)); }
         let mut acquired = acquired; acquired["createdHere"] = json!(true); Ok(acquired)
+    }
+    fn release_intent_hold(&mut self, id: &str, revision: &str, capability: &str) -> Result<(), String> {
+        let body = json!({"transactionId": id, "revision": revision, "capability": capability});
+        match self.endpoint.send("DELETE", DRAIN, Some(&body), TIMEOUT) {
+            Ok(v) if v["released"] == true && v["transactionId"] == id => {}
+            Err(e) if e.code.as_deref() == Some("drain_not_held") => {}
+            _ => return Err("cannot release own interrupted acquisition; retry recovery".into()),
+        }
+        match self.endpoint.send("GET", &Self::drain_query(id, revision, capability), None, TIMEOUT) {
+            Err(e) if e.code.as_deref() == Some("drain_not_held") => Ok(()),
+            _ => Err("cannot prove own interrupted acquisition is released; retry recovery".into()),
+        }
+    }
+    fn reconcile_intent_hold(&mut self, id: &str, revision: &str, request_id: &str) -> Result<(), String> {
+        let body = json!({"transactionId": id, "revision": revision, "requestId": request_id});
+        let deadline = Instant::now() + Duration::from_secs(5).min(self.deadline.max(Duration::from_millis(50)));
+        let response = loop {
+            match self.endpoint.send("POST", DRAIN, Some(&body), TIMEOUT) {
+                Ok(v) => break v,
+                Err(e) if e.code.as_deref() == Some("drain_held") => return Err("foreign drain is held; refusing recovery and leaving it untouched; retry recovery after the foreign hold ends".into()),
+                Err(e) if e.transport && Instant::now() < deadline => { std::thread::sleep(Duration::from_millis(20)); }
+                Err(_) => return Err("cannot reconcile interrupted acquisition; retry recovery".into()),
+            }
+        };
+        if response["transactionId"] != id || response["revision"] != revision || response["held"] != true {
+            return Err("cannot prove owned interrupted acquisition; retry recovery".into());
+        }
+        let reacquired = response["reacquired"].as_bool();
+        let recovered = response["recovered"].as_bool();
+        let capability = response["capability"].as_str().filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))).map(str::to_owned);
+        match (reacquired, recovered, capability) {
+            (Some(false), Some(false), Some(cap)) | (Some(true), Some(true), Some(cap)) => {
+                self.release_intent_hold(id, revision, &cap)?;
+                self.remove_intent()
+            }
+            (Some(true), Some(false), _) => Err("drain is held for this transaction but not by the recorded request; capability unavailable; retry recovery after the owning updater releases it".into()),
+            _ => Err("cannot prove ownership of interrupted acquisition; refusing to release; retry recovery".into()),
+        }
     }
     fn confirm_barrier(&mut self, id: &str) -> Result<(), String> {
         let state = self.endpoint.send("POST", STATE, None, TIMEOUT).map_err(|_| "admission refresh failed; recovery required")?;
@@ -341,17 +464,26 @@ impl Operations for PackageOperations {
 fn prepare_with(ctx: Context, binding: &Value) -> Result<Value, String> {
     let mut ops = PackageOperations::open_with(ctx, binding.clone(), true)?;
     let update = ops.state.join("update");
-    for name in ["transaction.json", "admission-barrier.json"] {
+    for name in ["transaction.json", "admission-barrier.json", INTENT_FILE] {
         match fs::symlink_metadata(update.join(name)) {
             Ok(_) => return Err(format!("{name} already exists; recover it before preparing")), Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}, Err(_) => return Err(format!("cannot inspect {name}")),
         }
     }
     let id = format!("update-{}", uuid::Uuid::new_v4().simple());
     let revision = ops.binding["priorCommit"].as_str().ok_or("invalid prior commit")?.to_owned();
-    let acquired = ops.acquire_drain(&id, &revision)?;
+    let request_id = uuid::Uuid::new_v4().simple().to_string();
+    let fingerprint = device_binding(&ops.state, false)?;
+    let intent = json!({"schema": INTENT, "transactionId": id, "revision": revision, "requestId": request_id, "binding": fingerprint, "bindingDigest": ops.binding["bindingDigest"]});
+    crate::release_consent::atomic_write(&update.join(INTENT_FILE), intent.to_string().as_bytes())?;
+    let acquired = match ops.acquire_drain(&id, &revision, &request_id) {
+        Ok(acquired) => acquired,
+        Err((message, keep_intent)) => {
+            if !keep_intent { let _ = ops.remove_intent(); }
+            return Err(message);
+        }
+    };
     let prepared = (|| -> Result<Value, String> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| "invalid clock")?.as_secs_f64();
-        let fingerprint = device_binding(&ops.state, false)?;
         let record = json!({
             "schema": JOURNAL, "transactionId": id, "phase": "prepared", "revision": revision,
             "target": {"identity": ops.binding["identity"], "identityDigest": ops.binding["identityDigest"], "nativeBinding": ops.binding, "nativeBindingDigest": ops.binding["bindingDigest"]},
@@ -364,10 +496,58 @@ fn prepare_with(ctx: Context, binding: &Value) -> Result<Value, String> {
         crate::release_consent::atomic_write(&update.join("transaction.json"), record.to_string().as_bytes())?;
         crate::release_consent::atomic_write(&update.join("admission-barrier.json"), barrier.to_string().as_bytes())?;
         ops.confirm_barrier(&id)?;
+        ops.remove_intent()?;
         Ok(json!({"transactionId": id, "phase": "prepared", "revision": revision, "bindingDigest": ops.binding["bindingDigest"]}))
     })();
-    if prepared.is_err() { let _ = ops.remove_own_prepared(); let _ = ops.release_drain(&json!({"transactionId": id, "revision": revision, "drain": acquired})); }
+    if prepared.is_err() {
+        let cleared = ops.remove_own_prepared().is_ok();
+        let released = ops.release_drain(&json!({"transactionId": id, "revision": revision, "drain": acquired})).is_ok();
+        if cleared && released { let _ = ops.remove_intent(); }
+    }
     prepared
+}
+fn recover_with(ctx: Context, binding: &Value, id: &str) -> Result<Value, String> {
+    if !PackageOperations::valid_id(id) { return Err("invalid transaction ID".into()); }
+    let mut ops = PackageOperations::open_recovery_with(ctx, binding.clone()).map_err(|e| format!("cannot establish exclusive recovery: {e}; retry recovery when the transaction lock is available"))?;
+    let update = ops.state.join("update");
+    if let Some(intent) = ops.read_intent()? {
+        if intent["transactionId"] != id { return Err("transaction ID differs; refusing recovery".into()); }
+        let journal = crate::release_status::record(&update.join("transaction.json"), JOURNAL)?;
+        if let Some(record) = journal {
+            if record["transactionId"] != id || intent["revision"] != record["revision"] || intent["binding"] != record["binding"] {
+                return Err("acquisition intent differs from transaction; refusing recovery".into());
+            }
+            ops.remove_intent()?;
+        } else {
+            if crate::release_status::record(&update.join("admission-barrier.json"), BARRIER)?.is_some() {
+                return Err("acquisition intent with barrier but no journal; recovery required".into());
+            }
+            let revision = intent["revision"].as_str().ok_or("invalid acquisition intent")?;
+            let request_id = intent["requestId"].as_str().ok_or("invalid acquisition intent")?;
+            ops.reconcile_intent_hold(id, revision, request_id)?;
+            return Ok(json!({"transactionId": id, "phase": "reconciled", "recovered": true, "redone": false}));
+        }
+    }
+    let Some(record) = ops.read_checked().map_err(|e| format!("{e}; retry recovery after inspecting update state"))? else {
+        return Ok(json!({"transactionId": id, "phase": "cleared", "recovered": true, "redone": false}));
+    };
+    if record["transactionId"] != id { return Err("transaction ID differs; refusing recovery".into()); }
+    let phase = record["phase"].as_str().ok_or("invalid transaction phase")?.to_owned();
+    if ["activated", "rolled_back"].contains(&phase.as_str()) {
+        if phase == "rolled_back" { ops.release_drain(&record).map_err(|e| format!("{e}; retry recovery"))?; }
+        ops.refresh_open().map_err(|e| format!("{e}; retry recovery"))?;
+        ops.clear(id).map_err(|e| format!("{e}; retry recovery"))?;
+        return Ok(json!({"transactionId": id, "phase": phase, "recovered": true, "redone": false}));
+    }
+    if phase != "recovery_required" {
+        ops.transition(id, &phase, "recovery_required", json!({"reason": "interrupted activation recovery"})).map_err(|e| format!("{e}; retry recovery"))?;
+    }
+    crate::release_coordinator::rollback(&mut ops, id, &json!({})).map_err(|e| format!("{e}; retry recovery after exclusive ownership is proven"))?;
+    ops.clear(id).map_err(|e| format!("{e}; retry recovery"))?;
+    Ok(json!({"transactionId": id, "phase": "rolled_back", "recovered": true, "redone": false}))
+}
+pub(crate) fn recover(transaction: &str, binding: &Value, deadline: Duration) -> Result<Value, String> {
+    recover_with(Context::from_env(deadline)?, binding, transaction)
 }
 pub(crate) fn prepare(binding: &Value, deadline: Duration) -> Result<Value, String> { prepare_with(Context::from_env(deadline)?, binding) }
 pub(crate) fn open(binding: &Value, deadline: Duration) -> Result<PackageOperations, String> { PackageOperations::open_with(Context::from_env(deadline)?, binding.clone(), false) }
@@ -406,6 +586,8 @@ mod tests {
         let home = base.join("home"); fs::create_dir(&home).unwrap(); fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
         let install = home.join("install"); fs::create_dir(&install).unwrap(); fs::set_permissions(&install, fs::Permissions::from_mode(0o700)).unwrap();
         let binary = install.join("agent-relay"); write(&binary, b"prior binary", 0o755);
+        for (n, b, m) in [("LICENSE", &b"license\n"[..], 0o644), ("README.txt", b"readme\n", 0o644), ("install-native-service.sh", b"#!/bin/sh\n", 0o755)] { write(&install.join(n), b, m); }
+        write(&install.join("SHA256SUMS"), &sum(b"prior binary"), 0o644);
         let candidate = base.join("candidate"); fs::create_dir(&candidate).unwrap(); fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700)).unwrap();
         for (n, b, m) in [("agent-relay", &b"target binary"[..], 0o755), ("LICENSE", b"license\n", 0o644), ("README.txt", b"readme\n", 0o644), ("install-native-service.sh", b"#!/bin/sh\n", 0o755)] { write(&candidate.join(n), b, m); }
         write(&candidate.join("SHA256SUMS"), &sum(b"target binary"), 0o644);
@@ -419,17 +601,66 @@ mod tests {
         let binding = binding::bind_with(TAG, |p: &str, _| Ok(if p.contains("/releases/tags/") { json!({"tag_name":TAG,"draft":false,"prerelease":false,"html_url":format!("https://github.com/Ami-Khokhar/agent-relay/releases/tag/{TAG}"),"id":1,"published_at":"now","assets":[{"name":"agent-relay-manifest.json","id":2,"updated_at":"now"}]}).to_string().into_bytes() } else if p.contains("/git/ref/") { json!({"object":{"type":"commit","sha":TARGET}}).to_string().into_bytes() } else { raw.clone().into_bytes() }), &h, Some(PRIOR), &binary, &prior, &candidate, &service).unwrap();
         F { base, home: home.clone(), binary, candidate, state: home.join(".local/state/agent-relay-native-service/xdg/agent-relay"), port, token: "tok".into(), binding }
     }
-    struct Fake { rev: String, busy: bool, held: bool, tx: Option<String>, posts: usize, on_post: Option<Box<dyn FnMut(usize)>> }
-    fn new_fake() -> Rc<RefCell<Fake>> { Rc::new(RefCell::new(Fake { rev: PRIOR.into(), busy: false, held: false, tx: None, posts: 0, on_post: None })) }
+    struct Fake {
+        rev: String, drain_rev: String, busy: bool, held: bool, tx: Option<String>,
+        request_id: Option<String>, capability: String, request_ids: Vec<String>, deletes: usize,
+        posts: usize, requests: usize, on_post: Option<Box<dyn FnMut(usize)>>,
+        intent_path: Option<PathBuf>, intent_seen: Option<Value>,
+        panic_after_accept: bool, lost_first_response: bool,
+    }
+    fn new_fake() -> Rc<RefCell<Fake>> {
+        Rc::new(RefCell::new(Fake {
+            rev: PRIOR.into(), drain_rev: PRIOR.into(), busy: false, held: false, tx: None,
+            request_id: None, capability: "a".repeat(64), request_ids: Vec::new(), deletes: 0,
+            posts: 0, requests: 0, on_post: None, intent_path: None, intent_seen: None,
+            panic_after_accept: false, lost_first_response: false,
+        }))
+    }
     fn endpoint(f: &F, fake: Rc<RefCell<Fake>>) -> Endpoint {
         let barrier = f.state.join("update/admission-barrier.json");
         Endpoint { base: url::Url::parse(&format!("http://127.0.0.1:{}/", f.port)).unwrap(), token: f.token.clone(), state: f.state.clone(), request: Some(Box::new(move |method, path, body, _| {
             let mut s = fake.borrow_mut();
+            s.requests += 1;
             let reply = || { let id = fs::read_to_string(&barrier).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["transactionId"].as_str().map(str::to_owned)); if let Some(id) = id { json!({"admissionClosed":true,"barrier":{"transactionId":id}}) } else { json!({"admissionClosed":false,"barrier":null}) } };
             if method == "GET" && (path == "/healthz" || path == "/v1/agents") { return Ok(json!({"revision":{"commit":s.rev}})); }
-            if method == "POST" && path == DRAIN { let tx = body.unwrap()["transactionId"].as_str().unwrap().to_owned(); s.tx = Some(tx.clone()); s.held = true; return Ok(json!({"transactionId":tx,"revision":s.rev,"held":true,"capability":"a".repeat(64),"reacquired":false,"recovered":false})); }
-            if method == "DELETE" && path == DRAIN { s.held = false; return Ok(json!({"released":true,"transactionId":body.unwrap()["transactionId"]})); }
-            if method == "GET" && path.starts_with(DRAIN) { if !s.held { return Err(RequestError { code: Some("drain_not_held".into()), transport: false, message: "absent".into() }); } let b = s.busy; return Ok(json!({"transactionId":s.tx.clone().unwrap(),"revision":s.rev,"held":true,"quiesced":!b,"active":b as u8,"queued":0,"workflows":0})); }
+            if method == "POST" && path == DRAIN {
+                let b = body.unwrap();
+                let tx = b["transactionId"].as_str().unwrap().to_owned();
+                let rev = b["revision"].as_str().unwrap().to_owned();
+                let req = b["requestId"].as_str().unwrap().to_owned();
+                s.request_ids.push(req.clone());
+                if let Some(p) = &s.intent_path { s.intent_seen = fs::read(p).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()); }
+                if s.held {
+                    if s.tx.as_deref() != Some(tx.as_str()) { return Err(RequestError { code: Some("drain_held".into()), transport: false, message: format!("held by {}", s.tx.clone().unwrap_or_default()) }); }
+                    if s.drain_rev != rev { return Err(RequestError { code: Some("revision_mismatch".into()), transport: false, message: "revision".into() }); }
+                    let recovered = s.request_id.as_deref() == Some(req.as_str());
+                    let mut v = json!({"transactionId":tx,"revision":rev,"held":true,"quiesced":!s.busy,"active":s.busy as u8,"queued":0,"workflows":0,"reacquired":true,"recovered":recovered});
+                    if recovered { v["capability"] = json!(s.capability); }
+                    return Ok(v);
+                }
+                s.tx = Some(tx.clone()); s.drain_rev = rev.clone(); s.held = true; s.request_id = Some(req);
+                if s.panic_after_accept { panic!("killed after the relay accepted the drain request"); }
+                if s.lost_first_response { s.lost_first_response = false; return Err(RequestError { code: None, transport: true, message: "lost response".into() }); }
+                return Ok(json!({"transactionId":tx,"revision":rev,"held":true,"quiesced":!s.busy,"active":s.busy as u8,"queued":0,"workflows":0,"capability":s.capability,"reacquired":false,"recovered":false}));
+            }
+            if method == "DELETE" && path == DRAIN {
+                let b = body.unwrap();
+                if !s.held { return Err(RequestError { code: Some("drain_not_held".into()), transport: false, message: "absent".into() }); }
+                if b["capability"].as_str() != Some(s.capability.as_str()) || b["transactionId"].as_str() != s.tx.as_deref() || b["revision"].as_str() != Some(s.drain_rev.as_str()) {
+                    return Err(RequestError { code: Some("capability_mismatch".into()), transport: false, message: "refused".into() });
+                }
+                s.held = false; s.deletes += 1;
+                return Ok(json!({"released":true,"transactionId":b["transactionId"]}));
+            }
+            if method == "GET" && path.starts_with(DRAIN) {
+                if !s.held { return Err(RequestError { code: Some("drain_not_held".into()), transport: false, message: "absent".into() }); }
+                let query = path.split_once('?').map_or("", |(_, q)| q);
+                let mut cap = String::new(); let mut tx = String::new(); let mut rev = String::new();
+                for (k, v) in url::form_urlencoded::parse(query.as_bytes()) { let value = v.into_owned(); match k.as_ref() { "capability" => cap = value, "transactionId" => tx = value, "revision" => rev = value, _ => {} } }
+                if cap != s.capability || tx != s.tx.clone().unwrap_or_default() || rev != s.drain_rev { return Err(RequestError { code: Some("capability_mismatch".into()), transport: false, message: "refused".into() }); }
+                let b = s.busy;
+                return Ok(json!({"transactionId":s.tx.clone().unwrap(),"revision":s.drain_rev,"held":true,"quiesced":!b,"active":b as u8,"queued":0,"workflows":0,"capability":s.capability}));
+            }
             if path == STATE { if method == "POST" { s.posts += 1; let n = s.posts; if let Some(cb) = s.on_post.as_mut() { cb(n); } } return Ok(reply()); }
             Err(RequestError::from("unexpected request"))
         })) }
@@ -437,6 +668,19 @@ mod tests {
     fn ctx(f: &F, fake: Rc<RefCell<Fake>>) -> Context { Context { host: host().unwrap(), home: f.home.clone(), installed: f.binary.clone(), endpoint: endpoint(f, fake), deadline: Duration::from_millis(120) } }
     fn prep(f: &F, fake: Rc<RefCell<Fake>>) -> Result<Value, String> { prepare_with(ctx(f, fake), &f.binding) }
     fn open_ops(f: &F, fake: Rc<RefCell<Fake>>, create: bool) -> Result<PackageOperations, String> { PackageOperations::open_with(ctx(f, fake), f.binding.clone(), create) }
+    fn intent_path(f: &F) -> PathBuf { f.state.join("update").join(INTENT_FILE) }
+    fn seed_intent(f: &F, fake: Rc<RefCell<Fake>>, id: &str, request: &str) {
+        let _ = open_ops(f, fake, true).unwrap();
+        let fingerprint = device_binding(&f.state, false).unwrap();
+        let intent = json!({"schema": INTENT, "transactionId": id, "revision": PRIOR, "requestId": request, "binding": fingerprint, "bindingDigest": f.binding["bindingDigest"]});
+        crate::release_consent::atomic_write(&intent_path(f), intent.to_string().as_bytes()).unwrap();
+    }
+    fn set_phase(f: &F, name: &str, phase: &str) {
+        let path = f.state.join("update").join(name);
+        let mut value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        value["phase"] = json!(phase);
+        write(&path, value.to_string().as_bytes(), 0o600);
+    }
     #[test]
     fn prepare_and_activate_persists_binding_and_swaps_installed_binary() {
         let f = fixture(); let fake = new_fake();
@@ -502,6 +746,7 @@ mod tests {
         assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
         assert!(!f.state.join("update/transaction.json").exists());
         assert!(!fake.borrow().held);
+        assert!(!intent_path(&f).exists());
     }
     #[test]
     fn modified_candidate_refuses_before_replacement() {
@@ -542,5 +787,232 @@ mod tests {
         assert!(err.contains("binding differs"), "{err}");
         drop(ops);
         assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
+    }
+    #[test]
+    fn intent_is_persisted_before_pause_and_lost_response_retries_same_request() {
+        let f = fixture(); let fake = new_fake();
+        fake.borrow_mut().lost_first_response = true;
+        fake.borrow_mut().intent_path = Some(intent_path(&f));
+        let prepared = prep(&f, fake.clone()).unwrap();
+        let tx = prepared["transactionId"].as_str().unwrap();
+        let seen = fake.borrow().intent_seen.clone().unwrap();
+        assert_eq!(seen["transactionId"], tx);
+        assert_eq!(seen["revision"], PRIOR);
+        assert_eq!(seen["binding"], device_binding(&f.state, false).unwrap());
+        assert_eq!(seen["bindingDigest"], f.binding["bindingDigest"]);
+        let ids = fake.borrow().request_ids.clone();
+        assert!(ids.len() >= 2 && ids.iter().all(|r| r == &ids[0]), "{ids:?}");
+        assert_eq!(seen["requestId"], ids[0]);
+        assert!(!intent_path(&f).exists());
+        assert!(f.state.join("update/transaction.json").exists());
+        assert!(fake.borrow().held);
+    }
+    #[test]
+    fn recovery_reconciles_killed_acquisition_and_refuses_foreign_or_mismatched_holds() {
+        let f = fixture(); let fake = new_fake();
+        fake.borrow_mut().panic_after_accept = true;
+        let path = intent_path(&f);
+        let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| { let _ = prep(&f, fake.clone()); }));
+        assert!(killed.is_err());
+        let intent: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let tx = intent["transactionId"].as_str().unwrap().to_owned();
+        assert!(fake.borrow().held);
+        assert_eq!(fake.borrow().tx.as_deref(), Some(tx.as_str()));
+        assert!(!f.state.join("update/transaction.json").exists());
+        let out = recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap();
+        assert_eq!(out["recovered"], true);
+        assert!(!path.exists());
+        assert!(!fake.borrow().held);
+        assert_eq!(fake.borrow().deletes, 1);
+        let requests = fake.borrow().requests;
+        let again = recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap();
+        assert_eq!(again["redone"], false);
+        assert_eq!(fake.borrow().requests, requests);
+
+        let f = fixture(); let fake = new_fake();
+        seed_intent(&f, fake.clone(), "update-nohold", "req-nohold");
+        let out = recover_with(ctx(&f, fake.clone()), &f.binding, "update-nohold").unwrap();
+        assert_eq!(out["phase"], "reconciled");
+        assert!(!fake.borrow().held);
+        assert_eq!(fake.borrow().deletes, 1);
+        assert!(!intent_path(&f).exists());
+
+        let f = fixture(); let fake = new_fake();
+        seed_intent(&f, fake.clone(), "update-foreign", "req-foreign");
+        { let mut s = fake.borrow_mut(); s.held = true; s.tx = Some("foreign-tx".into()); s.drain_rev = PRIOR.into(); s.request_id = Some("foreign-req".into()); s.capability = "b".repeat(64); }
+        let err = recover_with(ctx(&f, fake.clone()), &f.binding, "update-foreign").unwrap_err();
+        assert!(err.contains("foreign drain") && err.contains("retry recovery"), "{err}");
+        assert!(fake.borrow().held);
+        assert_eq!(fake.borrow().tx.as_deref(), Some("foreign-tx"));
+        assert_eq!(fake.borrow().capability, "b".repeat(64));
+        assert_eq!(fake.borrow().deletes, 0);
+        assert!(intent_path(&f).exists());
+
+        let f = fixture(); let fake = new_fake();
+        seed_intent(&f, fake.clone(), "update-mismatch", "req-ours");
+        { let mut s = fake.borrow_mut(); s.held = true; s.tx = Some("update-mismatch".into()); s.drain_rev = PRIOR.into(); s.request_id = Some("req-other".into()); s.capability = "c".repeat(64); }
+        let err = recover_with(ctx(&f, fake.clone()), &f.binding, "update-mismatch").unwrap_err();
+        assert!(err.contains("recorded request") && err.contains("retry recovery"), "{err}");
+        assert!(fake.borrow().held);
+        assert_eq!(fake.borrow().tx.as_deref(), Some("update-mismatch"));
+        assert_eq!(fake.borrow().capability, "c".repeat(64));
+        assert_eq!(fake.borrow().deletes, 0);
+        assert!(intent_path(&f).exists());
+    }
+    #[test]
+    fn repairs_proven_journal_barrier_states_only_for_same_identity() {
+        let f = fixture(); let fake = new_fake(); prep(&f, fake.clone()).unwrap();
+        let update = f.state.join("update");
+        let journal = update.join("transaction.json");
+        let barrier = update.join("admission-barrier.json");
+        for (jp, bp) in [("draining", "prepared"), ("quiescent", "draining"), ("activating", "quiescent"), ("restarted", "activating"), ("recovery_required", "prepared"), ("recovery_required", "restarted")] {
+            set_phase(&f, "transaction.json", "prepared"); set_phase(&f, "admission-barrier.json", "prepared");
+            set_phase(&f, "transaction.json", jp); set_phase(&f, "admission-barrier.json", bp);
+            let ops = open_ops(&f, fake.clone(), false).unwrap();
+            let out = ops.read_checked().unwrap().unwrap();
+            assert_eq!(out["phase"], jp);
+            let b: Value = serde_json::from_slice(&fs::read(&barrier).unwrap()).unwrap();
+            assert_eq!(b["phase"], jp);
+            assert_eq!(b["transactionId"], out["transactionId"]);
+            assert_eq!(b["revision"], out["revision"]);
+            assert_eq!(b["binding"], out["binding"]);
+        }
+        set_phase(&f, "admission-barrier.json", "activating");
+        set_phase(&f, "transaction.json", "restarted");
+        fs::remove_file(&barrier).unwrap();
+        let ops = open_ops(&f, fake.clone(), false).unwrap();
+        assert_eq!(ops.read_checked().unwrap().unwrap()["phase"], "restarted");
+        let b: Value = serde_json::from_slice(&fs::read(&barrier).unwrap()).unwrap();
+        assert_eq!(b["phase"], "restarted");
+        drop(ops);
+        set_phase(&f, "transaction.json", "rolled_back");
+        set_phase(&f, "admission-barrier.json", "recovery_required");
+        let ops = open_ops(&f, fake.clone(), false).unwrap();
+        assert_eq!(ops.read_checked().unwrap().unwrap()["phase"], "rolled_back");
+        assert!(!barrier.exists() && journal.exists());
+        drop(ops);
+        set_phase(&f, "transaction.json", "activated");
+        let ops = open_ops(&f, fake.clone(), false).unwrap();
+        assert_eq!(ops.read_checked().unwrap().unwrap()["phase"], "activated");
+        assert!(!barrier.exists());
+        drop(ops);
+        set_phase(&f, "transaction.json", "quiescent");
+        let record: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+        let base_barrier = json!({"schema": BARRIER, "transactionId": record["transactionId"], "phase": "draining", "revision": record["revision"], "binding": record["binding"]});
+        let mut b = base_barrier.clone();
+        b["transactionId"] = json!("other");
+        write(&barrier, b.to_string().as_bytes(), 0o600);
+        let before = fs::read(&barrier).unwrap();
+        let ops = open_ops(&f, fake.clone(), false).unwrap();
+        assert!(ops.read_checked().unwrap_err().contains("disagree"));
+        assert_eq!(fs::read(&barrier).unwrap(), before);
+        let mut b = base_barrier.clone();
+        b["binding"]["device"] = json!("b".repeat(32));
+        write(&barrier, b.to_string().as_bytes(), 0o600);
+        let before = fs::read(&barrier).unwrap();
+        assert!(ops.read_checked().unwrap_err().contains("binding differs"));
+        assert_eq!(fs::read(&barrier).unwrap(), before);
+        let mut gap = base_barrier;
+        gap["phase"] = json!("prepared");
+        write(&barrier, gap.to_string().as_bytes(), 0o600);
+        let before = fs::read(&barrier).unwrap();
+        assert!(ops.read_checked().unwrap_err().contains("disagree"));
+        assert_eq!(fs::read(&barrier).unwrap(), before);
+    }
+    #[test]
+    fn repeated_recovery_repairs_interrupted_writes_without_duplicate_activation() {
+        let f = fixture(); let fake = new_fake();
+        let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
+        let update = f.state.join("update");
+        set_phase(&f, "transaction.json", "draining");
+        set_phase(&f, "admission-barrier.json", "prepared");
+        fake.borrow_mut().busy = true;
+        let err = recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap_err();
+        assert!(err.contains("quiescent") || err.contains("recovery"), "{err}");
+        let j: Value = serde_json::from_slice(&fs::read(update.join("transaction.json")).unwrap()).unwrap();
+        assert_eq!(j["phase"], "recovery_required");
+        let b: Value = serde_json::from_slice(&fs::read(update.join("admission-barrier.json")).unwrap()).unwrap();
+        assert_eq!(b["phase"], "recovery_required");
+        assert!(fake.borrow().held);
+        assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
+        fake.borrow_mut().busy = false;
+        let out = recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap();
+        assert_eq!(out["phase"], "rolled_back");
+        assert!(!update.join("transaction.json").exists() && !update.join("admission-barrier.json").exists());
+        assert!(!fake.borrow().held);
+        assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
+        let requests = fake.borrow().requests;
+        let deletes = fake.borrow().deletes;
+        let again = recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap();
+        assert_eq!(again["redone"], false);
+        assert_eq!(fake.borrow().requests, requests);
+        assert_eq!(fake.borrow().deletes, deletes);
+        assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
+
+        let f = fixture(); let fake = new_fake();
+        let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
+        let install = f.binary.parent().unwrap().to_path_buf();
+        let old = f.binding["priorExecutableSha256"].as_str().unwrap().to_owned();
+        let new = f.binding["targetExecutableSha256"].as_str().unwrap().to_owned();
+        {
+            let swap = crate::release_package_swap::Swap::open(&install, &old, &new).unwrap();
+            swap.prepare(&f.candidate.join(crate::release_package_files::BIN)).unwrap();
+            swap.activate().unwrap();
+        }
+        assert_eq!(fs::read(&f.binary).unwrap(), b"target binary");
+        set_phase(&f, "transaction.json", "restarted");
+        set_phase(&f, "admission-barrier.json", "activating");
+        let out = recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap();
+        assert_eq!(out["phase"], "rolled_back");
+        assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
+        assert!(!install.join(crate::release_package_files::SWAP).exists());
+        assert!(!f.state.join("update/transaction.json").exists() && !f.state.join("update/admission-barrier.json").exists());
+        assert!(!fake.borrow().held);
+        let requests = fake.borrow().requests;
+        let again = recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap();
+        assert_eq!(again["redone"], false);
+        assert_eq!(fake.borrow().requests, requests);
+        assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
+
+        let f = fixture(); let fake = new_fake();
+        let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
+        let install = f.binary.parent().unwrap().to_path_buf();
+        let old = f.binding["priorExecutableSha256"].as_str().unwrap().to_owned();
+        let new = f.binding["targetExecutableSha256"].as_str().unwrap().to_owned();
+        {
+            let swap = crate::release_package_swap::Swap::open(&install, &old, &new).unwrap();
+            swap.prepare(&f.candidate.join(crate::release_package_files::BIN)).unwrap();
+            swap.activate().unwrap();
+        }
+        fake.borrow_mut().rev = TARGET.into();
+        fake.borrow_mut().held = false;
+        set_phase(&f, "transaction.json", "activated");
+        fs::remove_file(f.state.join("update/admission-barrier.json")).unwrap();
+        let out = recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap();
+        assert_eq!(out["phase"], "activated");
+        assert_eq!(fs::read(&f.binary).unwrap(), b"target binary");
+        assert!(!install.join(crate::release_package_files::SWAP).exists());
+        assert!(!f.state.join("update/transaction.json").exists());
+        let requests = fake.borrow().requests;
+        let deletes = fake.borrow().deletes;
+        let again = recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap();
+        assert_eq!(again["redone"], false);
+        assert_eq!(fake.borrow().requests, requests);
+        assert_eq!(fake.borrow().deletes, deletes);
+        assert_eq!(fs::read(&f.binary).unwrap(), b"target binary");
+
+        let f = fixture(); let fake = new_fake();
+        let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
+        set_phase(&f, "transaction.json", "rolled_back");
+        set_phase(&f, "admission-barrier.json", "recovery_required");
+        let out = recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap();
+        assert_eq!(out["phase"], "rolled_back");
+        assert!(!f.state.join("update/transaction.json").exists() && !f.state.join("update/admission-barrier.json").exists());
+        assert!(!fake.borrow().held);
+        assert_eq!(fake.borrow().deletes, 1);
+        let requests = fake.borrow().requests;
+        let again = recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap();
+        assert_eq!(again["redone"], false);
+        assert_eq!(fake.borrow().requests, requests);
     }
 }
