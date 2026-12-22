@@ -108,14 +108,14 @@ impl PackageOperations {
     fn read_intent(&self) -> Result<Option<Value>, String> {
         let Some(bytes) = crate::release_status::read(&self.state.join("update").join(INTENT_FILE), 4096)? else { return Ok(None); };
         let intent: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid acquisition intent".to_string())?;
-        Self::validate_intent(&intent)?;
+        Self::validate_intent(&intent, &self.host)?;
         let binding = device_binding(&self.state, false)?;
         if intent["binding"] != binding || intent["bindingDigest"] != self.binding["bindingDigest"] {
             return Err("acquisition intent differs from this installation; refusing recovery".into());
         }
         Ok(Some(intent))
     }
-    fn validate_intent(intent: &Value) -> Result<(), String> {
+    fn validate_intent(intent: &Value, host: &Host) -> Result<(), String> {
         let id = intent["transactionId"].as_str().unwrap_or("");
         let revision = intent["revision"].as_str().unwrap_or("");
         let request = intent["requestId"].as_str().unwrap_or("");
@@ -123,6 +123,14 @@ impl PackageOperations {
             || revision.len() != 40 || !revision.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
             || !intent["binding"].is_object() || !intent["bindingDigest"].is_string() {
             return Err("invalid acquisition intent".into());
+        }
+        let native = &intent["nativeBinding"];
+        if !native.is_object() {
+            return Err("incomplete acquisition intent: native binding is missing".into());
+        }
+        binding::verify(native, host).map_err(|e| format!("incomplete acquisition intent: invalid native binding: {e}"))?;
+        if native["bindingDigest"] != intent["bindingDigest"] || native["priorCommit"] != intent["revision"] {
+            return Err("inconsistent acquisition intent: native binding differs from intent".into());
         }
         Ok(())
     }
@@ -473,7 +481,7 @@ fn prepare_with(ctx: Context, binding: &Value) -> Result<Value, String> {
     let revision = ops.binding["priorCommit"].as_str().ok_or("invalid prior commit")?.to_owned();
     let request_id = uuid::Uuid::new_v4().simple().to_string();
     let fingerprint = device_binding(&ops.state, false)?;
-    let intent = json!({"schema": INTENT, "transactionId": id, "revision": revision, "requestId": request_id, "binding": fingerprint, "bindingDigest": ops.binding["bindingDigest"]});
+    let intent = json!({"schema": INTENT, "transactionId": id, "revision": revision, "requestId": request_id, "binding": fingerprint, "bindingDigest": ops.binding["bindingDigest"], "nativeBinding": ops.binding});
     crate::release_consent::atomic_write(&update.join(INTENT_FILE), intent.to_string().as_bytes())?;
     let acquired = match ops.acquire_drain(&id, &revision, &request_id) {
         Ok(acquired) => acquired,
@@ -672,7 +680,7 @@ mod tests {
     fn seed_intent(f: &F, fake: Rc<RefCell<Fake>>, id: &str, request: &str) {
         let _ = open_ops(f, fake, true).unwrap();
         let fingerprint = device_binding(&f.state, false).unwrap();
-        let intent = json!({"schema": INTENT, "transactionId": id, "revision": PRIOR, "requestId": request, "binding": fingerprint, "bindingDigest": f.binding["bindingDigest"]});
+        let intent = json!({"schema": INTENT, "transactionId": id, "revision": PRIOR, "requestId": request, "binding": fingerprint, "bindingDigest": f.binding["bindingDigest"], "nativeBinding": f.binding});
         crate::release_consent::atomic_write(&intent_path(f), intent.to_string().as_bytes()).unwrap();
     }
     fn set_phase(f: &F, name: &str, phase: &str) {
@@ -800,12 +808,50 @@ mod tests {
         assert_eq!(seen["revision"], PRIOR);
         assert_eq!(seen["binding"], device_binding(&f.state, false).unwrap());
         assert_eq!(seen["bindingDigest"], f.binding["bindingDigest"]);
+        assert_eq!(seen["nativeBinding"], f.binding);
+        assert_eq!(seen["nativeBinding"]["bindingDigest"], seen["bindingDigest"]);
+        let mut keys: Vec<&str> = seen.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(keys, ["binding", "bindingDigest", "nativeBinding", "requestId", "revision", "schema", "transactionId"]);
         let ids = fake.borrow().request_ids.clone();
         assert!(ids.len() >= 2 && ids.iter().all(|r| r == &ids[0]), "{ids:?}");
         assert_eq!(seen["requestId"], ids[0]);
         assert!(!intent_path(&f).exists());
         assert!(f.state.join("update/transaction.json").exists());
         assert!(fake.borrow().held);
+    }
+    #[test]
+    fn incomplete_or_mismatched_intent_native_binding_is_refused() {
+        let f = fixture(); let fake = new_fake();
+        let base = || json!({"schema": INTENT, "transactionId": "update-bad", "revision": PRIOR, "requestId": "req-bad",
+            "binding": device_binding(&f.state, false).unwrap(), "bindingDigest": f.binding["bindingDigest"], "nativeBinding": f.binding});
+        let write_intent = |intent: &Value| crate::release_consent::atomic_write(&intent_path(&f), intent.to_string().as_bytes()).unwrap();
+        let _ = open_ops(&f, fake.clone(), true).unwrap();
+        write_intent(&base());
+        assert_eq!(open_ops(&f, fake.clone(), false).unwrap().read_intent().unwrap().unwrap()["nativeBinding"], f.binding);
+        let refuse = |intent: Value, expected: &str| {
+            write_intent(&intent);
+            let err = open_ops(&f, fake.clone(), false).unwrap().read_intent().unwrap_err();
+            assert!(err.contains(expected), "{err}");
+            let err = recover_with(ctx(&f, fake.clone()), &f.binding, "update-bad").unwrap_err();
+            assert!(err.contains(expected), "{err}");
+            assert!(intent_path(&f).exists());
+        };
+        let mut missing = base();
+        missing.as_object_mut().unwrap().remove("nativeBinding");
+        refuse(missing, "incomplete acquisition intent");
+        let mut shape = base();
+        shape["nativeBinding"] = json!({"schema": "bad"});
+        refuse(shape, "incomplete acquisition intent");
+        let mut digest = base();
+        digest["bindingDigest"] = json!("0".repeat(64));
+        refuse(digest, "inconsistent acquisition intent");
+        let mut revision = base();
+        revision["revision"] = json!(TARGET);
+        refuse(revision, "inconsistent acquisition intent");
+        assert!(!fake.borrow().held);
+        assert_eq!(fake.borrow().deletes, 0);
+        assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
     }
     #[test]
     fn recovery_reconciles_killed_acquisition_and_refuses_foreign_or_mismatched_holds() {
