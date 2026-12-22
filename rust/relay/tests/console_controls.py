@@ -113,3 +113,7 @@ class ConsoleControls(unittest.TestCase):
                 proc.terminate()
                 proc.wait(timeout=5)
                 os.close(master)
+
+
+if __name__ == '__main__':
+    unittest.main()
