@@ -215,18 +215,16 @@ pub(crate) fn verify_candidate(b: &Value, package: &Path) -> Result<(), String> 
     }
     Ok(())
 }
-pub(crate) fn bind_with<F: FnMut(&str, bool) -> Result<Vec<u8>, String>>(
-    tag: &str, get: F, host: &Host, revision: Option<&str>, prior_executable: &Path,
-    prior_sha256: &str, package: &Path, service: &Value,
+fn finish_binding(
+    tag: &str, identity: &Value, manifest_raw: &[u8], host: &Host, revision: Option<&str>,
+    prior_executable: &Path, prior_sha256: &str, package: &Path, service: &Value,
 ) -> Result<Value, String> {
     valid_host(host)?;
-    let (identity, manifest_raw) = crate::release_identity::resolve_release_with(tag, get)?;
-    crate::release_receipt::identity(&identity)?;
     let commit = identity["commit"].as_str().filter(|v| hex(v, 40)).ok_or("invalid release identity commit")?;
-    if format!("{:x}", Sha256::digest(&manifest_raw)) != identity["manifestDigest"] {
+    if format!("{:x}", Sha256::digest(manifest_raw)) != identity["manifestDigest"] {
         return Err("release manifest does not match release identity".into());
     }
-    let (manifest, _) = crate::release_manifest::parse(manifest_raw.as_slice(), tag, commit)?;
+    let (manifest, _) = crate::release_manifest::parse(manifest_raw, tag, commit)?;
     let target_sha = verify_package(&manifest, host, package)?;
     let prior_commit = revision.filter(|s| hex(s, 40)).ok_or("prior build revision is unavailable or unverified")?;
     if !digest_ok(prior_sha256) { return Err("invalid prior executable digest".into()); }
@@ -239,7 +237,7 @@ pub(crate) fn bind_with<F: FnMut(&str, bool) -> Result<Vec<u8>, String>>(
         return Err("native service kind does not match host platform".into());
     }
     let package_path = package_dir(package)?.to_str().ok_or("package path is not UTF-8")?.to_owned();
-    let identity_digest = crate::release_consent::digest(&identity);
+    let identity_digest = crate::release_consent::digest(identity);
     let mut binding = json!({
         "schema": SCHEMA, "platform": host.platform, "architecture": host.architecture,
         "priorCommit": prior_commit, "targetCommit": commit,
@@ -251,6 +249,24 @@ pub(crate) fn bind_with<F: FnMut(&str, bool) -> Result<Vec<u8>, String>>(
     binding["bindingDigest"] = json!(digest);
     check_scheme(&binding, host)?;
     Ok(binding)
+}
+pub(crate) fn bind_with<F: FnMut(&str, bool) -> Result<Vec<u8>, String>>(
+    tag: &str, get: F, host: &Host, revision: Option<&str>, prior_executable: &Path,
+    prior_sha256: &str, package: &Path, service: &Value,
+) -> Result<Value, String> {
+    valid_host(host)?;
+    let (identity, manifest_raw) = crate::release_identity::resolve_release_with(tag, get)?;
+    crate::release_receipt::identity(&identity)?;
+    finish_binding(tag, &identity, &manifest_raw, host, revision, prior_executable, prior_sha256, package, service)
+}
+pub(crate) fn bind_validated(
+    tag: &str, identity: &Value, manifest_raw: &[u8], host: &Host, revision: Option<&str>,
+    prior_executable: &Path, prior_sha256: &str, package: &Path, service: &Value,
+) -> Result<Value, String> {
+    crate::release_discovery::validate_stable(tag)?;
+    crate::release_receipt::identity(identity)?;
+    if identity["tag"] != tag { return Err("release identity tag differs from requested tag".into()); }
+    finish_binding(tag, identity, manifest_raw, host, revision, prior_executable, prior_sha256, package, service)
 }
 #[allow(dead_code)]
 pub(crate) fn bind(tag: &str, host: &Host, revision: Option<&str>, prior_executable: &Path,

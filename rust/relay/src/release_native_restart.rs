@@ -7,6 +7,44 @@ pub(crate) struct NativeService {
     binary: PathBuf,
     receipt: Value,
 }
+fn manager_for(systemd: bool) -> Result<PathBuf, String> {
+    #[cfg(debug_assertions)]
+    if let Some(path) = test_manager()? {
+        return Ok(path);
+    }
+    if systemd {
+        crate::release_service::manager(&["/usr/bin/systemctl", "/bin/systemctl"])
+    } else {
+        crate::release_service::manager(&["/bin/launchctl", "/usr/bin/launchctl"])
+    }
+}
+// Let integration tests simulate the manager using a private, user-owned
+// executable. Release builds always use the fixed system paths.
+#[cfg(debug_assertions)]
+fn test_manager() -> Result<Option<PathBuf>, String> {
+    use std::os::unix::fs::MetadataExt;
+    let Some(value) = std::env::var_os("AGENT_RELAY_TEST_SERVICE_MANAGER") else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(value);
+    let parent = path.parent().ok_or("invalid test service manager path")?;
+    if !path.is_absolute() {
+        return Err("test service manager must be an absolute path".into());
+    }
+    let meta = std::fs::symlink_metadata(&path).map_err(|_| "test service manager unavailable")?;
+    let pmeta = std::fs::symlink_metadata(parent).map_err(|_| "invalid test service manager directory")?;
+    if !meta.is_file()
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.mode() & 0o111 == 0
+        || meta.mode() & 0o022 != 0
+        || !pmeta.is_dir()
+        || pmeta.uid() != unsafe { libc::geteuid() }
+        || pmeta.mode() & 0o022 != 0
+    {
+        return Err("unsafe test service manager".into());
+    }
+    Ok(Some(path))
+}
 impl NativeService {
     /// Must be called before the running executable is replaced.
     pub(crate) fn capture() -> Result<Self, String> {
@@ -80,11 +118,7 @@ impl NativeService {
     }
     pub(crate) fn restart(&self) -> Result<(), String> {
         let systemd = self.receipt["kind"] == "systemd";
-        let manager = if systemd {
-            crate::release_service::manager(&["/usr/bin/systemctl", "/bin/systemctl"])?
-        } else {
-            crate::release_service::manager(&["/bin/launchctl", "/usr/bin/launchctl"])?
-        };
+        let manager = manager_for(systemd)?;
         self.restart_using(|args| {
             crate::release_service::run(&manager, args, None, systemd).map(|_| ())
         })
