@@ -2,17 +2,38 @@ use chrono::{SecondsFormat, Utc};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 static LOCK: Mutex<()> = Mutex::new(());
+static DISPATCH_GATE: Mutex<()> = Mutex::new(());
+pub(crate) fn lock_dispatch() -> MutexGuard<'static, ()> {
+    DISPATCH_GATE.lock().unwrap_or_else(|e| e.into_inner())
+}
 fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
-fn load(state: &Path) -> BTreeMap<String, Value> {
-    std::fs::read(state.join("session_resume.json"))
-        .ok()
-        .and_then(|s| serde_json::from_slice(&s).ok())
-        .unwrap_or_default()
+fn load(state: &Path) -> Result<BTreeMap<String, Value>, String> {
+    match std::fs::read(state.join("session_resume.json")) {
+        Ok(s) => {
+            serde_json::from_slice(&s).map_err(|e| format!("session resume ledger unreadable: {e}"))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(format!("session resume ledger unreadable: {e}")),
+    }
+}
+fn ledger_unavailable() -> (u16, Value) {
+    err(500, "session_ledger_unavailable")
+}
+fn trusted(outcome: &Value, sid: &str) -> bool {
+    let delegator = outcome["delegator"].as_str().unwrap_or("");
+    if delegator == "owner" {
+        return true;
+    }
+    !delegator.is_empty()
+        && outcome["parentTaskId"].as_str() == Some(delegator)
+        && outcome["parentSessionId"]
+            .as_str()
+            .is_some_and(|ps| !ps.is_empty() && ps == sid)
 }
 #[rustfmt::skip]
 fn save(state: &Path, map: &BTreeMap<String, Value>) -> Result<(), String> {
@@ -30,48 +51,62 @@ fn save(state: &Path, map: &BTreeMap<String, Value>) -> Result<(), String> {
 fn err(status: u16, error: &str) -> (u16, Value) {
     (status, json!({"error": error}))
 }
-fn enabled_consent(state: &Path, sid: &str, preferred: Option<&str>) -> Option<String> {
-    let map = load(state);
+fn enabled_consent(
+    state: &Path,
+    sid: &str,
+    preferred: Option<&str>,
+) -> Result<Option<String>, String> {
+    let map = load(state)?;
     let enabled = |aid: &str| {
         map.get(&format!("consent\u{1f}{sid}\u{1f}{aid}"))
             .is_some_and(|c| c["enabled"] == true)
     };
     if let Some(aid) = preferred.filter(|aid| enabled(aid)) {
-        return Some(aid.to_owned());
+        return Ok(Some(aid.to_owned()));
     }
-    map.keys().find_map(|k| {
+    Ok(map.keys().find_map(|k| {
         let rest = k.strip_prefix("consent\u{1f}")?;
         let (owner_sid, aid) = rest.split_once('\u{1f}')?;
         (owner_sid == sid && enabled(aid)).then(|| aid.to_owned())
-    })
+    }))
 }
 fn entry(trigger: &str, sid: &str, aid: &str, task_id: &str, state: &str, reason: &str) -> Value {
     json!({"triggerId": trigger, "eventId": trigger, "sessionId": sid, "agentId": aid,
            "taskId": task_id, "state": state, "reason": reason, "updatedAt": now()})
 }
 #[rustfmt::skip]
-fn current(state: &Path, trigger: &str) -> Option<Value> {
+fn current(state: &Path, trigger: &str) -> Result<Option<Value>, String> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    load(state).get(&format!("event\u{1f}{trigger}")).cloned()
+    Ok(load(state)?.get(&format!("event\u{1f}{trigger}")).cloned())
 }
 #[rustfmt::skip]
-fn set_state(state: &Path, e: &Value, expected: Option<&str>, new_state: &str, reason: &str) -> Option<Value> {
+fn set_state(state: &Path, e: &Value, expected: Option<&str>, new_state: &str, reason: &str) -> Result<Option<Value>, String> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut map = load(state);
+    let mut map = load(state)?;
     let key = format!("event\u{1f}{}", e["triggerId"].as_str().unwrap_or(""));
     let cur = map.get(&key).and_then(|v| v["state"].as_str()).unwrap_or("");
     let allowed = expected.map_or(matches!(cur, "" | "pending"), |s| cur == s);
-    if !allowed { return None; }
+    if !allowed { return Ok(None); }
     let mut v = e.clone();
     v["state"] = json!(new_state); v["reason"] = json!(reason); v["updatedAt"] = json!(now());
     map.insert(key, v.clone());
-    save(state, &map).ok()?;
-    Some(v)
+    save(state, &map)?;
+    Ok(Some(v))
 }
 #[rustfmt::skip]
-pub fn recover(state: &Path) {
+fn apply(state: &Path, e: &Value, expected: Option<&str>, new_state: &str, reason: &str) -> Result<Value, String> {
+    match set_state(state, e, expected, new_state, reason)? {
+        Some(v) => Ok(v),
+        None => {
+            let trigger = e["triggerId"].as_str().unwrap_or("").to_owned();
+            Ok(current(state, &trigger)?.unwrap_or_else(|| e.clone()))
+        }
+    }
+}
+#[rustfmt::skip]
+pub fn recover(state: &Path) -> Result<(), String> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut map = load(state);
+    let mut map = load(state)?;
     let mut changed = false;
     for v in map.values_mut() {
         if matches!(v["state"].as_str(), Some("claimed" | "dispatching")) {
@@ -79,19 +114,20 @@ pub fn recover(state: &Path) {
         }
     }
     if changed {
-        let _ = save(state, &map);
+        save(state, &map)?;
     }
+    Ok(())
 }
 enum Claim {
     Claimed,
     Existing(Value),
     LeaseHeld(Value),
-    Failed,
+    Unavailable,
 }
 #[rustfmt::skip]
 fn claim(state: &Path, e: &Value) -> Claim {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut map = load(state);
+    let mut map = match load(state) { Ok(m) => m, Err(_) => return Claim::Unavailable };
     let trigger = e["triggerId"].as_str().unwrap_or("");
     if let Some(cur) = map.get(&format!("event\u{1f}{trigger}")).cloned().filter(|c| c["state"] != "pending") {
         return Claim::Existing(cur);
@@ -105,7 +141,7 @@ fn claim(state: &Path, e: &Value) -> Claim {
     map.insert(format!("event\u{1f}{trigger}"), e.clone());
     match save(state, &map) {
         Ok(()) => Claim::Claimed,
-        Err(_) => Claim::Failed,
+        Err(_) => Claim::Unavailable,
     }
 }
 fn relay_busy(engine: &crate::engine::Engine, sid: &str) -> bool {
@@ -116,25 +152,28 @@ fn relay_busy(engine: &crate::engine::Engine, sid: &str) -> bool {
         .any(|t| t["sessionId"].as_str() == Some(sid) && active(t))
 }
 fn pending(state: &Path, e: Value, expected: Option<&str>, reason: &str) -> (u16, Value) {
-    let trigger = e["triggerId"].as_str().unwrap_or("").to_owned();
-    let view = set_state(state, &e, expected, "pending", reason)
-        .or_else(|| current(state, &trigger))
-        .unwrap_or(e);
-    (200, view)
+    match apply(state, &e, expected, "pending", reason) {
+        Ok(view) => (200, view),
+        Err(_) => ledger_unavailable(),
+    }
 }
 fn synthetic(trigger: &str, task_id: &str, sid: &str, reason: &str) -> (u16, Value) {
     (200, entry(trigger, sid, "", task_id, "pending", reason))
 }
+enum Block {
+    Reason(&'static str),
+    Unavailable,
+}
 #[rustfmt::skip]
-fn consent_blocker(state: &Path, sid: &str, aid: &str, prefix: &str) -> Result<Value, &'static str> {
-    let binding = crate::session_capability::binding(state, sid, aid).ok_or("unbound")?;
+fn consent_blocker(state: &Path, sid: &str, aid: &str, prefix: &str) -> Result<Value, Block> {
+    let binding = crate::session_capability::binding(state, sid, aid).ok_or(Block::Reason("unbound"))?;
     if binding["revoked"] == true {
-        return Err("revoked");
+        return Err(Block::Reason("revoked"));
     }
-    let consents = load(state);
-    let consent = consents.get(&format!("{prefix}\u{1f}{sid}\u{1f}{aid}")).filter(|c| c["enabled"] == true).ok_or("no_consent")?;
+    let consents = load(state).map_err(|_| Block::Unavailable)?;
+    let consent = consents.get(&format!("{prefix}\u{1f}{sid}\u{1f}{aid}")).filter(|c| c["enabled"] == true).ok_or(Block::Reason("no_consent"))?;
     let stale = consent["harnessRef"] != binding["harnessRef"] || consent["workspace"] != binding["workspace"] || consent["bindingRevision"] != binding["revision"];
-    if stale { return Err("consent_stale"); }
+    if stale { return Err(Block::Reason("consent_stale")); }
     Ok(binding)
 }
 #[rustfmt::skip]
@@ -173,19 +212,37 @@ pub fn attempt(engine: &crate::engine::Engine, state: &Path, agents: &[Value], t
         return if manual { err(409, "no_session") } else { synthetic(&trigger, task_id, &sid, "no_session") };
     }
     if expected_sid.is_some_and(|s| s != sid) { return err(409, "session_mismatch"); }
-    if let Some(ev) = load(state).get(&format!("event\u{1f}{trigger}")).cloned().filter(|e| e["state"] != "pending") { return (200, ev); }
-    let aid = match hint { Some(a) => a.to_owned(), None => match enabled_consent(state, &sid, outcome["agentId"].as_str()) { Some(a) => a, None => return synthetic(&trigger, task_id, &sid, "no_consent") } };
+    if !trusted(&outcome, &sid) {
+        return if manual { err(403, "untrusted_session") } else { synthetic(&trigger, task_id, &sid, "untrusted_session") };
+    }
+    let existing = match load(state) {
+        Ok(m) => m.get(&format!("event\u{1f}{trigger}")).cloned().filter(|e| e["state"] != "pending"),
+        Err(_) => return ledger_unavailable(),
+    };
+    if let Some(ev) = existing { return (200, ev); }
+    let aid = match hint {
+        Some(a) => a.to_owned(),
+        None => match enabled_consent(state, &sid, outcome["agentId"].as_str()) {
+            Ok(Some(a)) => a,
+            Ok(None) => return synthetic(&trigger, task_id, &sid, "no_consent"),
+            Err(_) => return ledger_unavailable(),
+        },
+    };
     let base = entry(&trigger, &sid, &aid, task_id, "pending", "pending");
     let suppress = if outcome["stale"].as_bool().unwrap_or(false) { Some("stale") }
         else if outcome["status"] == "cancelled" { Some("cancelled") }
         else if cancelled_lineage(engine, task_id) { Some("cancelled_lineage") } else { None };
     if let Some(reason) = suppress {
-        let view = set_state(state, &base, None, "suppressed", reason).or_else(|| current(state, &trigger)).unwrap_or(base);
-        return (200, view);
+        return match apply(state, &base, None, "suppressed", reason) {
+            Ok(view) => (200, view),
+            Err(_) => ledger_unavailable(),
+        };
     }
     if !crate::preferences::alerts(outcome["notify"].as_str(), outcome["status"].as_str().unwrap_or("")) {
-        let view = set_state(state, &base, None, "suppressed", "notify_filtered").or_else(|| current(state, &trigger)).unwrap_or(base);
-        return (200, view);
+        return match apply(state, &base, None, "suppressed", "notify_filtered") {
+            Ok(view) => (200, view),
+            Err(_) => ledger_unavailable(),
+        };
     }
     let Some(agent) = agents.iter().find(|a| a["id"].as_str() == Some(aid.as_str())).cloned() else {
         return if manual { err(404, "unknown_agent") } else { pending(state, base, None, "unsupported") };
@@ -195,9 +252,10 @@ pub fn attempt(engine: &crate::engine::Engine, state: &Path, agents: &[Value], t
     }
     let binding = match consent_blocker(state, &sid, &aid, "consent") {
         Ok(b) => b,
-        Err("no_consent") if manual => return (409, json!({"error": "resume_not_consented", "triggerId": trigger})),
-        Err("no_consent") => return synthetic(&trigger, task_id, &sid, "no_consent"),
-        Err(reason) => return pending(state, base, None, reason),
+        Err(Block::Unavailable) => return ledger_unavailable(),
+        Err(Block::Reason("no_consent")) if manual => return (409, json!({"error": "resume_not_consented", "triggerId": trigger})),
+        Err(Block::Reason("no_consent")) => return synthetic(&trigger, task_id, &sid, "no_consent"),
+        Err(Block::Reason(reason)) => return pending(state, base, None, reason),
     };
     if relay_busy(engine, &sid) {
         return pending(state, base, None, "relay_busy");
@@ -211,37 +269,65 @@ pub fn attempt(engine: &crate::engine::Engine, state: &Path, agents: &[Value], t
             view["heldBy"] = held["triggerId"].clone();
             return (200, view);
         }
-        Claim::Failed => return err(500, "internal_error"),
+        Claim::Unavailable => return ledger_unavailable(),
     }
     let probe = crate::session_capability::probe_outcome(&agent, &sid, &binding);
     if probe != "ok" {
         return pending(state, claimed, Some("claimed"), probe);
     }
+    let _dispatch = lock_dispatch();
     let binding = match consent_blocker(state, &sid, &aid, "consent") {
         Ok(b) => b,
-        Err(reason) => return pending(state, claimed, Some("claimed"), reason),
+        Err(Block::Unavailable) => return ledger_unavailable(),
+        Err(Block::Reason(reason)) => return pending(state, claimed, Some("claimed"), reason),
     };
     match engine.outcome_for_task(task_id) {
         Ok(Some(fresh)) => {
-            let reason = if fresh["stale"].as_bool().unwrap_or(false) { Some("stale") } else if fresh["status"] == "cancelled" { Some("cancelled") } else { None };
+            if !trusted(&fresh, &sid) || fresh["sessionId"].as_str() != Some(sid.as_str()) {
+                return pending(state, claimed, Some("claimed"), "untrusted_session");
+            }
+            let reason = if fresh["stale"].as_bool().unwrap_or(false) { Some("stale") } else if fresh["status"] == "cancelled" { Some("cancelled") } else if cancelled_lineage(engine, task_id) { Some("cancelled_lineage") } else { None };
             if let Some(reason) = reason {
-                return (200, set_state(state, &claimed, Some("claimed"), "suppressed", reason).or_else(|| current(state, &trigger)).unwrap_or(claimed));
+                return match apply(state, &claimed, Some("claimed"), "suppressed", reason) {
+                    Ok(view) => (200, view),
+                    Err(_) => ledger_unavailable(),
+                };
             }
         }
         _ => return pending(state, claimed, Some("claimed"), "outcome_unavailable"),
     }
     if relay_busy(engine, &sid) { return pending(state, claimed, Some("claimed"), "relay_busy"); }
-    let Some(dispatching) = set_state(state, &claimed, Some("claimed"), "dispatching", "dispatching") else { return (200, current(state, &trigger).unwrap_or(claimed)); };
+    let dispatching = match set_state(state, &claimed, Some("claimed"), "dispatching", "dispatching") {
+        Ok(Some(v)) => v,
+        Ok(None) => return match current(state, &trigger) {
+            Ok(Some(v)) => (200, v),
+            Ok(None) => (200, claimed),
+            Err(_) => ledger_unavailable(),
+        },
+        Err(_) => return ledger_unavailable(),
+    };
     let status = outcome["status"].as_str().unwrap_or("");
     let message = format!("Delegated task {task_id} finished ({status}). Continue this session using the task outcome available through the relay.");
     let (href, ws) = (binding["harnessRef"].as_str().unwrap_or(""), binding["workspace"].as_str().unwrap_or(""));
     if crate::adapter::resume_session(&agent, &sid, &aid, href, ws, &trigger, task_id, &message).is_some() {
-        let mut accepted = set_state(state, &dispatching, Some("dispatching"), "accepted", "ok").or_else(|| current(state, &trigger)).unwrap_or(dispatching);
-        let delegator = outcome["delegator"].as_str().unwrap_or("");
-        accepted["acknowledged"] = json!(engine.acknowledge_outcome(delegator, &trigger).unwrap_or(false));
-        (200, accepted)
+        match set_state(state, &dispatching, Some("dispatching"), "accepted", "ok") {
+            Ok(Some(mut accepted)) => {
+                let delegator = outcome["delegator"].as_str().unwrap_or("");
+                accepted["acknowledged"] = json!(engine.acknowledge_outcome(delegator, &trigger).unwrap_or(false));
+                (200, accepted)
+            }
+            Ok(None) => match current(state, &trigger) {
+                Ok(Some(v)) => (200, v),
+                Ok(None) => (200, dispatching),
+                Err(_) => ledger_unavailable(),
+            },
+            Err(_) => ledger_unavailable(),
+        }
     } else {
-        (200, set_state(state, &dispatching, Some("dispatching"), "unknown", "submission_unknown").or_else(|| current(state, &trigger)).unwrap_or(dispatching))
+        match apply(state, &dispatching, Some("dispatching"), "unknown", "submission_unknown") {
+            Ok(view) => (200, view),
+            Err(_) => ledger_unavailable(),
+        }
     }
 }
 fn steer_base(
@@ -266,8 +352,16 @@ fn steer_finish(state: &Path, e: Value, new_state: &str, reason: &str) -> (u16, 
     } else {
         e["state"].as_str()
     };
-    let Some(mut v) = set_state(state, &e, expected, new_state, reason) else {
-        return current(state, &trigger).map(steer_dup).unwrap_or((200, e));
+    let mut v = match set_state(state, &e, expected, new_state, reason) {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            return match current(state, &trigger) {
+                Ok(Some(c)) => steer_dup(c),
+                Ok(None) => (200, e),
+                Err(_) => ledger_unavailable(),
+            }
+        }
+        Err(_) => return ledger_unavailable(),
     };
     v["duplicate"] = json!(false);
     v["fallback"] = if new_state == "accepted" {
@@ -312,7 +406,14 @@ pub fn steer_attempt(engine: &crate::engine::Engine, state: &Path, agents: &[Val
     let Some(agent) = agents.iter().find(|a| a["id"].as_str() == Some(aid)).cloned() else {
         return err(404, "unknown_agent");
     };
-    if let Some(ev) = load(state).get(&format!("event\u{1f}steer:{event}")).cloned().filter(|e| e["state"] != "pending") {
+    let existing = match load(state) {
+        Ok(m) => m
+            .get(&format!("event\u{1f}steer:{event}"))
+            .cloned()
+            .filter(|e| e["state"] != "pending"),
+        Err(_) => return ledger_unavailable(),
+    };
+    if let Some(ev) = existing {
         return steer_dup(ev);
     }
     let (suppress, task_id) = steer_suppress(engine, event);
@@ -328,7 +429,8 @@ pub fn steer_attempt(engine: &crate::engine::Engine, state: &Path, agents: &[Val
     }
     let binding = match consent_blocker(state, sid, aid, "steer-consent") {
         Ok(b) => b,
-        Err(reason) => return steer_finish(state, base, "pending", reason),
+        Err(Block::Unavailable) => return ledger_unavailable(),
+        Err(Block::Reason(reason)) => return steer_finish(state, base, "pending", reason),
     };
     let claimed = steer_base(event, sid, aid, &task_id, urgency, "claimed", "claimed");
     match claim(state, &claimed) {
@@ -341,7 +443,7 @@ pub fn steer_attempt(engine: &crate::engine::Engine, state: &Path, agents: &[Val
             view["fallback"] = json!("inbox");
             return (200, view);
         }
-        Claim::Failed => return err(500, "internal_error"),
+        Claim::Unavailable => return ledger_unavailable(),
     }
     let (href, ws) = (binding["harnessRef"].as_str().unwrap_or(""), binding["workspace"].as_str().unwrap_or(""));
     let probe = crate::session_capability::probe_fn(&agent, sid, href, ws);
@@ -355,15 +457,23 @@ pub fn steer_attempt(engine: &crate::engine::Engine, state: &Path, agents: &[Val
     if let Some(reason) = probe_reason {
         return steer_finish(state, claimed, "pending", reason);
     }
+    let _dispatch = lock_dispatch();
     let binding = match consent_blocker(state, sid, aid, "steer-consent") {
         Ok(b) => b,
-        Err(reason) => return steer_finish(state, claimed, "pending", reason),
+        Err(Block::Unavailable) => return ledger_unavailable(),
+        Err(Block::Reason(reason)) => return steer_finish(state, claimed, "pending", reason),
     };
     if let Some(reason) = steer_suppress(engine, event).0 {
         return steer_finish(state, claimed, "suppressed", reason);
     }
-    let Some(dispatching) = set_state(state, &claimed, Some("claimed"), "dispatching", "dispatching") else {
-        return current(state, &format!("steer:{event}")).map(steer_dup).unwrap_or((200, claimed));
+    let dispatching = match set_state(state, &claimed, Some("claimed"), "dispatching", "dispatching") {
+        Ok(Some(v)) => v,
+        Ok(None) => return match current(state, &format!("steer:{event}")) {
+            Ok(Some(c)) => steer_dup(c),
+            Ok(None) => (200, claimed),
+            Err(_) => ledger_unavailable(),
+        },
+        Err(_) => return ledger_unavailable(),
     };
     let (href, ws) = (binding["harnessRef"].as_str().unwrap_or(""), binding["workspace"].as_str().unwrap_or(""));
     match crate::adapter::steer_session(&agent, sid, aid, href, ws, event, message, urgency) {
@@ -402,12 +512,13 @@ pub fn route(engine: &crate::engine::Engine, method: &str, path: &str, query: &B
         if enabled && !crate::session_capability::stdio_supported(a) {
             return err(409, "unsupported_agent");
         }
+        let _dispatch = lock_dispatch();
         let binding = crate::session_capability::binding(state, sid, aid);
         if enabled && binding.as_ref().is_none_or(|b| b["revoked"] == true) {
             return (409, json!({"error": if binding.is_none() { "unbound_binding" } else { "binding_revoked" }}));
         }
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut map = load(state);
+        let mut map = match load(state) { Ok(m) => m, Err(_) => return ledger_unavailable() };
         let key = format!("consent\u{1f}{sid}\u{1f}{aid}");
         let previous = map.get(&key).and_then(|c| c["consentRevision"].as_i64()).unwrap_or(0);
         let snapshot = |f: &str, b: &Option<Value>| b.as_ref().map(|b| b[f].clone());
@@ -416,7 +527,7 @@ pub fn route(engine: &crate::engine::Engine, method: &str, path: &str, query: &B
             "bindingRevision": binding.as_ref().map(|b| b["revision"].clone())});
         map.insert(key, consent.clone());
         if save(state, &map).is_err() {
-            return err(500, "internal_error");
+            return ledger_unavailable();
         }
         let mut out = consent;
         out["sessionId"] = json!(sid);
@@ -454,12 +565,13 @@ pub fn route(engine: &crate::engine::Engine, method: &str, path: &str, query: &B
         if enabled && !crate::session_capability::steer_supported(a) {
             return err(409, "policy_disabled");
         }
+        let _dispatch = lock_dispatch();
         let binding = crate::session_capability::binding(state, sid, aid);
         if enabled && binding.as_ref().is_none_or(|b| b["revoked"] == true) {
             return (409, json!({"error": if binding.is_none() { "unbound_binding" } else { "binding_revoked" }}));
         }
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut map = load(state);
+        let mut map = match load(state) { Ok(m) => m, Err(_) => return ledger_unavailable() };
         let key = format!("steer-consent\u{1f}{sid}\u{1f}{aid}");
         let previous = map.get(&key).and_then(|c| c["consentRevision"].as_i64()).unwrap_or(0);
         let snapshot = |f: &str, b: &Option<Value>| b.as_ref().map(|b| b[f].clone());
@@ -468,7 +580,7 @@ pub fn route(engine: &crate::engine::Engine, method: &str, path: &str, query: &B
             "bindingRevision": binding.as_ref().map(|b| b["revision"].clone())});
         map.insert(key, consent.clone());
         if save(state, &map).is_err() {
-            return err(500, "internal_error");
+            return ledger_unavailable();
         }
         let mut out = consent;
         out["sessionId"] = json!(sid);
@@ -495,4 +607,45 @@ pub fn route(engine: &crate::engine::Engine, method: &str, path: &str, query: &B
         return steer_attempt(engine, state, agents, sid, body["agentId"].as_str().unwrap(), body["eventId"].as_str().unwrap(), body["message"].as_str().unwrap(), urgency);
     }
     err(404, "not_found")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state_dir() -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("relay-session-ledger-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn load_missing_is_empty_but_malformed_is_error() {
+        let dir = state_dir();
+        assert!(load(&dir).unwrap().is_empty());
+        let file = dir.join("session_resume.json");
+        std::fs::write(&file, "{oops").unwrap();
+        assert!(load(&dir).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"{oops");
+    }
+
+    #[test]
+    fn trusted_requires_owner_or_matching_parent() {
+        let sid = "sess-a";
+        assert!(trusted(&json!({"delegator": "owner"}), sid));
+        assert!(trusted(
+            &json!({"delegator": "parent-1", "parentTaskId": "parent-1", "parentSessionId": "sess-a"}),
+            sid
+        ));
+        for outcome in [
+            json!({"delegator": "parent-1", "parentTaskId": "parent-1", "parentSessionId": "sess-b"}),
+            json!({"delegator": "parent-1", "parentTaskId": "parent-2", "parentSessionId": "sess-a"}),
+            json!({"delegator": "", "parentTaskId": "", "parentSessionId": "sess-a"}),
+            json!({"delegator": "parent-1", "parentTaskId": "parent-1", "parentSessionId": null}),
+            json!({}),
+        ] {
+            assert!(!trusted(&outcome, sid), "{outcome}");
+        }
+    }
 }

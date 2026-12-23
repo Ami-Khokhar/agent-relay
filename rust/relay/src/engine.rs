@@ -1104,6 +1104,8 @@ impl Engine {
                 .strip_suffix("/cancel")
                 .map(|v| (v, true))
                 .unwrap_or((rest, false));
+            let cancel_request = (cancel && method == "POST") || (!cancel && method == "DELETE");
+            let _dispatch = cancel_request.then(crate::session_resume::lock_dispatch);
             let mut s = self.state.lock().unwrap();
             if !s.tasks.contains_key(id) {
                 return (404, json!({"error":"unknown_task"}));
@@ -1114,7 +1116,7 @@ impl Engine {
             {
                 return (403, json!({"error":"forbidden"}));
             }
-            if (cancel && method == "POST") || (!cancel && method == "DELETE") {
+            if cancel_request {
                 let order = subtree_ids(&s, id);
                 let wanted: std::collections::HashSet<&str> =
                     order.iter().map(String::as_str).collect();
