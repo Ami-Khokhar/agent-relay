@@ -14,6 +14,7 @@ mod preferences_cli;
 mod release_consent;
 mod release_discovery;
 mod release_identity;
+mod release_inventory;
 mod release_manifest;
 mod service;
 mod sessions;
@@ -82,6 +83,14 @@ enum Release {
     Inspect {
         #[arg(long)]
         tag: String,
+    },
+    VerifyInventory {
+        #[arg(long)]
+        stage: std::path::PathBuf,
+        #[arg(long)]
+        tag: String,
+        #[arg(long)]
+        commit: String,
     },
     ValidateManifest {
         #[arg(long)]
@@ -239,6 +248,15 @@ fn run_with(
         } => {
             owner()?;
             (release_identity::inspect(&tag)?, false)
+        }
+        Command::Release {
+            action: Release::VerifyInventory { stage, tag, commit },
+        } => {
+            owner()?;
+            (
+                release_inventory::verify(io::stdin().lock(), &stage, &tag, &commit)?,
+                false,
+            )
         }
         Command::Release {
             action: Release::ValidateManifest { tag, commit },
