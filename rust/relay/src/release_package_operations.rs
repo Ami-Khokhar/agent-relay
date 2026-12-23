@@ -889,16 +889,26 @@ mod tests {
         binding["bindingDigest"] = json!(digest);
         binding
     }
+    fn binding_for_intent_size(
+        binding: &Value,
+        fingerprint: &Value,
+        target_size: usize,
+    ) -> (Value, String) {
+        let mut path = "/a".to_owned();
+        let candidate = rehash_binding(binding.clone(), path.clone());
+        let size = serialize_intent(&intent_value(&candidate, fingerprint))
+            .unwrap()
+            .len();
+        let padding = target_size
+            .checked_sub(size)
+            .expect("minimal package path must fit the target intent size");
+        path.push_str(&"a".repeat(padding));
+        (rehash_binding(binding.clone(), path.clone()), path)
+    }
     fn long_path_intent(f: &F, fake: Rc<RefCell<Fake>>) -> (Value, Vec<u8>) {
         let _ = open_ops(f, fake, true).unwrap();
         let fingerprint = device_binding(&f.state, false).unwrap();
-        let mut path = format!("/{}", vec!["a".repeat(200); 14].join("/"));
-        let mut binding = rehash_binding(f.binding.clone(), path.clone());
-        let size = serde_json::to_vec(&intent_value(&binding, &fingerprint))
-            .unwrap()
-            .len();
-        path.push_str(&"a".repeat(4396usize.checked_sub(size).unwrap()));
-        binding = rehash_binding(f.binding.clone(), path);
+        let (binding, _) = binding_for_intent_size(&f.binding, &fingerprint, 4396);
         assert_eq!(
             binding["identityDigest"],
             json!(crate::release_consent::digest(&binding["identity"]))
@@ -1287,14 +1297,7 @@ mod tests {
         let fake = new_fake();
         let mut ops = open_ops(&f, fake.clone(), true).unwrap();
         let fingerprint = device_binding(&f.state, false).unwrap();
-        let mut path = format!("/{}", "a/".repeat(1_407));
-        let mut binding = rehash_binding(f.binding.clone(), path.clone());
-        let size = serde_json::to_vec(&intent_value(&binding, &fingerprint))
-            .unwrap()
-            .len();
-        let diff = 4396usize.checked_sub(size).unwrap();
-        path.push_str(&"a".repeat(diff));
-        binding = rehash_binding(f.binding.clone(), path.clone());
+        let (binding, path) = binding_for_intent_size(&f.binding, &fingerprint, 4396);
         let intent = intent_value(&binding, &fingerprint);
         let bytes = serialize_intent(&intent).unwrap();
         assert_eq!(bytes.len(), 4396);
