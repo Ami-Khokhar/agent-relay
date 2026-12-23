@@ -615,3 +615,7 @@ whose origin is unknown.
 ## Native manifest validation uses caller-supplied expectations
 
 The native CLI checks a bounded manifest against the caller’s tag and commit, rejects duplicate JSON keys and duplicate or aliased paths, and hashes the exact input bytes. These expectations and the digest do not authenticate the manifest or its origin; later updater stages must independently establish release identity.
+
+## Native release staging consumes shared consent
+
+The owner-only native staging command consumes the Python-compatible consent under the same lock, then creates and verifies a private detached clone and receipt. Consent remains spent after a failure, so a retry requires a new interactive approval. Staging never activates the release or restarts a service.

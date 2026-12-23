@@ -101,7 +101,7 @@ fn stamp(v: &Value) -> Result<&str, String> {
 fn resolve<F: FnMut(&str, bool) -> Result<Vec<u8>, String>>(
     tag: &str,
     mut get: F,
-) -> Result<Value, String> {
+) -> Result<(Value, Vec<u8>), String> {
     crate::release_discovery::validate_stable(tag)?;
     // Encode even valid semantic versions before placing them in a path segment.
     let encoded: String = url::form_urlencoded::byte_serialize(tag.as_bytes()).collect();
@@ -137,11 +137,15 @@ fn resolve<F: FnMut(&str, bool) -> Result<Vec<u8>, String>>(
         return Err("release manifest exceeds size limit".into());
     }
     crate::release_manifest::validate(raw.as_slice(), tag, &commit)?;
-    Ok(
+    Ok((
         json!({"repository": REPO, "releaseId": positive(&release["id"])?, "tag": tag, "commit": commit, "assetId": asset_id, "manifestDigest": format!("{:x}", Sha256::digest(&raw)), "publishedAt": stamp(&release["published_at"])?, "assetUpdatedAt": stamp(&asset["updated_at"])?}),
-    )
+        raw,
+    ))
 }
 pub fn inspect(tag: &str) -> Result<Value, String> {
+    Ok(resolve(tag, fetch)?.0)
+}
+pub(crate) fn resolve_release(tag: &str) -> Result<(Value, Vec<u8>), String> {
     resolve(tag, fetch)
 }
 
@@ -162,7 +166,7 @@ mod tests {
     }
     #[test]
     fn resolves_lightweight_and_annotated_tags() {
-        assert_eq!(resolve("1.2.3", fixture).unwrap()["commit"], COMMIT);
+        assert_eq!(resolve("1.2.3", fixture).unwrap().0["commit"], COMMIT);
         let result = resolve("1.2.3", |path, asset| {
             if path.contains("git/ref/") {
                 Ok(json!({"object":{"type":"tag", "sha":TAG_OBJECT}})
@@ -178,8 +182,8 @@ mod tests {
             }
         })
         .unwrap();
-        assert_eq!(result["assetId"], 2);
-        assert_eq!(result["commit"], COMMIT);
+        assert_eq!(result.0["assetId"], 2);
+        assert_eq!(result.0["commit"], COMMIT);
     }
     #[test]
     fn refuses_invalid_inputs_and_metadata() {

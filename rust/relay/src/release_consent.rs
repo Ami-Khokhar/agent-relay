@@ -12,7 +12,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-fn random_hex() -> Result<String, String> {
+pub(crate) fn random_hex() -> Result<String, String> {
     let mut bytes = [0u8; 16];
     File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut bytes))
@@ -45,7 +45,7 @@ fn private_file(file: &File) -> Result<(), String> {
     }
     Ok(())
 }
-fn state_dir() -> Result<PathBuf, String> {
+pub(crate) fn state_dir() -> Result<PathBuf, String> {
     let base = std::env::var_os("XDG_STATE_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -53,7 +53,7 @@ fn state_dir() -> Result<PathBuf, String> {
         .ok_or("cannot determine state directory")?;
     Ok(base.join("agent-relay"))
 }
-fn prepare_state(path: &Path) -> Result<(), String> {
+pub(crate) fn prepare_state(path: &Path) -> Result<(), String> {
     if !path.is_absolute() {
         return Err("consent state must be absolute".into());
     }
@@ -125,7 +125,13 @@ fn device(state: &Path) -> Result<String, String> {
         Err(e) => Err(format!("cannot create device id: {e}")),
     }
 }
-fn record(state: &Path, installation: &Path, identity: &Value, now: f64) -> Result<Value, String> {
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn record(
+    state: &Path,
+    installation: &Path,
+    identity: &Value,
+    now: f64,
+) -> Result<Value, String> {
     prepare_state(state)?;
     let lock = open_private(&state.join("consent.lock"), true)?;
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
@@ -136,23 +142,85 @@ fn record(state: &Path, installation: &Path, identity: &Value, now: f64) -> Resu
     if payload.len() > 65536 {
         return Err("consent record exceeds size limit".into());
     }
-    let temp = state.join(format!("consent.json.{}.tmp", random_hex()?));
+    atomic_write(&state.join("consent.json"), payload.as_bytes())?;
+    Ok(consent)
+}
+pub(crate) fn consume(
+    state: &Path,
+    installation: &Path,
+    identity: &Value,
+    now: Option<f64>,
+) -> Result<(), String> {
+    prepare_state(state)?;
+    let lock = open_private(&state.join("consent.lock"), true)?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err("cannot lock consent state".into());
+    }
+    let now = match now {
+        Some(value) => value,
+        None => SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_secs_f64(),
+    };
+    let file = open_private(&state.join("consent.json"), false)?;
+    let mut bytes = Vec::new();
+    file.take(65537)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > 65536 {
+        return Err("consent record exceeds size limit".into());
+    }
+    let crate::release_manifest::Strict(mut consent) =
+        serde_json::from_slice(&bytes).map_err(|e| format!("invalid consent: {e}"))?;
+    let issued = consent["issuedAt"]
+        .as_f64()
+        .ok_or("invalid consent timestamp")?;
+    let expires = consent["expiresAt"]
+        .as_f64()
+        .ok_or("invalid consent timestamp")?;
+    let nonce = consent["nonce"].as_str().unwrap_or("");
+    if !(32..=128).contains(&nonce.len())
+        || !nonce
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        || consent["schema"] != "agent-relay.consent/v1"
+        || !consent["identity"].is_object()
+        || digest(&consent["identity"]) != digest(identity)
+        || consent["identityDigest"] != digest(identity)
+        || consent["repository"] != identity["repository"]
+        || consent["tag"] != identity["tag"]
+        || consent["commit"] != identity["commit"]
+        || consent["installation"].as_str() != installation.to_str()
+        || consent["device"] != device(state)?
+        || issued > now
+        || expires > issued + 900.0
+        || now >= expires
+        || consent["consumed"] != false
+    {
+        return Err("consent is invalid, expired, consumed, or does not match this release and installation; approve again".into());
+    }
+    consent["consumed"] = json!(true);
+    consent["consumedAt"] = json!(now);
+    atomic_write(&state.join("consent.json"), consent.to_string().as_bytes())
+}
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let temp = path.with_extension(format!("{}.tmp", random_hex()?));
     let result = (|| {
-        let mut file = OpenOptions::new()
+        let mut f = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(&temp)
             .map_err(|e| e.to_string())?;
-        file.write_all(payload.as_bytes())
-            .and_then(|_| file.sync_all())
+        f.write_all(bytes)
+            .and_then(|_| f.sync_all())
             .map_err(|e| e.to_string())?;
-        fs::rename(&temp, state.join("consent.json")).map_err(|e| e.to_string())?;
-        if let Ok(dir) = File::open(state) {
-            let _ = dir.sync_all();
-        }
-        Ok(consent)
+        fs::rename(&temp, path).map_err(|e| e.to_string())?;
+        File::open(path.parent().ok_or("missing parent")?)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| e.to_string())
     })();
     let _ = fs::remove_file(temp);
     result

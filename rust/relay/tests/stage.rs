@@ -216,3 +216,21 @@ with open(sys.argv[2] + '/stage-receipt.json', 'w') as f: json.dump(receipt, f)
     symlink("file", &receipt_path).unwrap();
     assert!(!verify(&identity.to_string()).status.success());
 }
+
+#[test]
+fn worker_cannot_stage_or_reach_network() {
+    let out = Command::new(env!("CARGO_BIN_EXE_agent-relay"))
+        .args([
+            "release",
+            "stage",
+            "--tag",
+            "v1.2.3",
+            "--installation",
+            "/does-not-exist",
+        ])
+        .env("AGENT_RELAY_WORKER_TOKEN", "synthetic")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("only to the relay owner"));
+}

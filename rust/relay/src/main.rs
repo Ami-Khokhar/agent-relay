@@ -77,6 +77,12 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum Release {
+    Stage {
+        #[arg(long)]
+        tag: String,
+        #[arg(long)]
+        installation: std::path::PathBuf,
+    },
     Approve {
         #[arg(long)]
         tag: String,
@@ -256,6 +262,18 @@ fn run_with(
     output: impl FnOnce(&Value, bool),
 ) -> Result<(), String> {
     let (value, pretty) = match c.command {
+        Command::Release {
+            action: Release::Stage { tag, installation },
+        } => {
+            owner()?;
+            (
+                {
+                    let receipt = release_stage::stage(&tag, &installation)?;
+                    json!({"tag": tag, "commit": receipt["identity"]["commit"], "stage": receipt["stage"]})
+                },
+                false,
+            )
+        }
         Command::Release {
             action: Release::Approve { tag, installation },
         } => {
