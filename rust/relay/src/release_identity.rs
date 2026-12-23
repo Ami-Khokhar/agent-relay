@@ -20,7 +20,7 @@ fn download_url(location: &str) -> bool {
         )
 }
 
-fn fetch(url: &str, asset: bool) -> Result<Vec<u8>, String> {
+pub(crate) fn fetch(url: &str, asset: bool) -> Result<Vec<u8>, String> {
     let agent = crate::release_discovery::transport();
     let mut current = url.to_string();
     let mut redirect = asset;
@@ -148,6 +148,15 @@ pub fn inspect(tag: &str) -> Result<Value, String> {
 pub(crate) fn resolve_release(tag: &str) -> Result<(Value, Vec<u8>), String> {
     resolve(tag, fetch)
 }
+pub(crate) fn resolve_release_with<F: FnMut(&str, bool) -> Result<Vec<u8>, String>>(
+    tag: &str,
+    get: F,
+) -> Result<(Value, Vec<u8>), String> {
+    resolve(tag, get)
+}
+
+#[path = "release_binding.rs"]
+pub(crate) mod binding;
 
 #[cfg(test)]
 mod tests {

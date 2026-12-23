@@ -5,7 +5,7 @@ use std::{
     fs::{File, OpenOptions},
     io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
 };
 const MARKER: &str = "# installed by agent-relay native service installer v1";
 const UNSET:&str="UnsetEnvironment=AGENT_RELAY_TOKEN A2A_RELAY_TOKEN A2A_RELAY_TOKEN_FILE AGENT_RELAY_WORKER_TOKEN AGENT_RELAY_TEAM_TOKEN AGENT_RELAY_PARENT_TASK_ID";
@@ -212,7 +212,12 @@ fn owned_file(path: &Path, private: bool, executable: bool) -> Result<File, Stri
     }
     Ok(file)
 }
-fn inspect_with(home: &Path, exe: &Path, kind: &str) -> Result<Value, String> {
+#[derive(Clone)]
+pub(crate) struct Config { pub kind: String, pub label: String, pub path: PathBuf, pub digest: String, pub port: u16, pub binary: PathBuf, pub state: PathBuf, pub xdg: PathBuf, pub token_file: PathBuf }
+impl Config {
+    pub(crate) fn receipt(&self) -> Value { json!({"kind":self.kind,"label":self.label,"path":self.path.to_str().unwrap_or(""),"digest":self.digest,"port":self.port}) }
+}
+pub(crate) fn inspect_config_with(home: &Path, exe: &Path, kind: &str) -> Result<(Value, Config), String> {
     if !home.is_absolute() || !exe.is_absolute() {
         return Err("service paths must be absolute".into());
     }
@@ -265,9 +270,11 @@ fn inspect_with(home: &Path, exe: &Path, kind: &str) -> Result<Value, String> {
     {
         return Err("service executable differs from this binary".into());
     }
-    Ok(
-        json!({"kind":kind,"label":label,"path":path.to_str().ok_or("invalid service path")?,"digest":format!("{:x}",Sha256::digest(&raw)),"port":port}),
-    )
+    let config = Config { kind: kind.into(), label: label.into(), path, digest: format!("{:x}", Sha256::digest(&raw)), port, binary: PathBuf::from(cfg.binary), state: PathBuf::from(cfg.state), xdg: PathBuf::from(cfg.xdg), token_file: PathBuf::from(cfg.token) };
+    let receipt = config.receipt(); Ok((receipt, config))
+}
+pub(crate) fn inspect_with(home: &Path, exe: &Path, kind: &str) -> Result<Value, String> {
+    inspect_config_with(home, exe, kind).map(|(receipt, _)| receipt)
 }
 pub(crate) fn inspect() -> Result<Value, String> {
     if unsafe { libc::geteuid() } == 0 {
@@ -294,6 +301,20 @@ pub(crate) fn inspect() -> Result<Value, String> {
         return Err("unsupported platform".into());
     };
     inspect_with(&home, &exe, kind)
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_definition(home: &Path, binary: &Path, port: u16, token: &Path, agents: &Path) -> Result<Value, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let kind = if cfg!(target_os = "linux") { "systemd" } else if cfg!(target_os = "macos") { "launchd" } else { return Err("unsupported platform".into()); };
+    let state = home.join(".local/state/agent-relay-native-service");
+    let settings = Settings { binary: binary.to_str().ok_or("binary path")?.into(), port: port.to_string(),
+        state: state.to_str().ok_or("state path")?.into(), xdg: state.join("xdg").to_str().ok_or("xdg path")?.into(),
+        agents: agents.to_str().ok_or("agents path")?.into(), token: token.to_str().ok_or("token path")?.into() };
+    let (path, text) = if kind == "systemd" { (home.join(".config/systemd/user/agent-relay-native.service"), unit(&settings)) }
+        else { (home.join("Library/LaunchAgents/com.agent-relay.native.plist"), plist(&settings)) };
+    std::fs::create_dir_all(path.parent().unwrap()).and_then(|_| std::fs::write(&path, text)).and_then(|_| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))).map_err(|_| "cannot write definition")?;
+    inspect_with(home, binary, kind)
 }
 
 #[cfg(test)]
@@ -375,6 +396,27 @@ mod tests {
             let value = inspect_with(&home, &binary, kind).unwrap();
             assert_eq!(value["kind"], kind);
             assert_eq!(value["port"], 43512);
+            let boundary = crate::release_native_restart::NativeService::fixture(
+                &home,
+                &binary,
+                value.clone(),
+            );
+            let mut calls = Vec::new();
+            boundary
+                .fake_restart(|args| {
+                    calls.push(args.to_vec());
+                    Ok(())
+                })
+                .unwrap();
+            if kind == "systemd" {
+                assert_eq!(
+                    calls[0],
+                    ["--user", "restart", "agent-relay-native.service"]
+                );
+            } else {
+                assert_eq!(calls[0][0..2], ["kickstart", "-k"]);
+                assert!(calls[0][2].ends_with("/com.agent-relay.native"));
+            }
             let serialized = value.to_string();
             assert!(!serialized.contains("synthetic-secret"));
             assert!(!serialized.contains(token.to_str().unwrap()));
@@ -386,6 +428,14 @@ mod tests {
             )
             .unwrap();
             assert!(inspect_with(&home, &binary, kind).is_err());
+            let mut invoked = false;
+            assert!(boundary
+                .fake_restart(|_| {
+                    invoked = true;
+                    Ok(())
+                })
+                .is_err());
+            assert!(!invoked);
             fs::write(&path, &original).unwrap();
             let foreign = package.join("foreign");
             write_exe(&foreign, "#!/bin/sh\nexit 0\n");

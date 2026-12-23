@@ -22,6 +22,10 @@ pub(crate) fn prove(
     )
 }
 
+pub(crate) fn prove_with<R: FnMut(&str, &str, Option<&Value>, Duration) -> Result<Value, crate::client::RequestError>>(transaction: &str, expected_commit: &str, deadline: Duration, request: R) -> Result<Value, String> {
+    poll_proof(transaction, expected_commit, deadline, request, Instant::now, std::thread::sleep)
+}
+
 fn poll_proof<R, N, S>(
     transaction: &str,
     expected_commit: &str,
