@@ -29,8 +29,15 @@ impl Repo {
         repo
     }
     fn git(&self, args: &[&str]) {
+        // Isolate runner git config and disable background maintenance so
+        // seeding cannot race the inventory snapshot with a transient lock
+        // file (e.g. .git/objects/maintenance.lock on Linux CI).
         assert!(Command::new("/usr/bin/git")
+            .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
             .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_PARAMETERS")
             .current_dir(&self.0)
             .status()
             .unwrap()
