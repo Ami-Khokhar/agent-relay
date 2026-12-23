@@ -133,7 +133,8 @@ class ExecutionHistory:
             where += (" AND " if where else " WHERE ") + '(COALESCE(createdAt, \'\') < ? OR (COALESCE(createdAt, \'\') = ? AND id < ?))'
             args.extend([cursor[0], cursor[0], cursor[1]])
         with self._lock:
-            rows = self._db.execute("SELECT * FROM tasks" + where + " ORDER BY COALESCE(createdAt, '') DESC, id DESC LIMIT ?", args + [limit + 1]).fetchall()
+            columns = ", ".join('"%s"' % field for field in _FIELDS)
+            rows = self._db.execute("SELECT " + columns + " FROM tasks" + where + " ORDER BY COALESCE(createdAt, '') DESC, id DESC LIMIT ?", args + [limit + 1]).fetchall()
         next_cursor = None
         if len(rows) > limit:
             row = rows[limit - 1]
