@@ -465,6 +465,7 @@ pub(crate) fn recover(id: &str) -> Result<Value, String> {
         ops.clear(id)?;
     } else {
         if phase != "recovery_required" {
+            ops.prove_recovery_drain(&journal)?;
             ops.transition(
                 id,
                 phase,

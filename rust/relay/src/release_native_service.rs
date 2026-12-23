@@ -212,7 +212,8 @@ fn owned_file(path: &Path, private: bool, executable: bool) -> Result<File, Stri
     }
     Ok(file)
 }
-pub(crate) struct Config { pub kind: String, pub label: String, pub path: PathBuf, pub digest: String, pub port: u16, pub binary: PathBuf, pub xdg: PathBuf, pub token_file: PathBuf }
+#[derive(Clone)]
+pub(crate) struct Config { pub kind: String, pub label: String, pub path: PathBuf, pub digest: String, pub port: u16, pub binary: PathBuf, pub state: PathBuf, pub xdg: PathBuf, pub token_file: PathBuf }
 impl Config {
     pub(crate) fn receipt(&self) -> Value { json!({"kind":self.kind,"label":self.label,"path":self.path.to_str().unwrap_or(""),"digest":self.digest,"port":self.port}) }
 }
@@ -269,7 +270,7 @@ pub(crate) fn inspect_config_with(home: &Path, exe: &Path, kind: &str) -> Result
     {
         return Err("service executable differs from this binary".into());
     }
-    let config = Config { kind: kind.into(), label: label.into(), path, digest: format!("{:x}", Sha256::digest(&raw)), port, binary: PathBuf::from(cfg.binary), xdg: PathBuf::from(cfg.xdg), token_file: PathBuf::from(cfg.token) };
+    let config = Config { kind: kind.into(), label: label.into(), path, digest: format!("{:x}", Sha256::digest(&raw)), port, binary: PathBuf::from(cfg.binary), state: PathBuf::from(cfg.state), xdg: PathBuf::from(cfg.xdg), token_file: PathBuf::from(cfg.token) };
     let receipt = config.receipt(); Ok((receipt, config))
 }
 pub(crate) fn inspect_with(home: &Path, exe: &Path, kind: &str) -> Result<Value, String> {
