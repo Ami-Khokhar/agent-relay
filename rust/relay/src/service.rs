@@ -1,5 +1,12 @@
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, fs, io::Read, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    io::{Read, Write},
+    path::PathBuf,
+    sync::{mpsc, Arc, Mutex},
+    time::{Duration, Instant},
+};
 use tiny_http::{Response, Server, StatusCode};
 
 fn env(a: &str, b: &str) -> Option<String> {
@@ -42,6 +49,7 @@ fn validate_registry(config: &Value) -> Result<Vec<Value>, String> {
                 "delegateTo",
                 "inputSeparator",
                 "readOnly",
+                "sessionResume",
             ]
             .contains(&k.as_str())
         }) {
@@ -114,6 +122,19 @@ fn validate_registry(config: &Value) -> Result<Vec<Value>, String> {
                 return Err("invalid readOnly profile".into());
             }
         }
+        if let Some(profile) = obj.get("sessionResume") {
+            let valid = profile.as_object().is_some_and(|p| {
+                p.keys()
+                    .all(|k| matches!(k.as_str(), "enabled" | "canSteer"))
+                    && p.get("enabled").is_some_and(Value::is_boolean)
+                    && p.get("canSteer").is_none_or(Value::is_boolean)
+                    && !(p.get("enabled") == Some(&json!(false))
+                        && p.get("canSteer") == Some(&json!(true)))
+            });
+            if !valid {
+                return Err("invalid sessionResume profile".into());
+            }
+        }
         obj.insert("type".into(), json!(kind));
         for key in ["args", "inheritEnv", "delegateTo"] {
             if obj
@@ -142,6 +163,300 @@ struct TeamContext<'a> {
     team_registry: &'a Arc<Vec<Value>>,
     team_state: &'a Arc<PathBuf>,
     team_auth: &'a Arc<std::sync::Mutex<crate::team_auth::TeamAuth>>,
+}
+
+const ORDINARY_HTTP_WORKERS: usize = 8;
+const SSE_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy)]
+struct StreamConfig {
+    global: usize,
+    per_recipient: usize,
+    heartbeat: Duration,
+    max_age: Duration,
+    poll: Duration,
+}
+
+fn stream_config() -> StreamConfig {
+    let number = |name: &str, default: u64, min: u64, max: u64| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(default)
+            .clamp(min, max)
+    };
+    let global = number("AGENT_RELAY_STREAM_MAX_GLOBAL", 16, 1, 256) as usize;
+    let per = number("AGENT_RELAY_STREAM_MAX_PER_RECIPIENT", 4, 1, 64) as usize;
+    StreamConfig {
+        global,
+        per_recipient: per.min(global),
+        heartbeat: Duration::from_millis(number(
+            "AGENT_RELAY_STREAM_HEARTBEAT_MS",
+            5000,
+            100,
+            60000,
+        )),
+        max_age: Duration::from_millis(number(
+            "AGENT_RELAY_STREAM_MAX_AGE_MS",
+            300000,
+            100,
+            3600000,
+        )),
+        poll: Duration::from_millis(number("AGENT_RELAY_STREAM_POLL_MS", 100, 10, 1000)),
+    }
+}
+
+type StreamCounts = Arc<Mutex<HashMap<String, usize>>>;
+
+struct StreamPermit {
+    counts: StreamCounts,
+    delegator: String,
+}
+
+impl Drop for StreamPermit {
+    fn drop(&mut self) {
+        if let Ok(mut counts) = self.counts.lock() {
+            match counts.get_mut(&self.delegator) {
+                Some(n) if *n > 1 => *n -= 1,
+                _ => {
+                    counts.remove(&self.delegator);
+                }
+            }
+        }
+    }
+}
+
+fn acquire_stream(
+    counts: &StreamCounts,
+    delegator: &str,
+    config: StreamConfig,
+) -> Option<StreamPermit> {
+    let mut guard = counts.lock().ok()?;
+    if guard.values().sum::<usize>() >= config.global
+        || guard.get(delegator).copied().unwrap_or(0) >= config.per_recipient
+    {
+        return None;
+    }
+    *guard.entry(delegator.to_owned()).or_insert(0) += 1;
+    Some(StreamPermit {
+        counts: counts.clone(),
+        delegator: delegator.to_owned(),
+    })
+}
+
+struct OutcomeStream {
+    engine: Arc<crate::engine::Engine>,
+    token: String,
+    owner: String,
+    delegator: String,
+    after: Option<i64>,
+    started: Instant,
+    last_send: Instant,
+    config: StreamConfig,
+    _permit: StreamPermit,
+}
+
+impl OutcomeStream {
+    fn authorized(&self) -> bool {
+        if self.token == self.owner {
+            self.delegator == "owner"
+        } else {
+            self.engine.delegator_for_token(&self.token).as_deref() == Some(self.delegator.as_str())
+        }
+    }
+}
+
+fn write_frame(writer: &mut dyn Write, chunked: bool, frame: &[u8]) -> std::io::Result<()> {
+    if frame.len() > 8192 {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    if chunked {
+        write!(writer, "{:x}\r\n", frame.len())?;
+        writer.write_all(frame)?;
+        writer.write_all(b"\r\n")?;
+    } else {
+        writer.write_all(frame)?;
+    }
+    writer.flush()
+}
+
+type FrameSender = mpsc::Sender<(Vec<u8>, mpsc::Sender<bool>)>;
+
+// The writer thread owns the socket and is detached: closing the channel makes
+// it write the terminating chunk and exit, but run_outcome_stream never joins
+// it, so a blocked write cannot hold the stream permit past its deadline.
+fn spawn_frame_writer(writer: Box<dyn Write + Send>, chunked: bool) -> FrameSender {
+    let (frame_tx, frame_rx) = mpsc::channel::<(Vec<u8>, mpsc::Sender<bool>)>();
+    std::thread::spawn(move || {
+        let mut writer = writer;
+        while let Ok((frame, ack)) = frame_rx.recv() {
+            let ok = write_frame(&mut writer, chunked, &frame).is_ok();
+            let _ = ack.send(ok);
+            if !ok {
+                break;
+            }
+        }
+        if chunked {
+            let _ = writer.write_all(b"0\r\n\r\n");
+            let _ = writer.flush();
+        }
+    });
+    frame_tx
+}
+
+fn send_frame(frame_tx: &FrameSender, started: Instant, max_age: Duration, frame: &[u8]) -> bool {
+    let Some(remaining) = max_age.checked_sub(started.elapsed()) else {
+        return false;
+    };
+    if remaining.is_zero() {
+        return false;
+    }
+    let (ack_tx, ack_rx) = mpsc::channel();
+    if frame_tx.send((frame.to_owned(), ack_tx)).is_err() {
+        return false;
+    }
+    matches!(
+        ack_rx.recv_timeout(remaining.min(SSE_WRITE_TIMEOUT)),
+        Ok(true)
+    )
+}
+
+fn run_outcome_stream(writer: Box<dyn Write + Send>, chunked: bool, mut stream: OutcomeStream) {
+    let frame_tx = spawn_frame_writer(writer, chunked);
+    while stream.started.elapsed() < stream.config.max_age {
+        match stream
+            .engine
+            .stream_outcomes(&stream.delegator, 1, stream.after)
+        {
+            Ok(mut rows) if !rows.is_empty() => {
+                if !stream.authorized() {
+                    break;
+                }
+                let (seq, cursor, value) = rows.remove(0);
+                let frame = format!("id: {cursor}\nevent: outcome\ndata: {value}\n\n");
+                stream.after = Some(seq);
+                stream.last_send = Instant::now();
+                if !send_frame(
+                    &frame_tx,
+                    stream.started,
+                    stream.config.max_age,
+                    frame.as_bytes(),
+                ) {
+                    break;
+                }
+            }
+            Ok(_) => {
+                if stream.last_send.elapsed() >= stream.config.heartbeat {
+                    if !stream.authorized() {
+                        break;
+                    }
+                    stream.last_send = Instant::now();
+                    if !send_frame(
+                        &frame_tx,
+                        stream.started,
+                        stream.config.max_age,
+                        b": heartbeat\n\n",
+                    ) {
+                        break;
+                    }
+                } else {
+                    std::thread::sleep(stream.config.poll);
+                }
+            }
+            Err(e) => {
+                eprintln!("relay: outcome stream unavailable: {e}");
+                break;
+            }
+        }
+    }
+    // Dropping frame_tx and stream on return releases the permit at once; the
+    // detached writer thread finishes (or fails on the broken pipe) on its own.
+}
+
+fn respond_stream_json(req: tiny_http::Request, status: u16, body: Value) {
+    let response = Response::from_string(body.to_string())
+        .with_status_code(StatusCode(status))
+        .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap());
+    let _ = req.respond(response);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_outcome_stream(
+    req: tiny_http::Request,
+    method: &str,
+    query_empty: bool,
+    last_event_id: Option<String>,
+    last_event_id_count: usize,
+    body_length: Option<usize>,
+    auth: String,
+    engine: Arc<crate::engine::Engine>,
+    owner: Arc<String>,
+    counts: StreamCounts,
+    config: StreamConfig,
+) {
+    let delegator = if auth == owner.as_str() {
+        Some("owner".to_owned())
+    } else {
+        engine.delegator_for_token(&auth)
+    };
+    let Some(delegator) = delegator else {
+        respond_stream_json(req, 401, json!({"error":"unauthorized"}));
+        return;
+    };
+    if method != "GET" {
+        respond_stream_json(req, 405, json!({"error":"method_not_allowed"}));
+        return;
+    }
+    if !query_empty || last_event_id_count > 1 || body_length.is_some_and(|n| n > 0) {
+        respond_stream_json(req, 400, json!({"error":"invalid_request"}));
+        return;
+    }
+    let after = match last_event_id {
+        None => None,
+        Some(cursor) => match engine.decode_outcome_cursor(&delegator, cursor.trim()) {
+            Ok(seq) => Some(seq.saturating_sub(1)),
+            Err(_) => {
+                respond_stream_json(req, 400, json!({"error":"invalid_cursor"}));
+                return;
+            }
+        },
+    };
+    let Some(permit) = acquire_stream(&counts, &delegator, config) else {
+        respond_stream_json(req, 429, json!({"error":"stream_limit"}));
+        return;
+    };
+    let chunked = (req.http_version().0, req.http_version().1) >= (1, 1);
+    let version = if chunked { "HTTP/1.1" } else { "HTTP/1.0" };
+    let mut writer = req.into_writer();
+    let headers = format!(
+        "{version} 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n{}\r\n",
+        if chunked {
+            "Transfer-Encoding: chunked\r\n"
+        } else {
+            ""
+        }
+    );
+    if writer.write_all(headers.as_bytes()).is_err() || writer.flush().is_err() {
+        return;
+    }
+    let now = Instant::now();
+    std::thread::spawn(move || {
+        run_outcome_stream(
+            writer,
+            chunked,
+            OutcomeStream {
+                engine,
+                token: auth,
+                owner: (*owner).clone(),
+                delegator,
+                after,
+                started: now,
+                last_send: now,
+                config,
+                _permit: permit,
+            },
+        );
+    });
 }
 
 fn route_api(
@@ -221,11 +536,159 @@ fn route_api(
                 Err(e) => (400, json!({"error":e})),
             }
         }
+    } else if path == "/v1/alerts" {
+        if method != "GET" {
+            (405, json!({"error":"method_not_allowed"}))
+        } else if !query.is_empty() {
+            (400, json!({"error":"invalid_request"}))
+        } else {
+            let delegator = if is_owner {
+                Some("owner".to_owned())
+            } else {
+                auth.and_then(|token| engine.delegator_for_token(token))
+            };
+            match delegator {
+                Some(delegator) => {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(0.0);
+                    match engine.alerts(&delegator, now) {
+                        Ok(alerts) => (200, alerts),
+                        Err(e) => (500, json!({"error":"alerts_unavailable","message":e})),
+                    }
+                }
+                None => (401, json!({"error":"unauthorized"})),
+            }
+        }
+    } else if path == "/v1/outcomes" || path == "/v1/outcomes/pending" || path == "/v1/outcomes/ack"
+    {
+        let delegator = if is_owner {
+            Some("owner".to_owned())
+        } else {
+            auth.and_then(|token| engine.delegator_for_token(token))
+        };
+        if path == "/v1/outcomes" {
+            if method != "GET" {
+                (405, json!({"error":"method_not_allowed"}))
+            } else if !query.is_empty() {
+                (400, json!({"error":"invalid_request"}))
+            } else {
+                match delegator {
+                    Some(delegator) => match engine.outcomes(&delegator) {
+                        Ok(outcomes) => (200, json!({"outcomes": outcomes})),
+                        Err(e) => (500, json!({"error":"outcomes_unavailable","message":e})),
+                    },
+                    None => (401, json!({"error":"unauthorized"})),
+                }
+            }
+        } else if path == "/v1/outcomes/pending" {
+            if method != "GET" {
+                (405, json!({"error":"method_not_allowed"}))
+            } else {
+                match delegator {
+                    None => (401, json!({"error":"unauthorized"})),
+                    Some(delegator) => {
+                        let limit: Option<usize> = match query.get("limit") {
+                            None => Some(50),
+                            Some(value) => value
+                                .parse::<usize>()
+                                .ok()
+                                .filter(|n| (1..=100).contains(n)),
+                        };
+                        match limit {
+                            Some(limit) if query.keys().all(|k| k == "limit" || k == "cursor") => {
+                                let after = match query.get("cursor") {
+                                    None => Ok(None),
+                                    Some(cursor) => {
+                                        engine.decode_outcome_cursor(&delegator, cursor).map(Some)
+                                    }
+                                };
+                                match after {
+                                    Err(_) => (400, json!({"error":"invalid_cursor"})),
+                                    Ok(after) => {
+                                        match engine.pending_outcomes(&delegator, limit, after) {
+                                            Ok((outcomes, next_cursor)) => (
+                                                200,
+                                                json!({"outcomes": outcomes, "nextCursor": next_cursor}),
+                                            ),
+                                            Err(e) => (
+                                                500,
+                                                json!({"error":"outcomes_unavailable","message":e}),
+                                            ),
+                                        }
+                                    }
+                                }
+                            }
+                            _ => (400, json!({"error":"invalid_request"})),
+                        }
+                    }
+                }
+            }
+        } else if method != "POST" {
+            (405, json!({"error":"method_not_allowed"}))
+        } else {
+            match delegator {
+                None => (401, json!({"error":"unauthorized"})),
+                Some(delegator) => {
+                    let event_id = body.as_object().and_then(|object| {
+                        (object.len() == 1)
+                            .then(|| object.get("eventId"))
+                            .flatten()
+                            .and_then(Value::as_str)
+                            .filter(|id| !id.is_empty() && id.len() <= 512)
+                    });
+                    match event_id {
+                        None => (400, json!({"error":"invalid_request"})),
+                        Some(event_id) => match engine.acknowledge_outcome(&delegator, event_id) {
+                            Ok(true) => (
+                                200,
+                                json!({"ok":true,"eventId":event_id,"acknowledged":true}),
+                            ),
+                            Ok(false) => (404, json!({"error":"not_found"})),
+                            Err(e) => (500, json!({"error":"outcomes_unavailable","message":e})),
+                        },
+                    }
+                }
+            }
+        }
     } else if path == "/v1/teams" || path.starts_with("/v1/teams/") {
         route_teams(method, path, query, &body, auth, is_owner, context)
     } else if path == "/v1/sessions" || path.starts_with("/v1/sessions/") {
         if !is_owner {
             (403, json!({"error":"forbidden"}))
+        } else if path.contains("/harness-bindings")
+            || path.ends_with("/capability")
+            || path.contains("/resume-consent")
+            || path.ends_with("/resume-once")
+            || path.contains("/steering-opt-in")
+            || path.ends_with("/steer")
+        {
+            if path.contains("/resume-consent")
+                || path.ends_with("/resume-once")
+                || path.contains("/steering-opt-in")
+                || path.ends_with("/steer")
+            {
+                crate::session_resume::route(
+                    engine,
+                    method,
+                    path,
+                    query,
+                    &body,
+                    context.team_registry.as_slice(),
+                    context.team_state.as_path(),
+                )
+            } else {
+                crate::session_capability::route(
+                    method,
+                    path,
+                    query,
+                    &body,
+                    &engine.task_snapshot(),
+                    context.team_registry.as_slice(),
+                    context.team_state.as_path(),
+                )
+            }
         } else {
             crate::sessions::route(method, path, query, &body, &engine.task_snapshot())
         }
@@ -352,7 +815,9 @@ fn route_team_participant(
             guard.view(&run, &participant, team_state)
         }
         Some((run, participant))
-            if (method == "GET" && path == format!("/v1/teams/{run}/inbox"))
+            if (method == "GET"
+                && (path == format!("/v1/teams/{run}/inbox")
+                    || path == format!("/v1/teams/{run}/requests")))
                 || (method == "POST"
                     && (path == format!("/v1/teams/{run}/messages")
                         || path == format!("/v1/teams/{run}/ack"))) =>
@@ -400,6 +865,7 @@ pub fn run() -> Result<(), String> {
     let team_state = Arc::new(state.clone());
     let team_auth = Arc::new(std::sync::Mutex::new(crate::team_auth::TeamAuth::default()));
     let journal = crate::journal::Journal::open(&state)?;
+    crate::session_resume::recover(&state).map_err(|e| format!("session resume ledger: {e}"))?;
     crate::team_recovery::recover(&state)?;
     let engine = crate::engine::Engine::new(agents, journal, &state)?;
     let origins = Arc::new(
@@ -428,8 +894,12 @@ pub fn run() -> Result<(), String> {
     if let Err(e) = crate::team_recovery::auto_resume(&engine, &team_state, &team_registry) {
         eprintln!("relay: automatic team recovery failed: {e}");
     }
+    let stream_counts: StreamCounts = Arc::new(Mutex::new(HashMap::new()));
+    let stream_cfg = stream_config();
     let mut workers = Vec::new();
-    for _ in 0..8 {
+    // Blocking task watches (waitMs) get one extra worker each past the
+    // ordinary pool so they cannot starve ordinary requests.
+    for _ in 0..(ORDINARY_HTTP_WORKERS + crate::task_resources::MAX_WATCHES) {
         let server = server.clone();
         let engine = engine.clone();
         let owner = owner.clone();
@@ -437,6 +907,7 @@ pub fn run() -> Result<(), String> {
         let team_registry = team_registry.clone();
         let team_state = team_state.clone();
         let team_auth = team_auth.clone();
+        let stream_counts = stream_counts.clone();
         workers.push(std::thread::spawn(move || {
             while let Ok(mut req) = server.recv() {
                 let header = |name: &'static str| {
@@ -470,6 +941,35 @@ pub fn run() -> Result<(), String> {
                 let query: BTreeMap<String, String> = pairs.iter().cloned().collect();
                 let unique_query = pairs.len() == query.len();
                 let method = req.method().as_str().to_owned();
+                if path == "/v1/outcomes/stream"
+                    && unique_headers
+                    && unique_query
+                    && valid_host
+                    && origin_ok
+                    && auth.is_some()
+                {
+                    let last_event_id = header("Last-Event-ID");
+                    let last_event_id_count = req
+                        .headers()
+                        .iter()
+                        .filter(|h| h.field.equiv("Last-Event-ID"))
+                        .count();
+                    let body_length = req.body_length();
+                    handle_outcome_stream(
+                        req,
+                        &method,
+                        pairs.is_empty(),
+                        last_event_id,
+                        last_event_id_count,
+                        body_length,
+                        auth.clone().unwrap_or_default(),
+                        engine.clone(),
+                        owner.clone(),
+                        stream_counts.clone(),
+                        stream_cfg,
+                    );
+                    continue;
+                }
                 let (status, body) =
                     if !unique_headers || !unique_query || !valid_host || !origin_ok {
                         (403, json!({"error":"forbidden"}))
@@ -529,6 +1029,7 @@ pub fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     #[test]
     fn registry_validation_and_type_defaults() {
         assert_eq!(
@@ -551,6 +1052,17 @@ mod tests {
             )
             .is_err());
         }
+        assert!(validate_registry(&json!({"agents":[{"id":"a","type":"stdio","command":"x","sessionResume":{"enabled":true}}]})).is_ok());
+        for profile in [
+            json!({"enabled":"yes"}),
+            json!({"canSteer":true}),
+            json!({"enabled":false,"canSteer":true}),
+        ] {
+            assert!(validate_registry(
+                &json!({"agents":[{"id":"a","type":"stdio","command":"x","sessionResume":profile}]})
+            )
+            .is_err());
+        }
         assert!(validate_registry(&json!({"agents":[],"unknown":true})).is_err());
         assert!(
             validate_registry(&json!({"agents":[{"id":"a","command":"x","unknown":1}]})).is_err()
@@ -559,5 +1071,92 @@ mod tests {
             validate_registry(&json!({"agents":[{"id":"a","command":"x","delegateTo":[1]}]}))
                 .is_err()
         );
+    }
+    #[test]
+    fn stream_permits_enforce_global_and_recipient_caps() {
+        let config = StreamConfig {
+            global: 3,
+            per_recipient: 2,
+            heartbeat: Duration::from_millis(100),
+            max_age: Duration::from_secs(1),
+            poll: Duration::from_millis(10),
+        };
+        let counts: StreamCounts = Arc::new(Mutex::new(HashMap::new()));
+        let first = acquire_stream(&counts, "owner", config).unwrap();
+        let second = acquire_stream(&counts, "owner", config).unwrap();
+        assert!(acquire_stream(&counts, "owner", config).is_none());
+        let third = acquire_stream(&counts, "worker", config).unwrap();
+        assert!(acquire_stream(&counts, "other", config).is_none());
+        drop(second);
+        let replacement = acquire_stream(&counts, "owner", config).unwrap();
+        drop((first, third, replacement));
+        assert!(counts.lock().unwrap().is_empty());
+    }
+
+    struct GateWriter {
+        released: Arc<AtomicBool>,
+        seen: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Write for GateWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            while !self.released.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            self.seen.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn blocked_writer_times_out_instead_of_holding_the_caller() {
+        let released = Arc::new(AtomicBool::new(false));
+        let writer = GateWriter {
+            released: released.clone(),
+            seen: Arc::new(Mutex::new(Vec::new())),
+        };
+        let frame_tx = spawn_frame_writer(Box::new(writer), true);
+        let begin = Instant::now();
+        let sent = send_frame(&frame_tx, begin, Duration::from_millis(200), b"hello");
+        released.store(true, Ordering::SeqCst);
+        assert!(!sent);
+        assert!(
+            begin.elapsed() < Duration::from_secs(2),
+            "send_frame blocked past its write deadline"
+        );
+    }
+
+    #[test]
+    fn frame_writer_delivers_chunk_and_terminator_on_close() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let writer = GateWriter {
+            released: Arc::new(AtomicBool::new(true)),
+            seen: seen.clone(),
+        };
+        let frame_tx = spawn_frame_writer(Box::new(writer), true);
+        assert!(send_frame(
+            &frame_tx,
+            Instant::now(),
+            Duration::from_secs(5),
+            b"hello",
+        ));
+        drop(frame_tx);
+        let expected = b"5\r\nhello\r\n0\r\n\r\n".to_vec();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let current = { seen.lock().unwrap().clone() };
+            if current == expected {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "writer did not finish: {:?}",
+                seen.lock().unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }

@@ -14,12 +14,12 @@ fn path() -> PathBuf {
     )
     .join("named-sessions.json")
 }
-fn valid_id(id: &str) -> bool {
+pub fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && id
             .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-' || c == b'.')
 }
 fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -90,6 +90,9 @@ fn render(id: &str, v: &Value, tasks: &[Value]) -> Value {
             |a, b| a.max(b),
         );
     json!({"sessionId":id,"name":v["name"],"activeTasks":active,"createdAt":v["createdAt"],"lastActivityAt":latest})
+}
+pub fn exists(session_id: &str) -> bool {
+    valid_id(session_id) && load().contains_key(session_id)
 }
 pub fn touch(session_id: &str) -> Result<(), String> {
     let _guard = LOCK.lock().map_err(|e| e.to_string())?;

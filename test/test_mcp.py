@@ -370,7 +370,7 @@ class McpHandlerTests(unittest.TestCase):
                               "resume_workflow", "get_pressure", "get_delegation_policy", "get_usage",
                               "propose_policy_change", "list_policy_changes", "get_task_history", "get_conversation_history", "get_usage_summary", "create_team", "list_teams",
                               "get_team", "assign_team_work", "post_team_message",
-                              "conclude_team_discussion", "set_team_phase", "close_team", "reopen_team",
+                              "get_team_requests", "conclude_team_discussion", "set_team_phase", "close_team", "reopen_team",
                               "dispatch_team_assignment", "get_team_inbox", "ack_team_delivery",
                               "get_team_attempts", "set_team_summary", "get_team_summary",
                               "get_team_questions", "ask_team_user_question", "answer_team_user_question",

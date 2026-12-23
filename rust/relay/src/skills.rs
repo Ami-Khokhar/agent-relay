@@ -66,14 +66,7 @@ pub fn handle(request: &Value, tools: &[Value]) -> Option<Result<Value, (i32, St
         return None;
     }
     if !modern(request) {
-        return if matches!(
-            method,
-            "skills/list"
-                | "skills/get"
-                | "resources/list"
-                | "resources/read"
-                | "resources/templates/list"
-        ) {
+        return if matches!(method, "skills/list" | "skills/get") {
             Some(Err((
                 -32601,
                 "Modern discovery is required for skill resources".into(),
@@ -109,7 +102,7 @@ pub fn handle(request: &Value, tools: &[Value]) -> Option<Result<Value, (i32, St
         "server/discover" => {
             let mut capabilities = json!({"tools":{"listChanged":false}});
             if catalog.is_some() {
-                capabilities["resources"] = json!({});
+                capabilities["resources"] = json!({"subscribe": true});
                 capabilities["extensions"] = json!({"io.modelcontextprotocol/skills":{}});
             }
             json!({"supportedVersions":[VERSION],"capabilities":capabilities,"instructions":"Use the available tools to work with Agent Relay."})
