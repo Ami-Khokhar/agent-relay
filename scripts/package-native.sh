@@ -85,7 +85,7 @@ and system libraries. Configure owner credentials and any external agents
 separately. See https://github.com/Ami-Khokhar/agent-relay for documentation.
 EOF
 (cd "$scratch/$name" && checksum agent-relay LICENSE README.txt install-native-service.sh > SHA256SUMS)
-(cd "$scratch" && tar -czf "$name.tar.gz" "$name")
+(cd "$scratch" && COPYFILE_DISABLE=1 tar -czf "$name.tar.gz" "$name")
 (cd "$scratch" && checksum "$name.tar.gz" > "$name.tar.gz.sha256")
 # Link into place without overwriting an existing package.
 ln "$scratch/$name.tar.gz" "$archive"

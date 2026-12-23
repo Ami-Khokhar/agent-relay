@@ -4,6 +4,7 @@ from abort import Abort
 from recover import Recover
 from update_state import UpdateState
 from revision_build import RevisionBuild
+from native_update import NativeUpdate, NativeUpdateRegressions
 import json
 import sqlite3
 import hashlib

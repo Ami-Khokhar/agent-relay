@@ -64,8 +64,8 @@ pub(crate) fn rollback<O: Operations>(
     let record = record_for(ops, id, "recovery_required")?;
     let revision = field(&record, "revision")?;
     ops.prove_references(&record)?;
-    ops.note(id, json!({"recovery":"started"}))?;
     ops.prove_recovery_drain(&record)?;
+    ops.note(id, json!({"recovery":"started"}))?;
     let restored = ops.restore_source(&record)?;
     ops.note(
         id,
@@ -110,7 +110,7 @@ pub(crate) fn activate<O: Operations>(ops: &mut O, id: &str) -> Result<Outcome, 
         Ok::<(), String>(())
     })();
     if let Err(failure) = attempt {
-        let current = ops.read().map_err(|e| format!("activation failed ({failure}); cannot read recovery record ({e}); recovery required"))?.ok_or_else(|| format!("activation failed ({failure}); transaction missing; recovery required"))?;
+        let current = ops.read().map_err(|e| format!("activation failed ({failure}); cannot read recovery record ({e}); recovery required; retry recovery after update state access is restored"))?.ok_or_else(|| format!("activation failed ({failure}); transaction missing; recovery required; retry recovery after inspecting update state"))?;
         if current["transactionId"] != id {
             return Err(format!(
                 "activation failed ({failure}); transaction changed; recovery required"
@@ -118,18 +118,21 @@ pub(crate) fn activate<O: Operations>(ops: &mut O, id: &str) -> Result<Outcome, 
         }
         let phase = field(&current, "phase")?;
         if phase == "activated" || phase == "rolled_back" {
-            return Err(format!("activation is durable as {phase}, but cleanup failed ({failure}); recovery required"));
+            return Err(format!("activation is durable as {phase}, but cleanup failed ({failure}); recovery required; retry recovery to finish cleanup without undoing the durable update"));
         }
         let evidence = json!({"reason":failure});
+        if phase != "recovery_required" {
+            ops.prove_recovery_drain(&current).map_err(|e| format!("activation failed ({failure}); automatic rollback failed ({e})"))?;
+        }
         let marking = if phase == "recovery_required" {
             ops.note(id, evidence)
         } else {
             ops.transition(id, phase, "recovery_required", evidence)
         };
-        marking.map_err(|e| format!("activation failed ({failure}); cannot write recovery record ({e}); recovery required"))?;
+        marking.map_err(|e| format!("activation failed ({failure}); cannot write recovery record ({e}); recovery required; retry recovery after update state access is restored"))?;
         rollback(ops, id, &service).map_err(|e| {
             format!(
-                "activation failed ({failure}); automatic rollback failed ({e}); recovery required"
+                "activation failed ({failure}); automatic rollback failed ({e}); recovery required; retry recovery after exclusive ownership is proven"
             )
         })?;
         ops.clear(id)?;
@@ -274,8 +277,8 @@ mod tests {
                     "recovery_required",
                     "read",
                     "references",
-                    "note",
                     "drain",
+                    "note",
                     "restore",
                     "note",
                     "probe",

@@ -38,6 +38,7 @@ mod release_manifest;
 mod release_native_restart;
 mod release_native_service;
 mod release_operations;
+mod release_package_operations;
 #[allow(dead_code)]
 mod release_package_files;
 #[allow(dead_code)]
@@ -131,6 +132,28 @@ enum Release {
         transaction_id: String,
     },
     Status,
+    PrepareNative {
+        #[arg(long)]
+        tag: String,
+        #[arg(long)]
+        package: std::path::PathBuf,
+        #[arg(long)]
+        identity: Option<std::path::PathBuf>,
+        #[arg(long)]
+        manifest: Option<std::path::PathBuf>,
+    },
+    ApplyNative {
+        #[arg(long)]
+        transaction_id: String,
+        #[arg(long, default_value_t = 120)]
+        wait_seconds: u64,
+    },
+    StatusNative,
+    RecoverNative {
+        transaction_id: String,
+        #[arg(long, default_value_t = 120)]
+        wait_seconds: u64,
+    },
     Prepare {
         #[arg(long)]
         stage: std::path::PathBuf,
@@ -323,6 +346,12 @@ fn owner() -> Result<(), String> {
         Ok(())
     }
 }
+fn native_wait(seconds: u64) -> Result<std::time::Duration, String> {
+    if !(1..=600).contains(&seconds) {
+        return Err("--wait-seconds must be between 1 and 600".into());
+    }
+    Ok(std::time::Duration::from_secs(seconds))
+}
 fn run() -> Result<(), String> {
     run_with(Cli::parse(), release_discovery::fetch_releases, print_value)
 }
@@ -398,6 +427,41 @@ fn run_with(
         } => {
             owner()?;
             (release_status::status()?, false)
+        }
+        Command::Release {
+            action: Release::PrepareNative { tag, package, identity, manifest },
+        } => {
+            owner()?;
+            let metadata = match (identity, manifest) {
+                (Some(identity), Some(manifest)) => {
+                    let raw_identity = release_status::read(&identity, 64 * 1024)?.ok_or("identity file is missing")?;
+                    let raw_manifest = release_status::read(&manifest, 512 * 1024)?.ok_or("manifest file is missing")?;
+                    Some((release_identity::binding::parse(&raw_identity)?, raw_manifest))
+                }
+                (None, None) => None,
+                _ => return Err("--identity and --manifest must be given together".into()),
+            };
+            (release_package_operations::prepare_native(&tag, &package, metadata, std::time::Duration::from_secs(120))?, false)
+        }
+        Command::Release {
+            action: Release::ApplyNative { transaction_id, wait_seconds },
+        } => {
+            owner()?;
+            let deadline = native_wait(wait_seconds)?;
+            (release_package_operations::activate_native(&transaction_id, deadline)?, false)
+        }
+        Command::Release {
+            action: Release::StatusNative,
+        } => {
+            owner()?;
+            (release_package_operations::status_native()?, false)
+        }
+        Command::Release {
+            action: Release::RecoverNative { transaction_id, wait_seconds },
+        } => {
+            owner()?;
+            let deadline = native_wait(wait_seconds)?;
+            (release_package_operations::recover_native(&transaction_id, deadline)?, false)
         }
         Command::Release {
             action:
