@@ -119,3 +119,22 @@ absolute executable named by `AGENT_RELAY_GIT`; its environment is isolated.
 `agent-relay release verify-stage --stage PATH --commit SHA --tag TAG` reads a release manifest from standard input and verifies its inventory and Git state in a private stage. It requires a detached HEAD at the supplied commit, safe local Git configuration, and a working tree matching its index. It returns the manifest digest and file count. The caller must authenticate the tag, commit and manifest; this command does not read a receipt or install anything.
 
 `agent-relay release verify-receipt --stage PATH` reads an independently obtained release identity JSON (up to 64 KiB), such as output from `release inspect`, from standard input. It checks the private stage receipt binds that identity, its exact manifest bytes and stage path, then verifies the stage inventory and Git state. This owner-only, read-only command does not obtain or authenticate the supplied identity, approve, or install an update.
+
+### Rehearse an update drain
+
+After staging a release, the owner can rehearse its drain against the running
+loopback Python relay. Supply the independently obtained release identity JSON
+on standard input:
+
+```sh
+agent-relay release rehearse-drain --stage /path/to/state/agent-relay/staging/stage-directory --installation /path/to/checkout < identity.json
+```
+
+The stage must be directly inside the configured state directory's `staging`
+directory. The command verifies the stage, consumed consent, installation and
+running revision before acquiring. It waits up to 15 seconds to acquire and
+300 seconds for quiescence, then explicitly releases its own hold. Set
+`AGENT_RELAY_URL` and `AGENT_RELAY_TOKEN` for the loopback relay. It does not
+install or restart anything. If an acquire or release response is lost, a hold
+may remain; an unrecoverable hold without a prepared transaction ends when the
+relay restarts. Existing holds are left for their owners to recover.

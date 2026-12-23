@@ -14,6 +14,7 @@ mod preferences_cli;
 mod release_checkout;
 mod release_consent;
 mod release_discovery;
+mod release_drain;
 mod release_identity;
 mod release_inventory;
 mod release_manifest;
@@ -77,6 +78,14 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum Release {
+    RehearseDrain {
+        #[arg(long)]
+        stage: std::path::PathBuf,
+        #[arg(long)]
+        installation: std::path::PathBuf,
+        #[arg(long)]
+        transaction_id: Option<String>,
+    },
     Stage {
         #[arg(long)]
         tag: String,
@@ -262,6 +271,20 @@ fn run_with(
     output: impl FnOnce(&Value, bool),
 ) -> Result<(), String> {
     let (value, pretty) = match c.command {
+        Command::Release {
+            action:
+                Release::RehearseDrain {
+                    stage,
+                    installation,
+                    transaction_id,
+                },
+        } => {
+            owner()?;
+            (
+                release_drain::rehearse(io::stdin().lock(), &stage, &installation, transaction_id)?,
+                false,
+            )
+        }
         Command::Release {
             action: Release::Stage { tag, installation },
         } => {
