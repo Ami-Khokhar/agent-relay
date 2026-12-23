@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 
 const ORIGIN: &str = "https://github.com/Ami-Khokhar/agent-relay";
 
-fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+pub(crate) fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let executable = match std::env::var_os("AGENT_RELAY_GIT") {
         Some(value) if !value.is_empty() => PathBuf::from(value),
         _ => ["/usr/bin/git", "/bin/git"]
@@ -53,46 +53,12 @@ fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     Ok(output.stdout)
 }
 
-fn text(bytes: Vec<u8>) -> Result<String, String> {
+pub(crate) fn text(bytes: Vec<u8>) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "git output is not UTF-8".into())
 }
 
 pub fn inspect(path: &Path) -> Result<Value, String> {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|e| e.to_string())?
-            .join(path)
-    };
-    // Check the supplied path before canonicalization so symlinked ancestors are refused.
-    let mut current = PathBuf::new();
-    for part in absolute.components() {
-        match part {
-            Component::ParentDir => {
-                current.pop();
-            }
-            Component::CurDir => {}
-            _ => {
-                current.push(part);
-                if fs::symlink_metadata(&current)
-                    .map_err(|e| format!("checkout path inaccessible: {e}"))?
-                    .file_type()
-                    .is_symlink()
-                {
-                    return Err("checkout path has a symlink component".into());
-                }
-            }
-        }
-    }
-    let root =
-        fs::canonicalize(&absolute).map_err(|e| format!("checkout path inaccessible: {e}"))?;
-    let meta = fs::symlink_metadata(&root).map_err(|e| e.to_string())?;
-    if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
-        return Err(
-            "checkout must be a user-owned directory without group or world write access".into(),
-        );
-    }
+    let root = private_dir(path)?;
     let system = [
         "/usr",
         "/bin",
@@ -122,36 +88,13 @@ pub fn inspect(path: &Path) -> Result<Value, String> {
     if !dotgit.is_dir() || dotgit.file_type().is_symlink() {
         return Err(".git must be a directory, not a linked worktree".into());
     }
-    let config_meta = fs::symlink_metadata(root.join(".git/config"))
-        .map_err(|_| "checkout has no local git config")?;
-    if !config_meta.is_file() {
-        return Err("git config must be a regular file".into());
-    }
-    let config = git(&root, &["config", "--local", "--list", "-z"])?;
-    let mut origins = Vec::new();
-    for record in config.split(|b| *b == 0).filter(|r| !r.is_empty()) {
-        let line = std::str::from_utf8(record).map_err(|_| "invalid repository config encoding")?;
-        let (key, value) = line.split_once('\n').unwrap_or((line, ""));
-        let key = key.to_lowercase();
-        if ["filter", "include", "includeif", "submodule", "url"]
-            .contains(&key.split('.').next().unwrap_or(""))
-            || key == "core.hookspath"
-            || key == "extensions.worktreeconfig"
-        {
-            return Err(format!(
-                "repository configuration defines {key}; refusing unsafe git configuration"
-            ));
-        }
-        if key == "remote.origin.url" {
-            origins.push(value);
-        }
-    }
+    let origins = config_guard(&root)?;
     if origins.is_empty() {
         return Err(format!("checkout has no origin remote; expected {ORIGIN}"));
     }
     if origins
         .iter()
-        .any(|v| *v != ORIGIN && *v != format!("{ORIGIN}.git"))
+        .any(|v| v != ORIGIN && *v != format!("{ORIGIN}.git"))
     {
         return Err("origin is not the canonical source remote".into());
     }
@@ -207,4 +150,70 @@ pub fn inspect(path: &Path) -> Result<Value, String> {
     Ok(
         json!({"root": root.to_str().ok_or("checkout path is not UTF-8")?, "commit": head, "origin": ORIGIN}),
     )
+}
+
+pub(crate) fn config_guard(root: &Path) -> Result<Vec<String>, String> {
+    let config_meta = fs::symlink_metadata(root.join(".git/config"))
+        .map_err(|_| "checkout has no local git config")?;
+    if !config_meta.is_file() {
+        return Err("git config must be a regular file".into());
+    }
+    let config = git(root, &["config", "--local", "--list", "-z"])?;
+    let mut origins = Vec::new();
+    for record in config.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let line = std::str::from_utf8(record).map_err(|_| "invalid repository config encoding")?;
+        let (key, value) = line.split_once('\n').unwrap_or((line, ""));
+        let key = key.to_lowercase();
+        if ["filter", "include", "includeif", "submodule", "url"]
+            .contains(&key.split('.').next().unwrap_or(""))
+            || key == "core.hookspath"
+            || key == "core.worktree"
+            || key == "extensions.worktreeconfig"
+        {
+            return Err(format!(
+                "repository configuration defines {key}; refusing unsafe git configuration"
+            ));
+        }
+        if key == "remote.origin.url" {
+            origins.push(value.to_owned());
+        }
+    }
+    Ok(origins)
+}
+
+pub(crate) fn private_dir(path: &Path) -> Result<PathBuf, String> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| e.to_string())?
+            .join(path)
+    };
+    // Check the supplied path before canonicalization so symlinked ancestors are refused.
+    let mut current = PathBuf::new();
+    for part in absolute.components() {
+        match part {
+            Component::ParentDir => {
+                current.pop();
+            }
+            Component::CurDir => {}
+            _ => {
+                current.push(part);
+                if fs::symlink_metadata(&current)
+                    .map_err(|e| format!("directory path inaccessible: {e}"))?
+                    .file_type()
+                    .is_symlink()
+                {
+                    return Err("directory path has a symlink component".into());
+                }
+            }
+        }
+    }
+    let root =
+        fs::canonicalize(&absolute).map_err(|e| format!("directory path inaccessible: {e}"))?;
+    let meta = fs::symlink_metadata(&root).map_err(|e| e.to_string())?;
+    if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
+        return Err("directory must be user-owned without group or world write access".into());
+    }
+    Ok(root)
 }
