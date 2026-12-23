@@ -4,8 +4,8 @@
 //! If an interrupted candidate copy is incomplete, resume prepare with the same
 //! candidate before rollback; a durable commit decision can only be finalized.
 use crate::release_package_files::{
-    checked, digest_ok, exists, hash, open_file, remove_private, rename_no_replace, sync_dir, BIN,
-    DONE, LIMIT, LOCK, SWAP,
+    checked, digest_ok, exists, hash, open_file, remove_private, rename_no_replace, sync_checksums,
+    sync_dir, validate_checksums, verify_installed_checksums, BIN, DONE, LIMIT, LOCK, SWAP,
 };
 use std::{
     fs::{self, File, OpenOptions},
@@ -123,6 +123,10 @@ impl Swap {
     }
     fn guard(&self) -> Result<(), String> {
         self.guard_path(&self.tx())
+    }
+    fn record_executable(&self, executable_sha256: &str) -> Result<(), String> {
+        sync_checksums(&self.dir, executable_sha256)?;
+        verify_installed_checksums(&self.dir)
     }
     // Complete or discard a reserved partial file after checking its ownership and
     // link relationship. Incomplete copies stay inside the private transaction.
@@ -267,6 +271,7 @@ impl Swap {
     /// Create or resume a prepared swap. A completed or interrupted transaction must match both hashes.
     pub(crate) fn prepare(&self, candidate: &Path) -> Result<(), String> {
         self.verify_root()?;
+        validate_checksums(&self.dir)?;
         if exists(&self.dir.join(DONE))? {
             return Err("committed cleanup is pending".into());
         }
@@ -327,6 +332,7 @@ impl Swap {
     /// Atomically replace the executable; repeated calls recognize the already installed new file.
     pub(crate) fn activate(&self) -> Result<(), String> {
         self.guard()?;
+        validate_checksums(&self.dir)?;
         self.check_marker("journal", &self.marker())?;
         if exists(&self.tx().join("commit"))? {
             return Err("swap commit already started".into());
@@ -351,6 +357,7 @@ impl Swap {
             if exists(&self.tx().join("new"))? {
                 return Err("unexpected staged file".into());
             }
+            self.record_executable(&self.new)?;
             return Ok(());
         }
         if current != self.old {
@@ -382,11 +389,13 @@ impl Swap {
         sync_dir(&self.dir)?;
         sync_dir(&self.tx())?;
         checked(&self.dir.join(BIN), &self.new)?;
+        self.record_executable(&self.new)?;
         Ok(())
     }
     /// Restore the verified prior executable and remove only this transaction's artifacts.
     pub(crate) fn rollback(&self) -> Result<(), String> {
         self.guard()?;
+        validate_checksums(&self.dir)?;
         if exists(&self.tx().join("commit"))? {
             return Err("swap commit already started".into());
         }
@@ -399,6 +408,7 @@ impl Swap {
             {
                 return Err("unrecognized swap transaction".into());
             }
+            self.record_executable(&self.old)?;
             fs::remove_dir(self.tx()).map_err(|_| "cannot remove transaction")?;
             return sync_dir(&self.dir);
         }
@@ -412,6 +422,7 @@ impl Swap {
             {
                 return Err("swap marker mismatch".into());
             }
+            self.record_executable(&self.old)?;
             fs::remove_file(self.tx().join("journal")).map_err(|_| "cannot remove swap journal")?;
             sync_dir(&self.tx())?;
             fs::remove_dir(self.tx()).map_err(|_| "cannot remove transaction")?;
@@ -453,6 +464,7 @@ impl Swap {
             sync_dir(&self.tx())?;
             checked(&self.dir.join(BIN), &self.old)?;
         }
+        self.record_executable(&self.old)?;
         for (path, expected) in [(&backup, self.old.as_str()), (&stage, self.new.as_str())] {
             if exists(path)? {
                 checked(path, expected)?;
@@ -473,6 +485,8 @@ impl Swap {
             .map_err(|_| "cannot inspect executable")?
             .mode()
             & 0o777;
+        sync_checksums(&self.dir, &self.new)?;
+        verify_installed_checksums(&self.dir)?;
         let done = self.dir.join(DONE);
         if exists(&done)? {
             if exists(&self.tx())? {

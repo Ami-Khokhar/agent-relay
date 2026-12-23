@@ -31,7 +31,7 @@ fn hex(v: &Value, len: usize) -> bool {
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     })
 }
-fn identity(v: &Value) -> Result<(), String> {
+pub(crate) fn identity(v: &Value) -> Result<(), String> {
     let obj = v.as_object().ok_or("identity must be an object")?;
     let keys = [
         "repository",
