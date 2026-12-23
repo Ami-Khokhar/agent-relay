@@ -1,8 +1,20 @@
 mod adapter;
 mod artifact_delivery;
 mod client;
+mod console_data;
+mod console_mutation;
+mod console_server;
+mod console_session;
 mod conversations;
 mod delivery;
+mod doorway_authority;
+mod doorway_dispatch;
+mod doorway_inbox;
+mod doorway_lifecycle;
+mod doorway_read;
+mod doorway_server;
+mod doorway_sync;
+mod doorway_tools;
 mod engine;
 mod history_git;
 mod http_adapter;
@@ -51,6 +63,8 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    Console(console_server::Console),
+    Doorway(doorway_read::Doorway),
     Serve,
     Inbox(Inbox),
     History(History),
@@ -379,6 +393,18 @@ fn run_with(
                         false,
                     )
                 }
+            }
+        }
+        Command::Console(args) => {
+            owner()?;
+            console_server::serve(args)?;
+            return Ok(());
+        }
+        Command::Doorway(args) => {
+            owner()?;
+            match doorway_read::run(args)? {
+                Some(value) => (value, true),
+                None => return Ok(()),
             }
         }
         Command::Status { json } => {

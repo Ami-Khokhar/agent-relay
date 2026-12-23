@@ -157,6 +157,44 @@ Fallback rules that hold for every row:
   unsupported session), the outcome simply stays unacknowledged in the
   pending inbox until the recipient reads and acks it. No fallback path
   starts or steers a model turn by itself.
+`agent-relay doorway --state PATH pending` lists unexpired pending jobs in the
+private Python lab doorway; `doorway --state PATH inspect JOB` checks the current
+connector scope, expiry and profile fingerprint and shows the effective request
+and approval digest. These owner-only commands read the existing private state
+without creating files, approving jobs or contacting Relay. They require rollback-journal mode and refuse SQLite journal or WAL sidecars;
+retry after the writer has finished and the database is in rollback-journal mode. The default state is `~/.agent-relay/doorway`.
+
+The owner can run `doorway --state PATH --relay-port PORT approve JOB DIGEST`
+to approve a local job, or `doorway --state PATH deny JOB` to deny it. Approval
+rechecks the job and digest under the owner lock, durably claims it, and sends
+one request to the loopback Relay using `AGENT_RELAY_TOKEN`. An uncertain
+response leaves the job claimed; do not replay it. To approve an imported job,
+provide `--inbox-port PORT` and a private `runner.key` in the state directory.
+The inbox must authorize the claim before the local Relay is called. Imported
+denials and unresolved origins remain unavailable.
+
+Use `doorway --state PATH key-add NAME PROFILE...` to issue a connector token;
+the token is printed once. `key-revoke NAME` revokes it and frees its name.
+`refresh JOB` reads a Relay task status without regressing it, and
+`resolve-unknown JOB` records an unresolved claim without dispatching it.
+
+`doorway --state PATH init-runner-key` creates a private runner credential.
+`doorway --state PATH --inbox-port PORT sync-once` imports pending inbox jobs
+and reports local statuses; synchronization does not dispatch jobs.
+
+`doorway --state PATH serve --port PORT` serves scoped MCP tools on numeric
+IPv4 loopback. Submitted jobs remain pending for separate owner approval.
+
+For an inbox, create a private `inbox-profiles.json` containing only an array of
+aliases, initialize `runner.key`, and use `inbox-key-add NAME PROFILE...`.
+`serve-inbox --port PORT` exposes the scoped inbox and runner protocol on loopback.
+
+Launch `agent-relay console --inbox-state PATH --local-state PATH` from a private
+terminal for the read-only owner console. Its one-use code starts a short-lived
+browser session. Conversation text requires `--team-db PATH` and
+`--show-conversation-text`. Connector management and pending job denial remain
+disabled unless started with `--allow-key-management` and `--allow-job-denial`,
+respectively. Connector secrets appear only in the creation or replacement response.
 
 ## Scope and limitations
 

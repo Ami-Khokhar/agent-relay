@@ -1,5 +1,14 @@
 #!/usr/bin/env python3
 """Exercise the native client against an isolated live relay."""
+from doorway_read import DoorwayRead
+from doorway_dispatch import DoorwayDispatch
+from doorway_inbox import DoorwayInbox
+from doorway_lifecycle import DoorwayLifecycle
+from doorway_sync import DoorwaySync
+from doorway_mcp import DoorwayMcp
+from doorway_authority import DoorwayAuthority
+from console import ConsoleTests
+from console_controls import ConsoleControls
 import json
 import http.server
 import threading
