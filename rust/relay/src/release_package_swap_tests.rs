@@ -8,6 +8,18 @@ struct Fixture {
     old: String,
     new: String,
 }
+fn inventory(executable: &str) -> Vec<u8> {
+    let (license, readme, installer) = ("1".repeat(64), "2".repeat(64), "3".repeat(64));
+    format!(
+        "{executable}  agent-relay\n{license}  LICENSE\n{readme}  README.txt\n{installer}  install-native-service.sh\n"
+    )
+    .into_bytes()
+}
+fn other_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|line| !line.ends_with("  agent-relay"))
+        .collect()
+}
 impl Fixture {
     fn new() -> Self {
         let dir = std::env::temp_dir()
@@ -20,11 +32,12 @@ impl Fixture {
         fs::write(&candidate, b"replacement executable").unwrap();
         fs::set_permissions(dir.join(BIN), fs::Permissions::from_mode(0o755)).unwrap();
         fs::set_permissions(&candidate, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::write(dir.join("SHA256SUMS"), b"original package checksum file\n").unwrap();
+        let old = format!("{:x}", Sha256::digest(b"original executable"));
+        fs::write(dir.join("SHA256SUMS"), inventory(&old)).unwrap();
         Self {
             dir,
             candidate,
-            old: format!("{:x}", Sha256::digest(b"original executable")),
+            old,
             new: format!("{:x}", Sha256::digest(b"replacement executable")),
         }
     }
@@ -44,6 +57,7 @@ impl Drop for Fixture {
 #[test]
 fn interrupted_swap_can_resume_and_rollback_without_touching_package_metadata() {
     let f = Fixture::new();
+    let initial = fs::read(f.dir.join("SHA256SUMS")).unwrap();
     let swap = f.open();
     assert!(Swap::open(&f.dir, &f.old, &f.new).is_err());
     swap.prepare(&f.candidate).unwrap();
@@ -55,10 +69,7 @@ fn interrupted_swap_can_resume_and_rollback_without_touching_package_metadata() 
     swap.rollback().unwrap();
     assert_eq!(f.current(), b"original executable");
     assert!(!swap.tx().exists());
-    assert_eq!(
-        fs::read(f.dir.join("SHA256SUMS")).unwrap(),
-        b"original package checksum file\n"
-    );
+    assert_eq!(fs::read(f.dir.join("SHA256SUMS")).unwrap(), initial);
 }
 #[test]
 fn prepare_recovers_partial_journal_and_published_hard_link() {
@@ -195,4 +206,92 @@ fn partial_decision_and_empty_finalized_directory_are_recoverable() {
     fs::remove_file(f.dir.join(DONE).join("commit")).unwrap();
     swap.commit().unwrap();
     assert!(!f.dir.join(DONE).exists());
+}
+
+#[test]
+fn invalid_checksum_inventories_are_refused_before_replacement() {
+    let valid = String::from_utf8(inventory(&format!(
+        "{:x}",
+        Sha256::digest(b"original executable")
+    )))
+    .unwrap();
+    let remove = |suffix: &str| {
+        valid
+            .lines()
+            .filter(|l| !l.ends_with(suffix))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n"
+    };
+    let invalid = [
+        String::new(),
+        remove("  agent-relay"),
+        remove("  LICENSE"),
+        valid.replace("  agent-relay", " agent-relay"),
+        valid.replacen("  LICENSE", "  ../LICENSE", 1),
+        format!("{valid}{}\n", valid.lines().next().unwrap()),
+    ];
+    for bad in invalid {
+        let f = Fixture::new();
+        fs::write(f.dir.join("SHA256SUMS"), bad).unwrap();
+        let before = fs::read(f.dir.join("SHA256SUMS")).unwrap();
+        let swap = f.open();
+        assert!(swap.prepare(&f.candidate).is_err());
+        assert_eq!(f.current(), b"original executable");
+        assert!(!swap.tx().exists());
+        assert!(sync_checksums(&f.dir, &f.new).is_err());
+        assert_eq!(fs::read(f.dir.join("SHA256SUMS")).unwrap(), before);
+        assert_eq!(f.current(), b"original executable");
+    }
+    let f = Fixture::new();
+    fs::remove_file(f.dir.join("SHA256SUMS")).unwrap();
+    let swap = f.open();
+    assert!(swap.prepare(&f.candidate).is_err());
+    assert_eq!(f.current(), b"original executable");
+}
+
+#[test]
+fn invalid_checksum_inventory_after_prepare_is_refused_before_replacement() {
+    let f = Fixture::new();
+    let swap = f.open();
+    swap.prepare(&f.candidate).unwrap();
+    fs::write(f.dir.join("SHA256SUMS"), b"broken\n").unwrap();
+    assert!(swap.activate().is_err());
+    assert_eq!(f.current(), b"original executable");
+    assert_eq!(fs::read(f.dir.join("SHA256SUMS")).unwrap(), b"broken\n");
+    fs::write(f.dir.join("SHA256SUMS"), inventory(&f.old)).unwrap();
+    swap.activate().unwrap();
+    fs::write(f.dir.join("SHA256SUMS"), b"broken\n").unwrap();
+    assert!(swap.rollback().is_err());
+    assert_eq!(f.current(), b"replacement executable");
+}
+
+#[test]
+fn checksums_match_installed_executable_after_success_and_rollback() {
+    let check = |dir: &Path, expected: &str, siblings: &[&str]| {
+        let installed = format!("{:x}", Sha256::digest(fs::read(dir.join(BIN)).unwrap()));
+        assert_eq!(installed, expected);
+        let text = fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
+        assert!(text.lines().any(|l| l == format!("{expected}  agent-relay")));
+        assert_eq!(other_lines(&text), siblings);
+    };
+    let f = Fixture::new();
+    let initial = fs::read_to_string(f.dir.join("SHA256SUMS")).unwrap();
+    let siblings = other_lines(&initial);
+    let swap = f.open();
+    swap.prepare(&f.candidate).unwrap();
+    swap.activate().unwrap();
+    check(&f.dir, &f.new, &siblings);
+    swap.rollback().unwrap();
+    assert_eq!(f.current(), b"original executable");
+    check(&f.dir, &f.old, &siblings);
+
+    let f = Fixture::new();
+    let initial = fs::read_to_string(f.dir.join("SHA256SUMS")).unwrap();
+    let siblings = other_lines(&initial);
+    let swap = f.open();
+    swap.prepare(&f.candidate).unwrap();
+    swap.activate().unwrap();
+    swap.commit().unwrap();
+    check(&f.dir, &f.new, &siblings);
 }
