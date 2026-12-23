@@ -83,6 +83,7 @@ pub(crate) fn recoverable_barrier_phase(journal: &str, barrier: &str) -> bool {
     journal == barrier
         || match journal {
             "activated" | "rolled_back" => true,
+            "draining" => barrier == "prepared",
             "quiescent" => barrier == "draining",
             "activating" => barrier == "quiescent",
             "restarted" => barrier == "activating",
@@ -99,14 +100,19 @@ pub(crate) fn recoverable_barrier_phase(journal: &str, barrier: &str) -> bool {
 }
 
 pub(crate) fn status() -> Result<Value, String> {
-    let state = crate::release_consent::state_dir()?;
+    status_at(&crate::release_consent::state_dir()?, false)
+}
+pub(crate) fn status_native(state: &Path) -> Result<Value, String> {
+    status_at(state, true)
+}
+fn status_at(state: &Path, native: bool) -> Result<Value, String> {
     // Missing state is normal and must not create any directories or files.
     match fs::symlink_metadata(&state) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(json!({"transaction": null})),
         Err(_) => return Err("cannot inspect update state directory".into()),
         Ok(_) => {}
     }
-    let state = crate::release_checkout::private_dir(&state)?;
+    let state = crate::release_checkout::private_dir(state)?;
     if fs::metadata(&state)
         .map_err(|_| "cannot inspect state directory")?
         .mode()
@@ -139,6 +145,17 @@ pub(crate) fn status() -> Result<Value, String> {
         "agent-relay.update-barrier/v1",
     )?;
     if journal.is_none() && barrier.is_none() {
+        if native {
+            if let Some(intent) = crate::release_package_operations::intent_for_status(&state)? {
+                let id = intent["transactionId"].as_str().unwrap();
+                return Ok(json!({"transaction": {
+                    "transactionId": id,
+                    "phase": "interrupted",
+                    "revision": intent["revision"],
+                    "next": format!("agent-relay release recover-native {id}")
+                }}));
+            }
+        }
         return Ok(json!({"transaction": null}));
     }
     let device = read(&state.join("device-id"), 128)?
@@ -177,7 +194,9 @@ pub(crate) fn status() -> Result<Value, String> {
     }
     let phase = journal["phase"].as_str().unwrap();
     let id = journal["transactionId"].as_str().unwrap();
-    let command = if ["prepared", "draining"].contains(&phase) {
+    let command = if native {
+        "recover-native"
+    } else if ["prepared", "draining"].contains(&phase) {
         "recover-abort"
     } else {
         "recover"
