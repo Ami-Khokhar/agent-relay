@@ -32,6 +32,7 @@ struct Task {
     token: Option<String>,
     active: bool,
     team_revoked: bool,
+    delegator: String,
     policy: Option<Value>,
     workspace: Option<String>,
     session_scope: Option<String>,
@@ -48,6 +49,7 @@ pub struct Engine {
     changed: Condvar,
     max_active: usize,
     team_writer: std::sync::mpsc::Sender<TeamWrite>,
+    state_dir: std::path::PathBuf,
 }
 enum TeamWrite {
     Transition(Value),
@@ -231,6 +233,60 @@ fn now() -> String {
 fn terminal(v: &Value) -> bool {
     !matches!(v["status"].as_str(), Some("queued" | "running"))
 }
+fn cancelled_ancestor<'a>(
+    tasks: &'a HashMap<String, Task>,
+    mut cursor: Option<&'a str>,
+) -> Option<String> {
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = cursor {
+        if !seen.insert(id.to_owned()) {
+            return None;
+        }
+        let task = tasks.get(id)?;
+        if task.data["status"] == "cancelled" {
+            return Some(id.to_owned());
+        }
+        cursor = task.data["parentTaskId"].as_str();
+    }
+    None
+}
+fn subtree_ids(s: &State, root: &str) -> Vec<String> {
+    let mut children: HashMap<String, Vec<String>> = HashMap::new();
+    for task in s.tasks.values() {
+        if let Some(parent) = task.data["parentTaskId"].as_str() {
+            children
+                .entry(parent.to_owned())
+                .or_default()
+                .push(task.data["id"].as_str().unwrap_or_default().to_owned());
+        }
+    }
+    for ids in children.values_mut() {
+        ids.sort_by(|a, b| {
+            let created = |id: &String| {
+                s.tasks
+                    .get(id)
+                    .and_then(|t| t.data["createdAt"].as_str())
+                    .unwrap_or("")
+                    .to_owned()
+            };
+            created(a).cmp(&created(b)).then_with(|| a.cmp(b))
+        });
+    }
+    let mut order = Vec::new();
+    let mut queue = VecDeque::from([root.to_owned()]);
+    let mut seen = std::collections::HashSet::from([root.to_owned()]);
+    while let Some(id) = queue.pop_front() {
+        order.push(id.clone());
+        if let Some(kids) = children.get(&id) {
+            for kid in kids {
+                if seen.insert(kid.clone()) {
+                    queue.push_back(kid.clone());
+                }
+            }
+        }
+    }
+    order
+}
 fn visible(v: &Value, include: bool) -> Value {
     let mut v = v.clone();
     let input = v["input"].as_str().unwrap_or("").to_string();
@@ -285,6 +341,7 @@ impl Engine {
             changed: Condvar::new(),
             max_active,
             team_writer: team_writer(state_dir.to_owned()),
+            state_dir: state_dir.to_owned(),
         }))
     }
     fn record_team(&self, task: &Value) {
@@ -335,6 +392,30 @@ impl Engine {
                 break;
             };
             let Some(id) = s.queue.remove(pos) else { break };
+            let blocked_by = s
+                .tasks
+                .get(&id)
+                .and_then(|t| cancelled_ancestor(&s.tasks, t.data["parentTaskId"].as_str()));
+            if let Some(cancelled_by) = blocked_by {
+                if let Some(task) = s.tasks.get_mut(&id) {
+                    if task.data["status"] == "queued" {
+                        task.token = None;
+                        if task.data.get("teamId").is_some() {
+                            task.team_revoked = true;
+                        }
+                        task.cancel.store(true, Ordering::SeqCst);
+                        task.data["status"] = json!("cancelled");
+                        task.data["finishedAt"] = json!(now());
+                        task.data["cancelledBy"] = json!(cancelled_by);
+                        task.data["cancellationConfirmed"] = json!(true);
+                        self.record_team(&task.data);
+                        if self.journal.record(&task.data, &task.delegator).is_err() {
+                            eprintln!("relay: failed to record task transition");
+                        }
+                    }
+                }
+                continue;
+            }
             let Some(task) = s.tasks.get_mut(&id) else {
                 continue;
             };
@@ -348,13 +429,14 @@ impl Engine {
             task.active = true;
             let data = task.data.clone();
             let cancel = task.cancel.clone();
+            let delegator = task.delegator.clone();
             self.record_team(&data);
             if let Some(session) = data["sessionId"].as_str() {
                 if crate::sessions::touch(session).is_err() {
                     eprintln!("relay: failed to update session");
                 }
             }
-            if self.journal.record(&data).is_err() {
+            if self.journal.record(&data, &delegator).is_err() {
                 eprintln!("relay: failed to record task transition");
             }
             let agent = self
@@ -368,11 +450,13 @@ impl Engine {
             std::thread::spawn(move || {
                 let result = crate::adapter::run(&agent, &data, &token, &cancel);
                 let mut s = engine.state.lock().unwrap();
+                let mut finished: Option<String> = None;
                 if let Some(t) = s.tasks.get_mut(&id) {
                     t.token = None;
                     t.active = false;
                     if !terminal(&t.data) {
                         let status = result["status"].as_str().unwrap_or("failed");
+                        finished = Some(status.to_owned());
                         t.data["status"] = json!(status);
                         t.data["finishedAt"] = json!(now());
                         for key in ["output", "outputTruncated", "error", "usage"] {
@@ -381,14 +465,33 @@ impl Engine {
                             }
                         }
                         engine.record_team(&t.data);
-                        if engine.journal.record(&t.data).is_err() {
+                        if engine.journal.record(&t.data, &t.delegator).is_err() {
                             eprintln!("relay: failed to record task transition");
+                        }
+                    } else if t.data["status"] == "cancelled" {
+                        let http = engine
+                            .agents
+                            .iter()
+                            .find(|a| a["id"] == t.data["agentId"])
+                            .is_some_and(|a| a["type"] == "http");
+                        if !http {
+                            t.data["cancellationConfirmed"] = json!(true);
+                        }
+                        if result["status"] != "cancelled" {
+                            t.data["lateResultSuppressed"] = json!(true);
                         }
                     }
                 }
                 s.active -= 1;
                 engine.drain(&mut s);
                 engine.changed.notify_all();
+                drop(s);
+                if matches!(
+                    finished.as_deref(),
+                    Some("completed" | "failed" | "timed_out" | "interrupted")
+                ) {
+                    let _ = engine.attempt_session_resume(&id, None, false);
+                }
             });
         }
     }
@@ -424,6 +527,54 @@ impl Engine {
             task.team_revoked = true;
         }
     }
+    pub fn outcomes(&self, delegator: &str) -> Result<Vec<Value>, String> {
+        self.journal.outcomes(delegator)
+    }
+    pub fn pending_outcomes(
+        &self,
+        delegator: &str,
+        limit: usize,
+        after_seq: Option<i64>,
+    ) -> Result<(Vec<Value>, Option<String>), String> {
+        self.journal.pending_outcomes(delegator, limit, after_seq)
+    }
+    pub fn stream_outcomes(
+        &self,
+        delegator: &str,
+        limit: usize,
+        after_seq: Option<i64>,
+    ) -> Result<Vec<(i64, String, Value)>, String> {
+        self.journal.stream_outcomes(delegator, limit, after_seq)
+    }
+    pub fn decode_outcome_cursor(&self, delegator: &str, cursor: &str) -> Result<i64, String> {
+        self.journal.decode_outcome_cursor(delegator, cursor)
+    }
+    pub fn acknowledge_outcome(&self, delegator: &str, event_id: &str) -> Result<bool, String> {
+        self.journal.acknowledge_outcome(delegator, event_id)
+    }
+    pub fn alerts(&self, delegator: &str, now: f64) -> Result<Value, String> {
+        self.journal.alerts(delegator, now)
+    }
+    pub fn outcome_for_task(&self, task_id: &str) -> Result<Option<Value>, String> {
+        self.journal.outcome_for_task(task_id)
+    }
+    #[rustfmt::skip]
+    pub fn attempt_session_resume(&self, task_id: &str, agent: Option<&str>, manual: bool) -> (u16, Value) {
+        crate::session_resume::attempt(self, &self.state_dir, &self.agents, task_id, agent, manual, None)
+    }
+    pub fn delegator_for_token(&self, token: &str) -> Option<String> {
+        let state = self.state.lock().unwrap();
+        state
+            .tasks
+            .values()
+            .find(|t| {
+                t.token.as_deref() == Some(token)
+                    && t.data["status"] == "running"
+                    && t.data.get("teamId").is_none()
+                    && cancelled_ancestor(&state.tasks, t.data["parentTaskId"].as_str()).is_none()
+            })
+            .and_then(|t| t.data["id"].as_str().map(str::to_owned))
+    }
     pub fn team_scope(&self, token: &str) -> Option<(String, String)> {
         let s = self.state.lock().unwrap();
         s.tasks
@@ -433,6 +584,7 @@ impl Engine {
                     && t.data["status"] == "running"
                     && !t.team_revoked
                     && t.data["teamId"].is_string()
+                    && cancelled_ancestor(&s.tasks, t.data["parentTaskId"].as_str()).is_none()
             })
             .and_then(|t| {
                 Some((
@@ -466,6 +618,7 @@ impl Engine {
                 t.token.as_deref() == Some(token)
                     && t.data["status"] == "running"
                     && t.data.get("teamId").is_none()
+                    && cancelled_ancestor(&s.tasks, t.data["parentTaskId"].as_str()).is_none()
             }) {
                 Some((id, _)) => Some(id.clone()),
                 None => return (401, json!({"error":"unauthorized"})),
@@ -530,7 +683,7 @@ impl Engine {
                     }
                 }
             }
-            let mut policy = resolved.unwrap_or_else(|| json!({"profile":null,"mode":null,"concurrency":self.max_active,"maxTasks":max_tasks(),"maxDepth":max_depth(),"timeoutMs":900000,"retries":null,"reviewers":null,"routing":null}));
+            let mut policy = resolved.unwrap_or_else(|| json!({"profile":null,"mode":null,"notificationMode":null,"concurrency":self.max_active,"maxTasks":max_tasks(),"maxDepth":max_depth(),"timeoutMs":900000,"retries":null,"reviewers":null,"routing":null}));
             cap_policy(&mut policy);
             if path.ends_with("policy") {
                 return (200, json!({"configured":configured,"policy":policy}));
@@ -587,12 +740,33 @@ impl Engine {
                         "timeoutMs",
                         "waitMs",
                         "parentTaskId",
+                        "notify",
+                        "urgency",
                     ]
                     .contains(&k.as_str())
                 {
                     return (
                         400,
                         json!({"error":"unknown_field","message":format!("Unknown request field: {k}")}),
+                    );
+                }
+            }
+            if let Some(v) = body.get("notify") {
+                if !v
+                    .as_str()
+                    .is_some_and(crate::preferences::valid_notify_mode)
+                {
+                    return (
+                        400,
+                        json!({"error":"invalid_notify","message":"notify must be one of automatic, silent, completion, failure, attention, all"}),
+                    );
+                }
+            }
+            if let Some(v) = body.get("urgency") {
+                if !v.as_str().is_some_and(crate::preferences::valid_urgency) {
+                    return (
+                        400,
+                        json!({"error":"invalid_urgency","message":"urgency must be one of routine, urgent"}),
                     );
                 }
             }
@@ -714,7 +888,10 @@ impl Engine {
                 let Some(p) = s.tasks.get(parent) else {
                     return (401, json!({"error":"unauthorized"}));
                 };
-                if p.token.as_deref() != worker || p.data["status"] != "running" {
+                if p.token.as_deref() != worker
+                    || p.data["status"] != "running"
+                    || cancelled_ancestor(&s.tasks, p.data["parentTaskId"].as_str()).is_some()
+                {
                     return (401, json!({"error":"unauthorized"}));
                 }
                 let parent_agent = self.agents.iter().find(|a| a["id"] == p.data["agentId"]);
@@ -816,6 +993,10 @@ impl Engine {
                     );
                 }
             }
+            let notify_mode = crate::preferences::effective_mode(
+                body.get("notify").and_then(Value::as_str),
+                policy.as_ref().and_then(|p| p["notificationMode"].as_str()),
+            );
             let capacity =
                 limit("AGENT_RELAY_MAX_TASKS", "A2A_RELAY_MAX_TASKS", 1000).max(1) as usize;
             if !make_room(&mut s, capacity) {
@@ -842,11 +1023,17 @@ impl Engine {
                 data["depth"] = json!(0);
             }
             data["status"] = json!("queued");
+            data["notify"] = json!(notify_mode);
+            data["urgency"] = json!(body
+                .get("urgency")
+                .and_then(Value::as_str)
+                .unwrap_or("routine"));
             data["createdAt"] = json!(now());
             if data.get("sessionId").is_none() {
                 data["sessionId"] = json!(uuid::Uuid::new_v4().to_string());
             }
-            if self.journal.record(&data).is_err() {
+            let delegator = worker_id.clone().unwrap_or_else(|| "owner".into());
+            if self.journal.record(&data, &delegator).is_err() {
                 return (500, json!({"error":"journal_error"}));
             }
             self.record_team(&data);
@@ -860,6 +1047,7 @@ impl Engine {
                     token: None,
                     active: false,
                     team_revoked: false,
+                    delegator,
                     policy,
                     workspace,
                     session_scope,
@@ -916,6 +1104,8 @@ impl Engine {
                 .strip_suffix("/cancel")
                 .map(|v| (v, true))
                 .unwrap_or((rest, false));
+            let cancel_request = (cancel && method == "POST") || (!cancel && method == "DELETE");
+            let _dispatch = cancel_request.then(crate::session_resume::lock_dispatch);
             let mut s = self.state.lock().unwrap();
             if !s.tasks.contains_key(id) {
                 return (404, json!({"error":"unknown_task"}));
@@ -926,21 +1116,64 @@ impl Engine {
             {
                 return (403, json!({"error":"forbidden"}));
             }
-            if (cancel && method == "POST") || (!cancel && method == "DELETE") {
-                let t = s.tasks.get_mut(id).unwrap();
-                if !terminal(&t.data) {
-                    t.token = None;
-                    t.cancel.store(true, Ordering::SeqCst);
-                    t.data["status"] = json!("cancelled");
-                    t.data["finishedAt"] = json!(now());
-                    self.record_team(&t.data);
-                    if self.journal.record(&t.data).is_err() {
-                        eprintln!("relay: failed to record task transition");
+            if cancel_request {
+                let order = subtree_ids(&s, id);
+                let wanted: std::collections::HashSet<&str> =
+                    order.iter().map(String::as_str).collect();
+                let finished = now();
+                let mut stale = Vec::new();
+                let mut result = Value::Null;
+                for task_id in &order {
+                    let Some(t) = s.tasks.get_mut(task_id) else {
+                        continue;
+                    };
+                    if terminal(&t.data) {
+                        if task_id != id && t.data["status"] != "cancelled" {
+                            t.data["stale"] = json!(true);
+                            t.data["supersededBy"] = json!(id);
+                            stale.push(task_id.clone());
+                        }
+                    } else {
+                        let was_running = t.data["status"] == "running";
+                        let http = self
+                            .agents
+                            .iter()
+                            .find(|a| a["id"] == t.data["agentId"])
+                            .is_some_and(|a| a["type"] == "http");
+                        t.token = None;
+                        if t.data.get("teamId").is_some() {
+                            t.team_revoked = true;
+                        }
+                        t.cancel.store(true, Ordering::SeqCst);
+                        t.data["status"] = json!("cancelled");
+                        t.data["finishedAt"] = json!(finished.clone());
+                        t.data["cancelledBy"] = json!(id);
+                        if was_running {
+                            t.data["cancellation"] = json!(if http {
+                                "request_only"
+                            } else {
+                                "process_signal"
+                            });
+                            t.data["cancellationConfirmed"] = json!(false);
+                        } else {
+                            t.data["cancellationConfirmed"] = json!(true);
+                        }
+                        self.record_team(&t.data);
+                        if self.journal.record(&t.data, &t.delegator).is_err() {
+                            eprintln!("relay: failed to record task transition");
+                        }
                     }
-                    self.changed.notify_all();
+                    if task_id == id {
+                        result = visible(&t.data, false);
+                    }
                 }
-                let result = visible(&t.data, false);
-                s.queue.retain(|queued| queued != id);
+                if !stale.is_empty() {
+                    if let Err(e) = self.journal.mark_stale(&stale) {
+                        eprintln!("relay: failed to mark stale outcomes: {e}");
+                    }
+                }
+                s.queue.retain(|queued| !wanted.contains(queued.as_str()));
+                self.changed.notify_all();
                 return (200, result);
             }
             if !cancel && method == "GET" {
@@ -993,6 +1226,7 @@ mod tests {
             token: None,
             active,
             team_revoked: false,
+            delegator: "owner".into(),
             policy: None,
             workspace: None,
             session_scope: None,
@@ -1140,6 +1374,32 @@ mod tests {
             state.tasks.insert("new".into(), t);
         }
         assert!(engine.team_scope("new").is_some());
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn drain_cancels_queued_child_of_cancelled_parent_without_starting_it() {
+        let dir = std::env::temp_dir().join(format!("relay-drain-{}", uuid::Uuid::new_v4()));
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let engine = Engine::new(vec![], journal, &dir).unwrap();
+        {
+            let mut state = engine.state.lock().unwrap();
+            let mut parent = task("parent", "parent", "cancelled", false);
+            parent.data["finishedAt"] = json!("2024-01-01T00:00:00Z");
+            let mut child = task("child", "parent", "queued", false);
+            child.data["parentTaskId"] = json!("parent");
+            child.data["agentId"] = json!("missing");
+            state.tasks.insert("parent".into(), parent);
+            state.tasks.insert("child".into(), child);
+            state.queue.push_back("child".into());
+            engine.drain(&mut state);
+            let child = state.tasks.get("child").unwrap();
+            assert_eq!(child.data["status"], "cancelled");
+            assert_eq!(child.data["cancelledBy"], "parent");
+            assert_eq!(child.data["cancellationConfirmed"], true);
+            assert_eq!(state.active, 0);
+            assert!(state.queue.is_empty());
+        }
         drop(engine);
         std::fs::remove_dir_all(dir).unwrap();
     }
