@@ -58,8 +58,8 @@ fn inspect_service() -> Result<(PathBuf, PathBuf, Value, NativeConfig), String> 
 }
 impl Context {
     fn from_env(deadline: Duration) -> Result<Self, String> {
-        Ok(Self { host: binding::host()?, home: std::env::var_os("HOME").map(PathBuf::from).ok_or("home unavailable")?,
-            installed: std::env::current_exe().and_then(|p| p.canonicalize()).map_err(|_| "current executable unavailable")?, endpoint: Endpoint::from_env()?, deadline, #[cfg(test)] restart_fake: None })
+        let (_, _, _, config) = inspect_service()?;
+        Context::with_config(config, deadline)
     }
     fn with_config(config: NativeConfig, deadline: Duration) -> Result<Self, String> {
         let home = std::env::var_os("HOME").map(PathBuf::from).ok_or("home unavailable")?;
@@ -109,6 +109,10 @@ fn load_intent(state: &Path, host: &Host) -> Result<Option<Value>, String> {
         return Err("acquisition intent differs from this installation; refusing recovery".into());
     }
     Ok(Some(intent))
+}
+pub(crate) fn intent_for_status(state: &Path) -> Result<Option<Value>, String> {
+    let host = binding::host()?;
+    load_intent(state, &host).map_err(|e| format!("{e}; inspect update state manually"))
 }
 impl PackageOperations {
     fn open_with(ctx: Context, binding: Value, create_device: bool) -> Result<Self, String> {
@@ -700,6 +704,19 @@ fn recover_with(ctx: Context, binding: &Value, id: &str) -> Result<Value, String
 pub(crate) fn recover(transaction: &str, binding: &Value, deadline: Duration) -> Result<Value, String> {
     recover_with(Context::from_env(deadline)?, binding, transaction)
 }
+pub(crate) fn prepare_native(tag: &str, package: &Path, metadata: Option<(Value, Vec<u8>)>, deadline: Duration) -> Result<Value, String> {
+    let (_, installed, service, config) = inspect_service()?;
+    let mut ctx = Context::with_config(config.clone(), deadline)?;
+    ctx.endpoint.verify(&config)?;
+    let revision = endpoint_revision(&mut ctx.endpoint)?;
+    let mut file = crate::release_package_files::open_file(&installed, true)?;
+    let prior_sha = crate::release_package_files::hash(&mut file)?;
+    let binding = match metadata {
+        Some((identity, manifest)) => binding::bind_validated(tag, &identity, &manifest, &ctx.host, Some(&revision), &installed, &prior_sha, package, &service)?,
+        None => binding::bind(tag, &ctx.host, Some(&revision), &installed, &prior_sha, package, &service)?,
+    };
+    prepare(&binding, deadline)
+}
 fn stored_binding(state: &Path) -> Result<Option<(Value, Value)>, String> {
     let record = crate::release_status::record(&state.join("update/transaction.json"), JOURNAL)?;
     let Some(record) = record else { return Ok(None) };
@@ -730,6 +747,17 @@ pub(crate) fn recover_native(transaction: &str, deadline: Duration) -> Result<Va
     let state = config.xdg.join("agent-relay");
     let ctx = Context::with_config(config, deadline)?;
     recover_native_at(&state, transaction, ctx)
+}
+pub(crate) fn activate_native(transaction: &str, deadline: Duration) -> Result<Value, String> {
+    let (_, _, _, config) = inspect_service()?;
+    let state = config.xdg.join("agent-relay");
+    let (record, binding) = stored_binding(&state)?.ok_or("no prepared native transaction is recorded")?;
+    if record["transactionId"] != transaction { return Err("transaction ID differs from the recorded journal; refusing apply".into()); }
+    activate(transaction, &binding, deadline)
+}
+pub(crate) fn status_native() -> Result<Value, String> {
+    let (_, _, _, config) = inspect_service()?;
+    crate::release_status::status_native(&config.xdg.join("agent-relay"))
 }
 pub(crate) fn prepare(binding: &Value, deadline: Duration) -> Result<Value, String> { prepare_with(Context::from_env(deadline)?, binding) }
 pub(crate) fn open(binding: &Value, deadline: Duration) -> Result<PackageOperations, String> { PackageOperations::open_with(Context::from_env(deadline)?, binding.clone(), false) }
