@@ -122,10 +122,22 @@ if _oplog:
     _entry = {k: req.get(k) for k in ("operation", "triggerId", "eventId", "taskId", "harnessRef", "sessionId", "agentId", "urgency")}
     with open(_oplog, "a") as f:
         f.write(json.dumps(_entry) + "\\n")
+def _launch_gate(ref):
+    _gdir = os.environ.get("PROBE_GATE_DIR", "")
+    if not _gdir:
+        return
+    os.makedirs(_gdir, exist_ok=True)
+    with open(os.path.join(_gdir, ref + ".launch-started"), "w") as f:
+        f.write("go")
+    _end = time.time() + 8
+    while time.time() < _end and not os.path.exists(os.path.join(_gdir, ref + ".launch-release")):
+        time.sleep(0.02)
 if req.get("operation") == "steerSession":
     entry = {k: req.get(k) for k in ("operation", "eventId", "harnessRef", "sessionId", "agentId", "urgency")}
     with open(os.environ["STEER_LOG_FILE"], "a") as f:
         f.write(json.dumps(entry) + "\\n")
+    if req["harnessRef"].startswith("steer-gated-"):
+        _launch_gate(req["harnessRef"])
     if req["harnessRef"].startswith("steer-bad"):
         print("garbage"); sys.exit()
     status = "refused" if req["harnessRef"].startswith("steer-refuse") else "accepted"
@@ -135,6 +147,8 @@ if req.get("operation") == "resumeSession":
     entry = {k: req.get(k) for k in ("operation", "triggerId", "taskId", "harnessRef", "sessionId", "agentId")}
     with open(os.environ["RESUME_LOG_FILE"], "a") as f:
         f.write(json.dumps(entry) + "\\n")
+    if req["harnessRef"].startswith("gatedresume-"):
+        _launch_gate(req["harnessRef"])
     if req["harnessRef"].startswith("slowresume-"):
         time.sleep(10)
     if req["harnessRef"].startswith("badresume-"):
@@ -1199,6 +1213,62 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                           if e.get('operation') == 'steerSession'], [])
         self.assertTrue([e for e in self._entries(self.adapter_log, harnessRef=ref2)
                          if e.get('operation') == 'probeSession'])
+
+        # (c) Resume launch in flight: the dispatch gate must hold a
+        # binding revocation until the launch settles, so revocation and
+        # dispatch stay serialized (either order, never interleaved).
+        sid3 = self._named_session('655 gate launch resume')
+        task3 = self.submit('probe-stdio', 'work', sessionId=sid3)
+        self.assertEqual(self.wait(task3)['status'], 'completed')
+        ref3 = 'gatedresume-655'
+        self._bind_session(sid3, ref3)
+        status, body = self.request('POST', '/v1/sessions/%s/resume-consent' % sid3,
+                                    {'agentId': 'probe-stdio', 'enabled': True})
+        self.assertEqual((status, body['enabled']), (200, True), body)
+        thread, box = run_async(lambda: self.request(
+            'POST', '/v1/sessions/%s/resume-once' % sid3,
+            {'agentId': 'probe-stdio', 'taskId': task3['id']}))
+        self._wait_for(lambda: (self.probe_gate_dir / (ref3 + '.launch-started')).exists(),
+                       'gated resume launch start', timeout=5)
+        revoke_thread, revoke_box = run_async(lambda: self.request(
+            'POST', '/v1/sessions/%s/harness-bindings/probe-stdio/revoke' % sid3, {}))
+        time.sleep(.6)
+        self.assertTrue(revoke_thread.is_alive(),
+                        'revocation completed while the resume launch was in flight')
+        (self.probe_gate_dir / (ref3 + '.launch-release')).write_text('go')
+        status, view = finish(thread, box)
+        self.assertEqual((status, view['state']), (200, 'accepted'), view)
+        self.assertEqual(len(self._entries(self.resume_log, taskId=task3['id'])), 1)
+        status, revoked = finish(revoke_thread, revoke_box)
+        self.assertEqual((status, revoked['revoked']), (200, True), revoked)
+
+        # (d) Steering launch in flight: disabling the steering opt-in
+        # must likewise wait for the gated dispatch segment to settle.
+        sid4 = self._named_session('655 gate launch steer')
+        ref4 = 'steer-gated-655'
+        self._set_probe(ref4, 'busy')
+        self._bind_session(sid4, ref4, agent='probe-steer')
+        status, body = self.request('POST', '/v1/sessions/%s/steering-opt-in' % sid4,
+                                    {'agentId': 'probe-steer', 'enabled': True})
+        self.assertEqual((status, body['enabled']), (200, True), body)
+        event4 = 'steer-gated-655-event'
+        thread, box = run_async(lambda: self.request(
+            'POST', '/v1/sessions/%s/steer' % sid4,
+            {'agentId': 'probe-steer', 'eventId': event4, 'message': 'urgent update'}))
+        self._wait_for(lambda: (self.probe_gate_dir / (ref4 + '.launch-started')).exists(),
+                       'gated steer launch start', timeout=5)
+        optout_thread, optout_box = run_async(lambda: self.request(
+            'POST', '/v1/sessions/%s/steering-opt-in' % sid4,
+            {'agentId': 'probe-steer', 'enabled': False}))
+        time.sleep(.6)
+        self.assertTrue(optout_thread.is_alive(),
+                        'steering opt-out completed while the steer launch was in flight')
+        (self.probe_gate_dir / (ref4 + '.launch-release')).write_text('go')
+        status, view = finish(thread, box)
+        self.assertEqual((status, view['state'], view['duplicate']), (200, 'accepted', False), view)
+        self.assertEqual(len(self._entries(self.steer_log, eventId=event4)), 1)
+        status, body = finish(optout_thread, optout_box)
+        self.assertEqual((status, body['enabled']), (200, False), body)
 
     def test_655_corrupt_ledger_fails_closed_and_never_replays(self):
         # #655 check 3: only a missing ledger loads empty. Malformed bytes
