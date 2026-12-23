@@ -7,7 +7,7 @@ const MAX_BYTES: usize = 512 * 1024;
 const MAX_FILES: usize = 5000;
 
 // Deserialize all objects ourselves so duplicate keys are rejected at every depth.
-struct Strict(Value);
+pub(crate) struct Strict(pub(crate) Value);
 impl<'de> Deserialize<'de> for Strict {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct StrictVisitor;
