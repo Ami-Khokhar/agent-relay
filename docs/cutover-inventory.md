@@ -87,6 +87,9 @@ this document changing with it.
   inspect|approve|stage|prepare|rehearse-drain|activate|recover|recover-abort|status`
   (`release_operations.rs`, `release_coordinator.rs`,
   `release_activation.rs`, `release_consent.rs`, `release_drain.rs`).
+  At the current base tip `221291a` (which adds the native package
+  update workflow) it also has `release prepare-native|apply-native|status-native|recover-native`
+  (`release_package_operations.rs`, `release_binding.rs`).
 - **State location:** `update.sh` writes `.git/agent-relay-pending-restart`
   and `.git/agent-relay-update-status.json` inside the checkout (the latter
   is what `GET /healthz` reports as `update`). The safe/Rust updater writes
@@ -97,10 +100,15 @@ this document changing with it.
   the managed-branch flow is tag/release based (exact revision, consent,
   stage, drain, activate), not "fast-forward to main and restart when
   idle", and it does not bootstrap a missing checkout via `setup.sh`.
-  `release_package_swap.rs` / `release_package_files.rs` are declared
-  `#[allow(dead_code)]` and `release_native_restart.rs` has only a fixture
-  caller at `1432ad3` (`git grep` shows no production caller), so the
-  native binary swap is not reachable from the CLI yet.
+  At `1432ad3`, `release_package_swap.rs` / `release_package_files.rs` were
+  declared `#[allow(dead_code)]` and `release_native_restart.rs` had only a fixture
+  caller, so the native binary swap was not reachable from the CLI. At the
+  current base tip `221291a` that is stale: `release_package_operations::prepare_native|activate_native`
+  are called from `main.rs` and use `release_package_swap::Swap`
+  (`release_binding.rs`), so the swap is reachable via
+  `prepare-native`/`apply-native`, and `release_native_restart::NativeService::capture_with`
+  is called from `release_package_operations.rs` on that path (its module
+  declaration still carries `#[allow(dead_code)]`).
 - **Smoke command:** `AGENT_RELAY_DIR=<temp git checkout with no origin> bash scripts/update.sh`
   must exit 1 and record `"outcome":"failed"` in
   `.git/agent-relay-update-status.json` (pinned), and
