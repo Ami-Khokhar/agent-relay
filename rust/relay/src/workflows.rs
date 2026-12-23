@@ -11,6 +11,9 @@ static LIVE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 fn live() -> &'static Mutex<HashSet<String>> {
     LIVE.get_or_init(|| Mutex::new(HashSet::new()))
 }
+pub(crate) fn live_guard() -> std::sync::MutexGuard<'static, HashSet<String>> {
+    live().lock().unwrap_or_else(|e| e.into_inner())
+}
 struct LiveGuard(String);
 impl Drop for LiveGuard {
     fn drop(&mut self) {

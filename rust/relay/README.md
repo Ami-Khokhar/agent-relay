@@ -14,6 +14,61 @@ python3 tests/parity.py
 
 The parity test expects the relay test helpers in the repository (`test/relay_helpers.py`), Python, and a working Cargo build at `target/debug/agent-relay`. It exercises selected live API calls, offline inspection, worker-context refusal, MCP tool listing, task delegation, and bound-worker MCP.
 
+## Portable native archive
+
+From the repository root, run `scripts/package-native.sh --output-dir DIR` to
+build a host release with the locked Cargo dependencies and write a tarball plus
+its SHA-256 checksum. The archive contains the native binary, license, usage
+notes, and checksums for its contents. Use `--debug` for a development build.
+The binary does not require Python at runtime; it requires a compatible host OS,
+architecture, and system libraries. Building does not install or start a service.
+
+The archive records its top directory as owner-only (mode 0700). The internal
+executable swap primitive requires that private mode. For older archives or
+extractors that change permissions, inspect the extracted directory and use
+`chmod 700` on it before any future swap. It replaces only `agent-relay`; it does not
+update `SHA256SUMS`, the installer, license, or other archive files. No CLI
+currently exposes this primitive, and it does not restart a service.
+
+After extracting the archive, a non-root owner can opt in to a separate user
+service with `./install-native-service.sh install --token-file /absolute/token
+--agents-file /absolute/agents.json`. Provide an owner-only token file and a
+native agent registry before running it. The package must remain at the same
+path. The service uses loopback port 43125 by default (`--port` overrides it),
+a separate native state directory, and a separate service identity. The manager
+accepting the request does not prove the daemon started or authenticated; check
+its user service status. Run `./install-native-service.sh uninstall` to remove
+the service definition while retaining credentials and state.
+
+For a manual switch, retain the old extracted package, token file, registry,
+port, and native state; back up the state before changing binaries. Stop and
+uninstall the native service with the old package's installer, then run the new
+package's installer with the same token, registry, and port. Check the user
+service status and authenticate before relying on it. If the new install fails,
+remove its service definition with its installer if it remains, then reinstall
+from the old package and verify the service and retained history. A rollback
+of the executable does not reverse any state changes or guarantee compatibility
+between versions; restore a suitable backup if needed. The included lifecycle
+test defaults to the same binary at both paths. To exercise two specific builds,
+run `RELAY_PREVIOUS_NATIVE_BINARY=/absolute/old/agent-relay
+RELAY_NATIVE_BINARY=/absolute/new/agent-relay python3
+rust/relay/tests/service_switch.py`; the previous binary must be distinct.
+This disposable test checks history across that particular switch and rollback;
+it does not establish general cross-version compatibility.
+
+`agent-relay release inspect-native-service` inspects the current user's native
+package installer service definition against the running CLI executable. It
+accepts only the installer's supported per-user template and validates file
+ownership and permissions without invoking a service manager or revealing token
+or registry paths. It does not restart or update the service.
+
+`agent-relay release check-running` compares this binary's verified build commit
+with the native service's loopback `/healthz` revision. It sends no credential,
+does not follow redirects, and fails if either revision is unavailable or they
+differ. This is an unauthenticated readiness signal: another local process can
+imitate the endpoint, so a match does not prove service identity, owner access,
+or upgrade success. It does not install, activate, or restart anything.
+
 ## Configuration
 
 Set `AGENT_RELAY_URL` to an HTTP origin using a numeric loopback IP address (`127.0.0.1` or an address in `127.0.0.0/8`, or `::1`) and provide `AGENT_RELAY_TOKEN`, or configure `AGENT_RELAY_TOKEN_FILE`. The default URL is `http://127.0.0.1:43124`. The token file defaults to `~/.config/agent-relay/token`; it must be a regular file owned by the current user with no group or world permissions. The legacy `A2A_RELAY_*` names are also accepted. The client rejects hostnames such as `localhost` and non-loopback URLs, and does not follow redirects.
@@ -208,4 +263,96 @@ This is an opt-in CLI with a subset of relay operations, not a drop-in replaceme
 cargo run --locked -- release discover --installed 1.0.0 < releases.json
 ```
 
+`agent-relay release inspect-checkout --installation PATH` inspects a clean,
+user-owned canonical source checkout and returns its root, commit, and origin as
+JSON. It runs locally without network access or checkout changes, and refuses
+linked worktrees, package-managed locations, unsafe Git configuration, tracked
+symlinks or submodules, and dirty trees. The command is owner-only and does not
+stage or install an update. Git is selected from trusted system paths or the
+absolute executable named by `AGENT_RELAY_GIT`; its environment is isolated.
+
 `agent-relay release check --installed VERSION [--include-prereleases]` fetches metadata from the fixed GitHub API endpoint over TLS without credentials. It refuses redirects, limits requests to five seconds and responses to 512 KiB, and prints a JSON offer or `null`. It does not install updates or touch the notice cache. The offline discover command does not fetch releases, install updates, or change the release cache. It observes the same worker-context restrictions as other owner commands.
+
+`agent-relay release validate-manifest --tag TAG --commit SHA` reads up to 512 KiB of raw manifest JSON from standard input and checks the stable tag, commit, repository, schema and file inventory. It prints a JSON object with `sha256` of the exact input bytes and `fileCount`. It rejects duplicate JSON keys, duplicate or unsafe paths, and path aliases. The supplied tag and commit are expectations, not independently verified release identity; this command does not establish authenticity, fetch files, or install anything. It is restricted to the relay owner.
+
+`agent-relay release inspect --tag TAG` resolves a stable published release and its tag through the canonical GitHub API, validates its manifest, and prints the immutable release identity as JSON. It does not approve or install the release. Metadata redirects are refused; a manifest download may follow one HTTPS redirect to GitHub's designated asset hosts. This command requires the relay owner.
+
+`agent-relay release approve --tag TAG --installation PATH` resolves and displays the exact stable release, then requires the release tag, full commit, and `approve` to be typed on a terminal. Specify the Python updater's installation root as `PATH`; consent is bound to its canonical path and expires after 15 minutes. The record uses the Python updater's private XDG state and can be consumed once by that updater. Approval alone does not stage, install, or activate anything, and cannot run noninteractively.
+
+`agent-relay release verify-inventory --stage PATH --tag TAG --commit SHA` reads a manifest (up to 512 KiB) from standard input and verifies its file inventory against the private stage directory. It checks file paths, executable modes and SHA-256 content and refuses extra directories, unsafe file modes, links and special files. The stage's `.git` directory and `stage-receipt.json` are excluded. This owner-only command verifies content against the supplied manifest; the tag and commit are caller-supplied expectations, not independently authenticated. It does not check Git state, establish release identity, approve, stage, or install an update.
+
+`agent-relay release stage --tag TAG --installation PATH` consumes matching, unexpired consent once and stages the approved commit in a private directory under XDG state. It checks the clean installation and manifest, clones only the canonical HTTPS repository with hooks and redirects disabled, verifies the detached tree, and writes a private receipt. The JSON output identifies the stage; failures remove the incomplete stage and require fresh approval. State must be outside the installation. This owner-only command does not activate or restart anything.
+
+`agent-relay release verify-stage --stage PATH --commit SHA --tag TAG` reads a release manifest from standard input and verifies its inventory and Git state in a private stage. It requires a detached HEAD at the supplied commit, safe local Git configuration, and a working tree matching its index. It returns the manifest digest and file count. The caller must authenticate the tag, commit and manifest; this command does not read a receipt or install anything.
+
+`agent-relay release verify-receipt --stage PATH` reads an independently obtained release identity JSON (up to 64 KiB), such as output from `release inspect`, from standard input. It checks the private stage receipt binds that identity, its exact manifest bytes and stage path, then verifies the stage inventory and Git state. This owner-only, read-only command does not obtain or authenticate the supplied identity, approve, or install an update.
+
+### Rehearse an update drain
+
+After staging a release, the owner can rehearse its drain against the running
+loopback Python relay. Supply the independently obtained release identity JSON
+on standard input:
+
+```sh
+agent-relay release rehearse-drain --stage /path/to/state/agent-relay/staging/stage-directory --installation /path/to/checkout < identity.json
+```
+
+The stage must be directly inside the configured state directory's `staging`
+directory. The command verifies the stage, consumed consent, installation and
+running revision before acquiring. It waits up to 15 seconds to acquire and
+300 seconds for quiescence, then explicitly releases its own hold. Set
+`AGENT_RELAY_URL` and `AGENT_RELAY_TOKEN` for the loopback relay. It does not
+install or restart anything. If an acquire or release response is lost, a hold
+may remain; an unrecoverable hold without a prepared transaction ends when the
+relay restarts. Existing holds are left for their owners to recover.
+
+### Prepare an update transaction
+
+`agent-relay release prepare --tag TAG --stage PATH --installation PATH` resolves
+and verifies the release again, checks the staged receipt, consumed consent and
+clean installation, and acquires the running relay's exact-revision drain. It
+writes the Python updater's private transaction journal and admission barrier;
+the JSON result names the prepared transaction without exposing its capability.
+Set `AGENT_RELAY_URL` and `AGENT_RELAY_TOKEN` for the loopback relay. The drain
+remains held: use `agent-relay release status` and the Python updater's indicated
+`recover-abort` command to inspect or abort it. This command does not activate,
+install, or restart anything. If writing state fails, it attempts to release the
+hold and reports any surviving journal or unreleased hold.
+
+`agent-relay release recover-abort TRANSACTION_ID` aborts a prepared or draining
+transaction after checking its private journal and state references, the running
+revision, and its owned, quiescent drain. It restores and refreshes a missing
+barrier before checking the drain, and accepts a relay restart that has ended the
+hold. It then records the rollback, releases any remaining hold and clears the
+journal after the relay confirms admission has reopened. If release or the final
+refresh fails, the terminal journal is retained; use `agent-relay release recover TRANSACTION_ID` to finish recovery. No activation or restart is performed.
+
+`agent-relay release activate --transaction-id ID --installation PATH` activates
+a prepared transaction after checking the stage, checkout, owned quiescent drain,
+and per-user service definition. It restarts the validated service and verifies
+the exact new revision and admission barrier before completing. A failed attempt
+returns a nonzero status; if automatic rollback cannot finish, use `agent-relay release recover TRANSACTION_ID` to inspect and finish recovery. Set `AGENT_RELAY_URL`
+and `AGENT_RELAY_TOKEN` for the loopback relay.
+
+`agent-relay release recover TRANSACTION_ID` finishes an activated or rolled-back
+transaction, or rolls an interrupted activation back to its recorded prior
+revision. It verifies drain release and admission before clearing the journal.
+Prepared or draining transactions use `release recover-abort` instead.
+
+The native server reads the updater's persistent state from
+`$XDG_STATE_HOME/agent-relay` (or `~/.local/state/agent-relay`) at startup. A
+live or invalid update state closes admission to new tasks, workflows and team
+work; existing work can finish. Owner-only `GET /v1/admin/update/state` inspects
+the loaded barrier, and `POST` refreshes it from disk after recovery. This
+update state is separate from the native task journal directory.
+
+The native server reports its build-time Git commit as `revision.commit` on
+`/healthz` and the owner `/v1/agents` endpoint. The value is `null` when the
+build could not verify clean native sources and lockfile against a Git commit.
+The server does not run Git to determine its revision at runtime.
+
+The native owner endpoint `/v1/admin/update/drain` acquires, inspects and
+releases an in-memory exact-revision drain. It rejects new external admissions
+while allowing accepted work to finish, and reports active task, queued task and
+live workflow counts. A release requires the owning capability; a persistent
+update barrier remains independent and can continue to block admission.

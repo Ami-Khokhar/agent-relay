@@ -1,0 +1,433 @@
+//! Inspect only the native package installer's exact per-user service template.
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{File, OpenOptions},
+    io::Read,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::Path,
+};
+const MARKER: &str = "# installed by agent-relay native service installer v1";
+const UNSET:&str="UnsetEnvironment=AGENT_RELAY_TOKEN A2A_RELAY_TOKEN A2A_RELAY_TOKEN_FILE AGENT_RELAY_WORKER_TOKEN AGENT_RELAY_TEAM_TOKEN AGENT_RELAY_PARENT_TASK_ID";
+struct Settings {
+    binary: String,
+    port: String,
+    state: String,
+    xdg: String,
+    agents: String,
+    token: String,
+}
+fn systemd_escape(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%")
+}
+fn systemd_unescape(s: &str) -> Result<String, String> {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.next() {
+                Some(c @ ('\\' | '"')) => out.push(c),
+                _ => return Err("invalid service escaping".into()),
+            },
+            '%' => {
+                if chars.next() == Some('%') {
+                    out.push('%')
+                } else {
+                    return Err("invalid service expansion".into());
+                }
+            }
+            c if c.is_control() => return Err("invalid service value".into()),
+            c => out.push(c),
+        }
+    }
+    Ok(out)
+}
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+fn xml_unescape(s: &str) -> Result<String, String> {
+    let mut rest = s;
+    let mut out = String::new();
+    while let Some((before, after)) = rest.split_once('&') {
+        out.push_str(before);
+        let (entity, next) = after.split_once(';').ok_or("invalid XML escape")?;
+        out.push(match entity {
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            _ => return Err("invalid XML escape".into()),
+        });
+        rest = next;
+    }
+    out.push_str(rest);
+    if out.chars().any(char::is_control) {
+        return Err("invalid service value".into());
+    }
+    Ok(out)
+}
+fn unit(settings: &Settings) -> String {
+    format!(
+        r#"{MARKER}
+[Unit]
+Description=Agent Relay native service
+[Service]
+ExecStart="{}" serve
+Environment="AGENT_RELAY_HOST=127.0.0.1"
+Environment="AGENT_RELAY_PORT={}"
+Environment="AGENT_RELAY_STATE_DIR={}"
+Environment="XDG_STATE_HOME={}"
+Environment="AGENT_RELAY_AGENTS_FILE={}"
+Environment="AGENT_RELAY_TOKEN_FILE={}"
+{UNSET}
+Restart=on-failure
+[Install]
+WantedBy=default.target
+"#,
+        systemd_escape(&settings.binary),
+        settings.port,
+        systemd_escape(&settings.state),
+        systemd_escape(&settings.xdg),
+        systemd_escape(&settings.agents),
+        systemd_escape(&settings.token)
+    )
+}
+fn plist(settings: &Settings) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!--
+{MARKER}
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>com.agent-relay.native</string>
+<key>ProgramArguments</key><array><string>{}</string><string>serve</string></array>
+<key>EnvironmentVariables</key><dict>
+<key>AGENT_RELAY_HOST</key><string>127.0.0.1</string>
+<key>AGENT_RELAY_PORT</key><string>{}</string>
+<key>AGENT_RELAY_STATE_DIR</key><string>{}</string>
+<key>XDG_STATE_HOME</key><string>{}</string>
+<key>AGENT_RELAY_AGENTS_FILE</key><string>{}</string>
+<key>AGENT_RELAY_TOKEN_FILE</key><string>{}</string>
+<key>AGENT_RELAY_TOKEN</key><string></string><key>A2A_RELAY_TOKEN</key><string></string>
+<key>A2A_RELAY_TOKEN_FILE</key><string></string>
+</dict><key>RunAtLoad</key><true/><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+</dict></plist>
+"#,
+        xml_escape(&settings.binary),
+        settings.port,
+        xml_escape(&settings.state),
+        xml_escape(&settings.xdg),
+        xml_escape(&settings.agents),
+        xml_escape(&settings.token)
+    )
+}
+fn between<'a>(line: &'a str, prefix: &str, suffix: &str) -> Result<&'a str, String> {
+    line.strip_prefix(prefix)
+        .and_then(|s| s.strip_suffix(suffix))
+        .ok_or_else(|| "unsupported native service definition".into())
+}
+fn parse(raw: &[u8], kind: &str) -> Result<Settings, String> {
+    let text = std::str::from_utf8(raw).map_err(|_| "invalid service definition")?;
+    let lines: Vec<_> = text.lines().collect();
+    let get = |index: usize, prefix: &str, suffix: &str| -> Result<&str, String> {
+        between(
+            lines.get(index).ok_or("incomplete service definition")?,
+            prefix,
+            suffix,
+        )
+    };
+    let settings = if kind == "systemd" {
+        Settings {
+            binary: systemd_unescape(get(4, "ExecStart=\"", "\" serve")?)?,
+            port: get(6, "Environment=\"AGENT_RELAY_PORT=", "\"")?.into(),
+            state: systemd_unescape(get(7, "Environment=\"AGENT_RELAY_STATE_DIR=", "\"")?)?,
+            xdg: systemd_unescape(get(8, "Environment=\"XDG_STATE_HOME=", "\"")?)?,
+            agents: systemd_unescape(get(9, "Environment=\"AGENT_RELAY_AGENTS_FILE=", "\"")?)?,
+            token: systemd_unescape(get(10, "Environment=\"AGENT_RELAY_TOKEN_FILE=", "\"")?)?,
+        }
+    } else if kind == "launchd" {
+        Settings {
+            binary: xml_unescape(get(
+                7,
+                "<key>ProgramArguments</key><array><string>",
+                "</string><string>serve</string></array>",
+            )?)?,
+            port: get(10, "<key>AGENT_RELAY_PORT</key><string>", "</string>")?.into(),
+            state: xml_unescape(get(
+                11,
+                "<key>AGENT_RELAY_STATE_DIR</key><string>",
+                "</string>",
+            )?)?,
+            xdg: xml_unescape(get(12, "<key>XDG_STATE_HOME</key><string>", "</string>")?)?,
+            agents: xml_unescape(get(
+                13,
+                "<key>AGENT_RELAY_AGENTS_FILE</key><string>",
+                "</string>",
+            )?)?,
+            token: xml_unescape(get(
+                14,
+                "<key>AGENT_RELAY_TOKEN_FILE</key><string>",
+                "</string>",
+            )?)?,
+        }
+    } else {
+        return Err("unsupported service manager".into());
+    };
+    if text
+        != if kind == "systemd" {
+            unit(&settings)
+        } else {
+            plist(&settings)
+        }
+    {
+        return Err("unsupported native service definition".into());
+    }
+    Ok(settings)
+}
+fn owned_file(path: &Path, private: bool, executable: bool) -> Result<File, String> {
+    if !path.is_absolute() {
+        return Err("service path must be absolute".into());
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| "cannot open service file")?;
+    let m = file.metadata().map_err(|_| "cannot inspect service file")?;
+    if !m.is_file()
+        || m.uid() != unsafe { libc::geteuid() }
+        || m.mode() & if private { 0o077 } else { 0o022 } != 0
+        || (executable && m.mode() & 0o111 == 0)
+        || (private && (m.len() == 0 || m.len() > 8192))
+    {
+        return Err("unsafe service file".into());
+    }
+    Ok(file)
+}
+pub(crate) fn inspect_with(home: &Path, exe: &Path, kind: &str) -> Result<Value, String> {
+    if !home.is_absolute() || !exe.is_absolute() {
+        return Err("service paths must be absolute".into());
+    }
+    let (path, label) = if kind == "systemd" {
+        (
+            home.join(".config/systemd/user/agent-relay-native.service"),
+            "agent-relay-native.service",
+        )
+    } else if kind == "launchd" {
+        (
+            home.join("Library/LaunchAgents/com.agent-relay.native.plist"),
+            "com.agent-relay.native",
+        )
+    } else {
+        return Err("unsupported service manager".into());
+    };
+    let file = owned_file(&path, true, false)?;
+    let mut raw = Vec::new();
+    file.take(8193)
+        .read_to_end(&mut raw)
+        .map_err(|_| "cannot read service definition")?;
+    if raw.len() > 8192 {
+        return Err("service definition is oversized".into());
+    }
+    let cfg = parse(&raw, kind)?;
+    let port = cfg
+        .port
+        .parse::<u16>()
+        .ok()
+        .filter(|v| *v > 0)
+        .ok_or("invalid native service port")?;
+    if port.to_string() != cfg.port {
+        return Err("invalid native service port".into());
+    }
+    let state = home.join(".local/state/agent-relay-native-service");
+    if Path::new(&cfg.state) != state || Path::new(&cfg.xdg) != state.join("xdg") {
+        return Err("native service state differs from installer".into());
+    }
+    if kind == "systemd" && cfg.binary.contains('$') {
+        return Err("unsupported service command expansion".into());
+    }
+    owned_file(Path::new(&cfg.binary), false, true)?;
+    owned_file(Path::new(&cfg.agents), false, false)?;
+    owned_file(Path::new(&cfg.token), true, false)?;
+    let service_exe =
+        std::fs::canonicalize(&cfg.binary).map_err(|_| "cannot resolve service executable")?;
+    if Path::new(&cfg.binary) != service_exe
+        || service_exe
+            != std::fs::canonicalize(exe).map_err(|_| "cannot resolve current executable")?
+    {
+        return Err("service executable differs from this binary".into());
+    }
+    Ok(
+        json!({"kind":kind,"label":label,"path":path.to_str().ok_or("invalid service path")?,"digest":format!("{:x}",Sha256::digest(&raw)),"port":port}),
+    )
+}
+pub(crate) fn inspect() -> Result<Value, String> {
+    if unsafe { libc::geteuid() } == 0 {
+        return Err("per-user service requires a non-root owner".into());
+    }
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .ok_or("home unavailable")?;
+    let exe = std::env::current_exe().map_err(|_| "current executable unavailable")?;
+    #[cfg(target_os = "linux")]
+    {
+        let live =
+            std::fs::metadata("/proc/self/exe").map_err(|_| "cannot inspect running executable")?;
+        let disk = std::fs::metadata(&exe).map_err(|_| "cannot inspect current executable")?;
+        if live.dev() != disk.dev() || live.ino() != disk.ino() {
+            return Err("current executable was replaced".into());
+        }
+    }
+    let kind = if cfg!(target_os = "linux") {
+        "systemd"
+    } else if cfg!(target_os = "macos") {
+        "launchd"
+    } else {
+        return Err("unsupported platform".into());
+    };
+    inspect_with(&home, &exe, kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        os::unix::fs::{symlink, PermissionsExt},
+        path::PathBuf,
+        process::Command,
+    };
+
+    fn write_exe(path: &Path, text: &str) {
+        fs::write(path, text).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[test]
+    fn validates_actual_installer_templates_and_rejects_tampering() {
+        let root = std::env::temp_dir().join(format!("native-service-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/install-native-service.sh");
+        for (os, kind) in [("Linux", "systemd"), ("Darwin", "launchd")] {
+            let base = root.join(format!("{os} & percent%"));
+            let home = base.join("home");
+            let package = base.join("package");
+            let fake = base.join("fake");
+            fs::create_dir_all(&home).unwrap();
+            fs::create_dir_all(&package).unwrap();
+            fs::create_dir_all(&fake).unwrap();
+            let token = home.join("private token");
+            let agents = home.join("agents.json");
+            let binary = package.join("agent-relay");
+            fs::write(&token, "synthetic-secret").unwrap();
+            fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::write(&agents, "{} ").unwrap();
+            write_exe(&binary, "#!/bin/sh\nexit 0\n");
+            fs::copy(&script, package.join("install-native-service.sh")).unwrap();
+            write_exe(&fake.join("uname"), &format!("#!/bin/sh\necho {os}\n"));
+            write_exe(
+                &fake.join("systemctl"),
+                "#!/bin/sh\ncase \"$*\" in *\" show \"*) echo not-found;; esac\nexit 0\n",
+            );
+            write_exe(
+                &fake.join("launchctl"),
+                "#!/bin/sh\ncase \"$*\" in *\"/com.agent-relay.native\") exit 1;; esac\nexit 0\n",
+            );
+            if cfg!(target_os = "linux") && os == "Darwin" {
+                write_exe(&fake.join("stat"),"#!/bin/sh\ncase \"$2\" in %u) exec /usr/bin/stat -c %u \"$3\";; %Lp) exec /usr/bin/stat -c %a \"$3\";; %z) exec /usr/bin/stat -c %s \"$3\";; esac\nexit 1\n");
+            } else if cfg!(target_os = "macos") && os == "Linux" {
+                write_exe(&fake.join("stat"),"#!/bin/sh\ncase \"$2\" in %u) exec /usr/bin/stat -f %u \"$3\";; %a) exec /usr/bin/stat -f %Lp \"$3\";; %s) exec /usr/bin/stat -f %z \"$3\";; esac\nexit 1\n");
+            }
+            let status = Command::new(package.join("install-native-service.sh"))
+                .args(["install", "--token-file"])
+                .arg(&token)
+                .arg("--agents-file")
+                .arg(&agents)
+                .args(["--port", "43512"])
+                .env("HOME", &home)
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        fake.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env_remove("AGENT_RELAY_WORKER_TOKEN")
+                .env_remove("AGENT_RELAY_TEAM_TOKEN")
+                .env_remove("AGENT_RELAY_PARENT_TASK_ID")
+                .output()
+                .unwrap();
+            assert!(
+                status.status.success(),
+                "{}",
+                String::from_utf8_lossy(&status.stderr)
+            );
+            let value = inspect_with(&home, &binary, kind).unwrap();
+            assert_eq!(value["kind"], kind);
+            assert_eq!(value["port"], 43512);
+            let boundary = crate::release_native_restart::NativeService::fixture(
+                &home,
+                &binary,
+                value.clone(),
+            );
+            let mut calls = Vec::new();
+            boundary
+                .fake_restart(|args| {
+                    calls.push(args.to_vec());
+                    Ok(())
+                })
+                .unwrap();
+            if kind == "systemd" {
+                assert_eq!(
+                    calls[0],
+                    ["--user", "restart", "agent-relay-native.service"]
+                );
+            } else {
+                assert_eq!(calls[0][0..2], ["kickstart", "-k"]);
+                assert!(calls[0][2].ends_with("/com.agent-relay.native"));
+            }
+            let serialized = value.to_string();
+            assert!(!serialized.contains("synthetic-secret"));
+            assert!(!serialized.contains(token.to_str().unwrap()));
+            let path = PathBuf::from(value["path"].as_str().unwrap());
+            let original = fs::read(&path).unwrap();
+            fs::write(
+                &path,
+                [original.as_slice(), b"ExecStartPre=/bin/false\n"].concat(),
+            )
+            .unwrap();
+            assert!(inspect_with(&home, &binary, kind).is_err());
+            let mut invoked = false;
+            assert!(boundary
+                .fake_restart(|_| {
+                    invoked = true;
+                    Ok(())
+                })
+                .is_err());
+            assert!(!invoked);
+            fs::write(&path, &original).unwrap();
+            let foreign = package.join("foreign");
+            write_exe(&foreign, "#!/bin/sh\nexit 0\n");
+            assert!(inspect_with(&home, &foreign, kind).is_err());
+            fs::set_permissions(&token, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(inspect_with(&home, &binary, kind).is_err());
+            fs::remove_file(&token).unwrap();
+            symlink(&agents, &token).unwrap();
+            assert!(inspect_with(&home, &binary, kind).is_err());
+            fs::remove_file(&path).unwrap();
+            symlink(&agents, &path).unwrap();
+            assert!(inspect_with(&home, &binary, kind).is_err());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}

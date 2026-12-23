@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
 """Integration tests for the native relay service (build agent-relay first)."""
+from abort import Abort
+from recover import Recover
+from update_state import UpdateState
+from revision_build import RevisionBuild
 import json
 import sqlite3
 import hashlib
@@ -10,6 +14,7 @@ import threading
 import os
 from pathlib import Path
 import socket
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -23,6 +28,7 @@ sys.path.insert(0, str(ROOT / 'src'))
 sys.path.insert(0, str(ROOT / 'test'))
 from relay_helpers import Relay, PYTHON
 import artifact_store
+from execution_history import ExecutionHistory
 import delivery
 import team_history
 from teams import TeamStore
@@ -305,7 +311,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
              'env': {'GRANDCHILD_TOKEN_FILE': str(self.grandchild_token_file)}},
             {'id': 'cancel-remote', 'type': 'http', 'url': 'http://127.0.0.1:%d/' % server.server_port},
         ]}))
-        self.env = dict(os.environ, AGENT_RELAY_STATE_DIR=self.tmp.name,
+        self.env = dict(os.environ, XDG_STATE_HOME=self.tmp.name, AGENT_RELAY_STATE_DIR=self.tmp.name,
                         AGENT_RELAY_TOKEN=TOKEN, AGENT_RELAY_PORT=str(self.port),
                         AGENT_ARTIFACTS_DIR=str(Path(self.tmp.name) / 'artifacts'),
                         AGENT_RELAY_AGENTS_FILE=str(agents), A2A_AGENTS_FILE=str(agents),
@@ -2090,6 +2096,161 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         task = self.submit('slow', 'timeout', timeoutMs=100)
         self.assertEqual(self.wait(task)['status'], 'timed_out')
 
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'systemd fixture')
+    def test_inspect_native_service_definition_without_manager_calls(self):
+        root = Path(self.tmp.name) / 'native identity'
+        home, package, fake = root / 'home', root / 'package %', root / 'fake'
+        for directory in (home, package, fake):
+            directory.mkdir(parents=True, mode=0o700)
+        binary = package / 'agent-relay'
+        shutil.copy2(BIN, binary)
+        installer = package / 'install-native-service.sh'
+        shutil.copy2(ROOT / 'scripts/install-native-service.sh', installer)
+        token, agents = home / 'private token', home / 'agents.json'
+        token.write_text('synthetic-secret')
+        token.chmod(0o600)
+        agents.write_text('{"agents": []}')
+        log = root / 'manager.log'
+        manager = fake / 'systemctl'
+        manager.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$FAKE_MANAGER_LOG"\n'
+                           'case "$*" in *" show "*) echo not-found;; esac\nexit 0\n')
+        manager.chmod(0o755)
+        env = dict(self.env, HOME=str(home), PATH=str(fake) + os.pathsep + os.environ['PATH'],
+                   FAKE_MANAGER_LOG=str(log))
+        for key in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID'):
+            env.pop(key, None)
+        installed = subprocess.run([str(installer), 'install', '--token-file', str(token),
+                                    '--agents-file', str(agents), '--port', '43512'],
+                                   env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(installed.returncode, 0, installed.stderr)
+        calls = log.read_text()
+        def inspect(exe=binary, context=env):
+            return subprocess.run([str(exe), 'release', 'inspect-native-service'], env=context,
+                                  capture_output=True, text=True, timeout=10)
+        result = inspect()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        receipt = json.loads(result.stdout)
+        self.assertEqual((receipt['kind'], receipt['label'], receipt['port']),
+                         ('systemd', 'agent-relay-native.service', 43512))
+        self.assertNotIn('synthetic-secret', result.stdout + result.stderr)
+        self.assertNotIn(str(token), result.stdout + result.stderr)
+        self.assertEqual(log.read_text(), calls)
+        foreign = package / 'another-binary'
+        shutil.copy2(binary, foreign)
+        self.assertNotEqual(inspect(foreign).returncode, 0)
+        self.assertNotEqual(inspect(context=dict(env, AGENT_RELAY_WORKER_TOKEN='worker')).returncode, 0)
+        unit = Path(receipt['path'])
+        unit.write_text(unit.read_text() + 'ExecStartPre=/bin/false\n')
+        self.assertNotEqual(inspect().returncode, 0)
+        self.assertEqual(log.read_text(), calls)
+
+    def test_release_check_running_against_native_service(self):
+        code, health = self.request('GET', '/healthz', token=None)
+        self.assertEqual(code, 200)
+        commit = health['revision']['commit']
+        env = dict(self.env, AGENT_RELAY_URL=f'http://127.0.0.1:{self.port}',
+                   AGENT_RELAY_TOKEN='unrelated-credential')
+        env.pop('A2A_RELAY_TOKEN', None)
+        run = subprocess.run([str(BIN), 'release', 'check-running'], env=env,
+                             capture_output=True, text=True, timeout=8)
+        if commit is None:
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn('unverified', run.stderr)
+        else:
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(json.loads(run.stdout), {'ready': True, 'commit': commit})
+            non_loopback = subprocess.run([str(BIN), 'release', 'check-running'],
+                                          env=dict(env, AGENT_RELAY_URL='http://192.0.2.1:43124'),
+                                          capture_output=True, text=True, timeout=8)
+            self.assertNotEqual(non_loopback.returncode, 0)
+            self.assertIn('loopback', non_loopback.stderr)
+            any_address = dict(env, AGENT_RELAY_HOST='0.0.0.0')
+            any_address.pop('AGENT_RELAY_URL', None)
+            any_address.pop('A2A_RELAY_URL', None)
+            refused = subprocess.run([str(BIN), 'release', 'check-running'], env=any_address,
+                                     capture_output=True, text=True, timeout=8)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn('loopback', refused.stderr)
+        worker = subprocess.run([str(BIN), 'release', 'check-running'],
+                                env=dict(env, AGENT_RELAY_WORKER_TOKEN='worker'),
+                                capture_output=True, text=True, timeout=8)
+        self.assertNotEqual(worker.returncode, 0)
+        self.assertIn('owner', worker.stderr)
+
+    def test_python_rust_python_ledger_roundtrip(self):
+        # Python creates the original ledger before the native process opens it.
+        self.stop()
+        state = Path(self.tmp.name) / 'roundtrip-state'
+        state.mkdir(mode=0o700)
+        ledger_path = state / 'executions.sqlite3'
+        ledger = ExecutionHistory(ledger_path)
+        try:
+            ledger.record({'id': 'python-root', 'rootTaskId': 'python-root', 'depth': 0,
+                           'sessionId': 'session-fixture', 'agentId': 'echo',
+                           'workflowId': 'workflow-fixture', 'stepId': 'step-fixture',
+                           'teamId': 'team-fixture', 'assignmentId': 'assignment-fixture',
+                           'participantId': 'participant-fixture', 'status': 'completed',
+                           'createdAt': '2024-01-01T00:00:00.000Z',
+                           'startedAt': '2024-01-01T00:00:01.000Z',
+                           'finishedAt': '2024-01-01T00:00:03.000Z',
+                           'input': 'sensitive fixture input', 'output': 'sensitive fixture output',
+                           '_usage': {'inputTokens': 17, 'outputTokens': 9}})
+            ledger.record({'id': 'python-child', 'parentTaskId': 'python-root',
+                           'rootTaskId': 'python-root', 'depth': 1, 'agentId': 'echo',
+                           'sessionId': 'session-fixture', 'workflowId': 'workflow-fixture',
+                           'stepId': 'child-step', 'status': 'running',
+                           'createdAt': '2024-01-01T00:00:04.000Z',
+                           'startedAt': '2024-01-01T00:00:05.000Z',
+                           'inputChars': 12, '_usage': {'inputTokens': 5}})
+        finally:
+            ledger.close()
+        self.env['AGENT_RELAY_STATE_DIR'] = str(state)
+        self.env['XDG_STATE_HOME'] = str(state)
+        self.start()
+        code, native_history = self.request('GET', '/v1/history/tasks')
+        self.assertEqual(code, 200)
+        rows = {row['id']: row for row in native_history['tasks']}
+        self.assertEqual(set(rows), {'python-root', 'python-child'})
+        root, child = rows['python-root'], rows['python-child']
+        self.assertEqual(root['status'], 'completed')
+        self.assertEqual((root['inputTokens'], root['outputTokens'], root['runtimeMs']), (17, 9, 2000))
+        self.assertEqual((root['teamId'], root['assignmentId'], root['participantId']),
+                         ('team-fixture', 'assignment-fixture', 'participant-fixture'))
+        self.assertEqual((child['parentTaskId'], child['rootTaskId'], child['depth']),
+                         ('python-root', 'python-root', 1))
+        self.assertEqual((child['sessionId'], child['workflowId'], child['stepId']),
+                         ('session-fixture', 'workflow-fixture', 'child-step'))
+        self.assertEqual(child['status'], 'interrupted')
+        self.assertIsNotNone(child['finishedAt'])
+        self.assertIsNone(child['runtimeMs'])
+        self.assertEqual(child['inputTokens'], 5)
+        self.assertNotIn('sensitive fixture', json.dumps(native_history))
+        code, usage = self.request('GET', '/v1/history/usage?workflowId=workflow-fixture')
+        self.assertEqual(code, 200)
+        self.assertEqual((usage['totals']['taskCount'], usage['totals']['inputTokens'],
+                          usage['totals']['outputTokens']), (2, 22, 9))
+        self.assertEqual(usage['totals']['outputTokensMissing'], 1)
+        created = self.submit(text='new native fixture', requestId='roundtrip-native')
+        self.assertEqual(self.wait(created)['status'], 'completed')
+        self.stop()
+        ledger = ExecutionHistory(ledger_path)
+        try:
+            rows = {row['id']: row for row in ledger.tasks({})['tasks']}
+            self.assertEqual(set(rows), {'python-root', 'python-child', created['id']})
+            self.assertEqual(rows['python-root'], root)
+            self.assertEqual(rows['python-child'], child)
+            native = rows[created['id']]
+            self.assertEqual(native['status'], 'completed')
+            self.assertEqual(native['agentId'], 'echo')
+            self.assertEqual(native['rootTaskId'], created['id'])
+            self.assertEqual(native['inputChars'], len('new native fixture'))
+            self.assertNotIn('new native fixture', json.dumps(rows))
+            totals = ledger.usage({})['totals']
+            self.assertEqual((totals['taskCount'], totals['inputTokens'], totals['outputTokens']),
+                             (3, 22, 9))
+        finally:
+            ledger.close()
+
     def test_restart_history(self):
         task = self.submit(text='persisted', requestId='persisted-id')
         self.assertEqual(self.wait(task)['status'], 'completed')
@@ -2734,6 +2895,232 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.close_stream(conn, response)
         self.assertEqual(self.stream_error(token=info['token']),
                          (401, {'error': 'unauthorized'}))
+    def test_execution_team_state_across_upgrade_restart_and_rollback(self):
+        # One shared state dir walks Python -> native (upgrade) -> native
+        # (second restart) -> Python (rollback) -> native again. The counting
+        # stdio agent appends one log line per actual invocation, so any
+        # replay after a restart shows up as an extra line.
+        self.stop()
+        state = Path(self.tmp.name) / 'shared-state'
+        state.mkdir(mode=0o700)
+        log = Path(self.tmp.name) / 'adapter-calls.jsonl'
+        script = Path(self.tmp.name) / 'counting-agent.py'
+        script.write_text('''import json, sys\nreq = json.load(sys.stdin)\ntask = req["task"]\nwith open(sys.argv[1], "a", encoding="utf-8") as fh:\n    fh.write(json.dumps({"taskId": task["id"], "input": task["input"]}) + "\\n")\nprint(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", "output": task["input"], "usage": {"inputTokens": 3, "outputTokens": 4}}))\n''')
+        counting = {'id': 'count', 'type': 'stdio', 'command': PYTHON,
+                    'args': [str(script), str(log)]}
+
+        def calls():
+            return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+        python = Relay([counting], env={'AGENT_RELAY_STATE_DIR': str(state)})
+        self.addCleanup(python.close)
+        status, session = python.request('POST', '/v1/sessions', {'name': ' D2 session '})
+        self.assertEqual(status, 201, session)
+        session_id, session_created = session['sessionId'], session['createdAt']
+        root = python.run_task(agentId='count', input='python-root-input', sessionId=session_id)
+        self.assertEqual(root['status'], 'completed', root)
+        root_id = root['id']
+        status, submitted = python.request('POST', '/v1/workflows', {'name': 'python-wf', 'steps': [
+            {'id': 'first', 'agentId': 'count', 'input': 'wf-first'},
+            {'id': 'second', 'agentId': 'count', 'needs': ['first'], 'input': '{{first.output}}'}]})
+        self.assertEqual(status, 202, submitted)
+        py_wf_id = submitted['id']
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            _, py_wf = python.request('GET', '/v1/workflows/' + py_wf_id)
+            if py_wf['status'] == 'completed':
+                break
+            time.sleep(.02)
+        self.assertEqual(py_wf['status'], 'completed', py_wf)
+        py_outputs = [step['output'] for step in py_wf['steps']]
+        self.assertEqual(py_outputs, ['wf-first', 'wf-first'])
+        python.close()
+        self.assertEqual([call['input'] for call in calls()],
+                         ['python-root-input', 'wf-first', 'wf-first'])
+        journal_path = state / 'workflows' / (py_wf_id + '.jsonl')
+        journal_bytes = journal_path.read_bytes()
+
+        # Team state seeded through the Python store, including a completed
+        # attempt carrying a checkpoint and an interrupted Python-owned
+        # attempt (no native owner row) that auto-resume must never pick up.
+        store = TeamStore(state / 'teams.sqlite3')
+        run = store.create_run('D2 cross-restart objective', 'lead',
+                               [{'id': 'codex', 'agentId': 'count'},
+                                {'id': 'scribe', 'agentId': 'count'}],
+                               limits={'auto_resume': True})
+        run_id = run['id']
+        done_assignment = store.assign(run_id, 'lead', 'codex', 'Completed assignment')
+        int_assignment = store.assign(run_id, 'lead', 'scribe', 'Interrupted assignment')
+        store.set_phase(run_id, 'lead', 'specification', 'Approved specification', approved=True)
+        store.set_phase(run_id, 'lead', 'build')
+        done_attempt = store.prepare_attempt(run_id, done_assignment, 'd2-completed-request',
+                                             'prompt done', 1, purpose='implementation')['id']
+        store.record_attempt_submission(run_id, done_attempt, 'seed-child', 'running')
+        store.record_attempt_result(run_id, done_attempt, 'completed',
+                                    {'checkpoint': 'a' * 40, 'output': 'done'})
+        int_attempt = store.prepare_attempt(run_id, int_assignment, 'd2-interrupted-request',
+                                            'prompt interrupted', 1, purpose='implementation')['id']
+        store.record_attempt_submission(run_id, int_attempt, 'seed-running', 'running')
+        store.mark_interrupted(run_id, int_attempt, 'relay_restarted')
+        with sqlite3.connect(state / 'teams.sqlite3') as db:
+            # Native DBs carry this table; Python-owned attempts simply have
+            # no row in it, which is what keeps auto-resume away from them.
+            db.execute('CREATE TABLE IF NOT EXISTS native_attempt_owners (attempt_id TEXT PRIMARY KEY)')
+
+        ledger = ExecutionHistory(state / 'executions.sqlite3')
+        try:
+            ledger.record({'id': 'seed-child', 'parentTaskId': root_id, 'rootTaskId': root_id,
+                           'depth': 1, 'sessionId': session_id, 'agentId': 'count',
+                           'teamId': run_id, 'assignmentId': done_assignment,
+                           'participantId': 'codex', 'status': 'completed',
+                           'createdAt': '2024-01-01T00:00:00.000Z',
+                           'startedAt': '2024-01-01T00:00:01.000Z',
+                           'finishedAt': '2024-01-01T00:00:03.000Z',
+                           'input': 'seed child input', 'output': 'seed child output',
+                           '_usage': {'inputTokens': 17, 'outputTokens': 9}})
+            ledger.record({'id': 'seed-queued', 'parentTaskId': root_id, 'rootTaskId': root_id,
+                           'depth': 1, 'sessionId': session_id, 'agentId': 'count',
+                           'status': 'queued', 'createdAt': '2024-01-01T00:00:04.000Z',
+                           'inputChars': 9, '_usage': {'inputTokens': 5}})
+            ledger.record({'id': 'seed-running', 'parentTaskId': root_id, 'rootTaskId': root_id,
+                           'depth': 1, 'sessionId': session_id, 'agentId': 'count',
+                           'status': 'running', 'createdAt': '2024-01-01T00:00:05.000Z',
+                           'startedAt': '2024-01-01T00:00:06.000Z',
+                           'input': 'seed running input', '_usage': {'inputTokens': 6, 'outputTokens': 2}})
+        finally:
+            ledger.close()
+
+        def check_history(rows):
+            root_row = rows[root_id]
+            self.assertEqual(root_row['status'], 'completed')
+            self.assertEqual((root_row['parentTaskId'], root_row['rootTaskId'], root_row['sessionId']),
+                             (None, root_id, session_id))
+            self.assertEqual((root_row['inputTokens'], root_row['outputTokens']), (3, 4))
+            child = rows['seed-child']
+            self.assertEqual(child['status'], 'completed')
+            self.assertEqual((child['parentTaskId'], child['rootTaskId'], child['depth']),
+                             (root_id, root_id, 1))
+            self.assertEqual((child['teamId'], child['assignmentId'], child['participantId']),
+                             (run_id, done_assignment, 'codex'))
+            self.assertEqual((child['inputTokens'], child['outputTokens'], child['runtimeMs']), (17, 9, 2000))
+            for task_id, tokens in (('seed-queued', (5, None)), ('seed-running', (6, 2))):
+                row = rows[task_id]
+                self.assertEqual(row['status'], 'interrupted', row)
+                self.assertEqual((row['parentTaskId'], row['rootTaskId'], row['sessionId']),
+                                 (root_id, root_id, session_id))
+                self.assertEqual((row['inputTokens'], row['outputTokens']), tokens)
+                self.assertIsNone(row['runtimeMs'])
+                self.assertIsNotNone(row['finishedAt'])
+            wf_rows = [rows[step['taskIds'][0]] for step in py_wf['steps']]
+            self.assertEqual([row['status'] for row in wf_rows], ['completed', 'completed'])
+            self.assertEqual([(row['workflowId'], row['stepId']) for row in wf_rows],
+                             [(py_wf_id, 'first'), (py_wf_id, 'second')])
+            self.assertEqual([(row['inputTokens'], row['outputTokens']) for row in wf_rows], [(3, 4), (3, 4)])
+            return {task_id: rows[task_id]['finishedAt'] for task_id in ('seed-queued', 'seed-running')}
+
+        def check_team(attempts, assignments):
+            by_id = {item['id']: item for item in attempts}
+            self.assertEqual(set(by_id), {done_attempt, int_attempt})
+            self.assertEqual(by_id[done_attempt]['status'], 'completed')
+            self.assertEqual(by_id[done_attempt]['task_id'], 'seed-child')
+            self.assertEqual(by_id[done_attempt]['result'], {'checkpoint': 'a' * 40, 'output': 'done'})
+            self.assertEqual((by_id[int_attempt]['status'], by_id[int_attempt]['task_id']),
+                             ('interrupted', 'seed-running'))
+            self.assertEqual({item['id']: item['revision'] for item in assignments},
+                             {done_assignment: 1, int_assignment: 1})
+
+        agents_path = Path(self.env['AGENT_RELAY_AGENTS_FILE'])
+        registry = json.loads(agents_path.read_text())
+        registry['agents'].append(counting)
+        agents_path.write_text(json.dumps(registry))
+        self.env['AGENT_RELAY_STATE_DIR'] = str(state)
+        self.env['XDG_STATE_HOME'] = str(state)
+
+        native_wf = {}
+
+        def check_native(expected_calls):
+            _, history = self.request('GET', '/v1/history/tasks')
+            rows = {row['id']: row for row in history['tasks']}
+            finished = check_history(rows)
+            status, imported = self.request('GET', '/v1/workflows/' + py_wf_id)
+            self.assertEqual(status, 200, imported)
+            self.assertEqual(imported['status'], 'completed')
+            self.assertEqual([step['output'] for step in imported['steps']], py_outputs)
+            self.assertEqual([(step['status'], step['attempts']) for step in imported['steps']],
+                             [('completed', 1), ('completed', 1)])
+            self.assertEqual(journal_path.read_bytes(), journal_bytes)
+            _, listing = self.request('GET', '/v1/sessions')
+            session_row = next(item for item in listing['sessions'] if item['sessionId'] == session_id)
+            self.assertEqual((session_row['name'], session_row['createdAt']), ('D2 session', session_created))
+            status, team = self.request('GET', '/v1/teams/' + run_id + '/attempts')
+            self.assertEqual(status, 200, team)
+            _, snapshot = self.request('GET', '/v1/teams/' + run_id)
+            check_team(team['attempts'], snapshot['team']['assignments'])
+            if native_wf:
+                status, current = self.request('GET', '/v1/workflows/' + native_wf['id'])
+                self.assertEqual(status, 200, current)
+                self.assertEqual(current['status'], 'completed')
+                self.assertEqual(current['steps'][0]['output'], native_wf['output'])
+                self.assertEqual(current['steps'][0]['taskIds'], native_wf['taskIds'])
+            self.assertEqual(len(calls()), expected_calls, calls())
+            return finished
+
+        self.start()
+        finished_at = check_native(3)
+
+        status, created = self.request('POST', '/v1/workflows', {'steps': [
+            {'id': 'native-step', 'agentId': 'count', 'input': 'native-step-input'}]})
+        self.assertIn(status, (200, 202), created)
+        completed = self.wait_workflow(created['id'])
+        self.assertEqual(completed['status'], 'completed', completed)
+        native_wf.update(id=created['id'], output=completed['steps'][0]['output'],
+                         taskIds=completed['steps'][0]['taskIds'])
+        snapshot_path = state / 'workflows-native' / (created['id'] + '.json')
+        snapshot_bytes = snapshot_path.read_bytes()
+        saved_snapshot = json.loads(snapshot_bytes)
+        self.assertEqual(saved_snapshot['steps'][0]['taskIds'], native_wf['taskIds'])
+        self.assertEqual(len(calls()), 4, calls())
+        _, usage = self.request('GET', '/v1/history/usage')
+        totals = usage['totals']
+        self.assertEqual((totals['taskCount'], totals['inputTokens'], totals['outputTokens'],
+                          totals['outputTokensMissing']), (7, 40, 27, 1), totals)
+
+        self.stop()
+        self.start()
+        self.assertEqual(check_native(4), finished_at)
+        self.assertEqual(snapshot_path.read_bytes(), snapshot_bytes)
+        status, resumed = self.request('POST', '/v1/workflows/' + native_wf['id'] + '/resume')
+        self.assertIn(status, (200, 202), resumed)
+        self.assertEqual(resumed['status'], 'completed')
+        self.assertEqual(resumed['steps'][0]['taskIds'], native_wf['taskIds'])
+        self.assertEqual(self.request('POST', '/v1/workflows/' + py_wf_id + '/resume')[0], 409)
+        self.assertEqual(len(calls()), 4, calls())
+
+        self.stop()
+        rollback = Relay([counting], env={'AGENT_RELAY_STATE_DIR': str(state)})
+        self.addCleanup(rollback.close)
+        status, history = rollback.request('GET', '/v1/history/tasks?limit=100')
+        self.assertEqual(status, 200, history)
+        rows = {row['id']: row for row in history['tasks']}
+        self.assertEqual(check_history(rows), finished_at)
+        _, usage = rollback.request('GET', '/v1/history/usage?limit=100')
+        self.assertEqual((usage['totals']['taskCount'], usage['totals']['inputTokens'],
+                          usage['totals']['outputTokens'], usage['totals']['outputTokensMissing']),
+                         (7, 40, 27, 1), usage)
+        status, body = rollback.request('GET', '/v1/workflows/' + py_wf_id)
+        self.assertEqual((status, body['error']), (404, 'unknown_workflow'), body)
+        self.assertEqual(journal_path.read_bytes(), journal_bytes)
+        _, listing = rollback.request('GET', '/v1/sessions')
+        self.assertIn(session_id, [item['sessionId'] for item in listing['sessions']])
+        rolled = TeamStore(state / 'teams.sqlite3')
+        check_team(rolled.list_attempts(run_id), rolled.get_run(run_id)['assignments'])
+        self.assertEqual(snapshot_path.read_bytes(), snapshot_bytes)
+        self.assertEqual(len(calls()), 4, calls())
+        rollback.close()
+
+        self.start()
+        self.assertEqual(check_native(4), finished_at)
+        self.assertEqual(snapshot_path.read_bytes(), snapshot_bytes)
 
     def test_cross_runtime_delivery(self):
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
@@ -3396,6 +3783,160 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         subprocess.run(['git', '-C', str(tree), 'commit', '-qm', 'checkpoint'], check=True)
         self.stop()
         return store, run_id, assignment, path, dispatched['attempt']['id'], tree
+
+    def test_health_and_agents_report_the_same_build_revision(self):
+        health_status, health = self.request('GET', '/healthz', token=None)
+        agent_status, agents = self.request('GET', '/v1/agents')
+        self.assertEqual((health_status, agent_status), (200, 200))
+        commit = health['revision']['commit']
+        self.assertEqual(agents['revision']['commit'], commit)
+        if commit is not None:
+            self.assertRegex(commit, r'^[0-9a-f]{40}$')
+        expected = os.environ.get('RELAY_EXPECTED_BUILD_COMMIT')
+        if expected:
+            self.assertEqual(commit, expected)
+
+    def test_native_drain_counts_ownership_replay_and_python_client(self):
+        import update_drain
+        import update_transaction as tx
+        from urllib.parse import urlencode
+        revision = self.request('GET', '/healthz', token=None)[1]['revision']['commit']
+        self.assertRegex(revision, r'^[0-9a-f]{40}$')
+        task_request = {'agentId': 'slow', 'input': 'first', 'requestId': 'drain-replay'}
+        status, first = self.request('POST', '/v1/tasks', task_request)
+        self.assertEqual(status, 202)
+        self.wait(first, ('running',))
+        second = self.submit('slow', 'second')
+        self.assertEqual(self.request('GET', '/v1/tasks/' + second['id'])[1]['status'], 'queued')
+        body = {'transactionId': 'txn', 'revision': revision, 'requestId': 'create'}
+        self.assertEqual(self.request('POST', '/v1/admin/update/drain', body, token='wrong')[0], 403)
+        status, hold = self.request('POST', '/v1/admin/update/drain', body)
+        self.assertEqual(status, 200)
+        self.assertEqual((hold['active'], hold['queued']), (1, 1))
+        self.assertFalse(hold['quiesced'])
+        self.assertNotIn('createdHere', hold)
+        replay = self.request('POST', '/v1/admin/update/drain', body)[1]
+        self.assertTrue(replay['reacquired'])
+        self.assertTrue(replay['recovered'])
+        self.assertEqual(replay['capability'], hold['capability'])
+        other = self.request('POST', '/v1/admin/update/drain', {**body, 'requestId': 'other'})[1]
+        self.assertTrue(other['reacquired'])
+        self.assertFalse(other['recovered'])
+        self.assertNotIn('capability', other)
+        self.assertEqual(self.request('POST', '/v1/admin/update/drain', {**body, 'transactionId': 'foreign'})[1]['error'], 'drain_held')
+        status, repeated = self.request('POST', '/v1/tasks', task_request)
+        self.assertEqual(status, 200)
+        self.assertEqual(repeated['id'], first['id'])
+        for path, data in [('/v1/tasks', {'agentId': 'echo', 'input': 'new'}),
+                           ('/v1/workflows', {'steps': []}), ('/v1/teams/run/dispatch', {})]:
+            status, blocked = self.request('POST', path, data)
+            self.assertEqual((status, blocked['error']), (503, 'drain_active'))
+        wrong = {'transactionId': 'txn', 'revision': revision, 'capability': '0' * 64}
+        self.assertEqual(self.request('DELETE', '/v1/admin/update/drain', wrong)[0], 403)
+        params = {'transactionId': 'txn', 'revision': revision, 'capability': hold['capability']}
+        self.assertEqual(self.request('GET', '/v1/admin/update/drain?' + urlencode(params))[1]['held'], True)
+        self.assertEqual(self.wait(first)['status'], 'completed')
+        self.assertEqual(self.wait(second)['status'], 'completed')
+        self.assertTrue(self.request('GET', '/v1/admin/update/drain?' + urlencode(params))[1]['quiesced'])
+        # Releasing a drain must not clear a separately persisted update barrier.
+        state = Path(self.tmp.name) / 'agent-relay'
+        state.mkdir(mode=0o700)
+        device = state / 'device-id'
+        device.write_text('a' * 32)
+        device.chmod(0o600)
+        tx._write_journal(state, dict(schema=tx.TRANSACTION_SCHEMA, transactionId='update',
+                          phase='prepared', revision=revision,
+                          binding=tx.install_fingerprint(state), evidence=[]))
+        self.assertTrue(self.request('POST', '/v1/admin/update/state')[1]['admissionClosed'])
+        self.assertEqual(self.request('DELETE', '/v1/admin/update/drain', params)[0], 200)
+        self.assertEqual(self.request('GET', '/v1/admin/update/drain?' + urlencode(params))[1]['error'], 'drain_not_held')
+        self.assertEqual(self.request('POST', '/v1/tasks', {'agentId': 'echo', 'input': 'new'})[1]['error'], 'update_barrier_active')
+        (state / 'update' / tx.JOURNAL_NAME).unlink()
+        (state / 'update' / tx.BARRIER_NAME).unlink()
+        self.assertFalse(self.request('POST', '/v1/admin/update/state')[1]['admissionClosed'])
+        base = 'http://127.0.0.1:%d' % self.port
+        acquired = update_drain.acquire_drain(base, 'python-client', token=TOKEN)
+        self.assertTrue(acquired['createdHere'])
+        self.assertTrue(update_drain.drain_status(base, 'python-client', token=TOKEN,
+                        revision=revision, capability=acquired['capability'])['quiesced'])
+        update_drain.release_drain(base, 'python-client', token=TOKEN,
+                                   revision=revision, capability=acquired['capability'])
+        self.assertEqual(self.request('POST', '/v1/tasks', {'agentId': 'echo', 'input': 'open'})[0], 202)
+
+    def test_native_drain_counts_live_workflows(self):
+        revision = self.request('GET', '/healthz', token=None)[1]['revision']['commit']
+        self.assertIsNotNone(revision)
+        status, workflow = self.request('POST', '/v1/workflows', {'steps': [
+            {'id': 'slow-step', 'agentId': 'slow', 'input': 'work'}]})
+        self.assertEqual(status, 202)
+        body = {'transactionId': 'workflow-drain', 'revision': revision, 'requestId': 'one'}
+        status, hold = self.request('POST', '/v1/admin/update/drain', body)
+        self.assertEqual(status, 200)
+        self.assertEqual(hold['workflows'], 1)
+        self.assertFalse(hold['quiesced'])
+        self.assertEqual(self.wait_workflow(workflow['id'])['status'], 'completed')
+        params = {'transactionId': body['transactionId'], 'revision': revision,
+                  'capability': hold['capability']}
+        from urllib.parse import urlencode
+        self.assertTrue(self.request('GET', '/v1/admin/update/drain?' + urlencode(params))[1]['quiesced'])
+        self.assertEqual(self.request('DELETE', '/v1/admin/update/drain', params)[0], 200)
+
+    def test_native_drain_refuses_unknown_or_foreign_revision(self):
+        revision = self.request('GET', '/healthz', token=None)[1]['revision']['commit']
+        if os.environ.get('RELAY_EXPECT_UNKNOWN_REVISION'):
+            self.assertIsNone(revision)
+        wrong = '0' * 40 if revision != '0' * 40 else '1' * 40
+        status, body = self.request('POST', '/v1/admin/update/drain',
+                                    {'transactionId': 'test', 'revision': wrong})
+        self.assertEqual((status, body['error']), (409, 'revision_mismatch'))
+        self.assertEqual(self.request('POST', '/v1/tasks', {'agentId': 'echo', 'input': 'open'})[0], 202)
+
+    def test_update_refresh_does_not_wait_for_inflight_task_wait(self):
+        import update_transaction as tx
+        result = []
+        thread = threading.Thread(target=lambda: result.append(self.request(
+            'POST', '/v1/tasks', {'agentId': 'slow', 'input': 'slow', 'waitMs': 4000})))
+        thread.start()
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if self.request('GET', '/v1/status')[1]['active']:
+                break
+            time.sleep(.02)
+        else:
+            self.fail('task never became active')
+        update_state = Path(self.tmp.name) / 'agent-relay'
+        update_state.mkdir(mode=0o700)
+        device = update_state / 'device-id'
+        device.write_text('a' * 32)
+        device.chmod(0o600)
+        tx._write_journal(update_state, dict(schema=tx.TRANSACTION_SCHEMA,
+                          transactionId='txn-test', phase='prepared', revision='b' * 40,
+                          binding=tx.install_fingerprint(update_state), evidence=[]))
+        status, state = self.request('POST', '/v1/admin/update/state')
+        self.assertEqual(status, 200)
+        self.assertTrue(state['admissionClosed'])
+        self.assertTrue(thread.is_alive(), 'refresh must not wait for the task response')
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(result[0][0], 200)
+        self.assertEqual(result[0][1]['status'], 'completed')
+
+    def test_auto_resume_waits_for_update_barrier(self):
+        import update_transaction as tx
+        store, run_id, assignment, path, prior, tree = self._auto_resume_fixture('Update barrier')
+        update_state = Path(self.tmp.name) / 'agent-relay'
+        update_state.mkdir(mode=0o700)
+        device = update_state / 'device-id'
+        device.write_text('a' * 32)
+        device.chmod(0o600)
+        tx._write_journal(update_state, dict(schema=tx.TRANSACTION_SCHEMA,
+                          transactionId='txn-test', phase='prepared', revision='b' * 40,
+                          binding=tx.install_fingerprint(update_state), evidence=[]))
+        self.start()
+        self.assertEqual(len(store.list_attempts(run_id)), 1)
+        self.assertEqual(store.list_attempts(run_id)[0]['status'], 'interrupted')
+        self.assertFalse(any(event['kind'] == 'resumed' for event in store.get_run(run_id)['events']))
+        self.assertEqual(self.request('POST', path + '/resume', {'assignmentId': assignment})[0], 503)
 
     def test_auto_resume_restarts_interrupted_native_attempt(self):
         store, run_id, assignment, path, prior, tree = self._auto_resume_fixture('Auto resume')

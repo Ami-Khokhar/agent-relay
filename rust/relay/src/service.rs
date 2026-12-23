@@ -471,6 +471,60 @@ fn route_api(
     let TeamContext {
         engine, team_auth, ..
     } = *context;
+    if path == "/v1/admin/update/state" {
+        if !is_owner {
+            return (403, json!({"error":"forbidden"}));
+        }
+        let barrier = match method {
+            "GET" => engine.update_gate.lock().barrier.clone(),
+            "POST" => engine.update_gate.refresh(),
+            _ => return (405, json!({"error":"method_not_allowed"})),
+        };
+        return (
+            200,
+            json!({"admissionClosed":barrier.is_some(),"barrier":barrier}),
+        );
+    }
+    if path == "/v1/admin/update/drain" {
+        if !is_owner {
+            return (403, json!({"error":"forbidden"}));
+        }
+        if !["GET", "POST", "DELETE"].contains(&method) {
+            return (405, json!({"error":"method_not_allowed"}));
+        }
+        let mut guard = engine.update_gate.lock();
+        // Keep the live-workflow guard through the task snapshot: a finishing
+        // workflow cannot disappear while it may still submit a child.
+        let live = crate::workflows::live_guard();
+        let workflows = live.len();
+        let (active, queued) = engine.drain_counts();
+        drop(live);
+        return guard.drain.route(
+            method,
+            query,
+            &body,
+            crate::revision::commit(),
+            active,
+            queued,
+            workflows,
+        );
+    }
+    let creates_work = method == "POST"
+        && is_owner
+        && ((path == "/v1/workflows"
+            || (path.starts_with("/v1/workflows/") && path.ends_with("/resume")))
+            || (path == "/v1/teams"
+                || (path.starts_with("/v1/teams/")
+                    && (path.ends_with("/dispatch") || path.ends_with("/resume")))));
+    let _admission = if creates_work {
+        let guard = engine.update_gate.lock();
+        if let Some(refusal) = crate::update_gate::Gate::refusal(&guard) {
+            return refusal;
+        }
+        Some(guard)
+    } else {
+        None
+    };
     if let Some(action) = path
         .strip_prefix("/v1/inbox/")
         .filter(|a| ["peek", "claim", "ack", "release"].contains(a))
@@ -868,6 +922,7 @@ pub fn run() -> Result<(), String> {
     crate::session_resume::recover(&state).map_err(|e| format!("session resume ledger: {e}"))?;
     crate::team_recovery::recover(&state)?;
     let engine = crate::engine::Engine::new(agents, journal, &state)?;
+    engine.update_gate.refresh();
     let origins = Arc::new(
         env("AGENT_RELAY_ALLOWED_ORIGINS", "A2A_RELAY_ALLOWED_ORIGINS")
             .unwrap_or_default()
@@ -891,8 +946,14 @@ pub fn run() -> Result<(), String> {
             return Err("invalid allowed origin".into());
         }
     }
-    if let Err(e) = crate::team_recovery::auto_resume(&engine, &team_state, &team_registry) {
-        eprintln!("relay: automatic team recovery failed: {e}");
+    {
+        let guard = engine.update_gate.lock();
+        if crate::update_gate::Gate::refusal(&guard).is_none() {
+            if let Err(e) = crate::team_recovery::auto_resume(&engine, &team_state, &team_registry)
+            {
+                eprintln!("relay: automatic team recovery failed: {e}");
+            }
+        }
     }
     let stream_counts: StreamCounts = Arc::new(Mutex::new(HashMap::new()));
     let stream_cfg = stream_config();
@@ -974,7 +1035,10 @@ pub fn run() -> Result<(), String> {
                     if !unique_headers || !unique_query || !valid_host || !origin_ok {
                         (403, json!({"error":"forbidden"}))
                     } else if path == "/healthz" && method == "GET" {
-                        (200, json!({"ok":true}))
+                        (
+                            200,
+                            json!({"ok":true,"revision":{"commit":crate::revision::commit()}}),
+                        )
                     } else if !path.starts_with("/v1/") {
                         (404, json!({"error":"not_found"}))
                     } else if auth.is_none() {
