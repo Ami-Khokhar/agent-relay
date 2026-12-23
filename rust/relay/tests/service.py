@@ -4315,6 +4315,9 @@ LEGACY_DEFAULT = {'profile': 'medium', 'mode': 'balanced', 'concurrency': 3,
                   'maxTasks': 6, 'maxDepth': 1, 'timeoutMs': 900000,
                   'retries': 1, 'reviewers': 1,
                   'routing': {'light': None, 'scoped': None, 'review': None}}
+# Native-only notificationMode (docs/delegation-preferences.md: the Python
+# relay has no notify field), so Rust effective() adds it with this default.
+RUST_LEGACY_DEFAULT = dict(LEGACY_DEFAULT, notificationMode='automatic')
 LEGACY_WORKER = '''import json, os, sys, time
 json.load(sys.stdin)
 with open(os.environ["RESULT_FILE"], "w") as f:
@@ -4493,7 +4496,7 @@ class LegacyHomeParity(unittest.TestCase):
 
     def test_defaults_match_both_runtimes_and_servers_load_legacy_home(self):
         self.assertEqual(self.python_effective(), LEGACY_DEFAULT)
-        self.assertEqual(self.rust_effective(), LEGACY_DEFAULT)
+        self.assertEqual(self.rust_effective(), RUST_LEGACY_DEFAULT)
         for kind in ('python', 'rust'):
             with self.subTest(kind=kind):
                 handle = self.start(kind)
@@ -4515,7 +4518,8 @@ class LegacyHomeParity(unittest.TestCase):
         expected = dict(LEGACY_DEFAULT, concurrency=2, timeoutMs=12345,
                         routing={'light': 'echo', 'scoped': None, 'review': None})
         self.assertEqual(self.python_effective(), expected)
-        self.assertEqual(self.rust_effective(), expected)
+        self.assertEqual(self.rust_effective(),
+                         dict(expected, notificationMode='automatic'))
         for kind in ('python', 'rust'):
             with self.subTest(restart_kind=kind):
                 handle = self.start(kind)
