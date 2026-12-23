@@ -2,6 +2,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 use std::{cmp::Ordering, sync::OnceLock};
 
+const MAX_TAG: usize = 256;
 const API_URL: &str = "https://api.github.com/repos/Ami-Khokhar/agent-relay/releases?per_page=20";
 const RELEASE_URL: &str = "https://github.com/Ami-Khokhar/agent-relay/releases/tag/";
 
@@ -116,6 +117,13 @@ pub fn read_releases(input: impl std::io::Read) -> Result<Value, String> {
     serde_json::from_slice(&bytes).map_err(|e| format!("invalid release JSON: {e}"))
 }
 
+pub fn validate_stable(tag: &str) -> Result<(), String> {
+    if tag.chars().count() > MAX_TAG || !Version::parse(tag)?.pre.is_empty() {
+        return Err("release tag must be a stable version of at most 256 characters".into());
+    }
+    Ok(())
+}
+
 pub fn validate_installed(installed: &str) -> Result<(), String> {
     Version::parse(installed).map(|_| ())
 }
@@ -124,11 +132,15 @@ pub fn fetch_releases() -> Result<Value, String> {
     fetch_from(API_URL)
 }
 
-fn fetch_from(url: &str) -> Result<Value, String> {
-    let agent = ureq::AgentBuilder::new()
+pub(crate) fn transport() -> ureq::Agent {
+    ureq::AgentBuilder::new()
         .redirects(0)
         .timeout(std::time::Duration::from_secs(5))
-        .build();
+        .build()
+}
+
+fn fetch_from(url: &str) -> Result<Value, String> {
+    let agent = transport();
     let response = match agent
         .get(url)
         .set("Accept", "application/vnd.github+json")
@@ -184,7 +196,7 @@ pub fn discover(
         ) else {
             continue;
         };
-        if tag.chars().count() > 256 {
+        if tag.chars().count() > MAX_TAG {
             continue;
         }
         let Ok(version) = Version::parse(tag) else {

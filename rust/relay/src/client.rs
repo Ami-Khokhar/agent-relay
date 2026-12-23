@@ -2,7 +2,7 @@ use std::io::Read;
 use std::time::Duration;
 use url::Url;
 
-fn env_first(names: &[&str]) -> Option<String> {
+pub(crate) fn env_first(names: &[&str]) -> Option<String> {
     names
         .iter()
         .filter_map(|n| std::env::var(n).ok())
@@ -46,7 +46,7 @@ pub(crate) fn token() -> Result<String, String> {
     Ok(s.to_owned())
 }
 
-fn base_url() -> Result<Url, String> {
+pub(crate) fn base_url() -> Result<Url, String> {
     let raw = env_first(&["AGENT_RELAY_URL", "A2A_RELAY_URL"]).unwrap_or_else(|| {
         let host = env_first(&["AGENT_RELAY_HOST", "A2A_RELAY_HOST"])
             .unwrap_or_else(|| "127.0.0.1".into());
@@ -156,12 +156,14 @@ fn task_path_allowed(method: &str, path: &str) -> bool {
 #[derive(Debug)]
 pub struct RequestError {
     pub code: Option<String>,
+    pub transport: bool,
     pub message: String,
 }
 impl From<&str> for RequestError {
     fn from(message: &str) -> Self {
         Self {
             code: None,
+            transport: false,
             message: message.into(),
         }
     }
@@ -170,6 +172,7 @@ impl From<String> for RequestError {
     fn from(message: String) -> Self {
         Self {
             code: None,
+            transport: false,
             message,
         }
     }
@@ -211,6 +214,15 @@ pub fn request(
     path: &str,
     body: Option<&serde_json::Value>,
 ) -> Result<serde_json::Value, String> {
+    owner_request(method, path, body, Duration::from_secs(10)).map_err(|e| e.message)
+}
+
+pub(crate) fn owner_request(
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+    timeout: Duration,
+) -> Result<serde_json::Value, RequestError> {
     if [
         "AGENT_RELAY_WORKER_TOKEN",
         "AGENT_RELAY_TEAM_TOKEN",
@@ -229,7 +241,7 @@ pub fn request(
     {
         return Err("invalid relay path".into());
     }
-    send_request(method, path, body, token()?, Duration::from_secs(10)).map_err(|e| e.message)
+    send_request(method, path, body, token()?, timeout)
 }
 
 fn send_request(
@@ -286,10 +298,17 @@ fn send_request(
             };
             return Err(RequestError {
                 code: relay_code,
+                transport: false,
                 message,
             });
         }
-        Err(_) => return Err("relay request failed".into()),
+        Err(_) => {
+            return Err(RequestError {
+                code: None,
+                transport: true,
+                message: "relay request failed".into(),
+            })
+        }
     };
     let mut data = Vec::new();
     response

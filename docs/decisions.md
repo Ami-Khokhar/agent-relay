@@ -680,3 +680,39 @@ Pending replay (#627), batch alerts (#630) and HTTP outcome streaming (#631) wer
 **Decision:** Resume now validates outcome trust before any adapter call: an owner-delegated outcome is trusted, and a worker-delegated child requires its parent task to be the delegator and the parent task's session to be the target session, otherwise automatic resume does nothing (no probe, no acknowledgement) and manual `resume-once` returns `403 untrusted_session`. Final binding, consent, outcome and relay-busy rechecks and the adapter launch run under one dispatch gate shared with consent and steering-opt-in changes, binding bind/revoke and task cancellation, so a change completing after the probe but before launch prevents the launch and leaves the attempt retryable `pending` (or `suppressed` for cancelled/stale outcomes) with no acknowledgement. The session ledger is strict: only a missing `session_resume.json` loads empty, while a malformed or unreadable ledger fails consent, opt-in, resume and steer calls with `500 session_ledger_unavailable`, leaves the prior bytes untouched, makes no dispatch, and refuses startup; restoring the valid ledger returns the stored row for accepted or unknown triggers, which are never launched again. Stale outcome rows are omitted from pending and SSE replay (whose payloads keep the same five fields) while remaining in legacy `GET /v1/outcomes` with `stale: true`, superseding the shared-filtering decision above for those two surfaces. Capability `canSteer` is true only for an active, non-revoked bound `stdio` agent with registry `sessionResume.enabled` and `canSteer` whose matching live probe is `busy` and reports `canSteer` (idle, unsupported, `http`/`command`, mismatched and unknown probes are false; a relay-busy session still computes it from the live probe), superseding the steering decision's idle-read consequence, and the separate steering opt-in is still required to act. For availability the HTTP pool reserves 8 ordinary workers plus 16 watch workers so blocking task watches cannot starve ordinary requests, and SSE writes are bounded by stream max age and a 2-second per-write deadline (capped by remaining max age) with the stream permit released at the deadline even if the detached writer is blocked on an unread socket.
 
 **Consequence:** At most one authorized continuation or steering update still starts per trigger, but only for the delegator who owned the outcome, only while consent and binding still stand at launch, and never from a corrupted ledger, a stale replay row, or a capacity-starved or write-blocked client; every refused path keeps the existing pending-outcome and inbox fallbacks, and the Python relay is unchanged.
+## Native manifest validation uses caller-supplied expectations
+
+The native CLI checks a bounded manifest against the caller’s tag and commit, rejects duplicate JSON keys and duplicate or aliased paths, and hashes the exact input bytes. These expectations and the digest do not authenticate the manifest or its origin; later updater stages must independently establish release identity.
+
+## Native release staging consumes shared consent
+
+The owner-only native staging command consumes the Python-compatible consent under the same lock, then creates and verifies a private detached clone and receipt. Consent remains spent after a failure, so a retry requires a new interactive approval. Staging never activates the release or restarts a service.
+
+## Native drain rehearsal requires independent staged proof
+
+The native owner CLI can rehearse against a Python relay without installing an
+update. It requires an independently supplied identity, a verified stage under
+local state, consumed consent and the same source checkout and running revision.
+This keeps admission changes bound to the release the owner staged and limits
+release to a hold acquired or recovered by that invocation.
+
+## Native source activation remains an internal primitive
+
+Native source activation and rollback operate only on an exact journaled commit
+in a clean canonical checkout, using an isolated local Git fetch from the
+verified stage. The caller must hold the transaction lock and verify the stage
+receipt, manifest and inventory before the source swap; the primitives do not
+advance the journal or restart a service. The revision and owned admission
+barrier must be proven after a restart before activation can be finalized. No
+native activation command is exposed until that orchestration is implemented.
+
+## Native service boundaries keep environment values private
+
+Native activation infrastructure inspects one supported per-user systemd unit
+or launchd job and returns only its kind, label, path and definition digest.
+The restart boundary rechecks that digest, refuses root, and runs only the
+fixed per-user manager commands; callers must first establish quiescence. Unit
+and property-list environment values are validated but never added to the
+receipt or transaction journal. Unsupported definitions fail closed. The
+macOS property-list conversion uses the system `plutil` executable, and the
+service boundary remains internal until an owner workflow connects it.
