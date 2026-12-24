@@ -388,10 +388,9 @@ fn owner() -> Result<(), String> {
 }
 
 fn release_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    // Controlled clock only in fixture-trust owner context (see
+    // release_notices); production uses the system clock.
+    release_notices::release_now()
 }
 fn resolve_installation(p: &Option<std::path::PathBuf>) -> Result<String, String> {
     match p {

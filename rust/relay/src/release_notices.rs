@@ -28,6 +28,106 @@ fn now_secs() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
+/// Controlled-clock/feed hooks (test-only, #722 F1 gap): honored only when
+/// an explicit fixture trust file is configured and no worker/team/task
+/// environment is present. Production defaults (canonical GitHub HTTPS,
+/// compiled trust, system clock) are unchanged otherwise. The feed hook
+/// never enables arbitrary remote HTTP: it reads a private local directory.
+pub(crate) const FEED_DIR_ENV: &str = "AGENT_RELAY_RELEASE_FEED_DIR";
+pub(crate) const FEED_NOW_ENV: &str = "AGENT_RELAY_RELEASE_NOW";
+pub(crate) const FEED_DELAY_ENV: &str = "AGENT_RELAY_RELEASE_FEED_DELAY_MS";
+
+fn controlled_context() -> bool {
+    std::env::var_os(crate::release_metadata::TRUST_FILE_ENV).is_some()
+        && std::env::var_os("AGENT_RELAY_WORKER_TOKEN").is_none()
+        && std::env::var_os("AGENT_RELAY_TEAM_TOKEN").is_none()
+        && std::env::var_os("AGENT_RELAY_PARENT_TASK_ID").is_none()
+}
+
+/// Injected clock for owner CLI/console processes, else the system clock.
+pub(crate) fn release_now() -> i64 {
+    if controlled_context() {
+        if let Some(raw) = std::env::var_os(FEED_NOW_ENV) {
+            let text = raw.to_string_lossy();
+            if let Ok(secs) = text.trim().parse::<i64>() {
+                if secs >= 0 { return secs; }
+            } else if let Ok(secs) = crate::release_metadata::parse_rfc3339_utc(text.trim()) {
+                return secs;
+            }
+        }
+    }
+    now_secs()
+}
+
+/// Validated controlled feed directory. `Err` when the env var is set but
+/// the directory is unsafe or the context is not owner+fixture-trust;
+/// `Ok(None)` when no feed is configured (production path).
+pub(crate) fn controlled_feed_dir() -> Result<Option<PathBuf>, String> {
+    let Some(raw) = std::env::var_os(FEED_DIR_ENV) else { return Ok(None) };
+    if !controlled_context() {
+        return Err("controlled release feed requires fixture trust and owner context".into());
+    }
+    let dir = PathBuf::from(raw);
+    if !dir.is_absolute() {
+        return Err("controlled release feed directory must be absolute".into());
+    }
+    let meta = std::fs::symlink_metadata(&dir).map_err(|e| format!("controlled release feed: {e}"))?;
+    use std::os::unix::fs::MetadataExt;
+    if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+        return Err("controlled release feed directory must be a private owner-only directory".into());
+    }
+    let canon = std::fs::canonicalize(&dir).map_err(|e| format!("controlled release feed: {e}"))?;
+    if canon != dir {
+        return Err("controlled release feed directory must be canonical".into());
+    }
+    Ok(Some(dir))
+}
+
+fn feed_delay() {
+    if let Ok(raw) = std::env::var(FEED_DELAY_ENV) {
+        if let Ok(ms) = raw.trim().parse::<u64>() {
+            std::thread::sleep(std::time::Duration::from_millis(ms.min(10_000)));
+        }
+    }
+}
+
+fn feed_read(dir: &Path, name: &str, max: u64) -> Result<Vec<u8>, String> {
+    if name.is_empty() || name.contains(['/', '\\', '\0']) || name == "." || name == ".." {
+        return Err("controlled release feed entry name is unsafe".into());
+    }
+    use std::os::unix::fs::MetadataExt;
+    let path = dir.join(name);
+    let meta = std::fs::symlink_metadata(&path).map_err(|e| format!("controlled release feed {name}: {e}"))?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.len() > max {
+        return Err(format!("controlled release feed {name} is unsafe or oversized"));
+    }
+    let mut f = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&path)
+        .map_err(|e| format!("controlled release feed {name}: {e}"))?;
+    let mut bytes = Vec::new();
+    use std::io::Read as _;
+    f.take(max + 1).read_to_end(&mut bytes).map_err(|e| format!("controlled release feed {name}: {e}"))?;
+    if bytes.len() as u64 > max { return Err(format!("controlled release feed {name} is oversized")); }
+    Ok(bytes)
+}
+
+/// Artifact bytes from the controlled feed, for post-approval staging
+/// verification only. Logs `artifact <name>` so tests can prove no
+/// artifact was read before consent. `Ok(None)` = no feed configured.
+pub(crate) fn controlled_artifact_bytes(name: &str) -> Result<Option<Vec<u8>>, String> {
+    let Some(dir) = controlled_feed_dir()? else { return Ok(None) };
+    let bytes = feed_read(&dir, name, 512 * 1024 * 1024)?;
+    feed_log(&dir, &format!("artifact {name}"));
+    Ok(Some(bytes))
+}
+
+fn feed_log(dir: &Path, line: &str) {
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW).open(dir.join("access.log")) {
+        use std::io::Write as _;
+        let _ = writeln!(f, "{line}");
+    }
+}
+
 /// A verified release candidate. Field-for-field the contract's
 /// `VerifiedRelease` (Lane A); E adapts Lane A's type into this at merge.
 #[derive(Clone, Debug)]
@@ -544,6 +644,35 @@ fn host_platform() -> Option<String> {
 pub(crate) fn fetch_signed_candidates(
     state: &Path, installation: &str, installed_version: &str, now: i64,
 ) -> Result<Vec<Candidate>, String> {
+    // Controlled local feed (tests/acceptance only): same signed
+    // verification path, private directory instead of GitHub HTTPS.
+    // Every lookup/read is appended to `<feed>/access.log` so tests can
+    // prove one lookup and zero artifact reads before consent.
+    if let Some(dir) = controlled_feed_dir()? {
+        feed_delay();
+        feed_log(&dir, "lookup releases.json");
+        let raw_list = feed_read(&dir, "releases.json", 512 * 1024)?;
+        let releases = crate::release_discovery::read_releases(std::io::Cursor::new(raw_list))?;
+        let trust = crate::release_metadata::TrustStore::from_env()?;
+        let fresh = a_freshness(state, installation)?;
+        let now_time = UNIX_EPOCH + std::time::Duration::from_secs(now.max(0) as u64);
+        let host = host_platform();
+        let mut out = Vec::new();
+        let Some(releases) = releases.as_array() else { return Ok(out) };
+        for release in releases {
+            let Some(assets) = release["assets"].as_array() else { continue };
+            for asset in assets {
+                if asset["name"].as_str() != Some(METADATA_ASSET_NAME) { continue; }
+                let raw = feed_read(&dir, METADATA_ASSET_NAME, 64 * 1024)?;
+                feed_log(&dir, &format!("metadata {METADATA_ASSET_NAME}"));
+                let verified = crate::release_verify::verify_envelope(&raw, &trust, now_time, &fresh, installed_version)?;
+                if host.as_deref() == Some(verified.payload.platform.as_str()) {
+                    out.push(Candidate::from_verified(&verified)?);
+                }
+            }
+        }
+        return Ok(out);
+    }
     let releases = crate::release_discovery::fetch_releases()?;
     let trust = crate::release_metadata::TrustStore::from_env()?;
     let fresh = a_freshness(state, installation)?;

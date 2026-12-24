@@ -807,10 +807,21 @@ pub(crate) fn prepare_native(tag: &str, package: &Path, metadata: Option<(Value,
     let revision = endpoint_revision(&mut ctx.endpoint)?;
     let mut file = crate::release_package_files::open_file(&installed, true)?;
     let prior_sha = crate::release_package_files::hash(&mut file)?;
+    let manifest_raw = metadata.as_ref().map(|(_, manifest)| manifest.clone());
     let binding = match metadata {
         Some((identity, manifest)) => binding::bind_validated(tag, &identity, &manifest, &ctx.host, Some(&revision), &installed, &prior_sha, package, &service)?,
         None => binding::bind(tag, &ctx.host, Some(&revision), &installed, &prior_sha, package, &service)?,
     };
+    // Signed-path staging verification (P1): when a notice store governs,
+    // manifest and artifact bytes must match the approved signed
+    // candidate before any transaction is created. Legacy path: no-op.
+    let artifact_bytes = crate::release_activation::signed_artifact_bytes(&ctx.endpoint.state, &binding, package)?;
+    crate::release_activation::verify_signed_stage_bytes(
+        &ctx.endpoint.state,
+        &binding,
+        manifest_raw.as_deref(),
+        artifact_bytes.as_deref(),
+    )?;
     prepare(&binding, deadline)
 }
 fn stored_binding(state: &Path) -> Result<Option<(Value, Value)>, String> {

@@ -269,7 +269,7 @@ fn handle(
             match result {
                 Ok(mut value) => {
                     if let Some(obj) = value.as_object_mut() {
-                        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+                        let now = crate::release_notices::release_now();
                         obj.insert("release".into(), release_section(cfg, now));
                     }
                     json_response(stream, 200, value, None)
@@ -339,7 +339,7 @@ fn handle(
             };
             let action = suffix.trim_start_matches("/release/").to_string();
             let outcome = release_identity(cfg).and_then(|(state, installation, installed)| {
-                let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| "invalid clock".to_string())?.as_secs() as i64;
+                let now = crate::release_notices::release_now();
                 crate::release_notices::console_action(&state, &installation, &installed, &action, &data, now)
             });
             match outcome {
