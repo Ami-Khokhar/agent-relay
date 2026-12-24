@@ -20,6 +20,9 @@ use std::{
 pub(crate) const SCHEMA: &str = "agent-relay.release-notices/v1";
 const DAY: i64 = 86_400;
 const CLAIM_STALE_AFTER: i64 = 60;
+/// Release asset carrying Lane A's signed metadata envelope. Only this
+/// asset's bytes are fetched before consent; package artifacts never are.
+pub(crate) const METADATA_ASSET_NAME: &str = "agent-relay-release-metadata.json";
 
 fn now_secs() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
@@ -91,6 +94,10 @@ impl Candidate {
         cand.identity_digest = identity_digest.to_string();
         cand.metadata_digest = metadata_digest.to_string();
         Ok(cand)
+    }
+    /// Adapt Lane A's verified release into a stored candidate.
+    pub(crate) fn from_verified(verified: &crate::release_verify::VerifiedRelease) -> Result<Self, String> {
+        Self::from_payload_with_digests(&verified.payload_json, &verified.identity_digest, &verified.metadata_digest)
     }
     /// Parse the flat stored `identity_json` written by `to_json`.
     pub(crate) fn from_stored_json(value: &Value) -> Result<Self, String> {
@@ -495,6 +502,105 @@ pub(crate) fn freshness(state: &Path, installation: &str) -> Result<Freshness, S
     })
 }
 
+fn a_freshness(state: &Path, installation: &str) -> Result<crate::release_verify::Freshness, String> {
+    let f = freshness(state, installation)?;
+    Ok(crate::release_verify::Freshness {
+        highest_sequence: f.highest_sequence,
+        highest_metadata_digest: f.highest_metadata_digest,
+        highest_version: f.highest_version,
+    })
+}
+
+/// Verify one signed metadata envelope with Lane A and store the resulting
+/// candidate. Trust comes from the compiled production store or the
+/// fixture override file, never from the download. Returns the stored
+/// notice JSON.
+pub(crate) fn verify_and_store_candidate(
+    state: &Path, installation: &str, installed_version: &str, raw_envelope: &[u8],
+    trust: &crate::release_metadata::TrustStore, now: i64,
+) -> Result<Value, String> {
+    let fresh = a_freshness(state, installation)?;
+    let now_time = UNIX_EPOCH + std::time::Duration::from_secs(now.max(0) as u64);
+    let verified = crate::release_verify::verify_envelope(raw_envelope, trust, now_time, &fresh, installed_version)?;
+    let cand = Candidate::from_verified(&verified)?;
+    store_candidate(state, installation, installed_version, &cand, now)
+}
+
+fn host_platform() -> Option<String> {
+    let platform = if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        return None;
+    };
+    Some(format!("{}-{}", platform, std::env::consts::ARCH))
+}
+
+/// Fetch signed metadata envelopes from published releases, verify each with
+/// Lane A, and return candidates for this host platform. Unsigned release
+/// listings alone never create a candidate; a present-but-invalid envelope
+/// fails the whole fetch closed. No package bytes are downloaded.
+pub(crate) fn fetch_signed_candidates(
+    state: &Path, installation: &str, installed_version: &str, now: i64,
+) -> Result<Vec<Candidate>, String> {
+    let releases = crate::release_discovery::fetch_releases()?;
+    let trust = crate::release_metadata::TrustStore::from_env()?;
+    let fresh = a_freshness(state, installation)?;
+    let now_time = UNIX_EPOCH + std::time::Duration::from_secs(now.max(0) as u64);
+    let host = host_platform();
+    let mut out = Vec::new();
+    let Some(releases) = releases.as_array() else { return Ok(out) };
+    for release in releases {
+        let Some(assets) = release["assets"].as_array() else { continue };
+        for asset in assets {
+            if asset["name"].as_str() != Some(METADATA_ASSET_NAME) { continue; }
+            let id = asset["id"].as_u64().ok_or("release metadata asset has no id")?;
+            let raw = crate::release_identity::fetch_asset(id)?;
+            let verified = crate::release_verify::verify_envelope(&raw, &trust, now_time, &fresh, installed_version)?;
+            if host.as_deref() == Some(verified.payload.platform.as_str()) {
+                out.push(Candidate::from_verified(&verified)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// One claimed signed-metadata check shared by the CLI and the console:
+/// claim once, fetch+verify signed envelopes only, store candidates, and
+/// finish the check exactly once. Mirrors `run_check` outcome shapes.
+pub(crate) fn run_signed_check(
+    state: &Path, installation: &str, installed_version: &str, trigger: &str, now: i64,
+) -> Result<Value, String> {
+    match claim_check(state, installation, trigger, now, None)? {
+        Claim::Acquired(check_id) => {
+            match fetch_signed_candidates(state, installation, installed_version, now) {
+                Ok(cands) => {
+                    let mut stored = Vec::new();
+                    let mut errors = Vec::new();
+                    for cand in &cands {
+                        match store_candidate(state, installation, installed_version, cand, now) {
+                            Ok(v) => stored.push(v),
+                            Err(e) => errors.push(json!({"version": cand.version, "error": e})),
+                        }
+                    }
+                    let seen = cands.len() as i64;
+                    finish_check(state, installation, check_id, now, true, None, seen)?;
+                    Ok(json!({"outcome":"success","releasesSeen":seen,"stored":stored,"errors":errors}))
+                }
+                Err(e) => {
+                    finish_check(state, installation, check_id, now, false, Some(&e), 0)?;
+                    Ok(json!({"outcome":"failure","error":e}))
+                }
+            }
+        }
+        Claim::InProgress => Ok(json!({"outcome":"in_progress"})),
+        Claim::NotDue => Ok(json!({"outcome":"not_due"})),
+        Claim::Disabled => Ok(json!({"outcome":"disabled"})),
+        Claim::Backoff => Ok(json!({"outcome":"backoff"})),
+    }
+}
+
 /// Human-facing summary for CLI/console. Pure read: creates nothing.
 pub(crate) fn list_notice(state: &Path, installation: &str, installed_version: &str, now: i64) -> Result<Value, String> {
     let base = json!({
@@ -602,30 +708,17 @@ pub(crate) fn console_action(
     match action {
         "check" => {
             if !obj.is_empty() { return Err("invalid_request".into()); }
-            match claim_check(state, installation, "console", now, None)? {
-                Claim::Acquired(check_id) => {
-                    match crate::release_discovery::fetch_releases() {
-                        Ok(releases) => {
-                            let offer = crate::release_discovery::discover(installed_version, false, &releases)?;
-                            let seen = if offer.is_null() { 0 } else { 1 };
-                            finish_check(state, installation, check_id, now, true, None, seen)?;
-                            // Unsigned discovery offers are not stored as notices;
-                            // signed candidates arrive through Lane A verification.
-                            let mut out = list_notice(state, installation, installed_version, now)?;
-                            out["checkOutcome"] = json!("success");
-                            out["unsignedOffer"] = offer;
-                            Ok(out)
-                        }
-                        Err(e) => {
-                            finish_check(state, installation, check_id, now, false, Some(&e), 0)?;
-                            Ok(json!({"outcome":"failure","error":e}))
-                        }
-                    }
-                }
-                Claim::InProgress => Ok(json!({"outcome":"in_progress"})),
-                Claim::NotDue => Ok(json!({"outcome":"not_due"})),
-                Claim::Disabled => Ok(json!({"outcome":"disabled"})),
-                Claim::Backoff => Ok(json!({"outcome":"backoff"})),
+            // Signed-metadata-only check (Lane A verification in
+            // `run_signed_check`); unsigned listings never create notices
+            // and no package bytes are fetched before consent.
+            let outcome = run_signed_check(state, installation, installed_version, "console", now)?;
+            if outcome["outcome"] == "success" {
+                let mut out = list_notice(state, installation, installed_version, now)?;
+                out["checkOutcome"] = json!("success");
+                out["releasesSeen"] = outcome["releasesSeen"].clone();
+                Ok(out)
+            } else {
+                Ok(outcome)
             }
         }
         "snooze" | "skip" | "cancel" => {
@@ -904,6 +997,33 @@ pub(crate) fn approval_for_activation(state: &Path, installation: &str, identity
     Ok(approval)
 }
 
+/// Resolve an approval by its manifest digest + commit (the join Lane C's
+/// native binding carries) and authorize activation by exact identity.
+/// Same named errors as `approval_for_activation`.
+pub(crate) fn approval_for_activation_by_manifest(
+    state: &Path, installation: &str, manifest_digest: &str, commit: &str, now: i64,
+) -> Result<Approval, String> {
+    let digest: Option<String> = {
+        let db = open_existing(state)?.ok_or("not_approved")?;
+        db.query_row(
+            "SELECT identity_digest FROM approvals WHERE installation=? AND manifest_digest=? AND commit_sha=? ORDER BY approved_at DESC LIMIT 1",
+            params![installation, manifest_digest, commit],
+            |r| r.get(0),
+        ).optional().map_err(|e| e.to_string())?
+    };
+    let digest = digest.ok_or("not_approved")?;
+    approval_for_activation(state, installation, &digest, now)
+}
+
+/// The approved signed candidate joined by manifest digest + commit.
+pub(crate) fn approved_candidate_by_manifest(
+    state: &Path, installation: &str, manifest_digest: &str, commit: &str, now: i64,
+) -> Result<(Approval, Candidate), String> {
+    let approval = approval_for_activation_by_manifest(state, installation, manifest_digest, commit, now)?;
+    let cand = pending_candidate(state, installation, &approval.identity_digest)?;
+    Ok((approval, cand))
+}
+
 /// Human-surface gate: a hint may be shown only on an interactive TTY with
 /// no pending release hidden by JSON/script/MCP/worker context.
 pub(crate) fn should_hint(stdin_tty: bool, stderr_tty: bool, explicit_json: bool, is_mcp: bool, worker_context: bool, pending_visible: bool) -> bool {
@@ -1160,6 +1280,43 @@ mod tests {
         let third = cand("1.5.0", 44, "important", "bugfix");
         store_candidate(&state, "/inst", "1.0.0", &third, now).unwrap();
         assert_eq!(approve_verified(&state, "/inst", &third, Surface::Cli, now + 5).unwrap_err(), "another_approval_pending");
+        std::fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn signed_envelope_verifies_and_stores_candidate() {
+        use crate::release_metadata::{
+            encode_hex, payload_digest, sign_payload, ArtifactRef, ManifestRef, ReleasePayload,
+            TrustStore, ENVELOPE_SCHEMA,
+        };
+        use ed25519_dalek::SigningKey;
+        let state = state_dir("signed");
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let trust = TrustStore::from_entries(vec![("fixture-1".into(), encode_hex(&key.verifying_key().to_bytes()))]).unwrap();
+        let payload = ReleasePayload {
+            sequence: 12, issued_at: "2026-12-24T00:00:00Z".into(), expires_at: "2026-12-31T00:00:00Z".into(),
+            version: "1.3.0".into(), tag: "v1.3.0".into(), commit: "a".repeat(40), platform: "macos-aarch64".into(),
+            artifact: ArtifactRef { name: "agent-relay-macos-aarch64.tar.gz".into(), sha256: "b".repeat(64), size: 5 },
+            manifest: ManifestRef { name: "agent-relay-manifest.json".into(), sha256: "c".repeat(64) },
+            severity: "routine".into(), category: "feature".into(), affected_versions: vec!["1.2.0".into()],
+            notes: "hi".into(), data_schema: 2, reads_data_schemas: vec![1, 2],
+        };
+        let payload_json = payload.to_json();
+        let envelope = json!({"schema": ENVELOPE_SCHEMA, "payload": payload_json.clone(),
+            "signatures": [{"keyId": "fixture-1", "algorithm": "ed25519", "signature": sign_payload(&payload_json, &key)}]});
+        let now = crate::release_metadata::parse_rfc3339_utc("2026-12-25T00:00:00Z").unwrap();
+        let stored = verify_and_store_candidate(&state, "/inst", "1.2.0", envelope.to_string().as_bytes(), &trust, now).unwrap();
+        assert_eq!(stored["version"], "1.3.0");
+        assert_eq!(stored["identityDigest"], payload_digest(&payload_json));
+        let pending = pending_candidate(&state, "/inst", stored["identityDigest"].as_str().unwrap()).unwrap();
+        assert_eq!(pending.data_schema, 2);
+        assert_eq!(pending.reads_data_schemas, vec![1, 2]);
+        // Tampered payload fails signature verification and stores nothing new.
+        let mut tampered = envelope.clone();
+        tampered["payload"]["notes"] = json!("changed");
+        assert!(verify_and_store_candidate(&state, "/inst", "1.2.0", tampered.to_string().as_bytes(), &trust, now).is_err());
+        // Empty trust store fails closed.
+        assert!(verify_and_store_candidate(&state, "/inst2", "1.2.0", envelope.to_string().as_bytes(), &TrustStore::default(), now).is_err());
         std::fs::remove_dir_all(&state).ok();
     }
 

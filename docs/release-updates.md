@@ -114,8 +114,20 @@ admission and again immediately before activation.
 - Notice rows are keyed by `identity_digest`; digests come from Lane A's
   `VerifiedRelease`. E adapts with
   `Candidate::from_payload_with_digests(&verified.payload_json,
-  &verified.identity_digest, &verified.metadata_digest)`.
-- Until that wiring lands in E, `release updates --check` and the console
-  check perform the claimed discovery fetch and report any unsigned
-  offer as `unsignedOffer` without storing a notice. Signed candidates
-  are stored only through `store_candidate` after Lane A verification.
+  &verified.identity_digest, &verified.metadata_digest)`
+  (`Candidate::from_verified`).
+- Integrated (E): `release updates --check` and the console check share
+  `run_signed_check`. It claims one check, downloads only the signed
+  metadata envelope asset (`agent-relay-release-metadata.json`) from
+  published releases, verifies each envelope with Lane A against the
+  compiled trust store (or the fixture override file) and persisted
+  freshness, and stores host-platform candidates. Unsigned listings
+  store nothing and produce no `unsignedOffer`; a present-but-invalid
+  envelope fails the check closed. No package bytes are fetched before
+  consent.
+- Integrated (E): Lane C activation authorization joins the native
+  binding to this store by manifest digest + target commit and requires
+  `approval_for_activation`. The binding's legacy `identityDigest` is a
+  different namespace and is never the approval key. With no notice
+  store present, the legacy #697 consent path remains the authority
+  (documented fallback); once a store exists, approval is required.

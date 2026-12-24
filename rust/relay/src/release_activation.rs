@@ -314,81 +314,113 @@ mod tests {
     }
 }
 
-/// Lane-B approval adapter for activation (contract B2/C1).
+/// Activation approval for a native binding (contract B2/C1, wired by E).
 ///
-/// Lane B owns `approval_for_activation` in the notice store. Until B lands,
-/// this adapter reads the same store shape B publishes
-/// (`release-notices.sqlite3`, table `notices(identity_digest, state,
-/// hold_reason)`) read-only, so C fails closed the moment a store exists:
-/// no matching approved row refuses activation. When no notice store exists
-/// the legacy #697 consent path (enforced before binding) remains the
-/// authority and this returns `Ok`, which keeps `native_update.py` idle
-/// scenarios working. E replaces this body with B's call at integration.
-pub(crate) fn check_approval(state: &Path, identity_digest: &str) -> Result<(), String> {
-    let db_path = state.join("release-notices.sqlite3");
-    if fs::symlink_metadata(&db_path).is_err() {
+/// When a Lane B notice store exists in `state`, this requires B's real
+/// `approval_for_activation`, joined from the binding by manifest digest +
+/// target commit (the binding's legacy `identityDigest` is a different
+/// namespace from Lane A's signed-payload digest, so it is never used as
+/// the approval key). Named B errors (`cancelled`, `hold_critical_security`,
+/// `not_approved`, ...) fail activation closed.
+///
+/// When no notice store exists, the legacy #697 consent path (enforced
+/// before binding) remains the authority and this returns `Ok`; that is
+/// the documented legacy fallback and keeps `native_update.py` scenarios
+/// working. The fallback never applies once a store exists.
+pub(crate) fn check_approval_for_binding(state: &Path, binding: &Value) -> Result<(), String> {
+    if fs::symlink_metadata(crate::release_notices::store_path(state)).is_err() {
         return Ok(());
     }
-    if identity_digest.is_empty() {
-        return Err("not_approved: activation has no release identity digest".into());
+    let manifest_digest = binding["identity"]["manifestDigest"].as_str().unwrap_or("");
+    let commit = binding["targetCommit"].as_str().unwrap_or("");
+    if manifest_digest.is_empty() || commit.is_empty() {
+        return Err("not_approved: activation binding carries no signed-release manifest identity".into());
     }
-    let conn = rusqlite::Connection::open_with_flags(
-        &db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .map_err(|_| "not_approved: release notice store is unreadable".to_string())?;
-    let row = conn.query_row(
-        "SELECT state, hold_reason FROM notices WHERE identity_digest = ?1",
-        [identity_digest],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
-    );
-    match row {
-        Ok((state_value, hold_reason)) => {
-            if hold_reason.as_deref() == Some("critical_security_affected") {
-                return Err("hold_critical_security: activation held for a critical security release".into());
-            }
-            match state_value.as_str() {
-                "approved" => Ok(()),
-                "cancelled" => Err("cancelled: release approval was cancelled".into()),
-                "superseded" => Err("superseded: release approval was superseded".into()),
-                "stale" => Err("identity_changed: approved release identity changed".into()),
-                other => Err(format!("not_approved: release state is {other}")),
-            }
-        }
-        Err(rusqlite::Error::QueryReturnedNoRows) => {
-            Err("not_approved: no approval for this release identity".into())
-        }
-        Err(_) => Err("not_approved: release notice store is unreadable".into()),
+    let installation = crate::release_notices::default_installation()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    crate::release_notices::approval_for_activation_by_manifest(state, &installation, manifest_digest, commit, now)
+        .map(|_| ())
+        .map_err(|e| format!("{e}: release approval does not authorize this activation"))
+}
+
+/// The approved Lane A candidate joined from a binding, when the notice
+/// store exists and its approval currently authorizes activation. C uses
+/// its `dataSchema`/`readsDataSchemas` for snapshot and health-proof
+/// decisions instead of any binding-carried fallback.
+pub(crate) fn approved_signed_candidate(state: &Path, binding: &Value) -> Option<crate::release_notices::Candidate> {
+    if fs::symlink_metadata(crate::release_notices::store_path(state)).is_err() {
+        return None;
     }
+    let manifest_digest = binding["identity"]["manifestDigest"].as_str()?;
+    let commit = binding["targetCommit"].as_str()?;
+    let installation = crate::release_notices::default_installation().ok()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    crate::release_notices::approved_candidate_by_manifest(state, &installation, manifest_digest, commit, now)
+        .ok()
+        .map(|(_, cand)| cand)
 }
 
 #[cfg(test)]
 mod approval_adapter_tests {
     use super::*;
-    fn store(state: &Path, rows: &[(&str, &str, Option<&str>)]) {
-        let conn = rusqlite::Connection::open(state.join("release-notices.sqlite3")).unwrap();
-        conn.execute_batch("CREATE TABLE notices(identity_digest TEXT PRIMARY KEY, state TEXT NOT NULL, hold_reason TEXT)").unwrap();
-        for (digest, state_value, hold) in rows {
-            conn.execute("INSERT INTO notices VALUES (?1, ?2, ?3)", rusqlite::params![digest, state_value, hold]).unwrap();
+    use crate::release_notices::{approve_verified, store_candidate, Candidate, Surface};
+
+    fn binding_for(cand: &Candidate) -> Value {
+        json!({"targetCommit": cand.commit, "identity": {"manifestDigest": cand.manifest_digest}})
+    }
+    fn candidate() -> Candidate {
+        Candidate {
+            repository: "Ami-Khokhar/agent-relay".into(), version: "1.3.0".into(),
+            tag: "v1.3.0".into(), commit: "a".repeat(40), platform: "linux-x86_64".into(),
+            severity: "routine".into(), category: "feature".into(), sequence: 12,
+            metadata_digest: "d".repeat(64), identity_digest: "e".repeat(64),
+            artifact_sha256: "b".repeat(64), manifest_digest: "c".repeat(64),
+            notes: "notes".into(), expires_at: 4_000_000_000,
+            affected_versions: vec![], data_schema: 2, reads_data_schemas: vec![2],
+            artifact_name: "agent-relay-linux-x86_64.tar.gz".into(), artifact_size: 10,
         }
+    }
+    fn state_dir(tag: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!("approval-{tag}-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&base).unwrap();
+        let canon = fs::canonicalize(&base).unwrap();
+        fs::remove_dir_all(&base).unwrap();
+        canon
     }
     #[test]
     fn legacy_without_notice_store_is_allowed() {
-        let dir = std::env::temp_dir().join(format!("approval-legacy-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&dir).unwrap();
-        assert!(check_approval(&dir, "digest-1").is_ok());
-        let _ = fs::remove_dir_all(&dir);
+        let dir = state_dir("legacy");
+        assert!(check_approval_for_binding(&dir, &binding_for(&candidate())).is_ok());
+        assert!(approved_signed_candidate(&dir, &binding_for(&candidate())).is_none());
     }
     #[test]
-    fn notice_store_gates_activation_on_exact_identity() {
-        let dir = std::env::temp_dir().join(format!("approval-store-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&dir).unwrap();
-        store(&dir, &[("digest-1", "approved", None), ("digest-2", "cancelled", None), ("digest-3", "approved", Some("critical_security_affected"))]);
-        assert!(check_approval(&dir, "digest-1").is_ok());
-        assert!(check_approval(&dir, "digest-2").unwrap_err().contains("cancelled"));
-        assert!(check_approval(&dir, "digest-3").unwrap_err().contains("hold_critical_security"));
-        assert!(check_approval(&dir, "digest-9").unwrap_err().contains("not_approved"));
-        assert!(check_approval(&dir, "").unwrap_err().contains("not_approved"));
+    fn notice_store_approval_gates_activation_by_manifest_join() {
+        let dir = state_dir("store");
+        let installation = crate::release_notices::default_installation().unwrap();
+        let cand = candidate();
+        let now = 1_700_000_000;
+        store_candidate(&dir, &installation, "1.2.0", &cand, now).unwrap();
+        // Stored but not approved: activation fails closed by name.
+        assert!(check_approval_for_binding(&dir, &binding_for(&cand)).unwrap_err().contains("not_approved"));
+        approve_verified(&dir, &installation, &cand, Surface::Cli, now).unwrap();
+        assert!(check_approval_for_binding(&dir, &binding_for(&cand)).is_ok());
+        let approved = approved_signed_candidate(&dir, &binding_for(&cand)).unwrap();
+        assert_eq!(approved.identity_digest, cand.identity_digest);
+        assert_eq!(approved.data_schema, 2);
+        assert_eq!(approved.reads_data_schemas, vec![2]);
+        // A binding for a different manifest is not the approved release.
+        let mut other = binding_for(&cand);
+        other["identity"]["manifestDigest"] = json!("f".repeat(64));
+        assert!(check_approval_for_binding(&dir, &other).unwrap_err().contains("not_approved"));
+        // Cancellation in B blocks C activation.
+        crate::release_notices::cancel_release(&dir, &installation, &cand.identity_digest, now + 1, Surface::Console).unwrap();
+        assert!(check_approval_for_binding(&dir, &binding_for(&cand)).unwrap_err().contains("cancelled"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

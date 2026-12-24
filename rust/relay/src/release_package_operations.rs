@@ -439,16 +439,18 @@ impl Operations for PackageOperations {
         // Busy here defers without any phase transition or interruption;
         // the coordinator leaves the transaction prepared.
         let identity_digest = record["target"]["identityDigest"].as_str().unwrap_or("");
-        crate::release_activation::check_approval(&self.state, identity_digest)?;
+        crate::release_activation::check_approval_for_binding(&self.state, &self.binding)?;
         match self.drain_status(record)? {
             true => {}
             false => return Err(DEFERRED.into()),
         }
         // Incompatible candidate schemas snapshot before any phase or swap.
-        // Reads list comes from the signed-metadata binding when present;
-        // legacy bindings carry none and are treated as compatible.
+        // Reads list: binding field when present, else the approved Lane A
+        // candidate joined by manifest+commit, else (legacy path, no notice
+        // store) the current schema, treated as compatible.
         let candidate_reads: Vec<u32> = self.binding["readsDataSchemas"].as_array()
             .map(|values| values.iter().filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok())).collect())
+            .or_else(|| crate::release_activation::approved_signed_candidate(&self.state, &self.binding).map(|c| c.reads_data_schemas))
             .unwrap_or_else(|| vec![crate::release_schema::CURRENT_DATA_SCHEMA]);
         let agents_json = self.state.join("agents.json");
         crate::release_snapshot::create_snapshot(
@@ -480,7 +482,7 @@ impl Operations for PackageOperations {
         if current["transactionId"] != id || current["phase"] != "activating" { return Err("transaction is not activating; refusing replacement".into()); }
         let revision = record["revision"].as_str().ok_or("missing revision")?;
         self.revalidate_live(revision)?;
-        crate::release_activation::check_approval(&self.state, current["target"]["identityDigest"].as_str().unwrap_or(""))?;
+        crate::release_activation::check_approval_for_binding(&self.state, &self.binding)?;
         self.wait_quiescent(&current, self.deadline)?;
         let barrier = crate::release_status::record(&self.state.join("update/admission-barrier.json"), BARRIER)?.ok_or("missing admission barrier; refusing replacement")?;
         if barrier["transactionId"] != id || barrier["revision"] != revision || barrier["phase"] != current["phase"] { return Err("admission barrier is not this transaction's persisted barrier".into()); }
@@ -510,6 +512,7 @@ impl Operations for PackageOperations {
         // (authenticated 200s) before the coordinator commits `activated`.
         let expected_schema = self.binding["dataSchema"].as_u64()
             .or_else(|| current["target"]["nativeBinding"]["dataSchema"].as_u64())
+            .or_else(|| crate::release_activation::approved_signed_candidate(&self.state, &self.binding).map(|c| u64::from(c.data_schema)))
             .and_then(|n| u32::try_from(n).ok());
         match expected_schema {
             Some(schema) => crate::release_proof::prove_with_schema(id, target, schema, deadline, |m, p, b, t| endpoint.send(m, p, b, t)).map(|_| ()),
@@ -664,9 +667,10 @@ fn prepare_with(ctx: Context, binding: &Value) -> Result<Value, String> {
     let intent = json!({"schema": INTENT, "transactionId": id, "revision": revision, "requestId": request_id, "binding": fingerprint, "bindingDigest": ops.binding["bindingDigest"], "nativeBinding": ops.binding});
     let intent_bytes = serialize_intent(&intent)?;
     crate::release_consent::atomic_write(&update.join(INTENT_FILE), &intent_bytes)?;
-    // Stage only after approval (lane-B adapter; legacy consent when no
-    // notice store exists), then wait for idle WITHOUT holding admission.
-    if let Err(e) = crate::release_activation::check_approval(&ops.state, ops.binding["identityDigest"].as_str().unwrap_or("")) {
+    // Stage only after approval (Lane B approval once a notice store
+    // exists; legacy consent when none does), then wait for idle WITHOUT
+    // holding admission.
+    if let Err(e) = crate::release_activation::check_approval_for_binding(&ops.state, &ops.binding) {
         let _ = ops.remove_intent();
         return Err(e);
     }
