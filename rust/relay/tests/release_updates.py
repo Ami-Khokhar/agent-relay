@@ -1,0 +1,505 @@
+#!/usr/bin/env python3
+"""Real-process acceptance for signed release discovery/notice/consent.
+
+Drives the actual agent-relay binary (CLI + owner console) against a
+controlled local feed and injected clock (AGENT_RELAY_RELEASE_FEED_DIR /
+AGENT_RELAY_RELEASE_NOW, fixture trust only). Covers: one lookup across
+concurrent checks, persisted jitter, snooze expiry, skip, disable switch,
+invalid metadata / changed digest, v1.10 > v1.9, critical-security hold
+and new decision, routine newer release keep/switch/cancel with deferred
+reminder, cancellation surviving console restart, zero artifact reads
+before consent (feed access log), no unsolicited JSON/pipe output, TTY
+hint only, and console summary + CSRF/session actions.
+"""
+import calendar
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import platform
+import pty
+import re
+import select
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from doorway_dispatch import BINARY, door  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[3]
+EXAMPLE = ROOT / 'rust/relay/target/debug/examples/release_metadata_fixture'
+SEED = '07' * 32
+T0 = calendar.timegm((2026, 12, 24, 12, 0, 0, 0, 0, 0))
+DAY = 86400
+
+
+def host_platform():
+    machine = platform.machine().lower()
+    arch = 'x86_64' if machine == 'x86_64' else 'aarch64'
+    os_name = 'linux' if sys.platform.startswith('linux') else 'macos'
+    return f'{os_name}-{arch}'
+
+
+def rfc(epoch):
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(epoch))
+
+
+class ReleaseUpdates(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not BINARY.exists():
+            subprocess.run(['cargo', 'build', '--locked', '--manifest-path',
+                            str(ROOT / 'rust/relay/Cargo.toml')],
+                           check=True, timeout=1200, capture_output=True)
+        if not EXAMPLE.exists():
+            subprocess.run(['cargo', 'build', '--locked', '--manifest-path',
+                            str(ROOT / 'rust/relay/Cargo.toml'), '--example',
+                            'release_metadata_fixture'],
+                           check=True, timeout=1200, capture_output=True)
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.home = self.root / 'home'
+        self.state_home = self.root / 'state-home'
+        self.tmpdir = self.root / 'tmpdir'
+        self.install = self.root / 'install'
+        self.feed = self.root / 'feed'
+        for p in (self.home, self.state_home, self.tmpdir, self.install, self.feed):
+            p.mkdir(mode=0o700)
+        self.platform = host_platform()
+        self.artifact_name = f'agent-relay-{self.platform}.tar.gz'
+        self.artifact_bytes = b'fixture artifact bytes (never fetched pre-consent)'
+        (self.feed / self.artifact_name).write_bytes(self.artifact_bytes)
+        (self.feed / self.artifact_name).chmod(0o600)
+        self.trust = self.root / 'trust.json'
+        self.set_feed(version='1.3.0', sequence=12, severity='routine',
+                      category='feature', affected=[], now=T0)
+
+    def tearDown(self):
+        self.stop_console()
+        self.tmp.cleanup()
+
+    # ---------- fixture helpers ----------
+    def payload(self, version, sequence, severity, category, affected, now):
+        commit = hashlib.sha256(f'commit-{version}'.encode()).hexdigest()[:40]
+        manifest = {'schema': 'agent-relay.update/v1',
+                    'repository': 'Ami-Khokhar/agent-relay',
+                    'version': f'v{version}', 'tag': f'v{version}', 'commit': commit,
+                    'files': [{'path': 'src/main.rs', 'mode': '100644',
+                               'sha256': 'd' * 64}]}
+        mbytes = json.dumps(manifest).encode()
+        return {
+            'schema': 'agent-relay.release-payload/v1',
+            'repository': 'Ami-Khokhar/agent-relay',
+            'sequence': sequence,
+            'issuedAt': rfc(now - 3600),
+            'expiresAt': rfc(now + 7 * DAY),
+            'version': version, 'tag': f'v{version}', 'commit': commit,
+            'platform': self.platform,
+            'artifact': {'name': self.artifact_name,
+                         'sha256': hashlib.sha256(self.artifact_bytes).hexdigest(),
+                         'size': len(self.artifact_bytes)},
+            'manifest': {'name': 'agent-relay-manifest.json',
+                         'sha256': hashlib.sha256(mbytes).hexdigest()},
+            'severity': severity, 'category': category,
+            'affectedVersions': affected,
+            'notes': f'fixture release {version}',
+            'dataSchema': 1, 'readsDataSchemas': [1],
+        }
+
+    def sign(self, payload, seed=SEED):
+        pfile = self.root / 'payload.json'
+        pfile.write_text(json.dumps(payload))
+        out = subprocess.run([str(EXAMPLE), str(pfile), seed], capture_output=True,
+                             text=True, timeout=60, check=True).stdout
+        envelope, trust = out.split('---TRUST---')
+        return envelope.strip(), trust.strip()
+
+    def set_feed(self, version, sequence, severity, category, affected, now, seed=SEED, tag=None):
+        payload = self.payload(version, sequence, severity, category, affected, now)
+        envelope, trust = self.sign(payload, seed)
+        if tag == 'tampered':
+            env = json.loads(envelope)
+            env['payload']['version'] = '9.9.9'
+            env['payload']['tag'] = 'v9.9.9'
+            envelope = json.dumps(env)
+        (self.feed / 'agent-relay-release-metadata.json').write_text(envelope)
+        (self.feed / 'agent-relay-release-metadata.json').chmod(0o600)
+        if seed == SEED:  # wrong-key cases must not replace the installed trust
+            trust_obj = json.loads(trust)
+            self.trust.write_text(json.dumps(trust_obj))
+            self.trust.chmod(0o600)
+        listing = [{'tag_name': f'v{version}', 'assets': [
+            {'name': 'agent-relay-release-metadata.json', 'id': 1},
+            {'name': self.artifact_name, 'id': 2}]}]
+        (self.feed / 'releases.json').write_text(json.dumps(listing))
+        (self.feed / 'releases.json').chmod(0o600)
+        log = self.feed / 'access.log'
+        if log.exists():
+            log.unlink()
+        return payload
+
+    def access_log(self):
+        log = self.feed / 'access.log'
+        return log.read_text() if log.exists() else ''
+
+    def env(self, now=T0, **extra):
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith('AGENT_RELAY_')}
+        env.update({
+            'HOME': str(self.home),
+            'XDG_STATE_HOME': str(self.state_home),
+            'TMPDIR': str(self.tmpdir),
+            'AGENT_RELAY_RELEASE_TRUST_FILE': str(self.trust),
+            'AGENT_RELAY_RELEASE_FEED_DIR': str(self.feed),
+            'AGENT_RELAY_RELEASE_NOW': str(now),
+        })
+        env.update(extra)
+        return env
+
+    def cli(self, *args, now=T0, expect=0, **extra):
+        r = subprocess.run([str(BINARY), *args], env=self.env(now, **extra),
+                           capture_output=True, text=True, timeout=60)
+        if expect == 0:
+            self.assertEqual(r.returncode, 0, f'{args}: {r.stderr}')
+        return r
+
+    def updates(self, now=T0, **extra):
+        r = self.cli('release', 'updates', '--json', '--installed', '1.2.0',
+                     '--installation', str(self.install), now=now, **extra)
+        # Piped --json output must be pure JSON with nothing unsolicited.
+        return json.loads(r.stdout)
+
+    def check(self, now=T0, **extra):
+        r = self.cli('release', 'updates', '--check', '--json', '--installed', '1.2.0',
+                     '--installation', str(self.install), now=now, **extra)
+        data = json.loads(r.stdout)
+        if 'outcome' not in data and 'checkOutcome' in data:
+            data['outcome'] = data['checkOutcome']  # success returns the listing
+        return data, r
+
+    def pending(self, listing, version=None):
+        rows = [p for p in listing['pending'] if version is None or p['version'] == version]
+        return rows
+
+    # ---------- console helpers ----------
+    def start_console(self, now=T0):
+        inbox, local = self.root / 'inbox', self.root / 'local'
+        for state in (inbox, local):
+            state.mkdir(mode=0o700, exist_ok=True)
+            db = door.connect(state / 'lab.sqlite3')
+            db.close()
+            (state / 'lab.sqlite3').chmod(0o600)
+        path = inbox / 'inbox-profiles.json'
+        path.write_text('["safe"]')
+        path.chmod(0o600)
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
+        self.console_port = port
+        command = [str(BINARY), 'console', '--inbox-state', str(inbox),
+                   '--local-state', str(local), '--port', str(port),
+                   '--release-installation', str(self.install),
+                   '--release-installed', '1.2.0']
+        master, slave = pty.openpty()
+        self.console_master = master
+        self.console_proc = subprocess.Popen(command, env=self.env(now),
+                                             stdout=slave, stderr=slave)
+        os.close(slave)
+        output = b''
+        deadline = time.monotonic() + 15
+        while b'One-time code:' not in output and time.monotonic() < deadline:
+            if select.select([master], [], [], .2)[0]:
+                output += os.read(master, 4096)
+        code = re.search(rb'One-time code: ([A-Za-z0-9_-]+)', output).group(1).decode()
+        self.console_origin = f'http://127.0.0.1:{port}'
+        status, headers, body = self.console_request(
+            'POST', '/api/console/v1/session', {'code': code},
+            {'Origin': self.console_origin})
+        self.assertEqual(status, 200, body)
+        self.console_cookie = headers['Set-Cookie'].split(';')[0]
+        self.console_csrf = json.loads(body)['csrf']
+
+    def stop_console(self):
+        proc = getattr(self, 'console_proc', None)
+        if proc is not None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            self.console_proc = None
+        master = getattr(self, 'console_master', None)
+        if master is not None:
+            os.close(master)
+            self.console_master = None
+
+    def console_request(self, method, path, data=None, headers=None):
+        conn = http.client.HTTPConnection('127.0.0.1', self.console_port, timeout=10)
+        body = json.dumps(data).encode() if data is not None else None
+        h = dict(headers or {})
+        if body is not None:
+            h['Content-Type'] = 'application/json'
+        conn.request(method, path, body, h)
+        response = conn.getresponse()
+        contents = response.read()
+        status, hdr = response.status, dict(response.getheaders())
+        conn.close()
+        return status, hdr, contents
+
+    def console_release(self, action, data):
+        headers = {'Origin': self.console_origin, 'Cookie': self.console_cookie,
+                   'X-Console-CSRF': self.console_csrf}
+        status, _, body = self.console_request(
+            'POST', f'/api/console/v1/release/{action}', data, headers)
+        return status, json.loads(body) if body else {}
+
+    def console_summary_release(self):
+        headers = {'Cookie': self.console_cookie}
+        status, _, body = self.console_request('GET', '/api/console/v1/summary',
+                                                None, headers)
+        self.assertEqual(status, 200, body)
+        return json.loads(body)['release']
+
+    # ---------- the flow ----------
+    def test_signed_discovery_notice_consent_lifecycle(self):
+        # Concurrent manual checks: exactly one feed lookup, one notice.
+        env = self.env(T0, AGENT_RELAY_RELEASE_FEED_DELAY_MS='1500')
+        procs = [subprocess.Popen(
+            [str(BINARY), 'release', 'updates', '--check', '--json',
+             '--installed', '1.2.0', '--installation', str(self.install)],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            for _ in range(3)]
+        outs = [p.communicate(timeout=60) for p in procs]
+        log = self.access_log()
+        self.assertEqual(log.count('lookup releases.json'), 1, log)
+        self.assertNotIn('artifact ', log, 'no artifact bytes fetched before consent')
+        listing = self.updates()
+        rows = self.pending(listing, '1.3.0')
+        self.assertEqual(len(rows), 1, listing)
+        self.assertEqual(rows[0]['state'], 'noticed')
+        self.assertTrue(rows[0]['visible'])
+        digest13 = rows[0]['identityDigest']
+        jitter = listing['jitterSeconds']
+        self.assertTrue(0 <= jitter <= 3600)
+        self.assertEqual(self.updates()['jitterSeconds'], jitter, 'jitter persisted')
+
+        # Worker context is refused outright (no feed, no clock, no output).
+        r = self.cli('release', 'updates', '--check', '--json', '--installed', '1.2.0',
+                     '--installation', str(self.install), expect=None,
+                     AGENT_RELAY_WORKER_TOKEN='worker')
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('owner', r.stderr)
+
+        # Snooze hides until expiry, then shows once again.
+        self.cli('release', 'notice', '--action', 'snooze',
+                 '--identity-digest', digest13, '--installation', str(self.install))
+        self.assertFalse(self.pending(self.updates(now=T0 + 3600), '1.3.0')[0]['visible'])
+        self.assertTrue(self.pending(self.updates(now=T0 + DAY + 1), '1.3.0')[0]['visible'])
+
+        # Skip this version: never prompted again, still listed as skipped.
+        self.cli('release', 'notice', '--action', 'skip',
+                 '--identity-digest', digest13, '--installation', str(self.install),
+                 now=T0 + DAY + 1)
+        listing = self.updates(now=T0 + DAY + 1)
+        self.assertEqual(self.pending(listing, '1.3.0'), [])
+        self.assertIn('1.3.0', listing['skippedVersions'])
+
+        # Disable switch blocks checks (no lookup), enable restores.
+        self.cli('release', 'updates-disable', '--installation', str(self.install),
+                 now=T0 + DAY + 1)
+        before = self.access_log()
+        outcome, _ = self.check(now=T0 + DAY + 2)
+        self.assertEqual(outcome['outcome'], 'disabled')
+        self.assertEqual(self.access_log(), before)
+        self.cli('release', 'updates-enable', '--installation', str(self.install),
+                 now=T0 + DAY + 2)
+
+        # Offline/failure path records failure; listing still works.
+        (self.feed / 'agent-relay-release-metadata.json').unlink()
+        outcome, _ = self.check(now=T0 + DAY + 3)
+        self.assertEqual(outcome['outcome'], 'failure')
+        self.assertGreaterEqual(self.updates(now=T0 + DAY + 3)['failureCount'], 1)
+
+        # v1.4.0 routine: discovered, approved by typed CLI answers over a PTY.
+        self.set_feed(version='1.4.0', sequence=13, severity='routine',
+                      category='feature', affected=[], now=T0 + DAY + 4)
+        outcome, _ = self.check(now=T0 + DAY + 4)
+        self.assertEqual(outcome['outcome'], 'success', outcome)
+        listing = self.updates(now=T0 + DAY + 4)
+        row14 = self.pending(listing, '1.4.0')[0]
+        digest14 = row14['identityDigest']
+        self.approve_via_pty(digest14, '1.4.0', row14['commit'], now=T0 + DAY + 4)
+        listing = self.updates(now=T0 + DAY + 4)
+        self.assertEqual(listing['approved']['identityDigest'], digest14)
+        self.assertNotIn('artifact ', self.access_log(),
+                         'approval itself must not fetch artifact bytes')
+
+        # Console: summary shows the approval; mutations require CSRF+session.
+        self.start_console(now=T0 + DAY + 4)
+        rel = self.console_summary_release()
+        self.assertEqual(rel['approved']['version'], '1.4.0')
+        headers = {'Origin': self.console_origin, 'Cookie': self.console_cookie}
+        status, _, _ = self.console_request('POST', '/api/console/v1/release/check',
+                                             {}, headers)
+        self.assertEqual(status, 403, 'missing CSRF must be refused')
+
+        # Critical-security candidate affects the approved 1.4.0: hold it,
+        # surface 1.6.0 immediately, require a new explicit decision.
+        self.set_feed(version='1.6.0', sequence=15, severity='critical',
+                      category='security', affected=['1.4.0'], now=T0 + DAY + 5)
+        status, body = self.console_release('check', {})
+        self.assertEqual(status, 200, body)
+        listing = self.updates(now=T0 + DAY + 5)
+        held = self.pending(listing, '1.4.0')
+        self.assertEqual(held[0]['state'], 'held')
+        self.assertEqual(held[0]['holdReason'], 'critical_security_affected')
+        crit = self.pending(listing, '1.6.0')[0]
+        self.assertTrue(crit['visible'], 'critical candidate surfaces immediately')
+        self.assertIsNone(listing['approved'], 'held approval no longer authorizes')
+        digest16 = crit['identityDigest']
+        status, body = self.console_release(
+            'approve', {'identityDigest': digest16, 'version': '1.6.0', 'confirm': True})
+        self.assertEqual(status, 200, body)
+        listing = self.updates(now=T0 + DAY + 5)
+        self.assertEqual(listing['approved']['identityDigest'], digest16)
+        self.assertEqual(self.pending(listing, '1.4.0'), [], 'unsafe approval superseded')
+
+        # Newer routine 1.7.0 while 1.6.0 approved: deferred reminder, keep.
+        self.set_feed(version='1.7.0', sequence=16, severity='routine',
+                      category='maintenance', affected=[], now=T0 + DAY + 6)
+        outcome, _ = self.check(now=T0 + DAY + 6)
+        self.assertEqual(outcome['outcome'], 'success', outcome)
+        listing = self.updates(now=T0 + DAY + 6)
+        row17 = self.pending(listing, '1.7.0')[0]
+        self.assertEqual(row17['state'], 'newer_available')
+        self.assertTrue(row17['reminderDeferred'])
+        self.assertEqual(row17['snoozeUntil'], T0 + DAY + 6 + DAY)
+        self.assertEqual(listing['approved']['version'], '1.6.0', 'silence keeps approval')
+        digest17 = row17['identityDigest']
+        status, body = self.console_release('keep', {'identityDigest': digest17})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.updates(now=T0 + DAY + 6)['approved']['identityDigest'], digest16)
+
+        # Cancel 1.6.0: survives console restart.
+        status, body = self.console_release('cancel', {'identityDigest': digest16})
+        self.assertEqual(status, 200, body)
+        self.stop_console()
+        self.start_console(now=T0 + DAY + 6)
+        rel = self.console_summary_release()
+        self.assertIsNone(rel['approved'])
+        self.assertEqual([p for p in rel['pending'] if p['version'] == '1.6.0'], [])
+        self.assertIsNone(self.updates(now=T0 + DAY + 6)['approved'])
+
+        # Approve 1.7.0, then switch to newer routine 1.8.0.
+        status, body = self.console_release(
+            'approve', {'identityDigest': digest17, 'version': '1.7.0', 'confirm': True})
+        self.assertEqual(status, 200, body)
+        self.set_feed(version='1.8.0', sequence=17, severity='routine',
+                      category='feature', affected=[], now=T0 + DAY + 7)
+        outcome, _ = self.check(now=T0 + DAY + 7)
+        self.assertEqual(outcome['outcome'], 'success', outcome)
+        row18 = self.pending(self.updates(now=T0 + DAY + 7), '1.8.0')[0]
+        self.stop_console()
+        self.start_console(now=T0 + DAY + 7)
+        status, body = self.console_release(
+            'switch', {'identityDigest': row18['identityDigest'],
+                       'version': '1.8.0', 'confirm': True})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.updates(now=T0 + DAY + 7)['approved']['version'], '1.8.0')
+        self.stop_console()
+
+        # Tampered envelope and wrong-key signature fail closed, store nothing.
+        self.set_feed(version='1.9.0', sequence=18, severity='routine',
+                      category='feature', affected=[], now=T0 + DAY + 8, tag='tampered')
+        outcome, _ = self.check(now=T0 + DAY + 8)
+        self.assertEqual(outcome['outcome'], 'failure')
+        self.set_feed(version='1.9.0', sequence=18, severity='routine',
+                      category='feature', affected=[], now=T0 + DAY + 8, seed='09' * 32)
+        outcome, _ = self.check(now=T0 + DAY + 8)
+        self.assertEqual(outcome['outcome'], 'failure')
+        self.assertEqual(self.pending(self.updates(now=T0 + DAY + 8), '1.9.0'), [])
+
+        # v1.10.0 is newer than v1.9.0 by semver, not lexicographic order.
+        self.set_feed(version='1.10.0', sequence=19, severity='routine',
+                      category='feature', affected=[], now=T0 + DAY + 9)
+        outcome, _ = self.check(now=T0 + DAY + 9)
+        self.assertEqual(outcome['outcome'], 'success', outcome)
+        listing = self.updates(now=T0 + DAY + 9)
+        self.assertEqual(len(self.pending(listing, '1.10.0')), 1)
+        # A stale v1.9.0 afterwards is rejected by A freshness at fetch
+        # time (highest known version is 1.10.0), and nothing is stored.
+        self.set_feed(version='1.9.0', sequence=20, severity='routine',
+                      category='feature', affected=[], now=T0 + DAY + 10)
+        outcome, _ = self.check(now=T0 + DAY + 10)
+        self.assertEqual(outcome['outcome'], 'failure', outcome)
+        self.assertIn('older', outcome.get('error', ''))
+        self.assertEqual(self.pending(self.updates(now=T0 + DAY + 10), '1.9.0'), [])
+
+        # TTY hint only: piped stderr stays clean, PTY stderr gets the hint.
+        piped = subprocess.run([str(BINARY), 'release', 'updates',
+                                '--installation', str(self.install)],
+                               env=self.env(T0 + DAY + 10), capture_output=True,
+                               text=True, timeout=60)
+        self.assertNotIn('Update available:', piped.stderr)
+        master, slave = pty.openpty()
+        proc = subprocess.Popen([str(BINARY), 'release', 'updates',
+                                 '--installation', str(self.install)],
+                                env=self.env(T0 + DAY + 10), stdin=slave,
+                                stdout=slave, stderr=slave)
+        os.close(slave)
+        out = b''
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and proc.poll() is None:
+                if select.select([master], [], [], .2)[0]:
+                    out += os.read(master, 4096)
+        finally:
+            proc.wait(timeout=10)
+            os.close(master)
+        self.assertIn(b'Update available:', out)
+
+    def approve_via_pty(self, digest, version, commit, now):
+        master, slave = pty.openpty()
+        proc = subprocess.Popen(
+            [str(BINARY), 'release', 'approve-release', '--installation',
+             str(self.install), '--identity-digest', digest],
+            env=self.env(now), stdin=slave, stdout=slave, stderr=slave)
+        os.close(slave)
+        answers = iter([version, commit, 'approve'])
+        out = b''
+        pattern = re.compile(rb'Type the exact release version|Type the exact 40-character commit|Type the word approve')
+        try:
+            deadline = time.monotonic() + 30
+            answered = 0
+            while time.monotonic() < deadline:
+                if select.select([master], [], [], .2)[0]:
+                    chunk = os.read(master, 4096)
+                    if not chunk:
+                        break
+                    out += chunk
+                    while pattern.search(out):
+                        # count prompts seen; answer the next unanswered one
+                        seen = len(pattern.findall(out))
+                        if seen > answered:
+                            os.write(master, (next(answers) + '\n').encode())
+                            answered += 1
+                        else:
+                            break
+                if proc.poll() is not None:
+                    break
+        finally:
+            proc.wait(timeout=10)
+            os.close(master)
+        self.assertEqual(proc.returncode, 0, out.decode(errors='replace'))
+        self.assertIn(b'Consent recorded', out)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
