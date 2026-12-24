@@ -1,9 +1,9 @@
 //! Point-in-time snapshot of application data for incompatible upgrades.
 //!
-//! A snapshot is taken only when the candidate cannot read the current data
-//! schema (`release_schema::requires_snapshot`), after quiescence and before
-//! the executable or schema is touched. SQLite databases are copied with the
-//! backup API and integrity-checked; affected configuration and user
+//! A snapshot is taken when the candidate does not both read and write the
+//! current data schema (`release_schema::requires_snapshot`), after quiescence
+//! and before the executable or schema is touched. SQLite databases are copied
+//! with the backup API and integrity-checked; affected configuration and user
 //! artifacts are copied with their modes. Updater-owned state (the intake
 //! queue, notices, consent, device id, locks, and the `update/` journal
 //! itself) is excluded so a rollback never resurrects or drops queued work.
@@ -186,18 +186,19 @@ fn integrity_ok(conn: &rusqlite::Connection) -> Result<(), String> {
 }
 
 /// Create the snapshot for a transaction, or report `skipped` when the
-/// candidate is backward-compatible with the current schema. Refuses before
-/// writing anything when free disk space cannot cover the snapshot.
+/// candidate both reads and writes the current schema. Refuses before writing
+/// anything when free disk space cannot cover the snapshot.
 pub(crate) fn create_snapshot(
     state: &Path,
     transaction_id: &str,
     revision: &str,
     identity_digest: &str,
+    candidate_data_schema: u32,
     candidate_reads: &[u32],
     agents_json: Option<&Path>,
     prior_executable: Option<&Path>,
 ) -> Result<Value, String> {
-    create_snapshot_with_space(state, transaction_id, revision, identity_digest, candidate_reads, agents_json, prior_executable, |p| free_space(p))
+    create_snapshot_with_space(state, transaction_id, revision, identity_digest, candidate_data_schema, candidate_reads, agents_json, prior_executable, |p| free_space(p))
 }
 
 pub(crate) fn create_snapshot_with_space<F: Fn(&Path) -> Result<u64, String>>(
@@ -205,6 +206,7 @@ pub(crate) fn create_snapshot_with_space<F: Fn(&Path) -> Result<u64, String>>(
     transaction_id: &str,
     revision: &str,
     identity_digest: &str,
+    candidate_data_schema: u32,
     candidate_reads: &[u32],
     agents_json: Option<&Path>,
     prior_executable: Option<&Path>,
@@ -217,8 +219,8 @@ pub(crate) fn create_snapshot_with_space<F: Fn(&Path) -> Result<u64, String>>(
         return Err("invalid revision for snapshot".into());
     }
     let current = crate::release_schema::CURRENT_DATA_SCHEMA;
-    if !crate::release_schema::requires_snapshot(candidate_reads, current) {
-        return Ok(json!({"skipped": true, "reason": "backward_compatible", "dataSchema": current}));
+    if !crate::release_schema::requires_snapshot(candidate_data_schema, candidate_reads, current) {
+        return Ok(json!({"skipped": true, "reason": "backward_compatible", "dataSchema": current, "candidateDataSchema": candidate_data_schema}));
     }
     let dir = snapshot_dir(state, transaction_id);
     let manifest_path = dir.join(MANIFEST_NAME);
@@ -273,6 +275,7 @@ pub(crate) fn create_snapshot_with_space<F: Fn(&Path) -> Result<u64, String>>(
         "revision": revision,
         "identityDigest": identity_digest,
         "dataSchema": current,
+        "candidateDataSchema": candidate_data_schema,
         "createdAt": now,
         "entries": entries,
     });
@@ -388,8 +391,8 @@ mod tests {
             fs::write(state.join("executions.lock"), b"").unwrap();
             Self { root, state, agents }
         }
-        fn create(&self, reads: &[u32]) -> Result<Value, String> {
-            create_snapshot_with_space(&self.state, "tx-1", &"a".repeat(40), "digest-1", reads, Some(&self.agents), None, |_| Ok(u64::MAX))
+        fn create(&self, candidate_schema: u32, reads: &[u32]) -> Result<Value, String> {
+            create_snapshot_with_space(&self.state, "tx-1", &"a".repeat(40), "digest-1", candidate_schema, reads, Some(&self.agents), None, |_| Ok(u64::MAX))
         }
     }
     impl Drop for Fixture {
@@ -399,11 +402,12 @@ mod tests {
     #[test]
     fn compatible_candidate_skips_snapshot() {
         let f = Fixture::new();
-        let out = f.create(&[1, 2]).unwrap();
+        let out = f.create(1, &[1]).unwrap();
         assert_eq!(out["skipped"], true);
         assert!(!snapshot_dir(&f.state, "tx-1").exists());
-        // Default build is schema 1; reads [2] is incompatible there.
-        let out = f.create(&[2]).unwrap();
+        // Default build is schema 1; a new write schema is incompatible even
+        // when the candidate can still read schema 1.
+        let out = f.create(2, &[1, 2]).unwrap();
         assert_eq!(out["schema"], SNAPSHOT_SCHEMA);
         assert!(snapshot_dir(&f.state, "tx-1").join("manifest.json").exists());
     }
@@ -411,7 +415,7 @@ mod tests {
     #[test]
     fn snapshot_copies_data_and_excludes_updater_state() {
         let f = Fixture::new();
-        let manifest = f.create(&[2]).unwrap();
+        let manifest = f.create(2, &[2]).unwrap();
         let paths: Vec<&str> = manifest["entries"].as_array().unwrap().iter().map(|e| e["path"].as_str().unwrap()).collect();
         assert!(paths.contains(&"executions.sqlite3"));
         assert!(paths.contains(&"agents.json"));
@@ -425,13 +429,13 @@ mod tests {
         assert_eq!(manifest["revision"], "a".repeat(40));
         assert!(verify_snapshot(&f.state, "tx-1").is_ok());
         // A second create is idempotent and returns the verified manifest.
-        assert_eq!(f.create(&[2]).unwrap()["schema"], SNAPSHOT_SCHEMA);
+        assert_eq!(f.create(2, &[2]).unwrap()["schema"], SNAPSHOT_SCHEMA);
     }
 
     #[test]
     fn restore_returns_prior_data_and_tampering_is_refused() {
         let f = Fixture::new();
-        f.create(&[2]).unwrap();
+        f.create(2, &[2]).unwrap();
         // Mutate live data as a failed migrated build would.
         let db = rusqlite::Connection::open(f.state.join("executions.sqlite3")).unwrap();
         db.execute("UPDATE t SET v='after' WHERE id='id-1'", []).unwrap();
@@ -453,7 +457,7 @@ mod tests {
     #[test]
     fn insufficient_space_refuses_before_writing() {
         let f = Fixture::new();
-        let err = create_snapshot_with_space(&f.state, "tx-1", &"a".repeat(40), "digest-1", &[2], Some(&f.agents), None, |_| Ok(0)).unwrap_err();
+        let err = create_snapshot_with_space(&f.state, "tx-1", &"a".repeat(40), "digest-1", 2, &[2], Some(&f.agents), None, |_| Ok(0)).unwrap_err();
         assert!(err.contains("insufficient_space_for_snapshot"), "{err}");
         assert!(!snapshot_dir(&f.state, "tx-1").join("manifest.json").exists());
     }
@@ -464,7 +468,7 @@ mod tests {
         #[allow(unused_imports)]
         use std::os::unix::fs::symlink;
         symlink("/etc/hosts", f.state.join("artifacts/link")).unwrap();
-        let err = f.create(&[2]).unwrap_err();
+        let err = f.create(2, &[2]).unwrap_err();
         assert!(err.contains("symlink"), "{err}");
     }
 
@@ -481,7 +485,7 @@ mod tests {
             let exec = rusqlite::Connection::open(f.state.join("executions.sqlite3")).unwrap();
             exec.execute_batch("CREATE TABLE deliveries(task_id TEXT PRIMARY KEY, state TEXT); INSERT INTO deliveries VALUES ('task-9','pending');").unwrap();
         }
-        f.create(&[2]).unwrap();
+        f.create(2, &[2]).unwrap();
         // Migrated (schema 2) build rewrites data in place.
         {
             let db = rusqlite::Connection::open(f.state.join("teams.sqlite3")).unwrap();
@@ -514,7 +518,7 @@ mod tests {
             let q = crate::intake_queue::IntakeQueue::open(&f.state).unwrap();
             q.enqueue("owner", "", "req-1", &fp, &request.to_string(), "task-queued", "2026-01-01T00:00:00+00:00").unwrap();
         }
-        let manifest = f.create(&[2]).unwrap();
+        let manifest = f.create(2, &[2]).unwrap();
         let paths: Vec<&str> = manifest["entries"].as_array().unwrap().iter().map(|e| e["path"].as_str().unwrap()).collect();
         assert!(!paths.iter().any(|p| p.contains("intake-queue")), "snapshot excludes the intake queue: {paths:?}");
         let snap_files: Vec<String> = fs::read_dir(snapshot_dir(&f.state, "tx-1")).unwrap()

@@ -202,6 +202,18 @@ impl IntakeQueue {
             Ok(())
         }).map_err(|e| match e { EnqueueError::StorageFull(m) | EnqueueError::Other(m) => m, _ => "mark failed failed".into() })
     }
+    /// Close a committed transfer that failed drain-time revalidation. No
+    /// task was launched (journal has no record), so the entry is failed with
+    /// the exact reason like an ordinarily queued rejection; the transfer row
+    /// is retired from `committed` so later drains cannot adopt it.
+    pub(crate) fn reject_transfer(&self, task_id: &str, reason: &str) -> Result<(), String> {
+        self.with_tx(|db| {
+            db.execute("UPDATE entries SET status='failed', failure=?2 WHERE task_id=?1", params![task_id, reason]).map_err(EnqueueError::from_sql)?;
+            db.execute("UPDATE transfers SET state='ambiguous' WHERE task_id=?1", params![task_id]).map_err(EnqueueError::from_sql)?;
+            db.execute("UPDATE dedupe SET status='failed', updated_at=?2 WHERE task_id=?1", params![task_id, now_rfc3339()]).map_err(EnqueueError::from_sql)?;
+            Ok(())
+        }).map_err(|e| match e { EnqueueError::StorageFull(m) | EnqueueError::Other(m) => m, _ => "reject transfer failed".into() })
+    }
     pub(crate) fn mark_ambiguous(&self, task_id: &str, reason: &str) -> Result<(), String> {
         self.with_tx(|db| {
             db.execute("UPDATE entries SET status='ambiguous', failure=?2 WHERE task_id=?1", params![task_id, reason]).map_err(EnqueueError::from_sql)?;
