@@ -1,7 +1,7 @@
 # Durable intake queue
 
-Status: D1 on `feat/721-intake-queue`. D2–D4 (fingerprint refinement,
-normal-path dedupe, drain/transfer) build on this store.
+Status: D1–D4 on the `feat/721-intake-*` stack (queue, fingerprint,
+uniqueness, drain).
 
 ## What it is
 
@@ -102,7 +102,43 @@ rows past `retain_until` arrives with D3/D4.
   (`AGENT_RELAY_MAX_BODY_BYTES`, default 1 MiB).
 - One queue per service state dir/installation.
 
-## Not yet in this step
+## Drain / transfer (D4)
 
-- D4: `drain_after_healthy` transfer into the engine after the barrier
-  clears, with cancel/authorization/compatibility rechecks.
+`Engine::drain_intake` runs only when the update gate is free. Triggers:
+service startup (after the gate refresh + team recovery), `POST
+/v1/admin/update/state` when the refreshed barrier is gone, and drain
+`DELETE` clearing the hold. Each trigger spawns the drain in a thread and
+rechecks the live gate; a process-wide drain lock makes concurrent
+triggers harmless (at most one pass runs).
+
+For each queued entry, in receipt order:
+
+1. Rechecks: entry still `queued` (cancelled entries are never launched),
+   authorization (owner installation match; worker parent still running
+   and delegating to the target agent), compatibility (agent exists,
+   input/timeout valid, read-only supported for the agent type, policy
+   resolves). Failures mark the entry `failed` durably with a reason,
+   surfaced via `GET /v1/tasks/:id` (`status`/`failure`); nothing is
+   silently dropped.
+2. Transfer commit: one SQLite transaction inserts the `transfers` row
+   (`state='committed'`, with the exact stored submission) and flips
+   entry+dedupe to `transferred`. Only after that commit does the engine
+   adopt the preassigned task id: journal record first, then in-memory
+   insertion and normal dispatch. A successful hand-off marks the
+   transfer `dispatched`.
+3. Crash recovery (next drain pass): a `committed` transfer whose task
+   already exists in the engine or journal is reconciled to `dispatched`
+   without launching again; a committed transfer with no task record is
+   re-adopted exactly once from the stored submission; an adoption
+   failure after the transfer commit marks entry+transfer `ambiguous`
+   (counted as `intakeAmbiguous` in `/v1/status`) for reconciliation and
+   is never silently relaunched. Duplicate drain/replay therefore never
+   spawns a second adapter for one logical task.
+
+The queue DB is never written by two application versions at once: the
+barrier keeps admission closed during an update, and the drain runs only
+after the final version is serving. Entries are stored as
+`{"data": <enriched task>, "request": <original submission>}` so adoption
+restores both the visible shape and the exact dedupe-comparable request.
+Exactly-once external side effects are not promised: they depend on the
+agent adapter, as with normal tasks.

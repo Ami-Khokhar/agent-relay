@@ -86,7 +86,9 @@ class UpdateState(unittest.TestCase):
             write_live()
             process = start()
             try:
-                self.assertEqual(request('POST', '/v1/tasks', {'agentId': 'echo', 'input': 'blocked'})[0], 503)
+                status, queued = request('POST', '/v1/tasks', {'agentId': 'echo', 'input': 'blocked'})
+                self.assertEqual(status, 202)
+                self.assertTrue(queued['durableQueued'])
                 self.assertEqual(request('POST', '/v1/workflows', {'name': 'blocked', 'steps': []})[0], 503)
                 self.assertEqual(request('POST', '/v1/teams', {})[0], 503)
                 self.assertEqual(request('POST', '/v1/teams/run/dispatch', {})[0], 503)
@@ -116,13 +118,17 @@ class UpdateState(unittest.TestCase):
                 status, replay = request('POST', '/v1/tasks', task)
                 self.assertEqual(status, 200)
                 self.assertEqual(replay['id'], created['id'])
-                self.assertEqual(request('POST', '/v1/tasks', {'agentId': 'echo', 'input': 'new'})[0], 503)
+                status, queued_new = request('POST', '/v1/tasks', {'agentId': 'echo', 'input': 'new'})
+                self.assertEqual(status, 202)
+                self.assertTrue(queued_new['durableQueued'])
             finally:
                 stop(process)
             process = start()
             try:
                 self.assertTrue(request('GET', '/v1/admin/update/state')[1]['admissionClosed'])
-                self.assertEqual(request('POST', '/v1/tasks', {'agentId': 'echo', 'input': 'blocked'})[0], 503)
+                status, queued2 = request('POST', '/v1/tasks', {'agentId': 'echo', 'input': 'blocked'})
+                self.assertEqual(status, 202)
+                self.assertTrue(queued2['durableQueued'])
             finally:
                 stop(process)
 

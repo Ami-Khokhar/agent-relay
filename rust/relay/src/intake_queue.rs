@@ -59,7 +59,11 @@ fn env_usize(name: &str, default: usize) -> usize { std::env::var(name).ok().and
 #[derive(Debug, Clone)]
 pub(crate) struct Entry { pub task_id: String, pub submitter_id: String, pub workspace_id: String, pub client_task_id: String, pub fingerprint: String, pub status: String, pub request_json: String, pub receipt_at: String, pub failure: Option<String> }
 impl Entry {
-    pub(crate) fn request(&self) -> Value { serde_json::from_str(&self.request_json).unwrap_or(Value::Null) }
+    pub(crate) fn request(&self) -> Value { self.parsed().get("data").cloned().unwrap_or_else(|| self.parsed()) }
+    fn parsed(&self) -> Value { serde_json::from_str(&self.request_json).unwrap_or(Value::Null) }
+    /// Original submission request (pre-enrichment), when stored wrapped {data,request}.
+    pub(crate) fn submission_request(&self) -> Value { self.parsed().get("request").cloned().unwrap_or_else(|| self.request()) }
+    pub(crate) fn is_wrapped(&self) -> bool { self.parsed().get("request").is_some() }
     pub(crate) fn visible(&self) -> Value {
         let mut v = self.request();
         let Some(obj) = v.as_object_mut() else { return json!({"id":self.task_id,"status":self.status_for_shape(),"createdAt":self.receipt_at}); };
@@ -172,6 +176,38 @@ impl IntakeQueue {
     }
     pub(crate) fn get_dedupe_by_task(&self, task_id: &str) -> Result<Option<Entry>, String> {
         self.with_db(|db| db.query_row("SELECT task_id,submitter_id,workspace_id,client_task_id,fingerprint,status,request_json,first_receipt_at FROM dedupe WHERE task_id=?1", params![task_id], |r| Ok(Entry { task_id: r.get(0)?, submitter_id: r.get(1)?, workspace_id: r.get(2)?, client_task_id: r.get(3)?, fingerprint: r.get(4)?, status: r.get(5)?, request_json: r.get(6)?, receipt_at: r.get(7)?, failure: None })).optional().map_err(|e| e.to_string()))
+    }
+    /// Commit transfer + entry/dedupe status in one transaction, before engine adoption.
+    pub(crate) fn commit_transfer(&self, task_id: &str, transfer_id: &str, committed_at: &str, application_json: &str) -> Result<(), String> {
+        self.with_tx(|db| {
+            db.execute("INSERT OR IGNORE INTO transfers(task_id,transfer_id,committed_at,application_task_json,state) VALUES(?1,?2,?3,?4,'committed')", params![task_id, transfer_id, committed_at, application_json]).map_err(EnqueueError::from_sql)?;
+            db.execute("UPDATE entries SET status='transferred', transferred_at=?2 WHERE task_id=?1 AND status='queued'", params![task_id, committed_at]).map_err(EnqueueError::from_sql)?;
+            db.execute("UPDATE dedupe SET status='transferred', updated_at=?2 WHERE task_id=?1", params![task_id, committed_at]).map_err(EnqueueError::from_sql)?;
+            Ok(())
+        }).map_err(|e| match e { EnqueueError::StorageFull(m) | EnqueueError::Other(m) => m, _ => "transfer commit failed".into() })
+    }
+    pub(crate) fn mark_dispatched(&self, task_id: &str) -> Result<(), String> { self.with_db(|db| { db.execute("UPDATE transfers SET state='dispatched' WHERE task_id=?1", params![task_id]).map_err(|e| e.to_string())?; Ok(()) }) }
+    pub(crate) fn mark_failed(&self, task_id: &str, reason: &str) -> Result<(), String> {
+        self.with_tx(|db| {
+            db.execute("UPDATE entries SET status='failed', failure=?2 WHERE task_id=?1", params![task_id, reason]).map_err(EnqueueError::from_sql)?;
+            db.execute("UPDATE dedupe SET status='failed', updated_at=?2 WHERE task_id=?1", params![task_id, now_rfc3339()]).map_err(EnqueueError::from_sql)?;
+            Ok(())
+        }).map_err(|e| match e { EnqueueError::StorageFull(m) | EnqueueError::Other(m) => m, _ => "mark failed failed".into() })
+    }
+    pub(crate) fn mark_ambiguous(&self, task_id: &str, reason: &str) -> Result<(), String> {
+        self.with_tx(|db| {
+            db.execute("UPDATE entries SET status='ambiguous', failure=?2 WHERE task_id=?1", params![task_id, reason]).map_err(EnqueueError::from_sql)?;
+            db.execute("UPDATE transfers SET state='ambiguous' WHERE task_id=?1", params![task_id]).map_err(EnqueueError::from_sql)?;
+            db.execute("UPDATE dedupe SET status='ambiguous', updated_at=?2 WHERE task_id=?1", params![task_id, now_rfc3339()]).map_err(EnqueueError::from_sql)?;
+            Ok(())
+        }).map_err(|e| match e { EnqueueError::StorageFull(m) | EnqueueError::Other(m) => m, _ => "mark ambiguous failed".into() })
+    }
+    pub(crate) fn list_transfers(&self, state: &str) -> Result<Vec<(String, String, String)>, String> {
+        self.with_db(|db| { let mut st = db.prepare("SELECT task_id,state,application_task_json FROM transfers WHERE state=?1 ORDER BY committed_at").map_err(|e| e.to_string())?; let rows = st.query_map(params![state], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).map_err(|e| e.to_string())?; let mut out = Vec::new(); for r in rows { out.push(r.map_err(|e| e.to_string())?); } Ok(out) })
+    }
+    pub(crate) fn ambiguous_count(&self) -> Result<usize, String> { self.with_db(|db| Ok(db.query_row("SELECT COUNT(*) FROM entries WHERE status='ambiguous'", [], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())? as usize)) }
+    pub(crate) fn list_transferred(&self, limit: usize) -> Result<Vec<Entry>, String> {
+        self.with_db(|db| { let mut st = db.prepare(&format!("SELECT {} FROM entries WHERE status IN ('transferred','ambiguous') ORDER BY receipt_at, task_id LIMIT ?1", Self::ENTRY_COLS)).map_err(|e| e.to_string())?; let rows = st.query_map(params![limit as i64], Self::row_entry).map_err(|e| e.to_string())?; let mut out = Vec::new(); for r in rows { out.push(r.map_err(|e| e.to_string())?); } Ok(out) })
     }
     pub(crate) fn prune(&self, now: &str) -> Result<(), String> { self.with_db(|db| Self::prune_dedupe(db, now).map_err(|e| match e { EnqueueError::StorageFull(m) | EnqueueError::Other(m) => m, _ => "prune failed".into() })) }
     pub(crate) fn queued_count(&self) -> Result<usize, String> { self.with_db(|db| Ok(db.query_row("SELECT COUNT(*) FROM entries WHERE status='queued'", [], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())? as usize)) }
