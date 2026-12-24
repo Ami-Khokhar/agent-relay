@@ -93,12 +93,15 @@ impl EnqueueError {
 #[allow(dead_code)]
 pub(crate) struct Enqueued { pub task_id: String, pub receipt_at: String, pub status: String, pub replay: bool }
 
-pub(crate) struct IntakeQueue { dir: PathBuf, max: usize, retain_secs: i64 }
+pub(crate) struct IntakeQueue { dir: PathBuf, max: usize, retain_secs: i64, fault_full: bool }
 struct LockGuard(File);
 impl Drop for LockGuard { fn drop(&mut self) { unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) }; } }
 impl IntakeQueue {
     pub(crate) fn open(dir: &Path) -> Result<Self, String> {
-        let q = Self { dir: dir.to_owned(), max: env_usize("AGENT_RELAY_MAX_INTAKE_QUEUE", DEFAULT_MAX).max(1), retain_secs: env_usize("AGENT_RELAY_INTAKE_RETAIN_SECS", DEFAULT_RETAIN_SECS as usize) as i64 };
+        // Test-only fault injection: AGENT_RELAY_INTAKE_FAULT=storage_full
+        // makes enqueue/reserve fail inside the transaction (rolled back,
+        // no partial row) with SQLITE_FULL, exercising the 507 path.
+        let q = Self { dir: dir.to_owned(), max: env_usize("AGENT_RELAY_MAX_INTAKE_QUEUE", DEFAULT_MAX).max(1), retain_secs: env_usize("AGENT_RELAY_INTAKE_RETAIN_SECS", DEFAULT_RETAIN_SECS as usize) as i64, fault_full: std::env::var("AGENT_RELAY_INTAKE_FAULT").as_deref() == Ok("storage_full") };
         q.with_db(|db| db.execute_batch(concat!(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;",
             "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
@@ -149,6 +152,7 @@ impl IntakeQueue {
             if queued as usize >= self.max { return Err(EnqueueError::Full); }
             db.execute("INSERT INTO entries(entry_id,submitter_id,workspace_id,client_task_id,fingerprint,fingerprint_version,task_id,request_json,receipt_at,status) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'queued')", params![task_id, submitter, workspace, client_task_id, fingerprint, FINGERPRINT_VERSION, task_id, request_json, receipt_at]).map_err(EnqueueError::from_sql)?;
             db.execute("INSERT INTO dedupe(submitter_id,workspace_id,client_task_id,fingerprint,fingerprint_version,task_id,status,first_receipt_at,updated_at,retain_until,request_json) VALUES(?1,?2,?3,?4,?5,?6,'queued',?7,?7,?8,?9)", params![submitter, workspace, client_task_id, fingerprint, FINGERPRINT_VERSION, task_id, receipt_at, retain_until, request_json]).map_err(EnqueueError::from_sql)?;
+            if self.fault_full { return Err(EnqueueError::StorageFull("SQLITE_FULL (injected test fault)".into())); }
             Ok(Enqueued { task_id: task_id.to_owned(), receipt_at: receipt_at.to_owned(), status: "queued".into(), replay: false })
         })
     }
@@ -167,6 +171,7 @@ impl IntakeQueue {
                 return Ok(Enqueued { task_id: row.1, receipt_at: row.3, status: row.2, replay: true });
             }
             db.execute("INSERT INTO dedupe(submitter_id,workspace_id,client_task_id,fingerprint,fingerprint_version,task_id,status,first_receipt_at,updated_at,retain_until,request_json) VALUES(?1,?2,?3,?4,?5,?6,'queued',?7,?7,?8,?9)", params![submitter, workspace, client_task_id, fingerprint, FINGERPRINT_VERSION, task_id, receipt_at, retain_until, request_json]).map_err(EnqueueError::from_sql)?;
+            if self.fault_full { return Err(EnqueueError::StorageFull("SQLITE_FULL (injected test fault)".into())); }
             Ok(Enqueued { task_id: task_id.to_owned(), receipt_at: receipt_at.to_owned(), status: "queued".into(), replay: false })
         })
     }
@@ -339,6 +344,49 @@ mod tests {
         assert!(matches!(q.enqueue("owner", "", "b", &fingerprint(&r), &r.to_string(), "t2", "2026-01-01T00:00:00+00:00"), Err(EnqueueError::Full)));
         let c = q.cancel_entry("t1", "2026-01-02T00:00:00+00:00").unwrap().unwrap();
         assert_eq!(c.status, "cancelled"); assert_eq!(q.list_queued(10).unwrap().len(), 0);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn injected_storage_full_rejects_without_partial_row() {
+        let dir = tmp(); let mut q = IntakeQueue::open(&dir).unwrap(); q.fault_full = true; let r = req("x");
+        let fp = fingerprint(&r);
+        assert!(matches!(q.enqueue("owner", "", "k1", &fp, &r.to_string(), "t1", "2026-01-01T00:00:00+00:00"), Err(EnqueueError::StorageFull(_))), "enqueue reports storage full");
+        assert_eq!(q.queued_count().unwrap(), 0, "no acknowledged entry");
+        assert!(q.get_entry("t1").unwrap().is_none(), "no partial entry row");
+        assert!(q.get_dedupe_by_task("t1").unwrap().is_none(), "no partial dedupe row");
+        assert!(matches!(q.reserve_normal("owner", "", "k2", &fp, "t2", "2026-01-01T00:00:00+00:00", &r.to_string()), Err(EnqueueError::StorageFull(_))), "normal path reports storage full");
+        assert!(q.get_dedupe_by_task("t2").unwrap().is_none(), "no partial reservation");
+        // Fault cleared: the same submission succeeds (retry contract).
+        q.fault_full = false;
+        q.enqueue("owner", "", "k1", &fp, &r.to_string(), "t1", "2026-01-01T00:00:00+00:00").unwrap();
+        assert_eq!(q.queued_count().unwrap(), 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn committed_transfer_missing_task_marks_ambiguous_and_never_requeues() {
+        let dir = tmp(); let q = IntakeQueue::open(&dir).unwrap(); let r = req("x");
+        q.enqueue("owner", "", "k1", &fingerprint(&r), &r.to_string(), "t1", "2026-01-01T00:00:00+00:00").unwrap();
+        q.commit_transfer("t1", "xfer-1", "2026-01-01T01:00:00+00:00", &r.to_string()).unwrap();
+        // Adoption finds no task record: engine marks ambiguous.
+        q.mark_ambiguous("t1", "transfer_without_task").unwrap();
+        assert_eq!(q.ambiguous_count().unwrap(), 1, "surfaced in intakeAmbiguous counts");
+        assert_eq!(q.list_queued(10).unwrap().len(), 0, "never silently relaunched as queued");
+        let e = q.get_entry("t1").unwrap().unwrap();
+        assert_eq!(e.status, "ambiguous");
+        assert_eq!(q.list_transfers("ambiguous").unwrap().len(), 1);
+        assert_eq!(q.queued_count().unwrap(), 0);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn same_client_id_scopes_per_submitter_and_workspace() {
+        let dir = tmp(); let q = IntakeQueue::open(&dir).unwrap(); let r = req("x"); let fp = fingerprint(&r);
+        q.enqueue("owner:dev", "ws-a", "shared", &fp, &r.to_string(), "t1", "2026-01-01T00:00:00+00:00").unwrap();
+        q.enqueue("worker:parent-1", "ws-a", "shared", &fp, &r.to_string(), "t2", "2026-01-01T00:00:00+00:00").unwrap();
+        q.enqueue("team:t1:p1", "ws-a", "shared", &fp, &r.to_string(), "t3", "2026-01-01T00:00:00+00:00").unwrap();
+        q.enqueue("owner:dev", "ws-b", "shared", &fp, &r.to_string(), "t4", "2026-01-01T00:00:00+00:00").unwrap();
+        assert_eq!(q.queued_count().unwrap(), 4, "two identities may reuse one local request id");
+        let replay = q.enqueue("worker:parent-1", "ws-a", "shared", &fp, &r.to_string(), "t9", "2026-01-02T00:00:00+00:00").unwrap();
+        assert!(replay.replay && replay.task_id == "t2");
         std::fs::remove_dir_all(dir).ok();
     }
 }
