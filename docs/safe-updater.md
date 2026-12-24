@@ -199,6 +199,23 @@ Known deviation from the frozen contract: deferral at prepare time leaves
 no transaction yet (rather than a `prepared` one), because the #697 journal
 model treats a live `prepared` record as admission-closed by itself.
 
+## Incompatible-schema snapshot (lane C2)
+
+When the candidate's signed metadata (`readsDataSchemas`) does not contain
+the running build's `CURRENT_DATA_SCHEMA`, preflight takes a snapshot before
+any phase transition or executable swap: SQLite backup-API copies of
+`executions.sqlite3`/`teams.sqlite3` (integrity-checked) plus `agents.json`,
+`app-schema.json`, and `artifacts/` (modes preserved, symlinks refused) under
+`$STATE/update/<transactionId>/snapshot/` with an
+`agent-relay.release-snapshot/v1` manifest recording digests, sizes, modes,
+transaction, revision, and identity digest. Free space is checked with
+`statvfs` first (snapshot bytes x 1.1 plus 16 MiB); on shortage activation is
+refused with `insufficient_space_for_snapshot` before anything is written.
+Excluded from the snapshot and from restore: `intake-queue.sqlite3*`,
+`update/`, `release-notices*`, consent and device state, `*.lock`, and `mcp/`
+so queued durable work and updater state survive a rollback untouched.
+Backward-compatible candidates skip the snapshot entirely.
+
 ## Relation to the legacy updater and to automatic checks
 
 `scripts/update.sh` is the legacy manual flow: it fast-forwards the source
