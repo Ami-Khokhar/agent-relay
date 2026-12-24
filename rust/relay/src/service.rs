@@ -4,7 +4,10 @@ use std::{
     fs,
     io::{Read, Write},
     path::PathBuf,
-    sync::{mpsc, Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 use tiny_http::{Response, Server, StatusCode};
@@ -166,6 +169,11 @@ struct TeamContext<'a> {
 }
 
 const ORDINARY_HTTP_WORKERS: usize = 8;
+// Bounded hand-off between the dispatcher and the ordinary pool. When it
+// is full the dispatcher stops accepting classification work and the
+// listen backlog applies backpressure; the queue can never grow past
+// this. Watch requests never enter it.
+const ORDINARY_QUEUE_CAPACITY: usize = 64;
 const SSE_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy)]
@@ -882,6 +890,96 @@ fn route_team_participant(
     }
 }
 
+// One accepted request handed from the dispatcher to a worker pool.
+// `pre_body` is set only for POST /v1/tasks, whose body the dispatcher
+// read (bounded by the body limit) to classify a body `waitMs` before
+// any worker was occupied.
+struct HttpJob {
+    req: tiny_http::Request,
+    pre_body: Option<Vec<u8>>,
+}
+
+// Server-side cap on simultaneously admitted blocking waits. The permit
+// is held for the whole handler run and released on drop, including
+// when the client disconnects and the response write fails.
+struct WatchPermit {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for WatchPermit {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn try_acquire_watch(active: &Arc<AtomicUsize>) -> Option<WatchPermit> {
+    let mut current = active.load(Ordering::SeqCst);
+    loop {
+        if current >= crate::task_resources::MAX_WATCHES {
+            return None;
+        }
+        match active.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => return Some(WatchPermit { active: active.clone() }),
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+fn valid_wait_ms(value: Option<&String>) -> bool {
+    value
+        .and_then(|v| v.parse::<u64>().ok())
+        .is_some_and(|n| (1..=600000).contains(&n))
+}
+
+// Blocking-wait forms, recognized from the request line alone. POST
+// /v1/tasks carries its wait in the body and is classified by the
+// dispatcher after reading that body. Invalid wait values return 400
+// immediately in the handlers, so they stay ordinary and keep the
+// existing error semantics. The outcome stream holds its worker for
+// the life of the stream, so it is blocking too.
+fn is_blocking_request(
+    method: &str,
+    path: &str,
+    query: &BTreeMap<String, String>,
+) -> bool {
+    if path == "/v1/outcomes/stream" {
+        return true;
+    }
+    if method != "GET" {
+        return false;
+    }
+    if path.starts_with("/v1/tasks/") {
+        return valid_wait_ms(query.get("waitMs"));
+    }
+    if path.starts_with("/v1/workflows/") {
+        // `/wait` blocks on a default wait even without a waitMs parameter.
+        return path.ends_with("/wait")
+            || query
+                .get("waitMs")
+                .is_some_and(|v| v.parse::<u64>().is_ok_and(|n| n > 0));
+    }
+    false
+}
+
+fn body_wait_is_blocking(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(bytes)
+        .ok()
+        .and_then(|body| body.get("waitMs").and_then(Value::as_u64))
+        .is_some_and(|n| (1..=600000).contains(&n))
+}
+
+fn respond_json(req: tiny_http::Request, status: u16, body: Value) {
+    let response = Response::from_string(body.to_string())
+        .with_status_code(StatusCode(status))
+        .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap());
+    let _ = req.respond(response);
+}
+
 pub fn run() -> Result<(), String> {
     let host = env("AGENT_RELAY_HOST", "A2A_RELAY_HOST").unwrap_or("127.0.0.1".into());
     if host != "127.0.0.1" && host != "localhost" && host != "::1" {
@@ -958,10 +1056,24 @@ pub fn run() -> Result<(), String> {
     let stream_counts: StreamCounts = Arc::new(Mutex::new(HashMap::new()));
     let stream_cfg = stream_config();
     let mut workers = Vec::new();
-    // Blocking task watches (waitMs) get one extra worker each past the
-    // ordinary pool so they cannot starve ordinary requests.
-    for _ in 0..(ORDINARY_HTTP_WORKERS + crate::task_resources::MAX_WATCHES) {
-        let server = server.clone();
+    // One dispatcher thread owns recv() and classification, so a blocking
+    // request can never occupy an ordinary worker: ordinary requests go
+    // to a reserved ordinary pool, and blocking waits (waitMs long polls
+    // and the outcome stream) are admitted server-side up to
+    // MAX_WATCHES on a dedicated watch pool. Above that cap the
+    // dispatcher rejects promptly with 503 instead of queueing.
+    let (ordinary_tx, ordinary_rx) = mpsc::sync_channel(ORDINARY_QUEUE_CAPACITY);
+    let (watch_tx, watch_rx) =
+        mpsc::sync_channel::<(HttpJob, Option<WatchPermit>)>(crate::task_resources::MAX_WATCHES);
+    let ordinary_rx = Arc::new(Mutex::new(ordinary_rx));
+    let watch_rx = Arc::new(Mutex::new(watch_rx));
+    let watch_active = Arc::new(AtomicUsize::new(0));
+    for index in 0..(ORDINARY_HTTP_WORKERS + crate::task_resources::MAX_WATCHES) {
+        let receiver = if index < ORDINARY_HTTP_WORKERS {
+            ordinary_rx.clone()
+        } else {
+            watch_rx.clone()
+        };
         let engine = engine.clone();
         let owner = owner.clone();
         let origins = origins.clone();
@@ -970,7 +1082,13 @@ pub fn run() -> Result<(), String> {
         let team_auth = team_auth.clone();
         let stream_counts = stream_counts.clone();
         workers.push(std::thread::spawn(move || {
-            while let Ok(mut req) = server.recv() {
+            // Lock only to receive: the guard must drop before handling,
+            // or one worker would serialize the whole pool.
+            while let Ok((job, _permit)) = {
+                let receiver = receiver.lock().unwrap();
+                receiver.recv()
+            } {
+                let HttpJob { mut req, pre_body } = job;
                 let header = |name: &'static str| {
                     req.headers()
                         .iter()
@@ -1047,8 +1165,13 @@ pub fn run() -> Result<(), String> {
                         (413, json!({"error":"body_too_large"}))
                     } else {
                         let mut bytes = Vec::new();
-                        let read = req.as_reader().take(max + 1).read_to_end(&mut bytes);
-                        if read.is_err() || bytes.len() as u64 > max {
+                        let read_ok = if let Some(pre) = pre_body {
+                            bytes = pre;
+                            true
+                        } else {
+                            req.as_reader().take(max + 1).read_to_end(&mut bytes).is_ok()
+                        };
+                        if !read_ok || bytes.len() as u64 > max {
                             (413, json!({"error":"body_too_large"}))
                         } else {
                             let body = if bytes.is_empty() {
@@ -1084,6 +1207,79 @@ pub fn run() -> Result<(), String> {
             }
         }));
     }
+    workers.push(std::thread::spawn(move || {
+        while let Ok(mut req) = server.recv() {
+            let header = |name: &'static str| {
+                req.headers()
+                    .iter()
+                    .find(|h| h.field.equiv(name))
+                    .map(|h| h.value.as_str().to_owned())
+            };
+            let host = header("Host").unwrap_or_default().to_ascii_lowercase();
+            let unique_headers = ["Host", "Origin", "Authorization"]
+                .iter()
+                .all(|name| req.headers().iter().filter(|h| h.field.equiv(name)).count() <= 1);
+            let valid_host = [
+                format!("localhost:{port}"),
+                format!("127.0.0.1:{port}"),
+                format!("[::1]:{port}"),
+            ]
+            .contains(&host);
+            let origin_ok = header("Origin")
+                .map(|o| origins.contains(&o))
+                .unwrap_or(true);
+            let auth_present = header("Authorization")
+                .and_then(|a| a.strip_prefix("Bearer ").map(str::to_owned))
+                .is_some();
+            let url = req.url().to_owned();
+            let (path, raw_query) = url.split_once('?').unwrap_or((&url, ""));
+            let pairs: Vec<(String, String)> =
+                url::form_urlencoded::parse(raw_query.as_bytes())
+                    .into_owned()
+                    .collect();
+            let query: BTreeMap<String, String> = pairs.iter().cloned().collect();
+            let unique_query = pairs.len() == query.len();
+            let method = req.method().as_str().to_owned();
+            // Requests that fail the cheap header checks stay ordinary so
+            // workers reproduce the original 401/403 ordering. Only a
+            // request that passes them may take a watch permit.
+            let checks_pass = unique_headers && valid_host && origin_ok && auth_present;
+            let mut blocking = false;
+            let mut pre_body = None;
+            if checks_pass && method == "POST" && path == "/v1/tasks" {
+                // The wait for a submitted task is in the body. Read it
+                // here (bounded, after the header checks) to classify
+                // before any worker is occupied.
+                let mut bytes = Vec::new();
+                let read = req.as_reader().take(max + 1).read_to_end(&mut bytes);
+                if read.is_err() || bytes.len() as u64 > max {
+                    respond_json(req, 413, json!({"error":"body_too_large"}));
+                    continue;
+                }
+                blocking = body_wait_is_blocking(&bytes);
+                pre_body = Some(bytes);
+            } else if checks_pass {
+                blocking = is_blocking_request(&method, path, &query)
+                    && (path != "/v1/outcomes/stream" || unique_query);
+            }
+            let job = HttpJob { req, pre_body };
+            if blocking {
+                match try_acquire_watch(&watch_active) {
+                    Some(permit) => {
+                        let _ = watch_tx.send((job, Some(permit)));
+                    }
+                    None => respond_json(
+                        job.req,
+                        503,
+                        json!({"error":"watch_capacity_exceeded",
+                               "message":"Too many blocking watches are active; retry when one finishes"}),
+                    ),
+                }
+            } else {
+                let _ = ordinary_tx.send((job, None));
+            }
+        }
+    }));
     for worker in workers {
         worker.join().map_err(|_| "server worker failed")?;
     }
@@ -1155,6 +1351,40 @@ mod tests {
         let replacement = acquire_stream(&counts, "owner", config).unwrap();
         drop((first, third, replacement));
         assert!(counts.lock().unwrap().is_empty());
+    }
+    #[test]
+    fn blocking_classification_covers_all_wait_forms() {
+        let query = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        assert!(is_blocking_request("GET", "/v1/tasks/a", &query(&[("waitMs", "4200")])));
+        assert!(!is_blocking_request("GET", "/v1/tasks/a", &query(&[])));
+        assert!(!is_blocking_request("GET", "/v1/tasks/a", &query(&[("waitMs", "0")])));
+        assert!(!is_blocking_request("GET", "/v1/tasks/a", &query(&[("waitMs", "bogus")])));
+        assert!(!is_blocking_request("DELETE", "/v1/tasks/a", &query(&[("waitMs", "5")])));
+        assert!(is_blocking_request("GET", "/v1/workflows/w/wait", &query(&[])));
+        assert!(is_blocking_request("GET", "/v1/workflows/w", &query(&[("waitMs", "10")])));
+        assert!(!is_blocking_request("GET", "/v1/workflows/w", &query(&[("waitMs", "bogus")])));
+        assert!(is_blocking_request("GET", "/v1/outcomes/stream", &query(&[])));
+        assert!(!is_blocking_request("GET", "/v1/status", &query(&[("waitMs", "5")])));
+        assert!(body_wait_is_blocking(br#"{"waitMs":4200}"#));
+        assert!(!body_wait_is_blocking(br#"{"waitMs":0}"#));
+        assert!(!body_wait_is_blocking(br#"{"agentId":"x"}"#));
+        assert!(!body_wait_is_blocking(b"not json"));
+    }
+    #[test]
+    fn watch_permits_cap_at_max_watches() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let permits: Vec<_> = (0..crate::task_resources::MAX_WATCHES)
+            .map(|_| try_acquire_watch(&active).expect("permit"))
+            .collect();
+        assert!(try_acquire_watch(&active).is_none());
+        drop(permits);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert!(try_acquire_watch(&active).is_some());
     }
 
     struct GateWriter {
