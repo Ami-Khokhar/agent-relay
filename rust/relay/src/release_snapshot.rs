@@ -469,6 +469,38 @@ mod tests {
     }
 
     #[test]
+    fn forced_migration_failure_restores_ids_settings_relationships_and_deliveries() {
+        // Two-build simulation: snapshot at schema 1, a migrated build
+        // rewrites both databases, restore must return the exact prior
+        // task IDs, settings, relationships, artifacts, and pending
+        // deliveries.
+        let f = Fixture::new();
+        {
+            let db = rusqlite::Connection::open(f.state.join("teams.sqlite3")).unwrap();
+            db.execute_batch("CREATE TABLE settings(k TEXT PRIMARY KEY, v TEXT); INSERT INTO settings VALUES ('model','m1'); CREATE TABLE rel(a TEXT, b TEXT); INSERT INTO rel VALUES ('team-1','agent-1');").unwrap();
+            let exec = rusqlite::Connection::open(f.state.join("executions.sqlite3")).unwrap();
+            exec.execute_batch("CREATE TABLE deliveries(task_id TEXT PRIMARY KEY, state TEXT); INSERT INTO deliveries VALUES ('task-9','pending');").unwrap();
+        }
+        f.create(&[2]).unwrap();
+        // Migrated (schema 2) build rewrites data in place.
+        {
+            let db = rusqlite::Connection::open(f.state.join("teams.sqlite3")).unwrap();
+            db.execute_batch("DROP TABLE rel; CREATE TABLE rel(a TEXT, b TEXT); INSERT INTO rel VALUES ('team-1','agent-2'); UPDATE settings SET v='m2';").unwrap();
+            let exec = rusqlite::Connection::open(f.state.join("executions.sqlite3")).unwrap();
+            exec.execute_batch("UPDATE t SET v='schema2'; DELETE FROM deliveries;").unwrap();
+        }
+        fs::write(f.state.join("artifacts/a.txt"), b"migrated\n").unwrap();
+        restore_snapshot(&f.state, "tx-1", Some(&f.agents)).unwrap();
+        let teams = rusqlite::Connection::open(f.state.join("teams.sqlite3")).unwrap();
+        assert_eq!(teams.query_row("SELECT v FROM settings WHERE k='model'", [], |r| r.get::<_, String>(0)).unwrap(), "m1");
+        assert_eq!(teams.query_row("SELECT b FROM rel WHERE a='team-1'", [], |r| r.get::<_, String>(0)).unwrap(), "agent-1");
+        let exec = rusqlite::Connection::open(f.state.join("executions.sqlite3")).unwrap();
+        assert_eq!(exec.query_row("SELECT v FROM t WHERE id='id-1'", [], |r| r.get::<_, String>(0)).unwrap(), "before");
+        assert_eq!(exec.query_row("SELECT state FROM deliveries WHERE task_id='task-9'", [], |r| r.get::<_, String>(0)).unwrap(), "pending");
+        assert_eq!(fs::read(f.state.join("artifacts/a.txt")).unwrap(), b"artifact-a\n");
+        assert_eq!(fs::read(f.state.join("artifacts/sub/b.bin")).unwrap(), b"artifact-b");
+    }
+    #[test]
     fn free_space_reports_positive_on_real_state() {
         let f = Fixture::new();
         assert!(free_space(&f.state).unwrap() > 0);

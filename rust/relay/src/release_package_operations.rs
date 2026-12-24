@@ -506,7 +506,15 @@ impl Operations for PackageOperations {
         let barrier = crate::release_status::record(&self.state.join("update/admission-barrier.json"), BARRIER)?.ok_or("missing admission barrier; refusing commit")?;
         if barrier["transactionId"] != id || barrier["phase"] != "restarted" || barrier["revision"] != current["revision"] { return Err("admission barrier does not belong to this restarted transaction; refusing commit".into()); }
         let deadline = self.deadline; let endpoint = &mut self.endpoint;
-        crate::release_proof::prove_with(id, target, deadline, |m, p, b, t| endpoint.send(m, p, b, t)).map(|_| ())
+        // Verify exact revision, declared data schema, and readiness
+        // (authenticated 200s) before the coordinator commits `activated`.
+        let expected_schema = self.binding["dataSchema"].as_u64()
+            .or_else(|| current["target"]["nativeBinding"]["dataSchema"].as_u64())
+            .and_then(|n| u32::try_from(n).ok());
+        match expected_schema {
+            Some(schema) => crate::release_proof::prove_with_schema(id, target, schema, deadline, |m, p, b, t| endpoint.send(m, p, b, t)).map(|_| ()),
+            None => crate::release_proof::prove_with(id, target, deadline, |m, p, b, t| endpoint.send(m, p, b, t)).map(|_| ()),
+        }
     }
     fn refresh_open(&mut self) -> Result<(), String> {
         let result = self.endpoint.send("POST", STATE, None, TIMEOUT).map_err(|_| "admission refresh failed; recovery required")?;
@@ -562,6 +570,17 @@ impl Operations for PackageOperations {
             crate::release_package_swap::Swap::open(installation, old, new)?.rollback()?; true
         } else { return Err("installed executable changed; recovery required; retry recovery".into()); };
         binding::verify_installed(&native, &self.host, &self.installed, record["revision"].as_str())?;
+        // Restore only this transaction's verified snapshot (when an
+        // incompatible-schema snapshot was taken). A snapshot that fails
+        // verification refuses the rollback and keeps recovery_required.
+        // Committed user work is never touched here: this path runs only
+        // before a durable terminal phase.
+        let tx_id = record["transactionId"].as_str().unwrap_or("");
+        let manifest = crate::release_snapshot::snapshot_dir(&self.state, tx_id).join("manifest.json");
+        if manifest.exists() {
+            let agents_json = self.state.join("agents.json");
+            crate::release_snapshot::restore_snapshot(&self.state, tx_id, Some(&agents_json))?;
+        }
         Ok(restored)
     }
     fn running_revision(&mut self, revision: &str) -> Result<bool, String> {
@@ -1132,6 +1151,31 @@ mod tests {
         assert!(err.contains("deferred"), "{err}");
         let j: Value = serde_json::from_slice(&fs::read(f.state.join("update/transaction.json")).unwrap()).unwrap();
         assert_eq!(j["phase"], "prepared");
+        assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
+    }
+    #[test]
+    fn rollback_restores_this_transactions_snapshot_data() {
+        use crate::release_coordinator::Operations as _;
+        let f = fixture(); let fake = new_fake();
+        let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
+        let db_path = f.state.join("executions.sqlite3");
+        {
+            let db = rusqlite::Connection::open(&db_path).unwrap();
+            db.execute_batch("CREATE TABLE t(id TEXT PRIMARY KEY, v TEXT); INSERT INTO t VALUES ('id-1','before');").unwrap();
+        }
+        crate::release_snapshot::create_snapshot(&f.state, &tx, PRIOR, f.binding["identityDigest"].as_str().unwrap_or(""), &[2], None, None).unwrap();
+        assert!(f.state.join("update").join(&tx).join("snapshot/manifest.json").exists());
+        {
+            let db = rusqlite::Connection::open(&db_path).unwrap();
+            db.execute("UPDATE t SET v='migrated' WHERE id='id-1'", []).unwrap();
+        }
+        let mut ops = open_recovery_ops(&f, fake.clone()).unwrap();
+        let record = ops.read().unwrap().unwrap();
+        let restored = ops.restore_source(&record).unwrap();
+        assert!(!restored);
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        let v: String = db.query_row("SELECT v FROM t WHERE id='id-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, "before");
         assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
     }
     #[test]
