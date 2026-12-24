@@ -85,6 +85,46 @@ impl Candidate {
             artifact_size: get("artifact")?.get("size").and_then(Value::as_u64).ok_or("release payload artifact.size is missing")?,
         })
     }
+    /// Lane A boundary: digests come from `VerifiedRelease`, never recomputed here.
+    pub(crate) fn from_payload_with_digests(payload: &Value, identity_digest: &str, metadata_digest: &str) -> Result<Self, String> {
+        let mut cand = Self::from_payload(payload)?;
+        cand.identity_digest = identity_digest.to_string();
+        cand.metadata_digest = metadata_digest.to_string();
+        Ok(cand)
+    }
+    /// Parse the flat stored `identity_json` written by `to_json`.
+    pub(crate) fn from_stored_json(value: &Value) -> Result<Self, String> {
+        let s = |k: &str| value.get(k).and_then(Value::as_str).map(str::to_owned).ok_or_else(|| format!("stored release {k} is missing"));
+        Ok(Self {
+            repository: s("repository")?,
+            version: s("version")?,
+            tag: s("tag")?,
+            commit: s("commit")?,
+            platform: s("platform")?,
+            severity: s("severity")?,
+            category: s("category")?,
+            sequence: value.get("sequence").and_then(Value::as_u64).ok_or("stored release sequence is invalid")?,
+            metadata_digest: s("metadataDigest")?,
+            identity_digest: s("identityDigest")?,
+            artifact_sha256: s("artifactSha256")?,
+            manifest_digest: s("manifestDigest")?,
+            notes: s("notes")?,
+            expires_at: value.get("expiresAt").and_then(Value::as_i64).ok_or("stored release expiresAt is invalid")?,
+            affected_versions: value.get("affectedVersions").and_then(Value::as_array).ok_or("stored release affectedVersions is invalid")?
+                .iter().filter_map(Value::as_str).map(str::to_owned).collect(),
+            data_schema: u32::try_from(value.get("dataSchema").and_then(Value::as_u64).ok_or("stored release dataSchema is invalid")?).map_err(|_| "stored release dataSchema is invalid".to_string())?,
+            reads_data_schemas: value.get("readsDataSchemas").and_then(Value::as_array).ok_or("stored release readsDataSchemas is invalid")?
+                .iter().filter_map(Value::as_u64).map(|v| u32::try_from(v).unwrap_or(0)).collect(),
+            artifact_name: s("artifactName")?,
+            artifact_size: value.get("artifactSize").and_then(Value::as_u64).ok_or("stored release artifactSize is invalid")?,
+        })
+    }
+    /// Severe releases surface promptly: any important/critical severity,
+    /// which includes severe bug fixes (bugfix + important|critical).
+    pub(crate) fn is_prompt_surface(&self) -> bool {
+        matches!(self.severity.as_str(), "important" | "critical")
+            || (self.category == "bugfix" && matches!(self.severity.as_str(), "important" | "critical"))
+    }
     pub(crate) fn to_json(&self) -> Value {
         json!({
             "repository": self.repository, "version": self.version, "tag": self.tag,
@@ -118,7 +158,7 @@ pub(crate) enum Surface {
     Console,
 }
 impl Surface {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self { Surface::Cli => "cli", Surface::Console => "console" }
     }
 }
@@ -186,6 +226,13 @@ fn schema(db: &Connection) -> Result<(), String> {
          CREATE TABLE IF NOT EXISTS checks(
            id INTEGER PRIMARY KEY, installation TEXT NOT NULL, trigger TEXT NOT NULL,
            started_at INTEGER NOT NULL, finished_at INTEGER, outcome TEXT, releases_seen INTEGER, error TEXT);
+         CREATE TABLE IF NOT EXISTS approvals(
+           installation TEXT NOT NULL, identity_digest TEXT NOT NULL, version TEXT NOT NULL,
+           tag TEXT NOT NULL, commit_sha TEXT NOT NULL, platform TEXT NOT NULL,
+           artifact_sha256 TEXT NOT NULL, manifest_digest TEXT NOT NULL, metadata_digest TEXT NOT NULL,
+           device TEXT NOT NULL, nonce TEXT NOT NULL, approved_at INTEGER NOT NULL,
+           surface TEXT NOT NULL, state TEXT NOT NULL, detail_json TEXT,
+           PRIMARY KEY(installation, identity_digest));
          CREATE TABLE IF NOT EXISTS skipped_versions(
            installation TEXT NOT NULL, version TEXT NOT NULL, skipped_at INTEGER NOT NULL,
            PRIMARY KEY(installation, version));",
@@ -537,6 +584,8 @@ pub(crate) fn cancel_release(state: &Path, installation: &str, identity_digest: 
     let changed = tx.execute("UPDATE notices SET state='cancelled',cancelled_at=?,decided_at=? WHERE installation=? AND identity_digest=? AND state NOT IN ('activated')",
         params![now, now, installation, identity_digest]).map_err(|e| e.to_string())?;
     if changed != 1 { return Err("notice_not_cancellable".into()); }
+    tx.execute("UPDATE approvals SET state='cancelled',detail_json=? WHERE installation=? AND identity_digest=? AND state='approved'",
+        params![json!({"reason":"cancelled"}).to_string(), installation, identity_digest]).map_err(|e| e.to_string())?;
     decision(&tx, installation, Some(identity_digest), "cancel", now, surface, &json!(null))?;
     tx.commit().map_err(|e| e.to_string())?;
     get_notice(state, installation, identity_digest)
@@ -589,8 +638,270 @@ pub(crate) fn console_action(
                 _ => cancel_release(state, installation, digest, now, Surface::Console),
             }
         }
+        "approve" | "switch" => {
+            if obj.len() != 3 { return Err("invalid_request".into()); }
+            let digest = obj.get("identityDigest").and_then(Value::as_str)
+                .filter(|d| !d.is_empty() && d.len() <= 128).ok_or("invalid_request")?;
+            let version = obj.get("version").and_then(Value::as_str)
+                .filter(|v| !v.is_empty() && v.len() <= 64).ok_or("invalid_request")?;
+            if obj.get("confirm").and_then(Value::as_bool) != Some(true) { return Err("invalid_request".into()); }
+            let approval = if action == "approve" {
+                approve_console(state, installation, digest, version, true, now)?
+            } else {
+                switch_console(state, installation, digest, version, true, now)?
+            };
+            Ok(approval.to_json())
+        }
+        "keep" => {
+            if obj.len() != 1 { return Err("invalid_request".into()); }
+            let digest = obj.get("identityDigest").and_then(Value::as_str)
+                .filter(|d| !d.is_empty() && d.len() <= 128).ok_or("invalid_request")?;
+            Ok(keep_approval(state, installation, digest, now, Surface::Console)?)
+        }
         _ => Err("invalid_request".into()),
     }
+}
+
+
+/// One verified-release approval bound to installation, device and the
+/// exact identity digest. Created only through `approve_verified`.
+#[derive(Clone, Debug)]
+pub(crate) struct Approval {
+    pub installation: String,
+    pub identity_digest: String,
+    pub version: String,
+    pub tag: String,
+    pub commit: String,
+    pub platform: String,
+    pub artifact_sha256: String,
+    pub manifest_digest: String,
+    pub metadata_digest: String,
+    pub device: String,
+    pub nonce: String,
+    pub approved_at: i64,
+    pub surface: String,
+    pub state: String,
+}
+impl Approval {
+    pub(crate) fn to_json(&self) -> Value {
+        json!({
+            "installation": self.installation, "identityDigest": self.identity_digest,
+            "version": self.version, "tag": self.tag, "commit": self.commit,
+            "platform": self.platform, "artifactSha256": self.artifact_sha256,
+            "manifestDigest": self.manifest_digest, "metadataDigest": self.metadata_digest,
+            "device": self.device, "nonce": self.nonce, "approvedAt": self.approved_at,
+            "surface": self.surface, "state": self.state,
+        })
+    }
+}
+
+fn approval_from_row(row: &rusqlite::Row) -> rusqlite::Result<Approval> {
+    Ok(Approval {
+        installation: row.get(0)?, identity_digest: row.get(1)?, version: row.get(2)?,
+        tag: row.get(3)?, commit: row.get(4)?, platform: row.get(5)?,
+        artifact_sha256: row.get(6)?, manifest_digest: row.get(7)?, metadata_digest: row.get(8)?,
+        device: row.get(9)?, nonce: row.get(10)?, approved_at: row.get(11)?,
+        surface: row.get(12)?, state: row.get(13)?,
+    })
+}
+const APPROVAL_COLS: &str = "installation,identity_digest,version,tag,commit_sha,platform,artifact_sha256,manifest_digest,metadata_digest,device,nonce,approved_at,surface,state";
+
+pub(crate) fn pending_candidate(state: &Path, installation: &str, identity_digest: &str) -> Result<Candidate, String> {
+    let db = open_existing(state)?.ok_or("notice_not_found")?;
+    let raw: String = db.query_row("SELECT identity_json FROM notices WHERE installation=? AND identity_digest=?",
+        params![installation, identity_digest], |r| r.get(0)).optional().map_err(|e| e.to_string())?
+        .ok_or("notice_not_found")?;
+    let value: Value = serde_json::from_str(&raw).map_err(|_| "identity_changed".to_string())?;
+    Candidate::from_stored_json(&value)
+}
+
+fn notice_row(tx: &Connection, installation: &str, identity_digest: &str) -> Result<(String, Option<String>, String), String> {
+    tx.query_row("SELECT state,hold_reason,identity_json FROM notices WHERE installation=? AND identity_digest=?",
+        params![installation, identity_digest], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional().map_err(|e| e.to_string())?
+        .ok_or_else(|| "notice_not_found".to_string())
+}
+
+fn check_identity(stored_json: &str, cand: &Candidate) -> Result<(), String> {
+    let stored: Value = serde_json::from_str(stored_json).map_err(|_| "identity_changed".to_string())?;
+    let same = stored["identityDigest"].as_str() == Some(cand.identity_digest.as_str())
+        && stored["version"].as_str() == Some(cand.version.as_str())
+        && stored["commit"].as_str() == Some(cand.commit.as_str())
+        && stored["artifactSha256"].as_str() == Some(cand.artifact_sha256.as_str())
+        && stored["manifestDigest"].as_str() == Some(cand.manifest_digest.as_str())
+        && stored["metadataDigest"].as_str() == Some(cand.metadata_digest.as_str());
+    if same { Ok(()) } else { Err("identity_changed".into()) }
+}
+
+/// Insert the approval and mark the notice approved. Caller holds the tx
+/// and has already resolved any prior approval (supersede/switch).
+fn approve_inner(tx: &Connection, state: &Path, installation: &str, cand: &Candidate, surface: Surface, now: i64, detail: &Value) -> Result<Approval, String> {
+    let device: String = tx.query_row("SELECT device FROM installations WHERE installation=?",
+        [installation], |r| r.get(0)).map_err(|e| e.to_string())?;
+    let nonce = crate::release_consent::random_hex()?;
+    tx.execute("INSERT INTO approvals VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        params![installation, cand.identity_digest, cand.version, cand.tag, cand.commit, cand.platform,
+            cand.artifact_sha256, cand.manifest_digest, cand.metadata_digest, device.clone(), nonce.clone(),
+            now, surface.as_str(), "approved", detail.to_string()]).map_err(|e| e.to_string())?;
+    tx.execute("UPDATE notices SET state='approved',hold_reason=NULL,snooze_until=NULL,decided_at=? WHERE installation=? AND identity_digest=?",
+        params![now, installation, cand.identity_digest]).map_err(|e| e.to_string())?;
+    decision(tx, installation, Some(&cand.identity_digest), "approve", now, surface, detail)?;
+    let _ = state;
+    Ok(Approval {
+        installation: installation.to_string(), identity_digest: cand.identity_digest.clone(),
+        version: cand.version.clone(), tag: cand.tag.clone(), commit: cand.commit.clone(),
+        platform: cand.platform.clone(), artifact_sha256: cand.artifact_sha256.clone(),
+        manifest_digest: cand.manifest_digest.clone(), metadata_digest: cand.metadata_digest.clone(),
+        device, nonce, approved_at: now, surface: surface.as_str().to_string(), state: "approved".into(),
+    })
+}
+
+fn active_approval(tx: &Connection, installation: &str) -> Result<Option<(String, String, Option<String>)>, String> {
+    // (identity_digest, state_of_notice, hold_reason) for notices in approved/held state.
+    tx.query_row("SELECT identity_digest,state,hold_reason FROM notices WHERE installation=? AND state IN ('approved','held') ORDER BY decided_at DESC LIMIT 1",
+        [installation], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().map_err(|e| e.to_string())
+}
+
+/// Record a verified-release approval after the caller has collected the
+/// surface-specific confirmation (typed answers in `release_consent`, or
+/// session+CSRF+confirm in the console). Never accepts agent assertions:
+/// there is no approval field on any task/MCP/HTTP request path.
+pub(crate) fn approve_verified(state: &Path, installation: &str, cand: &Candidate, surface: Surface, now: i64) -> Result<Approval, String> {
+    if cand.expires_at <= now { return Err("expired".into()); }
+    let _lock = lock(state)?;
+    let mut db = open_store(state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    ensure_installation(&tx, state, installation, now, None)?;
+    let (notice_state, hold_reason, stored) = notice_row(&tx, installation, &cand.identity_digest)?;
+    check_identity(&stored, cand)?;
+    match notice_state.as_str() {
+        "cancelled" => return Err("cancelled".into()),
+        "skipped" | "superseded" | "activated" | "failed" => return Err("not_approved".into()),
+        _ => {}
+    }
+    if let Some((existing, existing_state, existing_hold)) = active_approval(&tx, installation)? {
+        if existing == cand.identity_digest && existing_state == "approved" {
+            let approval = tx.query_row(&format!("SELECT {APPROVAL_COLS} FROM approvals WHERE installation=? AND identity_digest=? AND state='approved'"),
+                params![installation, existing], approval_from_row).optional().map_err(|e| e.to_string())?;
+            tx.commit().map_err(|e| e.to_string())?;
+            return approval.ok_or_else(|| "not_approved".to_string());
+        }
+        if existing_state == "held" && existing_hold.as_deref() == Some("critical_security_affected") {
+            tx.execute("UPDATE approvals SET state='superseded',detail_json=? WHERE installation=? AND identity_digest=? AND state='approved'",
+                params![json!({"reason":"superseded_by_critical_security"}).to_string(), installation, existing]).map_err(|e| e.to_string())?;
+            tx.execute("UPDATE notices SET state='superseded',hold_reason=NULL,decided_at=? WHERE installation=? AND identity_digest=?",
+                params![now, installation, existing]).map_err(|e| e.to_string())?;
+        } else {
+            return Err("another_approval_pending".into());
+        }
+    }
+    let _ = (notice_state, hold_reason);
+    let approval = approve_inner(&tx, state, installation, cand, surface, now, &json!(null))?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(approval)
+}
+
+/// Switch an existing approval to a newer release. The old approval is
+/// cancelled with reason `switched`; silence before this call keeps it intact.
+pub(crate) fn switch_approval(state: &Path, installation: &str, cand: &Candidate, surface: Surface, now: i64) -> Result<Approval, String> {
+    if cand.expires_at <= now { return Err("expired".into()); }
+    let _lock = lock(state)?;
+    let mut db = open_store(state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    ensure_installation(&tx, state, installation, now, None)?;
+    let (notice_state, _, stored) = notice_row(&tx, installation, &cand.identity_digest)?;
+    check_identity(&stored, cand)?;
+    if matches!(notice_state.as_str(), "cancelled" | "skipped" | "superseded" | "activated" | "failed") {
+        return Err("not_approved".into());
+    }
+    if let Some((existing, _, _)) = active_approval(&tx, installation)? {
+        if existing != cand.identity_digest {
+            tx.execute("UPDATE approvals SET state='cancelled',detail_json=? WHERE installation=? AND identity_digest=? AND state='approved'",
+                params![json!({"reason":"switched"}).to_string(), installation, existing]).map_err(|e| e.to_string())?;
+            tx.execute("UPDATE notices SET state='superseded',decided_at=? WHERE installation=? AND identity_digest=?",
+                params![now, installation, existing]).map_err(|e| e.to_string())?;
+            decision(&tx, installation, Some(&existing), "switch", now, surface, &json!({"to": cand.identity_digest}))?;
+        }
+    }
+    let approval = approve_inner(&tx, state, installation, cand, surface, now, &json!({"switched": true}))?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(approval)
+}
+
+/// Keep the current approval and record the newer candidate as kept.
+/// The approved update is never blocked by this decision.
+pub(crate) fn keep_approval(state: &Path, installation: &str, identity_digest: &str, now: i64, surface: Surface) -> Result<Value, String> {
+    let _lock = lock(state)?;
+    let mut db = open_store(state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    if active_approval(&tx, installation)?.is_none() { return Err("not_approved".into()); }
+    let changed = tx.execute("UPDATE notices SET state='kept_current',decided_at=? WHERE installation=? AND identity_digest=? AND state IN ('newer_available','noticed','snoozed')",
+        params![now, installation, identity_digest]).map_err(|e| e.to_string())?;
+    if changed != 1 { return Err("notice_not_found".into()); }
+    decision(&tx, installation, Some(identity_digest), "keep", now, surface, &json!(null))?;
+    tx.commit().map_err(|e| e.to_string())?;
+    get_notice(state, installation, identity_digest)
+}
+
+pub(crate) fn approve_console(state: &Path, installation: &str, identity_digest: &str, version: &str, confirm: bool, now: i64) -> Result<Approval, String> {
+    if !confirm { return Err("invalid_request".into()); }
+    let cand = pending_candidate(state, installation, identity_digest)?;
+    if cand.version != version { return Err("invalid_request".into()); }
+    approve_verified(state, installation, &cand, Surface::Console, now)
+}
+
+pub(crate) fn switch_console(state: &Path, installation: &str, identity_digest: &str, version: &str, confirm: bool, now: i64) -> Result<Approval, String> {
+    if !confirm { return Err("invalid_request".into()); }
+    let cand = pending_candidate(state, installation, identity_digest)?;
+    if cand.version != version { return Err("invalid_request".into()); }
+    switch_approval(state, installation, &cand, Surface::Console, now)
+}
+
+/// Re-read under lock and authorize activation of one exact identity.
+/// Error codes: `not_approved`, `cancelled`, `superseded`,
+/// `hold_critical_security`, `identity_changed`, `expired`,
+/// `foreign_installation`. Lane C calls this before closing admission and
+/// again immediately before activation.
+pub(crate) fn approval_for_activation(state: &Path, installation: &str, identity_digest: &str, now: i64) -> Result<Approval, String> {
+    let _lock = lock(state)?;
+    let db = open_store(state)?;
+    let foreign: Option<String> = db.query_row("SELECT installation FROM approvals WHERE identity_digest=? LIMIT 1",
+        [identity_digest], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+    if let Some(owner) = foreign {
+        if owner != installation { return Err("foreign_installation".into()); }
+    }
+    let (notice_state, hold_reason, stored) = match notice_row(&db, installation, identity_digest) {
+        Ok(row) => row,
+        Err(e) if e == "notice_not_found" => return Err("not_approved".into()),
+        Err(e) => return Err(e),
+    };
+    let approval = db.query_row(&format!("SELECT {APPROVAL_COLS} FROM approvals WHERE installation=? AND identity_digest=?"),
+        params![installation, identity_digest], approval_from_row).optional().map_err(|e| e.to_string())?
+        .ok_or("not_approved")?;
+    match approval.state.as_str() {
+        "approved" => {}
+        "cancelled" => return Err("cancelled".into()),
+        "superseded" => return Err("superseded".into()),
+        _ => return Err("not_approved".into()),
+    }
+    if notice_state == "held" || (notice_state == "approved" && hold_reason.as_deref() == Some("critical_security_affected")) {
+        return Err("hold_critical_security".into());
+    }
+    if notice_state == "cancelled" { return Err("cancelled".into()); }
+    if notice_state == "superseded" { return Err("superseded".into()); }
+    if notice_state != "approved" { return Err("not_approved".into()); }
+    let stored_value: Value = serde_json::from_str(&stored).map_err(|_| "identity_changed".to_string())?;
+    if stored_value["identityDigest"].as_str() != Some(identity_digest)
+        || stored_value["artifactSha256"].as_str() != Some(approval.artifact_sha256.as_str())
+        || stored_value["manifestDigest"].as_str() != Some(approval.manifest_digest.as_str())
+        || stored_value["metadataDigest"].as_str() != Some(approval.metadata_digest.as_str()) {
+        return Err("identity_changed".into());
+    }
+    if stored_value["expiresAt"].as_i64().is_none_or(|e| e <= now) { return Err("expired".into()); }
+    let device: String = db.query_row("SELECT device FROM installations WHERE installation=?",
+        [installation], |r| r.get(0)).map_err(|e| e.to_string())?;
+    if device != approval.device { return Err("foreign_installation".into()); }
+    Ok(approval)
 }
 
 /// Human-surface gate: a hint may be shown only on an interactive TTY with
@@ -768,6 +1079,102 @@ mod tests {
         assert_eq!(out["outcome"], "disabled");
         let out = console_action(&state, "/inst", "1.0.0", "cancel", &json!({"identityDigest": c.identity_digest}), now).unwrap();
         assert_eq!(out["state"], "cancelled");
+        std::fs::remove_dir_all(&state).ok();
+    }
+
+
+    #[test]
+    fn approval_binds_identity_and_survives_restart() {
+        let state = state_dir("approve");
+        let now = 1_700_000_200;
+        let c = cand("1.2.0", 21, "routine", "feature");
+        store_candidate(&state, "/inst", "1.0.0", &c, now).unwrap();
+        let approval = approve_verified(&state, "/inst", &c, Surface::Cli, now).unwrap();
+        assert_eq!(approval.identity_digest, c.identity_digest);
+        assert_eq!(approval.version, "1.2.0");
+        assert_eq!(approval.artifact_sha256, c.artifact_sha256);
+        // Re-read after reopening the store (restart): still authorized.
+        let again = approval_for_activation(&state, "/inst", &c.identity_digest, now).unwrap();
+        assert_eq!(again.nonce, approval.nonce);
+        // Foreign installation and unknown identity are refused by name.
+        assert_eq!(approval_for_activation(&state, "/other", &c.identity_digest, now).unwrap_err(), "foreign_installation");
+        assert_eq!(approval_for_activation(&state, "/inst", "nope", now).unwrap_err(), "not_approved");
+        std::fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn cancel_survives_restart_and_blocks_activation() {
+        let state = state_dir("cancel");
+        let now = 1_700_000_300;
+        let c = cand("1.2.0", 22, "routine", "feature");
+        store_candidate(&state, "/inst", "1.0.0", &c, now).unwrap();
+        approve_verified(&state, "/inst", &c, Surface::Cli, now).unwrap();
+        cancel_release(&state, "/inst", &c.identity_digest, now + 1, Surface::Console).unwrap();
+        assert_eq!(approval_for_activation(&state, "/inst", &c.identity_digest, now + 2).unwrap_err(), "cancelled");
+        std::fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn critical_security_holds_approved_then_new_decision_supersedes() {
+        let state = state_dir("crit");
+        let now = 1_700_000_400;
+        let approved_cand = cand("1.2.0", 31, "routine", "feature");
+        store_candidate(&state, "/inst", "1.1.0", &approved_cand, now).unwrap();
+        approve_verified(&state, "/inst", &approved_cand, Surface::Cli, now).unwrap();
+        let mut crit = cand("1.3.0", 32, "critical", "security");
+        crit.affected_versions = vec!["1.2.0".into()];
+        store_candidate(&state, "/inst", "1.1.0", &crit, now).unwrap();
+        // Unsafe pending activation is held; cancel/keep of the critical
+        // notice must not unlock it (checked via hold reason persistence).
+        assert_eq!(approval_for_activation(&state, "/inst", &approved_cand.identity_digest, now).unwrap_err(), "hold_critical_security");
+        // A fresh explicit approval of the safe candidate supersedes the held one.
+        approve_verified(&state, "/inst", &crit, Surface::Cli, now + 5).unwrap();
+        assert_eq!(approval_for_activation(&state, "/inst", &approved_cand.identity_digest, now + 6).unwrap_err(), "superseded");
+        approval_for_activation(&state, "/inst", &crit.identity_digest, now + 6).unwrap();
+        std::fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn routine_newer_keep_switch_and_silence() {
+        let state = state_dir("newer");
+        let now = 1_700_000_500;
+        let base = cand("1.2.0", 41, "routine", "feature");
+        store_candidate(&state, "/inst", "1.0.0", &base, now).unwrap();
+        approve_verified(&state, "/inst", &base, Surface::Cli, now).unwrap();
+        let newer = cand("1.3.0", 42, "routine", "feature");
+        let stored = store_candidate(&state, "/inst", "1.0.0", &newer, now).unwrap();
+        assert_eq!(stored["state"], "newer_available");
+        assert_eq!(stored["snoozeUntil"], now + DAY);
+        // Silence keeps the original approval.
+        approval_for_activation(&state, "/inst", &base.identity_digest, now).unwrap();
+        // Keep: candidate recorded, approval intact.
+        keep_approval(&state, "/inst", &newer.identity_digest, now + 1, Surface::Cli).unwrap();
+        approval_for_activation(&state, "/inst", &base.identity_digest, now + 2).unwrap();
+        // Switch path on a second newer release.
+        let newer2 = cand("1.4.0", 43, "routine", "feature");
+        store_candidate(&state, "/inst", "1.0.0", &newer2, now).unwrap();
+        switch_approval(&state, "/inst", &newer2, Surface::Console, now + 3).unwrap();
+        assert_eq!(approval_for_activation(&state, "/inst", &base.identity_digest, now + 4).unwrap_err(), "cancelled");
+        approval_for_activation(&state, "/inst", &newer2.identity_digest, now + 4).unwrap();
+        // A second pending approval without switch is refused.
+        let third = cand("1.5.0", 44, "important", "bugfix");
+        store_candidate(&state, "/inst", "1.0.0", &third, now).unwrap();
+        assert_eq!(approve_verified(&state, "/inst", &third, Surface::Cli, now + 5).unwrap_err(), "another_approval_pending");
+        std::fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn expired_approval_and_prompt_surface_rules() {
+        let state = state_dir("expired");
+        let now = 1_700_000_600;
+        let mut c = cand("1.2.0", 51, "important", "bugfix");
+        c.expires_at = now + 100;
+        assert!(c.is_prompt_surface());
+        assert!(cand("9.0.0", 99, "critical", "maintenance").is_prompt_surface());
+        assert!(!cand("9.0.0", 99, "routine", "bugfix").is_prompt_surface());
+        store_candidate(&state, "/inst", "1.0.0", &c, now).unwrap();
+        approve_verified(&state, "/inst", &c, Surface::Cli, now).unwrap();
+        assert_eq!(approval_for_activation(&state, "/inst", &c.identity_digest, now + 100).unwrap_err(), "expired");
         std::fs::remove_dir_all(&state).ok();
     }
 

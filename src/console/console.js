@@ -162,7 +162,7 @@ function connect(){
 function releaseSection(){
   const r=snapshot.release;
   if(!r) return '<section aria-label="Relay updates"><h2>Updates</h2>'+line('Update status is not available in this Relay runtime.')+'</section>';
-  const items=r.pending.map(p=>row('Update '+p.version,p.state,'<p>'+esc(text(p.notes))+'</p>'+pairs([['Version',p.version],['Tag',p.tag],['Severity',p.severity],['Category',p.category],['Identity',p.identityDigest],['Next check',shownDate(r.nextCheckAt)]])+'<div class="actions">'+btn('Remind tomorrow','release-snooze','','data-digest="'+esc(p.identityDigest)+'"')+btn('Skip this version','release-skip','','data-digest="'+esc(p.identityDigest)+'"')+btn('Cancel','release-cancel','danger','data-digest="'+esc(p.identityDigest)+'"')+'</div>',p.visible===true)).join('');
+  const items=r.pending.map(p=>row('Update '+p.version,p.state,'<p>'+esc(text(p.notes))+'</p>'+pairs([['Version',p.version],['Tag',p.tag],['Severity',p.severity],['Category',p.category],['Identity',p.identityDigest],['Next check',shownDate(r.nextCheckAt)]])+'<div class="actions">'+btn('Approve this release','release-approve','','data-digest="'+esc(p.identityDigest)+'" data-version="'+esc(p.version)+'"')+btn('Switch approval','release-switch','','data-digest="'+esc(p.identityDigest)+'" data-version="'+esc(p.version)+'"')+btn('Keep approved release','release-keep','','data-digest="'+esc(p.identityDigest)+'"')+btn('Remind tomorrow','release-snooze','','data-digest="'+esc(p.identityDigest)+'"')+btn('Skip this version','release-skip','','data-digest="'+esc(p.identityDigest)+'"')+btn('Cancel','release-cancel','danger','data-digest="'+esc(p.identityDigest)+'"')+'</div>',p.visible===true)).join('');
   return '<section aria-label="Relay updates"><h2>Updates</h2>'+line('Current version '+esc(r.currentVersion)+'. '+(r.enabled?'Update checks are on.':'Update checks are off.')+' Last check '+shownDate(r.lastCheckAt)+', next check '+shownDate(r.nextCheckAt)+'.')+(items||line('This Relay is up to date.'))+'<div class="actions">'+btn('Check now','release-check')+'</div></section>';
 }
 function board(){
@@ -346,7 +346,7 @@ document.addEventListener('click',async ev=>{
   if(act==='all-threads'){clearThread();selectedTeam=null;selectedThread=null;selectedThreadTeam=null;render();out.querySelector('#thread-picker')?.focus();return;}
   if(act==='team-threads' && snapshot?.capabilities.conversations){selectedTeam=snapshot.teams[Number(r)]?.id||null;selectedThread=null;selectedThreadTeam=null;page='threads';render();out.querySelector('#thread-picker')?.focus();return;}
   if(act.startsWith('release-')&&snapshot){
-    const ep=act.slice(8), payload=ep==='check'?{}:{identityDigest:b.dataset.digest||''};
+    const ep=act.slice(8), payload=ep==='check'?{}:(ep==='approve'||ep==='switch')?{identityDigest:b.dataset.digest||'',version:b.dataset.version||'',confirm:true}:{identityDigest:b.dataset.digest||''};
     if(ep!=='check'&&!payload.identityDigest) return;
     busy=true;
     try{await api('release/'+ep,'POST',payload);publishNotice('Update state saved.');}
