@@ -41,6 +41,7 @@ pub(crate) mod release_verify;
 #[allow(dead_code)]
 mod release_native_restart;
 mod release_native_service;
+mod release_notices;
 mod release_operations;
 mod release_package_operations;
 #[allow(dead_code)]
@@ -87,7 +88,7 @@ mod workflow_spec;
 mod workflows;
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, io};
+use std::{collections::BTreeMap, io::{self, IsTerminal}};
 
 #[derive(Parser)]
 #[command(name = "agent-relay", about = "Local relay client")]
@@ -232,6 +233,38 @@ enum Release {
         #[arg(long)]
         include_prereleases: bool,
     },
+    Updates {
+        #[arg(long)]
+        installed: Option<String>,
+        #[arg(long)]
+        installation: Option<std::path::PathBuf>,
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        check: bool,
+    },
+    Notice {
+        #[arg(long, value_parser = ["snooze", "skip", "cancel"])]
+        action: String,
+        #[arg(long)]
+        identity_digest: String,
+        #[arg(long)]
+        installation: Option<std::path::PathBuf>,
+    },
+    ApproveRelease {
+        #[arg(long)]
+        installation: Option<std::path::PathBuf>,
+        #[arg(long)]
+        identity_digest: Option<String>,
+    },
+    UpdatesEnable {
+        #[arg(long)]
+        installation: Option<std::path::PathBuf>,
+    },
+    UpdatesDisable {
+        #[arg(long)]
+        installation: Option<std::path::PathBuf>,
+    },
 }
 #[derive(Args)]
 struct Inbox {
@@ -350,6 +383,71 @@ fn owner() -> Result<(), String> {
         Ok(())
     }
 }
+
+fn release_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+fn resolve_installation(p: &Option<std::path::PathBuf>) -> Result<String, String> {
+    match p {
+        Some(path) => release_notices::installation_id(path),
+        None => release_notices::default_installation(),
+    }
+}
+fn print_updates(list: &Value) {
+    let epoch = |v: &Value| v.as_i64().map(|n| n.to_string()).unwrap_or_else(|| "never".into());
+    println!("Current version: {}", list["currentVersion"].as_str().unwrap_or("unknown"));
+    println!(
+        "Update checks: {} (last check {}, next check {})",
+        if list["enabled"].as_bool().unwrap_or(true) { "on" } else { "off" },
+        epoch(&list["lastCheckAt"]), epoch(&list["nextCheckAt"])
+    );
+    let pending = list["pending"].as_array().cloned().unwrap_or_default();
+    if pending.is_empty() {
+        println!("No update is pending. This installation is up to date.");
+        return;
+    }
+    for notice in &pending {
+        println!(
+            "Update available: {} ({}) severity={} category={} state={}",
+            notice["version"], notice["tag"], notice["severity"], notice["category"], notice["state"]
+        );
+        if !notice["notes"].as_str().unwrap_or("").is_empty() {
+            println!("  notes: {}", notice["notes"]);
+        }
+        println!("  identity: {}", notice["identityDigest"]);
+    }
+    println!("Act with: release notice --action snooze|skip|cancel --identity-digest <id>");
+}
+/// One short TTY-only hint after a successful owner command. Never writes
+/// to stdout, never fires for JSON, pipes, MCP or worker contexts.
+fn maybe_hint() {
+    let args: Vec<String> = std::env::args().collect();
+    let worker = std::env::var_os("AGENT_RELAY_TEAM_TOKEN").is_some()
+        || std::env::var_os("AGENT_RELAY_WORKER_TOKEN").is_some()
+        || std::env::var_os("AGENT_RELAY_PARENT_TASK_ID").is_some();
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        return;
+    }
+    let (Ok(state), Ok(installation)) = (release_consent::state_dir(), release_notices::default_installation()) else { return };
+    let Ok(list) = release_notices::list_notice(&state, &installation, env!("CARGO_PKG_VERSION"), release_now()) else { return };
+    let pending = list["pending"].as_array().cloned().unwrap_or_default();
+    let first = pending.iter().find(|n| n["visible"].as_bool().unwrap_or(false));
+    let explicit_json = args.iter().any(|a| a == "--json");
+    let is_mcp = args.iter().any(|a| a == "mcp");
+    if !release_notices::should_hint(true, true, explicit_json, is_mcp, worker, first.is_some()) {
+        return;
+    }
+    let notice = first.unwrap();
+    let _ = release_notices::mark_notified(&state, &installation, notice["identityDigest"].as_str().unwrap_or(""), release_now());
+    eprintln!(
+        "Update available: {} {} - run `agent-relay release updates`.",
+        notice["version"], notice["tag"]
+    );
+}
+
 fn native_wait(seconds: u64) -> Result<std::time::Duration, String> {
     if !(1..=600).contains(&seconds) {
         return Err("--wait-seconds must be between 1 and 600".into());
@@ -585,6 +683,109 @@ fn run_with(
                 false,
             )
         }
+        Command::Release {
+            action: Release::Updates { installed, installation, json, check },
+        } => {
+            owner()?;
+            let installation = resolve_installation(&installation)?;
+            let installed = installed.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+            let state = release_consent::state_dir()?;
+            let now = release_now();
+            if check {
+                match release_notices::claim_check(&state, &installation, "cli", now, None)? {
+                    release_notices::Claim::Acquired(check_id) => match fetch() {
+                        Ok(releases) => {
+                            let offer = release_discovery::discover(&installed, false, &releases)?;
+                            let seen = if offer.is_null() { 0 } else { 1 };
+                            release_notices::finish_check(&state, &installation, check_id, now, true, None, seen)?;
+                            let mut list = release_notices::list_notice(&state, &installation, &installed, now)?;
+                            list["checkOutcome"] = json!("success");
+                            list["unsignedOffer"] = offer;
+                            if json {
+                                println!("{}", serde_json::to_string(&list).unwrap_or_default());
+                            } else {
+                                print_updates(&list);
+                                println!("Check outcome: success (signed metadata notices appear after verification).");
+                            }
+                        }
+                        Err(e) => {
+                            release_notices::finish_check(&state, &installation, check_id, now, false, Some(&e), 0)?;
+                            if json {
+                                println!("{}", json!({"outcome":"failure","error":e}));
+                            } else {
+                                println!("Update check failed: {e}");
+                            }
+                        }
+                    },
+                    release_notices::Claim::InProgress => println!("An update check is already in progress."),
+                    release_notices::Claim::NotDue => println!("No update check is due yet."),
+                    release_notices::Claim::Disabled => println!("Update checks are disabled."),
+                    release_notices::Claim::Backoff => println!("Update checks are in backoff after failures."),
+                }
+                return Ok(());
+            }
+            let list = release_notices::list_notice(&state, &installation, &installed, now)?;
+            if json {
+                println!("{}", serde_json::to_string(&list).unwrap_or_default());
+            } else {
+                print_updates(&list);
+            }
+            return Ok(());
+        }
+        Command::Release {
+            action: Release::Notice { action, identity_digest, installation },
+        } => {
+            owner()?;
+            let installation = resolve_installation(&installation)?;
+            let state = release_consent::state_dir()?;
+            let now = release_now();
+            let updated = match action.as_str() {
+                "snooze" => release_notices::snooze(&state, &installation, &identity_digest, now, release_notices::Surface::Cli)?,
+                "skip" => release_notices::skip_version(&state, &installation, &identity_digest, now, release_notices::Surface::Cli)?,
+                _ => release_notices::cancel_release(&state, &installation, &identity_digest, now, release_notices::Surface::Cli)?,
+            };
+            println!("Release {}: state={}", updated["version"], updated["state"]);
+            return Ok(());
+        }
+        Command::Release {
+            action: Release::ApproveRelease { installation, identity_digest },
+        } => {
+            owner()?;
+            let installation = resolve_installation(&installation)?;
+            let state = release_consent::state_dir()?;
+            let now = release_now();
+            let digest = match identity_digest {
+                Some(d) => d,
+                None => {
+                    let list = release_notices::list_notice(&state, &installation, env!("CARGO_PKG_VERSION"), now)?;
+                    let first = list["pending"].as_array().and_then(|p| p.first())
+                        .and_then(|n| n["identityDigest"].as_str().map(str::to_owned));
+                    first.ok_or("no pending release to approve; run `release updates` first")?
+                }
+            };
+            let cand = release_notices::pending_candidate(&state, &installation, &digest)?;
+            let approval = release_consent::approve_release(&state, &installation, &cand, now)?;
+            println!("Consent recorded for {} ({}). Nothing was installed.", approval.version, approval.identity_digest);
+            return Ok(());
+        }
+        Command::Release {
+            action: Release::UpdatesEnable { installation },
+        } => {
+            owner()?;
+            let installation = resolve_installation(&installation)?;
+            release_notices::set_enabled(&release_consent::state_dir()?, &installation, true, release_now(), None)?;
+            println!("Update checks enabled.");
+            return Ok(());
+        }
+        Command::Release {
+            action: Release::UpdatesDisable { installation },
+        } => {
+            owner()?;
+            let installation = resolve_installation(&installation)?;
+            release_notices::set_enabled(&release_consent::state_dir()?, &installation, false, release_now(), None)?;
+            println!("Update checks disabled.");
+            return Ok(());
+        }
         Command::Serve => {
             owner()?;
             return service::run();
@@ -788,7 +989,11 @@ fn print_value(v: &Value, pretty: bool) {
     );
 }
 fn main() {
-    if let Err(e) = run() {
+    let result = run();
+    if result.is_ok() {
+        maybe_hint();
+    }
+    if let Err(e) = result {
         eprintln!("error: {e}");
         std::process::exit(2)
     }
