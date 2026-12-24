@@ -216,6 +216,24 @@ Excluded from the snapshot and from restore: `intake-queue.sqlite3*`,
 so queued durable work and updater state survive a rollback untouched.
 Backward-compatible candidates skip the snapshot entirely.
 
+## Activation proof and snapshot rollback (lane C3)
+
+Before the coordinator may write the durable `activated` phase, the
+restarted relay must prove all of: `/v1/agents` reports the exact target
+commit, `/healthz` reports that same commit and `schema` equal to the
+candidate's declared `dataSchema`, and the update-state endpoint still
+names this transaction's barrier. A schema or revision mismatch never
+proves; activation stays blocked and rolls back. On failure after a schema
+migration, rollback restores the prior executable through the existing swap
+and then restores only this transaction's verified snapshot, re-verifying
+digests before copying anything back. Once `activated` is durable, cleanup
+failures never reopen or restore a snapshot: committed user work is never
+rolled back. If neither version proves healthy, the journal stays
+`recovery_required`, admission stays closed, and `status-native` names the
+snapshot and the recovery command to run. Snapshot and transaction
+artifacts are cleaned up only after a durable terminal outcome
+(`activated`/`rolled_back`), by the existing clear step.
+
 ## Relation to the legacy updater and to automatic checks
 
 `scripts/update.sh` is the legacy manual flow: it fast-forwards the source
