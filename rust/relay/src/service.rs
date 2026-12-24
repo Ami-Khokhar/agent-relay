@@ -480,6 +480,10 @@ fn route_api(
             "POST" => engine.update_gate.refresh(),
             _ => return (405, json!({"error":"method_not_allowed"})),
         };
+        if method == "POST" && barrier.is_none() {
+            let drain_engine = (*engine).clone();
+            std::thread::spawn(move || { drain_engine.drain_intake(); });
+        }
         return (
             200,
             json!({"admissionClosed":barrier.is_some(),"barrier":barrier}),
@@ -525,7 +529,7 @@ fn route_api(
         let workflows = live.len();
         let (active, queued) = engine.drain_counts();
         drop(live);
-        return guard.drain.route(
+        let result = guard.drain.route(
             method,
             query,
             &body,
@@ -534,6 +538,12 @@ fn route_api(
             queued,
             workflows,
         );
+        drop(guard);
+        if method == "DELETE" {
+            let drain_engine = (*engine).clone();
+            std::thread::spawn(move || { drain_engine.drain_intake(); });
+        }
+        return result;
     }
     let creates_work = method == "POST"
         && is_owner
@@ -979,6 +989,9 @@ pub fn run() -> Result<(), String> {
             {
                 eprintln!("relay: automatic team recovery failed: {e}");
             }
+            drop(guard);
+            let drain_engine = engine.clone();
+            std::thread::spawn(move || { drain_engine.drain_intake(); });
         }
     }
     let stream_counts: StreamCounts = Arc::new(Mutex::new(HashMap::new()));

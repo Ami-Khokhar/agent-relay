@@ -3828,8 +3828,10 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         status, repeated = self.request('POST', '/v1/tasks', task_request)
         self.assertEqual(status, 200)
         self.assertEqual(repeated['id'], first['id'])
-        for path, data in [('/v1/tasks', {'agentId': 'echo', 'input': 'new'}),
-                           ('/v1/workflows', {'steps': []}), ('/v1/teams/run/dispatch', {})]:
+        status, queued = self.request('POST', '/v1/tasks', {'agentId': 'echo', 'input': 'new'})
+        self.assertEqual(status, 202)
+        self.assertTrue(queued['durableQueued'])
+        for path, data in [('/v1/workflows', {'steps': []}), ('/v1/teams/run/dispatch', {})]:
             status, blocked = self.request('POST', path, data)
             self.assertEqual((status, blocked['error']), (503, 'drain_active'))
         wrong = {'transactionId': 'txn', 'revision': revision, 'capability': '0' * 64}
@@ -3851,7 +3853,9 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertTrue(self.request('POST', '/v1/admin/update/state')[1]['admissionClosed'])
         self.assertEqual(self.request('DELETE', '/v1/admin/update/drain', params)[0], 200)
         self.assertEqual(self.request('GET', '/v1/admin/update/drain?' + urlencode(params))[1]['error'], 'drain_not_held')
-        self.assertEqual(self.request('POST', '/v1/tasks', {'agentId': 'echo', 'input': 'new'})[1]['error'], 'update_barrier_active')
+        status, queued_barrier = self.request('POST', '/v1/tasks', {'agentId': 'echo', 'input': 'new'})
+        self.assertEqual(status, 202)
+        self.assertTrue(queued_barrier['durableQueued'])
         (state / 'update' / tx.JOURNAL_NAME).unlink()
         (state / 'update' / tx.BARRIER_NAME).unlink()
         self.assertFalse(self.request('POST', '/v1/admin/update/state')[1]['admissionClosed'])
