@@ -18,6 +18,7 @@ mod release_drain;
 mod release_identity;
 mod release_inventory;
 mod release_manifest;
+mod release_prepare;
 mod release_receipt;
 mod release_stage;
 mod release_status;
@@ -80,6 +81,14 @@ enum Command {
 #[derive(Subcommand)]
 enum Release {
     Status,
+    Prepare {
+        #[arg(long)]
+        stage: std::path::PathBuf,
+        #[arg(long)]
+        installation: std::path::PathBuf,
+        #[arg(long)]
+        tag: String,
+    },
     RehearseDrain {
         #[arg(long)]
         stage: std::path::PathBuf,
@@ -273,6 +282,20 @@ fn run_with(
     output: impl FnOnce(&Value, bool),
 ) -> Result<(), String> {
     let (value, pretty) = match c.command {
+        Command::Release {
+            action:
+                Release::Prepare {
+                    stage,
+                    installation,
+                    tag,
+                },
+        } => {
+            owner()?;
+            (
+                release_prepare::prepare(&stage, &installation, &tag)?,
+                false,
+            )
+        }
         Command::Release {
             action: Release::Status,
         } => {
