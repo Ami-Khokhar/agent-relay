@@ -1891,6 +1891,145 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                 except Exception:
                     pass
 
+    def test_719h2_slow_submissions_do_not_block_dispatcher(self):
+        # #719 round 2 P1: slow-drip POST /v1/tasks bodies (large
+        # Content-Length, headers + 1 byte, then hold) must be read off
+        # the dispatcher by a bounded reader pool with a deadline.
+        # On the base the dispatcher reads the body inline, so status,
+        # healthz and cancel stall behind the first slow submission.
+        self.env['AGENT_RELAY_BODY_READ_TIMEOUT_MS'] = '1500'
+        self.env['AGENT_RELAY_MAX_ACTIVE'] = '32'
+        agents_path = Path(self.env['AGENT_RELAY_AGENTS_FILE'])
+        agents = json.loads(agents_path.read_text())
+        next(a for a in agents['agents'] if a['id'] == 'slow')['args'] = ['-c', 'sleep 30; echo done719h2']
+        agents_path.write_text(json.dumps(agents))
+        self.stop()
+        self.start()
+        task = self.submit('slow', 'slow719h2')
+        self.wait(task, ('running',))
+        def thread_count():
+            try:
+                out = subprocess.run(['ps', '-M', '-p%d' % self.proc.pid],
+                                     capture_output=True, text=True, timeout=5).stdout
+                return max(0, len(out.splitlines()) - 1) if out else None
+            except (OSError, subprocess.TimeoutExpired):
+                return None
+        threads_before = thread_count()
+        sockets = []
+        responses = {}
+        try:
+            opened_at = time.monotonic()
+            headers = (
+                'POST /v1/tasks HTTP/1.1\r\n'
+                'Host: 127.0.0.1:%d\r\n'
+                'Authorization: Bearer %s\r\n'
+                'Content-Type: application/json\r\n'
+                'Content-Length: 65536\r\n'
+                'Connection: close\r\n\r\n' % (self.port, TOKEN)
+            ).encode()
+            for _index in range(24):
+                sock = socket.create_connection(('127.0.0.1', self.port), timeout=5)
+                sock.sendall(headers + b'x')
+                sockets.append(sock)
+            # Stable synchronization: poll observable established
+            # connections on the server process. Bounded pool (4
+            # readers + 12 queued) accepts 16; the rest get 503.
+            deadline = time.monotonic() + 3
+            established = 0
+            while time.monotonic() < deadline:
+                established = self._719h_established(self.proc.pid) or 0
+                if established >= 12:
+                    break
+                time.sleep(.05)
+            print('\n719h2 established slow submissions: %d' % established)
+            threads_during = thread_count()
+            print('719h2 server threads before/during slow drip: %s/%s'
+                  % (threads_before, threads_during))
+            if threads_before is not None and threads_during is not None:
+                # tiny_http spawns one thread per connection either way
+                # (24 here, on base too); the submission-reader pool adds
+                # a fixed 4. Growth beyond connections + pool is unbounded.
+                self.assertLessEqual(threads_during - threads_before, 30,
+                                     'reader threads unbounded: %s -> %s'
+                                     % (threads_before, threads_during))
+            started = time.monotonic()
+            status, _ = self.request('GET', '/v1/status')
+            status_latency = time.monotonic() - started
+            self.assertEqual(status, 200)
+            print('719h2 status latency under slow drip: %.3fs' % status_latency)
+            self.assertLess(status_latency, 1.0, 'status starved by slow submissions')
+            started = time.monotonic()
+            status, _ = self.request('GET', '/healthz')
+            health_latency = time.monotonic() - started
+            self.assertEqual(status, 200)
+            print('719h2 healthz latency under slow drip: %.3fs' % health_latency)
+            self.assertLess(health_latency, 1.0, 'healthz starved by slow submissions')
+            started = time.monotonic()
+            status, cancelled = self.request('DELETE', '/v1/tasks/' + task['id'])
+            cancel_latency = time.monotonic() - started
+            self.assertEqual((status, cancelled['status']), (200, 'cancelled'), cancelled)
+            print('719h2 cancel latency under slow drip: %.3fs' % cancel_latency)
+            self.assertLess(cancel_latency, 1.0, 'cancel starved by slow submissions')
+            # Deadline cleanup: hold the sockets open past the 1.5s
+            # body deadline. Admitted slow reads must end with a 408
+            # (or EOF after it); over-capacity ones already got 503.
+            while time.monotonic() < opened_at + 2.0:
+                time.sleep(.05)
+            poll_deadline = time.monotonic() + 6
+            while time.monotonic() < poll_deadline:
+                for index, sock in enumerate(sockets):
+                    if index in responses:
+                        continue
+                    sock.settimeout(.05)
+                    try:
+                        data = sock.recv(4096)
+                    except (socket.timeout, BlockingIOError):
+                        continue
+                    except OSError:
+                        data = b''
+                    if data:
+                        responses[index] = data
+                    elif data == b'':
+                        responses[index] = b''
+                if responses and all(
+                        b'408' in data or b'503' in data or data == b''
+                        for data in list(responses.values())) and len(responses) >= 20:
+                    break
+                time.sleep(.05)
+            blob = b''.join(responses.values())
+            print('719h2 slow responses: %d sockets answered, 408=%d 503=%d EOF=%d'
+                  % (len(responses), blob.count(b'408'), blob.count(b'503'),
+                     sum(1 for d in responses.values() if d == b'')))
+            self.assertIn(b'408', blob, 'no body-read deadline response: %r' % (blob[:200],))
+            self.assertIn(b'503', blob, 'no submission backpressure response: %r' % (blob[:200],))
+            self.assertIn(b'body_read_timeout', blob)
+            self.assertIn(b'submission_capacity_exceeded', blob)
+        finally:
+            for sock in sockets:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        # Readers are free again: a fresh fast submission completes.
+        fast = self.submit('echo', 'after-slow719h2')
+        self.wait(fast, ('completed',))
+        # tiny_http idle connection-pool threads retire after ~5s
+        # idle, so poll for decay instead of sampling instantly.
+        threads_after = thread_count()
+        print('719h2 server threads after slow drip ended: %s' % (threads_after,))
+        if threads_before is not None:
+            decay_deadline = time.monotonic() + 8
+            while time.monotonic() < decay_deadline:
+                threads_after = thread_count()
+                if threads_after is None or threads_after - threads_before <= 8:
+                    break
+                time.sleep(.25)
+            print('719h2 server threads after decay poll: %s' % (threads_after,))
+            if threads_after is not None:
+                self.assertLessEqual(threads_after - threads_before, 8,
+                                     'threads leaked after slow drip: %s -> %s'
+                                     % (threads_before, threads_after))
+
     def test_655_unread_sse_client_releases_stream_permit_at_deadline(self):
         # #655 check 7: a client that never reads fills the socket with
         # replay frames and blocks the writer thread. The stream must

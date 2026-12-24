@@ -175,6 +175,23 @@ const ORDINARY_HTTP_WORKERS: usize = 8;
 // this. Watch requests never enter it.
 const ORDINARY_QUEUE_CAPACITY: usize = 64;
 const SSE_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+// POST /v1/tasks bodies are read by a small fixed pool of
+// submission-reader threads fed by a bounded queue, never by the sole
+// dispatcher. The dispatcher hands off with try_send: beyond
+// SUBMISSION_READERS readers + SUBMISSION_QUEUE_CAPACITY queued jobs
+// a submission gets a prompt 503 instead of queueing unboundedly or
+// blocking unrelated requests behind a slow-drip client.
+const SUBMISSION_READERS: usize = 4;
+const SUBMISSION_QUEUE_CAPACITY: usize = 12;
+const DEFAULT_BODY_READ_TIMEOUT_MS: u64 = 5000;
+// When a submission is rejected or times out with body bytes unread,
+// dropping its tiny_http Request drains the remaining Content-Length
+// from the socket (EqualReader::drop). That drain must not block:
+// `abandon_unread_body` shuts the read side down first so the drain
+// sees EOF at once (an idle read timeout alone would still let a
+// one-byte-at-a-time drip feed the drain indefinitely). The short
+// timeout is a backstop for the drain read during the drop.
+const BODY_DRAIN_TIMEOUT: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Copy)]
 struct StreamConfig {
@@ -1019,12 +1036,102 @@ fn route_team_participant(
 }
 
 // One accepted request handed from the dispatcher to a worker pool.
-// `pre_body` is set only for POST /v1/tasks, whose body the dispatcher
-// read (bounded by the body limit) to classify a body `waitMs` before
-// any worker was occupied.
+// `pre_body` is set only for POST /v1/tasks, whose body a
+// submission-reader thread read (bounded by the body limit) to
+// classify a body `waitMs` before any worker was occupied.
 struct HttpJob {
     req: tiny_http::Request,
     pre_body: Option<Vec<u8>>,
+}
+
+// One POST /v1/tasks request handed from the dispatcher to the
+// submission-reader pool. `deadline` is absolute, set at handoff, so
+// queue wait counts against the body-read deadline.
+struct SubmissionJob {
+    req: tiny_http::Request,
+    deadline: Instant,
+}
+
+enum BodyReadError {
+    Timeout,
+    TooLarge,
+    Io,
+}
+
+// Read a submission body to EOF, the body limit, or the absolute
+// deadline, whichever comes first. The deadline is enforced at the
+// socket boundary: SO_RCVTIMEO is set on a dup of the request socket
+// (read-only use of `stream_socket_dup`) and re-armed to the remaining
+// time before every read, so a client that drips one byte at a time
+// cannot extend the deadline and a silent client cannot hold a reader
+// past it. The socket timeout is cleared again before returning so
+// the shared socket is left as found for the response. Off Unix (no
+// dup) the deadline is still checked between reads.
+fn read_submission_body(
+    req: &mut tiny_http::Request,
+    max: u64,
+    deadline: Instant,
+) -> Result<Vec<u8>, BodyReadError> {
+    let socket = req.remote_addr().and_then(|addr| stream_socket_dup(addr));
+    let result = (|| {
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or(BodyReadError::Timeout)?;
+            if let Some(socket) = &socket {
+                let _ = socket.set_read_timeout(Some(remaining));
+            }
+            match req.as_reader().read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    bytes.extend_from_slice(&chunk[..n]);
+                    if bytes.len() as u64 > max {
+                        return Err(BodyReadError::TooLarge);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Err(BodyReadError::Timeout);
+                }
+                Err(_) => return Err(BodyReadError::Io),
+            }
+        }
+        Ok(bytes)
+    })();
+    if let Some(socket) = &socket {
+        // A fully consumed body leaves nothing for EqualReader's drop
+        // to drain, so restore the socket. Anything else keeps a
+        // short drain timeout; the error paths also shut the read
+        // side down via `abandon_unread_body` before responding.
+        let fully_read = matches!(req.body_length(), Some(n) if result.as_ref().map(|b| b.len() == n).unwrap_or(false));
+        let _ = socket.set_read_timeout(if fully_read {
+            None
+        } else {
+            Some(BODY_DRAIN_TIMEOUT)
+        });
+    }
+    result
+}
+
+// Make dropping `req` after an error response non-blocking: shut the
+// read side of a dup of its socket down so EqualReader's drain-on-drop
+// sees EOF immediately instead of reading (and waiting on) whatever
+// body bytes a slow client has not sent yet. Writes are unaffected,
+// so the error response is still delivered. Read-only use of
+// `stream_socket_dup`; the helper itself is unchanged.
+fn abandon_unread_body(req: &tiny_http::Request) {
+    if let Some(socket) = req.remote_addr().and_then(|addr| stream_socket_dup(addr)) {
+        let _ = socket.set_read_timeout(Some(BODY_DRAIN_TIMEOUT));
+        let _ = socket.shutdown(std::net::Shutdown::Read);
+    }
 }
 
 // Server-side cap on simultaneously admitted blocking waits. The permit
@@ -1124,6 +1231,12 @@ pub fn run() -> Result<(), String> {
     if max == 0 || port == 0 {
         return Err("invalid server limit".into());
     }
+    let body_timeout = Duration::from_millis(
+        env("AGENT_RELAY_BODY_READ_TIMEOUT_MS", "A2A_RELAY_BODY_READ_TIMEOUT_MS")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_BODY_READ_TIMEOUT_MS)
+            .clamp(100, 60000),
+    );
     let registry = env("AGENT_RELAY_AGENTS_FILE", "A2A_AGENTS_FILE")
         .map(PathBuf::from)
         .unwrap_or(home()?.join(".config/agent-relay/agents.json"));
@@ -1193,6 +1306,9 @@ pub fn run() -> Result<(), String> {
     let (ordinary_tx, ordinary_rx) = mpsc::sync_channel(ORDINARY_QUEUE_CAPACITY);
     let (watch_tx, watch_rx) =
         mpsc::sync_channel::<(HttpJob, Option<WatchPermit>)>(crate::task_resources::MAX_WATCHES);
+    let (submission_tx, submission_rx) =
+        mpsc::sync_channel::<SubmissionJob>(SUBMISSION_QUEUE_CAPACITY);
+    let submission_rx = Arc::new(Mutex::new(submission_rx));
     let ordinary_rx = Arc::new(Mutex::new(ordinary_rx));
     let watch_rx = Arc::new(Mutex::new(watch_rx));
     let watch_active = Arc::new(AtomicUsize::new(0));
@@ -1335,8 +1451,66 @@ pub fn run() -> Result<(), String> {
             }
         }));
     }
+    // Submission readers: read POST /v1/tasks bodies off the
+    // dispatcher under the absolute body deadline, then route exactly
+    // as the dispatcher used to: a watch permit is acquired only
+    // here, when a blocking submission is actually admitted, and
+    // ordinary submissions go to the ordinary pool. A full bounded
+    // queue never blocks a reader pool slot on the dispatcher side;
+    // the dispatcher rejects with 503 instead (see below).
+    for _ in 0..SUBMISSION_READERS {
+        let receiver = submission_rx.clone();
+        let ordinary_tx = ordinary_tx.clone();
+        let watch_tx = watch_tx.clone();
+        let watch_active = watch_active.clone();
+        workers.push(std::thread::spawn(move || {
+            while let Ok(job) = {
+                let receiver = receiver.lock().unwrap();
+                receiver.recv()
+            } {
+                let SubmissionJob { mut req, deadline } = job;
+                match read_submission_body(&mut req, max, deadline) {
+                    Err(BodyReadError::Timeout) => {
+                        abandon_unread_body(&req);
+                        respond_json(
+                            req,
+                            408,
+                            json!({"error":"body_read_timeout",
+                                   "message":"Timed out reading the request body; send the complete body within the deadline and retry"}),
+                        )
+                    }
+                    Err(BodyReadError::TooLarge | BodyReadError::Io) => {
+                        abandon_unread_body(&req);
+                        respond_json(req, 413, json!({"error":"body_too_large"}))
+                    }
+                    Ok(bytes) => {
+                        let blocking = body_wait_is_blocking(&bytes);
+                        let job = HttpJob {
+                            req,
+                            pre_body: Some(bytes),
+                        };
+                        if blocking {
+                            match try_acquire_watch(&watch_active) {
+                                Some(permit) => {
+                                    let _ = watch_tx.send((job, Some(permit)));
+                                }
+                                None => respond_json(
+                                    job.req,
+                                    503,
+                                    json!({"error":"watch_capacity_exceeded",
+                                           "message":"Too many blocking watches are active; retry when one finishes"}),
+                                ),
+                            }
+                        } else {
+                            let _ = ordinary_tx.send((job, None));
+                        }
+                    }
+                }
+            }
+        }));
+    }
     workers.push(std::thread::spawn(move || {
-        while let Ok(mut req) = server.recv() {
+        while let Ok(req) = server.recv() {
             let header = |name: &'static str| {
                 req.headers()
                     .iter()
@@ -1373,24 +1547,40 @@ pub fn run() -> Result<(), String> {
             // request that passes them may take a watch permit.
             let checks_pass = unique_headers && valid_host && origin_ok && auth_present;
             let mut blocking = false;
-            let mut pre_body = None;
             if checks_pass && method == "POST" && path == "/v1/tasks" {
-                // The wait for a submitted task is in the body. Read it
-                // here (bounded, after the header checks) to classify
-                // before any worker is occupied.
-                let mut bytes = Vec::new();
-                let read = req.as_reader().take(max + 1).read_to_end(&mut bytes);
-                if read.is_err() || bytes.len() as u64 > max {
-                    respond_json(req, 413, json!({"error":"body_too_large"}));
-                    continue;
+                // The wait for a submitted task is in the body, so the
+                // body must be read before routing. Never read it here:
+                // hand the request to the bounded submission-reader
+                // pool with an absolute deadline and keep dispatching.
+                // try_send is non-blocking; when readers and the queue
+                // are full the submission gets a prompt 503 and every
+                // other request kind stays responsive.
+                let job = SubmissionJob {
+                    req,
+                    deadline: Instant::now() + body_timeout,
+                };
+                match submission_tx.try_send(job) {
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Full(job))
+                    | Err(mpsc::TrySendError::Disconnected(job)) => {
+                        abandon_unread_body(&job.req);
+                        respond_json(
+                            job.req,
+                            503,
+                            json!({"error":"submission_capacity_exceeded",
+                                   "message":"Too many task submissions are being received; retry shortly"}),
+                        )
+                    }
                 }
-                blocking = body_wait_is_blocking(&bytes);
-                pre_body = Some(bytes);
+                continue;
             } else if checks_pass {
                 blocking = is_blocking_request(&method, path, &query)
                     && (path != "/v1/outcomes/stream" || unique_query);
             }
-            let job = HttpJob { req, pre_body };
+            // POST /v1/tasks never reaches here: it continues above
+            // after handoff to the submission readers, which attach
+            // the body they read before routing to a worker pool.
+            let job = HttpJob { req, pre_body: None };
             if blocking {
                 match try_acquire_watch(&watch_active) {
                     Some(permit) => {
