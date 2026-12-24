@@ -32,9 +32,21 @@ fn write_canonical(value: &Value, out: &mut String) {
         }
     }
 }
+fn normalized_field(field: &str, v: &Value) -> Value {
+    // cwd/workspace participate normalized: canonical path when it exists,
+    // trailing slashes stripped otherwise, so equivalent spellings match.
+    if matches!(field, "cwd" | "workspace") {
+        if let Some(s) = v.as_str() {
+            let p = Path::new(s);
+            if let Ok(c) = std::fs::canonicalize(p) { return json!(c.to_string_lossy()); }
+            return json!(s.trim_end_matches('/'));
+        }
+    }
+    v.clone()
+}
 pub(crate) fn fingerprint(request: &Value) -> String {
     let mut filtered = Map::new();
-    if let Some(obj) = request.as_object() { for f in FINGERPRINT_FIELDS { if let Some(v) = obj.get(f) { filtered.insert(f.to_owned(), v.clone()); } } }
+    if let Some(obj) = request.as_object() { for f in FINGERPRINT_FIELDS { if let Some(v) = obj.get(f) { filtered.insert(f.to_owned(), normalized_field(f, v)); } } }
     format!("{:x}", Sha256::digest(canonical_json(&Value::Object(filtered)).as_bytes()))
 }
 pub(crate) fn now_rfc3339() -> String { chrono::Utc::now().to_rfc3339() }
@@ -185,6 +197,42 @@ mod tests {
         let other = req("changed");
         assert!(matches!(q.enqueue("owner", "", "k1", &fingerprint(&other), &other.to_string(), "t3", "2026-01-03T00:00:00+00:00"), Err(EnqueueError::Conflict)));
         q.enqueue("worker:p1", "", "k1", &fingerprint(&r), &r.to_string(), "t4", "2026-01-01T00:00:00+00:00").unwrap();
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn fingerprint_ignores_key_order_and_transport_fields() {
+        let a = json!({"agentId":"a","input":"hi","sessionId":"s","timeoutMs":1000,"notify":"all","options":{"b":2,"a":[1,2]}});
+        let reordered = json!({"options":{"a":[1,2],"b":2},"timeoutMs":1000,"input":"hi","notify":"all","agentId":"a","sessionId":"s","waitMs":5000,"requestId":"retry-1","submittedAt":"2026-01-01T00:00:00Z","attempt":3});
+        assert_eq!(fingerprint(&a), fingerprint(&reordered));
+        assert_eq!(canonical_json(&json!({"b":{"d":1,"c":2},"a":3})), "{\"a\":3,\"b\":{\"c\":2,\"d\":1}}");
+    }
+    #[test]
+    fn fingerprint_changes_with_meaning_and_array_order() {
+        let base = json!({"agentId":"a","input":"hi","sessionId":"s","timeoutMs":1000,"notify":"all","urgency":"routine","options":["x","y"]});
+        for mutated in [
+            json!({"agentId":"a","input":"hi","sessionId":"s","timeoutMs":2000,"notify":"all","urgency":"routine","options":["x","y"]}),
+            json!({"agentId":"a","input":"hi2","sessionId":"s","timeoutMs":1000,"notify":"all","urgency":"routine","options":["x","y"]}),
+            json!({"agentId":"a","input":"hi","sessionId":"s","timeoutMs":1000,"notify":"silent","urgency":"routine","options":["x","y"]}),
+            json!({"agentId":"a","input":"hi","sessionId":"s","timeoutMs":1000,"notify":"all","urgency":"urgent","options":["x","y"]}),
+            json!({"agentId":"a","input":"hi","sessionId":"s","timeoutMs":1000,"notify":"all","urgency":"routine","options":["y","x"]}),
+            json!({"agentId":"a","input":"hi","sessionId":"s","timeoutMs":1000,"notify":"all","urgency":"routine","readOnly":true,"options":["x","y"]}),
+        ] { assert_ne!(fingerprint(&base), fingerprint(&mutated)); }
+    }
+    #[test]
+    fn fingerprint_normalizes_cwd_spelling() {
+        let dir = tmp();
+        let plain = json!({"agentId":"a","input":"hi","cwd":dir.to_string_lossy()});
+        let slashed = json!({"agentId":"a","input":"hi","cwd":format!("{}/", dir.to_string_lossy())});
+        assert_eq!(fingerprint(&plain), fingerprint(&slashed));
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn same_client_id_scopes_are_independent() {
+        let dir = tmp(); let q = IntakeQueue::open(&dir).unwrap(); let r = req("x"); let fp = fingerprint(&r);
+        q.enqueue("owner", "/ws1", "k", &fp, &r.to_string(), "t1", "2026-01-01T00:00:00+00:00").unwrap();
+        q.enqueue("owner", "/ws2", "k", &fp, &r.to_string(), "t2", "2026-01-01T00:00:00+00:00").unwrap();
+        q.enqueue("worker:p1", "/ws1", "k", &fp, &r.to_string(), "t3", "2026-01-01T00:00:00+00:00").unwrap();
+        assert_eq!(q.queued_count().unwrap(), 3);
         std::fs::remove_dir_all(dir).ok();
     }
     #[test]

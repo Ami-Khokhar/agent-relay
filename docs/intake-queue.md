@@ -55,6 +55,22 @@ and only then returns `202` with `"durableQueued": true`.
 - A foreign/invalid update state (barrier without a transaction id) still
   fails closed with the previous refusal instead of queueing.
 
+## Fingerprint (`agent-relay.task-fingerprint/v1`)
+
+`fingerprint()` in `intake_queue.rs` hashes the SHA-256 of canonical compact
+JSON (object keys recursively sorted, array order preserved, UTF-8) over
+exactly these meaningful fields when present: `agentId`, `input`,
+`sessionId`, `timeoutMs`, `notify`, `urgency`, `readOnly`, `parentTaskId`,
+`rootTaskId`, `teamId`, `participantId`, `assignmentId`, `attemptId`,
+`workflowId`, `stepId`, `cwd`, `workspace`, `depth`, `options`.
+`cwd`/`workspace` are normalized (canonical path when it exists, trailing
+slashes stripped otherwise). Excluded by omission: `waitMs`, `requestId`,
+submission timestamps, retry counters and headers. No semantic similarity:
+any included-field change, including array reordering inside `options`,
+changes the fingerprint and therefore conflicts under the same scoped key.
+The scope key is `(submitter_id, workspace_id, client_task_id)`; different
+submitters or workspaces may reuse the same local `requestId` independently.
+
 ## Retry contract
 
 Retries use the stable client task id (`requestId`). The first durable
@@ -72,8 +88,6 @@ rows past `retain_until` arrives with D3/D4.
 
 ## Not yet in this step
 
-- D2: fingerprint field list is fixed in code
-  (`FINGERPRINT_FIELDS`) with canonical-JSON unit tests.
 - D3: dedupe reservation for normal (non-barrier) `/v1/tasks` intake.
 - D4: `drain_after_healthy` transfer into the engine after the barrier
   clears, with cancel/authorization/compatibility rechecks.
