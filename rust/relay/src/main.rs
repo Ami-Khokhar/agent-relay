@@ -695,35 +695,35 @@ fn run_with(
             let state = release_consent::state_dir()?;
             let now = release_now();
             if check {
-                match release_notices::claim_check(&state, &installation, "cli", now, None)? {
-                    release_notices::Claim::Acquired(check_id) => match fetch() {
-                        Ok(releases) => {
-                            let offer = release_discovery::discover(&installed, false, &releases)?;
-                            let seen = if offer.is_null() { 0 } else { 1 };
-                            release_notices::finish_check(&state, &installation, check_id, now, true, None, seen)?;
-                            let mut list = release_notices::list_notice(&state, &installation, &installed, now)?;
-                            list["checkOutcome"] = json!("success");
-                            list["unsignedOffer"] = offer;
-                            if json {
-                                println!("{}", serde_json::to_string(&list).unwrap_or_default());
-                            } else {
-                                print_updates(&list);
-                                println!("Check outcome: success (signed metadata notices appear after verification).");
-                            }
+                // Signed-metadata-only check: Lane A verification inside
+                // `run_signed_check` stores notices; no package bytes are
+                // fetched before consent and unsigned listings store nothing.
+                let outcome = release_notices::run_signed_check(&state, &installation, &installed, "cli", now)?;
+                match outcome["outcome"].as_str().unwrap_or("") {
+                    "success" => {
+                        let mut list = release_notices::list_notice(&state, &installation, &installed, now)?;
+                        list["checkOutcome"] = json!("success");
+                        list["releasesSeen"] = outcome["releasesSeen"].clone();
+                        if json {
+                            println!("{}", serde_json::to_string(&list).unwrap_or_default());
+                        } else {
+                            print_updates(&list);
+                            println!("Check outcome: success.");
                         }
-                        Err(e) => {
-                            release_notices::finish_check(&state, &installation, check_id, now, false, Some(&e), 0)?;
-                            if json {
-                                println!("{}", json!({"outcome":"failure","error":e}));
-                            } else {
-                                println!("Update check failed: {e}");
-                            }
+                    }
+                    "failure" => {
+                        let e = outcome["error"].as_str().unwrap_or("update check failed");
+                        if json {
+                            println!("{}", json!({"outcome":"failure","error":e}));
+                        } else {
+                            println!("Update check failed: {e}");
                         }
-                    },
-                    release_notices::Claim::InProgress => println!("An update check is already in progress."),
-                    release_notices::Claim::NotDue => println!("No update check is due yet."),
-                    release_notices::Claim::Disabled => println!("Update checks are disabled."),
-                    release_notices::Claim::Backoff => println!("Update checks are in backoff after failures."),
+                    }
+                    "in_progress" => println!("An update check is already in progress."),
+                    "not_due" => println!("No update check is due yet."),
+                    "disabled" => println!("Update checks are disabled."),
+                    "backoff" => println!("Update checks are in backoff after failures."),
+                    other => return Err(format!("unexpected update check outcome: {other}")),
                 }
                 return Ok(());
             }

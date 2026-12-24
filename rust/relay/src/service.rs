@@ -502,6 +502,7 @@ fn route_api(
         let workflows = live.len();
         let (active, queued) = engine.drain_counts();
         drop(live);
+        let (durable_queued, _ambiguous) = engine.durable_counts();
         let held = engine.update_gate.lock().drain.is_held();
         return (
             200,
@@ -510,7 +511,7 @@ fn route_api(
                 active,
                 queued,
                 workflows,
-                0,
+                durable_queued,
                 held,
             ),
         );

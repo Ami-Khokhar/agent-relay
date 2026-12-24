@@ -313,6 +313,14 @@ fn waited(data: &Value, include: bool, ms: Option<u64>) -> Value {
     result
 }
 impl Engine {
+    /// Durable intake counts (queued, ambiguous) for status and idle views.
+    pub(crate) fn durable_counts(&self) -> (usize, usize) {
+        (
+            self.intake.queued_count().unwrap_or(0),
+            self.intake.ambiguous_count().unwrap_or(0),
+        )
+    }
+
     pub(crate) fn drain_counts(&self) -> (usize, usize) {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         (
@@ -841,8 +849,7 @@ impl Engine {
         }
         if method == "GET" && path == "/v1/status" {
             let s = self.state.lock().unwrap();
-            let durable = self.intake.queued_count().unwrap_or(0);
-            let ambiguous = self.intake.ambiguous_count().unwrap_or(0);
+            let (durable, ambiguous) = self.durable_counts();
             return (200, json!({"active":s.active,"queued":s.queue.len(),"durableQueued":durable,"intakeAmbiguous":ambiguous}));
         }
         if path == "/v1/tasks" && method == "POST" {

@@ -30,6 +30,11 @@ No production public key is provisioned yet: the compiled store is empty and
 fails closed (every envelope rejected) until keys are provisioned. That is
 deliberate. Do not ship a release until provisioned keys are in `PRODUCTION_PUBLIC_KEYS`.
 
+The envelope is published as the release asset
+`agent-relay-release-metadata.json`. The checker downloads only that
+asset before consent (never a package artifact), verifies it as above,
+and keeps host-platform candidates only.
+
 For tests and fixtures only, `AGENT_RELAY_RELEASE_TRUST_FILE` points at a
 private 0600 owner-only file
 (`agent-relay.release-trust/v1`: `keys[]` with `keyId`, `algorithm: "ed25519"`,
