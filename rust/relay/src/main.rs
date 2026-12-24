@@ -35,6 +35,10 @@ mod release_identity;
 mod release_inventory;
 mod release_manifest;
 #[allow(dead_code)]
+pub(crate) mod release_metadata;
+#[allow(dead_code)]
+pub(crate) mod release_verify;
+#[allow(dead_code)]
 mod release_native_restart;
 mod release_native_service;
 mod release_operations;
