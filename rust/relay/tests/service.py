@@ -2163,6 +2163,40 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         finally:
             self.close_stream(conn, response)
 
+    def test_719h2_stream_rejected_when_cancellation_unavailable(self):
+        # #719h2 P2-C2: when the stream cancellation socket cannot be
+        # established (forced here via the fail-closed test seam), the
+        # stream must be rejected with 503 stream_unavailable BEFORE a
+        # writer is spawned or a stream permit is consumed, instead of
+        # being accepted uncancellable with an unbounded join fallback.
+        # Cap is 1 per recipient: three rejections in a row (never 429)
+        # prove no rejection held a permit. Auth still wins first (401).
+        self.env.update(AGENT_RELAY_STREAM_FORCE_CANCEL_MISSING='1',
+                        AGENT_RELAY_STREAM_MAX_AGE_MS='900', AGENT_RELAY_STREAM_MAX_PER_RECIPIENT='1',
+                        AGENT_RELAY_STREAM_POLL_MS='10', AGENT_RELAY_STREAM_HEARTBEAT_MS='100')
+        self.stop()
+        self.start()
+        status, body = self.stream_error(token='wrong-token')
+        self.assertEqual(status, 401)
+        self.assertEqual(body, {'error': 'unauthorized'})
+        for attempt in range(3):
+            status, body = self.stream_error()
+            self.assertEqual(status, 503, 'attempt %d: %r' % (attempt, body))
+            self.assertEqual(body['error'], 'stream_unavailable', body)
+            self.assertIn('cancellation', body['message'])
+        # With the seam off, a normal stream is accepted again: the
+        # rejections above left no permit or writer behind.
+        self.env.pop('AGENT_RELAY_STREAM_FORCE_CANCEL_MISSING')
+        self.stop()
+        self.start()
+        conn, response = self.open_stream()
+        try:
+            self.assertEqual(response.status, 200)
+            frame = self.read_sse_frame(response)
+            self.assertIsNotNone(frame)
+        finally:
+            self.close_stream(conn, response)
+
     def test_async_coordination_end_to_end(self):
         # Synthetic end-to-end scenario (#636) over the real native APIs: a
         # lead delegates alpha+beta through MCP, keeps working with zero
