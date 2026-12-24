@@ -339,6 +339,12 @@ impl Engine {
     }
 
     fn intake_reject_reason(&self, entry: &crate::intake_queue::Entry) -> Option<String> {
+        if entry.status == "cancelled" {
+            return Some("cancelled".into());
+        }
+        if entry.status == "failed" {
+            return Some(entry.failure.clone().unwrap_or_else(|| "failed".into()));
+        }
         let data = entry.request();
         let agent_id = data["agentId"].as_str().unwrap_or("");
         let Some(agent) = self.agents.iter().find(|a| a["id"] == agent_id) else { return Some("unknown_agent".into()); };
@@ -403,10 +409,21 @@ impl Engine {
                 let in_journal = self.journal.has_task(&task_id).unwrap_or(false);
                 if in_engine || in_journal { let _ = self.intake.mark_dispatched(&task_id); continue; }
                 match self.intake.get_entry(&task_id) {
-                    Ok(Some(entry)) => match self.adopt_entry(&entry) {
-                        Ok(()) => { let _ = self.intake.mark_dispatched(&task_id); adopted += 1; }
-                        Err(e) => { eprintln!("relay: intake transfer {task_id} ambiguous: {e}"); let _ = self.intake.mark_ambiguous(&task_id, &e); }
-                    },
+                    Ok(Some(entry)) => {
+                        // A transfer committed by the prior process/version is
+                        // re-authorized and revalidated before adoption just
+                        // like an ordinarily queued entry; a restart must not
+                        // bypass revocation, cancellation or compatibility.
+                        if let Some(reason) = self.intake_reject_reason(&entry) {
+                            eprintln!("relay: committed intake transfer {task_id} rejected: {reason}");
+                            let _ = self.intake.reject_transfer(&task_id, &reason);
+                            continue;
+                        }
+                        match self.adopt_entry(&entry) {
+                            Ok(()) => { let _ = self.intake.mark_dispatched(&task_id); adopted += 1; }
+                            Err(e) => { eprintln!("relay: intake transfer {task_id} ambiguous: {e}"); let _ = self.intake.mark_ambiguous(&task_id, &e); }
+                        }
+                    }
                     _ => { let _ = self.intake.mark_ambiguous(&task_id, "transfer_without_entry"); }
                 }
             }
@@ -1680,6 +1697,28 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
     #[test]
+    fn committed_transfer_recovery_reapplies_authorization_checks() {
+        let dir = std::env::temp_dir().join(format!("relay-transfer-auth-{}", uuid::Uuid::new_v4()));
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true"})], journal, &dir).unwrap();
+        let req = json!({"agentId":"echo","input":"child","parentTaskId":"missing-parent"});
+        let fp = crate::intake_queue::fingerprint(&req);
+        let stored = json!({"data": req, "request": req}).to_string();
+        engine.intake.enqueue("worker:missing-parent", "", "w-committed", &fp, &stored, "t-committed", "2026-01-01T00:00:00+00:00").unwrap();
+        engine.intake.commit_transfer("t-committed", "xfer-committed", "2026-01-01T00:01:00+00:00", &stored).unwrap();
+        // Recovery after a crash/restart must not adopt a committed transfer
+        // whose submitter is no longer authorized.
+        assert_eq!(engine.drain_intake(), 0);
+        let entry = engine.intake.get_entry("t-committed").unwrap().unwrap();
+        assert_eq!(entry.status, "failed");
+        assert_eq!(entry.failure.as_deref(), Some("unauthorized_parent"));
+        assert!(engine.task_snapshot().is_empty(), "unauthorized committed transfer was not launched");
+        assert!(engine.intake.list_transfers("committed").unwrap().is_empty());
+        assert_eq!(engine.drain_intake(), 0, "rejected transfer is not retried");
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
     fn drain_adopts_queued_entry_once_with_same_id() {
         let dir = std::env::temp_dir().join(format!("relay-drain-intake-{}", uuid::Uuid::new_v4()));
         let journal = crate::journal::Journal::open(&dir).unwrap();
@@ -1759,16 +1798,23 @@ mod tests {
         // Unknown agent is incompatible with the restored version.
         let unknown_req = json!({"agentId":"missing","input":"x"});
         engine.intake.enqueue("owner", "", "u1", &fp(&unknown_req), &unknown_req.to_string(), "t-unknown", at).unwrap();
-        // Committed transfer whose adoption cannot proceed: ambiguous,
-        // surfaced, never relaunched.
-        engine.intake.enqueue("owner", "", "a1", &fp(&team_req), "123", "t-ambiguous", at).unwrap();
-        engine.intake.commit_transfer("t-ambiguous", "xfer-amb", at, "123").unwrap();
+        // A committed transfer with a malformed application payload is
+        // revalidated on recovery and fails closed instead of being adopted.
+        engine.intake.enqueue("owner", "", "a1", &fp(&team_req), "123", "t-bad-committed", at).unwrap();
+        engine.intake.commit_transfer("t-bad-committed", "xfer-bad", at, "123").unwrap();
+        // An unadoptable committed transfer surfaced for reconciliation is
+        // never relaunched by a later drain.
+        engine.intake.enqueue("owner", "", "a2", &fp(&team_req), &team_req.to_string(), "t-ambiguous", at).unwrap();
+        engine.intake.mark_ambiguous("t-ambiguous", "adoption_failed").unwrap();
         assert_eq!(engine.drain_intake(), 0, "nothing adopted");
         assert_eq!(engine.intake.get_entry("t-worker").unwrap().unwrap().status, "failed");
         assert_eq!(engine.intake.get_entry("t-worker").unwrap().unwrap().failure.as_deref(), Some("unauthorized_parent"));
         assert_eq!(engine.intake.get_entry("t-team").unwrap().unwrap().failure.as_deref(), Some("unauthorized_submitter"));
         assert_eq!(engine.intake.get_entry("t-unknown").unwrap().unwrap().failure.as_deref(), Some("unknown_agent"));
-        assert_eq!(engine.intake.ambiguous_count().unwrap(), 1, "intakeAmbiguous surfaces the committed-but-unadopted transfer");
+        assert_eq!(engine.intake.get_entry("t-bad-committed").unwrap().unwrap().status, "failed");
+        assert_eq!(engine.intake.get_entry("t-bad-committed").unwrap().unwrap().failure.as_deref(), Some("unknown_agent"));
+        assert!(engine.intake.list_transfers("committed").unwrap().is_empty(), "rejected committed transfer is retired from recovery");
+        assert_eq!(engine.intake.ambiguous_count().unwrap(), 1, "intakeAmbiguous surfaces the unresolved transfer");
         assert_eq!(engine.intake.list_queued(10).unwrap().len(), 0);
         assert!(engine.task_snapshot().is_empty(), "no rejected work was launched");
         assert_eq!(engine.drain_intake(), 0, "second drain relaunches nothing");

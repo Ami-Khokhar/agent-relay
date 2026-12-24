@@ -425,6 +425,25 @@ impl PackageOperations {
         Ok(())
     }
 }
+impl PackageOperations {
+    fn record_snapshot_requirement(&self, id: &str, required: bool) -> Result<(), String> {
+        let path = self.state.join("update/transaction.json");
+        let mut record = crate::release_status::record(&path, JOURNAL)?
+            .ok_or("missing prepared transaction for snapshot decision")?;
+        if record["transactionId"] != id {
+            return Err("snapshot decision transaction differs; recovery required".into());
+        }
+        match record["snapshotRequired"].as_bool() {
+            Some(true) if !required => {
+                return Err("journal requires a snapshot but the candidate now looks compatible; refusing to weaken rollback protection".into());
+            }
+            Some(existing) if existing == required => return Ok(()),
+            _ => {}
+        }
+        record["snapshotRequired"] = json!(required);
+        crate::release_consent::atomic_write(&path, record.to_string().as_bytes())
+    }
+}
 impl Operations for PackageOperations {
     fn read(&mut self) -> Result<Option<Value>, String> { self.read_checked() }
     fn preflight(&mut self, record: &Value) -> Result<Value, String> {
@@ -444,20 +463,30 @@ impl Operations for PackageOperations {
             true => {}
             false => return Err(DEFERRED.into()),
         }
-        // Incompatible candidate schemas snapshot before any phase or swap.
-        // Reads list: binding field when present, else the approved Lane A
-        // candidate joined by manifest+commit, else (legacy path, no notice
-        // store) the current schema, treated as compatible.
+        // A candidate needs a snapshot unless it both reads and writes the
+        // current schema: a new write schema is unreadable by the prior
+        // release even when the candidate can read the old data. Record the
+        // decision in the journal before creating the snapshot so rollback
+        // cannot silently skip a missing required backup after a crash.
+        let approved = crate::release_activation::approved_signed_candidate(&self.state, &self.binding);
+        let current = crate::release_schema::CURRENT_DATA_SCHEMA;
+        let candidate_schema = self.binding["dataSchema"].as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .or_else(|| approved.as_ref().map(|c| c.data_schema))
+            .unwrap_or(current);
         let candidate_reads: Vec<u32> = self.binding["readsDataSchemas"].as_array()
             .map(|values| values.iter().filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok())).collect())
-            .or_else(|| crate::release_activation::approved_signed_candidate(&self.state, &self.binding).map(|c| c.reads_data_schemas))
-            .unwrap_or_else(|| vec![crate::release_schema::CURRENT_DATA_SCHEMA]);
+            .or_else(|| approved.as_ref().map(|c| c.reads_data_schemas.clone()))
+            .unwrap_or_else(|| vec![candidate_schema]);
+        let snapshot_required = crate::release_schema::requires_snapshot(candidate_schema, &candidate_reads, current);
+        self.record_snapshot_requirement(id, snapshot_required)?;
         let agents_json = self.state.join("agents.json");
         crate::release_snapshot::create_snapshot(
             &self.state,
             id,
             revision,
             identity_digest,
+            candidate_schema,
             &candidate_reads,
             Some(&agents_json),
             Some(&self.installed),
@@ -555,6 +584,20 @@ impl Operations for PackageOperations {
         binding::verify(&native, &self.host)?;
         let (receipt, config) = inspect(&self.home, &self.installed, self.config.kind.as_str())?;
         if receipt != native["service"] { return Err("native service definition changed; recovery required".into()); }
+        // Check the journaled snapshot decision before mutating the executable:
+        // a transaction that required a backup must never roll back silently
+        // when its manifest is missing, and a tampered snapshot must refuse
+        // before any partial restore.
+        let tx_id = record["transactionId"].as_str().unwrap_or("");
+        let required = record["snapshotRequired"].as_bool().unwrap_or(false);
+        let manifest = crate::release_snapshot::snapshot_dir(&self.state, tx_id).join("manifest.json");
+        let snapshot_present = manifest.exists();
+        if required && !snapshot_present {
+            return Err("snapshot manifest is missing for a transaction that required backup; refusing rollback without restoring database state; recovery required".into());
+        }
+        if required || snapshot_present {
+            crate::release_snapshot::verify_snapshot(&self.state, tx_id)?;
+        }
         let old = native["priorExecutableSha256"].as_str().ok_or("invalid prior executable digest")?;
         let new = native["targetExecutableSha256"].as_str().ok_or("invalid target executable digest")?;
         let installation = config.binary.parent().ok_or("installed executable has no package directory")?;
@@ -573,14 +616,10 @@ impl Operations for PackageOperations {
             crate::release_package_swap::Swap::open(installation, old, new)?.rollback()?; true
         } else { return Err("installed executable changed; recovery required; retry recovery".into()); };
         binding::verify_installed(&native, &self.host, &self.installed, record["revision"].as_str())?;
-        // Restore only this transaction's verified snapshot (when an
-        // incompatible-schema snapshot was taken). A snapshot that fails
-        // verification refuses the rollback and keeps recovery_required.
-        // Committed user work is never touched here: this path runs only
-        // before a durable terminal phase.
-        let tx_id = record["transactionId"].as_str().unwrap_or("");
-        let manifest = crate::release_snapshot::snapshot_dir(&self.state, tx_id).join("manifest.json");
-        if manifest.exists() {
+        // Restore only this transaction's verified snapshot when required or
+        // present. Committed user work is never touched here: this path runs
+        // only before a durable terminal phase.
+        if required || snapshot_present {
             let agents_json = self.state.join("agents.json");
             crate::release_snapshot::restore_snapshot(&self.state, tx_id, Some(&agents_json))?;
         }
@@ -1178,7 +1217,7 @@ mod tests {
             let db = rusqlite::Connection::open(&db_path).unwrap();
             db.execute_batch("CREATE TABLE t(id TEXT PRIMARY KEY, v TEXT); INSERT INTO t VALUES ('id-1','before');").unwrap();
         }
-        crate::release_snapshot::create_snapshot(&f.state, &tx, PRIOR, f.binding["identityDigest"].as_str().unwrap_or(""), &[2], None, None).unwrap();
+        crate::release_snapshot::create_snapshot(&f.state, &tx, PRIOR, f.binding["identityDigest"].as_str().unwrap_or(""), 2, &[2], None, None).unwrap();
         assert!(f.state.join("update").join(&tx).join("snapshot/manifest.json").exists());
         {
             let db = rusqlite::Connection::open(&db_path).unwrap();
@@ -1192,6 +1231,65 @@ mod tests {
         let v: String = db.query_row("SELECT v FROM t WHERE id='id-1'", [], |r| r.get(0)).unwrap();
         assert_eq!(v, "before");
         assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
+    }
+    #[test]
+    fn preflight_requires_snapshot_for_new_write_schema_and_records_it() {
+        use crate::release_coordinator::Operations as _;
+        use crate::release_notices::{approve_verified, store_candidate, Candidate, Surface};
+        let f = fixture(); let fake = new_fake();
+        let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
+        let installation = crate::release_notices::default_installation().unwrap();
+        let now = crate::release_notices::release_now();
+        let cand = Candidate {
+            repository: "Ami-Khokhar/agent-relay".into(),
+            version: "1.3.0".into(), tag: "v1.3.0".into(), commit: TARGET.into(),
+            platform: host().unwrap().platform.into(),
+            severity: "routine".into(), category: "feature".into(), sequence: 12,
+            metadata_digest: "d".repeat(64), identity_digest: "e".repeat(64),
+            artifact_sha256: "b".repeat(64),
+            manifest_digest: f.binding["identity"]["manifestDigest"].as_str().unwrap().into(),
+            notes: "notes".into(), expires_at: now + 3600,
+            affected_versions: vec![], data_schema: 2, reads_data_schemas: vec![1, 2],
+            artifact_name: "agent-relay-linux-x86_64.tar.gz".into(), artifact_size: 10,
+        };
+        store_candidate(&f.state, &installation, "1.2.0", &cand, now).unwrap();
+        approve_verified(&f.state, &installation, &cand, Surface::Cli, now).unwrap();
+        let mut ops = open_ops(&f, fake.clone(), false).unwrap();
+        let record = ops.read().unwrap().unwrap();
+        ops.preflight(&record).unwrap();
+        let journal: Value = serde_json::from_slice(&fs::read(f.state.join("update/transaction.json")).unwrap()).unwrap();
+        assert_eq!(journal["snapshotRequired"], json!(true), "new write schema must journal the snapshot requirement");
+        assert!(f.state.join("update").join(&tx).join("snapshot/manifest.json").exists(), "snapshot created for schema 2 writer that still reads schema 1");
+    }
+    #[test]
+    fn rollback_refuses_missing_required_snapshot_manifest() {
+        use crate::release_coordinator::Operations as _;
+        let f = fixture(); let fake = new_fake();
+        let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
+        let db_path = f.state.join("executions.sqlite3");
+        {
+            let db = rusqlite::Connection::open(&db_path).unwrap();
+            db.execute_batch("CREATE TABLE t(id TEXT PRIMARY KEY, v TEXT); INSERT INTO t VALUES ('id-1','before');").unwrap();
+        }
+        crate::release_snapshot::create_snapshot(&f.state, &tx, PRIOR, f.binding["identityDigest"].as_str().unwrap_or(""), 2, &[2], None, None).unwrap();
+        // Simulate the journaled decision preflight writes for a schema-changing release.
+        let journal = f.state.join("update/transaction.json");
+        let mut record: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+        record["snapshotRequired"] = json!(true);
+        write(&journal, record.to_string().as_bytes(), 0o600);
+        fs::remove_file(f.state.join("update").join(&tx).join("snapshot/manifest.json")).unwrap();
+        {
+            let db = rusqlite::Connection::open(&db_path).unwrap();
+            db.execute("UPDATE t SET v='migrated' WHERE id='id-1'", []).unwrap();
+        }
+        let mut ops = open_recovery_ops(&f, fake.clone()).unwrap();
+        let record = ops.read().unwrap().unwrap();
+        let err = ops.restore_source(&record).unwrap_err();
+        assert!(err.contains("snapshot manifest is missing"), "{err}");
+        assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        let v: String = db.query_row("SELECT v FROM t WHERE id='id-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, "migrated");
     }
     #[test]
     fn busy_server_refuses_prepare_and_releases_drain() {

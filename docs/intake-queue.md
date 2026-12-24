@@ -128,12 +128,15 @@ For each queued entry, in receipt order:
    transfer `dispatched`.
 3. Crash recovery (next drain pass): a `committed` transfer whose task
    already exists in the engine or journal is reconciled to `dispatched`
-   without launching again; a committed transfer with no task record is
-   re-adopted exactly once from the stored submission; an adoption
-   failure after the transfer commit marks entry+transfer `ambiguous`
-   (counted as `intakeAmbiguous` in `/v1/status`) for reconciliation and
-   is never silently relaunched. Duplicate drain/replay therefore never
-   spawns a second adapter for one logical task.
+   without launching again; a committed transfer with no task record first
+   repeats the queued-entry rechecks above (cancellation, submitter/worker/
+   team authorization, compatibility). A rejected committed transfer is
+   marked `failed` with its exact reason and retired from `committed` so it
+   cannot be adopted later; a valid one is re-adopted at most once from the
+   stored submission; an adoption failure after the transfer commit marks
+   entry+transfer `ambiguous` (counted as `intakeAmbiguous` in `/v1/status`)
+   for reconciliation and is never silently relaunched. Duplicate drain/replay
+   therefore never spawns a second adapter for one logical task.
 
 The queue DB is never written by two application versions at once: the
 barrier keeps admission closed during an update, and the drain runs only
