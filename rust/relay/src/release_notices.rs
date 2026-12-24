@@ -542,6 +542,57 @@ pub(crate) fn cancel_release(state: &Path, installation: &str, identity_digest: 
     get_notice(state, installation, identity_digest)
 }
 
+
+/// Console mutation entry point. Actions: check|snooze|skip|cancel.
+/// Returns short error codes (`invalid_request`, `notice_not_found`) or a
+/// descriptive store error; the server maps codes, never leaking details.
+pub(crate) fn console_action(
+    state: &Path, installation: &str, installed_version: &str, action: &str, data: &Value, now: i64,
+) -> Result<Value, String> {
+    let obj = data.as_object().ok_or("invalid_request")?;
+    match action {
+        "check" => {
+            if !obj.is_empty() { return Err("invalid_request".into()); }
+            match claim_check(state, installation, "console", now, None)? {
+                Claim::Acquired(check_id) => {
+                    match crate::release_discovery::fetch_releases() {
+                        Ok(releases) => {
+                            let offer = crate::release_discovery::discover(installed_version, false, &releases)?;
+                            let seen = if offer.is_null() { 0 } else { 1 };
+                            finish_check(state, installation, check_id, now, true, None, seen)?;
+                            // Unsigned discovery offers are not stored as notices;
+                            // signed candidates arrive through Lane A verification.
+                            let mut out = list_notice(state, installation, installed_version, now)?;
+                            out["checkOutcome"] = json!("success");
+                            out["unsignedOffer"] = offer;
+                            Ok(out)
+                        }
+                        Err(e) => {
+                            finish_check(state, installation, check_id, now, false, Some(&e), 0)?;
+                            Ok(json!({"outcome":"failure","error":e}))
+                        }
+                    }
+                }
+                Claim::InProgress => Ok(json!({"outcome":"in_progress"})),
+                Claim::NotDue => Ok(json!({"outcome":"not_due"})),
+                Claim::Disabled => Ok(json!({"outcome":"disabled"})),
+                Claim::Backoff => Ok(json!({"outcome":"backoff"})),
+            }
+        }
+        "snooze" | "skip" | "cancel" => {
+            if obj.len() != 1 { return Err("invalid_request".into()); }
+            let digest = obj.get("identityDigest").and_then(Value::as_str)
+                .filter(|d| !d.is_empty() && d.len() <= 128).ok_or("invalid_request")?;
+            match action {
+                "snooze" => snooze(state, installation, digest, now, Surface::Console),
+                "skip" => skip_version(state, installation, digest, now, Surface::Console),
+                _ => cancel_release(state, installation, digest, now, Surface::Console),
+            }
+        }
+        _ => Err("invalid_request".into()),
+    }
+}
+
 /// Human-surface gate: a hint may be shown only on an interactive TTY with
 /// no pending release hidden by JSON/script/MCP/worker context.
 pub(crate) fn should_hint(stdin_tty: bool, stderr_tty: bool, explicit_json: bool, is_mcp: bool, worker_context: bool, pending_visible: bool) -> bool {
@@ -698,6 +749,25 @@ mod tests {
         }).unwrap();
         assert_eq!(calls.get(), 1);
         assert_eq!(out["stored"][0]["majorChange"], true);
+        std::fs::remove_dir_all(&state).ok();
+    }
+
+
+    #[test]
+    fn console_actions_validate_payload_and_persist() {
+        let state = state_dir("console");
+        let now = 1_700_000_100;
+        let c = cand("1.3.0", 7, "routine", "feature");
+        store_candidate(&state, "/inst", "1.0.0", &c, now).unwrap();
+        assert_eq!(console_action(&state, "/inst", "1.0.0", "snooze", &json!({"identityDigest": c.identity_digest, "x": 1}), now).unwrap_err(), "invalid_request");
+        assert_eq!(console_action(&state, "/inst", "1.0.0", "bogus", &json!({}), now).unwrap_err(), "invalid_request");
+        let out = console_action(&state, "/inst", "1.0.0", "snooze", &json!({"identityDigest": c.identity_digest}), now).unwrap();
+        assert_eq!(out["state"], "snoozed");
+        set_enabled(&state, "/inst", false, now, None).unwrap();
+        let out = console_action(&state, "/inst", "1.0.0", "check", &json!({}), now).unwrap();
+        assert_eq!(out["outcome"], "disabled");
+        let out = console_action(&state, "/inst", "1.0.0", "cancel", &json!({"identityDigest": c.identity_digest}), now).unwrap();
+        assert_eq!(out["state"], "cancelled");
         std::fs::remove_dir_all(&state).ok();
     }
 
