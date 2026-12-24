@@ -51,6 +51,7 @@ pub struct Engine {
     max_active: usize,
     team_writer: std::sync::mpsc::Sender<TeamWrite>,
     state_dir: std::path::PathBuf,
+    intake: crate::intake_queue::IntakeQueue,
 }
 enum TeamWrite {
     Transition(Value),
@@ -348,7 +349,9 @@ impl Engine {
             .and_then(|s| s.parse().ok())
             .filter(|n| *n > 0)
             .unwrap_or(4);
+        let intake = crate::intake_queue::IntakeQueue::open(state_dir)?;
         Ok(Arc::new(Self {
+            intake,
             update_gate: crate::update_gate::Gate::new(),
             agents,
             journal,
@@ -743,7 +746,8 @@ impl Engine {
         }
         if method == "GET" && path == "/v1/status" {
             let s = self.state.lock().unwrap();
-            return (200, json!({"active":s.active,"queued":s.queue.len()}));
+            let durable = self.intake.queued_count().unwrap_or(0);
+            return (200, json!({"active":s.active,"queued":s.queue.len(),"durableQueued":durable}));
         }
         if path == "/v1/tasks" && method == "POST" {
             let Some(obj) = body.as_object() else {
@@ -962,8 +966,13 @@ impl Engine {
                     return (200, visible(&t.data, false));
                 }
             }
+            let mut queue_for_barrier = false;
             if let Some(ref guard) = admission {
-                if let Some(refusal) = crate::update_gate::Gate::refusal(guard) {
+                if guard.drain.is_held()
+                    || guard.barrier.as_ref().is_some_and(|b| !b["transactionId"].is_null())
+                {
+                    queue_for_barrier = true;
+                } else if let Some(refusal) = crate::update_gate::Gate::refusal(guard) {
                     return refusal;
                 }
             }
@@ -1028,7 +1037,7 @@ impl Engine {
             );
             let capacity =
                 limit("AGENT_RELAY_MAX_TASKS", "A2A_RELAY_MAX_TASKS", 1000).max(1) as usize;
-            if !make_room(&mut s, capacity) {
+            if !queue_for_barrier && !make_room(&mut s, capacity) {
                 return (429, json!({"error":"queue_full"}));
             }
             let id = uuid::Uuid::new_v4().to_string();
@@ -1060,6 +1069,29 @@ impl Engine {
             data["createdAt"] = json!(now());
             if data.get("sessionId").is_none() {
                 data["sessionId"] = json!(uuid::Uuid::new_v4().to_string());
+            }
+            if queue_for_barrier {
+                let submitter = worker_id
+                    .as_ref()
+                    .map(|w| format!("worker:{w}"))
+                    .unwrap_or_else(|| crate::intake_queue::owner_submitter(&self.state_dir));
+                let workspace_id = workspace
+                    .as_deref()
+                    .map(|w| std::fs::canonicalize(w).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| w.to_owned()))
+                    .unwrap_or_default();
+                let client_task_id = body["requestId"].as_str().map(str::to_owned).unwrap_or_else(|| id.clone());
+                let fp = crate::intake_queue::fingerprint(&request);
+                let receipt_at = data["createdAt"].as_str().unwrap_or("").to_owned();
+                return match self.intake.enqueue(&submitter, &workspace_id, &client_task_id, &fp, &data.to_string(), &id, &receipt_at) {
+                    Ok(enq) => {
+                        let shape = self.intake.get_entry(&enq.task_id).ok().flatten().map(|e| e.visible()).unwrap_or_else(|| visible(&data, false));
+                        (if enq.replay { 200 } else { 202 }, shape)
+                    }
+                    Err(crate::intake_queue::EnqueueError::Conflict) => (409, json!({"error":"request_id_conflict"})),
+                    Err(crate::intake_queue::EnqueueError::Full) => (429, json!({"error":"intake_queue_full"})),
+                    Err(crate::intake_queue::EnqueueError::StorageFull(m)) => (507, json!({"error":"intake_storage_full","message":m})),
+                    Err(crate::intake_queue::EnqueueError::Other(m)) => (500, json!({"error":"intake_unavailable","message":m})),
+                };
             }
             let delegator = worker_id.clone().unwrap_or_else(|| "owner".into());
             if self.journal.record(&data, &delegator).is_err() {
@@ -1120,6 +1152,20 @@ impl Engine {
                 })
                 .map(|t| visible(&t.data, false))
                 .collect();
+            if query.get("status").is_none_or(|v| v == "queued") {
+                let known: std::collections::HashSet<String> = tasks.iter().filter_map(|t| t["id"].as_str().map(str::to_owned)).collect();
+                if let Ok(entries) = self.intake.list_queued(1000) {
+                    for e in entries {
+                        if known.contains(&e.task_id) { continue; }
+                        if let Some(w) = worker_id.as_ref() {
+                            if e.request()["parentTaskId"] != *w { continue; }
+                        }
+                        let shape = e.visible();
+                        if query.get("sessionId").is_some_and(|v| shape["sessionId"] != *v) { continue; }
+                        tasks.push(shape);
+                    }
+                }
+            }
             tasks.sort_by(|a, b| b["createdAt"].as_str().cmp(&a["createdAt"].as_str()));
             tasks.truncate(
                 query
@@ -1138,7 +1184,25 @@ impl Engine {
             let _dispatch = cancel_request.then(crate::session_resume::lock_dispatch);
             let mut s = self.state.lock().unwrap();
             if !s.tasks.contains_key(id) {
-                return (404, json!({"error":"unknown_task"}));
+                return match self.intake.get_entry(id) {
+                    Ok(Some(entry)) => {
+                        if worker_id.as_ref().is_some_and(|w| entry.request()["parentTaskId"] != *w) {
+                            (403, json!({"error":"forbidden"}))
+                        } else if cancel_request {
+                            match self.intake.cancel_entry(id, &now()) {
+                                Ok(Some(cancelled)) if cancelled.status == "cancelled" => (200, cancelled.visible()),
+                                Ok(_) => (200, entry.visible()),
+                                Err(m) => (500, json!({"error":"intake_unavailable","message":m})),
+                            }
+                        } else if !cancel && method == "GET" {
+                            (200, entry.visible())
+                        } else {
+                            (404, json!({"error":"not_found"}))
+                        }
+                    }
+                    Ok(None) => (404, json!({"error":"unknown_task"})),
+                    Err(m) => (500, json!({"error":"intake_unavailable","message":m})),
+                };
             }
             if worker_id
                 .as_ref()
@@ -1432,6 +1496,34 @@ mod tests {
         }
         drop(engine);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn barrier_submission_is_durable_queued_and_cancellable() {
+        let dir = std::env::temp_dir().join(format!("relay-barrier-queue-{}", uuid::Uuid::new_v4()));
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true"})], journal, &dir).unwrap();
+        engine.update_gate.lock().barrier = Some(json!({"transactionId":"tx1"}));
+        let (status, body) = engine.route("POST", "/v1/tasks", &BTreeMap::new(), json!({"agentId":"echo","input":"hi","requestId":"r1"}), None);
+        assert_eq!(status, 202, "{body}");
+        assert_eq!(body["durableQueued"], json!(true));
+        assert_eq!(body["status"], json!("queued"));
+        let id = body["id"].as_str().unwrap().to_owned();
+        let (s2, st) = engine.route("GET", "/v1/status", &BTreeMap::new(), json!({}), None);
+        assert_eq!(s2, 200);
+        assert_eq!(st["durableQueued"], json!(1));
+        let (s3, got) = engine.route("GET", &format!("/v1/tasks/{id}"), &BTreeMap::new(), json!({}), None);
+        assert_eq!(s3, 200);
+        assert_eq!(got["durableQueued"], json!(true));
+        let mut q = BTreeMap::new(); q.insert("status".into(), "queued".into());
+        let (_, list) = engine.route("GET", "/v1/tasks", &q, json!({}), None);
+        assert_eq!(list["tasks"].as_array().unwrap().len(), 1);
+        let (s4, cancelled) = engine.route("DELETE", &format!("/v1/tasks/{id}"), &BTreeMap::new(), json!({}), None);
+        assert_eq!(s4, 200);
+        assert_eq!(cancelled["status"], json!("cancelled"));
+        let (_, list2) = engine.route("GET", "/v1/tasks", &q, json!({}), None);
+        assert_eq!(list2["tasks"].as_array().unwrap().len(), 0);
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
     }
     #[test]
     fn retention_evicts_only_inactive_terminal_trees() {
