@@ -1696,6 +1696,95 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             if conn is not None:
                 self.close_stream(conn, response)
 
+    @unittest.skipUnless(shutil.which('lsof'), 'resource reclamation is measured with lsof')
+    def test_655_stalled_sse_writers_are_reclaimed_at_deadline(self):
+        # #719 P2-C: a client that stops reading must not keep a writer
+        # thread or socket alive past the stream deadline. Repeatedly
+        # stall a stream past its max age with the client still connected
+        # and unread; the server-side threads/established sockets must
+        # return to baseline every iteration, ordinary requests must stay
+        # responsive, and a reconnect with Last-Event-ID must replay.
+        self.env.update(AGENT_RELAY_STREAM_MAX_AGE_MS='900', AGENT_RELAY_STREAM_MAX_PER_RECIPIENT='1',
+                        AGENT_RELAY_STREAM_POLL_MS='10', AGENT_RELAY_STREAM_HEARTBEAT_MS='100')
+        self.stop()
+        self.start()
+        pid = self.proc.pid
+
+        def threads():
+            status = Path('/proc') / str(pid) / 'status'
+            if status.exists():
+                for line in status.read_text().splitlines():
+                    if line.startswith('Threads:'):
+                        return int(line.split()[1])
+            out = subprocess.run(['ps', '-M', '-p', str(pid)], capture_output=True, text=True).stdout
+            return out.count('\n') - 1
+
+        def established():
+            out = subprocess.run(['lsof', '-p', str(pid), '-a', '-iTCP', '-sTCP:ESTABLISHED', '-Fn'],
+                               capture_output=True, text=True).stdout
+            return sum(1 for line in out.splitlines() if line.startswith('n'))
+
+        def reclaimed(base_threads, base_established):
+            return established() <= base_established and threads() <= base_threads + 2
+
+        with sqlite3.connect(Path(self.tmp.name) / 'executions.sqlite3') as db:
+            db.executemany(
+                'INSERT INTO task_outcomes(id, taskId, delegator, status, finishedAt, notify, urgency, stale)'
+                ' VALUES(?,?,?,?,?,?,?,0)',
+                [('task-outcome:655-reclaim-%d' % i, '655-reclaim-%d' % i, 'owner', 'completed',
+                  '2026-12-20T00:00:00.000Z', 'all', 'routine') for i in range(20000)])
+            db.commit()
+        time.sleep(.3)
+        base_threads, base_established = threads(), established()
+        for iteration in range(16):
+            conn = response = None
+            try:
+                conn, response = self.open_stream()
+                self.assertEqual(response.status, 200)
+                # Never read: server replay fills the socket and blocks.
+                deadline = time.monotonic() + 6
+                while time.monotonic() < deadline and not reclaimed(base_threads, base_established):
+                    time.sleep(.05)
+                self.assertTrue(
+                    reclaimed(base_threads, base_established),
+                    'iteration %d: stalled writer not reclaimed at deadline '
+                    '(threads=%d base=%d, established=%d base=%d)'
+                    % (iteration, threads(), base_threads, established(), base_established))
+                if iteration == 0:
+                    started = time.monotonic()
+                    status, _ = self.request('GET', '/v1/status')
+                    self.assertEqual(status, 200)
+                    self.assertLess(time.monotonic() - started, 2,
+                                    'ordinary request slow during stalled stream')
+            finally:
+                if conn is not None:
+                    self.close_stream(conn, response)
+        # Legitimate reconnect: Last-Event-ID resumes after the last frame.
+        conn, response = self.open_stream()
+        try:
+            self.assertEqual(response.status, 200)
+            first = self.read_sse_event(response)
+            self.assertIsNotNone(first)
+            self.assertIsNotNone(first['id'])
+            first_task = first['data']['taskId']
+        finally:
+            self.close_stream(conn, response)
+        conn, response = self.open_stream(last_event_id=first['id'])
+        try:
+            self.assertEqual(response.status, 200)
+            # Replay is inclusive of the cursor row (clients dedup by
+            # eventId): the same frame comes first, then the next row.
+            second = self.read_sse_event(response)
+            self.assertIsNotNone(second)
+            self.assertEqual(second['data']['taskId'], first_task)
+            third = self.read_sse_event(response)
+            self.assertIsNotNone(third)
+            self.assertNotEqual(third['id'], first['id'])
+            self.assertGreater(int(third['data']['taskId'].rsplit('-', 1)[1]),
+                               int(first_task.rsplit('-', 1)[1]))
+        finally:
+            self.close_stream(conn, response)
+
     def test_async_coordination_end_to_end(self):
         # Synthetic end-to-end scenario (#636) over the real native APIs: a
         # lead delegates alpha+beta through MCP, keeps working with zero
