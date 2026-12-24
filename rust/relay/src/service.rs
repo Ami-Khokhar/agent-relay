@@ -1426,7 +1426,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-        let (mut accepted, _) = listener.accept().unwrap();
+        let (accepted, _) = listener.accept().unwrap();
         let peer = accepted.peer_addr().unwrap();
         let dup = stream_socket_dup(&peer).expect("dup for the accepted socket");
         dup.set_write_timeout(Some(SSE_WRITE_TIMEOUT)).unwrap();
