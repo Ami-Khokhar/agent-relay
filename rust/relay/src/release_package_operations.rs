@@ -17,7 +17,11 @@ const INTENT_FILE: &str = "acquisition-intent.json";
 // a ~4.4 KiB intent) and bounds both writing and reading through one policy.
 pub(crate) const INTENT_LIMIT: u64 = 64 * 1024;
 const DRAIN: &str = "/v1/admin/update/drain";
+const IDLE: &str = "/v1/admin/update/idle";
 const STATE: &str = "/v1/admin/update/state";
+/// Deferred activation: the relay stayed busy, nothing was interrupted, and
+/// no hold is kept. The caller may retry when the relay is idle.
+pub(crate) const DEFERRED: &str = "deferred: relay stayed busy; no work was interrupted";
 const TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(test)]
 type TestRequest = Box<dyn FnMut(&str, &str, Option<&Value>, Duration) -> Result<Value, crate::client::RequestError>>;
@@ -268,6 +272,30 @@ impl PackageOperations {
             Err(_) => Err("cannot prove owned drain; recovery required".into()),
         }
     }
+    /// Poll the read-only idle probe without holding admission closed.
+    /// A daemon predating the idle route answers 404; fall back to the
+    /// legacy acquire-then-wait path for that daemon only.
+    fn wait_idle(&mut self, revision: &str, limit: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + limit;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() { return Err(DEFERRED.into()); }
+            match self.endpoint.send("GET", IDLE, None, TIMEOUT.min(remaining)) {
+                Ok(v) => {
+                    if v["idle"] == true {
+                        if let Some(commit) = v["revision"]["commit"].as_str() {
+                            if commit != revision { return Err("idle probe revision differs from the bound prior commit".into()); }
+                        }
+                        return Ok(());
+                    }
+                    std::thread::sleep(Duration::from_millis(20).min(remaining));
+                }
+                Err(e) if e.code.as_deref() == Some("not_found") => return Ok(()),
+                Err(e) if e.transport => std::thread::sleep(Duration::from_millis(20).min(remaining)),
+                Err(_) => std::thread::sleep(Duration::from_millis(20).min(remaining)),
+            }
+        }
+    }
     fn wait_quiescent(&mut self, record: &Value, limit: Duration) -> Result<(), String> {
         let deadline = Instant::now() + limit;
         let (id, revision, capability) = Self::drain_parts(record)?;
@@ -407,7 +435,16 @@ impl Operations for PackageOperations {
         let receipt = self.revalidate_live(revision)?;
         let barrier = crate::release_status::record(&self.state.join("update/admission-barrier.json"), BARRIER)?.ok_or("missing admission barrier; refusing activation")?;
         if barrier["transactionId"] != id || barrier["revision"] != revision || barrier["phase"] != record["phase"] { return Err("admission barrier belongs to another transaction or phase".into()); }
-        self.wait_quiescent(record, self.deadline)?; self.confirm_barrier(id)?; Ok(receipt)
+        // Re-authorize at activation time, then require quiescence now.
+        // Busy here defers without any phase transition or interruption;
+        // the coordinator leaves the transaction prepared.
+        let identity_digest = record["target"]["identityDigest"].as_str().unwrap_or("");
+        crate::release_activation::check_approval(&self.state, identity_digest)?;
+        match self.drain_status(record)? {
+            true => {}
+            false => return Err(DEFERRED.into()),
+        }
+        self.confirm_barrier(id)?; Ok(receipt)
     }
     fn transition(&mut self, id: &str, from: &str, to: &str, evidence: Value) -> Result<(), String> {
         crate::release_transition::transition(&self.state, id, from, to, evidence).map(|_| ())
@@ -427,6 +464,7 @@ impl Operations for PackageOperations {
         if current["transactionId"] != id || current["phase"] != "activating" { return Err("transaction is not activating; refusing replacement".into()); }
         let revision = record["revision"].as_str().ok_or("missing revision")?;
         self.revalidate_live(revision)?;
+        crate::release_activation::check_approval(&self.state, current["target"]["identityDigest"].as_str().unwrap_or(""))?;
         self.wait_quiescent(&current, self.deadline)?;
         let barrier = crate::release_status::record(&self.state.join("update/admission-barrier.json"), BARRIER)?.ok_or("missing admission barrier; refusing replacement")?;
         if barrier["transactionId"] != id || barrier["revision"] != revision || barrier["phase"] != current["phase"] { return Err("admission barrier is not this transaction's persisted barrier".into()); }
@@ -591,6 +629,16 @@ fn prepare_with(ctx: Context, binding: &Value) -> Result<Value, String> {
     let intent = json!({"schema": INTENT, "transactionId": id, "revision": revision, "requestId": request_id, "binding": fingerprint, "bindingDigest": ops.binding["bindingDigest"], "nativeBinding": ops.binding});
     let intent_bytes = serialize_intent(&intent)?;
     crate::release_consent::atomic_write(&update.join(INTENT_FILE), &intent_bytes)?;
+    // Stage only after approval (lane-B adapter; legacy consent when no
+    // notice store exists), then wait for idle WITHOUT holding admission.
+    if let Err(e) = crate::release_activation::check_approval(&ops.state, ops.binding["identityDigest"].as_str().unwrap_or("")) {
+        let _ = ops.remove_intent();
+        return Err(e);
+    }
+    if let Err(e) = ops.wait_idle(&revision, ops.deadline) {
+        let _ = ops.remove_intent();
+        return Err(e);
+    }
     let acquired = match ops.acquire_drain(&id, &revision, &request_id) {
         Ok(acquired) => acquired,
         Err((message, keep_intent)) => {
@@ -598,6 +646,15 @@ fn prepare_with(ctx: Context, binding: &Value) -> Result<Value, String> {
             return Err(message);
         }
     };
+    // A task that won the race between the idle probe and acquiring the
+    // drain leaves the relay non-quiescent: release the hold at once and
+    // defer. Admission was closed only for this instant, nothing ran, and
+    // no journal or barrier was written.
+    if acquired["quiesced"] != true {
+        let _ = ops.release_drain(&json!({"transactionId": id, "revision": revision, "drain": acquired}));
+        let _ = ops.remove_intent();
+        return Err(DEFERRED.into());
+    }
     let prepared = (|| -> Result<Value, String> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| "invalid clock")?.as_secs_f64();
         let record = json!({
@@ -830,7 +887,7 @@ mod tests {
         posts: usize, requests: usize, on_post: Option<Box<dyn FnMut(usize)>>,
         intent_path: Option<PathBuf>, intent_seen: Option<Value>,
         panic_after_accept: bool, lost_first_response: bool,
-        down: bool, fail_post_at: Option<usize>, state_tx_override: Option<String>,
+        down: bool, fail_post_at: Option<usize>, state_tx_override: Option<String>, idle_then_busy: bool,
     }
     fn new_fake() -> Rc<RefCell<Fake>> {
         Rc::new(RefCell::new(Fake {
@@ -838,7 +895,7 @@ mod tests {
             request_id: None, capability: "a".repeat(64), request_ids: Vec::new(), deletes: 0,
             posts: 0, requests: 0, on_post: None, intent_path: None, intent_seen: None,
             panic_after_accept: false, lost_first_response: false,
-            down: false, fail_post_at: None, state_tx_override: None,
+            down: false, fail_post_at: None, state_tx_override: None, idle_then_busy: false,
         }))
     }
     fn endpoint(f: &F, fake: Rc<RefCell<Fake>>) -> Endpoint {
@@ -887,6 +944,7 @@ mod tests {
                 let b = s.busy;
                 return Ok(json!({"transactionId":s.tx.clone().unwrap(),"revision":s.drain_rev,"held":true,"quiesced":!b,"active":b as u8,"queued":0,"workflows":0,"capability":s.capability}));
             }
+            if method == "GET" && path == IDLE { let idle = if s.idle_then_busy { s.idle_then_busy = false; s.busy = true; true } else { !s.busy }; let b = s.busy; return Ok(json!({"idle":idle,"revision":{"commit":s.rev},"active":b as u8,"queued":0,"workflows":0,"durableQueued":0,"held":s.held})); }
             if path == STATE { if method == "POST" { s.posts += 1; let n = s.posts; if let Some(cb) = s.on_post.as_mut() { cb(n); } if s.fail_post_at == Some(n) { return Err(RequestError { code: Some("unavailable".into()), transport: false, message: "injected state failure".into() }); } } return Ok(reply(&s)); }
             Err(RequestError::from("unexpected request"))
         })) }
@@ -1037,6 +1095,27 @@ mod tests {
         let mut ops = open_ops(&f, fake.clone(), false).unwrap();
         let err = crate::release_coordinator::activate(&mut ops, &tx).err().unwrap();
         assert!(err.contains("changed before replacement"), "{err}");
+        assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
+    }
+    #[test]
+    fn idle_race_defers_without_journal_and_releases_hold() {
+        let f = fixture(); let fake = new_fake(); fake.borrow_mut().idle_then_busy = true;
+        let err = prep(&f, fake.clone()).err().unwrap();
+        assert!(err.contains("deferred"), "{err}");
+        assert!(!fake.borrow().held);
+        assert!(!f.state.join("update/transaction.json").exists());
+        assert!(!intent_path(&f).exists());
+    }
+    #[test]
+    fn busy_at_apply_preflight_defers_and_keeps_prepared_phase() {
+        let f = fixture(); let fake = new_fake();
+        let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
+        fake.borrow_mut().busy = true;
+        let mut ops = open_ops(&f, fake.clone(), false).unwrap();
+        let err = crate::release_coordinator::activate(&mut ops, &tx).err().unwrap();
+        assert!(err.contains("deferred"), "{err}");
+        let j: Value = serde_json::from_slice(&fs::read(f.state.join("update/transaction.json")).unwrap()).unwrap();
+        assert_eq!(j["phase"], "prepared");
         assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
     }
     #[test]

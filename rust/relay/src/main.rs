@@ -52,6 +52,7 @@ mod release_prepare;
 mod release_proof;
 mod release_receipt;
 mod release_running;
+mod release_schema;
 mod release_service;
 mod release_stage;
 mod release_status;

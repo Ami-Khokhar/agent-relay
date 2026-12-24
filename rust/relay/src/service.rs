@@ -485,6 +485,32 @@ fn route_api(
             json!({"admissionClosed":barrier.is_some(),"barrier":barrier}),
         );
     }
+    if path == "/v1/admin/update/idle" {
+        if !is_owner {
+            return (403, json!({"error":"forbidden"}));
+        }
+        if method != "GET" {
+            return (405, json!({"error":"method_not_allowed"}));
+        }
+        // Read-only probe: counts only, never acquires the drain hold, so
+        // admission stays open while an updater waits for idle.
+        let live = crate::workflows::live_guard();
+        let workflows = live.len();
+        let (active, queued) = engine.drain_counts();
+        drop(live);
+        let held = engine.update_gate.lock().drain.is_held();
+        return (
+            200,
+            crate::update_drain::idle_view(
+                crate::revision::commit(),
+                active,
+                queued,
+                workflows,
+                0,
+                held,
+            ),
+        );
+    }
     if path == "/v1/admin/update/drain" {
         if !is_owner {
             return (403, json!({"error":"forbidden"}));
@@ -1037,7 +1063,7 @@ pub fn run() -> Result<(), String> {
                     } else if path == "/healthz" && method == "GET" {
                         (
                             200,
-                            json!({"ok":true,"revision":{"commit":crate::revision::commit()}}),
+                            json!({"ok":true,"revision":{"commit":crate::revision::commit()},"schema":crate::release_schema::CURRENT_DATA_SCHEMA}),
                         )
                     } else if !path.starts_with("/v1/") {
                         (404, json!({"error":"not_found"}))
