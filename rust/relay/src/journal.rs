@@ -918,8 +918,13 @@ mod tests {
         let cursor = cursor.unwrap();
         let (replay, replay_cursor) = j.pending_outcomes("lead-1", 1, None).unwrap();
         assert_eq!(replay, page);
-        assert_eq!(replay_cursor.as_deref(), Some(cursor.as_str()));
         let after = j.decode_outcome_cursor("lead-1", &cursor).unwrap();
+        // Cursors embed wall-clock expiry, so compare decoded seq, not strings.
+        assert_eq!(
+            j.decode_outcome_cursor("lead-1", replay_cursor.as_deref().unwrap())
+                .unwrap(),
+            after
+        );
         let (page, next) = j.pending_outcomes("lead-1", 1, Some(after)).unwrap();
         assert_eq!(page[0]["eventId"], "task-outcome:b");
         assert!(next.is_none());
@@ -975,18 +980,40 @@ mod tests {
             .unwrap();
         }
         let rows = j.stream_outcomes("lead-1", 10, None).unwrap();
-        let (seq_a, _cursor_a, row_a) = rows[0].clone();
+        let (seq_a, cursor_a, row_a) = rows[0].clone();
+        let (seq_b, cursor_b, row_b) = rows[1].clone();
         assert_eq!(row_a["eventId"], "task-outcome:a");
+        assert_eq!(row_b["eventId"], "task-outcome:b");
+        // Cursors embed wall-clock expiry (now + 7d), so a replay across a
+        // second boundary regenerates a different string. Compare the events
+        // and decode each cursor instead of comparing cursor strings.
+        assert_eq!(j.decode_outcome_cursor("lead-1", &cursor_a).unwrap(), seq_a);
+        assert_eq!(j.decode_outcome_cursor("lead-1", &cursor_b).unwrap(), seq_b);
         // Inclusive resume is seq_a - 1 as the exclusive bound: A replays.
+        let replay = j.stream_outcomes("lead-1", 10, Some(seq_a - 1)).unwrap();
         assert_eq!(
-            j.stream_outcomes("lead-1", 10, Some(seq_a - 1)).unwrap(),
-            rows
+            replay
+                .iter()
+                .map(|(seq, _cursor, value)| (*seq, value.clone()))
+                .collect::<Vec<_>>(),
+            rows.iter()
+                .map(|(seq, _cursor, value)| (*seq, value.clone()))
+                .collect::<Vec<_>>()
         );
+        for (seq, cursor, _value) in &replay {
+            assert_eq!(j.decode_outcome_cursor("lead-1", cursor).unwrap(), *seq);
+        }
         // Acknowledging A removes it from the replay without hiding B.
         assert!(j.acknowledge_outcome("lead-1", "task-outcome:a").unwrap());
         let rows = j.stream_outcomes("lead-1", 10, Some(seq_a - 1)).unwrap();
         assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, seq_b);
+        assert_eq!(rows[0].2, row_b);
         assert_eq!(rows[0].2["eventId"], "task-outcome:b");
+        assert_eq!(
+            j.decode_outcome_cursor("lead-1", &rows[0].1).unwrap(),
+            seq_b
+        );
         drop(j);
         fs::remove_dir_all(p).unwrap();
     }
