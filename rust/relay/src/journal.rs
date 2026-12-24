@@ -260,6 +260,10 @@ impl Journal {
             db: Mutex::new(db),
         })
     }
+    pub fn has_task(&self, task_id: &str) -> Result<bool, String> {
+        let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        db.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE id=?1)", params![task_id], |r| r.get::<_, bool>(0)).map_err(|e| e.to_string())
+    }
     pub fn record(&self, task: &Value, delegator: &str) -> Result<(), String> {
         if delegator.trim().is_empty() {
             return Err("invalid delegator".into());
