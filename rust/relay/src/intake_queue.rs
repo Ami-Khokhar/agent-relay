@@ -7,6 +7,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::{fs::{File, OpenOptions}, os::unix::{fs::OpenOptionsExt, io::AsRawFd}, path::{Path, PathBuf}};
 
+#[allow(dead_code)]
 pub(crate) const SCHEMA: &str = "agent-relay.intake-queue/v1";
 pub(crate) const FINGERPRINT_VERSION: &str = "agent-relay.task-fingerprint/v1";
 const DEFAULT_MAX: usize = 1000;
@@ -57,6 +58,7 @@ fn plus_secs(rfc3339: &str, secs: i64) -> String {
 fn env_usize(name: &str, default: usize) -> usize { std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default) }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub(crate) struct Entry { pub task_id: String, pub submitter_id: String, pub workspace_id: String, pub client_task_id: String, pub fingerprint: String, pub status: String, pub request_json: String, pub receipt_at: String, pub failure: Option<String> }
 impl Entry {
     pub(crate) fn request(&self) -> Value { self.parsed().get("data").cloned().unwrap_or_else(|| self.parsed()) }
@@ -88,6 +90,7 @@ impl EnqueueError {
     }
 }
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub(crate) struct Enqueued { pub task_id: String, pub receipt_at: String, pub status: String, pub replay: bool }
 
 pub(crate) struct IntakeQueue { dir: PathBuf, max: usize, retain_secs: i64 }
@@ -206,9 +209,7 @@ impl IntakeQueue {
         self.with_db(|db| { let mut st = db.prepare("SELECT task_id,state,application_task_json FROM transfers WHERE state=?1 ORDER BY committed_at").map_err(|e| e.to_string())?; let rows = st.query_map(params![state], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).map_err(|e| e.to_string())?; let mut out = Vec::new(); for r in rows { out.push(r.map_err(|e| e.to_string())?); } Ok(out) })
     }
     pub(crate) fn ambiguous_count(&self) -> Result<usize, String> { self.with_db(|db| Ok(db.query_row("SELECT COUNT(*) FROM entries WHERE status='ambiguous'", [], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())? as usize)) }
-    pub(crate) fn list_transferred(&self, limit: usize) -> Result<Vec<Entry>, String> {
-        self.with_db(|db| { let mut st = db.prepare(&format!("SELECT {} FROM entries WHERE status IN ('transferred','ambiguous') ORDER BY receipt_at, task_id LIMIT ?1", Self::ENTRY_COLS)).map_err(|e| e.to_string())?; let rows = st.query_map(params![limit as i64], Self::row_entry).map_err(|e| e.to_string())?; let mut out = Vec::new(); for r in rows { out.push(r.map_err(|e| e.to_string())?); } Ok(out) })
-    }
+    #[allow(dead_code)]
     pub(crate) fn prune(&self, now: &str) -> Result<(), String> { self.with_db(|db| Self::prune_dedupe(db, now).map_err(|e| match e { EnqueueError::StorageFull(m) | EnqueueError::Other(m) => m, _ => "prune failed".into() })) }
     pub(crate) fn queued_count(&self) -> Result<usize, String> { self.with_db(|db| Ok(db.query_row("SELECT COUNT(*) FROM entries WHERE status='queued'", [], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())? as usize)) }
     const ENTRY_COLS: &'static str = "task_id,submitter_id,workspace_id,client_task_id,fingerprint,status,request_json,receipt_at,failure";
