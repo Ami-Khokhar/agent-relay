@@ -1,0 +1,715 @@
+//! Persistent release notice store and metadata checker (Lane B, #722).
+//!
+//! One private SQLite record per installation+release identity is shared
+//! across restarts, CLI and console. Only signed metadata candidates are
+//! accepted (`Candidate`, the A-lane `VerifiedRelease` shape); package
+//! bytes are never fetched here. All timestamps are epoch seconds (UTC).
+#![allow(dead_code)]
+
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{File, OpenOptions},
+    io::Read,
+    os::unix::{fs::OpenOptionsExt, io::AsRawFd},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub(crate) const SCHEMA: &str = "agent-relay.release-notices/v1";
+const DAY: i64 = 86_400;
+const CLAIM_STALE_AFTER: i64 = 60;
+
+fn now_secs() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// A verified release candidate. Field-for-field the contract's
+/// `VerifiedRelease` (Lane A); E adapts Lane A's type into this at merge.
+#[derive(Clone, Debug)]
+pub(crate) struct Candidate {
+    pub repository: String,
+    pub version: String,
+    pub tag: String,
+    pub commit: String,
+    pub platform: String,
+    pub severity: String,
+    pub category: String,
+    pub sequence: u64,
+    pub metadata_digest: String,
+    pub identity_digest: String,
+    pub artifact_sha256: String,
+    pub manifest_digest: String,
+    pub notes: String,
+    pub expires_at: i64,
+    pub affected_versions: Vec<String>,
+    pub data_schema: u32,
+    pub reads_data_schemas: Vec<u32>,
+    pub artifact_name: String,
+    pub artifact_size: u64,
+}
+
+impl Candidate {
+    /// Parse Lane A's signed `payload` object at the A/B boundary.
+    pub(crate) fn from_payload(payload: &Value) -> Result<Self, String> {
+        let get = |k: &str| payload.get(k).ok_or_else(|| format!("release payload is missing {k}"));
+        let s = |k: &str| get(k)?.as_str().map(str::to_owned).ok_or_else(|| format!("release payload {k} is not a string"));
+        let canonical = serde_json::to_string(payload).map_err(|e| e.to_string())?;
+        let digest = format!("{:x}", Sha256::digest(canonical.as_bytes()));
+        let expires = parse_rfc3339(get("expiresAt")?.as_str().ok_or("release payload expiresAt is not a string")?)?;
+        let arr = |k: &str| -> Result<Vec<String>, String> {
+            get(k)?.as_array().ok_or_else(|| format!("release payload {k} is not an array"))?
+                .iter().map(|v| v.as_str().map(str::to_owned).ok_or_else(|| "release payload array entry is not a string".to_string())).collect()
+        };
+        Ok(Self {
+            repository: s("repository")?,
+            version: s("version")?,
+            tag: s("tag")?,
+            commit: s("commit")?,
+            platform: s("platform")?,
+            severity: s("severity")?,
+            category: s("category")?,
+            sequence: get("sequence")?.as_u64().ok_or("release payload sequence is invalid")?,
+            metadata_digest: get("metadataDigest").ok().and_then(Value::as_str).unwrap_or(&digest).to_owned(),
+            identity_digest: get("identityDigest").ok().and_then(Value::as_str).unwrap_or(&digest).to_owned(),
+            artifact_sha256: get("artifact")?.get("sha256").and_then(Value::as_str).ok_or("release payload artifact.sha256 is missing")?.to_owned(),
+            manifest_digest: get("manifest")?.get("sha256").and_then(Value::as_str).ok_or("release payload manifest.sha256 is missing")?.to_owned(),
+            notes: s("notes")?,
+            expires_at: expires,
+            affected_versions: arr("affectedVersions")?,
+            data_schema: u32::try_from(get("dataSchema")?.as_u64().ok_or("release payload dataSchema is invalid")?).map_err(|_| "release payload dataSchema is invalid".to_string())?,
+            reads_data_schemas: get("readsDataSchemas")?.as_array().ok_or("release payload readsDataSchemas is not an array")?
+                .iter().map(|v| u32::try_from(v.as_u64().ok_or("readsDataSchemas entry is invalid")?).map_err(|_| "readsDataSchemas entry is invalid".to_string())).collect::<Result<_, _>>()?,
+            artifact_name: get("artifact")?.get("name").and_then(Value::as_str).ok_or("release payload artifact.name is missing")?.to_owned(),
+            artifact_size: get("artifact")?.get("size").and_then(Value::as_u64).ok_or("release payload artifact.size is missing")?,
+        })
+    }
+    pub(crate) fn to_json(&self) -> Value {
+        json!({
+            "repository": self.repository, "version": self.version, "tag": self.tag,
+            "commit": self.commit, "platform": self.platform, "severity": self.severity,
+            "category": self.category, "sequence": self.sequence,
+            "metadataDigest": self.metadata_digest, "identityDigest": self.identity_digest,
+            "artifactSha256": self.artifact_sha256, "manifestDigest": self.manifest_digest,
+            "notes": self.notes, "expiresAt": self.expires_at,
+            "affectedVersions": self.affected_versions, "dataSchema": self.data_schema,
+            "readsDataSchemas": self.reads_data_schemas,
+            "artifactName": self.artifact_name, "artifactSize": self.artifact_size,
+        })
+    }
+    fn is_critical_security_affecting(&self, versions: &[&str]) -> bool {
+        self.severity == "critical" && self.category == "security"
+            && versions.iter().any(|v| self.affected_versions.iter().any(|a| a == *v))
+    }
+}
+
+/// Freshness bounds persisted per installation, consumed by Lane A verify.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Freshness {
+    pub highest_sequence: Option<u64>,
+    pub highest_metadata_digest: Option<String>,
+    pub highest_version: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Surface {
+    Cli,
+    Console,
+}
+impl Surface {
+    fn as_str(self) -> &'static str {
+        match self { Surface::Cli => "cli", Surface::Console => "console" }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum Claim {
+    Acquired(i64),
+    InProgress,
+    NotDue,
+    Disabled,
+    Backoff,
+}
+
+pub(crate) fn store_path(state: &Path) -> PathBuf {
+    state.join("release-notices.sqlite3")
+}
+
+/// Canonical install identity for an installation path.
+pub(crate) fn installation_id(path: &Path) -> Result<String, String> {
+    let canon = std::fs::canonicalize(path).map_err(|e| format!("cannot resolve installation: {e}"))?;
+    canon.to_str().map(str::to_owned).ok_or_else(|| "installation path is not UTF-8".to_string())
+}
+
+/// Default installation: the directory containing the running binary.
+pub(crate) fn default_installation() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dir = exe.parent().ok_or("cannot determine installation directory")?;
+    installation_id(dir).or_else(|_| Ok(dir.to_string_lossy().into_owned()))
+}
+
+struct Lock(File);
+fn lock(state: &Path) -> Result<Lock, String> {
+    crate::release_consent::prepare_state(state)?;
+    let f = OpenOptions::new().read(true).write(true).create(true).mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW).open(state.join("release-notices.lock"))
+        .map_err(|e| e.to_string())?;
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err("cannot lock release notice store".into());
+    }
+    Ok(Lock(f))
+}
+
+fn schema(db: &Connection) -> Result<(), String> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS installations(
+           installation TEXT PRIMARY KEY, device TEXT NOT NULL, jitter_seconds INTEGER NOT NULL,
+           enabled INTEGER NOT NULL DEFAULT 1, last_check_at INTEGER, last_attempt_at INTEGER,
+           next_check_at INTEGER, failure_count INTEGER NOT NULL DEFAULT 0, backoff_until INTEGER,
+           last_error TEXT, highest_sequence INTEGER, highest_metadata_digest TEXT,
+           highest_version TEXT, claim_started_at INTEGER, updated_at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS notices(
+           installation TEXT NOT NULL, identity_digest TEXT NOT NULL, version TEXT NOT NULL,
+           tag TEXT NOT NULL, commit_sha TEXT NOT NULL, platform TEXT NOT NULL, severity TEXT NOT NULL,
+           category TEXT NOT NULL, metadata_sequence INTEGER NOT NULL, metadata_digest TEXT NOT NULL,
+           artifact_sha256 TEXT NOT NULL, manifest_digest TEXT NOT NULL, notes TEXT NOT NULL,
+           state TEXT NOT NULL, first_noticed_at INTEGER, last_notified_at INTEGER,
+           snooze_until INTEGER, skipped_at INTEGER, decided_at INTEGER, cancelled_at INTEGER,
+           hold_reason TEXT, identity_json TEXT NOT NULL,
+           PRIMARY KEY(installation, identity_digest));
+         CREATE TABLE IF NOT EXISTS decisions(
+           id INTEGER PRIMARY KEY, installation TEXT NOT NULL, identity_digest TEXT,
+           action TEXT NOT NULL, decided_at INTEGER NOT NULL, surface TEXT NOT NULL,
+           nonce TEXT NOT NULL, detail_json TEXT);
+         CREATE TABLE IF NOT EXISTS checks(
+           id INTEGER PRIMARY KEY, installation TEXT NOT NULL, trigger TEXT NOT NULL,
+           started_at INTEGER NOT NULL, finished_at INTEGER, outcome TEXT, releases_seen INTEGER, error TEXT);
+         CREATE TABLE IF NOT EXISTS skipped_versions(
+           installation TEXT NOT NULL, version TEXT NOT NULL, skipped_at INTEGER NOT NULL,
+           PRIMARY KEY(installation, version));",
+    ).map_err(|e| e.to_string())?;
+    db.execute("INSERT OR IGNORE INTO meta VALUES('schema',?)", [SCHEMA]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub(crate) fn open_store(state: &Path) -> Result<Connection, String> {
+    crate::release_consent::prepare_state(state)?;
+    let path = store_path(state);
+    let db = Connection::open(&path).map_err(|e| format!("cannot open release notice store: {e}"))?;
+    db.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
+    db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;").map_err(|e| e.to_string())?;
+    schema(&db)?;
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).map_err(|e| e.to_string())?;
+    Ok(db)
+}
+
+fn open_existing(state: &Path) -> Result<Option<Connection>, String> {
+    let path = store_path(state);
+    if !path.exists() { return Ok(None); }
+    let db = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| e.to_string())?;
+    db.busy_timeout(std::time::Duration::from_secs(5)).map_err(|e| e.to_string())?;
+    Ok(Some(db))
+}
+
+fn random_jitter() -> Result<i64, String> {
+    let mut b = [0u8; 2];
+    File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b)).map_err(|e| e.to_string())?;
+    Ok((u16::from_be_bytes(b) % 3601) as i64)
+}
+
+fn ensure_installation(db: &Connection, state: &Path, installation: &str, now: i64, jitter: Option<i64>) -> Result<i64, String> {
+    let row: Option<i64> = db.query_row("SELECT jitter_seconds FROM installations WHERE installation=?", [installation], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+    if let Some(j) = row { return Ok(j); }
+    let jitter = jitter.unwrap_or_else(|| random_jitter().unwrap_or(0));
+    if !(0..=3600).contains(&jitter) { return Err("jitter_seconds must be between 0 and 3600".into()); }
+    let device = crate::release_consent::device(state)?;
+    db.execute("INSERT INTO installations(installation,device,jitter_seconds,enabled,failure_count,updated_at) VALUES(?,?,?,1,0,?)",
+        params![installation, device, jitter, now]).map_err(|e| e.to_string())?;
+    Ok(jitter)
+}
+
+fn decision(db: &Connection, installation: &str, identity: Option<&str>, action: &str, now: i64, surface: Surface, detail: &Value) -> Result<(), String> {
+    db.execute("INSERT INTO decisions(installation,identity_digest,action,decided_at,surface,nonce,detail_json) VALUES(?,?,?,?,?,?,?)",
+        params![installation, identity, action, now, surface.as_str(), crate::release_consent::random_hex()?, detail.to_string()])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub(crate) fn set_enabled(state: &Path, installation: &str, enabled: bool, now: i64, jitter: Option<i64>) -> Result<(), String> {
+    let _lock = lock(state)?;
+    let db = open_store(state)?;
+    let _ = ensure_installation(&db, state, installation, now, jitter)?;
+    db.execute("UPDATE installations SET enabled=?,updated_at=? WHERE installation=?",
+        params![enabled as i32, now, installation]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Atomically claim one check for this installation. A second concurrent
+/// caller sees `InProgress` and must not fetch.
+pub(crate) fn claim_check(state: &Path, installation: &str, trigger: &str, now: i64, jitter: Option<i64>) -> Result<Claim, String> {
+    let _lock = lock(state)?;
+    let mut db = open_store(state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    ensure_installation(&tx, state, installation, now, jitter)?;
+    let row: (i32, Option<i64>, Option<i64>, Option<i64>, Option<i64>) = tx.query_row(
+        "SELECT enabled,next_check_at,backoff_until,claim_started_at,last_attempt_at FROM installations WHERE installation=?",
+        [installation], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).map_err(|e| e.to_string())?;
+    let (enabled, next_check_at, backoff_until, claim_started_at, _) = row;
+    if enabled == 0 { return Ok(Claim::Disabled); }
+    if let Some(started) = claim_started_at {
+        if now - started < CLAIM_STALE_AFTER { return Ok(Claim::InProgress); }
+        // Stale claim (crashed checker): recover by reclaiming below.
+    }
+    let manual = trigger != "scheduled";
+    if !manual {
+        if backoff_until.is_some_and(|b| now < b) { return Ok(Claim::Backoff); }
+        if next_check_at.is_some_and(|n| now < n) { return Ok(Claim::NotDue); }
+    }
+    tx.execute("INSERT INTO checks(installation,trigger,started_at,outcome) VALUES(?,?,?,'in_progress')",
+        params![installation, trigger, now]).map_err(|e| e.to_string())?;
+    let check_id = tx.last_insert_rowid();
+    tx.execute("UPDATE installations SET claim_started_at=?,last_attempt_at=?,updated_at=? WHERE installation=?",
+        params![now, now, now, installation]).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(Claim::Acquired(check_id))
+}
+
+pub(crate) fn finish_check(state: &Path, installation: &str, check_id: i64, now: i64, success: bool, error: Option<&str>, releases_seen: i64) -> Result<(), String> {
+    let _lock = lock(state)?;
+    let db = open_store(state)?;
+    let jitter: i64 = db.query_row("SELECT jitter_seconds FROM installations WHERE installation=?", [installation], |r| r.get(0)).map_err(|e| e.to_string())?;
+    let failures: i64 = db.query_row("SELECT failure_count FROM installations WHERE installation=?", [installation], |r| r.get(0)).map_err(|e| e.to_string())?;
+    db.execute("UPDATE checks SET finished_at=?,outcome=?,releases_seen=?,error=? WHERE id=? AND installation=?",
+        params![now, if success { "success" } else { "failure" }, releases_seen, error, check_id, installation]).map_err(|e| e.to_string())?;
+    if success {
+        db.execute("UPDATE installations SET claim_started_at=NULL,last_check_at=?,failure_count=0,backoff_until=NULL,last_error=NULL,next_check_at=?,updated_at=? WHERE installation=?",
+            params![now, now + DAY + jitter, now, installation]).map_err(|e| e.to_string())?;
+    } else {
+        let count = failures + 1;
+        let (next_failures, backoff, next_check) = if count >= 3 {
+            (0, None, Some(now + DAY + jitter))
+        } else {
+            (count, Some(now + (3600i64 << (count - 1))), None)
+        };
+        db.execute("UPDATE installations SET claim_started_at=NULL,failure_count=?,backoff_until=?,next_check_at=COALESCE(?,next_check_at),last_error=?,updated_at=? WHERE installation=?",
+            params![next_failures, backoff, next_check, error, now, installation]).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn notice_json(row: &rusqlite::Row) -> rusqlite::Result<Value> {
+    let snooze_until: Option<i64> = row.get(13)?;
+    let state: String = row.get(12)?;
+    Ok(json!({
+        "identityDigest": row.get::<_, String>(0)?, "version": row.get::<_, String>(1)?,
+        "tag": row.get::<_, String>(2)?, "commit": row.get::<_, String>(3)?,
+        "platform": row.get::<_, String>(4)?, "severity": row.get::<_, String>(5)?,
+        "category": row.get::<_, String>(6)?, "metadataSequence": row.get::<_, i64>(7)?,
+        "metadataDigest": row.get::<_, String>(8)?, "artifactSha256": row.get::<_, String>(9)?,
+        "manifestDigest": row.get::<_, String>(10)?, "notes": row.get::<_, String>(11)?,
+        "state": state, "firstNoticedAt": row.get::<_, Option<i64>>(14)?,
+        "lastNotifiedAt": row.get::<_, Option<i64>>(15)?, "snoozeUntil": snooze_until,
+        "holdReason": row.get::<_, Option<String>>(16)?,
+        "majorChange": false,
+    }))
+}
+const NOTICE_COLS: &str = "identity_digest,version,tag,commit_sha,platform,severity,category,metadata_sequence,metadata_digest,artifact_sha256,manifest_digest,notes,state,snooze_until,first_noticed_at,last_notified_at,hold_reason";
+
+/// Store a verified candidate after freshness validation.
+/// Severity side effects: a critical-security candidate affecting the
+/// installed or approved version holds the approved row; a newer routine
+/// candidate while an approval is pending is deferred (`newer_available`).
+pub(crate) fn store_candidate(state: &Path, installation: &str, installed_version: &str, cand: &Candidate, now: i64) -> Result<Value, String> {
+    use std::cmp::Ordering;
+    if cand.identity_digest.is_empty() || cand.metadata_digest.is_empty() {
+        return Err("candidate identity digest is missing".into());
+    }
+    match crate::release_discovery::version_cmp(&cand.version, installed_version)? {
+        Ordering::Greater => {}
+        _ => return Err("candidate is not newer than the installed version".into()),
+    }
+    if cand.expires_at <= now { return Err("candidate metadata is expired".into()); }
+    let _lock = lock(state)?;
+    let mut db = open_store(state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    ensure_installation(&tx, state, installation, now, None)?;
+    let fr: (Option<i64>, Option<String>, Option<String>) = tx.query_row(
+        "SELECT highest_sequence,highest_metadata_digest,highest_version FROM installations WHERE installation=?",
+        [installation], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(|e| e.to_string())?;
+    if let Some(highest) = fr.0 {
+        if (cand.sequence as i64) < highest { return Err("stale_sequence".into()); }
+        if (cand.sequence as i64) == highest && fr.1.as_deref() != Some(cand.metadata_digest.as_str()) {
+            return Err("sequence_digest_conflict".into());
+        }
+    }
+    if let Some(hv) = &fr.2 {
+        if crate::release_discovery::version_cmp(&cand.version, hv)? == Ordering::Less {
+            return Err("stale_version".into());
+        }
+    }
+    // Idempotent re-store of the same identity.
+    let existing: Option<String> = tx.query_row("SELECT state FROM notices WHERE installation=? AND identity_digest=?",
+        params![installation, cand.identity_digest], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+    if existing.is_some() {
+        tx.commit().map_err(|e| e.to_string())?;
+        return get_notice(state, installation, &cand.identity_digest);
+    }
+    let approved: Option<(String, String)> = tx.query_row(
+        "SELECT identity_digest,version FROM notices WHERE installation=? AND state='approved' ORDER BY decided_at DESC LIMIT 1",
+        [installation], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(|e| e.to_string())?;
+    let skipped: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM skipped_versions WHERE installation=? AND version=?)",
+        params![installation, cand.version], |r| r.get::<_, i32>(0)).map_err(|e| e.to_string())? == 1;
+    let critical_hold = cand.is_critical_security_affecting(&[installed_version])
+        || approved.as_ref().is_some_and(|(_, v)| cand.is_critical_security_affecting(&[v]));
+    let (notice_state, snooze_until): (&str, Option<i64>) = if skipped {
+        ("skipped", None)
+    } else if approved.is_some() && critical_hold {
+        ("noticed", None)
+    } else if approved.is_some() && cand.severity == "routine" {
+        ("newer_available", Some(now + DAY))
+    } else {
+        ("noticed", None)
+    };
+    if approved.is_some() && critical_hold && !skipped {
+        let (digest, _) = approved.as_ref().unwrap();
+        tx.execute("UPDATE notices SET state='held',hold_reason='critical_security_affected' WHERE installation=? AND identity_digest=?",
+            params![installation, digest]).map_err(|e| e.to_string())?;
+    }
+    tx.execute(
+        "INSERT INTO notices(installation,identity_digest,version,tag,commit_sha,platform,severity,category,metadata_sequence,metadata_digest,artifact_sha256,manifest_digest,notes,state,first_noticed_at,snooze_until,identity_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        params![installation, cand.identity_digest, cand.version, cand.tag, cand.commit, cand.platform,
+            cand.severity, cand.category, cand.sequence as i64, cand.metadata_digest, cand.artifact_sha256,
+            cand.manifest_digest, cand.notes, notice_state, now, snooze_until, cand.to_json().to_string()])
+        .map_err(|e| e.to_string())?;
+    tx.execute("UPDATE installations SET highest_sequence=?,highest_metadata_digest=?,highest_version=?,updated_at=? WHERE installation=?",
+        params![cand.sequence as i64, cand.metadata_digest, cand.version, now, installation]).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    let mut notice = get_notice(state, installation, &cand.identity_digest)?;
+    let major = crate::release_discovery::version_major(&cand.version).unwrap_or(0);
+    let installed_major = crate::release_discovery::version_major(installed_version).unwrap_or(0);
+    notice["majorChange"] = json!(major > installed_major);
+    Ok(notice)
+}
+
+pub(crate) fn get_notice(state: &Path, installation: &str, identity_digest: &str) -> Result<Value, String> {
+    let db = open_existing(state)?.ok_or("not_approved")?;
+    db.query_row(&format!("SELECT {NOTICE_COLS} FROM notices WHERE installation=? AND identity_digest=?"),
+        params![installation, identity_digest], notice_json).map_err(|_| "notice_not_found".to_string())
+}
+
+/// Run one claimed check. `fetch` returns metadata candidates only and is
+/// called at most once, only after a successful claim.
+pub(crate) fn run_check<F: FnOnce() -> Result<Vec<Candidate>, String>>(
+    state: &Path, installation: &str, installed_version: &str, trigger: &str, now: i64,
+    jitter: Option<i64>, fetch: F,
+) -> Result<Value, String> {
+    match claim_check(state, installation, trigger, now, jitter)? {
+        Claim::Acquired(check_id) => {
+            match fetch() {
+                Ok(cands) => {
+                    let mut stored = Vec::new();
+                    let mut errors = Vec::new();
+                    for cand in &cands {
+                        match store_candidate(state, installation, installed_version, cand, now) {
+                            Ok(v) => stored.push(v),
+                            Err(e) => errors.push(json!({"version": cand.version, "error": e})),
+                        }
+                    }
+                    let seen = cands.len() as i64;
+                    finish_check(state, installation, check_id, now, true, None, seen)?;
+                    Ok(json!({"outcome":"success","releasesSeen":seen,"stored":stored,"errors":errors}))
+                }
+                Err(e) => {
+                    finish_check(state, installation, check_id, now, false, Some(&e), 0)?;
+                    Ok(json!({"outcome":"failure","error":e}))
+                }
+            }
+        }
+        Claim::InProgress => Ok(json!({"outcome":"in_progress"})),
+        Claim::NotDue => Ok(json!({"outcome":"not_due"})),
+        Claim::Disabled => Ok(json!({"outcome":"disabled"})),
+        Claim::Backoff => Ok(json!({"outcome":"backoff"})),
+    }
+}
+
+pub(crate) fn freshness(state: &Path, installation: &str) -> Result<Freshness, String> {
+    let Some(db) = open_existing(state)? else { return Ok(Freshness::default()); };
+    let row: Option<(Option<i64>, Option<String>, Option<String>)> = db.query_row(
+        "SELECT highest_sequence,highest_metadata_digest,highest_version FROM installations WHERE installation=?",
+        [installation], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().map_err(|e| e.to_string())?;
+    Ok(match row {
+        Some((seq, digest, version)) => Freshness {
+            highest_sequence: seq.map(|v| v.max(0) as u64), highest_metadata_digest: digest, highest_version: version,
+        },
+        None => Freshness::default(),
+    })
+}
+
+/// Human-facing summary for CLI/console. Pure read: creates nothing.
+pub(crate) fn list_notice(state: &Path, installation: &str, installed_version: &str, now: i64) -> Result<Value, String> {
+    let base = json!({
+        "currentVersion": installed_version, "installedVersion": installed_version,
+        "enabled": true, "jitterSeconds": 0, "lastCheckAt": null, "nextCheckAt": null,
+        "failureCount": 0, "backoffUntil": null, "pending": [], "approved": null,
+        "skippedVersions": [], "available": false,
+    });
+    let Some(db) = open_existing(state)? else { return Ok(base); };
+    let inst: Option<(i32, i64, Option<i64>, Option<i64>, i64, Option<i64>)> = db.query_row(
+        "SELECT enabled,jitter_seconds,last_check_at,next_check_at,failure_count,backoff_until FROM installations WHERE installation=?",
+        [installation], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+        .optional().map_err(|e| e.to_string())?;
+    let Some((enabled, jitter, last_check, next_check, failures, backoff)) = inst else { return Ok(base); };
+    let mut stmt = db.prepare(&format!(
+        "SELECT {NOTICE_COLS} FROM notices WHERE installation=? AND state IN ('noticed','snoozed','newer_available','held') ORDER BY first_noticed_at"
+    )).map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([installation], notice_json).map_err(|e| e.to_string())?;
+    let mut pending = Vec::new();
+    let installed_major = crate::release_discovery::version_major(installed_version).unwrap_or(0);
+    for row in rows {
+        let mut v = row.map_err(|e| e.to_string())?;
+        let due = v["state"] == "noticed" || v["state"] == "held"
+            || (v["state"] == "snoozed" && v["snoozeUntil"].as_i64().is_some_and(|u| now >= u));
+        let major = crate::release_discovery::version_major(v["version"].as_str().unwrap_or("0.0.0")).unwrap_or(0);
+        v["visible"] = json!(due);
+        v["reminderDeferred"] = json!(!due);
+        v["majorChange"] = json!(major > installed_major);
+        pending.push(v);
+    }
+    let approved: Option<Value> = db.query_row(&format!(
+        "SELECT {NOTICE_COLS} FROM notices WHERE installation=? AND state='approved' ORDER BY decided_at DESC LIMIT 1"),
+        [installation], notice_json).optional().map_err(|e| e.to_string())?;
+    let mut stmt = db.prepare("SELECT version FROM skipped_versions WHERE installation=? ORDER BY version").map_err(|e| e.to_string())?;
+    let skipped: Vec<String> = stmt.query_map([installation], |r| r.get(0)).map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+    Ok(json!({
+        "currentVersion": installed_version, "installedVersion": installed_version,
+        "enabled": enabled == 1, "jitterSeconds": jitter, "lastCheckAt": last_check,
+        "nextCheckAt": next_check, "failureCount": failures, "backoffUntil": backoff,
+        "pending": pending, "approved": approved, "skippedVersions": skipped, "available": true,
+    }))
+}
+
+/// Record first human display (sets `last_notified_at` once) and re-show an expired snooze.
+pub(crate) fn mark_notified(state: &Path, installation: &str, identity_digest: &str, now: i64) -> Result<(), String> {
+    let _lock = lock(state)?;
+    let db = open_store(state)?;
+    db.execute("UPDATE notices SET last_notified_at=COALESCE(last_notified_at,?), state=CASE WHEN state='snoozed' AND snooze_until<=? THEN 'noticed' ELSE state END WHERE installation=? AND identity_digest=?",
+        params![now, now, installation, identity_digest]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub(crate) fn snooze(state: &Path, installation: &str, identity_digest: &str, now: i64, surface: Surface) -> Result<Value, String> {
+    let _lock = lock(state)?;
+    let mut db = open_store(state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    let changed = tx.execute("UPDATE notices SET state='snoozed',snooze_until=?,decided_at=? WHERE installation=? AND identity_digest=? AND state IN ('noticed','snoozed','newer_available')",
+        params![now + DAY, now, installation, identity_digest]).map_err(|e| e.to_string())?;
+    if changed != 1 { return Err("notice_not_snoozable".into()); }
+    decision(&tx, installation, Some(identity_digest), "snooze", now, surface, &json!({"snoozeUntil": now + DAY}))?;
+    tx.commit().map_err(|e| e.to_string())?;
+    get_notice(state, installation, identity_digest)
+}
+
+pub(crate) fn skip_version(state: &Path, installation: &str, identity_digest: &str, now: i64, surface: Surface) -> Result<Value, String> {
+    let _lock = lock(state)?;
+    let mut db = open_store(state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    let version: String = tx.query_row("SELECT version FROM notices WHERE installation=? AND identity_digest=?",
+        params![installation, identity_digest], |r| r.get(0)).optional().map_err(|e| e.to_string())?
+        .ok_or("notice_not_found")?;
+    tx.execute("INSERT OR IGNORE INTO skipped_versions VALUES(?,?,?)", params![installation, version, now]).map_err(|e| e.to_string())?;
+    tx.execute("UPDATE notices SET state='skipped',skipped_at=?,decided_at=? WHERE installation=? AND identity_digest=?",
+        params![now, now, installation, identity_digest]).map_err(|e| e.to_string())?;
+    decision(&tx, installation, Some(identity_digest), "skip", now, surface, &json!({"version": version}))?;
+    tx.commit().map_err(|e| e.to_string())?;
+    get_notice(state, installation, identity_digest)
+}
+
+/// Cancel a release before activation. Survives restart; Lane B2 approval
+/// revocation rides on the same notice state.
+pub(crate) fn cancel_release(state: &Path, installation: &str, identity_digest: &str, now: i64, surface: Surface) -> Result<Value, String> {
+    let _lock = lock(state)?;
+    let mut db = open_store(state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    let changed = tx.execute("UPDATE notices SET state='cancelled',cancelled_at=?,decided_at=? WHERE installation=? AND identity_digest=? AND state NOT IN ('activated')",
+        params![now, now, installation, identity_digest]).map_err(|e| e.to_string())?;
+    if changed != 1 { return Err("notice_not_cancellable".into()); }
+    decision(&tx, installation, Some(identity_digest), "cancel", now, surface, &json!(null))?;
+    tx.commit().map_err(|e| e.to_string())?;
+    get_notice(state, installation, identity_digest)
+}
+
+/// Human-surface gate: a hint may be shown only on an interactive TTY with
+/// no pending release hidden by JSON/script/MCP/worker context.
+pub(crate) fn should_hint(stdin_tty: bool, stderr_tty: bool, explicit_json: bool, is_mcp: bool, worker_context: bool, pending_visible: bool) -> bool {
+    stdin_tty && stderr_tty && !explicit_json && !is_mcp && !worker_context && pending_visible
+}
+
+fn parse_rfc3339(text: &str) -> Result<i64, String> {
+    // Accept YYYY-MM-DDTHH:MM:SSZ and fractional seconds before Z/+00:00.
+    let err = || "release payload expiresAt is not RFC3339 UTC".to_string();
+    let t = text.strip_suffix('Z').or_else(|| text.strip_suffix("+00:00")).ok_or_else(err)?;
+    let (date, time) = t.split_once('T').ok_or_else(err)?;
+    let time = time.split('.').next().ok_or_else(err)?;
+    let num = |s: &str, len: usize| -> Result<i64, String> {
+        if s.len() != len || !s.bytes().all(|b| b.is_ascii_digit()) { return Err(err()); }
+        s.parse::<i64>().map_err(|_| err())
+    };
+    let mut dp = date.split('-');
+    let (y, mo, d) = (num(dp.next().ok_or_else(err)?, 4)?, num(dp.next().ok_or_else(err)?, 2)?, num(dp.next().ok_or_else(err)?, 2)?);
+    if dp.next().is_some() || !(1..=12).contains(&mo) || !(1..=31).contains(&d) { return Err(err()); }
+    let mut tp = time.split(':');
+    let (h, mi, sec) = (num(tp.next().ok_or_else(err)?, 2)?, num(tp.next().ok_or_else(err)?, 2)?, num(tp.next().ok_or_else(err)?, 2)?);
+    if tp.next().is_some() || h > 23 || mi > 59 || sec > 60 { return Err(err()); }
+    // Days since epoch (Howard Hinnant civil algorithm).
+    let y_adj = if mo <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = y_adj - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Ok(days * DAY + h * 3600 + mi * 60 + sec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cand(version: &str, sequence: u64, severity: &str, category: &str) -> Candidate {
+        Candidate {
+            repository: "Ami-Khokhar/agent-relay".into(), version: version.into(),
+            tag: format!("v{version}"), commit: "a".repeat(40), platform: "linux-x86_64".into(),
+            severity: severity.into(), category: category.into(), sequence,
+            metadata_digest: format!("{sequence:064x}"), identity_digest: format!("id-{version}"),
+            artifact_sha256: "b".repeat(64), manifest_digest: "c".repeat(64),
+            notes: "notes".into(), expires_at: 4_000_000_000,
+            affected_versions: vec![], data_schema: 1, reads_data_schemas: vec![1],
+            artifact_name: "agent-relay-linux-x86_64.tar.gz".into(), artifact_size: 10,
+        }
+    }
+    fn state_dir(tag: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!("relay-notices-{tag}-{}", crate::release_consent::random_hex().unwrap()));
+        std::fs::create_dir_all(&base).unwrap();
+        let canon = std::fs::canonicalize(&base).unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+        canon
+    }
+
+    #[test]
+    fn jitter_persisted_and_daily_schedule() {
+        let state = state_dir("jitter");
+        let now = 1_700_000_000;
+        assert!(matches!(claim_check(&state, "/inst", "scheduled", now, Some(600)).unwrap(), Claim::Acquired(_)));
+        // Concurrent second claim does not fetch: in progress.
+        assert!(matches!(claim_check(&state, "/inst", "manual", now, Some(999)).unwrap(), Claim::InProgress));
+        finish_check(&state, "/inst", 1, now, true, None, 0).unwrap();
+        let list = list_notice(&state, "/inst", "1.0.0", now).unwrap();
+        assert_eq!(list["jitterSeconds"], 600);
+        assert_eq!(list["nextCheckAt"], now + DAY + 600);
+        // Scheduled before due: not due. Manual always allowed.
+        assert!(matches!(claim_check(&state, "/inst", "scheduled", now + 10, None).unwrap(), Claim::NotDue));
+        assert!(matches!(claim_check(&state, "/inst", "manual", now + 10, None).unwrap(), Claim::Acquired(_)));
+        std::fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn failures_backoff_then_stop_until_next_day() {
+        let state = state_dir("backoff");
+        let now = 1_700_000_000;
+        for (i, fail_at) in [now, now + 3600, now + 3600 + 7200].iter().enumerate() {
+            let id = match claim_check(&state, "/inst", "scheduled", *fail_at, Some(0)).unwrap() {
+                Claim::Acquired(id) => id, other => panic!("attempt {i} not acquired: {other:?}"),
+            };
+            finish_check(&state, "/inst", id, *fail_at, false, Some("offline"), 0).unwrap();
+            if i == 0 { assert!(matches!(claim_check(&state, "/inst", "scheduled", fail_at + 10, None).unwrap(), Claim::Backoff)); }
+        }
+        let list = list_notice(&state, "/inst", "1.0.0", now).unwrap();
+        assert_eq!(list["failureCount"], 0);
+        assert_eq!(list["nextCheckAt"], now + 3600 + 7200 + DAY);
+        std::fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn store_freshness_and_version_ordering() {
+        let state = state_dir("fresh");
+        let now = 1_700_000_000;
+        store_candidate(&state, "/inst", "1.9.0", &cand("1.10.0", 12, "routine", "feature"), now).unwrap();
+        let fr = freshness(&state, "/inst").unwrap();
+        assert_eq!(fr.highest_sequence, Some(12));
+        assert_eq!(fr.highest_version.as_deref(), Some("1.10.0"));
+        // Stale sequence, downgrade, and equal-seq different digest rejected.
+        assert!(store_candidate(&state, "/inst", "1.9.0", &cand("1.11.0", 11, "routine", "feature"), now).unwrap_err().contains("stale_sequence"));
+        assert!(store_candidate(&state, "/inst", "1.10.0", &cand("1.10.0", 13, "routine", "feature"), now).is_err());
+        let mut clash = cand("1.11.0", 12, "routine", "feature");
+        clash.metadata_digest = "f".repeat(64);
+        assert!(store_candidate(&state, "/inst", "1.9.0", &clash, now).unwrap_err().contains("sequence_digest_conflict"));
+        std::fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn snooze_skip_disable_and_restart() {
+        let state = state_dir("life");
+        let now = 1_700_000_000;
+        let c = cand("1.2.0", 5, "routine", "bugfix");
+        store_candidate(&state, "/inst", "1.0.0", &c, now).unwrap();
+        snooze(&state, "/inst", &c.identity_digest, now, Surface::Cli).unwrap();
+        let list = list_notice(&state, "/inst", "1.0.0", now).unwrap();
+        assert_eq!(list["pending"][0]["visible"], false);
+        assert_eq!(list["pending"][0]["snoozeUntil"], now + DAY);
+        // After expiry it shows again.
+        let list = list_notice(&state, "/inst", "1.0.0", now + DAY).unwrap();
+        assert_eq!(list["pending"][0]["visible"], true);
+        skip_version(&state, "/inst", &c.identity_digest, now, Surface::Console).unwrap();
+        // Skipped version never prompts again, even as a new identity.
+        let mut c2 = cand("1.2.0", 6, "routine", "bugfix");
+        c2.identity_digest = "id-1.2.0-b".into();
+        c2.metadata_digest = format!("{:064x}", 6);
+        let stored = store_candidate(&state, "/inst", "1.0.0", &c2, now).unwrap();
+        assert_eq!(stored["state"], "skipped");
+        set_enabled(&state, "/inst", false, now, None).unwrap();
+        assert!(matches!(claim_check(&state, "/inst", "manual", now, None).unwrap(), Claim::Disabled));
+        // Store survives reopen (restart).
+        let list = list_notice(&state, "/inst", "1.0.0", now).unwrap();
+        assert_eq!(list["enabled"], false);
+        assert_eq!(list["skippedVersions"], json!(["1.2.0"]));
+        std::fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn run_check_fetches_once_and_never_on_in_progress() {
+        let state = state_dir("once");
+        let now = 1_700_000_000;
+        assert!(matches!(claim_check(&state, "/inst", "scheduled", now, Some(0)).unwrap(), Claim::Acquired(_)));
+        let calls = std::cell::Cell::new(0);
+        let out = run_check(&state, "/inst", "1.0.0", "manual", now, None, || {
+            calls.set(calls.get() + 1);
+            Ok(vec![])
+        }).unwrap();
+        assert_eq!(out["outcome"], "in_progress");
+        assert_eq!(calls.get(), 0);
+        finish_check(&state, "/inst", 1, now, true, None, 0).unwrap();
+        let out = run_check(&state, "/inst", "1.0.0", "manual", now, None, || {
+            calls.set(calls.get() + 1);
+            Ok(vec![cand("2.0.0", 9, "important", "security")])
+        }).unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(out["stored"][0]["majorChange"], true);
+        std::fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn hint_gate_and_rfc3339() {
+        assert!(should_hint(true, true, false, false, false, true));
+        assert!(!should_hint(true, true, true, false, false, true));
+        assert!(!should_hint(true, true, false, true, false, true));
+        assert!(!should_hint(true, true, false, false, true, true));
+        assert!(!should_hint(false, true, false, false, false, true));
+        assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z").unwrap(), 0);
+        assert_eq!(parse_rfc3339("2026-12-24T00:00:00Z").unwrap(), 1_798_070_400);
+        assert!(parse_rfc3339("2026-12-24 00:00:00").is_err());
+    }
+}
