@@ -716,3 +716,17 @@ and property-list environment values are validated but never added to the
 receipt or transaction journal. Unsupported definitions fail closed. The
 macOS property-list conversion uses the system `plutil` executable, and the
 service boundary remains internal until an owner workflow connects it.
+
+## Incompatible upgrades snapshot before activation and restore on rollback
+
+Context: a candidate build that cannot read the current data schema can
+destroy application data while migrating, and the prior executable alone
+cannot undo that. Decision: when `readsDataSchemas` lacks
+`CURRENT_DATA_SCHEMA`, preflight snapshots the application databases
+(SQLite backup API, integrity-checked), affected config, and artifacts
+under the transaction directory with a digest manifest, refusing first on
+insufficient disk space; rollback verifies that manifest and restores only
+that transaction's snapshot alongside the prior executable. Consequence:
+updater-owned state (intake queue, notices, consent, device, locks) is
+excluded so queued durable work survives rollback, and a durable
+`activated` is never rolled back over committed user work.
