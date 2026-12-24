@@ -18,6 +18,7 @@ mod doorway_tools;
 mod engine;
 mod history_git;
 mod http_adapter;
+mod intake_queue;
 mod journal;
 mod ledger;
 mod mcp;
