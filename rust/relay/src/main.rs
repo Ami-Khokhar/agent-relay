@@ -247,6 +247,12 @@ enum Release {
         #[arg(long)]
         installation: Option<std::path::PathBuf>,
     },
+    ApproveRelease {
+        #[arg(long)]
+        installation: Option<std::path::PathBuf>,
+        #[arg(long)]
+        identity_digest: Option<String>,
+    },
     UpdatesEnable {
         #[arg(long)]
         installation: Option<std::path::PathBuf>,
@@ -735,6 +741,27 @@ fn run_with(
                 _ => release_notices::cancel_release(&state, &installation, &identity_digest, now, release_notices::Surface::Cli)?,
             };
             println!("Release {}: state={}", updated["version"], updated["state"]);
+            return Ok(());
+        }
+        Command::Release {
+            action: Release::ApproveRelease { installation, identity_digest },
+        } => {
+            owner()?;
+            let installation = resolve_installation(&installation)?;
+            let state = release_consent::state_dir()?;
+            let now = release_now();
+            let digest = match identity_digest {
+                Some(d) => d,
+                None => {
+                    let list = release_notices::list_notice(&state, &installation, env!("CARGO_PKG_VERSION"), now)?;
+                    let first = list["pending"].as_array().and_then(|p| p.first())
+                        .and_then(|n| n["identityDigest"].as_str().map(str::to_owned));
+                    first.ok_or("no pending release to approve; run `release updates` first")?
+                }
+            };
+            let cand = release_notices::pending_candidate(&state, &installation, &digest)?;
+            let approval = release_consent::approve_release(&state, &installation, &cand, now)?;
+            println!("Consent recorded for {} ({}). Nothing was installed.", approval.version, approval.identity_digest);
             return Ok(());
         }
         Command::Release {
