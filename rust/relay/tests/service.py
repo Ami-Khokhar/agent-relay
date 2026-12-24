@@ -3868,6 +3868,27 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                                    revision=revision, capability=acquired['capability'])
         self.assertEqual(self.request('POST', '/v1/tasks', {'agentId': 'echo', 'input': 'open'})[0], 202)
 
+    def test_intake_storage_full_returns_507_without_acknowledgement(self):
+        # Restart the daemon with the test-only storage fault injected.
+        self.stop()
+        self.env['AGENT_RELAY_INTAKE_FAULT'] = 'storage_full'
+        self.start()
+        status, body = self.request('POST', '/v1/tasks',
+                                     {'agentId': 'echo', 'input': 'full', 'requestId': 'fault-507'})
+        self.assertEqual((status, body.get('error')), (507, 'intake_storage_full'))
+        _, tasks = self.request('GET', '/v1/tasks')
+        self.assertEqual(tasks.get('tasks'), [], 'rejected submission created no task')
+        status_body = self.request('GET', '/v1/status')[1]
+        self.assertEqual(status_body.get('durableQueued'), 0)
+        # Fault cleared: the same submission is accepted (retry contract).
+        self.stop()
+        self.env.pop('AGENT_RELAY_INTAKE_FAULT', None)
+        self.start()
+        status, created = self.request('POST', '/v1/tasks',
+                                        {'agentId': 'echo', 'input': 'full', 'requestId': 'fault-507'})
+        self.assertEqual(status, 202, created)
+        self.assertIn('id', created)
+
     def test_native_drain_counts_live_workflows(self):
         revision = self.request('GET', '/healthz', token=None)[1]['revision']['commit']
         self.assertIsNotNone(revision)

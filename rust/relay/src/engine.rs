@@ -1743,6 +1743,39 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
     #[test]
+    fn drain_rejects_revoked_and_unknown_submitters_and_marks_ambiguous_transfers() {
+        let dir = std::env::temp_dir().join(format!("relay-intake-reject-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let engine = Engine::new(vec![json!({"id":"echo","type":"bogus-test-agent"})], journal, &dir).unwrap();
+        let fp = crate::intake_queue::fingerprint;
+        let at = "2026-01-01T00:00:00+00:00";
+        // Worker whose parent task no longer runs: revoked at drain.
+        let worker_req = json!({"agentId":"echo","input":"child","parentTaskId":"parent-1"});
+        engine.intake.enqueue("worker:parent-1", "", "w1", &fp(&worker_req), &worker_req.to_string(), "t-worker", at).unwrap();
+        // Team submitters are never authorized on the queued path.
+        let team_req = json!({"agentId":"echo","input":"team"});
+        engine.intake.enqueue("team:t1:p1", "", "t1", &fp(&team_req), &team_req.to_string(), "t-team", at).unwrap();
+        // Unknown agent is incompatible with the restored version.
+        let unknown_req = json!({"agentId":"missing","input":"x"});
+        engine.intake.enqueue("owner", "", "u1", &fp(&unknown_req), &unknown_req.to_string(), "t-unknown", at).unwrap();
+        // Committed transfer whose adoption cannot proceed: ambiguous,
+        // surfaced, never relaunched.
+        engine.intake.enqueue("owner", "", "a1", &fp(&team_req), "123", "t-ambiguous", at).unwrap();
+        engine.intake.commit_transfer("t-ambiguous", "xfer-amb", at, "123").unwrap();
+        assert_eq!(engine.drain_intake(), 0, "nothing adopted");
+        assert_eq!(engine.intake.get_entry("t-worker").unwrap().unwrap().status, "failed");
+        assert_eq!(engine.intake.get_entry("t-worker").unwrap().unwrap().failure.as_deref(), Some("unauthorized_parent"));
+        assert_eq!(engine.intake.get_entry("t-team").unwrap().unwrap().failure.as_deref(), Some("unauthorized_submitter"));
+        assert_eq!(engine.intake.get_entry("t-unknown").unwrap().unwrap().failure.as_deref(), Some("unknown_agent"));
+        assert_eq!(engine.intake.ambiguous_count().unwrap(), 1, "intakeAmbiguous surfaces the committed-but-unadopted transfer");
+        assert_eq!(engine.intake.list_queued(10).unwrap().len(), 0);
+        assert!(engine.task_snapshot().is_empty(), "no rejected work was launched");
+        assert_eq!(engine.drain_intake(), 0, "second drain relaunches nothing");
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
     fn retention_evicts_only_inactive_terminal_trees() {
         let mut s = State {
             tasks: HashMap::new(),

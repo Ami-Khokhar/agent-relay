@@ -142,3 +142,15 @@ after the final version is serving. Entries are stored as
 restores both the visible shape and the exact dedupe-comparable request.
 Exactly-once external side effects are not promised: they depend on the
 agent adapter, as with normal tasks.
+
+## Storage-full fault injection (test only)
+
+`AGENT_RELAY_INTAKE_FAULT=storage_full` makes enqueue/reserve fail
+inside the transaction with `SQLITE_FULL` after the inserts, so the
+transaction rolls back: the caller gets 507 `intake_storage_full`, no
+acknowledgement, and no partial entry/dedupe row. Clearing the fault
+lets the same submission succeed under the normal retry contract.
+Coverage: intake unit tests (no partial row), engine drain tests
+(revoked worker parent, team submitter, unknown agent rejected at
+drain; committed-but-unadoptable transfer marked ambiguous), and the
+HTTP 507 test in `rust/relay/tests/service.py`.
