@@ -1,0 +1,121 @@
+# Release updates: discovery, notices and consent (Lane B, #722)
+
+Status: implemented in `rust/relay/src/release_notices.rs` (store and
+checker), `rust/relay/src/release_consent.rs` (typed approval), the
+`release updates` / `release notice` / `release approve-release` CLI
+commands, and the local owner console (`release` summary section plus
+`/release/check|approve|switch|keep|snooze|skip|cancel` POSTs).
+
+## Checker
+
+- One metadata checker per installation. Default interval is 24 hours plus
+  a persistent random jitter in `[0, 3600]` seconds, chosen once at first
+  install. A manual check never moves the jitter.
+- `claim_check` is atomic (flock plus SQLite `BEGIN IMMEDIATE`): only one
+  process fetches for a window. A concurrent caller sees `in_progress`
+  and makes no lookup. A claim older than 60 seconds is reclaimable after
+  a crashed checker.
+- Failures back off 1h, then 2h, then stop until the next daily window
+  (at most 3 failed attempts per window). Offline startup and agent work
+  are unaffected: failures are recorded silently, never on a critical path.
+- `release updates-disable` / `release updates-enable` persist the switch.
+- The checker fetches release metadata only. Package artifact bytes are
+  never downloaded before consent (`run_check` accepts metadata candidates
+  only; artifact verification happens at staging, Lane C).
+
+## Notice lifecycle
+
+Notices are one SQLite row per installation and exact release identity
+digest, shared across restarts, CLI and console.
+
+- Newer release: one `noticed` row. `last_notified_at` is set only on
+  first human display (CLI listing, one-line TTY hint, console summary).
+- Remind tomorrow: `snooze_until = now + 24h`, state `snoozed`. After
+  expiry the notice shows once again. The unit is a fixed 24 hours, not
+  local sunup time, so behaviour is deterministic in any timezone.
+- Skip this version: records the semver version in `skipped_versions` and
+  never prompts for that version again. It stays discoverable via
+  `release updates` and in console settings state.
+- Ignoring a notice changes nothing.
+
+## Human surfaces
+
+- CLI hint: one short line on stderr, only when stdin and stderr are
+  TTYs, the command is not MCP, output is not `--json`/piped, and no
+  worker/team/parent-task environment is present. Update text is never
+  written to MCP, tool results, JSON output, scripts or model context.
+  `release updates --json` emits JSON only when explicitly requested.
+- Console: the local terminal-launched owner console shows current and
+  available versions, notes, severity/category, identity digest, last and
+  next check, and snooze/skip state. Mutations require the console
+  session cookie and `X-Console-CSRF` header.
+- No OS notifications are sent. If added later they stay opt-in and route
+  to the local confirmation screen only.
+
+## Consent (one flow)
+
+`release_consent.rs` remains the single consent module. Legacy
+`release approve` behaviour is unchanged. Verified-release approval is
+added beside it:
+
+- CLI: interactive TTY only. The owner reads version, tag, commit,
+  platform, severity, artifact and manifest digests and identity digest,
+  then types the exact version, the exact 40-hex commit and `approve`.
+  No trimming. No approval via `--yes`, environment variables,
+  noninteractive stdin, worker/team/MCP/task APIs.
+- Console: valid session cookie plus CSRF header plus a POST body with
+  exact `identityDigest`, `version` and `confirm: true`. No GET approval.
+- The approval record binds canonical installation path, device id, exact
+  identity digest, version/tag/commit/platform, artifact, manifest and
+  metadata digests, a nonce, `approved_at` and surface. One active
+  approval per installation.
+- Cancellation before activation sets the notice and approval to
+  `cancelled` with a decision audit row. It survives restart, and
+  `approval_for_activation` refuses it by name (`cancelled`).
+
+## Severity rules (exact)
+
+1. Critical security: candidate `severity=critical`, `category=security`,
+   and the installed version or an approved pending target version is in
+   `affectedVersions` (exact match). The unsafe pending approval is held
+   (`hold_reason=critical_security_affected`); `approval_for_activation`
+   refuses with `hold_critical_security`. The critical release surfaces
+   immediately. It is never silently substituted. A new explicit approval
+   of the safe candidate supersedes the held approval with reason
+   `superseded_by_critical_security`. Cancel or keep never unlocks the hold.
+2. Prompt surfacing: any `severity=important|critical` surfaces at the
+   next human interaction. A severe bug fix (`category=bugfix` with
+   `important|critical`) is therefore prompt by the same rule, and a
+   routine snooze never hides an important or critical candidate.
+3. Newer routine candidate while an older approval is pending: the
+   original approval stays intact, the candidate is `newer_available`
+   with its automatic reminder deferred 24 hours, and the surfaces offer
+   switch / keep / cancel. Silence keeps the original approval. Switch
+   needs a new explicit approval of the newer identity and cancels the
+   old approval with reason `switched`. Keep records `kept_current`.
+   Cancel cancels the old approval.
+4. Major version: `majorChange=true` when the candidate major exceeds the
+   installed major. It requires explicit approval of the exact identity
+   and is never mapped to a severity or auto-approved.
+5. No silent substitution: metadata whose fields no longer match the
+   stored identity of an approval fails with `identity_changed` and
+   needs re-approval. Activation uses only the approved identity digest.
+
+`approval_for_activation(state_dir, installation, identity_digest, now)`
+re-reads the store under lock and returns named errors: `not_approved`,
+`cancelled`, `superseded`, `hold_critical_security`, `identity_changed`,
+`expired`, `foreign_installation`. Lane C calls it before closing
+admission and again immediately before activation.
+
+## Deviations and integration notes
+
+- Store timestamps are epoch seconds (UTC), chosen for deterministic
+  injected-clock tests.
+- Notice rows are keyed by `identity_digest`; digests come from Lane A's
+  `VerifiedRelease`. E adapts with
+  `Candidate::from_payload_with_digests(&verified.payload_json,
+  &verified.identity_digest, &verified.metadata_digest)`.
+- Until that wiring lands in E, `release updates --check` and the console
+  check perform the claimed discovery fetch and report any unsigned
+  offer as `unsignedOffer` without storing a notice. Signed candidates
+  are stored only through `store_candidate` after Lane A verification.
