@@ -71,6 +71,22 @@ changes the fingerprint and therefore conflicts under the same scoped key.
 The scope key is `(submitter_id, workspace_id, client_task_id)`; different
 submitters or workspaces may reuse the same local `requestId` independently.
 
+## Normal-path dedupe (D3)
+
+Every direct `POST /v1/tasks` with a `requestId` (owner and worker
+submitters, plus team-dispatch submissions) reserves a durable dedupe row
+in the same store before the journal write, in one `BEGIN IMMEDIATE`
+transaction. Validation/policy run before reservation, so a rejected
+request leaves no row. Same scoped key + fingerprint after a restart, or
+crossing normal<->barrier modes, returns the existing task (200) without
+re-executing; a different fingerprint returns `409 request_id_conflict`.
+If the journal write then fails, the reservation is rolled back. Engine
+completion/cancellation updates the dedupe status; terminal rows past
+`retain_until` are pruned opportunistically on later reservations, while
+`queued`/`transferred`/`ambiguous` rows are never pruned. Workflow-internal
+step submissions keep their existing in-memory dedupe (they are not direct
+intake and are refused during a barrier by the existing gate).
+
 ## Retry contract
 
 Retries use the stable client task id (`requestId`). The first durable
@@ -88,6 +104,5 @@ rows past `retain_until` arrives with D3/D4.
 
 ## Not yet in this step
 
-- D3: dedupe reservation for normal (non-barrier) `/v1/tasks` intake.
 - D4: `drain_after_healthy` transfer into the engine after the barrier
   clears, with cancel/authorization/compatibility rechecks.
