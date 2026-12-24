@@ -128,6 +128,8 @@ function parseSummary(data){
     !data.keys.every(k=>has(k,'name') && has(k,'revision') && typeof k.active==='boolean' && Array.isArray(k.profiles) && k.profiles.length && k.profiles.every(p=>typeof p==='string') && (k.expiresAt===null || Number.isSafeInteger(k.expiresAt))) ||
     !data.jobs.every(j=>has(j,'id','profile','status','source') && ['local','inbox'].includes(j.source) && Number.isSafeInteger(j.expiresAt)) ||
     !data.profiles.every(p=>typeof p==='string')) throw new Error('bad-summary');
+  if(data.release!==undefined && (!data.release || typeof data.release!=='object' || typeof data.release.currentVersion!=='string' || !Array.isArray(data.release.pending) ||
+    !data.release.pending.every(p=>has(p,'identityDigest','version','tag','severity','category','state')))) throw new Error('bad-summary');
   return data;
 }
 const csrfOf=response=>{
@@ -157,6 +159,12 @@ function connect(){
   return title('Local console')+line('Enter the one-time launch code from the local Relay terminal. Do not enter a Relay owner token or a connector key.')+
     '<form id="connect-form" class="connect-form" autocomplete="off"><label class="field">Local launch code<input required type="password" name="code" autocomplete="off" spellcheck="false" autocapitalize="none" maxlength="256"></label><button class="btn primary">Connect</button></form>';
 }
+function releaseSection(){
+  const r=snapshot.release;
+  if(!r) return '<section aria-label="Relay updates"><h2>Updates</h2>'+line('Update status is not available in this Relay runtime.')+'</section>';
+  const items=r.pending.map(p=>row('Update '+p.version,p.state,'<p>'+esc(text(p.notes))+'</p>'+pairs([['Version',p.version],['Tag',p.tag],['Severity',p.severity],['Category',p.category],['Identity',p.identityDigest],['Next check',shownDate(r.nextCheckAt)]])+'<div class="actions">'+btn('Approve this release','release-approve','','data-digest="'+esc(p.identityDigest)+'" data-version="'+esc(p.version)+'"')+btn('Switch approval','release-switch','','data-digest="'+esc(p.identityDigest)+'" data-version="'+esc(p.version)+'"')+btn('Keep approved release','release-keep','','data-digest="'+esc(p.identityDigest)+'"')+btn('Remind tomorrow','release-snooze','','data-digest="'+esc(p.identityDigest)+'"')+btn('Skip this version','release-skip','','data-digest="'+esc(p.identityDigest)+'"')+btn('Cancel','release-cancel','danger','data-digest="'+esc(p.identityDigest)+'"')+'</div>',p.visible===true)).join('');
+  return '<section aria-label="Relay updates"><h2>Updates</h2>'+line('Current version '+esc(r.currentVersion)+'. '+(r.enabled?'Update checks are on.':'Update checks are off.')+' Last check '+shownDate(r.lastCheckAt)+', next check '+shownDate(r.nextCheckAt)+'.')+(items||line('This Relay is up to date.'))+'<div class="actions">'+btn('Check now','release-check')+'</div></section>';
+}
 function board(){
   const available=snapshot.capabilities.teamBoard;
   const linked=t=>snapshot.capabilities.conversations && snapshot.conversations.some(c=>c.teamId===t.id);
@@ -165,7 +173,7 @@ function board(){
   return boardTitle+'<div class="board-spread"><div class="board-work"><section class="priority"><h2>Needs you</h2>'+
     (snapshot.capabilities.doorway?(pending.length?pending.map(j=>row(j.profile,'Pending local review',pairs([['Job',j.id]])+btn('Open Cloud Doorway','nav','','data-page="door"'),true)).join(''):line('No jobs are waiting for local review.')):line('Cloud Doorway is not available in this Relay runtime.'))+
     '</section><section aria-label="Relay teams"><h2>Teams</h2>'+teams+'</section></div><section class="activity"><h2>Conversations</h2>'+
-    (snapshot.capabilities.conversations?line(snapshot.conversations.length?'Browse the recorded thread status by team.':'No thread activity is recorded.')+btn('Open conversations','nav','','data-page="threads"'):line('Thread metadata is unavailable.'))+'</section></div>'+wave;
+    (snapshot.capabilities.conversations?line(snapshot.conversations.length?'Browse the recorded thread status by team.':'No thread activity is recorded.')+btn('Open conversations','nav','','data-page="threads"'):line('Thread metadata is unavailable.'))+'</section></div>'+releaseSection()+wave;
 }
 function conversations(){
   if(!snapshot.capabilities.conversations) return title('Conversations')+line('Thread metadata is not available in this Relay runtime.');
@@ -337,6 +345,15 @@ document.addEventListener('click',async ev=>{
   if(act==='load-text'){await readThread();return;}
   if(act==='all-threads'){clearThread();selectedTeam=null;selectedThread=null;selectedThreadTeam=null;render();out.querySelector('#thread-picker')?.focus();return;}
   if(act==='team-threads' && snapshot?.capabilities.conversations){selectedTeam=snapshot.teams[Number(r)]?.id||null;selectedThread=null;selectedThreadTeam=null;page='threads';render();out.querySelector('#thread-picker')?.focus();return;}
+  if(act.startsWith('release-')&&snapshot){
+    const ep=act.slice(8), payload=ep==='check'?{}:(ep==='approve'||ep==='switch')?{identityDigest:b.dataset.digest||'',version:b.dataset.version||'',confirm:true}:{identityDigest:b.dataset.digest||''};
+    if(ep!=='check'&&!payload.identityDigest) return;
+    busy=true;
+    try{await api('release/'+ep,'POST',payload);publishNotice('Update state saved.');}
+    catch(e){if(e.status===401){signedOut();connectionError='Session expired. Enter a new one-time launch code.';}else publishNotice('Change not confirmed. Check current state before retrying.');}
+    finally{busy=false;await refresh({quiet:true});}
+    return;
+  }
   if(['create','replace','revoke','deny'].includes(act)) openAction(act,Number(r));
 });
 document.addEventListener('change',e=>{
