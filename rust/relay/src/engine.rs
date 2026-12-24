@@ -490,6 +490,7 @@ impl Engine {
                         if engine.journal.record(&t.data, &t.delegator).is_err() {
                             eprintln!("relay: failed to record task transition");
                         }
+                        if let Some(st) = t.data["status"].as_str() { let _ = engine.intake.update_task_status(&id, st); }
                     } else if t.data["status"] == "cancelled" {
                         let http = engine
                             .agents
@@ -1084,7 +1085,7 @@ impl Engine {
                 let receipt_at = data["createdAt"].as_str().unwrap_or("").to_owned();
                 return match self.intake.enqueue(&submitter, &workspace_id, &client_task_id, &fp, &data.to_string(), &id, &receipt_at) {
                     Ok(enq) => {
-                        let shape = self.intake.get_entry(&enq.task_id).ok().flatten().map(|e| e.visible()).unwrap_or_else(|| visible(&data, false));
+                        let shape = self.intake.get_entry(&enq.task_id).ok().flatten().map(|e| e.visible()).or_else(|| self.intake.get_dedupe_by_task(&enq.task_id).ok().flatten().map(|e| e.visible())).unwrap_or_else(|| visible(&data, false));
                         (if enq.replay { 200 } else { 202 }, shape)
                     }
                     Err(crate::intake_queue::EnqueueError::Conflict) => (409, json!({"error":"request_id_conflict"})),
@@ -1093,8 +1094,33 @@ impl Engine {
                     Err(crate::intake_queue::EnqueueError::Other(m)) => (500, json!({"error":"intake_unavailable","message":m})),
                 };
             }
+            if !matches!(context, RouteContext::Workflow(..)) {
+                if let Some(req_id) = body["requestId"].as_str().map(str::to_owned) {
+                    let submitter = match context {
+                        RouteContext::Team(team) => format!("team:{}:{}", team.run, team.participant),
+                        _ => worker_id.as_ref().map(|w| format!("worker:{w}")).unwrap_or_else(|| crate::intake_queue::owner_submitter(&self.state_dir)),
+                    };
+                    let workspace_id = workspace.as_deref().map(|w| std::fs::canonicalize(w).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| w.to_owned())).unwrap_or_default();
+                    let fp = crate::intake_queue::fingerprint(&request);
+                    let receipt_at = data["createdAt"].as_str().unwrap_or("").to_owned();
+                    match self.intake.reserve_normal(&submitter, &workspace_id, &req_id, &fp, &id, &receipt_at, &data.to_string()) {
+                        Ok(enq) if enq.replay => {
+                            if let Some(existing) = s.tasks.get(&enq.task_id) { return (200, visible(&existing.data, false)); }
+                            if let Ok(Some(e)) = self.intake.get_entry(&enq.task_id) { return (200, e.visible()); }
+                            if let Ok(Some(e)) = self.intake.get_dedupe_by_task(&enq.task_id) { return (200, e.visible()); }
+                            return (200, visible(&data, false));
+                        }
+                        Ok(_) => {}
+                        Err(crate::intake_queue::EnqueueError::Conflict) => return (409, json!({"error":"request_id_conflict"})),
+                        Err(crate::intake_queue::EnqueueError::StorageFull(m)) => return (507, json!({"error":"intake_storage_full","message":m})),
+                        Err(crate::intake_queue::EnqueueError::Other(m)) => return (500, json!({"error":"intake_unavailable","message":m})),
+                        Err(crate::intake_queue::EnqueueError::Full) => return (429, json!({"error":"intake_queue_full"})),
+                    }
+                }
+            }
             let delegator = worker_id.clone().unwrap_or_else(|| "owner".into());
             if self.journal.record(&data, &delegator).is_err() {
+                let _ = self.intake.release_reservation(&id);
                 return (500, json!({"error":"journal_error"}));
             }
             self.record_team(&data);
@@ -1256,6 +1282,7 @@ impl Engine {
                         if self.journal.record(&t.data, &t.delegator).is_err() {
                             eprintln!("relay: failed to record task transition");
                         }
+                        let _ = self.intake.update_task_status(task_id, "cancelled");
                     }
                     if task_id == id {
                         result = visible(&t.data, false);
@@ -1522,6 +1549,30 @@ mod tests {
         assert_eq!(cancelled["status"], json!("cancelled"));
         let (_, list2) = engine.route("GET", "/v1/tasks", &q, json!({}), None);
         assert_eq!(list2["tasks"].as_array().unwrap().len(), 0);
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn normal_retry_crosses_restart_through_durable_dedupe() {
+        let dir = std::env::temp_dir().join(format!("relay-dedupe-restart-{}", uuid::Uuid::new_v4()));
+        let agents = || vec![json!({"id":"echo","type":"command","command":"/bin/true"})];
+        let id;
+        {
+            let journal = crate::journal::Journal::open(&dir).unwrap();
+            let engine = Engine::new(agents(), journal, &dir).unwrap();
+            let (status, body) = engine.route("POST", "/v1/tasks", &BTreeMap::new(), json!({"agentId":"echo","input":"hi","requestId":"cross-1","waitMs":5000}), None);
+            assert_eq!(status, 200, "{body}");
+            id = body["id"].as_str().unwrap().to_owned();
+            assert!(matches!(body["status"].as_str(), Some("completed" | "failed")), "{body}");
+        }
+        let journal = (0..50).find_map(|_| crate::journal::Journal::open(&dir).ok().or_else(|| { std::thread::sleep(Duration::from_millis(50)); None })).unwrap();
+        let engine = Engine::new(agents(), journal, &dir).unwrap();
+        let (status, replay) = engine.route("POST", "/v1/tasks", &BTreeMap::new(), json!({"agentId":"echo","input":"hi","requestId":"cross-1"}), None);
+        assert_eq!(status, 200, "{replay}");
+        assert_eq!(replay["id"], json!(id));
+        let (status, conflict) = engine.route("POST", "/v1/tasks", &BTreeMap::new(), json!({"agentId":"echo","input":"changed","requestId":"cross-1"}), None);
+        assert_eq!(status, 409);
+        assert_eq!(conflict["error"], json!("request_id_conflict"));
         drop(engine);
         std::fs::remove_dir_all(dir).ok();
     }
