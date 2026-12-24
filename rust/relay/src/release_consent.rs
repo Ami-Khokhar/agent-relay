@@ -92,7 +92,7 @@ fn open_private(path: &Path, create: bool) -> Result<File, String> {
     private_file(&f)?;
     Ok(f)
 }
-fn device(state: &Path) -> Result<String, String> {
+pub(crate) fn device(state: &Path) -> Result<String, String> {
     let path = state.join("device-id");
     match OpenOptions::new()
         .write(true)

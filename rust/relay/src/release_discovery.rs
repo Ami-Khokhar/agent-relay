@@ -128,6 +128,16 @@ pub fn validate_installed(installed: &str) -> Result<(), String> {
     Version::parse(installed).map(|_| ())
 }
 
+/// Ordering shared with the release notice store (no duplicate semver logic).
+pub(crate) fn version_cmp(a: &str, b: &str) -> Result<Ordering, String> {
+    Ok(Version::parse(a)?.cmp(&Version::parse(b)?))
+}
+
+pub(crate) fn version_major(version: &str) -> Result<u64, String> {
+    let parsed = Version::parse(version)?;
+    parsed.core[0].parse::<u64>().map_err(|_| "release major version is too large".to_string())
+}
+
 pub fn fetch_releases() -> Result<Value, String> {
     fetch_from(API_URL)
 }
