@@ -282,12 +282,141 @@ fn write_frame(writer: &mut dyn Write, chunked: bool, frame: &[u8]) -> std::io::
 
 type FrameSender = mpsc::Sender<(Vec<u8>, mpsc::Sender<bool>)>;
 
-// The writer thread owns the socket and is detached: closing the channel makes
-// it write the terminating chunk and exit, but run_outcome_stream never joins
-// it, so a blocked write cannot hold the stream permit past its deadline.
-fn spawn_frame_writer(writer: Box<dyn Write + Send>, chunked: bool) -> FrameSender {
+// tiny_http 0.12 gives no handle to the underlying socket (`into_writer`
+// returns an opaque `Box<dyn Write>`), so a writer thread blocked in a
+// socket write to a client that has stopped reading cannot be timed out
+// or interrupted through that API. Locate the live socket instead: scan
+// this process's fds and match getpeername() against the request's
+// remote address (unique per connection), then dup the fd. The dup
+// shares the socket, so setting SO_SNDTIMEO on it bounds every actual
+// write at the I/O boundary, and shutdown() on it wakes a blocked
+// writer immediately. Returns None off Unix or when no fd matches; the
+// caller then still joins the writer, so the stream permit stays held
+// until the writer really exits (bounded structurally by the permit caps).
+#[cfg(unix)]
+fn socket_peer_addr(fd: libc::c_int) -> Option<std::net::SocketAddr> {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getpeername(
+            fd,
+            &mut storage as *mut libc::sockaddr_storage as *mut libc::sockaddr,
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    match storage.ss_family as libc::c_int {
+        libc::AF_INET => {
+            let addr = unsafe { &*(&storage as *const _ as *const libc::sockaddr_in) };
+            Some(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr)),
+                u16::from_be(addr.sin_port),
+            )))
+        }
+        libc::AF_INET6 => {
+            let addr = unsafe { &*(&storage as *const _ as *const libc::sockaddr_in6) };
+            Some(SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::from(addr.sin6_addr.s6_addr),
+                u16::from_be(addr.sin6_port),
+                addr.sin6_flowinfo,
+                addr.sin6_scope_id,
+            )))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
+fn stream_socket_dup(remote: &std::net::SocketAddr) -> Option<std::net::TcpStream> {
+    use std::os::unix::io::FromRawFd;
+    for dir in ["/proc/self/fd", "/dev/fd"] {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(fd) = entry.file_name().to_string_lossy().parse::<libc::c_int>() else {
+                continue;
+            };
+            if socket_peer_addr(fd).as_ref() == Some(remote) {
+                let dup_fd = unsafe { libc::dup(fd) };
+                if dup_fd >= 0 {
+                    return Some(unsafe { std::net::TcpStream::from_raw_fd(dup_fd) });
+                }
+                return None;
+            }
+        }
+        return None;
+    }
+    None
+}
+
+#[cfg(not(unix))]
+fn stream_socket_dup(_remote: &std::net::SocketAddr) -> Option<std::net::TcpStream> {
+    None
+}
+
+struct FrameWriter {
+    tx: Option<FrameSender>,
+    cancel: Option<std::net::TcpStream>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FrameWriter {
+    fn send(&self, started: Instant, max_age: Duration, frame: &[u8]) -> bool {
+        let Some(tx) = &self.tx else {
+            return false;
+        };
+        let Some(remaining) = max_age.checked_sub(started.elapsed()) else {
+            return false;
+        };
+        if remaining.is_zero() {
+            return false;
+        }
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if tx.send((frame.to_owned(), ack_tx)).is_err() {
+            return false;
+        }
+        matches!(
+            ack_rx.recv_timeout(remaining.min(SSE_WRITE_TIMEOUT)),
+            Ok(true)
+        )
+    }
+
+    // Close the channel so the writer writes its terminating chunk (only on
+    // a graceful end), optionally shut the socket down to wake a writer
+    // blocked on a stalled client, then join it. Nothing that owns the
+    // socket or a thread outlives this call.
+    fn close(&mut self, graceful: bool) {
+        if let Some(tx) = self.tx.take() {
+            drop(tx);
+        }
+        if !graceful {
+            if let Some(cancel) = &self.cancel {
+                let _ = cancel.shutdown(std::net::Shutdown::Both);
+            }
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for FrameWriter {
+    fn drop(&mut self) {
+        self.close(false);
+    }
+}
+
+fn spawn_frame_writer(
+    writer: Box<dyn Write + Send>,
+    chunked: bool,
+    cancel: Option<std::net::TcpStream>,
+) -> FrameWriter {
     let (frame_tx, frame_rx) = mpsc::channel::<(Vec<u8>, mpsc::Sender<bool>)>();
-    std::thread::spawn(move || {
+    let join = std::thread::spawn(move || {
         let mut writer = writer;
         while let Ok((frame, ack)) = frame_rx.recv() {
             let ok = write_frame(&mut writer, chunked, &frame).is_ok();
@@ -301,28 +430,24 @@ fn spawn_frame_writer(writer: Box<dyn Write + Send>, chunked: bool) -> FrameSend
             let _ = writer.flush();
         }
     });
-    frame_tx
+    FrameWriter {
+        tx: Some(frame_tx),
+        cancel,
+        join: Some(join),
+    }
 }
 
-fn send_frame(frame_tx: &FrameSender, started: Instant, max_age: Duration, frame: &[u8]) -> bool {
-    let Some(remaining) = max_age.checked_sub(started.elapsed()) else {
-        return false;
-    };
-    if remaining.is_zero() {
-        return false;
-    }
-    let (ack_tx, ack_rx) = mpsc::channel();
-    if frame_tx.send((frame.to_owned(), ack_tx)).is_err() {
-        return false;
-    }
-    matches!(
-        ack_rx.recv_timeout(remaining.min(SSE_WRITE_TIMEOUT)),
-        Ok(true)
-    )
-}
-
-fn run_outcome_stream(writer: Box<dyn Write + Send>, chunked: bool, mut stream: OutcomeStream) {
-    let frame_tx = spawn_frame_writer(writer, chunked);
+fn run_outcome_stream(
+    writer: Box<dyn Write + Send>,
+    chunked: bool,
+    cancel: Option<std::net::TcpStream>,
+    mut stream: OutcomeStream,
+) {
+    let mut frames = spawn_frame_writer(writer, chunked, cancel);
+    // A failed send means the writer is blocked or gone; close ungracefully
+    // so its socket is shut down and the thread joined before the permit
+    // (held by `stream`) drops on return.
+    let mut failed = false;
     while stream.started.elapsed() < stream.config.max_age {
         match stream
             .engine
@@ -336,12 +461,8 @@ fn run_outcome_stream(writer: Box<dyn Write + Send>, chunked: bool, mut stream: 
                 let frame = format!("id: {cursor}\nevent: outcome\ndata: {value}\n\n");
                 stream.after = Some(seq);
                 stream.last_send = Instant::now();
-                if !send_frame(
-                    &frame_tx,
-                    stream.started,
-                    stream.config.max_age,
-                    frame.as_bytes(),
-                ) {
+                if !frames.send(stream.started, stream.config.max_age, frame.as_bytes()) {
+                    failed = true;
                     break;
                 }
             }
@@ -351,12 +472,8 @@ fn run_outcome_stream(writer: Box<dyn Write + Send>, chunked: bool, mut stream: 
                         break;
                     }
                     stream.last_send = Instant::now();
-                    if !send_frame(
-                        &frame_tx,
-                        stream.started,
-                        stream.config.max_age,
-                        b": heartbeat\n\n",
-                    ) {
+                    if !frames.send(stream.started, stream.config.max_age, b": heartbeat\n\n") {
+                        failed = true;
                         break;
                     }
                 } else {
@@ -369,8 +486,10 @@ fn run_outcome_stream(writer: Box<dyn Write + Send>, chunked: bool, mut stream: 
             }
         }
     }
-    // Dropping frame_tx and stream on return releases the permit at once; the
-    // detached writer thread finishes (or fails on the broken pipe) on its own.
+    // Join the writer (shutting its socket down first on failure) before
+    // `stream` and its permit drop, so admission accounting never runs
+    // ahead of the threads and sockets actually in use.
+    frames.close(!failed);
 }
 
 fn respond_stream_json(req: tiny_http::Request, status: u16, body: Value) {
@@ -427,7 +546,15 @@ fn handle_outcome_stream(
     };
     let chunked = (req.http_version().0, req.http_version().1) >= (1, 1);
     let version = if chunked { "HTTP/1.1" } else { "HTTP/1.0" };
+    let remote = req.remote_addr().copied();
     let mut writer = req.into_writer();
+    // Bound every socket write for this stream at the I/O boundary and
+    // keep a dup of the socket so a blocked writer can be shut down and
+    // joined at the stream deadline instead of outliving its permit.
+    let cancel = remote.and_then(|addr| stream_socket_dup(&addr));
+    if let Some(socket) = &cancel {
+        let _ = socket.set_write_timeout(Some(SSE_WRITE_TIMEOUT));
+    }
     let headers = format!(
         "{version} 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n{}\r\n",
         if chunked {
@@ -444,6 +571,7 @@ fn handle_outcome_stream(
         run_outcome_stream(
             writer,
             chunked,
+            cancel,
             OutcomeStream {
                 engine,
                 token: auth,
@@ -1094,6 +1222,34 @@ pub fn run() -> Result<(), String> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+    #[cfg(unix)]
+    #[test]
+    fn stream_socket_dup_finds_the_connected_socket_by_peer() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (mut accepted, _) = listener.accept().unwrap();
+        let peer = accepted.peer_addr().unwrap();
+        let dup = stream_socket_dup(&peer).expect("dup for the accepted socket");
+        dup.set_write_timeout(Some(SSE_WRITE_TIMEOUT)).unwrap();
+        // The dup shares the socket: data written through it reaches the client.
+        use std::io::Write as _;
+        let mut dup = dup;
+        dup.write_all(b"ping").unwrap();
+        let mut buf = [0u8; 4];
+        client.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ping");
+        // Shutdown through the dup wakes the peer side, as cancellation needs.
+        dup.shutdown(std::net::Shutdown::Both).unwrap();
+        drop(accepted);
+        let _ = client.read(&mut buf);
+        // A peer with no live socket in this process finds nothing.
+        let bogus: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        assert!(stream_socket_dup(&bogus).is_none());
+    }
+
     #[test]
     fn registry_validation_and_type_defaults() {
         assert_eq!(
@@ -1182,15 +1338,16 @@ mod tests {
             released: released.clone(),
             seen: Arc::new(Mutex::new(Vec::new())),
         };
-        let frame_tx = spawn_frame_writer(Box::new(writer), true);
+        let mut frames = spawn_frame_writer(Box::new(writer), true, None);
         let begin = Instant::now();
-        let sent = send_frame(&frame_tx, begin, Duration::from_millis(200), b"hello");
+        let sent = frames.send(begin, Duration::from_millis(200), b"hello");
         released.store(true, Ordering::SeqCst);
         assert!(!sent);
         assert!(
             begin.elapsed() < Duration::from_secs(2),
-            "send_frame blocked past its write deadline"
+            "send blocked past its write deadline"
         );
+        frames.close(false);
     }
 
     #[test]
@@ -1200,14 +1357,9 @@ mod tests {
             released: Arc::new(AtomicBool::new(true)),
             seen: seen.clone(),
         };
-        let frame_tx = spawn_frame_writer(Box::new(writer), true);
-        assert!(send_frame(
-            &frame_tx,
-            Instant::now(),
-            Duration::from_secs(5),
-            b"hello",
-        ));
-        drop(frame_tx);
+        let mut frames = spawn_frame_writer(Box::new(writer), true, None);
+        assert!(frames.send(Instant::now(), Duration::from_secs(5), b"hello"));
+        frames.close(true);
         let expected = b"5\r\nhello\r\n0\r\n\r\n".to_vec();
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
