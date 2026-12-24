@@ -176,6 +176,29 @@ Admission is then reopened on the live relay.
   transaction is left in place and refused by name, so hand-deleting
   `admission-barrier.json` is never the remedy.
 
+## Idle-first activation (lane C1)
+
+`prepare-native` now waits for the relay to be idle before taking the drain
+hold. The wait polls the owner-only read-only probe
+`GET /v1/admin/update/idle` (`{idle, revision, active, queued, workflows,
+durableQueued, held}`), which never acquires the hold, so admission stays
+open while active work finishes. At idle the updater acquires the existing
+drain atomically and rechecks quiescence plus lane-B approval
+(`approval_for_activation`, via the adapter in `release_activation.rs` until
+lane B lands); a task that wins that race releases the hold at once and the
+command returns `deferred: relay stayed busy; no work was interrupted`
+without writing a journal or barrier. `apply-native` preflight rechecks
+approval and quiescence the same way and likewise defers, leaving the
+transaction `prepared`, when the relay is busy. A daemon predating the idle
+route is detected by its 404 and falls back to the legacy
+acquire-then-wait path. `/healthz` now also reports `schema`, the build's
+`CURRENT_DATA_SCHEMA` (`release_schema.rs`, compile-time
+`AGENT_RELAY_DATA_SCHEMA` override for two-build tests).
+
+Known deviation from the frozen contract: deferral at prepare time leaves
+no transaction yet (rather than a `prepared` one), because the #697 journal
+model treats a live `prepared` record as admission-closed by itself.
+
 ## Relation to the legacy updater and to automatic checks
 
 `scripts/update.sh` is the legacy manual flow: it fast-forwards the source
