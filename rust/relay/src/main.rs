@@ -718,6 +718,10 @@ fn run_with(
                             println!("Update check failed: {e}");
                         }
                     }
+                    "in_progress" if json => println!("{}", json!({"outcome":"in_progress"})),
+                    "not_due" if json => println!("{}", json!({"outcome":"not_due"})),
+                    "disabled" if json => println!("{}", json!({"outcome":"disabled"})),
+                    "backoff" if json => println!("{}", json!({"outcome":"backoff"})),
                     "in_progress" => println!("An update check is already in progress."),
                     "not_due" => println!("No update check is due yet."),
                     "disabled" => println!("Update checks are disabled."),

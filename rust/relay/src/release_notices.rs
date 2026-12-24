@@ -101,7 +101,7 @@ fn feed_read(dir: &Path, name: &str, max: u64) -> Result<Vec<u8>, String> {
     if meta.file_type().is_symlink() || !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.len() > max {
         return Err(format!("controlled release feed {name} is unsafe or oversized"));
     }
-    let mut f = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&path)
+    let f = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&path)
         .map_err(|e| format!("controlled release feed {name}: {e}"))?;
     let mut bytes = Vec::new();
     use std::io::Read as _;
