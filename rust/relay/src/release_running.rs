@@ -44,7 +44,12 @@ fn compare(commit: &str, base: &url::Url) -> Result<Value, String> {
         .and_then(Value::as_str)
         .filter(|s| valid(s))
         .ok_or("invalid or unknown native health revision")?;
-    if health != json!({"ok":true,"revision":{"commit":reported}}) {
+    // Accept the legacy shape and the current shape, which adds this
+    // build's data schema. Any other field, or a schema that is not this
+    // build's, is an unknown health revision.
+    let legacy = json!({"ok":true,"revision":{"commit":reported}});
+    let current = json!({"ok":true,"revision":{"commit":reported},"schema":crate::release_schema::CURRENT_DATA_SCHEMA});
+    if health != legacy && health != current {
         return Err("invalid or unknown native health revision".into());
     }
     if reported != commit {
@@ -97,6 +102,12 @@ mod tests {
             &id,
         );
         assert_eq!(result.unwrap()["commit"], id);
+        let (with_schema, _) = probe(
+            "200 OK",
+            &format!(r#"{{"ok":true,"revision":{{"commit":"{id}"}},"schema":{}}}"#, crate::release_schema::CURRENT_DATA_SCHEMA),
+            &id,
+        );
+        assert_eq!(with_schema.unwrap()["commit"], id);
         assert!(!headers.to_ascii_lowercase().contains("authorization:"));
         assert!(headers.starts_with("GET /healthz "));
         assert!(probe(
@@ -118,6 +129,9 @@ mod tests {
             r#"{"ok":true,"revision":{"commit":null}}"#.into(),
             r#"{"revision":{"commit":"a"}}"#.into(),
             format!(r#"{{"ok":true,"ok":true,"revision":{{"commit":"{id}"}}}}"#),
+            format!(r#"{{"ok":true,"revision":{{"commit":"{id}"}},"schema":99}}"#),
+            format!(r#"{{"ok":true,"revision":{{"commit":"{id}"}},"schema":"{}"}}"#, crate::release_schema::CURRENT_DATA_SCHEMA),
+            format!(r#"{{"ok":true,"revision":{{"commit":"{id}"}},"extra":true}}"#),
         ] {
             assert!(probe("200 OK", &body, &id).0.is_err());
         }
