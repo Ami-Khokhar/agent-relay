@@ -243,3 +243,34 @@ flow: the safe updater never calls it, and staging never executes it. The
 metadata-only release check (`src/release_discovery.py`, the 6-hour timer, and
 MCP startup notice) never installs anything either — it offers bounded release
 metadata to the operator, who runs the safe-update commands above by hand.
+
+## Two-build incompatible-schema acceptance (commands and remaining gap)
+
+Unit coverage `forced_migration_failure_restores_ids_settings_relationships_and_deliveries`
+and `queued_intake_survives_snapshot_and_restore` in
+`release_snapshot.rs` simulate two builds: snapshot at schema 1, a
+schema-2 build rewrites both databases, restore returns the exact prior
+IDs/settings/relationships/artifacts/pending deliveries, and a queued
+intake entry survives untouched.
+
+The full real-process variant needs two distinct binaries and a signed
+candidate declaring `dataSchema=2, readsDataSchemas=[2]` against an
+installed schema 1:
+
+```
+AGENT_RELAY_DATA_SCHEMA=1 cargo build --locked --manifest-path rust/relay/Cargo.toml
+cp rust/relay/target/debug/agent-relay /tmp/agent-relay-schema1
+AGENT_RELAY_DATA_SCHEMA=2 cargo build --locked --manifest-path rust/relay/Cargo.toml
+cp rust/relay/target/debug/agent-relay /tmp/agent-relay-schema2
+RELAY_PREVIOUS_NATIVE_BINARY=/tmp/agent-relay-schema1 \
+RELAY_NATIVE_BINARY=/tmp/agent-relay-schema2 \
+python3 rust/relay/tests/native_update.py
+```
+
+Remaining gap (explicit, not claimed passed): the `native_update.py`
+fixture does not yet carry signed `dataSchema`/`readsDataSchemas` into
+the native binding, so its two-build runs exercise swap/rollback with a
+schema-compatible candidate and never trigger the incompatible-schema
+snapshot path end-to-end. Closing it needs the fixture to approve a
+signed candidate (notice store) whose reads list excludes schema 1, or
+binding-carried reads fields, plus a forced post-migration failure.

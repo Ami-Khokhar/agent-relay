@@ -131,3 +131,40 @@ admission and again immediately before activation.
   different namespace and is never the approval key. With no notice
   store present, the legacy #697 consent path remains the authority
   (documented fallback); once a store exists, approval is required.
+
+## Controlled feed and clock (test/acceptance only)
+
+Real CLI and console processes can be driven end-to-end in tests with a
+local controlled feed. It changes nothing in production:
+
+- `AGENT_RELAY_RELEASE_FEED_DIR`: a private (0700, owner-only,
+  non-symlink, canonical) directory holding `releases.json`, the signed
+  metadata asset `agent-relay-release-metadata.json`, and fixture
+  artifact bytes. The checker reads only those local files through the
+  same Lane A verification path. Every lookup/read appends one line to
+  `<feed>/access.log` (`lookup releases.json`, `metadata <name>`,
+  `artifact <name>`), so tests can prove a single lookup and zero
+  artifact reads before consent.
+- `AGENT_RELAY_RELEASE_NOW`: epoch seconds or RFC3339, used as the
+  release clock by owner CLI and console processes.
+- `AGENT_RELAY_RELEASE_FEED_DELAY_MS`: optional fetch delay so
+  concurrent-launch tests can overlap claims.
+
+Both hooks are honored only with an explicit fixture trust file
+(`AGENT_RELAY_RELEASE_TRUST_FILE`) and no worker/team/parent-task
+environment. Without that context the feed hook refuses and the clock
+falls back to the system clock. Production behavior is unchanged:
+canonical GitHub HTTPS, no redirects, compiled trust. The committed
+acceptance test is `rust/relay/tests/release_updates.py`.
+
+## Signed staging verification
+
+When a notice store governs `prepare-native`, the staged manifest and
+artifact bytes are verified against the approved signed candidate
+before any transaction is created: manifest sha256 must equal the
+signed manifest digest (and pass manifest validation), and the artifact
+file must match the signed sha256 and size. Artifact bytes are read
+from the controlled feed when one is configured, otherwise from
+`<package-parent>/<artifact_name>` beside the unpacked package
+directory. Missing bytes on the signed path refuse staging. With no
+notice store, the legacy #697 binding checks remain authoritative.

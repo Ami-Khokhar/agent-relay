@@ -501,6 +501,37 @@ mod tests {
         assert_eq!(fs::read(f.state.join("artifacts/sub/b.bin")).unwrap(), b"artifact-b");
     }
     #[test]
+    fn queued_intake_survives_snapshot_and_restore() {
+        // Combined seam: a real durable intake entry queued during an
+        // update must not enter the snapshot, and must still be queued
+        // after a rollback restore so it can drain once on the prior
+        // (or new) healthy version.
+        let f = Fixture::new();
+        fs::remove_file(f.state.join("intake-queue.sqlite3")).unwrap();
+        let request = serde_json::json!({"agentId":"echo","input":"queued during update"});
+        let fp = crate::intake_queue::fingerprint(&request);
+        {
+            let q = crate::intake_queue::IntakeQueue::open(&f.state).unwrap();
+            q.enqueue("owner", "", "req-1", &fp, &request.to_string(), "task-queued", "2026-01-01T00:00:00+00:00").unwrap();
+        }
+        let manifest = f.create(&[2]).unwrap();
+        let paths: Vec<&str> = manifest["entries"].as_array().unwrap().iter().map(|e| e["path"].as_str().unwrap()).collect();
+        assert!(!paths.iter().any(|p| p.contains("intake-queue")), "snapshot excludes the intake queue: {paths:?}");
+        let snap_files: Vec<String> = fs::read_dir(snapshot_dir(&f.state, "tx-1")).unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert!(!snap_files.iter().any(|n| n.contains("intake-queue")), "{snap_files:?}");
+        // Failed activation mutates live data; restore returns prior data.
+        let db = rusqlite::Connection::open(f.state.join("executions.sqlite3")).unwrap();
+        db.execute("UPDATE t SET v='after' WHERE id='id-1'", []).unwrap();
+        drop(db);
+        restore_snapshot(&f.state, "tx-1", Some(&f.agents)).unwrap();
+        let q = crate::intake_queue::IntakeQueue::open(&f.state).unwrap();
+        assert_eq!(q.queued_count().unwrap(), 1, "queued work survives rollback");
+        let entry = q.get_entry("task-queued").unwrap().expect("entry preserved");
+        assert_eq!(entry.status, "queued");
+        assert_eq!(entry.receipt_at, "2026-01-01T00:00:00+00:00");
+    }
+    #[test]
     fn free_space_reports_positive_on_real_state() {
         let f = Fixture::new();
         assert!(free_space(&f.state).unwrap() > 0);
