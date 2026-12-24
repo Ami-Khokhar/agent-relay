@@ -34,6 +34,7 @@ mod release_drain;
 mod release_identity;
 mod release_inventory;
 mod release_manifest;
+pub(crate) mod release_metadata;
 #[allow(dead_code)]
 mod release_native_restart;
 mod release_native_service;
