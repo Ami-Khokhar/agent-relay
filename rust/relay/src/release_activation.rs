@@ -337,10 +337,7 @@ pub(crate) fn check_approval_for_binding(state: &Path, binding: &Value) -> Resul
         return Err("not_approved: activation binding carries no signed-release manifest identity".into());
     }
     let installation = crate::release_notices::default_installation()?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let now = crate::release_notices::release_now();
     crate::release_notices::approval_for_activation_by_manifest(state, &installation, manifest_digest, commit, now)
         .map(|_| ())
         .map_err(|e| format!("{e}: release approval does not authorize this activation"))
@@ -357,13 +354,64 @@ pub(crate) fn approved_signed_candidate(state: &Path, binding: &Value) -> Option
     let manifest_digest = binding["identity"]["manifestDigest"].as_str()?;
     let commit = binding["targetCommit"].as_str()?;
     let installation = crate::release_notices::default_installation().ok()?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let now = crate::release_notices::release_now();
     crate::release_notices::approved_candidate_by_manifest(state, &installation, manifest_digest, commit, now)
         .ok()
         .map(|(_, cand)| cand)
+}
+
+/// Verify staged bytes against the approved signed candidate (P1).
+///
+/// When a Lane B notice store exists, the candidate joined by manifest
+/// digest + commit must currently be approved, manifest bytes (when
+/// given) must match its signed manifest digest and pass manifest
+/// validation, and artifact bytes (when given) must match its signed
+/// sha256 and size via Lane A's `verify_artifact`. Changed, truncated
+/// or wrong-size artifacts and changed manifests are rejected here,
+/// before any transaction side effect. With no notice store the legacy
+/// #697 binding checks remain the authority (documented fallback).
+pub(crate) fn verify_signed_stage_bytes(
+    state: &Path,
+    binding: &Value,
+    manifest_raw: Option<&[u8]>,
+    artifact_bytes: Option<&[u8]>,
+) -> Result<(), String> {
+    if fs::symlink_metadata(crate::release_notices::store_path(state)).is_err() {
+        return Ok(());
+    }
+    let cand = approved_signed_candidate(state, binding)
+        .ok_or("not_approved: signed release approval does not authorize these staged bytes")?;
+    if let Some(manifest) = manifest_raw {
+        crate::release_verify::verify_manifest_digest(manifest, &cand.manifest_digest, &cand.tag, &cand.commit)?;
+    }
+    if let Some(bytes) = artifact_bytes {
+        crate::release_verify::verify_artifact(bytes, &cand.artifact_sha256, Some(cand.artifact_size))?;
+    }
+    Ok(())
+}
+
+/// Artifact bytes for signed staging: the controlled feed file when a
+/// feed is configured, else `<package-parent>/<artifact_name>` beside the
+/// unpacked package directory. Returns `Ok(None)` on the legacy path (no
+/// notice store) and an error on the signed path when the approved
+/// artifact bytes are missing, so staging fails closed instead of
+/// activating unverified bytes.
+pub(crate) fn signed_artifact_bytes(state: &Path, binding: &Value, package: &Path) -> Result<Option<Vec<u8>>, String> {
+    if fs::symlink_metadata(crate::release_notices::store_path(state)).is_err() {
+        return Ok(None);
+    }
+    let cand = approved_signed_candidate(state, binding)
+        .ok_or("not_approved: signed release approval does not authorize staging")?;
+    if let Some(bytes) = crate::release_notices::controlled_artifact_bytes(&cand.artifact_name)? {
+        return Ok(Some(bytes));
+    }
+    let parent = package.parent().ok_or("package path has no parent directory")?;
+    let path = parent.join(&cand.artifact_name);
+    let meta = fs::symlink_metadata(&path).map_err(|_| "signed artifact bytes are missing beside the staged package; refusing staging".to_string())?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("signed artifact beside the staged package is not a regular file".into());
+    }
+    fs::read(&path).map(Some).map_err(|e| format!("cannot read signed artifact bytes: {e}"))
 }
 
 #[cfg(test)]
@@ -422,5 +470,40 @@ mod approval_adapter_tests {
         crate::release_notices::cancel_release(&dir, &installation, &cand.identity_digest, now + 1, Surface::Console).unwrap();
         assert!(check_approval_for_binding(&dir, &binding_for(&cand)).unwrap_err().contains("cancelled"));
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn signed_stage_bytes_reject_tampered_manifest_and_artifact() {
+        use sha2::{Digest, Sha256};
+        let dir = state_dir("stagebytes");
+        let installation = crate::release_notices::default_installation().unwrap();
+        let now = 1_700_000_000;
+        let mut cand = candidate();
+        let manifest = json!({"schema":"agent-relay.update/v1", "repository":"Ami-Khokhar/agent-relay",
+            "version": cand.tag, "tag": cand.tag, "commit": cand.commit,
+            "files":[{"path":"src/main.rs", "mode":"100644", "sha256":"d".repeat(64)}]});
+        let manifest_bytes = manifest.to_string().into_bytes();
+        cand.manifest_digest = format!("{:x}", Sha256::digest(&manifest_bytes));
+        let artifact = b"signed artifact bytes";
+        cand.artifact_sha256 = format!("{:x}", Sha256::digest(artifact));
+        cand.artifact_size = artifact.len() as u64;
+        let binding = binding_for(&cand);
+        store_candidate(&dir, &installation, "1.2.0", &cand, now).unwrap();
+        // Stored but not approved: staged bytes are refused.
+        assert!(verify_signed_stage_bytes(&dir, &binding, Some(&manifest_bytes), Some(artifact)).is_err());
+        approve_verified(&dir, &installation, &cand, Surface::Cli, now).unwrap();
+        assert!(verify_signed_stage_bytes(&dir, &binding, Some(&manifest_bytes), Some(artifact)).is_ok(), "valid signed fixture passes");
+        let mut changed_manifest = manifest_bytes.clone();
+        changed_manifest[0] = b' ';
+        assert!(verify_signed_stage_bytes(&dir, &binding, Some(&changed_manifest), Some(artifact)).is_err(), "changed manifest bytes rejected");
+        assert!(verify_signed_stage_bytes(&dir, &binding, Some(&manifest_bytes), Some(b"tampered artifact")).is_err(), "changed artifact rejected");
+        assert!(verify_signed_stage_bytes(&dir, &binding, Some(&manifest_bytes), Some(&artifact[..5])).is_err(), "truncated artifact rejected");
+        let mut oversized = artifact.to_vec();
+        oversized.push(b'!');
+        assert!(verify_signed_stage_bytes(&dir, &binding, Some(&manifest_bytes), Some(&oversized)).is_err(), "oversized artifact rejected");
+        // Legacy path (no notice store) is unaffected by signed checks.
+        let legacy = state_dir("stagebytes-legacy");
+        assert!(verify_signed_stage_bytes(&legacy, &binding, Some(b"anything"), Some(b"anything")).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&legacy);
     }
 }

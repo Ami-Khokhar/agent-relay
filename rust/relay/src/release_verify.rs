@@ -147,15 +147,28 @@ pub(crate) fn verify_manifest_bytes(
     bytes: &[u8],
     metadata: &VerifiedRelease,
 ) -> Result<(), String> {
-    let actual = crate::release_metadata::encode_hex(&Sha256::digest(bytes));
-    if actual != metadata.payload.manifest.sha256 {
-        return Err("manifest sha256 does not match signed metadata".into());
-    }
-    crate::release_manifest::validate(
+    verify_manifest_digest(
         bytes,
+        &metadata.payload.manifest.sha256,
         &metadata.payload.tag,
         &metadata.payload.commit,
-    )?;
+    )
+}
+
+/// Digest+shape check used by Lane C staging, where the approved signed
+/// candidate is joined from the notice store rather than carried as a
+/// `VerifiedRelease`. Same rules as `verify_manifest_bytes`.
+pub(crate) fn verify_manifest_digest(
+    bytes: &[u8],
+    expected_sha256: &str,
+    tag: &str,
+    commit: &str,
+) -> Result<(), String> {
+    let actual = crate::release_metadata::encode_hex(&Sha256::digest(bytes));
+    if actual != expected_sha256 {
+        return Err("manifest sha256 does not match signed metadata".into());
+    }
+    crate::release_manifest::validate(bytes, tag, commit)?;
     Ok(())
 }
 
