@@ -313,3 +313,82 @@ mod tests {
         assert_eq!(rollback(&record).unwrap()["restored"], true);
     }
 }
+
+/// Lane-B approval adapter for activation (contract B2/C1).
+///
+/// Lane B owns `approval_for_activation` in the notice store. Until B lands,
+/// this adapter reads the same store shape B publishes
+/// (`release-notices.sqlite3`, table `notices(identity_digest, state,
+/// hold_reason)`) read-only, so C fails closed the moment a store exists:
+/// no matching approved row refuses activation. When no notice store exists
+/// the legacy #697 consent path (enforced before binding) remains the
+/// authority and this returns `Ok`, which keeps `native_update.py` idle
+/// scenarios working. E replaces this body with B's call at integration.
+pub(crate) fn check_approval(state: &Path, identity_digest: &str) -> Result<(), String> {
+    let db_path = state.join("release-notices.sqlite3");
+    if fs::symlink_metadata(&db_path).is_err() {
+        return Ok(());
+    }
+    if identity_digest.is_empty() {
+        return Err("not_approved: activation has no release identity digest".into());
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(|_| "not_approved: release notice store is unreadable".to_string())?;
+    let row = conn.query_row(
+        "SELECT state, hold_reason FROM notices WHERE identity_digest = ?1",
+        [identity_digest],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+    );
+    match row {
+        Ok((state_value, hold_reason)) => {
+            if hold_reason.as_deref() == Some("critical_security_affected") {
+                return Err("hold_critical_security: activation held for a critical security release".into());
+            }
+            match state_value.as_str() {
+                "approved" => Ok(()),
+                "cancelled" => Err("cancelled: release approval was cancelled".into()),
+                "superseded" => Err("superseded: release approval was superseded".into()),
+                "stale" => Err("identity_changed: approved release identity changed".into()),
+                other => Err(format!("not_approved: release state is {other}")),
+            }
+        }
+        Err(rusqlite::Error::QueryReturnedNoRows) => {
+            Err("not_approved: no approval for this release identity".into())
+        }
+        Err(_) => Err("not_approved: release notice store is unreadable".into()),
+    }
+}
+
+#[cfg(test)]
+mod approval_adapter_tests {
+    use super::*;
+    fn store(state: &Path, rows: &[(&str, &str, Option<&str>)]) {
+        let conn = rusqlite::Connection::open(state.join("release-notices.sqlite3")).unwrap();
+        conn.execute_batch("CREATE TABLE notices(identity_digest TEXT PRIMARY KEY, state TEXT NOT NULL, hold_reason TEXT)").unwrap();
+        for (digest, state_value, hold) in rows {
+            conn.execute("INSERT INTO notices VALUES (?1, ?2, ?3)", rusqlite::params![digest, state_value, hold]).unwrap();
+        }
+    }
+    #[test]
+    fn legacy_without_notice_store_is_allowed() {
+        let dir = std::env::temp_dir().join(format!("approval-legacy-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        assert!(check_approval(&dir, "digest-1").is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn notice_store_gates_activation_on_exact_identity() {
+        let dir = std::env::temp_dir().join(format!("approval-store-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        store(&dir, &[("digest-1", "approved", None), ("digest-2", "cancelled", None), ("digest-3", "approved", Some("critical_security_affected"))]);
+        assert!(check_approval(&dir, "digest-1").is_ok());
+        assert!(check_approval(&dir, "digest-2").unwrap_err().contains("cancelled"));
+        assert!(check_approval(&dir, "digest-3").unwrap_err().contains("hold_critical_security"));
+        assert!(check_approval(&dir, "digest-9").unwrap_err().contains("not_approved"));
+        assert!(check_approval(&dir, "").unwrap_err().contains("not_approved"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
