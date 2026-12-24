@@ -183,6 +183,10 @@ struct StreamConfig {
     heartbeat: Duration,
     max_age: Duration,
     poll: Duration,
+    // Test seam only: when set, cancellation establishment always fails
+    // so the rejection path runs end to end. Fail-closed (503 stream),
+    // never a weaker production path.
+    force_cancel_missing: bool,
 }
 
 fn stream_config() -> StreamConfig {
@@ -211,6 +215,8 @@ fn stream_config() -> StreamConfig {
             3600000,
         )),
         poll: Duration::from_millis(number("AGENT_RELAY_STREAM_POLL_MS", 100, 10, 1000)),
+        force_cancel_missing: std::env::var("AGENT_RELAY_STREAM_FORCE_CANCEL_MISSING").as_deref()
+            == Ok("1"),
     }
 }
 
@@ -299,8 +305,8 @@ type FrameSender = mpsc::Sender<(Vec<u8>, mpsc::Sender<bool>)>;
 // shares the socket, so setting SO_SNDTIMEO on it bounds every actual
 // write at the I/O boundary, and shutdown() on it wakes a blocked
 // writer immediately. Returns None off Unix or when no fd matches; the
-// caller then still joins the writer, so the stream permit stays held
-// until the writer really exits (bounded structurally by the permit caps).
+// caller must reject the stream in that case (see prepare_stream_cancel)
+// rather than accept a writer that cannot be woken or timed out.
 #[cfg(unix)]
 fn socket_peer_addr(fd: libc::c_int) -> Option<std::net::SocketAddr> {
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
@@ -366,9 +372,34 @@ fn stream_socket_dup(_remote: &std::net::SocketAddr) -> Option<std::net::TcpStre
     None
 }
 
+// Establish the cancellation handle every accepted stream must carry:
+// a dup of the client socket with SO_SNDTIMEO set on the shared socket.
+// Without it a writer blocked on a stalled client can be neither woken
+// (shutdown) nor timed out at the write boundary, so FrameWriter's join
+// would be unbounded and the stream permit held forever. Callers reject
+// the stream on Err before taking a permit or spawning a writer.
+fn prepare_stream_cancel(
+    remote: Option<&std::net::SocketAddr>,
+    force_cancel_missing: bool,
+) -> Result<std::net::TcpStream, String> {
+    if force_cancel_missing {
+        return Err("stream cancellation socket unavailable (forced)".to_owned());
+    }
+    let socket = remote
+        .and_then(stream_socket_dup)
+        .ok_or_else(|| "stream cancellation socket unavailable".to_owned())?;
+    socket
+        .set_write_timeout(Some(SSE_WRITE_TIMEOUT))
+        .map_err(|e| format!("stream write timeout setup failed: {e}"))?;
+    Ok(socket)
+}
+
 struct FrameWriter {
     tx: Option<FrameSender>,
-    cancel: Option<std::net::TcpStream>,
+    // Non-optional by construction (prepare_stream_cancel): every writer
+    // can be shut down and its writes are SO_SNDTIMEO-bounded, so the
+    // join in close() cannot block indefinitely on a stalled client.
+    cancel: std::net::TcpStream,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -395,16 +426,17 @@ impl FrameWriter {
 
     // Close the channel so the writer writes its terminating chunk (only on
     // a graceful end), optionally shut the socket down to wake a writer
-    // blocked on a stalled client, then join it. Nothing that owns the
-    // socket or a thread outlives this call.
+    // blocked on a stalled client, then join it. Bounded: dropping tx ends
+    // the writer's recv, shutdown wakes a blocked write, and SO_SNDTIMEO
+    // (set by prepare_stream_cancel on the shared socket) bounds any
+    // remaining write, including the terminating chunk on a graceful end.
+    // Nothing that owns the socket or a thread outlives this call.
     fn close(&mut self, graceful: bool) {
         if let Some(tx) = self.tx.take() {
             drop(tx);
         }
         if !graceful {
-            if let Some(cancel) = &self.cancel {
-                let _ = cancel.shutdown(std::net::Shutdown::Both);
-            }
+            let _ = self.cancel.shutdown(std::net::Shutdown::Both);
         }
         if let Some(join) = self.join.take() {
             let _ = join.join();
@@ -421,7 +453,7 @@ impl Drop for FrameWriter {
 fn spawn_frame_writer(
     writer: Box<dyn Write + Send>,
     chunked: bool,
-    cancel: Option<std::net::TcpStream>,
+    cancel: std::net::TcpStream,
 ) -> FrameWriter {
     let (frame_tx, frame_rx) = mpsc::channel::<(Vec<u8>, mpsc::Sender<bool>)>();
     let join = std::thread::spawn(move || {
@@ -448,7 +480,7 @@ fn spawn_frame_writer(
 fn run_outcome_stream(
     writer: Box<dyn Write + Send>,
     chunked: bool,
-    cancel: Option<std::net::TcpStream>,
+    cancel: std::net::TcpStream,
     mut stream: OutcomeStream,
 ) {
     let mut frames = spawn_frame_writer(writer, chunked, cancel);
@@ -548,21 +580,37 @@ fn handle_outcome_stream(
             }
         },
     };
+    // Establish cancellation BEFORE taking a stream permit, writing 200
+    // headers, or spawning a writer. A stream whose cleanup cannot be
+    // bounded (no socket dup, e.g. non-Unix, or SO_SNDTIMEO setup failed)
+    // is rejected with 503 and consumes no permit: accepting it would let
+    // a permanently blocked writer hang FrameWriter's join and hold the
+    // permit forever.
+    let remote = req.remote_addr().copied();
+    let cancel = match prepare_stream_cancel(remote.as_ref(), config.force_cancel_missing) {
+        Ok(socket) => socket,
+        Err(e) => {
+            eprintln!("relay: outcome stream rejected: {e}");
+            respond_stream_json(
+                req,
+                503,
+                json!({
+                    "error": "stream_unavailable",
+                    "message": "stream cancellation could not be established"
+                }),
+            );
+            return;
+        }
+    };
     let Some(permit) = acquire_stream(&counts, &delegator, config) else {
         respond_stream_json(req, 429, json!({"error":"stream_limit"}));
         return;
     };
     let chunked = (req.http_version().0, req.http_version().1) >= (1, 1);
     let version = if chunked { "HTTP/1.1" } else { "HTTP/1.0" };
-    let remote = req.remote_addr().copied();
     let mut writer = req.into_writer();
-    // Bound every socket write for this stream at the I/O boundary and
-    // keep a dup of the socket so a blocked writer can be shut down and
-    // joined at the stream deadline instead of outliving its permit.
-    let cancel = remote.and_then(|addr| stream_socket_dup(&addr));
-    if let Some(socket) = &cancel {
-        let _ = socket.set_write_timeout(Some(SSE_WRITE_TIMEOUT));
-    }
+    // SO_SNDTIMEO was set on the shared socket above, so even this header
+    // write is bounded at the I/O boundary.
     let headers = format!(
         "{version} 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n{}\r\n",
         if chunked {
@@ -1496,6 +1544,7 @@ mod tests {
             heartbeat: Duration::from_millis(100),
             max_age: Duration::from_secs(1),
             poll: Duration::from_millis(10),
+            force_cancel_missing: false,
         };
         let counts: StreamCounts = Arc::new(Mutex::new(HashMap::new()));
         let first = acquire_stream(&counts, "owner", config).unwrap();
@@ -1543,6 +1592,37 @@ mod tests {
         assert!(try_acquire_watch(&active).is_some());
     }
 
+    fn loopback_cancel_socket() -> std::net::TcpStream {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _accepted = listener.accept().unwrap();
+        client
+    }
+
+    #[test]
+    fn prepare_stream_cancel_rejects_when_cancellation_cannot_be_established() {
+        // No remote address: nothing to dup, so no bounded cleanup.
+        assert!(prepare_stream_cancel(None, false).is_err());
+        // A peer with no live socket in this process finds no fd.
+        let bogus: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        assert!(prepare_stream_cancel(Some(&bogus), false).is_err());
+        #[cfg(unix)]
+        {
+            // Forced missing (test seam) rejects even a live peer.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let _client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let (accepted, _) = listener.accept().unwrap();
+            let peer = accepted.peer_addr().unwrap();
+            assert!(prepare_stream_cancel(Some(&peer), true).is_err());
+            // A live peer yields a handle with the write timeout set, so
+            // every accepted stream carries bounded cancellation.
+            let socket = prepare_stream_cancel(Some(&peer), false).expect("cancel socket");
+            assert_eq!(socket.write_timeout().ok().flatten(), Some(SSE_WRITE_TIMEOUT));
+        }
+    }
+
     struct GateWriter {
         released: Arc<AtomicBool>,
         seen: Arc<Mutex<Vec<u8>>>,
@@ -1568,7 +1648,7 @@ mod tests {
             released: released.clone(),
             seen: Arc::new(Mutex::new(Vec::new())),
         };
-        let mut frames = spawn_frame_writer(Box::new(writer), true, None);
+        let mut frames = spawn_frame_writer(Box::new(writer), true, loopback_cancel_socket());
         let begin = Instant::now();
         let sent = frames.send(begin, Duration::from_millis(200), b"hello");
         released.store(true, Ordering::SeqCst);
@@ -1587,7 +1667,7 @@ mod tests {
             released: Arc::new(AtomicBool::new(true)),
             seen: seen.clone(),
         };
-        let mut frames = spawn_frame_writer(Box::new(writer), true, None);
+        let mut frames = spawn_frame_writer(Box::new(writer), true, loopback_cancel_socket());
         assert!(frames.send(Instant::now(), Duration::from_secs(5), b"hello"));
         frames.close(true);
         let expected = b"5\r\nhello\r\n0\r\n\r\n".to_vec();
