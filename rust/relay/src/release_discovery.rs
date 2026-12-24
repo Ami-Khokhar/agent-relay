@@ -128,6 +128,17 @@ pub fn validate_installed(installed: &str) -> Result<(), String> {
     Version::parse(installed).map(|_| ())
 }
 
+/// Ordering shared with signed-release verification (A2). Reuses `Version`
+/// so `1.10.0 > 1.9.0` follows the same semver rules as discovery.
+pub(crate) fn compare_versions(a: &str, b: &str) -> Result<Ordering, String> {
+    Ok(Version::parse(a)?.cmp(&Version::parse(b)?))
+}
+
+/// Major component as its normalized decimal string (e.g. `"1"` for `1.3.0`).
+pub(crate) fn major_version(version: &str) -> Result<String, String> {
+    Ok(Version::parse(version)?.core[0].clone())
+}
+
 pub fn fetch_releases() -> Result<Value, String> {
     fetch_from(API_URL)
 }
