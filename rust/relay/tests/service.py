@@ -5,6 +5,7 @@ from recover import Recover
 from update_state import UpdateState
 from revision_build import RevisionBuild
 from native_update import NativeUpdate, NativeUpdateRegressions
+import base64
 import json
 import sqlite3
 import hashlib
@@ -37,6 +38,15 @@ from mcp_skills import PREFIX, VERSION, EXTENSION, URI_ROOT, FILES
 
 BIN = Path(__file__).resolve().parents[1] / 'target/debug/agent-relay'
 TOKEN = 'integration-test-token'
+
+
+def outcome_cursor_payload(cursor):
+    # Cursor format (journal.rs encode_cursor): base64url(JSON).hex_hmac.
+    # The exp is regenerated on every encode, so exact string equality
+    # across calls is time-dependent; compare the payload semantics instead.
+    encoded = cursor.split('.')[0]
+    padded = encoded + '=' * (-len(encoded) % 4)
+    return json.loads(base64.urlsafe_b64decode(padded))
 
 
 class ServiceTest(unittest.TestCase):
@@ -2923,9 +2933,17 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         # Disconnect after reading A without acknowledging: a fresh poll replays A.
         replay = pending_events('?limit=1')
         self.assertEqual(replay['outcomes'], page['outcomes'])
-        self.assertEqual(replay['nextCursor'], cursor)
+        # The replayed cursor is re-encoded with a fresh exp, so its string
+        # may differ across a second boundary; its payload must not.
+        replay_payload = outcome_cursor_payload(replay['nextCursor'])
+        cursor_payload = outcome_cursor_payload(cursor)
+        self.assertEqual(replay_payload['v'], 1)
+        self.assertEqual(replay_payload['d'], cursor_payload['d'])
+        self.assertEqual(replay_payload['s'], cursor_payload['s'])
+        self.assertGreater(replay_payload['exp'], int(time.time()))
         # The cursor pages forward to B; a tampered cursor is rejected with no data.
-        page2 = pending_events('?limit=1&cursor=' + quote(cursor, safe=''))
+        # Use the replayed cursor here to prove the server accepts it.
+        page2 = pending_events('?limit=1&cursor=' + quote(replay['nextCursor'], safe=''))
         self.assertEqual([e['eventId'] for e in page2['outcomes']], [event_b])
         self.assertIsNone(page2['nextCursor'])
         tampered = cursor[:-1] + ('0' if cursor[-1] != '0' else '1')
@@ -3269,9 +3287,24 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         frame_b = self.read_sse_event(response)
         self.assertEqual([replay_a['data']['eventId'], frame_b['data']['eventId']],
                          [event_a, event_b])
-        self.assertEqual(replay_a['id'], cursor_a)
+        # The replayed cursor is re-encoded with a fresh exp, so its string
+        # may differ across a second boundary; its payload must not.
+        replay_payload = outcome_cursor_payload(replay_a['id'])
+        cursor_payload = outcome_cursor_payload(cursor_a)
+        self.assertEqual(replay_payload['v'], 1)
+        self.assertEqual(replay_payload['d'], cursor_payload['d'])
+        self.assertEqual(replay_payload['d'], 'owner')
+        self.assertEqual(replay_payload['s'], cursor_payload['s'])
+        self.assertGreater(replay_payload['exp'], int(time.time()))
         cursor_b = frame_b['id']
         self.assertNotIn('secret', json.dumps(frame_b))
+        self.close_stream(conn, response)
+        # The server accepts the replayed cursor as Last-Event-ID and
+        # replays still-unacknowledged A then B from it.
+        conn, response = self.open_stream(last_event_id=replay_a['id'])
+        self.assertEqual([self.read_sse_event(response)['data']['eventId'],
+                          self.read_sse_event(response)['data']['eventId']],
+                         [event_a, event_b])
         self.close_stream(conn, response)
         for _ in range(2):
             self.assertEqual(self.request('POST', '/v1/outcomes/ack', {'eventId': event_a})[0], 200)
