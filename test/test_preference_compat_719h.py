@@ -5,7 +5,6 @@ never in the shared file prior Python releases read. These tests pin that
 contract against real persisted files, including a legacy shared file that
 already contains ``notificationMode`` (the pre-fix Rust output).
 """
-import copy
 import json
 import os
 import sys
