@@ -17,7 +17,9 @@ const base = {currentVersion:'1.2.0', enabled:true, available:true, lastCheckAt:
 
 test('update discovery reports uncertainty and respects deferred reminders', () => {
   assert.match(consoleFixture({...base, available:false}).html(), /status is unavailable/);
-  assert.match(consoleFixture({...base, lastCheckAt:null}).html(), /No update check has completed/);
+  const unchecked=consoleFixture({...base, lastCheckAt:null, nextCheckAt:null}).html();
+  assert.match(unchecked, /No update check has completed/);
+  assert.match(unchecked, /Last check not recorded, next check not scheduled/);
   assert.match(consoleFixture({...base, failureCount:1}).html(), /last update check failed/);
   const deferred=consoleFixture({...base, pending:[candidate('snoozed',false)]}).html();
   assert.doesNotMatch(deferred, /Update 1\.3\.0|up to date/);
