@@ -12,6 +12,7 @@ before consent (feed access log), no unsolicited JSON/pipe output, TTY
 hint only, and console summary + CSRF/session actions.
 """
 import calendar
+import errno
 import hashlib
 import http.client
 import json
@@ -442,28 +443,49 @@ class ReleaseUpdates(unittest.TestCase):
         self.assertIn('older', outcome.get('error', ''))
         self.assertEqual(self.pending(self.updates(now=T0 + DAY + 10), '1.9.0'), [])
 
-        # TTY hint only: piped stderr stays clean, PTY stderr gets the hint.
+        # Reset notification state through the real snooze/expiry path. Earlier
+        # owner commands can have displayed this notice, so do not depend on
+        # the incidental command ordering above to make the first hint eligible.
+        hint_at = T0 + DAY + 10
+        notice = self.pending(self.updates(now=hint_at), '1.10.0')[0]
+        self.cli('release', 'notice', '--action', 'snooze', '--identity-digest',
+                 notice['identityDigest'], '--installation', str(self.install),
+                 now=hint_at)
+        hint_at += DAY
+
+        # TTY hint only: pipes stay clean, the first eligible PTY claims it,
+        # and a repeated PTY command stays silent.
         piped = subprocess.run([str(BINARY), 'release', 'updates',
                                 '--installation', str(self.install)],
-                               env=self.env(T0 + DAY + 10), capture_output=True,
+                               env=self.env(hint_at), capture_output=True,
                                text=True, timeout=60)
         self.assertNotIn('Update available:', piped.stderr)
-        master, slave = pty.openpty()
-        proc = subprocess.Popen([str(BINARY), 'release', 'updates',
-                                 '--installation', str(self.install)],
-                                env=self.env(T0 + DAY + 10), stdin=slave,
-                                stdout=slave, stderr=slave)
-        os.close(slave)
-        out = b''
-        try:
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline and proc.poll() is None:
-                if select.select([master], [], [], .2)[0]:
-                    out += os.read(master, 4096)
-        finally:
-            proc.wait(timeout=10)
-            os.close(master)
-        self.assertIn(b'Update available:', out)
+
+        def tty_updates():
+            master, slave = pty.openpty()
+            proc = subprocess.Popen([str(BINARY), 'release', 'updates',
+                                     '--installation', str(self.install)],
+                                    env=self.env(hint_at), stdin=slave,
+                                    stdout=slave, stderr=slave)
+            os.close(slave)
+            out = b''
+            try:
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline and proc.poll() is None:
+                    if select.select([master], [], [], .2)[0]:
+                        try:
+                            out += os.read(master, 4096)
+                        except OSError as exc:
+                            if exc.errno != errno.EIO:  # Linux PTY returns EIO at EOF.
+                                raise
+                            break
+            finally:
+                proc.wait(timeout=10)
+                os.close(master)
+            return out
+
+        self.assertIn(b'Update available:', tty_updates())
+        self.assertNotIn(b'Update available:', tty_updates())
 
     def approve_via_pty(self, digest, version, commit, now):
         master, slave = pty.openpty()
