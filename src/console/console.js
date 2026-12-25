@@ -162,7 +162,7 @@ function connect(){
 function releaseSection(){
   const r=snapshot.release;
   if(!r) return '<section aria-label="Relay updates"><h2>Updates</h2>'+line('Update status is not available in this Relay runtime.')+'</section>';
-  const visible=r.pending.filter(p=>p.visible===true);
+  const visible=r.pending.filter(p=>p.visible===true || (p.state==='newer_available' && r.approved));
   const items=visible.map(p=>{
     const attrs='data-digest="'+esc(p.identityDigest)+'" data-version="'+esc(p.version)+'"';
     const eligible=['noticed','snoozed','newer_available'].includes(p.state);
