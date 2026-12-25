@@ -463,9 +463,7 @@ fn maybe_hint() {
         return;
     }
     let notice = first.unwrap();
-    if release_notices::mark_notified(&state, &installation, notice["identityDigest"].as_str().unwrap_or(""), release_now()).is_err() {
-        return;
-    }
+    if !matches!(release_notices::mark_notified(&state, &installation, notice["identityDigest"].as_str().unwrap_or(""), release_now()), Ok(true)) { return; }
     eprintln!(
         "Update available: {} {} - run `agent-relay release updates`.",
         notice["version"], notice["tag"]
