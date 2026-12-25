@@ -995,6 +995,7 @@ pub fn run() -> Result<(), String> {
             std::thread::spawn(move || { drain_engine.drain_intake(); });
         }
     }
+    crate::release_notices::start_scheduled_checks();
     let stream_counts: StreamCounts = Arc::new(Mutex::new(HashMap::new()));
     let stream_cfg = stream_config();
     let mut workers = Vec::new();
