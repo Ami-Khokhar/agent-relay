@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, fs, io::Read, path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, fs, io::Read, path::{Path, PathBuf}, sync::Arc};
 use tiny_http::{Response, Server, StatusCode};
 
 fn env(a: &str, b: &str) -> Option<String> {
@@ -42,6 +42,7 @@ fn validate_registry(config: &Value) -> Result<Vec<Value>, String> {
                 "delegateTo",
                 "inputSeparator",
                 "readOnly",
+                "communication",
             ]
             .contains(&k.as_str())
         }) {
@@ -114,7 +115,18 @@ fn validate_registry(config: &Value) -> Result<Vec<Value>, String> {
                 return Err("invalid readOnly profile".into());
             }
         }
-        obj.insert("type".into(), json!(kind));
+        obj.insert("type".into(), json!(kind.clone()));
+        let communication = match obj.get("communication") {
+            None => if kind == "http" { "none" } else { "poll" }.to_string(),
+            Some(Value::String(value)) if ["push", "poll", "none"].contains(&value.as_str()) => {
+                value.clone()
+            }
+            _ => return Err("invalid communication".into()),
+        };
+        if kind == "http" && communication != "none" {
+            return Err("http agent communication must be none".into());
+        }
+        obj.insert("communication".into(), json!(communication));
         for key in ["args", "inheritEnv", "delegateTo"] {
             if obj
                 .get(key)
@@ -356,8 +368,49 @@ fn route_teams(
         }
         result
     } else {
-        crate::teams::owner_route(method, path, query, body, team_registry, team_state)
+        let result = crate::teams::owner_route(method, path, query, body, team_registry, team_state);
+        if method == "POST" && path.ends_with("/messages") && result.0 == 200 {
+            let run = path
+                .trim_start_matches("/v1/teams/")
+                .split('/')
+                .next()
+                .unwrap_or("");
+            attach_wake(
+                engine,
+                team_state,
+                team_registry,
+                run,
+                body.get("recipientId").and_then(Value::as_str),
+                true,
+                result,
+            )
+        } else {
+            result
+        }
     }
+}
+
+fn attach_wake(
+    engine: &Arc<crate::engine::Engine>,
+    state: &Path,
+    registry: &[Value],
+    run: &str,
+    recipient: Option<&str>,
+    owner: bool,
+    mut result: RouteResult,
+) -> RouteResult {
+    let mut wake = crate::team_wake::wake(engine, state, registry, run, recipient);
+    if !owner {
+        for item in &mut wake {
+            if let Some(map) = item.as_object_mut() {
+                map.remove("attempt");
+            }
+        }
+    }
+    if let Some(map) = result.1.as_object_mut() {
+        map.insert("wake".into(), json!(wake));
+    }
+    result
 }
 
 fn route_team_participant(
@@ -389,7 +442,21 @@ fn route_team_participant(
                     && (path == format!("/v1/teams/{run}/messages")
                         || path == format!("/v1/teams/{run}/ack"))) =>
         {
-            crate::team_messages::route_as(method, path, query, body, team_state, &participant)
+            let result =
+                crate::team_messages::route_as(method, path, query, body, team_state, &participant);
+            if method == "POST" && path.ends_with("/messages") && result.0 == 200 {
+                attach_wake(
+                    engine,
+                    team_state,
+                    context.team_registry,
+                    &run,
+                    body.get("recipientId").and_then(Value::as_str),
+                    false,
+                    result,
+                )
+            } else {
+                result
+            }
         }
         _ => (403, json!({"error":"forbidden"})),
     }
@@ -461,6 +528,7 @@ pub fn run() -> Result<(), String> {
     if let Err(e) = crate::team_recovery::auto_resume(&engine, &team_state, &team_registry) {
         eprintln!("relay: automatic team recovery failed: {e}");
     }
+    crate::team_wake::reconcile(engine.clone(), team_state.clone(), team_registry.clone());
     let mut workers = Vec::new();
     for _ in 0..8 {
         let server = server.clone();
