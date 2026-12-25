@@ -12,6 +12,7 @@ before consent (feed access log), no unsolicited JSON/pipe output, TTY
 hint only, and console summary + CSRF/session actions.
 """
 import calendar
+import errno
 import hashlib
 import http.client
 import json
@@ -466,28 +467,62 @@ class ReleaseUpdates(unittest.TestCase):
         self.assertIn('older', outcome.get('error', ''))
         self.assertEqual(self.pending(self.updates(now=T0 + DAY + 10), '1.9.0'), [])
 
-        # TTY hint only: piped stderr stays clean, PTY stderr gets the hint.
+        # The human hint always reads the binary's default installation. Give
+        # that installation a fresh, single-release fixture so earlier
+        # explicit-installation commands cannot consume or compete for it.
+        hint_at = T0 + DAY + 10
+        self.set_feed(version='1.10.0', sequence=1, severity='routine',
+                      category='feature', affected=[], now=hint_at)
+        checked = self.cli('release', 'updates', '--check', '--json',
+                           '--installed', '1.2.0', now=hint_at)
+        outcome = json.loads(checked.stdout)
+        self.assertEqual(outcome.get('outcome', outcome.get('checkOutcome')),
+                         'success', outcome)
+        default_listing = json.loads(self.cli(
+            'release', 'updates', '--json', '--installed', '1.2.0',
+            now=hint_at).stdout)
+        self.assertEqual([n['version'] for n in default_listing['pending']], ['1.10.0'])
+
+        # TTY hint only: pipes stay clean, the first eligible PTY claims it,
+        # and a repeated PTY command stays silent. Omit --installation so the
+        # command and maybe_hint() address the same default installation.
         piped = subprocess.run([str(BINARY), 'release', 'updates',
-                                '--installation', str(self.install)],
-                               env=self.env(T0 + DAY + 10), capture_output=True,
+                                '--installed', '1.2.0'],
+                               env=self.env(hint_at), capture_output=True,
                                text=True, timeout=60)
+        self.assertEqual(piped.returncode, 0, piped.stderr)
         self.assertNotIn('Update available:', piped.stderr)
-        master, slave = pty.openpty()
-        proc = subprocess.Popen([str(BINARY), 'release', 'updates',
-                                 '--installation', str(self.install)],
-                                env=self.env(T0 + DAY + 10), stdin=slave,
-                                stdout=slave, stderr=slave)
-        os.close(slave)
-        out = b''
-        try:
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline and proc.poll() is None:
-                if select.select([master], [], [], .2)[0]:
-                    out += os.read(master, 4096)
-        finally:
-            proc.wait(timeout=10)
-            os.close(master)
-        self.assertIn(b'Update available:', out)
+
+        def tty_updates():
+            master, slave = pty.openpty()
+            proc = subprocess.Popen([str(BINARY), 'release', 'updates',
+                                     '--installed', '1.2.0'],
+                                    env=self.env(hint_at), stdin=slave,
+                                    stdout=subprocess.DEVNULL, stderr=slave)
+            os.close(slave)
+            out = b''
+            try:
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    if not select.select([master], [], [], .2)[0]:
+                        continue
+                    try:
+                        chunk = os.read(master, 4096)
+                    except OSError as exc:
+                        if exc.errno != errno.EIO:  # Linux PTY returns EIO at EOF.
+                            raise
+                        break
+                    if not chunk:
+                        break
+                    out += chunk
+            finally:
+                proc.wait(timeout=10)
+                os.close(master)
+            self.assertEqual(proc.returncode, 0, out.decode(errors='replace'))
+            return out
+
+        self.assertIn(b'Update available: 1.10.0', tty_updates())
+        self.assertNotIn(b'Update available:', tty_updates())
 
     def approve_via_pty(self, digest, version, commit, now):
         master, slave = pty.openpty()
