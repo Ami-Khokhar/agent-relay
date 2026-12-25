@@ -38,7 +38,7 @@ Restart with only the flags explicitly needed:
   deliberately the separate owner CLI and checks the exact job/digest.
 - `--show-conversation-text`: show bounded plain text on selection for the
   explicitly selected existing team DB. Without it, the UI gets metadata
-  only. The DB is opened read-only; the console does not call Relay HTTP,
+  only. Run Trace shows bounded assignment identifiers, participants, dependency IDs, latest attempt status and assignment update time; assignment text and worker output are not included. The DB is opened read-only; the console does not call Relay HTTP,
   initialize teams, refresh runs, trigger notifications or wake workers.
 
 The browser receives a short-lived HttpOnly session cookie limited to the
