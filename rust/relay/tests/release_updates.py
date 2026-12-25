@@ -268,6 +268,30 @@ class ReleaseUpdates(unittest.TestCase):
         return json.loads(body)['release']
 
     # ---------- the flow ----------
+    def test_owner_service_schedules_signed_feed_check(self):
+        registry = self.root / 'agents.json'
+        registry.write_text(json.dumps({'agents': []}))
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
+        env = self.env(AGENT_RELAY_TOKEN='fixture-owner-token',
+                       AGENT_RELAY_PORT=str(port),
+                       AGENT_RELAY_STATE_DIR=str(self.root / 'service-state'),
+                       AGENT_RELAY_AGENTS_FILE=str(registry))
+        proc = subprocess.Popen([str(BINARY), 'serve'], env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and not self.access_log():
+                if proc.poll() is not None:
+                    self.fail(f'service exited: {proc.stderr.read().decode()}')
+                time.sleep(0.05)
+            self.assertIn('lookup releases.json', self.access_log())
+            self.assertNotIn('artifact ', self.access_log())
+        finally:
+            proc.terminate()
+            proc.communicate(timeout=10)
+
     def test_signed_discovery_notice_consent_lifecycle(self):
         # Concurrent manual checks: exactly one feed lookup, one notice.
         env = self.env(T0, AGENT_RELAY_RELEASE_FEED_DELAY_MS='1500')
