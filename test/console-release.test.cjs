@@ -26,6 +26,11 @@ test('update discovery reports uncertainty and respects deferred reminders', () 
   const approved=consoleFixture({...base, approved:candidate('approved'), pending:[candidate('noticed')]}).html();
   assert.match(approved, /Approved update 1\.3\.0/);
   assert.match(approved, /release-switch/);
+  const newer=consoleFixture({...base, approved:candidate('approved'), pending:[{...candidate('newer_available',false), version:'1.4.0', snoozeUntil:86401, reminderDeferred:true}]}).html();
+  assert.match(newer, /<details class="row"><summary><strong>Update 1\.4\.0/);
+  assert.match(newer, /release-switch/);
+  assert.match(newer, /release-keep/);
+  assert.doesNotMatch(consoleFixture({...base, approved:candidate('approved'), pending:[candidate('snoozed',false)]}).html(), /release-switch/);
   assert.doesNotMatch(approved, /release-approve/);
 });
 
