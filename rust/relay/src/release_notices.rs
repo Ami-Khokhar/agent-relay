@@ -774,20 +774,21 @@ pub(crate) fn list_notice(state: &Path, installation: &str, installed_version: &
     }))
 }
 
-/// Record first human display (sets `last_notified_at` once) and re-show an expired snooze.
-pub(crate) fn mark_notified(state: &Path, installation: &str, identity_digest: &str, now: i64) -> Result<(), String> {
+/// Atomically claim a human display. A snoozed notice becomes eligible again
+/// when its deadline passes; only one concurrent caller can claim each display.
+pub(crate) fn mark_notified(state: &Path, installation: &str, identity_digest: &str, now: i64) -> Result<bool, String> {
     let _lock = lock(state)?;
     let db = open_store(state)?;
-    db.execute("UPDATE notices SET last_notified_at=COALESCE(last_notified_at,?), state=CASE WHEN state='snoozed' AND snooze_until<=? THEN 'noticed' ELSE state END WHERE installation=? AND identity_digest=?",
-        params![now, now, installation, identity_digest]).map_err(|e| e.to_string())?;
-    Ok(())
+    let changed = db.execute("UPDATE notices SET last_notified_at=?, state=CASE WHEN state='snoozed' THEN 'noticed' ELSE state END WHERE installation=? AND identity_digest=? AND state IN ('noticed','held','snoozed') AND (state!='snoozed' OR snooze_until<=?) AND (state='snoozed' OR last_notified_at IS NULL) AND EXISTS (SELECT 1 FROM installations WHERE installation=? AND enabled=1)",
+        params![now, installation, identity_digest, now, installation]).map_err(|e| e.to_string())?;
+    Ok(changed == 1)
 }
 
 pub(crate) fn snooze(state: &Path, installation: &str, identity_digest: &str, now: i64, surface: Surface) -> Result<Value, String> {
     let _lock = lock(state)?;
     let mut db = open_store(state)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
-    let changed = tx.execute("UPDATE notices SET state='snoozed',snooze_until=?,decided_at=? WHERE installation=? AND identity_digest=? AND state IN ('noticed','snoozed','newer_available')",
+    let changed = tx.execute("UPDATE notices SET state='snoozed',snooze_until=?,decided_at=?,last_notified_at=NULL WHERE installation=? AND identity_digest=? AND state IN ('noticed','snoozed','newer_available')",
         params![now + DAY, now, installation, identity_digest]).map_err(|e| e.to_string())?;
     if changed != 1 { return Err("notice_not_snoozable".into()); }
     decision(&tx, installation, Some(identity_digest), "snooze", now, surface, &json!({"snoozeUntil": now + DAY}))?;
@@ -1274,6 +1275,11 @@ mod tests {
         // After expiry it shows again.
         let list = list_notice(&state, "/inst", "1.0.0", now + DAY).unwrap();
         assert_eq!(list["pending"][0]["visible"], true);
+        assert!(mark_notified(&state, "/inst", &c.identity_digest, now + DAY).unwrap());
+        assert!(!mark_notified(&state, "/inst", &c.identity_digest, now + DAY).unwrap());
+        snooze(&state, "/inst", &c.identity_digest, now + DAY, Surface::Cli).unwrap();
+        assert!(!mark_notified(&state, "/inst", &c.identity_digest, now + DAY + 1).unwrap());
+        assert!(mark_notified(&state, "/inst", &c.identity_digest, now + 2 * DAY).unwrap());
         skip_version(&state, "/inst", &c.identity_digest, now, Surface::Console).unwrap();
         // Skipped version never prompts again, even as a new identity.
         let mut c2 = cand("1.2.0", 6, "routine", "bugfix");
