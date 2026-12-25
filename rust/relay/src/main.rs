@@ -11,6 +11,7 @@ mod ledger;
 mod mcp;
 mod preferences;
 mod preferences_cli;
+mod pressure;
 mod release_discovery;
 mod service;
 mod sessions;

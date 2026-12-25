@@ -229,6 +229,38 @@ fn route_api(
         } else {
             crate::sessions::route(method, path, query, &body, &engine.task_snapshot())
         }
+    } else if path == "/v1/pressure" || path == "/v1/pressure/kill" {
+        if !is_owner {
+            (403, json!({"error":"forbidden"}))
+        } else if path == "/v1/pressure" {
+            if method == "GET" {
+                (200, crate::pressure::snapshot())
+            } else {
+                (405, json!({"error":"method_not_allowed"}))
+            }
+        } else if method == "POST" {
+            let reading = crate::pressure::snapshot();
+            let detail = reading["reasons"]
+                .as_array()
+                .map(|reasons| {
+                    reasons
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                })
+                .filter(|text| !text.is_empty())
+                .map(|text| format!(" ({text})"))
+                .unwrap_or_default();
+            let reason = format!(
+                "device_pressure: stopped on request while the verdict was {}{detail}",
+                reading["verdict"].as_str().unwrap_or("ok")
+            );
+            let killed = crate::workflows::kill_all(&reason);
+            (200, json!({"killed": killed, "reason": reason, "pressure": reading}))
+        } else {
+            (405, json!({"error":"method_not_allowed"}))
+        }
     } else if path == "/v1/workflows" || path.starts_with("/v1/workflows/") {
         if !is_owner {
             (403, json!({"error":"forbidden"}))
@@ -387,6 +419,7 @@ pub fn run() -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     let agents = validate_registry(&config)?;
     crate::preferences::resolved(None, None, None)?;
+    crate::pressure::validate_settings()?;
     let owner = Arc::new(crate::client::token()?);
     let state = env("AGENT_RELAY_STATE_DIR", "A2A_RELAY_STATE_DIR")
         .map(PathBuf::from)
