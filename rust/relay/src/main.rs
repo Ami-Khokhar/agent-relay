@@ -398,6 +398,20 @@ fn resolve_installation(p: &Option<std::path::PathBuf>) -> Result<String, String
         None => release_notices::default_installation(),
     }
 }
+fn updates_empty_message(list: &Value) -> &'static str {
+    if list["enabled"].as_bool() == Some(false) {
+        "Update checks are disabled; status is unknown."
+    } else if list["approved"].is_object() {
+        "No pending update notice. An update has already been approved."
+    } else if list["checkOutcome"].as_str() == Some("success") {
+        "No update is pending. This installation is up to date."
+    } else {
+        "No pending update notice. Run `release updates --check` to check for updates."
+    }
+}
+fn hint_notice_eligible(enabled: bool, visible: bool, already_notified: bool) -> bool {
+    enabled && visible && !already_notified
+}
 fn print_updates(list: &Value) {
     let epoch = |v: &Value| v.as_i64().map(|n| n.to_string()).unwrap_or_else(|| "never".into());
     println!("Current version: {}", list["currentVersion"].as_str().unwrap_or("unknown"));
@@ -408,7 +422,7 @@ fn print_updates(list: &Value) {
     );
     let pending = list["pending"].as_array().cloned().unwrap_or_default();
     if pending.is_empty() {
-        println!("No update is pending. This installation is up to date.");
+        println!("{}", updates_empty_message(list));
         return;
     }
     for notice in &pending {
@@ -436,14 +450,22 @@ fn maybe_hint() {
     let (Ok(state), Ok(installation)) = (release_consent::state_dir(), release_notices::default_installation()) else { return };
     let Ok(list) = release_notices::list_notice(&state, &installation, env!("CARGO_PKG_VERSION"), release_now()) else { return };
     let pending = list["pending"].as_array().cloned().unwrap_or_default();
-    let first = pending.iter().find(|n| n["visible"].as_bool().unwrap_or(false));
+    let first = pending.iter().find(|n| {
+        hint_notice_eligible(
+            list["enabled"].as_bool().unwrap_or(true),
+            n["visible"].as_bool().unwrap_or(false),
+            !n["lastNotifiedAt"].is_null(),
+        )
+    });
     let explicit_json = args.iter().any(|a| a == "--json");
     let is_mcp = args.iter().any(|a| a == "mcp");
     if !release_notices::should_hint(true, true, explicit_json, is_mcp, worker, first.is_some()) {
         return;
     }
     let notice = first.unwrap();
-    let _ = release_notices::mark_notified(&state, &installation, notice["identityDigest"].as_str().unwrap_or(""), release_now());
+    if release_notices::mark_notified(&state, &installation, notice["identityDigest"].as_str().unwrap_or(""), release_now()).is_err() {
+        return;
+    }
     eprintln!(
         "Update available: {} {} - run `agent-relay release updates`.",
         notice["version"], notice["tag"]
@@ -1026,5 +1048,22 @@ mod release_command_tests {
             |value, _| assert_eq!(value["version"], "v1.1.0-rc.1"),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn empty_updates_only_claim_up_to_date_after_successful_enabled_check() {
+        let base = json!({"enabled": true, "pending": [], "approved": null});
+        assert!(updates_empty_message(&base).contains("Run `release updates --check`"));
+        assert!(updates_empty_message(&json!({"enabled": false, "pending": []})).contains("disabled"));
+        assert!(updates_empty_message(&json!({"enabled": true, "pending": [], "checkOutcome": "failure"})).contains("Run `release updates --check`"));
+        assert!(updates_empty_message(&json!({"enabled": true, "pending": [], "checkOutcome": "success"})).contains("up to date"));
+        assert!(updates_empty_message(&json!({"enabled": true, "pending": [], "approved": {"version":"1.2.0"}})).contains("approved"));
+    }
+
+    #[test]
+    fn tty_hint_suppresses_disabled_and_previously_notified_notices() {
+        assert!(!hint_notice_eligible(false, true, false));
+        assert!(!hint_notice_eligible(true, true, true));
+        assert!(hint_notice_eligible(true, true, false));
     }
 }
