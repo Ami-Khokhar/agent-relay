@@ -644,6 +644,8 @@ fn host_platform() -> Option<String> {
 pub(crate) fn fetch_signed_candidates(
     state: &Path, installation: &str, installed_version: &str, now: i64,
 ) -> Result<Vec<Candidate>, String> {
+    let trust = crate::release_metadata::TrustStore::from_env()?;
+    if trust.is_empty() { return Err("release trust contains no keys".into()); }
     // Controlled local feed (tests/acceptance only): same signed
     // verification path, private directory instead of GitHub HTTPS.
     // Every lookup/read is appended to `<feed>/access.log` so tests can
@@ -653,7 +655,6 @@ pub(crate) fn fetch_signed_candidates(
         feed_log(&dir, "lookup releases.json");
         let raw_list = feed_read(&dir, "releases.json", 512 * 1024)?;
         let releases = crate::release_discovery::read_releases(std::io::Cursor::new(raw_list))?;
-        let trust = crate::release_metadata::TrustStore::from_env()?;
         let fresh = a_freshness(state, installation)?;
         let now_time = UNIX_EPOCH + std::time::Duration::from_secs(now.max(0) as u64);
         let host = host_platform();
@@ -674,7 +675,6 @@ pub(crate) fn fetch_signed_candidates(
         return Ok(out);
     }
     let releases = crate::release_discovery::fetch_releases()?;
-    let trust = crate::release_metadata::TrustStore::from_env()?;
     let fresh = a_freshness(state, installation)?;
     let now_time = UNIX_EPOCH + std::time::Duration::from_secs(now.max(0) as u64);
     let host = host_platform();
@@ -728,6 +728,20 @@ pub(crate) fn run_signed_check(
         Claim::Disabled => Ok(json!({"outcome":"disabled"})),
         Claim::Backoff => Ok(json!({"outcome":"backoff"})),
     }
+}
+
+/// Start one quiet background checker for the lifetime of the owner service.
+/// Claiming in the persistent store coordinates this worker with manual checks
+/// and with other service processes for the same installation.
+pub(crate) fn start_scheduled_checks() {
+    std::thread::spawn(|| loop {
+        if let (Ok(state), Ok(installation)) = (
+            crate::release_consent::state_dir(), default_installation(),
+        ) {
+            let _ = run_signed_check(&state, &installation, env!("CARGO_PKG_VERSION"), "scheduled", release_now());
+        }
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    });
 }
 
 /// Human-facing summary for CLI/console. Pure read: creates nothing.
@@ -1287,6 +1301,27 @@ mod tests {
         let list = list_notice(&state, "/inst", "1.0.0", now).unwrap();
         assert_eq!(list["enabled"], false);
         assert_eq!(list["skippedVersions"], json!(["1.2.0"]));
+        std::fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn scheduled_checks_respect_due_time_and_disable_without_fetching() {
+        let state = state_dir("scheduled-disabled");
+        let now = 1_700_000_000;
+        let calls = std::cell::Cell::new(0);
+        let check = |at| run_check(&state, "/inst", "1.0.0", "scheduled", at, Some(600), || {
+            calls.set(calls.get() + 1);
+            Ok(vec![])
+        }).unwrap();
+        assert_eq!(check(now)["outcome"], "success");
+        assert_eq!(check(now + DAY + 599)["outcome"], "not_due");
+        assert_eq!(calls.get(), 1);
+        set_enabled(&state, "/inst", false, now + DAY + 600, None).unwrap();
+        assert_eq!(check(now + DAY + 600)["outcome"], "disabled");
+        assert_eq!(calls.get(), 1);
+        set_enabled(&state, "/inst", true, now + DAY + 601, None).unwrap();
+        assert_eq!(check(now + DAY + 601)["outcome"], "success");
+        assert_eq!(calls.get(), 2);
         std::fs::remove_dir_all(&state).ok();
     }
 
