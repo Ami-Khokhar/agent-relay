@@ -39,6 +39,18 @@ T0 = calendar.timegm((2026, 12, 24, 12, 0, 0, 0, 0, 0))
 DAY = 86400
 
 
+def read_pty(master, timeout=0.2):
+    """Read one PTY chunk; return None on timeout and b'' on EOF/EIO."""
+    if not select.select([master], [], [], timeout)[0]:
+        return None
+    try:
+        return os.read(master, 4096)
+    except OSError as exc:
+        if exc.errno == errno.EIO:  # Linux PTY reports EIO after the slave closes.
+            return b''
+        raise
+
+
 def host_platform():
     machine = platform.machine().lower()
     arch = 'x86_64' if machine == 'x86_64' else 'aarch64'
@@ -216,8 +228,13 @@ class ReleaseUpdates(unittest.TestCase):
         output = b''
         deadline = time.monotonic() + 15
         while b'One-time code:' not in output and time.monotonic() < deadline:
-            if select.select([master], [], [], .2)[0]:
-                output += os.read(master, 4096)
+            chunk = read_pty(master)
+            if chunk is None:
+                continue
+            if not chunk:
+                break
+            output += chunk
+        self.assertIn(b'One-time code:', output, output.decode(errors='replace'))
         code = re.search(rb'One-time code: ([A-Za-z0-9_-]+)', output).group(1).decode()
         self.console_origin = f'http://127.0.0.1:{port}'
         status, headers, body = self.console_request(
@@ -504,14 +521,9 @@ class ReleaseUpdates(unittest.TestCase):
             try:
                 deadline = time.monotonic() + 10
                 while time.monotonic() < deadline:
-                    if not select.select([master], [], [], .2)[0]:
+                    chunk = read_pty(master)
+                    if chunk is None:
                         continue
-                    try:
-                        chunk = os.read(master, 4096)
-                    except OSError as exc:
-                        if exc.errno != errno.EIO:  # Linux PTY returns EIO at EOF.
-                            raise
-                        break
                     if not chunk:
                         break
                     out += chunk
@@ -538,21 +550,20 @@ class ReleaseUpdates(unittest.TestCase):
             deadline = time.monotonic() + 30
             answered = 0
             while time.monotonic() < deadline:
-                if select.select([master], [], [], .2)[0]:
-                    chunk = os.read(master, 4096)
-                    if not chunk:
-                        break
-                    out += chunk
-                    while pattern.search(out):
-                        # count prompts seen; answer the next unanswered one
-                        seen = len(pattern.findall(out))
-                        if seen > answered:
-                            os.write(master, (next(answers) + '\n').encode())
-                            answered += 1
-                        else:
-                            break
-                if proc.poll() is not None:
+                chunk = read_pty(master)
+                if chunk is None:
+                    continue
+                if not chunk:
                     break
+                out += chunk
+                while pattern.search(out):
+                    # count prompts seen; answer the next unanswered one
+                    seen = len(pattern.findall(out))
+                    if seen > answered:
+                        os.write(master, (next(answers) + '\n').encode())
+                        answered += 1
+                    else:
+                        break
         finally:
             proc.wait(timeout=10)
             os.close(master)
