@@ -1482,6 +1482,50 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
             time.sleep(.1)
         self.assertEqual(len(store.list_attempts(run_id)), 3)
 
+    def test_pressure_guard_stops_a_running_workflow_after_the_hold(self):
+        stubs = Path(self.tmp.name) / 'pressure'
+        stubs.mkdir()
+        (stubs / 'level').write_text('0')
+        (stubs / 'free').write_text('60')
+        (stubs / 'swap').write_text('total = 2048.00M  used = 100.00M  free = 1948.00M')
+        sysctl = stubs / 'sysctl'
+        sysctl.write_text(
+            '#!/bin/sh\n'
+            'case "$2" in\n'
+            '  vm.memory_pressure) cat "' + str(stubs / 'level') + '" ;;\n'
+            '  kern.memorystatus_level) cat "' + str(stubs / 'free') + '" ;;\n'
+            '  vm.swapusage) cat "' + str(stubs / 'swap') + '" ;;\n'
+            '  *) exit 1 ;;\n'
+            'esac\n')
+        sysctl.chmod(0o755)
+        self.stop()
+        self.env.update({
+            'AGENT_RELAY_SYSCTL': str(sysctl),
+            'AGENT_RELAY_PRESSURE_INTERVAL_MS': '100',
+            'AGENT_RELAY_PRESSURE_HOLD_MS': '400',
+        })
+        self.start()
+        status, submitted = self.request('POST', '/v1/workflows', {
+            'steps': [{'id': 'wait', 'agentId': 'slow', 'input': 'long job'}]})
+        self.assertIn(status, (200, 202), submitted)
+        workflow_id = submitted['id']
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            _, view = self.request('GET', '/v1/workflows/' + workflow_id)
+            if view.get('status') == 'running':
+                break
+            time.sleep(.05)
+        (stubs / 'level').write_text('2')
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            _, stopped = self.request('GET', '/v1/workflows/' + workflow_id)
+            if stopped.get('status') == 'cancelled':
+                break
+            time.sleep(.05)
+        self.assertEqual(stopped['status'], 'cancelled', stopped)
+        self.assertTrue(stopped['error'].startswith('device_pressure: '), stopped)
+        self.assertIn('the kernel reports critical memory pressure', stopped['error'])
+
     def test_mcp_delegate(self):
         request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
                    'params': {'name': 'delegate', 'arguments': {'agentId': 'echo', 'input': 'mcp echo', 'waitMs': 5000}}}

@@ -378,7 +378,7 @@ fn read_all() -> Result<(), String> {
     }
     Ok(())
 }
-fn active_count() -> usize {
+pub fn active_count() -> usize {
     runs()
         .lock()
         .unwrap()
