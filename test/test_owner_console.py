@@ -91,6 +91,18 @@ class ConsoleTests(unittest.TestCase):
         self.assertFalse(console.team_metadata(missing)[0])
         self.assertFalse(missing.exists())
 
+    def test_summary_exposes_read_only_trace_metadata(self):
+        first = self.store.assign(self.team, "lead", "worker", "private assignment")
+        self.sign_in()
+        status, body, _ = self.call("GET", "/summary")
+        self.assertEqual(status, 200)
+        task = body["tasks"][0]
+        self.assertEqual((task["id"], task["teamId"], task["participant"], task["status"]),
+                         (first, self.team, "worker", "not_started"))
+        self.assertEqual(task["dependencies"], [])
+        self.assertIsInstance(task["updatedAt"], (int, float))
+        self.assertNotIn("private assignment", str(body))
+
     def test_permission_expiry_replacement_and_one_time_reveal(self):
         self.sign_in()
         request = {"name": "demo", "profiles": ["toy"], "ttlSeconds": 300}
