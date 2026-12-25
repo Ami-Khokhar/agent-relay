@@ -736,11 +736,11 @@ pub(crate) fn run_signed_check(
 pub(crate) fn start_scheduled_checks() {
     let _ = std::thread::Builder::new().name("release-checks".into()).spawn(|| loop {
         if crate::release_metadata::TrustStore::from_env().is_ok_and(|trust| !trust.is_empty()) {
-        if let (Ok(state), Ok(installation)) = (
-            crate::release_consent::state_dir(), default_installation(),
-        ) {
-            let _ = run_signed_check(&state, &installation, env!("CARGO_PKG_VERSION"), "scheduled", release_now());
-        }
+            if let (Ok(state), Ok(installation)) = (
+                crate::release_consent::state_dir(), default_installation(),
+            ) {
+                let _ = run_signed_check(&state, &installation, env!("CARGO_PKG_VERSION"), "scheduled", release_now());
+            }
         }
         std::thread::sleep(std::time::Duration::from_secs(60));
     });
