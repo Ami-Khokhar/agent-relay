@@ -348,7 +348,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inbox-state", type=Path, required=True)
     parser.add_argument("--local-state", type=Path, required=True)
-    parser.add_argument("--port", type=int, default=43127)
+    parser.add_argument("--port", type=int, default=43130)
     parser.add_argument("--team-db", type=Path)
     parser.add_argument("--show-conversation-text", action="store_true")
     parser.add_argument("--allow-key-management", action="store_true")

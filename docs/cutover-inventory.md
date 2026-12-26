@@ -201,7 +201,7 @@ moves without this document changing with it.
   with `src/doorway_edge.py broker|serve`; the cloud lab
   `python3 -m src.cloud_doorway serve` (43128) with
   `src/doorway_poll.py serve-inbox|sync-once` (43129); and
-  `python3 -m src.owner_console` (43127). `agent-relay doorway-pin` prints the
+  `python3 -m src.owner_console` (43130). `agent-relay doorway-pin` prints the
   pin a Funnel profile needs. `scripts/funnel_mcp_probe.py` is a reachability
   probe.
 - **Rust replacement:** for the cloud lab,
@@ -216,9 +216,8 @@ moves without this document changing with it.
 - **Missing behavior:** the Funnel Doorway has no Rust version: its ingress and
   broker, screening (`route`), `watch`, `archive`, `history`, `key-rotate`,
   `key-list` and the reachability probe are Python. No doorway or console is
-  installed as a service. The console defaults to 43127, which the artifact
-  service uses for content, so one of them needs another port. Conversation
-  text, key management and job denial are off unless their flags are given.
+  installed as a service. Conversation text, key management and job denial are
+  off unless their flags are given.
 - **Smoke command:** in a temporary state directory, follow
   `docs/cloud-doorway.md`: `key-add toy-connector toy-check`, then `pending`,
   with `python3 -m src.cloud_doorway --state <temp>` or
@@ -239,4 +238,3 @@ The list is in the order the work should be done.
 9. `scripts/update.sh` and the update timer: replace pull and restart with the release flow, and remove the old timer during the switch (#698, #751).
 10. `setup.sh`: provide setup without Python, with registrations that start `agent-relay mcp` (#698).
 11. `funnel_doorway` and `doorway_edge`: port them or decide that they stay in Python (#698, #544).
-12. `agent-relay console`: give it a default port that does not clash with the artifact content port (#698).

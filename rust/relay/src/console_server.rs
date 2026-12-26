@@ -15,7 +15,7 @@ pub(crate) struct Console {
     inbox_state: PathBuf,
     #[arg(long)]
     local_state: PathBuf,
-    #[arg(long, default_value_t = 43127)]
+    #[arg(long, default_value_t = 43130)]
     port: u16,
     #[arg(long)]
     team_db: Option<PathBuf>,
