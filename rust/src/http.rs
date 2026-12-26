@@ -459,7 +459,20 @@ fn review_response(artifact: &store::Artifact) -> Response {
     response.headers.push(("x-frame-options", "DENY".into()));
     response
 }
+fn is_loopback(host: &str) -> bool { matches!(host, "127.0.0.1" | "localhost" | "::1") }
+fn allow_remote() -> bool { std::env::var("AGENT_ARTIFACTS_ALLOW_REMOTE").ok().as_deref() == Some("1") }
+/// The Host header's name without its port or IPv6 brackets.
+fn host_name(host: &str) -> &str {
+    match host.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or_default(),
+        None => host.split(':').next().unwrap_or_default(),
+    }
+}
 fn api_route(request: &Request) -> Response {
+    // A DNS-rebinding page resolves its own name to loopback and becomes same-origin
+    // with this service, so only a loopback Host header can be trusted.
+    let host = request.headers.get("host").map(|host| host.to_ascii_lowercase()).unwrap_or_default();
+    if !is_loopback(host_name(&host)) && !allow_remote() { return error(400, "invalid_host", None); }
     // HEAD is answered like GET; the connection layer drops the body.
     let method = if request.method == "HEAD" { "GET" } else { request.method.as_str() };
     if !matches!(method, "GET" | "POST" | "DELETE") { return error(501, "unsupported_method", None); }
@@ -637,9 +650,7 @@ where F: Fn(&Request) -> Response + Send + Sync + Copy + 'static {
 }
 pub fn serve() -> std::io::Result<()> {
     let host = store::host();
-    if !matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1")
-        && std::env::var("AGENT_ARTIFACTS_ALLOW_REMOTE").ok().as_deref() != Some("1")
-    {
+    if !is_loopback(&host) && !allow_remote() {
         eprintln!("agent-artifacts refuses to bind {}: it is a local-only service with no\nauthentication. \
                    Set AGENT_ARTIFACTS_ALLOW_REMOTE=1 only if you have put an\nauthenticated proxy in front of it.", host);
         std::process::exit(2);
@@ -674,8 +685,32 @@ mod tests {
         Request {
             method: method.into(), path: path.into(),
             query: query.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect(),
-            raw_query: String::new(), headers: BTreeMap::new(), body: Vec::new(),
+            raw_query: String::new(), body: Vec::new(),
+            headers: BTreeMap::from([("host".to_string(), "127.0.0.1:4400".to_string())]),
         }
+    }
+
+    #[test]
+    fn the_api_answers_only_loopback_host_names() {
+        let _env = store::ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let answer = |host: Option<&str>| {
+            let mut request = request("GET", "/a/", &[]);
+            request.headers.clear();
+            if let Some(host) = host { request.headers.insert("host".into(), host.into()); }
+            api_route(&request).status
+        };
+        // 404 is the route's own answer: the request got past the host check.
+        for host in ["127.0.0.1:4400", "localhost", "LocalHost:4400", "[::1]:4400"] {
+            assert_eq!(answer(Some(host)), 404, "{host}");
+        }
+        for host in ["evil.example", "evil.example:4400", "127.0.0.1.evil.example", "localhost.evil.example:1", ""] {
+            assert_eq!(answer(Some(host)), 400, "{host}");
+        }
+        assert_eq!(answer(None), 400);
+        std::env::set_var("AGENT_ARTIFACTS_ALLOW_REMOTE", "1");
+        let behind_a_proxy = answer(Some("artifacts.example"));
+        std::env::remove_var("AGENT_ARTIFACTS_ALLOW_REMOTE");
+        assert_eq!(behind_a_proxy, 404);
     }
 
     #[test]
