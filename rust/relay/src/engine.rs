@@ -2233,6 +2233,13 @@ mod tests {
             assert_eq!(status, 200, "{body}");
             id = body["id"].as_str().unwrap().to_owned();
             assert!(matches!(body["status"].as_str(), Some("completed" | "failed")), "{body}");
+            // The reply comes before the launch thread lets go of the engine, and with it the
+            // journal lock the reopen below needs.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::sync::Arc::strong_count(&engine) > 1 {
+                assert!(std::time::Instant::now() < deadline, "the launch thread kept the engine");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
         }
         // The finished task's thread can hold the old engine, and so its journal, a moment longer.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
