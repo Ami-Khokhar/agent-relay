@@ -239,13 +239,15 @@ pub fn prepare_inner(
             )
         })?;
     if let Some(resume) = resume {
-        let point =
-            crate::team_checkpoint::checkpoint(resume.provenance, entry).map_err(|(_, v)| {
-                (
+        let point = crate::team_checkpoint::checkpoint(resume.provenance, entry).map_err(
+            |(status, v)| match status {
+                503 => (503, v),
+                _ => (
                     409,
                     json!({"error":"resume_no_checkpoint","message":v["message"]}),
-                )
-            })?;
+                ),
+            },
+        )?;
         if point["commit"] != resume.checkpoint {
             return Err(err(
                 "resume_stale",
@@ -267,16 +269,26 @@ pub fn prepare_inner(
                 && p.get("sandbox").is_none_or(Value::is_boolean)
                 && p.get("inputSeparator")
                     .is_none_or(|v| kind == "command" && v.as_str().is_some_and(|s| !s.is_empty()))
-                && p.get("args")
+                && (p.get("args")
                     .and_then(Value::as_array)
                     .is_some_and(|a| !a.is_empty())
-                && !p.get("sandbox").and_then(Value::as_bool).unwrap_or(false)
+                    || p.get("sandbox") == Some(&json!(true)))
         });
         if !matches!(kind, "command" | "stdio") || !valid {
             return Err((
                 400,
-                json!({"error":"read_only_unsupported","message":"Research and review require a valid readOnly argument profile; native sandbox execution is unsupported"}),
+                json!({"error":"read_only_unsupported","message":"Research and review require a valid readOnly profile"}),
             ));
+        }
+        let refusal = |status, error: &str, message| Err((status, json!({"error":error,"message":message})));
+        if let Some(message) = crate::engine::read_only_refusal(entry) {
+            return refusal(400, "read_only_unsupported", message);
+        }
+        if let Some(message) = crate::engine::cwd_required(entry, None) {
+            return refusal(400, "cwd_required", message);
+        }
+        if let Some(message) = crate::engine::team_token_refusal(entry) {
+            return refusal(409, "team_owner_token_exposed", message);
         }
     }
     let communication = entry["communication"].as_str().unwrap_or(
@@ -295,6 +307,8 @@ pub fn prepare_inner(
             "Participant cannot take editing work with communication none",
         ));
     }
+    let role = crate::team_create::role_for(entry, p["role"].as_str().unwrap_or(""), true)
+        .map_err(|(code, message)| err(code, &message))?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(internal)?
@@ -356,7 +370,7 @@ pub fn prepare_inner(
             "Team run active attempt limit has been reached",
         ));
     }
-    let prompt = crate::team_prompt::build(&view, a, p, communication).map_err(internal)?;
+    let prompt = crate::team_prompt::build(&view, a, p, communication, role).map_err(internal)?;
     if ["prototype", "implementation"].contains(&purpose) {
         let revision = a["revision"].as_i64().unwrap_or(1);
         let after_seq = view["events"]
@@ -409,7 +423,7 @@ pub fn prepare_inner(
         }
     }
     let id = uuid::Uuid::new_v4().to_string();
-    tx.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,communication,degraded,role_unresolved,created,updated) VALUES(?,?,?,?,?,?,?,'preparing',?,?,0,?,?)", params![id,run,assignment,a["revision"].as_i64().unwrap_or(1),request,prompt,purpose,communication,communication == "none",now,now]).map_err(internal)?;
+    tx.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,communication,degraded,role_unresolved,created,updated) VALUES(?,?,?,?,?,?,?,'preparing',?,?,?,?,?)", params![id,run,assignment,a["revision"].as_i64().unwrap_or(1),request,prompt,purpose,communication,communication == "none",role.is_none(),now,now]).map_err(internal)?;
     tx.execute(
         "CREATE TABLE IF NOT EXISTS native_attempt_owners (attempt_id TEXT PRIMARY KEY)",
         [],

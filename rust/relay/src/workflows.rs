@@ -5,11 +5,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Runs that may be unfinished at once.
+pub(crate) const MAX_ACTIVE: usize = 100;
 type Run = Arc<Mutex<Value>>;
 static ADMISSION: Mutex<()> = Mutex::new(());
 static LIVE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 fn live() -> &'static Mutex<HashSet<String>> {
     LIVE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+pub(crate) fn live_guard() -> std::sync::MutexGuard<'static, HashSet<String>> {
+    live().lock().unwrap_or_else(|e| e.into_inner())
 }
 struct LiveGuard(String);
 impl Drop for LiveGuard {
@@ -43,6 +48,11 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 pub fn persist(run: &Value) -> Result<(), String> {
+    write_snapshot(run)?;
+    crate::workflow_events::record(run);
+    Ok(())
+}
+fn write_snapshot(run: &Value) -> Result<(), String> {
     use std::io::Write;
     let id = run["id"]
         .as_str()
@@ -426,11 +436,14 @@ pub fn route(
             return (400, err("invalid_request", &e));
         }
         let (_, agents) = engine.route("GET", "/v1/agents", &BTreeMap::new(), Value::Null, None);
-        for s in body["steps"].as_array().unwrap() {
-            if !agents["agents"]
+        // As src/workflows.py compares replays: the real directory, no null cwd or options,
+        // and no readOnly when false.
+        let mut body = body.clone();
+        for (position, s) in body["steps"].as_array_mut().unwrap().iter_mut().enumerate() {
+            let Some(agent) = agents["agents"]
                 .as_array()
-                .is_some_and(|a| a.iter().any(|x| x["id"] == s["agentId"]))
-            {
+                .and_then(|a| a.iter().find(|x| x["id"] == s["agentId"]))
+            else {
                 return (
                     400,
                     err(
@@ -442,7 +455,33 @@ pub fn route(
                         ),
                     ),
                 );
+            };
+            if let Err((code, message)) = crate::workflow_spec::step_fields(s, position) {
+                return (400, err(code, &message));
             }
+            if !s["cwd"].is_null() {
+                match crate::engine::resolve_cwd(agent, &s["cwd"]) {
+                    Ok(cwd) => s["cwd"] = json!(cwd),
+                    Err((status, mut refusal)) => {
+                        let id = s["id"].as_str().unwrap_or("");
+                        let message = refusal["message"].as_str().unwrap_or("");
+                        refusal["message"] = json!(match refusal["error"].as_str() {
+                            Some("cwd_not_allowed") => format!(
+                                "Step {id}: cwd is not inside an allowed root for agent {}",
+                                s["agentId"].as_str().unwrap_or("")
+                            ),
+                            _ => format!("Step {id}: {message}"),
+                        });
+                        return (status, refusal);
+                    }
+                }
+            }
+            let fields = s.as_object_mut().unwrap();
+            fields.retain(|key, v| match key.as_str() {
+                "cwd" | "options" => !v.is_null(),
+                "readOnly" => *v != false,
+                _ => true,
+            });
         }
         if let Some(request) = body["requestId"].as_str() {
             if let Ok(entries) = std::fs::read_dir(dir()) {
@@ -454,7 +493,7 @@ pub fn route(
                     if let Ok(bytes) = std::fs::read(path) {
                         if let Ok(saved) = serde_json::from_slice::<Value>(&bytes) {
                             if saved["requestId"].as_str() == Some(request) {
-                                if saved["_requested_spec"] != *body {
+                                if saved["_requested_spec"] != body {
                                     return (409, json!({"error":"idempotency_conflict"}));
                                 }
                                 if let Some(id) = saved["id"].as_str() {
@@ -471,7 +510,7 @@ pub fn route(
         if let Some(refusal) = crate::pressure::should_refuse(&crate::pressure::snapshot()) {
             return (503, refusal);
         }
-        if active_count() >= 100 {
+        if active_count() >= MAX_ACTIVE {
             return (503, json!({"error":"workflow_capacity_reached"}));
         }
         let id = {
@@ -561,6 +600,14 @@ pub fn route(
             json!({"workflows":list.iter().map(|v| public(v,false,false)).collect::<Vec<_>>() }),
         );
     }
+    // Ahead of the id routes, which would read "events" as a run id.
+    if path == "/v1/workflows/events" {
+        return if method == "GET" {
+            crate::workflow_events::route(query)
+        } else {
+            (405, json!({"error":"method_not_allowed"}))
+        };
+    }
     let Some(id) = path.strip_prefix("/v1/workflows/") else {
         return (404, err("not_found", "Workflow not found"));
     };
@@ -619,7 +666,7 @@ pub fn route(
             return (200, public(&v, true, false));
         }
         drop(v);
-        if active_count() >= 100 {
+        if active_count() >= MAX_ACTIVE {
             return (503, json!({"error":"workflow_capacity_reached"}));
         }
         v = run.lock().unwrap();
@@ -642,12 +689,14 @@ pub fn route(
         return (200, public(&v, true, false));
     }
     if method == "GET" {
+        let max_wait = crate::engine::max_wait_ms();
         if let Some(wait) = query.get("waitMs") {
-            if !wait.parse::<u64>().is_ok_and(|n| n > 0) {
-                return (
-                    400,
-                    err("invalid_wait", "waitMs must be a positive integer"),
-                );
+            if !wait
+                .parse::<u64>()
+                .is_ok_and(|n| (1..=max_wait).contains(&n))
+            {
+                let message = format!("waitMs must be an integer from 1 to {max_wait}; GET /v1/tasks/:id?waitMs= waits on an existing task");
+                return (400, err("invalid_wait", &message));
             }
         }
         if path.ends_with("/wait") || query.contains_key("waitMs") {
@@ -658,7 +707,7 @@ pub fn route(
                         .or_else(|| query.get("timeoutMs"))
                         .and_then(|s| s.parse::<u64>().ok())
                         .unwrap_or(30000)
-                        .min(600000),
+                        .min(max_wait),
                 );
             while Instant::now() < deadline {
                 if ["completed", "failed", "cancelled"]

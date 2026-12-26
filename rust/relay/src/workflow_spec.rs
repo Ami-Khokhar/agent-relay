@@ -2,6 +2,9 @@ use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
+pub(crate) const MAX_STEPS: usize = 64;
+pub(crate) const MAX_FOREACH: usize = 32;
+
 fn templates(s: &str) -> Result<Vec<String>, String> {
     let re = Regex::new(r"\{\{\s*([^{}]*?)\s*\}\}").unwrap();
     let rest = re.replace_all(s, "");
@@ -36,8 +39,8 @@ pub fn validate(spec: &Value) -> Result<(), String> {
         .and_then(Value::as_array)
         .filter(|s| !s.is_empty())
         .ok_or("steps must be a non-empty array")?;
-    if steps.len() > 64 {
-        return Err("steps exceeds limit of 64".into());
+    if steps.len() > MAX_STEPS {
+        return Err(format!("steps exceeds limit of {MAX_STEPS}"));
     }
     let id_re = Regex::new(r"^[A-Za-z0-9_.~-]{1,128}$").unwrap();
     let mut deps: HashMap<String, Vec<String>> = HashMap::new();
@@ -103,8 +106,8 @@ pub fn validate(spec: &Value) -> Result<(), String> {
                 .as_array()
                 .filter(|a| !a.is_empty())
                 .ok_or("invalid foreach")?;
-            if a.len() > 32 {
-                return Err("foreach exceeds limit of 32".into());
+            if a.len() > MAX_FOREACH {
+                return Err(format!("foreach exceeds limit of {MAX_FOREACH}"));
             }
             if !a.iter().all(|x| {
                 x.as_str()
@@ -121,11 +124,6 @@ pub fn validate(spec: &Value) -> Result<(), String> {
         if let Some(v) = o.get("timeoutMs").filter(|v| !v.is_null()) {
             if !v.as_u64().is_some_and(|n| n > 0) {
                 return Err("invalid timeoutMs".into());
-            }
-        }
-        for key in ["cwd", "options", "readOnly"] {
-            if o.get(key).is_some_and(|v| !v.is_null()) {
-                return Err(format!("Step {id}: {key} is not supported"));
             }
         }
         if let Some(v) = o.get("failIfOutputMatches").filter(|v| !v.is_null()) {
@@ -190,6 +188,41 @@ pub fn validate(spec: &Value) -> Result<(), String> {
                 return Err(format!("invalid template reference: {r}"));
             }
         }
+    }
+    Ok(())
+}
+/// The shape of the fields a step hands to its task, refused as src/workflows.py refuses them.
+pub fn step_fields(step: &Value, position: usize) -> Result<(), (&'static str, String)> {
+    let id = step["id"].as_str().unwrap_or("");
+    let cwd = &step["cwd"];
+    if !cwd.is_null() {
+        let Some(cwd) = cwd.as_str().filter(|s| !s.is_empty()) else {
+            return Err((
+                "invalid_cwd",
+                format!("Step {id}.cwd must be a non-empty string"),
+            ));
+        };
+        if cwd.contains('\0') {
+            return Err((
+                "invalid_cwd",
+                format!("steps[{position}].cwd must be a path that is UTF-8 text without a NUL"),
+            ));
+        }
+    }
+    let options = &step["options"];
+    if !options.is_null()
+        && !options
+            .as_object()
+            .is_some_and(|o| o.iter().all(|(k, v)| !k.is_empty() && v.is_string()))
+    {
+        return Err(("invalid_options", format!("Step {id}.options must be an object of option names to value strings; list_agents shows what each agent allows")));
+    }
+    // Present but not a boolean (even null) is refused: a safety flag must not fall back to writable.
+    if step.get("readOnly").is_some_and(|v| !v.is_boolean()) {
+        return Err((
+            "invalid_read_only",
+            format!("Step {id}.readOnly must be true or false"),
+        ));
     }
     Ok(())
 }

@@ -11,7 +11,7 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
+VERSION = "2025-06-18"
 MAX_BODY = 4096
 TOOL = {
     "name": "reachability_probe",
@@ -80,7 +80,17 @@ class ProbeHandler(BaseHTTPRequestHandler):
             self.reply(401, headers=(("WWW-Authenticate", "Bearer"),))
         return False
 
-    def do_GET(self):
+    def version_string(self):
+        return "relay-funnel-probe"
+
+    def __getattr__(self, name):
+        # BaseHTTPRequestHandler answers 501 for a verb with no do_ method,
+        # before Host, Origin and key checks run. Gate every verb instead.
+        if name.startswith("do_"):
+            return self._method_not_allowed
+        raise AttributeError(name)
+
+    def _method_not_allowed(self):
         if self.allowed():
             self.reply(405, headers=(("Allow", "POST"),))
 
@@ -102,7 +112,7 @@ class ProbeHandler(BaseHTTPRequestHandler):
             self.reply(415)
             return
         versions = self.headers.get_all("MCP-Protocol-Version", [])
-        if len(versions) > 1 or (versions and versions[0] not in VERSIONS):
+        if len(versions) > 1 or (versions and versions[0] != VERSION):
             self.reply(400)
             return
         try:
@@ -126,9 +136,8 @@ class ProbeHandler(BaseHTTPRequestHandler):
         if not isinstance(params, dict):
             result["error"] = {"code": -32602, "message": "Invalid params"}
         elif method == "initialize" and isinstance(params.get("protocolVersion"), str):
-            requested = params["protocolVersion"]
             result["result"] = {
-                "protocolVersion": requested if requested in VERSIONS else VERSIONS[0],
+                "protocolVersion": VERSION,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "relay-funnel-probe", "version": "1"},
             }

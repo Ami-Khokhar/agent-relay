@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -13,15 +13,12 @@ fn db(write: bool) -> Result<Option<Connection>, String> {
     if !path.exists() {
         return Ok(None);
     }
-    let flags = if write {
-        OpenFlags::SQLITE_OPEN_READ_WRITE
+    let mut c = if write {
+        crate::team_db::open_write(&path)
     } else {
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-    };
-    let mut c = Connection::open_with_flags(&path, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)
-        .map_err(|e| e.to_string())?;
-    c.busy_timeout(std::time::Duration::from_secs(5))
-        .map_err(|e| e.to_string())?;
+        crate::team_db::open_read(&path)
+    }
+    .map_err(|e| e.to_string())?;
     let complete = ["receipt", "lease_until", "ack_receipt"]
         .iter()
         .all(|name| {
@@ -34,13 +31,7 @@ fn db(write: bool) -> Result<Option<Connection>, String> {
     }
     if !write {
         drop(c);
-        c = Connection::open_with_flags(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .map_err(|e| e.to_string())?;
-        c.busy_timeout(std::time::Duration::from_secs(5))
-            .map_err(|e| e.to_string())?;
+        c = crate::team_db::open_write(&path).map_err(|e| e.to_string())?;
     }
     let tx = c
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)

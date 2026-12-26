@@ -39,6 +39,15 @@ class FunnelProbeTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def request_with_headers(self, verb, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=6)
+        try:
+            conn.request(verb, "/mcp", headers=headers or {})
+            response = conn.getresponse()
+            return response.status, response.getheader("Server"), response.getheader("Allow")
+        finally:
+            conn.close()
+
     def rpc(self, method, params=None, **overrides):
         message = {"jsonrpc": "2.0", "method": method, "id": 7}
         if params is not None:
@@ -82,6 +91,28 @@ class FunnelProbeTests(unittest.TestCase):
         self.assertEqual(self.rpc("tools/list", Authorization="Bearer wrong")[0], 401)
         self.assertEqual(self.rpc("tools/list", Origin="https://elsewhere.example")[0], 403)
 
+    def test_other_methods_run_the_gate_and_hide_the_interpreter_version(self):
+        key = {"Authorization": f"Bearer {KEY}"}
+        for verb in ("PUT", "DELETE", "PATCH", "OPTIONS", "HEAD", "TRACE", "PROPFIND"):
+            self.assertEqual(self.request(verb)[0], 401, verb)
+            self.assertEqual(self.request(verb, headers=key)[0], 405, verb)
+            self.assertEqual(self.request(verb, headers={**key, "Origin": "https://elsewhere.example"})[0],
+                             403, verb)
+            self.assertEqual(self.request(verb, headers={**key, "Host": "other.example.ts.net"})[0],
+                             400, verb)
+        for verb in ("GET", "HEAD", "PUT"):
+            self.assertEqual(self.request_with_headers(verb, headers=key),
+                             (405, "relay-funnel-probe", "POST"), verb)
+
+    def test_initialize_answers_the_revision_relay_uses(self):
+        for requested in ("2025-11-25", "2025-03-26"):
+            status, body = self.rpc("initialize", {
+                "protocolVersion": requested, "capabilities": {},
+                "clientInfo": {"name": "probe-test", "version": "1"},
+            })
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["result"]["protocolVersion"], "2025-06-18")
+
     def test_does_not_route_to_owner_or_stream_sse(self):
         headers = {"Authorization": f"Bearer {KEY}"}
         self.assertEqual(self.request("GET", "/board/", headers=headers)[0], 404)
@@ -99,11 +130,17 @@ class FunnelProbeTests(unittest.TestCase):
     def test_slow_drip_cannot_occupy_the_server_for_more_than_exchange_deadline(self):
         with socket.create_connection(("127.0.0.1", self.port), timeout=6) as stalled:
             stalled.sendall(b"POST /mcp HTTP/1.0\r\n")
-            for _ in range(4):
-                time.sleep(0.85)
-                stalled.sendall(b"x")
+            try:
+                for _ in range(4):
+                    time.sleep(0.85)
+                    stalled.sendall(b"x")
+            except OSError:
+                pass
             stalled.settimeout(1.0)
-            self.assertEqual(stalled.recv(1), b"")
+            try:
+                self.assertEqual(stalled.recv(1), b"")
+            except ConnectionResetError:
+                pass
         self.assertEqual(self.rpc("tools/list")[0], 200)
 
     def test_limits_hosts_to_assigned_funnel_and_loopback_names(self):

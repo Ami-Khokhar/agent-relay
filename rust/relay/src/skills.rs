@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 const PREFIX: &str = "io.modelcontextprotocol/";
 const VERSION: &str = "2026-07-28";
 const ROOT: &str = "skill://agent-relay/";
-const FILES: [(&str, &str); 4] = [
+pub(crate) const FILES: [(&str, &str); 4] = [
     (
         "SKILL.md",
         include_str!("../../../skills/agent-relay/SKILL.md"),
@@ -59,6 +59,12 @@ fn catalog() -> Option<(Value, Value)> {
     ))
 }
 
+/// The `serverInfo` of every MCP reply, as `_installed_server_info` in src/mcp_server.py.
+pub(crate) fn server_info() -> Value {
+    let version = crate::owner_tools::installed_version().unwrap_or("unknown");
+    json!({"name":"agent-relay","version":version})
+}
+
 pub fn handle(request: &Value, tools: &[Value]) -> Option<Result<Value, (i32, String)>> {
     let method = request["method"].as_str().unwrap_or("");
     let enabled = std::env::var("AGENT_RELAY_MCP_SKILLS").unwrap_or_else(|_| "1".into()) == "1";
@@ -66,14 +72,7 @@ pub fn handle(request: &Value, tools: &[Value]) -> Option<Result<Value, (i32, St
         return None;
     }
     if !modern(request) {
-        return if matches!(
-            method,
-            "skills/list"
-                | "skills/get"
-                | "resources/list"
-                | "resources/read"
-                | "resources/templates/list"
-        ) {
+        return if matches!(method, "skills/list" | "skills/get") {
             Some(Err((
                 -32601,
                 "Modern discovery is required for skill resources".into(),
@@ -109,7 +108,7 @@ pub fn handle(request: &Value, tools: &[Value]) -> Option<Result<Value, (i32, St
         "server/discover" => {
             let mut capabilities = json!({"tools":{"listChanged":false}});
             if catalog.is_some() {
-                capabilities["resources"] = json!({});
+                capabilities["resources"] = json!({"subscribe": true});
                 capabilities["extensions"] = json!({"io.modelcontextprotocol/skills":{}});
             }
             json!({"supportedVersions":[VERSION],"capabilities":capabilities,"instructions":"Use the available tools to work with Agent Relay."})
@@ -157,7 +156,7 @@ pub fn handle(request: &Value, tools: &[Value]) -> Option<Result<Value, (i32, St
         value["cacheScope"] = json!("private");
     }
     value["resultType"] = json!("complete");
-    value["_meta"] = json!({"io.modelcontextprotocol/serverInfo":{"name":"agent-relay","version":env!("CARGO_PKG_VERSION")}});
+    value["_meta"] = json!({"io.modelcontextprotocol/serverInfo":server_info()});
     Some(Ok(value))
 }
 

@@ -13,6 +13,14 @@ fn err(s: impl ToString) -> (u16, Value) {
         json!({"error":"worktree_error","message":s.to_string()}),
     )
 }
+// For failures that can pass on their own, such as a timeout or an unmounted
+// repository: automatic resume records a permanent block for the 400 above.
+fn unavailable(s: impl ToString) -> (u16, Value) {
+    (
+        503,
+        json!({"error":"checkpoint_unavailable","message":s.to_string()}),
+    )
+}
 fn sha(s: &str) -> bool {
     [40, 64].contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -20,7 +28,7 @@ fn git(cwd: &Path, args: &[&str]) -> Result<(i32, Vec<u8>), (u16, Value)> {
     let exe = ["/usr/bin/git", "/bin/git"]
         .iter()
         .find(|p| Path::new(p).is_file())
-        .ok_or_else(|| err("trusted git unavailable"))?;
+        .ok_or_else(|| unavailable("trusted git unavailable"))?;
     let mut c = Command::new(exe)
         .current_dir(cwd)
         .process_group(0)
@@ -36,8 +44,11 @@ fn git(cwd: &Path, args: &[&str]) -> Result<(i32, Vec<u8>), (u16, Value)> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(err)?;
-    let mut stdout = c.stdout.take().ok_or_else(|| err("missing git output"))?;
+        .map_err(unavailable)?;
+    let mut stdout = c
+        .stdout
+        .take()
+        .ok_or_else(|| unavailable("missing git output"))?;
     let reader = std::thread::spawn(move || {
         let mut out = Vec::new();
         let mut buf = [0; 8192];
@@ -52,18 +63,14 @@ fn git(cwd: &Path, args: &[&str]) -> Result<(i32, Vec<u8>), (u16, Value)> {
                         out.extend_from_slice(&buf[..n]);
                     }
                 }
-                Err(_) => return None,
+                Err(e) => return Err(e),
             }
         }
-        if overflow {
-            None
-        } else {
-            Some(out)
-        }
+        Ok((!overflow).then_some(out))
     });
     let start = Instant::now();
     let status = loop {
-        if let Some(s) = c.try_wait().map_err(err)? {
+        if let Some(s) = c.try_wait().map_err(unavailable)? {
             break s;
         }
         if start.elapsed() > Duration::from_secs(20) {
@@ -71,14 +78,15 @@ fn git(cwd: &Path, args: &[&str]) -> Result<(i32, Vec<u8>), (u16, Value)> {
                 libc::kill(-(c.id() as i32), libc::SIGKILL);
             }
             let _ = c.wait();
-            return Err(err("git operation timed out"));
+            return Err(unavailable("git operation timed out"));
         }
         std::thread::sleep(Duration::from_millis(10));
     };
     let output = reader
         .join()
-        .map_err(|_| err("git output reader failed"))?
-        .ok_or_else(|| err("git output truncated or unreadable"))?;
+        .map_err(|_| unavailable("git output reader failed"))?
+        .map_err(unavailable)?
+        .ok_or_else(|| err("git output truncated"))?;
     Ok((status.code().unwrap_or(-1), output))
 }
 fn checked(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, (u16, Value)> {
@@ -112,7 +120,7 @@ pub fn checkpoint(provenance: &Value, agent: &Value) -> Result<Value, (u16, Valu
     if !path.is_absolute() {
         return Err(err("recorded source repository is missing"));
     }
-    let source = fs::canonicalize(path).map_err(err)?;
+    let source = fs::canonicalize(path).map_err(unavailable)?;
     let mut roots: Vec<&str> = agent
         .get("allowedRoots")
         .and_then(Value::as_array)

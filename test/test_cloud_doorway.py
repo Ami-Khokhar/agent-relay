@@ -218,6 +218,37 @@ class DoorwayTests(unittest.TestCase):
                     finally:
                         thread.join(3)
 
+    def test_refusal_without_a_message_field_settles_the_claim(self):
+        # The relay sends this pair, and two others, with only an error code.
+        body = b'{"error":"unknown_agent"}'
+
+        class Fixture(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                return
+
+        with HTTPServer(("127.0.0.1", 0), Fixture) as local:
+            local.timeout = 2
+            thread = threading.Thread(target=local.handle_request, daemon=True)
+            thread.start()
+            try:
+                with mock.patch.dict(os.environ, {"AGENT_RELAY_TOKEN": "toy-key"}):
+                    submit_to_relay = doorway.local_relay(local.server_port)
+                job = self.submit()["jobId"]
+                _, (_, proof) = doorway.inspect_job(self.db, PROFILES, job, NOW)
+                with self.assertRaises(doorway.RelayAdmissionRefusal) as refusal:
+                    doorway.approve(self.db, PROFILES, job, proof, submit_to_relay, NOW)
+            finally:
+                thread.join(3)
+        self.assertEqual(refusal.exception.code, "unknown_agent")
+        self.assertEqual(self.submit(), {"jobId": job, "status": "refused"})
+
     def _assert_unknown_reply(self, submit_to_relay):
         with doorway.contextlib.closing(doorway.connect(":memory:")) as db:
             key = doorway.issue(db, "fixture", ["toy"], PROFILES)

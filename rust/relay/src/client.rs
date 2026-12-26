@@ -1,39 +1,134 @@
+use base64::Engine as _;
 use std::io::Read;
 use std::time::Duration;
 use url::Url;
 
-fn env_first(names: &[&str]) -> Option<String> {
+pub(crate) fn env_first(names: &[&str]) -> Option<String> {
     names
         .iter()
         .filter_map(|n| std::env::var(n).ok())
         .find(|v| !v.is_empty())
 }
 
-pub(crate) fn token() -> Result<String, String> {
-    if let Some(v) = env_first(&["AGENT_RELAY_TOKEN", "A2A_RELAY_TOKEN"]) {
-        if !v.trim().is_empty() {
-            return Ok(v.trim().to_owned());
-        }
-    }
-    let path = env_first(&["AGENT_RELAY_TOKEN_FILE", "A2A_RELAY_TOKEN_FILE"])
+pub(crate) fn token_path() -> Option<std::path::PathBuf> {
+    env_first(&["AGENT_RELAY_TOKEN_FILE", "A2A_RELAY_TOKEN_FILE"])
         .map(std::path::PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME")
                 .map(|h| std::path::PathBuf::from(h).join(".config/agent-relay/token"))
         })
-        .ok_or("relay token unavailable")?;
+}
+
+/// The source tree this executable was built in, if it is still inside one.
+pub(crate) fn checkout(executable: &std::path::Path) -> Option<std::path::PathBuf> {
+    executable
+        .ancestors()
+        .find(|dir| dir.join("rust/relay/Cargo.toml").is_file())
+        .map(std::path::Path::to_owned)
+}
+
+/// Write a new token file where `token` will read it, as src/server.py does on first run.
+/// An existing file is never touched: `token` decides whether it is safe to use.
+pub(crate) fn create_token_file() -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt;
+    if token_from_environment().is_some() {
+        return Ok(());
+    }
+    let path = token_path().ok_or("relay token unavailable")?;
+    let failed = |e: std::io::Error| format!("cannot create the token file {}: {e}", path.display());
+    let folder = path.parent().ok_or("relay token unavailable")?;
+    // Only the token's own folder is private; folders above it get the usual mode.
+    std::fs::create_dir_all(folder.parent().unwrap_or(folder)).map_err(failed)?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(folder)
+        .map_err(failed)?;
+    let value = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(crate::doorway_lifecycle::random::<32>()?);
+    write_new(&path, &format!("{value}\n")).map_err(failed)
+}
+
+/// Creates a private file with all of its text, or leaves the one that is there. A reader, such as
+/// another MCP call during the first start, never sees it empty.
+fn write_new(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let partial = path.with_file_name(format!(".token-{}", uuid::Uuid::new_v4()));
+    let linked = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&partial)
+        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .and_then(|()| std::fs::hard_link(&partial, path));
+    let _ = std::fs::remove_file(&partial);
+    match linked {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        linked => linked,
+    }
+}
+
+/// The address the environment names, before any check on it.
+fn relay_address() -> String {
+    env_first(&["AGENT_RELAY_URL", "A2A_RELAY_URL"]).unwrap_or_else(local_address)
+}
+
+pub(crate) fn relay_port() -> String {
+    env_first(&["AGENT_RELAY_PORT", "A2A_RELAY_PORT"]).unwrap_or_else(|| "43124".into())
+}
+
+/// How this host reaches a relay that serves with this environment, as `_relay_url` in src/server.py.
+pub(crate) fn local_address() -> String {
+    let host = env_first(&["AGENT_RELAY_HOST", "A2A_RELAY_HOST"]);
+    let host = match host.as_deref() {
+        None | Some("0.0.0.0" | "::") => "127.0.0.1".into(),
+        Some(host) if host.contains(':') && !host.starts_with('[') => format!("[{host}]"),
+        Some(host) => host.to_owned(),
+    };
+    format!("http://{host}:{}", relay_port())
+}
+
+/// What `agent-relay info` prints, as src/cli.py does. It reads no token and no registry.
+pub(crate) fn info(executable: &std::path::Path) -> String {
+    let executable = std::fs::canonicalize(executable).unwrap_or_else(|_| executable.to_owned());
+    // Only a build still inside its source tree has a checkout to name.
+    let checkout = checkout(&executable)
+        .map_or_else(
+            || format!("none (this binary is {})", executable.display()),
+            |dir| dir.display().to_string(),
+        );
+    let token = token_path().map_or_else(|| "unavailable".into(), |p| p.display().to_string());
+    format!(
+        "relay: {}\nartifact: {}\ntoken: {token}\ncheckout: {checkout}\n",
+        relay_address().trim_end_matches('/'),
+        crate::release_discovery::RELEASES_PAGE_URL,
+    )
+}
+
+fn token_from_environment() -> Option<String> {
+    let value = env_first(&["AGENT_RELAY_TOKEN", "A2A_RELAY_TOKEN"])?;
+    Some(value.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
+pub(crate) fn token() -> Result<String, String> {
+    if let Some(value) = token_from_environment() {
+        return Ok(value);
+    }
+    let path = token_path().ok_or("relay token unavailable")?;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let mut f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)
-        .map_err(|_| "relay token unavailable")?;
+        .open(&path)
+        .map_err(|_| {
+            format!(
+                "relay token unavailable: no readable token file at {}",
+                path.display()
+            )
+        })?;
     let m = f.metadata().map_err(|_| "relay token unavailable")?;
-    if !m.is_file()
-        || m.uid() != unsafe { libc::geteuid() }
-        || m.mode() & 0o077 != 0
-        || m.len() > 8192
-    {
+    if !m.is_file() || !private_token(m.uid(), unsafe { libc::geteuid() }, m.mode(), m.len()) {
         return Err("unsafe relay token file".into());
     }
     let mut s = String::new();
@@ -41,29 +136,34 @@ pub(crate) fn token() -> Result<String, String> {
         .map_err(|_| "relay token unavailable")?;
     let s = s.trim();
     if s.is_empty() {
-        return Err("relay token unavailable".into());
+        return Err(format!(
+            "token file {} is empty; delete it to generate a new token, or set AGENT_RELAY_TOKEN",
+            path.display()
+        ));
     }
     Ok(s.to_owned())
 }
 
-fn base_url() -> Result<Url, String> {
-    let raw = env_first(&["AGENT_RELAY_URL", "A2A_RELAY_URL"]).unwrap_or_else(|| {
-        let host = env_first(&["AGENT_RELAY_HOST", "A2A_RELAY_HOST"])
-            .unwrap_or_else(|| "127.0.0.1".into());
-        let host = if host == "0.0.0.0" {
-            "127.0.0.1"
-        } else {
-            &host
-        };
-        let port =
-            env_first(&["AGENT_RELAY_PORT", "A2A_RELAY_PORT"]).unwrap_or_else(|| "43124".into());
-        format!("http://{host}:{port}")
-    });
-    validate_base_url(&raw)
+// Apart from the read so a foreign owner can be tested without root.
+fn private_token(uid: u32, euid: u32, mode: u32, len: u64) -> bool {
+    uid == euid && mode & 0o077 == 0 && len <= 8192
+}
+
+pub(crate) fn base_url() -> Result<Url, String> {
+    validate_base_url(&relay_address())
 }
 
 fn validate_base_url(raw: &str) -> Result<Url, String> {
-    let u = Url::parse(raw).map_err(|_| "invalid relay URL")?;
+    let mut u = Url::parse(raw).map_err(|_| "invalid relay URL")?;
+    // `localhost` is never resolved, so no resolver or hosts file picks where the token goes.
+    let address = match u.host() {
+        Some(url::Host::Domain("localhost")) => Some(std::net::Ipv4Addr::LOCALHOST),
+        Some(url::Host::Ipv6(ip)) => ip.to_ipv4_mapped(),
+        _ => None,
+    };
+    if let Some(ip) = address {
+        u.set_ip_host(ip.into()).map_err(|_| "invalid relay URL")?;
+    }
     let loopback = match u.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
@@ -156,13 +256,18 @@ fn task_path_allowed(method: &str, path: &str) -> bool {
 #[derive(Debug)]
 pub struct RequestError {
     pub code: Option<String>,
+    pub transport: bool,
     pub message: String,
+    /// The relay's refusal in the shape Python's MCP server returns to its caller.
+    pub reply: Option<serde_json::Value>,
 }
 impl From<&str> for RequestError {
     fn from(message: &str) -> Self {
         Self {
             code: None,
+            transport: false,
             message: message.into(),
+            reply: None,
         }
     }
 }
@@ -170,7 +275,9 @@ impl From<String> for RequestError {
     fn from(message: String) -> Self {
         Self {
             code: None,
+            transport: false,
             message,
+            reply: None,
         }
     }
 }
@@ -178,6 +285,19 @@ impl std::fmt::Display for RequestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)
     }
+}
+
+/// What `/healthz` reports. It needs no credential, so none is sent and a worker may read it.
+pub(crate) fn health(base: &Url, timeout: Duration) -> Option<serde_json::Value> {
+    let reply = ureq::AgentBuilder::new()
+        .redirects(0)
+        .try_proxy_from_env(false)
+        .timeout(timeout)
+        .build()
+        .get(base.join("healthz").ok()?.as_str())
+        .call()
+        .ok()?;
+    (reply.status() < 300).then(|| reply.into_json().ok())?
 }
 
 pub fn task_request(
@@ -195,7 +315,7 @@ pub fn task_request(
             .trim()
             .to_owned()
     } else {
-        token()?
+        owner_token()?
     };
     send_request(
         method,
@@ -211,6 +331,15 @@ pub fn request(
     path: &str,
     body: Option<&serde_json::Value>,
 ) -> Result<serde_json::Value, String> {
+    owner_request(method, path, body, Duration::from_secs(10)).map_err(|e| e.message)
+}
+
+pub(crate) fn owner_request(
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+    timeout: Duration,
+) -> Result<serde_json::Value, RequestError> {
     if [
         "AGENT_RELAY_WORKER_TOKEN",
         "AGENT_RELAY_TEAM_TOKEN",
@@ -229,7 +358,32 @@ pub fn request(
     {
         return Err("invalid relay path".into());
     }
-    send_request(method, path, body, token()?, Duration::from_secs(10)).map_err(|e| e.message)
+    send_request(method, path, body, owner_token()?, timeout)
+}
+
+/// The owner's token. A first run has none until the relay it starts on demand creates it.
+fn owner_token() -> Result<String, RequestError> {
+    let missing = |path| std::fs::symlink_metadata(path).is_err();
+    if token_from_environment().is_none() && token_path().is_some_and(missing) {
+        start_relay(&base_url()?)?;
+    }
+    Ok(token()?)
+}
+
+/// `true` once a relay answers. An error names what kept one from being started.
+fn start_relay(base: &Url) -> Result<bool, RequestError> {
+    crate::autostart::maybe_start(base).map_err(|message| RequestError {
+        code: None,
+        transport: true,
+        reply: Some(serde_json::json!({"error": "relay_unreachable", "message": message})),
+        message,
+    })
+}
+
+fn refused(error: &ureq::Error) -> bool {
+    std::iter::successors(Some(error as &dyn std::error::Error), |e| e.source())
+        .filter_map(|e| e.downcast_ref::<std::io::Error>())
+        .any(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
 }
 
 fn send_request(
@@ -252,10 +406,15 @@ fn send_request(
     let req = agent
         .request(method, url.as_str())
         .set("Authorization", &format!("Bearer {credential}"));
-    let response = match body {
-        Some(v) => req.send_json(v),
-        None => req.call(),
+    let send = || match body {
+        Some(v) => req.clone().send_json(v),
+        None => req.clone().call(),
     };
+    let mut response = send();
+    // Only a refused connection is sent again: not a byte of it reached a relay.
+    if matches!(&response, Err(e) if refused(e)) && start_relay(&base)? {
+        response = send();
+    }
     let response = match response {
         Ok(r) => r,
         Err(ureq::Error::Status(code, response)) => {
@@ -284,12 +443,40 @@ fn send_request(
                 Some(c) => format!("relay returned HTTP {code}: {c}"),
                 None => format!("relay returned HTTP {code}"),
             };
+            let text = |key: &str| {
+                payload
+                    .as_ref()
+                    .and_then(|v| v.get(key))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty() && !s.contains(&credential))
+            };
+            let error = text("error").unwrap_or("relay_request_failed");
+            let reply = serde_json::json!({
+                "error": error,
+                "message": text("message").unwrap_or(error),
+                "status": code,
+            });
             return Err(RequestError {
                 code: relay_code,
+                transport: false,
                 message,
+                reply: Some(reply),
             });
         }
-        Err(_) => return Err("relay request failed".into()),
+        Err(e) => {
+            let error = match e.kind() {
+                ureq::ErrorKind::ConnectionFailed => "relay_unreachable",
+                _ => "relay_request_failed",
+            };
+            return Err(RequestError {
+                code: None,
+                transport: true,
+                message: "relay request failed".into(),
+                reply: Some(
+                    serde_json::json!({"error": error, "message": "relay request failed"}),
+                ),
+            });
+        }
     };
     let mut data = Vec::new();
     response
@@ -305,7 +492,34 @@ fn send_request(
 
 #[cfg(test)]
 mod tests {
-    use super::validate_base_url;
+    use super::{private_token, validate_base_url, write_new};
+
+    #[test]
+    fn a_new_token_file_is_never_seen_empty() {
+        let folder = std::env::temp_dir().join(format!("relay-token-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&folder).unwrap();
+        for i in 0..200 {
+            let path = folder.join(i.to_string());
+            let watched = path.clone();
+            let reader = std::thread::spawn(move || loop {
+                if let Ok(text) = std::fs::read_to_string(&watched) {
+                    return text;
+                }
+            });
+            write_new(&path, "first").unwrap();
+            assert_eq!(reader.join().unwrap(), "first");
+            write_new(&path, "second").unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
+        }
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 200);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_token_file_owned_by_another_user_is_refused() {
+        assert!(private_token(501, 501, 0o100600, 32));
+        assert!(!private_token(502, 501, 0o100600, 32));
+    }
 
     #[test]
     fn accepts_only_loopback_http_origins() {
@@ -316,8 +530,15 @@ mod tests {
         ] {
             assert!(validate_base_url(value).is_ok(), "{value}");
         }
+        for value in ["http://localhost:43124", "http://LocalHost:43124/", "http://[::ffff:127.0.0.1]:43124"] {
+            let url = validate_base_url(value).unwrap();
+            assert_eq!(url.as_str(), "http://127.0.0.1:43124/", "{value}");
+        }
         for value in [
-            "http://localhost",
+            "http://localhost.",
+            "http://localhost.example.com",
+            "http://[::ffff:192.0.2.1]",
+            "http://0.0.0.0",
             "http://example.com",
             "https://127.0.0.1",
             "http://127.0.0.1@evil.example",
@@ -391,7 +612,7 @@ fn team_path_allowed(method: &str, path: &str) -> bool {
     };
     let allowed = match parts.as_slice() {
         [id] => method == "GET" && id_ok(id),
-        [id, "inbox"] => method == "GET" && id_ok(id),
+        [id, "inbox" | "requests"] => method == "GET" && id_ok(id),
         [id, "messages" | "ack"] => method == "POST" && id_ok(id),
         _ => false,
     };
@@ -437,6 +658,7 @@ mod team_tests {
         for (m, p) in [
             ("GET", "/v1/teams/abc"),
             ("GET", "/v1/teams/abc/inbox?unreadOnly=true"),
+            ("GET", "/v1/teams/abc/requests"),
             ("POST", "/v1/teams/abc/messages"),
             ("POST", "/v1/teams/abc/ack"),
         ] {

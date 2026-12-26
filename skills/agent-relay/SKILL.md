@@ -213,8 +213,8 @@ it fast-forwards the checkout and restarts the service only when the code change
 first restart is deferred while tasks are in flight (or while the relay cannot report
 counts), and the next run restarts unless tasks are visibly busy. The installer schedules
 a metadata-only release check every 6 hours and when the session loads. It stores a
-bounded offer in the private local cache; an MCP session may show its version and
-canonical release link once, at a convenient checkpoint. `check_updates` fetches bounded
+bounded offer in the private local cache. MCP sessions are never told about it on
+their own; `check_updates` fetches the newest release and bounded
 release notes only when explicitly called. These checks do not install releases or restart
 the service. When the checkout lacks `src/release_discovery.py`, the installer rejects it
 before creating or scheduling anything. If `scripts/update.sh` and a `.git` directory
@@ -234,8 +234,7 @@ replaces just the scheduled job with a metadata check. It does not update the
 checkout or restart either Relay service. If an old job is active, let it finish
 then retry; on Linux the old timer may be left paused. Re-supply a custom
 `AGENT_RELAY_UPDATE_INTERVAL_SECS` if needed. Use the README's read-only manager
-commands to verify the job. An eligible cached offer appears at a subsequent MCP
-initialization as a version-available notice, not an automatic install.
+commands to verify the job.
 `--no-update-timer` still removes the timer during a normal service install
 (`--with-update-timer` remains accepted).
 

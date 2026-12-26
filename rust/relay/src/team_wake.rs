@@ -111,6 +111,10 @@ pub fn wake(
     run_id: &str,
     participant_id: Option<&str>,
 ) -> Vec<Value> {
+    let guard = engine.update_gate.lock();
+    if let Some((_, refusal)) = crate::update_gate::Gate::refusal(&guard) {
+        return vec![skipped(refusal["error"].as_str().unwrap_or("admission_closed"))];
+    }
     let Ok(db) = crate::team_db::open_read(state.join("teams.sqlite3")) else {
         return vec![];
     };
@@ -250,10 +254,10 @@ pub fn wake(
 pub fn reconcile(
     engine: Arc<crate::engine::Engine>,
     state: Arc<std::path::PathBuf>,
-    registry: Arc<Vec<Value>>,
 ) {
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_secs(2));
+        let registry = engine.agents();
         let path = state.join("teams.sqlite3");
         if !path.exists() {
             continue;
@@ -270,8 +274,13 @@ pub fn reconcile(
         let runs: Vec<String> = rows.filter_map(Result::ok).collect();
         drop(stmt);
         drop(db);
+        if !runs.is_empty() {
+            let guard = engine.update_gate.lock();
+            if crate::update_gate::Gate::refusal(&guard).is_none() {
+                let _ = crate::team_recovery::auto_resume(&engine, &state, &registry);
+            }
+        }
         for run in runs {
-            let _ = crate::team_recovery::auto_resume(&engine, &state, &registry);
             wake(&engine, &state, &registry, &run, None);
         }
     });

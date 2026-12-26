@@ -11,6 +11,59 @@ fn error(code: &str, message: &str) -> (u16, Value) {
     (400, json!({"error":code,"message":message}))
 }
 
+/// The registry role a participant works under, as `_team_role_for` in src/server.py resolves it.
+/// `None` means the registry holds no instructions for this role (`roleUnresolved`).
+pub(crate) fn role_for<'a>(
+    agent: &'a Value,
+    role_id: &str,
+    allow_unresolved: bool,
+) -> Result<Option<&'a Value>, (&'static str, String)> {
+    if role_id.trim().is_empty() {
+        return Err(("invalid_role", "Participant role must be a nonempty string".into()));
+    }
+    let agent_id = agent["id"].as_str().unwrap_or("");
+    let declared: Vec<&str> = agent["roles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if !declared.is_empty() && !declared.contains(&role_id) {
+        let declared = declared.join(", ");
+        return Err(("role_not_supported", format!("Participant role {role_id} is not one agent {agent_id} declares ({declared})")));
+    }
+    let Some(role) = agent["_roles"].get(role_id) else {
+        if allow_unresolved {
+            return Ok(None);
+        }
+        // Only an agent that declares no role gets here, and it holds the whole registry map.
+        let defined: Vec<&str> = agent["_roles"].as_object().into_iter().flat_map(|r| r.keys().map(String::as_str)).collect();
+        let defined = if defined.is_empty() { "none".to_owned() } else { defined.join(", ") };
+        return Err(("unknown_role", format!("The registry defines no role {role_id} ({defined})")));
+    };
+    if role["delivery"] == "adapter" && agent["type"] == "command" {
+        return Err(("role_delivery_unsupported", format!("Role {role_id} uses adapter delivery, and command agent {agent_id} receives its input on the command line")));
+    }
+    Ok(Some(role))
+}
+
+/// The fields a team view adds to each worker from the current registry.
+pub(crate) fn describe(team: &mut Value, registry: &[Value]) {
+    let participants = team.get_mut("participants").and_then(Value::as_array_mut);
+    for p in participants.into_iter().flatten() {
+        let Some(agent) = registry.iter().find(|a| a["id"] == p["agentId"]) else {
+            continue;
+        };
+        if p["role"] == "lead" {
+            continue;
+        }
+        let role = role_for(agent, p["role"].as_str().unwrap_or(""), true);
+        p["roleUnresolved"] = json!(matches!(role, Ok(None)));
+        p["roles"] = agent.get("roles").cloned().unwrap_or_else(|| json!([]));
+        p["communication"] = agent["communication"].clone();
+    }
+}
+
 pub fn create(body: &Value, registry: &[Value], state: &Path) -> (u16, Value) {
     let Some(objective) = body
         .get("objective")
@@ -53,23 +106,19 @@ pub fn create(body: &Value, registry: &[Value], state: &Path) -> (u16, Value) {
                 "Participants need unique IDs distinct from the lead",
             );
         }
+        let declared = agent["roles"].as_array();
         let role = match item.get("role") {
-            Some(v) => match v.as_str() {
-                Some(s) if !s.trim().is_empty() && s != "lead" => s,
-                _ => return (400, json!({"error":"invalid_role"})),
-            },
-            None => "worker",
+            Some(v) => v.as_str(),
+            None => declared.map_or(Some("worker"), |r| r.first().and_then(Value::as_str)),
         };
-        if role != "worker"
-            || agent
-                .get("roles")
-                .and_then(Value::as_array)
-                .is_some_and(|v| !v.is_empty())
-        {
-            return error(
-                "unsupported_role",
-                "Registry role resolution is unavailable",
-            );
+        let Some(role) = role.filter(|r| !r.trim().is_empty() && *r != "lead") else {
+            return (400, json!({"error":"invalid_role"}));
+        };
+        // A role nobody asked for and the registry does not define is no error.
+        let allow_unresolved = agent.get("_roles").is_none()
+            || (item.get("role").is_none() && declared.is_none());
+        if let Err((code, message)) = role_for(agent, role, allow_unresolved) {
+            return error(code, &message);
         }
         roster.push(json!({"run_id":"", "id":id,"role":role,"harness":agent.get("type"),"model":agent.get("model"),"agentId":agent_id}));
     }
@@ -179,6 +228,6 @@ fn persist(
     tx.commit()?;
     roster.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     Ok(
-        json!({"id":id,"objective":objective,"lead":"lead","phase":"exploration","spec":null,"approved":false,"closed":false,"limits":limits,"created":now,"updated":now,"window_started":now,"participants":roster,"assignments":[],"events":[{"seq":seq,"id":event_id,"run_id":id,"kind":"created","actor":"lead","recipient":null,"thread_id":null,"assignment_id":null,"body":objective,"created":now}],"artifacts":[],"provenance":[]}),
+        json!({"id":id,"objective":objective,"lead":"lead","phase":"exploration","spec":null,"approved":false,"closed":false,"limits":limits,"created":now,"updated":now,"window_started":now,"participants":roster,"assignments":[],"events":[{"seq":seq,"id":event_id,"run_id":id,"kind":"created","actor":"lead","recipient":null,"thread_id":null,"assignment_id":null,"body":objective,"created":now,"request_kind":null,"reply_to":null}],"artifacts":[],"provenance":[]}),
     )
 }

@@ -1,6 +1,6 @@
 # Native Rust relay client
 
-Opt-in Rust CLI for the local Agent Relay service (issue [#564](https://github.com/Ami-Khokhar/agent-relay/issues/564)). It complements the existing Python client; it does not replace or install it. The executable is named `agent-relay`. Supported platforms are Unix systems; token file ownership checks use Unix facilities.
+Opt-in Rust CLI for the local Agent Relay service (issue [#564](https://github.com/Ami-Khokhar/agent-relay/issues/564)). It complements the existing Python client; it does not replace or install it. The executable is named `agent-relay`. It runs on macOS and Linux; native Windows is not supported.
 
 ## Build and check
 
@@ -14,9 +14,100 @@ python3 tests/parity.py
 
 The parity test expects the relay test helpers in the repository (`test/relay_helpers.py`), Python, and a working Cargo build at `target/debug/agent-relay`. It exercises selected live API calls, offline inspection, worker-context refusal, MCP tool listing, task delegation, and bound-worker MCP.
 
+## Set up from the native package
+
+Run `./agent-relay setup` from the directory where the package will stay. It:
+
+- creates `~/.config/agent-relay/agents.json` (owner-only) from the example registry built into the binary, when there is no registry; an existing one is never touched;
+- links `~/.local/bin/agent-relay` to this binary, so an update that replaces the binary in place is picked up, and warns when that folder is not on `PATH`. An existing file or link there, the Python relay's command included, is left alone: remove it and run `setup` again to switch;
+- prints the MCP registration for Claude Code, Codex, OpenCode, Pi and omp, with this binary's absolute path and `mcp`.
+
+`setup --install-skill` also copies the built-in agent-relay skill into `~/.claude/skills`, `~/.codex/skills` and `~/.agents/skills`, leaving any file that differs. `setup` asks nothing, starts nothing, contacts nothing and prints no token; a second run says `nothing changed`. Like other owner commands it is refused in worker and team contexts.
+
+## Portable native archive
+
+From the repository root, run `scripts/package-native.sh --output-dir DIR` to
+build a host release with the locked Cargo dependencies and write a tarball plus
+its SHA-256 checksum. The archive contains the `agent-relay` and `artifactd`
+(crate in `rust/`) binaries, the service installer, license, usage notes, and
+checksums for its contents. Use `--debug` for a development build.
+The binaries do not require Python at runtime; they require a compatible host OS,
+architecture, and system libraries. Building does not install or start a service.
+
+The archive records its top directory as owner-only (mode 0700). The internal
+executable swap primitive requires that private mode. For older archives or
+extractors that change permissions, inspect the extracted directory and use
+`chmod 700` on it before any future swap. It replaces only `agent-relay`; it does not
+update `SHA256SUMS`, `artifactd`, the installer, license, or other archive files. No CLI
+currently exposes this primitive, and it does not restart a service.
+
+A release check accepts a candidate with or without `artifactd`, so an older
+release stays a valid target; the trusted manifest and the package must agree.
+A relay built before `artifactd` was added refuses a package that has it.
+
+After extracting the archive, a non-root owner can opt in to a separate user
+service with `./install-native-service.sh install --token-file /absolute/token
+--agents-file /absolute/agents.json`. Provide an owner-only token file and a
+native agent registry before running it. The package must remain at the same
+path. The service uses loopback port 43131 by default (`--port` overrides it),
+a separate native state directory, and a separate service identity. `agent-relay
+serve` run by hand is different: it still defaults to 43124, the Python relay's
+port. The installer needs `curl`, refuses a port that already answers, and then
+waits about ten seconds for `GET /healthz`. If a service stays silent it says
+so and exits 3, leaving it installed; check its user service status. An answer
+does not prove that the daemon authenticates requests. Run `./install-native-service.sh uninstall` to remove
+the service definition while retaining credentials and state.
+
+Add `--artifacts` to the install command to also run `artifactd serve` as its
+own user service (`com.agent-relay.native.artifacts` or
+`agent-relay-native-artifacts.service`), on loopback ports 43126 and 43127. It
+uses artifactd's default state folder and lock, which are the Python artifact
+service's, so published artifacts are there without a migration. The installer
+refuses while either port is in use: stop the Python artifact service first
+(`launchctl bootout gui/$(id -u)/com.agent-relay.artifacts`, or `systemctl
+--user disable --now agent-relay-artifacts.service`; on macOS it returns at the
+next login until its plist is removed). `artifactd` does not yet check the
+`Host` header (#776), which the Python server does. The native relay service
+keeps its own `XDG_STATE_HOME`, so it does not read this store. To add the
+service to an existing install, run `uninstall` and install again. `uninstall`
+removes both services.
+
+`./install-native-service.sh switch` moves the `scripts/install-service.sh`
+service to this binary and `switch-back` restores it; after an interrupted run,
+use `switch-back`. Section 2 of `docs/cutover-inventory.md` has the details.
+
+For a manual switch, retain the old extracted package, token file, registry,
+port, and native state; back up the state before changing binaries. Stop and
+uninstall the native service with the old package's installer, then run the new
+package's installer with the same token, registry, and port. Check the user
+service status and authenticate before relying on it. If the new install fails,
+remove its service definition with its installer if it remains, then reinstall
+from the old package and verify the service and retained history. A rollback
+of the executable does not reverse any state changes or guarantee compatibility
+between versions; restore a suitable backup if needed. The included lifecycle
+test defaults to the same binary at both paths. To exercise two specific builds,
+run `RELAY_PREVIOUS_NATIVE_BINARY=/absolute/old/agent-relay
+RELAY_NATIVE_BINARY=/absolute/new/agent-relay python3
+rust/relay/tests/service_switch.py`; the previous binary must be distinct.
+This disposable test checks history across that particular switch and rollback;
+it does not establish general cross-version compatibility.
+
+`agent-relay release inspect-native-service` inspects the current user's native
+package installer service definition against the running CLI executable. It
+accepts only the installer's supported per-user template and validates file
+ownership and permissions without invoking a service manager or revealing token
+or registry paths. It does not restart or update the service.
+
+`agent-relay release check-running` compares this binary's verified build commit
+with the native service's loopback `/healthz` revision. It sends no credential,
+does not follow redirects, and fails if either revision is unavailable or they
+differ. This is an unauthenticated readiness signal: another local process can
+imitate the endpoint, so a match does not prove service identity, owner access,
+or upgrade success. It does not install, activate, or restart anything.
+
 ## Configuration
 
-Set `AGENT_RELAY_URL` to an HTTP origin using a numeric loopback IP address (`127.0.0.1` or an address in `127.0.0.0/8`, or `::1`) and provide `AGENT_RELAY_TOKEN`, or configure `AGENT_RELAY_TOKEN_FILE`. The default URL is `http://127.0.0.1:43124`. The token file defaults to `~/.config/agent-relay/token`; it must be a regular file owned by the current user with no group or world permissions. The legacy `A2A_RELAY_*` names are also accepted. The client rejects hostnames such as `localhost` and non-loopback URLs, and does not follow redirects.
+Set `AGENT_RELAY_URL` to an HTTP origin using a numeric loopback IP address (`127.0.0.1` or an address in `127.0.0.0/8`, or `::1`) and provide `AGENT_RELAY_TOKEN`, or configure `AGENT_RELAY_TOKEN_FILE`. The default URL is `http://127.0.0.1:43124`. The token file defaults to `~/.config/agent-relay/token`; it must be a regular file owned by the current user with no group or world permissions. The legacy `A2A_RELAY_*` names are also accepted. The client accepts `localhost` and connects to 127.0.0.1 for it without resolving the name, rejects every other hostname and non-loopback URL, ignores proxy settings and does not follow redirects. A daemon started with `AGENT_RELAY_HOST=localhost` listens on 127.0.0.1.
 
 Owner API commands are unavailable when `AGENT_RELAY_WORKER_TOKEN`, `AGENT_RELAY_TEAM_TOKEN`, or `AGENT_RELAY_PARENT_TASK_ID` is set.
 
@@ -31,18 +122,22 @@ chmod 700 "$RELAY_DIR"
 RELAY_TOKEN=$(openssl rand -hex 32)
 printf '%s\n' '{"agents":[{"id":"echo","command":"/bin/echo"}]}' > "$RELAY_DIR/agents.json"
 export AGENT_RELAY_HOST=127.0.0.1
-export AGENT_RELAY_PORT=43125
+export AGENT_RELAY_PORT=43199
 export AGENT_RELAY_TOKEN="$RELAY_TOKEN"
 export AGENT_RELAY_AGENTS_FILE="$RELAY_DIR/agents.json"
 export AGENT_RELAY_STATE_DIR="$RELAY_DIR/state"
 target/debug/agent-relay serve
 ```
 
-In a second shell, set `AGENT_RELAY_URL=http://127.0.0.1:43125` and `AGENT_RELAY_TOKEN` to the generated token to use this daemon.
+In a second shell, set `AGENT_RELAY_URL=http://127.0.0.1:43199` and `AGENT_RELAY_TOKEN` to the generated token to use this daemon.
 
-The daemon also accepts `AGENT_RELAY_MAX_BODY_BYTES` (default 1048576). `A2A_RELAY_*` aliases are supported for server settings. `GET /healthz` is unauthenticated; `/v1/` endpoints require the configured token. Keep tasks and lifecycle state separate from the Python relay; inbox stores are shared when the daemon points at the Python relay's state directory: they do not coordinate tasks or share lifecycle. It has no autostart or cutover mechanism.
+The daemon also accepts `AGENT_RELAY_MAX_BODY_BYTES` (default 1048576). `A2A_RELAY_*` aliases are supported for server settings. `GET /healthz` is unauthenticated and reports the `limits` in force, under the names src/server.py uses. The team board page under `/board/` is unauthenticated too: it is built into the binary and asks for the token itself. `AGENT_RELAY_MAX_WAIT_MS` (default 600000) bounds one wait; the daemon refuses to start unless it is a positive integer. Some limits are fixed here and differ from the Python defaults (`maxOutputBytes` 1048576, `maxWorkflows` 100 unfinished runs, `maxSteps` 64, `maxForEach` 32, `taskRetentionMs` null). `/v1/` endpoints require the configured token. Keep tasks and lifecycle state separate from the Python relay; inbox stores are shared when the daemon points at the Python relay's state directory: they do not coordinate tasks or share lifecycle. It has no autostart or cutover mechanism.
 
 The Rust service implements a limited registry schema (`agents` with command/stdio/http targets and the supported fields in its validator). Unknown registry or agent fields are rejected. Delegation preferences are loaded and enforced by the daemon. Set `AGENT_RELAY_PREFERENCES_FILE` to select the preferences file; it defaults to `~/.config/agent-relay/delegation.json`. The native daemon supports team management, participant messaging, assignment dispatch, and team wake. Registry agents accept `communication` of `push`, `poll`, or `none`; HTTP agents default to `none`. A posted team message wakes the recipient when a prior dispatch recorded `after_seq`, and a reconcile loop repeats that wake. `communication: none` records one `wake_blocked` event and does not dispatch. Cloud integrations are unsupported by the native daemon. `GET /v1/pressure` reports the host reading, `POST /v1/workflows` refuses a new run at or above `AGENT_RELAY_ADMIT_BELOW`, and `POST /v1/pressure/kill` cancels active native workflows. When the pressure guard is enabled, the daemon stops active workflows after critical pressure holds for `AGENT_RELAY_PRESSURE_HOLD_MS`. The Python relay remains the full implementation; this daemon is not a drop-in replacement.
+
+On first start `serve` creates the token file (`~/.config/agent-relay/token`, or `AGENT_RELAY_TOKEN_FILE`) as `src/server.py` does, unless `AGENT_RELAY_TOKEN` is set; it never rewrites an existing file and refuses an unsafe one. The registry is `AGENT_RELAY_AGENTS_FILE`, else `~/.config/agent-relay/agents.json`, else `config/agents.json` of the checkout the binary is still inside. An installed binary has no checkout, so it needs one of the first two.
+
+The daemon reads the same registry as `src/server.py`, with these limits. It refuses to start on a field it cannot honor, naming it: `allowInsecureHttp: true` and any field it does not know. A `readOnly` profile with `"sandbox": true` runs under `/usr/bin/sandbox-exec` with the profile Python builds, so it blocks what [What the sandbox blocks](../../README.md#what-the-sandbox-blocks-and-what-it-does-not) lists, `doorwayAuto` and team research and review included; on a host without `sandbox-exec` such an agent refuses read-only tasks (`read_only_unsupported`). The git lookup uses `AGENT_RELAY_GIT`, else `/usr/bin/git` or `/bin/git`; an unusable `AGENT_RELAY_GIT` does not stop the daemon, but fails each read-only task in a repository (`read_only_git_unknown`).
 
 ## Examples
 
@@ -64,15 +159,58 @@ cargo run --locked -- mcp
 
 `inspect tasks` and `inspect usage` query the local execution ledger without contacting the relay. The ledger defaults to `~/.local/state/agent-relay/executions.sqlite3`; set `AGENT_RELAY_STATE_DIR` (or `A2A_RELAY_STATE_DIR`) to select its directory. These queries open SQLite read-only and reject symlinks in the path.
 
-`mcp` runs a line-oriented JSON-RPC stdio server. It exposes 44 tools to the owner: eight relay status/history/inbox tools, two policy proposal/history tools, eight task tools, five workflow tools, and 21 team tools. In worker context, only the eight task tools are exposed; calls use the worker's bound credentials and are scoped by the relay. Workflow tools are owner-only. A nonempty `AGENT_RELAY_TEAM_TOKEN` selects participant context, exposing only `get_team`, `get_team_inbox`, `post_team_message`, and `ack_team_delivery`; requests use that token and are restricted to those team routes. An empty team token fails closed. Owners can dispatch assignments through `POST /v1/teams/{id}/dispatch` or the corresponding MCP tool. A participant without an explicit `agentId` uses its participant ID as the registry agent ID. Dispatch enforces the team phase and approval gates and records attempts and results. Reuse a request ID to replay an attempt without submitting it again. Editing assignments run in an isolated worktree, while workspace delegation preferences are resolved against the canonical source repository.
+When a relay request is refused because nothing listens at the loopback relay URL, `mcp` starts `agent-relay serve` detached from its own executable path, waits up to 8 seconds for `/healthz` and sends the request again. The daemon listens at that URL's address whatever `AGENT_RELAY_HOST` says, and if it does not answer the error names its log. It logs to `~/.local/state/agent-relay-native/relay.log`, and `AGENT_RELAY_AUTOSTART=0` (or `A2A_RELAY_AUTOSTART`) turns it off. It never starts a relay from a worker context, and no other command starts one. On a first run that relay also creates the token. Without a registry nothing starts, and the call says which file to create.
+
+`mcp` answers tool calls in parallel, at most 32 at a time; further calls wait their turn. Every other request is answered before the next line is read. `notifications/cancelled` stops the reply to a modern (`2026-07-28`) call, as in Python: the relay request itself is not stopped, and a call still waiting its turn is not run. A cancelled legacy call is still answered. When stdin ends, `mcp` gives the calls still running or queued 10 seconds to answer and then exits (Python waits for all of them). A line over 1 MiB gets an error reply and the session goes on (Python has no limit).
+
+`mcp` runs a line-oriented JSON-RPC stdio server. It exposes 58 tools to the owner: eight relay status/history/inbox tools, two policy proposal/history tools, eight task tools, six workflow tools, three session tools, `get_pressure`, `check_updates`, `prepare_feedback`, six artifact tools, and 22 team tools. In worker context, only the eight task tools are exposed; calls use the worker's bound credentials and are scoped by the relay. Workflow tools are owner-only. A nonempty `AGENT_RELAY_TEAM_TOKEN` selects participant context, exposing only `get_team`, `get_team_inbox`, `post_team_message`, and `ack_team_delivery`; requests use that token and are restricted to those team routes. An empty team token fails closed. Owners can dispatch assignments through `POST /v1/teams/{id}/dispatch` or the corresponding MCP tool. A participant without an explicit `agentId` uses its participant ID as the registry agent ID. Dispatch enforces the team phase and approval gates and records attempts and results. Reuse a request ID to replay an attempt without submitting it again. Editing assignments run in an isolated worktree, while workspace delegation preferences are resolved against the canonical source repository.
+
+The artifact tools (`publish_artifact`, `list_artifacts`, `get_artifact`, `artifact_inbox`, `reply_to_comment`, `resolve_comment`) are owner-only and answer as Python's do. They call the artifact service at `AGENT_ARTIFACTS_URL` (default `http://127.0.0.1:43126`), which must already be running, and send it no relay token. `publish_artifact` takes inline `html` or a `file` of at most 8 MiB; `~` and `~/` are expanded, `~user` is refused, and an MCP request line is limited to 1 MiB, so publish large pages by `file`. Unlike Python, these calls use a fixed 10-second timeout (90 seconds to publish, longer for an inbox wait), and ignore proxy variables.
 
 The Rust relay also serves `POST /v1/inbox/peek`, `/claim`, `/ack`, and `/release` for owner credentials. Peek combines addressed team messages from `teams.sqlite3` and artifact comments/replies; claim adds a time-limited receipt, and ack/release require that receipt. Leases default to 30 seconds (2–300 allowed); list limits default to 50 (1–1000). `GET /v1/history/conversations` returns paginated conversation messages across those same team and artifact sources. Both routes use the Python relay's state files when `AGENT_RELAY_STATE_DIR` points at the shared state directory; delivery columns are added to the team database as needed. Artifacts are read from the shared artifact store. These routes do not synchronize separate state directories.
 
 MCP skill discovery is enabled by default and can be disabled with `AGENT_RELAY_MCP_SKILLS=0`. Modern discovery advertises the `agent-relay` skill and serves its embedded `SKILL.md` and three reference files through skill/resource methods. The embedded copies are compiled into the binary, so rebuild after changing the source skill files. The implementation supports protocol version `2026-07-28` only, has no pagination beyond its single resource catalog, and does not offer skill resources to legacy requests.
 
-Task MCP tools include `list_agents`, `delegate`, `get_task`, `list_tasks`, `wait_task`, `cancel_task`, `get_usage`, and `get_delegation_policy`. For example, call `delegate` with `agentId` and `input` (optionally `waitMs`) to submit work, then call `wait_task` with the returned `taskId` and optional `maxWaitMs` to check for completion. Wait requests above the daemon's supported limit are rejected; the Rust client does not automatically clamp or retry them. A timeout or failed wait does not retry task submission, so use `get_task` or `wait_task` to check an already-created task.
+`POST /v1/admin/reload` (owner only) re-reads the registry file. An invalid file answers `400 configuration_error` and the registry in use keeps serving. Running tasks are unaffected. A queued task runs as the new entry says. It fails with the reason if its agent or role is gone, or if its options, folder, input or read-only request no longer fit. A queued team task keeps the role it was admitted with, and fails with `team_communication_changed` if its agent's team channel was turned on or off. `SIGHUP` reloads the same way and logs the outcome to stderr.
 
-Workflow MCP tools are `run_workflow`, `get_workflow`, `list_workflows`, `cancel_workflow`, and `resume_workflow`. A workflow spec contains a list of steps with `id`, `agentId`, and `input`, with optional dependencies (`needs`), fan-out (`foreach`), retries, repeat rules, and output matching. Inputs can reference outputs of ancestor steps with `{{stepId}}` or `{{stepId.output}}`; foreach steps also accept `{{item}}` and `{{index}}`. For example, submit a two-step pipeline where the second step consumes the first step's output:
+Task MCP tools include `list_agents`, `delegate`, `get_task`, `list_tasks`, `wait_task`, `cancel_task`, `get_usage`, and `get_delegation_policy`. For example, call `delegate` with `agentId` and `input` (optionally `waitMs`) to submit work, then call `wait_task` with the returned `taskId` and optional `maxWaitMs` to check for completion. When the relay refuses a `waitMs` or `maxWaitMs` as above its limit, the MCP tools send it again at `limits.maxWaitMs` from `/healthz` and answer with `waitMs` and `waitClamped: true`; the refused submission created no task. A timeout or failed wait does not retry task submission, so use `get_task` or `wait_task` to check an already-created task.
+
+`GET /v1/workspace` reports connected devices, pending outbound counts, and stale remote projections. `GET /v1/events/inbox?subscriptionId=` groups missed updates by task or stream while keeping each `eventId` addressable. `notify=silent` hides grouped alerts. Clients without push read the durable inbox; the harness decides whether to resume.
+
+`POST /v1/remote/tasks` delegates to a paired peer with a stable `requestId`. The accepting Relay owns execution status and records the submission when it accepts the task. Submissions are keyed by the submitting peer and `requestId`, and the engine receives a peer-scoped request ID so two peers can reuse the same caller ID. Cancel is a request to that owner: the caller needs `tasks.cancel`, and only the peer that submitted the task may cancel it. Retrying a still-pending `requestId` resends to the owner; retrying an accepted id does not start a second task. A timeout leaves a pending stale projection and does not transfer ownership. A received task event updates the projection only when its origin is the owning peer. The event holds no output, so the first read of a finished remote task asks the owner for the task itself and stores the answer. A late cancel cannot overwrite an accepted completion.
+
+After pairing, local events enqueue durable outbound rows for authorized peers. An event without a `projectId`, which includes every task event, reaches a peer limited to projects only when that peer submitted the task. Delivery retries with the original origin and event ID. The receiver stores the event before recording a receipt, refuses an `origin` that is not the authenticated peer, and a dropped receipt is replayed without a second inbox event. Revocation is rechecked before replay. Direct peers must be online together.
+
+Device pairing is owner-only and off until used. `POST /v1/peers/offers` returns a single-use nonce, the other owner joins with `POST /v1/peers/join`, and both owners `POST /v1/peers/{deviceId}/confirm`. A peer is usable only after both sides have confirmed. Peer calls use `Authorization: Peer {deviceId}:{unixTime}:{hmac}` over method, path, body and timestamp, and do not treat the source address as identity. A confirmed device ID cannot be replaced until it is revoked. `POST /v1/peers/{deviceId}/revoke` rejects later peer calls. Permissions and project scopes are stored per device. Public hosts are refused; Tailscale or other private addresses are the intended transport, because the pairing nonce travels on that path. A single machine needs no pairing.
+
+The native daemon also records local runtime events in `events.sqlite3`. Journal transitions emit reserved `task.*` events with status references only. The submitting conversation is auto-subscribed for the task lifetime through final delivery (`auto:<taskId>`). Owners can add observers with `POST /v1/subscriptions` scoped by `task`, `workflow`, `team`, `project` or `session`, using `lifetime` `session` (lease), `task`, or opt-in `persistent`. `GET /v1/events?subscriptionId=` returns unacknowledged authorized events; `POST /v1/events/ack` records receipt. Callers may publish only `custom.*` kinds with object payloads of at most 4096 bytes; Relay never executes those payloads and never calls a model. Runtime kinds and `task.*` event IDs are reserved. A reused custom event ID is accepted only from the same publisher stream. Project subscriptions receive events that carry that `projectId`; runtime task events currently have no project field. A worker may publish only for its own running task; Relay fills that task's scope and refuses a foreign `taskId` or any workflow, team, project, or mismatched session. Restart records `task.interrupted` for tasks the journal marks interrupted. A `lifetime=task` subscription ends only after its own task's terminal event is acknowledged and no earlier inbox rows remain unread. Session leases expire and then return `410 subscription_expired`. A single machine needs no extra setup.
+
+The native daemon records a durable outcome row for every terminal task transition in `executions.sqlite3` (`task_outcomes`), keyed by the stable event ID `task-outcome:<taskId>`. The delegator is the authenticated principal that submitted the task: `owner` for owner requests, or the parent task ID for a worker token. Completed, failed, timed-out, cancelled and interrupted outcomes are stored once with references and state only (`eventId`, `taskId`, `delegator`, `status`, `finishedAt`); prompts, output, errors and credentials are excluded, repeated writes are ignored, and rows without a recorded delegator from older/Python-created journals are not emitted. `GET /v1/outcomes` returns the caller's own rows in insertion order, scoped to that authenticated delegator; a worker token reads only outcomes for child tasks it delegated, and an owner reads only `owner` outcomes. It takes no query parameters, and acknowledged rows remain in this legacy read. Stale rows (a completed child whose ancestor was later cancelled) also remain here with `stale: true`, and are the only replay surface that still returns them: pending and SSE replay below omit them. After a daemon restart, persisted outcomes remain readable with their original IDs; interrupted tasks produce an `interrupted` outcome once.
+
+Delivery replay is native-only. `GET /v1/outcomes/pending?limit=N&cursor=C` returns only the caller's unacknowledged, non-stale rows selected by the effective `notify` mode (as in `GET /v1/outcomes`), oldest first, with the same minimal fields as above. Stale rows are omitted here even while unacknowledged; they remain only in the legacy read above, with `stale: true`. `limit` is optional, defaults to 50, and must be 1–100; unknown parameters are rejected with `400`. The response is `{"outcomes":[...],"nextCursor":<string|null>}`. `nextCursor` is an opaque signed cursor bound to the authenticated recipient and to the position after the last returned row; it stays valid across a daemon restart while that recipient's access holds and expires 7 days after it is issued (poll without a cursor to restart the scan and replay anything still unacknowledged). Polling without a cursor restarts the scan, so a client that disconnects after reading a row but before acknowledging it receives the same row again, with its original `eventId`, on reconnect. A malformed, tampered, or other recipient's cursor returns `400 {"error":"invalid_cursor"}` and no outcomes. `POST /v1/outcomes/ack` with body `{"eventId":"task-outcome:<taskId>"}` (exactly that one field) acknowledges one of the caller's outcomes and returns `200 {"ok":true,"eventId":...,"acknowledged":true}`; acknowledging the same event again returns the same `200`, an unknown or other recipient's event returns `404 {"error":"not_found"}`, and a malformed body returns `400`. Recipient access is rechecked on every pending read and every acknowledgement: only the owner token or a still-running worker token for the delegating task is accepted, and a revoked, finished, team, or unknown token gets `401`. Acknowledged rows leave the pending read durably, including across restarts, and unacknowledged rows remain available there. The Python relay has no equivalent routes, so clients on the Python relay keep reading tasks directly and fall back to `get_task`/`wait_task` or MCP resource subscriptions.
+
+`GET /v1/outcomes/stream` is the optional native SSE form of the same replay, using the same `Authorization: Bearer` header (never a query token) and no query parameters. It sends `Content-Type: text/event-stream`, one frame per unacknowledged, non-stale outcome selected by the effective `notify` mode, oldest first (stale rows stay only in the legacy `GET /v1/outcomes` read): an `event: outcome` line, an `id:` line carrying that row's recipient-bound opaque cursor, and a `data:` line with the same minimal outcome object as above — never prompts, output, errors or credentials. `: heartbeat` comment frames carry no `id:` and never advance the resume position. Streaming never acknowledges; acknowledge with `POST /v1/outcomes/ack` as above, from the same or another connection. Resume is inclusive: send the last frame's `id:` as `Last-Event-ID` and that row is replayed first if it is still unacknowledged (deduplicate retries by the original `eventId`), then later rows follow with no gap; an acknowledged row named by `Last-Event-ID` is skipped, and omitting the header replays every unacknowledged row from the oldest. A pending `nextCursor` is also a valid `Last-Event-ID` and resumes at the row it points to. A malformed, tampered, expired or other recipient's `Last-Event-ID` returns `400 {"error":"invalid_cursor"}` before any frame. Recipient access is rechecked before every frame: a finished or revoked worker token ends the stream cleanly (reconnecting then returns `401`), and no later outcome is emitted after revocation. Streams are bounded: at most 16 concurrent streams globally and 4 per recipient (extra opens return `429 {"error":"stream_limit"}` before streaming), each stream ends cleanly after 5 minutes, heartbeats every 5 seconds, polling every 100 ms, and each frame is at most 8 KiB. `AGENT_RELAY_STREAM_MAX_GLOBAL`, `AGENT_RELAY_STREAM_MAX_PER_RECIPIENT`, `AGENT_RELAY_STREAM_HEARTBEAT_MS`, `AGENT_RELAY_STREAM_MAX_AGE_MS` and `AGENT_RELAY_STREAM_POLL_MS` override those bounds (clamped to 1–256, 1–64, 100–60000 ms, 100–3600000 ms and 10–1000 ms respectively). A slow or unread stream occupies only its own slot and thread; other requests keep working, and disconnecting frees the slot once the next write notices. Writes are also bounded by the stream max age and a 2-second per-write deadline (capped by the remaining max age): a client that stops reading blocks only the detached writer thread, and its permit is released at the deadline so a replacement stream is accepted within the configured bounds. Reconnect with `Last-Event-ID` after a clean end (max age or revocation is not a failure to retry blindly — recheck the token first). The Python relay has no equivalent route: there, and whenever streaming is unavailable, fall back to `GET /v1/outcomes/pending` plus ack polling above, or to the existing `get_task`/`wait_task` reads. Existing wait APIs are unchanged.
+
+A delegator can choose when a submission alerts by passing `notify` to `POST /v1/tasks` or the MCP `delegate` tool: `automatic`, `silent`, `completion`, `failure`, `attention`, or `all`. The owner can cap every delegation with the `notificationMode` delegation preference (the same values; set it with `agent-relay preferences set notificationMode failure`). The effective mode stored on the task as `notify` is the intersection of the requested mode and the owner's resolved policy, so a wider agent choice never widens the owner's setting:
+
+| Mode | Completed | Failed, timed out or interrupted | Cancelled |
+| --- | --- | --- | --- |
+| `automatic` | alert unless policy says otherwise | alert unless policy says otherwise | alert unless policy says otherwise |
+| `silent` | — | — | — |
+| `completion` | alert | — | — |
+| `failure` | — | alert | — |
+| `attention` | — | alert | alert |
+| `all` | alert | alert | alert |
+
+With no requested mode and no owner policy, `automatic` resolves to `all`, the alert behavior `GET /v1/outcomes` and task subscriptions had before modes existed. An invalid `notify` value returns `400 invalid_notify` and creates no task; an invalid stored `notificationMode` rejects submissions with `400 invalid_policy`. `GET /v1/outcomes` returns only alerts for the effective mode, and each returned row carries its stored `notify` value; every outcome row is still persisted, and suppressed tasks stay readable through `get_task`, `list_tasks` and task history. Rows and tasks recorded before modes existed have no stored mode and alert as `all`. The Python relay accepts no `notify` field and has no `/v1/outcomes` route: omit `notify` there and keep using `get_task`/`wait_task`. A notification is only a hint to read the task; it never starts or steers a model turn.
+
+A delegator can also mark a submission `urgency` as `"urgent"` (the default is `"routine"`) on `POST /v1/tasks` or the MCP `delegate` tool. Urgency changes only when an alert is ready, never whether it alerts: an urgent outcome appears in `GET /v1/alerts` at once only when the effective `notify` mode selects its terminal status, so a `silent` effective mode (including a silent or disjoint owner policy) still suppresses it and a `failure`-mode completion still does not alert. An invalid value returns `400 invalid_urgency` and creates no task. `GET /v1/alerts` is the batched alert surface for the authenticated delegator (`owner` or a live worker token, like `/v1/outcomes`; other methods return `405`, query parameters `400`, and missing or revoked credentials `401`): it returns `urgent` outcomes to deliver now, `batches` of ready routine summaries, `pendingRoutine` (routine alerts still inside their window), and `windowSeconds` (60). Routine outcomes for one recipient are grouped greedily: a batch window starts at the earliest pending routine outcome's `finishedAt`, collects every routine outcome that finished by `windowStartedAt + 60s`, and becomes ready at that deadline as one `{"kind":"summary","count":N,"windowStartedAt":...,"readyAt":...,"items":[...]}` object; later outcomes start the next batch. Urgent outcomes are never inside a batch, recipients are never mixed, and access is rechecked on every read, so a revoked worker credential loses its batches and urgent alerts at once. Each item is the same reference-only row as `/v1/outcomes` with its stored `notify` and `urgency`; reading alerts consumes nothing and changes no task, outcome or inbox state. It is a hint only: it never starts or steers a model turn, and steering and wake calls are not batched. `GET /v1/outcomes` and MCP task subscriptions keep their immediate per-task rows and updates for clients that do not poll `/v1/alerts`. The Python relay accepts no `urgency` field and has no `/v1/alerts` route: omit `urgency` there.
+
+Cancelling a task (`DELETE /v1/tasks/{id}`, `POST /v1/tasks/{id}/cancel`, or MCP `cancel_task`) cancels the target and every in-memory descendant found through `parentTaskId` lineage, revokes each newly cancelled task's worker/team credential, and removes queued descendants without starting them. The target response and later reads carry `cancelledBy` (the cancelled target's id), `cancellationConfirmed`, and, for a task that was running, `cancellation`: `process_signal` for command/stdio adapters or `request_only` for HTTP adapters, mirroring the Python relay's field names. A queued task reports `cancellationConfirmed: true` because it never started. A local running task reports `false` in the cancel response and `true` once its adapter thread has reaped the process group. An HTTP task reports `request_only` and `cancellationConfirmed: false` permanently: this protocol has no remote cancellation endpoint, the in-flight request is not aborted, and the relay does not claim the remote work stopped. Late adapter results for an already-cancelled task are discarded (`lateResultSuppressed: true` when a differing result arrives locally), the task stays `cancelled`, and no `completed` outcome replaces the cancelled one. Already-terminal non-cancelled descendants keep their status, output and `finishedAt` for audit, but gain `stale: true` and `supersededBy: <cancelled target id>`; their durable outcome rows keep the original status and gain `stale: true` in `GET /v1/outcomes`. Newly cancelled descendants' outcomes are `cancelled` with `stale: false`. Repeated cancellation is idempotent: it returns the same task with the same `finishedAt` and does not duplicate outcome rows. Siblings and ancestors outside the cancelled subtree are untouched, and a descendant whose ancestor is cancelled is rejected (`401`) even if a credential is presented again. MCP task subscriptions do not notify for tasks marked `stale`. This cascade is native-only and covers tasks still in memory; audit rows in the execution journal and team attempt records are preserved, not deleted or rewritten.
+
+The same stdio connection exposes task resources and subscriptions. `initialize` advertises `resources.subscribe`, `resources/templates/list` returns the `relay://tasks/{taskId}` template, and a successful `delegate` result adds a `resource_link` content item with that URI beside the existing text and `structuredContent`. `resources/read` returns the same task JSON as `get_task` (input omitted by default), with one uniform error for missing and unauthorized tasks; `resources/list` is empty for legacy clients and returns the bundled skill resources in modern discovery mode. `resources/subscribe` adds a connection-local watch; when the task reaches `completed`, `failed`, `cancelled` or `timed_out`, the server sends one `notifications/resources/updated` carrying only the URI. A subscription to an already-terminal task sends one update after its acknowledgment, repeated subscriptions are deduplicated, and `resources/unsubscribe` stops the watch. Authorization is checked when subscribing and again before delivery, so revoked or out-of-scope access stops without an update. Watches use the `GET /v1/tasks/{id}?waitMs=` long wait in bounded chunks on background threads, at most 16 active per connection, so the MCP input loop keeps answering requests; closing stdin disconnects and stops them. The daemon reserves HTTP capacity for ordinary requests beside these watches (8 ordinary workers plus 16 watch workers), so blocking watches cannot starve requests such as status reads or cancellation. The task's effective `notify` mode filters these updates the same way it filters outcome alerts, so a `silent` task sends none and a `failure` task sends one only on failure; subscribing and reading still work for every mode. Tasks marked `stale` send no subscription update. Notifications are not replayed after disconnect; clients without subscriptions keep using `get_task` and `wait_task`, and clients that miss an update can read the task again or resubscribe while it remains available.
+
+Workflow MCP tools are `run_workflow`, `get_workflow`, `list_workflows`, `cancel_workflow`, `resume_workflow`, and `wait_workflow_events`, which reads or long-polls `GET /v1/workflows/events`: one in-memory, ordered feed of run and step status changes per session, holding the newest 4096 events. A workflow spec contains a list of steps with `id`, `agentId`, and `input`, with optional dependencies (`needs`), fan-out (`foreach`), retries, repeat rules, and output matching. Inputs can reference outputs of ancestor steps with `{{stepId}}` or `{{stepId.output}}`; foreach steps also accept `{{item}}` and `{{index}}`. For example, submit a two-step pipeline where the second step consumes the first step's output:
 
 ```json
 {"spec":{"name":"review","steps":[{"id":"draft","agentId":"writer","input":"Draft a short note about workflow automation."},{"id":"review","agentId":"reviewer","needs":["draft"],"input":"Review this draft: {{draft.output}}"}]},"waitMs":1000}
@@ -80,13 +218,97 @@ Workflow MCP tools are `run_workflow`, `get_workflow`, `list_workflows`, `cancel
 
 Workflow placeholders resolve only to ancestor step output or foreach values. A workflow run persists native JSON snapshots under `$AGENT_RELAY_STATE_DIR/workflows-native` (or `$A2A_RELAY_STATE_DIR/workflows-native`). Without either setting, the state directory defaults to `~/.local/state/agent-relay-native`, so workflow snapshots are stored in `~/.local/state/agent-relay-native/workflows-native`. Snapshots contain the spec and evolving run/step outputs. The native relay also reads Python JSONL journals from the same state directory’s `workflows` folder as read-only history. It leaves those journals untouched and never starts work during import. A native snapshot with the same ID takes precedence. Imported runs cannot be resumed or cancelled by the native relay; use the Python relay to resume them. A missing or truncated completion is reported as failed (`python_journal_incomplete`); malformed journals return an import error. Python journals do not contain request IDs or all failed-step details, so these cannot be recovered or used to deduplicate new submissions. Stop the Python relay before reading its journals to avoid an incomplete concurrent write; the native service caches imported views until restart or eviction. Journals larger than 16 MiB and non-regular files are rejected. `resume_workflow` resumes a stored run; completed steps are retained and unfinished steps are reset for execution. Per-step `retries` can retry failed tasks. If the relay restarts while a run is queued or running, loading its snapshot marks it failed with `relay_restarted`; resume it to continue unfinished steps. A `run_workflow` wait timeout returns the workflow ID so it can be checked or resumed later.
 
-Workflow specs are limited to 64 steps and foreach lists to 32 items; retries are capped at five and repeat iterations at ten. Step `cwd`, `options`, and `readOnly` are rejected. Workflow execution is local to the Rust relay.
+Workflow specs are limited to 64 steps and foreach lists to 32 items; retries are capped at five and repeat iterations at ten. A step's `cwd`, `options`, and `readOnly` are checked like those of `POST /v1/tasks`: a malformed value or a `cwd` outside the agent's roots refuses the run, and an option or `readOnly` the agent cannot honor fails the step. Workflow execution is local to the Rust relay.
 
 Prototype and implementation dispatch requires `sourceRepo` and a full `baseCommit`, unless provenance is already recorded for that assignment revision. The source must be a repository root within the agent’s `allowedRoots` or its configured `cwd`; the native relay creates a worktree at that commit and runs the worker there. HTTP agents cannot use this local worktree for editing dispatch. With the run limit `auto_resume: true`, the native relay attempts to resume interrupted native-owned edits once at startup; permanent refusals receive one `resume_blocked` event, while transient failures can be retried on a later restart. Native team dispatch does not automatically wake work. Attempts are stored in SQLite. On restart, the native relay reconciles its own in-flight attempts without replaying tasks; it marks an attempt interrupted if its result cannot be confirmed. Existing Python-owned attempts are untouched. Automatic recovery never resumes Python-owned attempts.
 
+## Client capabilities and fallbacks
+
+Each feature below has its own issue: MCP task subscriptions (#606), durable
+task outcomes (#626), pending replay and acknowledgement (#627), team request
+replies (#628), notification preferences (#629), batched alerts (#630), the HTTP
+outcome stream (#631), session capability reporting (#632), cascading
+cancellation (#633), resume-once (#634), and opt-in steering (#635). The synthetic
+end-to-end scenario `test_async_coordination_end_to_end` in `tests/service.py`
+exercises the owner, tools-only, team, HTTP, resume, steering, restart-replay
+and ack paths together against the native daemon.
+
+| Client | Live hint | After disconnect / restart | Questions | Continuation | Steering | Fallback read |
+| --- | --- | --- | --- | --- | --- | --- |
+| Native MCP owner, resource subscriptions | One URI-only `notifications/resources/updated` per subscribed task whose effective `notify` mode selects its terminal status; stale and `silent` tasks send none | MCP notifications are not replayed. Resubscribe (a terminal task sends one update) or read the task; durable replay needs the HTTP owner row below | Owner team tools: `get_team_requests` lists unresolved requests you may see; reply with `replyTo` to resolve exactly that request | Not an MCP tool. HTTP `resume-once` only, for a bound, consented, idle session (see HTTP owner) | Not an MCP tool. HTTP `steer` only (see HTTP owner) | One `resources/read` (or `get_task`) per hint — never a status-poll loop |
+| Native MCP tools-only (no subscribe) | None; no unsolicited output. `wait_task` waits only when the caller passes `maxWaitMs` | Same as above: read the task or history when ready; outcomes need the HTTP owner routes | Owner team tools as above | HTTP only | HTTP only | One `get_task` (or one explicit `wait_task`) per task when the lead is ready to read it |
+| Bound worker (worker token, 8 MCP task tools) | May subscribe to its own child tasks; URI-only, same `notify` filtering, revoked when the worker task finishes | `GET /v1/outcomes` and pending/ack cover only its delegated children, and only while its worker token is still running; after it finishes the parent/owner reads instead | None on a worker token — questions travel on team-participant credentials (next row) | None: harness bindings and resume consent are owner-only | None: steering opt-in is owner-only | One scoped `get_task`/`list_tasks` read inside its own subtree |
+| Team participant (5 MCP tools / participant HTTP) | No push: read the inbox when your turn runs | Team messages and unresolved requests persist in `teams.sqlite3` and survive a restart | `post_team_message` with `kind`/`requestKind` asks; `replyTo` answers the named request (first valid reply resolves it, a second gets `409 request_resolved`); only the addressed recipient or the lead may reply — see `docs/decisions.md` | None on a participant token | None on a participant token | One `get_team_inbox` / `get_team_requests` read per turn, then `ack_team_delivery` per event handled |
+| HTTP owner (native daemon) | SSE `GET /v1/outcomes/stream` (`Last-Event-ID` resume, deduplicate by `eventId`) and urgent rows in `GET /v1/alerts` immediately; routine alerts batch for 60s | `GET /v1/outcomes/pending` replays unacknowledged, non-stale rows oldest-first across restarts (stale rows appear only in legacy `GET /v1/outcomes` with `stale: true`); ack with `POST /v1/outcomes/ack` (idempotent). Streaming never acknowledges | Owner team HTTP messages/requests as above | `POST /v1/sessions/{id}/resume-once`: attempts automatically on completion and manually on request, at most once per outcome, only for a bound + consented idle session; cancelled and notify-filtered outcomes are `suppressed` and stay in the pending inbox, stale outcomes are `suppressed` and omitted from pending/SSE replay | `POST /v1/sessions/{id}/steer`: only with registry `canSteer`, a busy probe that reports `canSteer`, and steering opt-in matching the binding (capability reads report `canSteer: true` for exactly that eligible busy case, `false` for idle/unsupported); every other outcome keeps `fallback: inbox` and reaches no model turn | One pending read (no cursor restarts the scan), then one ack per `eventId` handled |
+| Python relay (Python MCP/HTTP, or the native client against it) | The native MCP client can still subscribe: its watch bridge uses the daemon's `?waitMs=` task reads. Python's own MCP server has no `resources/subscribe` | No `/v1/outcomes*`, `/v1/alerts` or stream routes: read tasks directly (`get_task` while in memory, task history after) | Plain team messages only: the Python server refuses `replyTo`, `requestKind` and the requests endpoint with `400 native_relay_required` | None (native-only) | None (native-only) | One `get_task`, or one explicit `wait_task`, per task |
+| Offline inspect (native CLI) | None | Reads the local execution ledger only: `inspect tasks` / `inspect usage`. No local snapshot of inbox, outcomes, sessions or conversations | None | None | None | One offline ledger read; live questions still need the relay |
+
+Fallback rules that hold for every row:
+
+- A notification is a hint, never a result and never a turn: subscription
+  updates carry only `relay://tasks/{taskId}`, and outcome/alert/SSE rows
+  carry `eventId`, `taskId`, `delegator`, `status` and `finishedAt` only —
+  no prompts, output, errors or credentials. Reading the task is always an
+  authorized read of that one item.
+- Deduplicate on the stable IDs: delegate `requestId`, outcome `eventId`
+  (`task-outcome:<taskId>`), and the resume/steer ledger entries. Retrying a
+  subscription, resume, steer or ack returns the recorded result and does
+  not repeat the action.
+- Cancelled and stale outcomes stay readable for audit (`get_task`, history,
+  `/v1/outcomes`) but are suppressed by subscriptions, resume and steering,
+  so a late result cannot restart cancelled work. Stale outcomes are also
+  omitted from pending and SSE replay; the legacy `/v1/outcomes` read is
+  the only replay surface that still returns them, with `stale: true`. HTTP-adapter cancellation
+  stays `request_only` with `cancellationConfirmed: false`.
+- `notify: silent` (or a stricter owner `notificationMode`) suppresses every
+  alert surface including urgent streaming; the work remains retrievable by
+  direct task/history reads.
+- When a client cannot receive a hint (tools-only, disconnected, busy or
+  unsupported session), the outcome simply stays unacknowledged in the
+  pending inbox until the recipient reads and acks it. No fallback path
+  starts or steers a model turn by itself.
+`agent-relay doorway --state PATH pending` lists unexpired pending jobs in the
+private Python lab doorway; `doorway --state PATH inspect JOB` checks the current
+connector scope, expiry and profile fingerprint and shows the effective request
+and approval digest. These owner-only commands read the existing private state
+without creating files, approving jobs or contacting Relay. They require rollback-journal mode and refuse SQLite journal or WAL sidecars;
+retry after the writer has finished and the database is in rollback-journal mode. The default state is `~/.agent-relay/doorway`.
+
+The owner can run `doorway --state PATH --relay-port PORT approve JOB DIGEST`
+to approve a local job, or `doorway --state PATH deny JOB` to deny it. Approval
+rechecks the job and digest under the owner lock, durably claims it, and sends
+one request to the loopback Relay using `AGENT_RELAY_TOKEN`. An uncertain
+response leaves the job claimed; do not replay it. To approve an imported job,
+provide `--inbox-port PORT` and a private `runner.key` in the state directory.
+The inbox must authorize the claim before the local Relay is called. Imported
+denials and unresolved origins remain unavailable.
+
+Use `doorway --state PATH key-add NAME PROFILE...` to issue a connector token;
+the token is printed once. `key-revoke NAME` revokes it and frees its name.
+`refresh JOB` reads a Relay task status without regressing it, and
+`resolve-unknown JOB` records an unresolved claim without dispatching it.
+
+`doorway --state PATH init-runner-key` creates a private runner credential.
+`doorway --state PATH --inbox-port PORT sync-once` imports pending inbox jobs
+and reports local statuses; synchronization does not dispatch jobs.
+
+`doorway --state PATH serve --port PORT` serves scoped MCP tools on numeric
+IPv4 loopback. Submitted jobs remain pending for separate owner approval.
+
+For an inbox, create a private `inbox-profiles.json` containing only an array of
+aliases, initialize `runner.key`, and use `inbox-key-add NAME PROFILE...`.
+`serve-inbox --port PORT` exposes the scoped inbox and runner protocol on loopback.
+
+Launch `agent-relay console --inbox-state PATH --local-state PATH` from a private
+terminal for the read-only owner console. Its one-use code starts a short-lived
+browser session. Conversation text requires `--team-db PATH` and
+`--show-conversation-text`. Connector management and pending job denial remain
+disabled unless started with `--allow-key-management` and `--allow-job-denial`,
+respectively. Connector secrets appear only in the creation or replacement response.
+
 ## Scope and limitations
 
-This is an opt-in CLI with a subset of relay operations, not a drop-in replacement for every Python client feature. Live requests require the relay to be running and credentials to be configured. Local inspection depends on the compatible local SQLite execution ledger and its schema. Offline inspection currently supports tasks and usage; it does not provide a local snapshot of inbox, sessions, or conversation history. The parity script covers selected behavior rather than exhaustive API equivalence.
+This is an opt-in CLI with a subset of relay operations, not a drop-in replacement for every Python client feature. Live requests require the relay to be running and credentials to be configured. Task resource subscriptions are connection-local and in-memory: there is no durable notification replay, ask for the task again after reconnecting. Local inspection depends on the compatible local SQLite execution ledger and its schema. Offline inspection currently supports tasks and usage; it does not provide a local snapshot of inbox, sessions, or conversation history. The parity script covers selected behavior rather than exhaustive API equivalence.
 
 ## Release discovery
 
@@ -96,4 +318,164 @@ This is an opt-in CLI with a subset of relay operations, not a drop-in replaceme
 cargo run --locked -- release discover --installed 1.0.0 < releases.json
 ```
 
+`agent-relay release inspect-checkout --installation PATH` inspects a clean,
+user-owned canonical source checkout and returns its root, commit, and origin as
+JSON. It runs locally without network access or checkout changes, and refuses
+linked worktrees, package-managed locations, unsafe Git configuration, tracked
+symlinks or submodules, and dirty trees. The command is owner-only and does not
+stage or install an update. Git is selected from trusted system paths or the
+absolute executable named by `AGENT_RELAY_GIT`; its environment is isolated.
+
 `agent-relay release check --installed VERSION [--include-prereleases]` fetches metadata from the fixed GitHub API endpoint over TLS without credentials. It refuses redirects, limits requests to five seconds and responses to 512 KiB, and prints a JSON offer or `null`. It does not install updates or touch the notice cache. The offline discover command does not fetch releases, install updates, or change the release cache. It observes the same worker-context restrictions as other owner commands.
+
+`agent-relay release validate-manifest --tag TAG --commit SHA` reads up to 512 KiB of raw manifest JSON from standard input and checks the stable tag, commit, repository, schema and file inventory. It prints a JSON object with `sha256` of the exact input bytes and `fileCount`. It rejects duplicate JSON keys, duplicate or unsafe paths, and path aliases. The supplied tag and commit are expectations, not independently verified release identity; this command does not establish authenticity, fetch files, or install anything. It is restricted to the relay owner.
+
+`agent-relay release inspect --tag TAG` resolves a stable published release and its tag through the canonical GitHub API, validates its manifest, and prints the immutable release identity as JSON. It does not approve or install the release. Metadata redirects are refused; a manifest download may follow one HTTPS redirect to GitHub's designated asset hosts. This command requires the relay owner.
+
+`agent-relay release approve --tag TAG --installation PATH` resolves and displays the exact stable release, then requires the release tag, full commit, and `approve` to be typed on a terminal. Specify the Python updater's installation root as `PATH`; consent is bound to its canonical path and expires after 15 minutes. The record uses the Python updater's private XDG state and can be consumed once by that updater. Approval alone does not stage, install, or activate anything, and cannot run noninteractively.
+
+`agent-relay release verify-inventory --stage PATH --tag TAG --commit SHA` reads a manifest (up to 512 KiB) from standard input and verifies its file inventory against the private stage directory. It checks file paths, executable modes and SHA-256 content and refuses extra directories, unsafe file modes, links and special files. The stage's `.git` directory and `stage-receipt.json` are excluded. This owner-only command verifies content against the supplied manifest; the tag and commit are caller-supplied expectations, not independently authenticated. It does not check Git state, establish release identity, approve, stage, or install an update.
+
+`agent-relay release stage --tag TAG --installation PATH` consumes matching, unexpired consent once and stages the approved commit in a private directory under XDG state. It checks the clean installation and manifest, clones only the canonical HTTPS repository with hooks and redirects disabled, verifies the detached tree, and writes a private receipt. The JSON output identifies the stage; failures remove the incomplete stage and require fresh approval. State must be outside the installation. This owner-only command does not activate or restart anything.
+
+`agent-relay release verify-stage --stage PATH --commit SHA --tag TAG` reads a release manifest from standard input and verifies its inventory and Git state in a private stage. It requires a detached HEAD at the supplied commit, safe local Git configuration, and a working tree matching its index. It returns the manifest digest and file count. The caller must authenticate the tag, commit and manifest; this command does not read a receipt or install anything.
+
+`agent-relay release verify-receipt --stage PATH` reads an independently obtained release identity JSON (up to 64 KiB), such as output from `release inspect`, from standard input. It checks the private stage receipt binds that identity, its exact manifest bytes and stage path, then verifies the stage inventory and Git state. This owner-only, read-only command does not obtain or authenticate the supplied identity, approve, or install an update.
+
+### Rehearse an update drain
+
+After staging a release, the owner can rehearse its drain against the running
+loopback Python relay. Supply the independently obtained release identity JSON
+on standard input:
+
+```sh
+agent-relay release rehearse-drain --stage /path/to/state/agent-relay/staging/stage-directory --installation /path/to/checkout < identity.json
+```
+
+The stage must be directly inside the configured state directory's `staging`
+directory. The command verifies the stage, consumed consent, installation and
+running revision before acquiring. It waits up to 15 seconds to acquire and
+300 seconds for quiescence, then explicitly releases its own hold. Set
+`AGENT_RELAY_URL` and `AGENT_RELAY_TOKEN` for the loopback relay. It does not
+install or restart anything. If an acquire or release response is lost, a hold
+may remain; an unrecoverable hold without a prepared transaction ends when the
+relay restarts. Existing holds are left for their owners to recover.
+
+### Prepare an update transaction
+
+`agent-relay release prepare --tag TAG --stage PATH --installation PATH` resolves
+and verifies the release again, checks the staged receipt, consumed consent and
+clean installation, and acquires the running relay's exact-revision drain. It
+writes the Python updater's private transaction journal and admission barrier;
+the JSON result names the prepared transaction without exposing its capability.
+Set `AGENT_RELAY_URL` and `AGENT_RELAY_TOKEN` for the loopback relay. The drain
+remains held: use `agent-relay release status` and the Python updater's indicated
+`recover-abort` command to inspect or abort it. This command does not activate,
+install, or restart anything. If writing state fails, it attempts to release the
+hold and reports any surviving journal or unreleased hold.
+
+`agent-relay release recover-abort TRANSACTION_ID` aborts a prepared or draining
+transaction after checking its private journal and state references, the running
+revision, and its owned, quiescent drain. It restores and refreshes a missing
+barrier before checking the drain, and accepts a relay restart that has ended the
+hold. It then records the rollback, releases any remaining hold and clears the
+journal after the relay confirms admission has reopened. If release or the final
+refresh fails, the terminal journal is retained; use `agent-relay release recover TRANSACTION_ID` to finish recovery. No activation or restart is performed.
+
+`agent-relay release activate --transaction-id ID --installation PATH` activates
+a prepared transaction after checking the stage, checkout, owned quiescent drain,
+and per-user service definition. It restarts the validated service and verifies
+the exact new revision and admission barrier before completing. A failed attempt
+returns a nonzero status; if automatic rollback cannot finish, use `agent-relay release recover TRANSACTION_ID` to inspect and finish recovery. Set `AGENT_RELAY_URL`
+and `AGENT_RELAY_TOKEN` for the loopback relay.
+
+`agent-relay release recover TRANSACTION_ID` finishes an activated or rolled-back
+transaction, or rolls an interrupted activation back to its recorded prior
+revision. It verifies drain release and admission before clearing the journal.
+Prepared or draining transactions use `release recover-abort` instead.
+
+The native server reads the updater's persistent state from
+`$XDG_STATE_HOME/agent-relay` (or `~/.local/state/agent-relay`) at startup. A
+live or invalid update state closes admission to new tasks, workflows and team
+work; existing work can finish. Owner-only `GET /v1/admin/update/state` inspects
+the loaded barrier, and `POST` refreshes it from disk after recovery. This
+update state is separate from the native task journal directory.
+
+The native server reports its build-time Git commit as `revision.commit` on
+`/healthz` and the owner `/v1/agents` endpoint. The value is `null` when the
+build could not verify clean native sources and lockfile against a Git commit.
+The server does not run Git to determine its revision at runtime.
+
+The native owner endpoint `/v1/admin/update/drain` acquires, inspects and
+releases an in-memory exact-revision drain. It rejects new external admissions
+while allowing accepted work to finish, and reports active task, queued task and
+live workflow counts. A release requires the owning capability; a persistent
+update barrier remains independent and can continue to block admission.
+
+### Update a native package
+
+Run the installed package's `agent-relay` (the executable named by the service
+definition) with the native service's loopback URL and token:
+
+```sh
+export AGENT_RELAY_URL=http://127.0.0.1:43131
+export AGENT_RELAY_TOKEN_FILE=/absolute/path/to/token
+agent-relay release install    # download, prepare and apply the approved signed release
+agent-relay release download   # or only fetch it; prints the next command
+agent-relay release prepare-native --tag 1.2.3 --package /absolute/extracted-package
+agent-relay release apply-native --transaction-id update-...
+agent-relay release status-native
+agent-relay release recover-native update-...
+```
+
+`download` fetches the package of the release approved with
+`release approve-release` into the owner's state directory; see
+[release updates](../../docs/release-updates.md#download). A package obtained
+some other way can be passed to `prepare-native` once its release is approved.
+
+`prepare-native` and `apply-native` need that approval, also for a package
+installed by hand: run `release updates --check`, `release approve-release`,
+then `release install`. Without it they refuse with `not_approved` before
+anything is looked up, staged, paused or restarted. There is no way to skip
+it. `status-native` and `recover-native` work without one, so a transaction
+prepared by an older version can be cancelled. Until a release signing key is
+compiled in, no release can be approved.
+
+`prepare-native` resolves the stable release from the fixed GitHub metadata
+(or reads an independently obtained release identity and manifest from private
+`--identity PATH --manifest PATH` files) and verifies the candidate package
+inventory, installed service definition, installed executable digest and
+running revision. It acquires the owned quiescent drain and writes the private
+journal and admission barrier; it does not swap or restart anything. A relay
+that stays busy for `--wait-seconds` (1-600, default 120) defers the update.
+
+`apply-native` takes the exclusive transaction lock, revalidates the service
+and candidate, swaps only the executable, restarts the service and verifies
+the exact target revision with this transaction's barrier. It refreshes
+admission and clears the journal, printing `"phase":"activated"`. Optional
+`--wait-seconds` (1-600, default 120) bounds proofs. On failure it restores the
+prior executable and returns nonzero; `status-native` reads the journal
+without side effects, and `recover-native` finishes or rolls back a transaction
+and is idempotent. Responses report `rolled_back`, `activated` or `cleared`.
+When the release was approved through `release approve-release` or the console,
+both commands also record `activated` or `failed` for it, which
+`release updates` shows. A failed release can be approved again, explicitly.
+When acquisition was interrupted before the journal was written,
+`status-native` reports the persisted intent as `interrupted` with the
+`recover-native` command that reconciles it without touching the drain.
+
+Errors and recovery:
+
+- `not_approved`: this exact release has no current approval; approve it, or cancel a prepared transaction with `release recover-native ID`.
+- `command is available only to the relay owner`: unset `AGENT_RELAY_WORKER_TOKEN`, `AGENT_RELAY_TEAM_TOKEN` and `AGENT_RELAY_PARENT_TASK_ID`.
+- `owner endpoint ... does not match`, `owner endpoint is unreachable` or `revision differs`: set `AGENT_RELAY_URL` to the service port and the token to the service's token file.
+- `stale install`, `candidate ...` or `package ...`: the installed executable or candidate changed; re-extract a private package and prepare again.
+- `native service definition changed` or `unsafe service`: restore the installer-owned definition before retrying; nothing was swapped.
+- `another updater owns the transaction lock`: wait for or recover the existing transaction.
+- `server stayed busy` or `drain is not quiescent`: active work prevented the pause; retry prepare when idle.
+- `activation failed; the prior executable was restored`: verified rollback completed; confirm `status-native` reports no transaction and submit work.
+- `outcome could not be recorded`: the update or rollback is complete, but the release notice store refused the write. Fix the named store error and run `release recover-native ID`.
+- `recovery required; retry recovery`: the barrier, journal and backup were retained; fix the named condition and rerun `release recover-native ID` until it reports `recovered`. Never delete update state by hand.
+- `acquisition intent is ... exceeding the 65536-byte limit`: prepare rejected the newly serialized intent before acquiring the drain; shorten the package or service paths and retry. This attempt did not pause or swap the service.
+- `acquisition intent exceeds the 65536-byte limit`: status or recovery found an oversized intent already persisted on disk. A pause may already exist, so do not assume the service is accepting work or delete/replace update state. Preserve the state files, inspect the update directory and barrier, and escalate for operator-assisted recovery if the intent cannot be read; rerunning recovery will report the same error until the persisted state is safely resolved.
+- `refusing recovery without exclusive ownership` or `foreign drain is held`: a reachable daemon or another hold prevents proving the old pause is gone. Stop the reachable daemon or release the foreign hold, then rerun `recover-native`; the barrier, journal and verified backup remain in place until recovery proves exclusive ownership.

@@ -17,7 +17,7 @@
 (* recipient h: one `to` entry in artifact_store.py, one deliveries row in *)
 (* teams.py.                                                               *)
 (***************************************************************************)
-EXTENDS Naturals, FiniteSets
+EXTENDS Naturals
 
 CONSTANTS
     Handles,        \* recipient identities
@@ -69,10 +69,9 @@ Read(h) ==
 
 (***************************************************************************)
 (* The recipient acknowledges a copy it still holds a live claim on.        *)
-(* teams.py acknowledge_delivery. artifact_store.py has no per-recipient    *)
-(* ack: its copy stays claimed while the lease is live, then expires back   *)
-(* to pending, and the owner ends it with Finish. An expired claim cannot   *)
-(* acknowledge, which is what forces a lease to expire or be redelivered.   *)
+(* finish_delivery with "ack", in artifact_store.py and in teams.py. An     *)
+(* expired claim cannot acknowledge, which is what forces a lease to        *)
+(* expire or be redelivered.                                                *)
 (***************************************************************************)
 Ack(h) ==
     /\ \E p \in Addressed :
@@ -98,8 +97,9 @@ Advance ==
     /\ UNCHANGED <<until, acked, resolved>>
 
 (***************************************************************************)
-(* The owner closes a message (set_status resolved / close_run). A closed   *)
-(* message no longer owes anyone a delivery.                                *)
+(* The owner resolves a comment (artifact_store.py set_status). A resolved  *)
+(* comment no longer owes anyone a delivery. Closing a team run is not a    *)
+(* Finish: its delivery rows stay readable.                                 *)
 (***************************************************************************)
 Finish(m) ==
     /\ m \in Messages
