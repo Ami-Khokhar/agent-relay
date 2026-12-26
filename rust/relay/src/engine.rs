@@ -3,7 +3,7 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, RwLock,
     },
     time::{Duration, Instant},
 };
@@ -44,7 +44,8 @@ struct State {
 }
 pub struct Engine {
     pub(crate) update_gate: crate::update_gate::Gate,
-    agents: Vec<Value>,
+    /// Swapped whole by a reload; a caller keeps the snapshot it took.
+    agents: RwLock<Arc<Vec<Value>>>,
     journal: crate::journal::Journal,
     state: Mutex<State>,
     changed: Condvar,
@@ -347,7 +348,8 @@ impl Engine {
         }
         let data = entry.request();
         let agent_id = data["agentId"].as_str().unwrap_or("");
-        let Some(agent) = self.agents.iter().find(|a| a["id"] == agent_id) else { return Some("unknown_agent".into()); };
+        let agents = self.agents();
+        let Some(agent) = agents.iter().find(|a| a["id"] == agent_id) else { return Some("unknown_agent".into()); };
         if data["input"].as_str().filter(|s| !s.is_empty()).is_none() { return Some("input_required".into()); }
         if data.get("timeoutMs").is_some() && data["timeoutMs"].as_u64().filter(|n| *n > 0).is_none() { return Some("invalid_timeout".into()); }
         if data["readOnly"].as_bool() == Some(true) && agent["type"] == "http" { return Some("readOnly_unsupported_for_http_agent".into()); }
@@ -355,7 +357,8 @@ impl Engine {
             let s = self.state.lock().unwrap();
             let Some(p) = s.tasks.get(parent) else { return Some("unauthorized_parent".into()); };
             if p.data["status"] != "running" || cancelled_ancestor(&s.tasks, p.data["parentTaskId"].as_str()).is_some() { return Some("unauthorized_parent".into()); }
-            let parent_agent = self.agents.iter().find(|a| a["id"] == p.data["agentId"]);
+            let agents = self.agents();
+            let parent_agent = agents.iter().find(|a| a["id"] == p.data["agentId"]);
             if !parent_agent.and_then(|a| a["delegateTo"].as_array()).is_some_and(|a| a.iter().any(|v| v == agent_id || v == "*")) { return Some("delegation_not_allowed".into()); }
             if data["parentTaskId"].as_str() != Some(parent) { return Some("unauthorized_parent".into()); }
         } else if entry.submitter_id.starts_with("owner") {
@@ -482,7 +485,7 @@ impl Engine {
             intake,
             intake_drain_lock: Mutex::new(()),
             update_gate: crate::update_gate::Gate::new(),
-            agents,
+            agents: RwLock::new(Arc::new(agents)),
             journal,
             state: Mutex::new(State {
                 tasks: HashMap::new(),
@@ -494,6 +497,12 @@ impl Engine {
             team_writer: team_writer(state_dir.to_owned()),
             state_dir: state_dir.to_owned(),
         }))
+    }
+    pub(crate) fn agents(&self) -> Arc<Vec<Value>> {
+        self.agents.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    pub(crate) fn set_agents(&self, agents: Vec<Value>) {
+        *self.agents.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(agents);
     }
     fn record_team(&self, task: &Value) {
         if task["attemptId"].is_string() {
@@ -573,6 +582,29 @@ impl Engine {
             if task.data["status"] != "queued" {
                 continue;
             }
+            let agents = self.agents();
+            let agent = agents.iter().find(|a| a["id"] == task.data["agentId"]);
+            let refusal = match agent {
+                None => Some("unknown_agent".to_owned()),
+                Some(a) if task.data["readOnly"] == true && a["readOnly"].is_null() => Some(format!(
+                    "read_only_unsupported: agent {} has no readOnly profile, so it cannot promise a read-only run (GET /v1/agents shows which agents support readOnly)",
+                    a["id"].as_str().unwrap_or("")
+                )),
+                Some(_) => None,
+            };
+            if let Some(error) = refusal {
+                task.data["status"] = json!("failed");
+                task.data["finishedAt"] = json!(now());
+                task.data["error"] = json!(error);
+                self.record_team(&task.data);
+                if self.journal.record(&task.data, &task.delegator).is_err() {
+                    eprintln!("relay: failed to record task transition");
+                }
+                let _ = self.intake.update_task_status(&id, "failed");
+                self.changed.notify_all();
+                continue;
+            }
+            let agent = agent.cloned().unwrap_or(Value::Null);
             task.data["status"] = json!("running");
             task.data["startedAt"] = json!(now());
             let token = uuid::Uuid::new_v4().to_string();
@@ -590,12 +622,6 @@ impl Engine {
             if self.journal.record(&data, &delegator).is_err() {
                 eprintln!("relay: failed to record task transition");
             }
-            let agent = self
-                .agents
-                .iter()
-                .find(|a| a["id"] == data["agentId"])
-                .cloned()
-                .unwrap_or(Value::Null);
             s.active += 1;
             let engine = self.clone();
             std::thread::spawn(move || {
@@ -622,7 +648,7 @@ impl Engine {
                         if let Some(st) = t.data["status"].as_str() { let _ = engine.intake.update_task_status(&id, st); }
                     } else if t.data["status"] == "cancelled" {
                         let http = engine
-                            .agents
+                            .agents()
                             .iter()
                             .find(|a| a["id"] == t.data["agentId"])
                             .is_some_and(|a| a["type"] == "http");
@@ -712,7 +738,7 @@ impl Engine {
     }
     #[rustfmt::skip]
     pub fn attempt_session_resume(&self, task_id: &str, agent: Option<&str>, manual: bool) -> (u16, Value) {
-        crate::session_resume::attempt(self, &self.state_dir, &self.agents, task_id, agent, manual, None)
+        crate::session_resume::attempt(self, &self.state_dir, &self.agents(), task_id, agent, manual, None)
     }
     pub fn delegator_for_token(&self, token: &str) -> Option<String> {
         let state = self.state.lock().unwrap();
@@ -871,7 +897,7 @@ impl Engine {
         if method == "GET" && path == "/v1/agents" {
             return (
                 200,
-                json!({"agents":self.agents.iter().map(|a|json!({"id":a["id"],"type":a["type"]})).collect::<Vec<_>>(),"revision":{"commit":crate::revision::commit()}}),
+                json!({"agents":self.agents().iter().map(|a|json!({"id":a["id"],"type":a["type"]})).collect::<Vec<_>>(),"revision":{"commit":crate::revision::commit()}}),
             );
         }
         if method == "GET" && path == "/v1/status" {
@@ -926,7 +952,7 @@ impl Engine {
             let Some(agent) = body["agentId"].as_str() else {
                 return (404, json!({"error":"unknown_agent"}));
             };
-            if !self.agents.iter().any(|a| a["id"] == agent) {
+            if !self.agents().iter().any(|a| a["id"] == agent) {
                 return (404, json!({"error":"unknown_agent"}));
             }
             if body["input"].as_str().filter(|s| !s.is_empty()).is_none() {
@@ -986,7 +1012,7 @@ impl Engine {
                         return (400, json!({"error":"invalid_cwd"}));
                     };
                     if self
-                        .agents
+                        .agents()
                         .iter()
                         .any(|a| a["id"] == agent && a["type"] == "http")
                     {
@@ -1024,7 +1050,7 @@ impl Engine {
                 .or_else(|| parent_scope.and_then(|t| t.workspace.clone()))
                 .or_else(|| {
                     if worker_id.is_none() {
-                        self.agents
+                        self.agents()
                             .iter()
                             .find(|a| a["id"] == agent)
                             .and_then(|a| a["cwd"].as_str())
@@ -1052,7 +1078,8 @@ impl Engine {
                 {
                     return (401, json!({"error":"unauthorized"}));
                 }
-                let parent_agent = self.agents.iter().find(|a| a["id"] == p.data["agentId"]);
+                let agents = self.agents();
+                let parent_agent = agents.iter().find(|a| a["id"] == p.data["agentId"]);
                 if !parent_agent
                     .and_then(|a| a["delegateTo"].as_array())
                     .is_some_and(|a| a.iter().any(|v| v == agent || v == "*"))
@@ -1174,7 +1201,7 @@ impl Engine {
             let mut data = request.clone();
             if data.get("timeoutMs").is_none() {
                 data["timeoutMs"] = self
-                    .agents
+                    .agents()
                     .iter()
                     .find(|a| a["id"] == agent)
                     .and_then(|a| a.get("timeoutMs"))
@@ -1386,7 +1413,7 @@ impl Engine {
                     } else {
                         let was_running = t.data["status"] == "running";
                         let http = self
-                            .agents
+                            .agents()
                             .iter()
                             .find(|a| a["id"] == t.data["agentId"])
                             .is_some_and(|a| a["type"] == "http");
@@ -1482,6 +1509,27 @@ mod tests {
             workspace: None,
             session_scope: None,
         }
+    }
+    // Public submissions refuse readOnly here, so only a team task can wait with it.
+    #[test]
+    fn a_queued_read_only_task_is_not_run_once_a_reload_drops_the_profile() {
+        let dir = std::env::temp_dir().join(format!("relay-reload-{}", uuid::Uuid::new_v4()));
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let guarded = json!({"id":"echo","type":"command","command":"/bin/echo","readOnly":{"args":["-n"]}});
+        let engine = Engine::new(vec![guarded], journal, &dir).unwrap();
+        // Over HTTP nothing could keep the promise.
+        engine.set_agents(vec![json!({"id":"echo","type":"http","url":"http://127.0.0.1:9/"})]);
+        let mut s = engine.state.lock().unwrap();
+        let mut queued = task("t", "t", "queued", false);
+        queued.data["agentId"] = json!("echo");
+        queued.data["readOnly"] = json!(true);
+        s.tasks.insert("t".into(), queued);
+        s.queue.push_back("t".into());
+        engine.drain(&mut s);
+        assert_eq!(s.tasks["t"].data["status"], "failed");
+        assert!(s.tasks["t"].data["error"].as_str().unwrap().starts_with("read_only_unsupported: "));
+        drop(s);
+        std::fs::remove_dir_all(dir).ok();
     }
     #[test]
     fn team_writer_isolates_attempt_failures_and_flushes_in_order() {
