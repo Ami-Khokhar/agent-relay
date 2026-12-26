@@ -167,6 +167,7 @@ impl Store {
         project_id: Option<&str>,
         session_id: Option<&str>,
         runtime: bool,
+        origin_id: Option<&str>,
     ) -> Result<Value, String> {
         let encoded = payload.to_string();
         if encoded.len() > MAX_PAYLOAD {
@@ -217,8 +218,12 @@ impl Store {
                 |r| r.get(0),
             )
             .map_err(|e| e.to_string())?;
-        tx.execute("INSERT INTO events (id, origin, stream, stream_seq, kind, task_id, workflow_id, team_id, project_id, session_id, payload, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)", params![id, origin(), stream, seq, kind, task_id, workflow_id, team_id, project_id, session_id, encoded, stamp()]).map_err(|e| e.to_string())?;
-        let event = json!({"eventId": id, "origin": origin(), "stream": stream, "streamSeq": seq, "kind": kind, "taskId": task_id, "workflowId": workflow_id, "teamId": team_id, "projectId": project_id, "sessionId": session_id, "payload": payload});
+        let recorded_origin = origin_id
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(origin);
+        tx.execute("INSERT INTO events (id, origin, stream, stream_seq, kind, task_id, workflow_id, team_id, project_id, session_id, payload, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)", params![id, recorded_origin, stream, seq, kind, task_id, workflow_id, team_id, project_id, session_id, encoded, stamp()]).map_err(|e| e.to_string())?;
+        let event = json!({"eventId": id, "origin": recorded_origin, "stream": stream, "streamSeq": seq, "kind": kind, "taskId": task_id, "workflowId": workflow_id, "teamId": team_id, "projectId": project_id, "sessionId": session_id, "payload": payload});
         Self::fanout(&tx, &event)?;
         tx.commit().map_err(|e| e.to_string())?;
         crate::peer_delivery::enqueue_local(&event);
@@ -407,6 +412,7 @@ pub fn on_task(task: &Value, delegator: &str) {
         task.get("projectId").and_then(Value::as_str),
         task.get("sessionId").and_then(Value::as_str),
         true,
+        None,
     ) {
         eprintln!("relay: failed to record task event: {e}");
     }
@@ -537,6 +543,7 @@ pub fn route(
             project_id,
             session_owned.as_deref(),
             false,
+            None,
         ) {
             Ok(event) => (200, event),
             Err(e) if e == "storage_full" => (507, json!({"error":"storage_full"})),
@@ -674,6 +681,7 @@ mod tests {
                 None,
                 Some("sess-1"),
                 true,
+                None,
             )
             .unwrap();
         store
@@ -688,6 +696,7 @@ mod tests {
                 None,
                 Some("sess-1"),
                 true,
+                None,
             )
             .unwrap();
         let events = store.read("auto:t1", 10).unwrap();
@@ -730,6 +739,7 @@ mod tests {
                 None,
                 Some("sess-2"),
                 false,
+                None,
             )
             .unwrap();
         assert_eq!(store.read(&id, 10).unwrap().len(), 1);
@@ -757,6 +767,7 @@ mod tests {
                 Some("beta"),
                 None,
                 false,
+                None,
             )
             .unwrap();
         store
@@ -771,6 +782,7 @@ mod tests {
                 Some("alpha"),
                 None,
                 false,
+                None,
             )
             .unwrap();
         let events = store
@@ -807,6 +819,7 @@ mod tests {
                 None,
                 None,
                 true,
+                None,
             )
             .unwrap();
         let count: i64 = store
@@ -839,6 +852,7 @@ mod tests {
                 None,
                 None,
                 true,
+                None,
             )
             .unwrap();
         assert!(store.ack(&id, "task.completed:t9").unwrap());
@@ -862,6 +876,7 @@ mod tests {
                 None,
                 None,
                 false,
+                None,
             )
             .unwrap();
         let again = store
@@ -876,6 +891,7 @@ mod tests {
                 None,
                 None,
                 false,
+                None,
             )
             .unwrap();
         assert_eq!(again["eventId"], "custom.note:shared");
@@ -892,6 +908,7 @@ mod tests {
                     None,
                     None,
                     false,
+                    None,
                 )
                 .unwrap_err(),
             "event_id_conflict"
