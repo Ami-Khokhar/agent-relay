@@ -294,6 +294,7 @@ class SwitchFromPython(unittest.TestCase):
         result = run('switch-back')
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn('1 running', result.stderr)
+        self.assertIn(f'stop {native_id} first', result.stderr)
         self.assertTrue(native())
         gate.touch()
         done(third)

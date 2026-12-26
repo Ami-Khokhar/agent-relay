@@ -326,7 +326,10 @@ try:
         # A native relay that does not answer has no work to lose, and has to be replaced.
         with contextlib.suppress(OSError, ValueError, KeyError):
             if 'schema' in get(port, '/healthz'):
-                refuse_work(port)
+                try:
+                    refuse_work(port)
+                except Refused as busy:
+                    raise Refused(f'{busy} To go back without them, stop {NATIVE_ID} first.') from None
         restore(record)
         print('The Python service is running again. The backup was not restored; current state is kept.')
     else:
