@@ -1,10 +1,12 @@
 """Pin the pre-cutover launch inventory (issue #705, part of #698).
 
-These tests record what main does today, in a temporary HOME only. They do
-not switch any default. If a launch path moves to Rust, the matching test
-should fail and docs/cutover-inventory.md should be updated in the same PR.
+These tests record what this tree does today, in a temporary HOME and from
+source. They do not switch any default. If a launch path moves, the matching
+test should fail and docs/cutover-inventory.md should be updated in the same PR.
 """
+import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -45,32 +47,110 @@ def base_env(home):
     return env
 
 
+def read(path):
+    return (ROOT / path).read_text(encoding="utf-8")
+
+
+def doc_text():
+    """The inventory with wrapped lines joined, so a phrase may span two lines."""
+    return " ".join(read("docs/cutover-inventory.md").split())
+
+
+def rust_sources():
+    return "\n".join(path.read_text(encoding="utf-8")
+                     for path in sorted((ROOT / "rust/relay/src").iterdir())
+                     if path.suffix in (".rs", ".json"))
+
+
+def rust_commands():
+    """The top-level subcommand names that clap derives from `enum Command`."""
+    body = re.search(r"^enum Command \{\n(.*?)^\}", read("rust/relay/src/main.rs"),
+                     re.M | re.S).group(1)
+    names = re.findall(r"^    ([A-Z]\w*)", body, re.M)
+    return {re.sub(r"(?<!^)(?=[A-Z])", "-", name).lower() for name in names}
+
+
 class CutoverInventoryDoc(unittest.TestCase):
     def test_doc_covers_nine_launch_paths_with_five_fields_each(self):
-        doc = ROOT / "docs" / "cutover-inventory.md"
-        self.assertTrue(doc.is_file(), "docs/cutover-inventory.md is missing")
-        text = doc.read_text(encoding="utf-8")
-        self.assertIn("feat/native-managed-restart", text)
-        self.assertIn("feat/native-console-controls", text)
-        self.assertIn("1432ad3", text)
-        self.assertIn("9eb9a39", text)
-        sections = {}
-        for chunk in text.split("\n## "):
-            for number in range(1, 10):
-                if chunk.startswith(f"{number}."):
-                    sections[number] = chunk
-        self.assertEqual(sorted(sections), list(range(1, 10)),
-                         "doc must have numbered sections 1-9, one per launch path")
+        text = read("docs/cutover-inventory.md")
         names = (
             "install-service.sh", "install-native-service.sh", "update.sh",
-            "CLI", "MCP", "onboarding", "timers", "artifacts", "Doorway",
+            "CLI", "MCP", "Onboarding", "Timers", "Artifacts", "Doorway",
         )
-        for name in names:
-            self.assertIn(name.lower(), text.lower(), f"doc does not name {name}")
-        for number, section in sections.items():
+        sections = dict(re.findall(r"^## (\d)\. (.*?)(?=^## |\Z)", text, re.M | re.S))
+        self.assertEqual(sorted(sections), [str(n) for n in range(1, 10)])
+        for number, name in enumerate(names, 1):
+            section = sections[str(number)]
+            self.assertIn(name, section.splitlines()[0])
             for field in FIVE_FIELDS:
                 self.assertIn(field, section, f"section {number} lacks {field}")
-            self.assertGreater(len(section), 300, f"section {number} looks empty")
+
+
+class RustReplacementPin(unittest.TestCase):
+    """Facts read from source. Rust is not built here."""
+
+    def test_rust_has_every_python_subcommand_and_the_listed_extras(self):
+        done = run([sys.executable, ROOT / "src/cli.py", "help"],
+                   dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
+        listed = done.stdout.split("commands: ", 1)[1]
+        python = {item.split()[0] for item in listed.split(", ")}
+        extras = {"serve", "mcp", "inspect", "release", "console", "doorway"}
+        self.assertEqual(rust_commands(), python | extras)
+        for name in python | extras:
+            self.assertIn(f"`{name}`", doc_text())
+
+    def test_mcp_tools_missing_from_rust_are_the_ones_listed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(base_env(tmp), A2A_RELAY_AUTOSTART="0",
+                       PYTHONDONTWRITEBYTECODE="1")
+            request = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+            done = subprocess.run(
+                [sys.executable, str(ROOT / "src/mcp_server.py")], env=env,
+                input=json.dumps(request) + "\n", text=True,
+                capture_output=True, timeout=30)
+        names = [tool["name"] for tool in
+                 json.loads(done.stdout.splitlines()[0])["result"]["tools"]]
+        rust = rust_sources()
+        missing = {name for name in names if f'"{name}"' not in rust}
+        self.assertEqual(missing, {
+            "list_artifacts", "get_artifact", "publish_artifact",
+            "artifact_inbox", "reply_to_comment", "resolve_comment"})
+        for name in missing:
+            self.assertIn(f"`{name}`", doc_text())
+        self.assertIn(f"exposes {len(names)} tools", doc_text())
+
+    def test_listed_rust_gaps_are_still_absent(self):
+        # Each entry: what the document says is missing, and whether source now has it.
+        rust = rust_sources()
+        artifactd = read("rust/src/http.rs")
+        package = read("scripts/package-native.sh")
+        gaps = {
+            "no autostart": "autostart" in rust.lower(),
+            "`/board/` is not served": '"/board' in rust,
+            "the Funnel Doorway has no Rust version": "funnel" in rust.lower(),
+            "`PRODUCTION_PUBLIC_KEYS` is empty": not re.search(
+                r"PRODUCTION_PUBLIC_KEYS:[^=]*= &\[\];", rust),
+            "does not check the `Host` header": "invalid_host" in artifactd,
+            "`artifactd` is not packaged or installed": any(
+                "artifactd" in text for text in (
+                    package, read("scripts/install-service.sh"),
+                    read("scripts/install-native-service.sh"))),
+        }
+        for phrase, present in gaps.items():
+            with self.subTest(gap=phrase):
+                self.assertFalse(present, f"update the inventory: {phrase}")
+                self.assertIn(phrase, doc_text())
+
+    def test_default_ports_that_collide_are_the_ones_listed(self):
+        self.assertIn("port=43125\n", read("scripts/install-native-service.sh"))
+        self.assertIn('serve.add_argument("--port", default=43125',
+                      read("src/funnel_doorway.py"))
+        self.assertIn("default_value_t = 43127",
+                      read("rust/relay/src/console_server.rs"))
+        self.assertIn('PORT + 1, "AGENT_ARTIFACTS_CONTENT_PORT"',
+                      read("src/artifact_store.py"))
+        self.assertIn("default port 43125 is also the default port", doc_text())
+        self.assertIn("console defaults to 43127", doc_text())
 
 
 class InstallServicePin(unittest.TestCase):
@@ -116,7 +196,7 @@ class InstallServicePin(unittest.TestCase):
                 self.assertFalse((home / "Library/LaunchAgents").exists())
                 self.assertFalse((home / ".config/systemd").exists())
 
-    def test_python_installer_defaults_are_unchanged_on_main(self):
+    def test_python_installer_defaults_are_unchanged(self):
         text = (ROOT / "scripts/install-service.sh").read_text(encoding="utf-8")
         self.assertIn("WITH_UPDATE_TIMER=1", text)
         self.assertIn("21600", text)
@@ -206,7 +286,7 @@ class McpAutostartPin(unittest.TestCase):
 
     def test_autostart_off_and_nonloopback_never_spawn_a_relay(self):
         # Gap pinned: Python MCP autostarts server.py detached for loopback
-        # URLs; the Rust `mcp` command on main has no autostart at all.
+        # URLs; the Rust `mcp` command has no autostart at all.
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
             home.mkdir()
@@ -241,7 +321,7 @@ class OnboardingPin(unittest.TestCase):
             self.assertFalse((home / ".config/systemd").exists())
 
 
-class NativeNotOnMainPin(unittest.TestCase):
+class NativeNotDefaultPin(unittest.TestCase):
     def test_default_installer_installs_python_runtime_not_native(self):
         # Finding 6 (#717): exercise the default launch path, not file
         # absence. The no-flag install runs in a temp HOME with fake
