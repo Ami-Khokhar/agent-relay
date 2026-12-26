@@ -121,7 +121,6 @@ class RustReplacementPin(unittest.TestCase):
         artifactd = read("rust/src/http.rs")
         package = read("scripts/package-native.sh")
         gaps = {
-            "no autostart": "autostart" in rust.lower(),
             "the Funnel Doorway has no Rust version": "funnel" in rust.lower(),
             "`PRODUCTION_PUBLIC_KEYS` is empty": not re.search(
                 r"PRODUCTION_PUBLIC_KEYS:[^=]*= &\[\];", rust),
@@ -285,8 +284,8 @@ class McpAutostartPin(unittest.TestCase):
         return done.stdout.splitlines()
 
     def test_autostart_off_and_nonloopback_never_spawn_a_relay(self):
-        # Gap pinned: Python MCP autostarts server.py detached for loopback
-        # URLs; the Rust `mcp` command has no autostart at all.
+        # Python MCP autostarts server.py detached for loopback URLs. The Rust
+        # `mcp` command's autostart is tested in rust/relay/tests/tool_parity.py.
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
             home.mkdir()

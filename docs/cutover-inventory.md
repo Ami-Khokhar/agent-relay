@@ -31,10 +31,6 @@ moves without this document changing with it.
   `~/.config/agent-relay/agents.json`, else checkout `config/agents.json`;
   logs `~/.local/state/agent-relay/relay.log` and `artifacts.log`.
 - **Missing behavior:** the daemon itself differs from `src/server.py`.
-  - In progress on #698: the read-only sandbox (a `"sandbox": true` profile
-    refuses read-only tasks with `read_only_unsupported`), workflow step
-    fields, `/healthz` limits (it answers `ok`, `revision` and `schema` only),
-    and reload on `SIGHUP` (`POST /v1/admin/reload` already works).
   - The checkout registry fallback needs a binary that is still inside its
     checkout. An installed binary needs the user registry or a named one.
   - Its default state directory is `~/.local/state/agent-relay-native`, so it
@@ -126,9 +122,11 @@ moves without this document changing with it.
   protocol `2025-06-18`, also serves `2026-07-28`, and embeds the skill files.
 - **State location:** client config (command, environment, `A2A_RELAY_URL`); the
   token file as in section 4; autostart log
-  `~/.local/state/agent-relay/relay.log` (Python only).
-- **Missing behavior:** no autostart, so a tool call against a stopped relay
-  fails. It has the same 58 tools. It handles one request at a time, so an
+  `~/.local/state/agent-relay/relay.log` (Python) or
+  `~/.local/state/agent-relay-native/relay.log` (Rust).
+- **Missing behavior:** it starts `agent-relay serve` as Python starts
+  `server.py`, but only when there is a registry; without one it says which file
+  to create. It has the same 58 tools. It handles one request at a time, so an
   `artifact_inbox` long poll delays the next call, and its artifact calls ignore
   `AGENT_RELAY_HTTP_TIMEOUT_MS` and proxy variables.
 - **Smoke command:** `printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | A2A_RELAY_AUTOSTART=0 python3 src/mcp_server.py`,
@@ -227,14 +225,12 @@ moves without this document changing with it.
 
 The list is in the order the work should be done.
 
-1. `agent-relay serve`: finish the read-only sandbox, the workflow step fields, the `/healthz` limits and `SIGHUP` reload (in progress on #698).
-2. `agent-relay serve`: decide how it picks up the Python state directory (#698).
-3. `agent-relay mcp`: add relay autostart (#698).
-4. `agent-relay` command: install the binary as the wrapper (#698).
-5. `artifactd`: check the `Host` header before anything runs it by default (#776).
-6. `artifactd`: package it and install it as a service (#698).
-7. `install-native-service.sh`: add an upgrade path from the Python service that keeps state, installs the wrapper, offers a health check and does not take the Funnel Doorway's port (#698).
-8. `scripts/package-native.sh` and releases: provision the production signing key and publish a signed release that carries native archives (#751).
-9. `scripts/update.sh` and the update timer: replace pull and restart with the release flow, and remove the old timer during the switch (#698, #751).
-10. `setup.sh`: provide setup without Python, with registrations that start `agent-relay mcp` (#698).
-11. `funnel_doorway` and `doorway_edge`: port them or decide that they stay in Python (#698, #544).
+1. `agent-relay serve`: decide how it picks up the Python state directory (#698).
+2. `agent-relay` command: install the binary as the wrapper (#698).
+3. `artifactd`: check the `Host` header before anything runs it by default (#776).
+4. `artifactd`: package it and install it as a service (#698).
+5. `install-native-service.sh`: add an upgrade path from the Python service that keeps state, installs the wrapper, offers a health check and does not take the Funnel Doorway's port (#698).
+6. `scripts/package-native.sh` and releases: provision the production signing key and publish a signed release that carries native archives (#751).
+7. `scripts/update.sh` and the update timer: replace pull and restart with the release flow, and remove the old timer during the switch (#698, #751).
+8. `setup.sh`: provide setup without Python, with registrations that start `agent-relay mcp` (#698).
+9. `funnel_doorway` and `doorway_edge`: port them or decide that they stay in Python (#698, #544).

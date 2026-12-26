@@ -32,7 +32,7 @@ pub(crate) fn checkout(executable: &std::path::Path) -> Option<std::path::PathBu
 pub(crate) fn create_token_file() -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    if env_first(&["AGENT_RELAY_TOKEN", "A2A_RELAY_TOKEN"]).is_some_and(|v| !v.trim().is_empty()) {
+    if token_from_environment().is_some() {
         return Ok(());
     }
     let path = token_path().ok_or("relay token unavailable")?;
@@ -96,19 +96,27 @@ pub(crate) fn info(executable: &std::path::Path) -> String {
     )
 }
 
+fn token_from_environment() -> Option<String> {
+    let value = env_first(&["AGENT_RELAY_TOKEN", "A2A_RELAY_TOKEN"])?;
+    Some(value.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
 pub(crate) fn token() -> Result<String, String> {
-    if let Some(v) = env_first(&["AGENT_RELAY_TOKEN", "A2A_RELAY_TOKEN"]) {
-        if !v.trim().is_empty() {
-            return Ok(v.trim().to_owned());
-        }
+    if let Some(value) = token_from_environment() {
+        return Ok(value);
     }
     let path = token_path().ok_or("relay token unavailable")?;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let mut f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)
-        .map_err(|_| "relay token unavailable")?;
+        .open(&path)
+        .map_err(|_| {
+            format!(
+                "relay token unavailable: no readable token file at {}",
+                path.display()
+            )
+        })?;
     let m = f.metadata().map_err(|_| "relay token unavailable")?;
     if !m.is_file() || !private_token(m.uid(), unsafe { libc::geteuid() }, m.mode(), m.len()) {
         return Err("unsafe relay token file".into());
@@ -281,7 +289,7 @@ pub fn task_request(
             .trim()
             .to_owned()
     } else {
-        token()?
+        owner_token()?
     };
     send_request(
         method,
@@ -324,7 +332,32 @@ pub(crate) fn owner_request(
     {
         return Err("invalid relay path".into());
     }
-    send_request(method, path, body, token()?, timeout)
+    send_request(method, path, body, owner_token()?, timeout)
+}
+
+/// The owner's token. A first run has none until the relay it starts on demand creates it.
+fn owner_token() -> Result<String, RequestError> {
+    let missing = |path| std::fs::symlink_metadata(path).is_err();
+    if token_from_environment().is_none() && token_path().is_some_and(missing) {
+        start_relay(&base_url()?)?;
+    }
+    Ok(token()?)
+}
+
+/// `true` once a relay answers. An error names what kept one from being started.
+fn start_relay(base: &Url) -> Result<bool, RequestError> {
+    crate::autostart::maybe_start(base).map_err(|message| RequestError {
+        code: None,
+        transport: true,
+        reply: Some(serde_json::json!({"error": "relay_unreachable", "message": message})),
+        message,
+    })
+}
+
+fn refused(error: &ureq::Error) -> bool {
+    std::iter::successors(Some(error as &dyn std::error::Error), |e| e.source())
+        .filter_map(|e| e.downcast_ref::<std::io::Error>())
+        .any(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
 }
 
 fn send_request(
@@ -347,10 +380,15 @@ fn send_request(
     let req = agent
         .request(method, url.as_str())
         .set("Authorization", &format!("Bearer {credential}"));
-    let response = match body {
-        Some(v) => req.send_json(v),
-        None => req.call(),
+    let send = || match body {
+        Some(v) => req.clone().send_json(v),
+        None => req.clone().call(),
     };
+    let mut response = send();
+    // Only a refused connection is sent again: not a byte of it reached a relay.
+    if matches!(&response, Err(e) if refused(e)) && start_relay(&base)? {
+        response = send();
+    }
     let response = match response {
         Ok(r) => r,
         Err(ureq::Error::Status(code, response)) => {

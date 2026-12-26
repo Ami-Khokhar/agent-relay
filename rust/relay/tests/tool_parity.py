@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import select
 import signal
 import socket
 import subprocess
@@ -11,6 +12,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'test'))
@@ -496,6 +498,130 @@ class ArtifactTools(ToolParity):
             self.assert_refused_to_credentials(name, {})
         self.assertEqual(self.call('rust', 'list_artifacts', env={'AGENT_RELAY_TEAM_TOKEN': 'synthetic'}),
                          (-32602, None))
+
+
+class Autostart(unittest.TestCase):
+    """`agent-relay mcp` starts a stopped loopback relay, as Python's MCP server does."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        # A private path to the binary tells this test's daemons from every other process.
+        self.binary = self.home / 'agent-relay'
+        os.link(BINARY, self.binary)
+        self.config = self.home / '.config/agent-relay'
+        self.config.mkdir(parents=True)
+        (self.config / 'token').write_text(TOKEN)
+        (self.config / 'token').chmod(0o600)
+        (self.config / 'agents.json').write_text(json.dumps({'agents': [ToolParity.agent]}))
+        self.url = 'http://127.0.0.1:%d' % free_port()
+        self.log = self.home / '.local/state/agent-relay-native/relay.log'
+        self.addCleanup(self.stop_daemons)
+
+    def daemons(self):
+        rows = subprocess.run(['ps', '-axww', '-o', 'pid=,command='], capture_output=True,
+                              text=True, check=True).stdout.splitlines()
+        return [int(row.split()[0]) for row in rows
+                if row.split(None, 1)[1:] == ['%s serve' % self.binary]]
+
+    def stop_daemons(self):
+        deadline = time.monotonic() + 10
+        while self.daemons() and time.monotonic() < deadline:
+            for pid in self.daemons():
+                os.kill(pid, signal.SIGTERM)
+            time.sleep(.05)
+        self.assertEqual(self.daemons(), [])
+
+    def client(self, name, env=None, args=None, **options):
+        base = {k: v for k, v in os.environ.items() if not k.startswith(('AGENT_RELAY_', 'A2A_'))}
+        base.update({'HOME': str(self.home), 'AGENT_RELAY_URL': self.url, 'PATH': '/usr/bin:/bin'})
+        base.update(env or {})
+        proc = subprocess.Popen([str(self.binary), 'mcp'], env=base, text=True, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
+        request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                   'params': {'name': name, 'arguments': args or {}}}
+        proc.stdin.write(json.dumps(request) + '\n')
+        proc.stdin.flush()
+        return proc
+
+    def finish(self, proc):
+        # Returns only once every holder of stdout and stderr is gone.
+        out, err = proc.communicate(timeout=30)
+        self.assertEqual(proc.returncode, 0, err)
+        result = json.loads(out.splitlines()[0])['result']
+        return bool(result.get('isError')), result['content'][0]['text']
+
+    def test_a_tool_call_starts_a_detached_relay(self):
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        try:
+            failed, text = self.finish(self.client('list_agents', pass_fds=[write]))
+        finally:
+            os.close(write)
+        self.assertFalse(failed, text)
+        self.assertIn('echo', text)
+        [pid] = self.daemons()
+        self.assertEqual(os.getsid(pid), pid)
+        self.assertTrue(select.select([read], [], [], 5)[0], 'the daemon holds a pipe of its client')
+        self.assertTrue(self.log.is_file())
+        with urlopen(self.url + '/healthz', timeout=5) as reply:
+            self.assertEqual(reply.status, 200)
+
+    def test_owner_tools_and_team_participants_start_it_too(self):
+        failed, text = self.finish(self.client('list_sessions'))
+        self.assertFalse(failed, text)
+        self.stop_daemons()
+        team = self.client('get_team', {'AGENT_RELAY_TEAM_TOKEN': 'synthetic',
+                                        'AGENT_RELAY_PARENT_TASK_ID': 'synthetic'},
+                           {'teamId': 'synthetic'})
+        team.communicate(timeout=30)
+        self.assertEqual(len(self.daemons()), 1)
+
+    def test_two_clients_start_one_relay(self):
+        clients = [self.client('list_sessions') for _ in range(2)]
+        for failed, text in map(self.finish, clients):
+            self.assertFalse(failed, text)
+        deadline = time.monotonic() + 5
+        while len(self.daemons()) > 1 and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertEqual(len(self.daemons()), 1)
+
+    def assert_nothing_started(self, name, env=None):
+        failed, text = self.finish(self.client(name, env))
+        self.assertTrue(failed, text)
+        self.assertEqual(self.daemons(), [])
+        self.assertFalse(self.log.exists())
+        return text
+
+    def test_switches_workers_and_other_hosts_start_nothing(self):
+        for env in ({'AGENT_RELAY_AUTOSTART': '0'}, {'A2A_RELAY_AUTOSTART': 'Off'},
+                    {'AGENT_RELAY_URL': 'http://192.0.2.10:9'}):
+            with self.subTest(env=env):
+                self.assert_nothing_started('list_sessions', env)
+        worker = {'AGENT_RELAY_WORKER_TOKEN': 'synthetic', 'AGENT_RELAY_PARENT_TASK_ID': 'synthetic'}
+        self.assert_nothing_started('list_agents', worker)
+        # Only the MCP server starts a relay: the command line reports the refusal.
+        env = {k: v for k, v in os.environ.items() if not k.startswith(('AGENT_RELAY_', 'A2A_'))}
+        env.update(HOME=str(self.home), AGENT_RELAY_URL=self.url)
+        done = subprocess.run([str(self.binary), 'status'], env=env, capture_output=True, timeout=30)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(self.daemons(), [])
+
+    def test_a_first_run_creates_the_token(self):
+        (self.config / 'token').unlink()
+        failed, text = self.finish(self.client('list_agents'))
+        self.assertFalse(failed, text)
+        self.assertEqual((self.config / 'token').stat().st_mode & 0o777, 0o600)
+
+    def test_a_missing_registry_is_named_and_starts_nothing(self):
+        (self.config / 'agents.json').unlink()
+        for name in ('list_sessions', 'list_agents'):
+            self.assertIn('was not started: registry not found', self.assert_nothing_started(name))
+        (self.config / 'token').unlink()
+        for name in ('list_sessions', 'list_agents'):
+            self.assertIn('was not started: registry not found', self.assert_nothing_started(name))
+        self.assertEqual(list(self.config.iterdir()), [])
 
 
 class AdminReload(ToolParity):
