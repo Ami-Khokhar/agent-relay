@@ -27,9 +27,16 @@ enum RouteContext<'a> {
     Team(TeamContext<'a>),
 }
 
+/// What a team attempt was admitted with. Its prompt says so already, so a reload cannot change it.
+struct TeamAdmission {
+    role: Value,
+    channel: bool,
+}
+
 struct Task {
     data: Value,
     request: Value,
+    team: Option<TeamAdmission>,
     cancel: Arc<AtomicBool>,
     token: Option<String>,
     active: bool,
@@ -629,7 +636,7 @@ impl Engine {
             return Ok(false);
         }
         self.record_team(&data);
-        s.tasks.insert(entry.task_id.clone(), Task { data: data.clone(), request, cancel: Arc::new(AtomicBool::new(false)), token: None, active: false, http: false, team_revoked: false, delegator, policy, workspace, session_scope });
+        s.tasks.insert(entry.task_id.clone(), Task { data: data.clone(), request, team: None, cancel: Arc::new(AtomicBool::new(false)), token: None, active: false, http: false, team_revoked: false, delegator, policy, workspace, session_scope });
         s.queue.push_back(entry.task_id.clone());
         self.drain(&mut s);
         Ok(true)
@@ -838,8 +845,12 @@ impl Engine {
             }
             let agents = self.agents();
             let agent = agents.iter().find(|a| a["id"] == task.data["agentId"]);
+            let channel_changed = |a: &&Value| {
+                task.team.as_ref().is_some_and(|team| team.channel != (a["communication"] != "none"))
+            };
             let refusal = match agent {
                 None => Some("unknown_agent".to_owned()),
+                Some(a) if channel_changed(&a) => Some("team_communication_changed: the worker team channel was enabled or disabled after admission; review its configuration and submit a new request".to_owned()),
                 Some(a) => entry_refusal(a, &task.data).map(|(code, message)| match message.as_str() {
                     "" => code,
                     _ => format!("{code}: {message}"),
@@ -858,14 +869,10 @@ impl Engine {
                 continue;
             }
             let agent = agent.cloned().unwrap_or(Value::Null);
-            // The record names what runs: a reload may have replaced the instructions.
-            let role = if task.data["attemptId"].is_string() {
-                agent["_roles"][task.data["role"].as_str().unwrap_or("")].clone()
-            } else {
-                agent["_role"].clone()
-            };
-            if role.is_object() {
-                record_role(&mut task.data, &role);
+            let team_role = task.team.as_ref().map(|team| team.role.clone());
+            // The record names what runs: a reload may have replaced the default instructions.
+            if let Some(role) = agent.get("_role").filter(|_| team_role.is_none()) {
+                record_role(&mut task.data, role);
             }
             task.data["status"] = json!("running");
             task.data["startedAt"] = json!(now());
@@ -897,7 +904,7 @@ impl Engine {
             if let Ok(args) = crate::agent_options::resolve(&agent, &data["options"]) {
                 data["_extra_args"] = json!(args);
             }
-            if data["attemptId"].is_string() {
+            if let Some(role) = team_role {
                 data["_team_role"] = role;
                 data["_team_role_precomposed"] = json!(true);
             }
@@ -1655,6 +1662,13 @@ impl Engine {
                 Task {
                     data: data.clone(),
                     request,
+                    team: match context {
+                        RouteContext::Team(team) => Some(TeamAdmission {
+                            role: team.role.cloned().unwrap_or(Value::Null),
+                            channel: entry["communication"] != "none",
+                        }),
+                        _ => None,
+                    },
                     cancel: cancel.clone(),
                     token: None,
                     active: false,
@@ -1864,6 +1878,7 @@ mod tests {
         Task {
             data: json!({"id":id,"rootTaskId":root,"status":status,"createdAt":id}),
             request: json!({}),
+            team: None,
             cancel: Arc::new(AtomicBool::new(false)),
             token: None,
             active,
