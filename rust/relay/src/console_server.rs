@@ -396,7 +396,7 @@ fn release_section(cfg: &Console, now: i64) -> Value {
         .clone()
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
     let fallback = json!({"currentVersion": installed, "installedVersion": installed, "enabled": true, "jitterSeconds": 0, "lastCheckAt": null, "nextCheckAt": null, "pending": [], "approved": null, "skippedVersions": [], "available": false});
-    let Ok(state) = crate::release_notices::store_dir() else { return fallback };
+    let Ok(state) = crate::release_notices::owner_state_dir() else { return fallback };
     let installation = match &cfg.release_installation {
         Some(path) => crate::release_notices::installation_id(path),
         None => crate::release_notices::default_installation(),
@@ -414,7 +414,7 @@ fn release_section(cfg: &Console, now: i64) -> Value {
     list
 }
 fn release_identity(cfg: &Console) -> Result<(PathBuf, String, String), String> {
-    let state = crate::release_notices::store_dir()?;
+    let state = crate::release_notices::owner_state_dir()?;
     let installation = match &cfg.release_installation {
         Some(path) => crate::release_notices::installation_id(path)?,
         None => crate::release_notices::default_installation()?,
