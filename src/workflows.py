@@ -476,8 +476,6 @@ class WorkflowEngine:
         self._events = []
         self._seq = 0
 
-    # ------------------------------------------------------------------ public API
-
     def submit(self, spec, refusal=None):
         """Validate and start a workflow. Returns ``(http_status, body)``.
 
@@ -767,8 +765,6 @@ class WorkflowEngine:
                 if remaining <= 0:
                     return []
                 self._condition.wait(remaining)
-
-    # -------------------------------------------------------------- run internals
 
     def _new_workflow(self, spec, request_id, workflow_id=None):
         workflow_id = workflow_id or "wf-" + uuid.uuid4().hex
@@ -1155,8 +1151,6 @@ class WorkflowEngine:
             del self._events[:len(self._events) - MAX_EVENT_FEED]
         self._condition.notify_all()
 
-    # ------------------------------------------------------------------- journaling
-
     def _journal_path(self, workflow_id):
         return self._state_dir / "workflows" / f"{workflow_id}.jsonl"
 
@@ -1199,8 +1193,6 @@ class WorkflowEngine:
         if not isinstance(spec, dict) or "ancestors" not in spec:
             return None
         return {"spec": spec, "outputs": outputs}
-
-    # ------------------------------------------------------------------- presentation
 
     def _public(self, workflow, detail, view=None, step=None):
         if workflow is None:
