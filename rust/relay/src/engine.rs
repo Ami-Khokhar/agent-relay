@@ -2028,7 +2028,7 @@ mod tests {
             id = body["id"].as_str().unwrap().to_owned();
             assert!(matches!(body["status"].as_str(), Some("completed" | "failed")), "{body}");
         }
-        let journal = (0..50).find_map(|_| crate::journal::Journal::open(&dir).ok().or_else(|| { std::thread::sleep(Duration::from_millis(50)); None })).unwrap();
+        let journal = crate::journal::reopen(&dir);
         let engine = Engine::new(agents(), journal, &dir).unwrap();
         let (status, replay) = engine.route("POST", "/v1/tasks", &BTreeMap::new(), json!({"agentId":"echo","input":"hi","requestId":"cross-1"}), None);
         assert_eq!(status, 200, "{replay}");
@@ -2064,7 +2064,7 @@ mod tests {
                 if key != "never-started" { journal.record(&task, "owner").unwrap(); }
             }
         }
-        let engine = Engine::new(agents(), crate::journal::Journal::open(&dir).unwrap(), &dir).unwrap();
+        let engine = Engine::new(agents(), crate::journal::reopen(&dir), &dir).unwrap();
         for key in ["ran", "from-queue"] {
             let (status, replay) = engine.route("POST", "/v1/tasks", &BTreeMap::new(), request(key), None);
             assert_eq!((status, &replay["id"], &replay["status"]), (200, &json!(format!("task-{key}")), &json!("interrupted")), "{replay}");
