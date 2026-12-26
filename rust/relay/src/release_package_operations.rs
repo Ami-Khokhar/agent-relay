@@ -1260,7 +1260,7 @@ mod tests {
             manifest_digest: f.binding["identity"]["manifestDigest"].as_str().unwrap().into(),
             notes: "notes".into(), expires_at: now + 3600,
             affected_versions: vec![], data_schema: 2, reads_data_schemas: vec![1, 2],
-            artifact_name: "agent-relay-linux-x86_64.tar.gz".into(), artifact_size: 10,
+            artifact_name: "agent-relay-native-linux-x86_64.tar.gz".into(), artifact_size: 10,
         };
         store_candidate(&f.state, &installation, "1.2.0", &cand, now).unwrap();
         approve_verified(&f.state, &installation, &cand, Surface::Cli, now).unwrap();

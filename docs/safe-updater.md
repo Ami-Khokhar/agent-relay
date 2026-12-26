@@ -254,6 +254,12 @@ archive and manifest, writes version, platform, schema compatibility and
 those digests into the payload, signs with a private key read from a
 0600 file outside this repository, then stages and verifies both output
 files privately before placing them in the required empty output directory.
+The archive name must be the release file from `scripts/package-native.sh`
+(`agent-relay-native-{linux,macos}-{x86_64,arm64}.tar.gz`). Pass
+`--severity`, `--category`, and `--affected-versions` when the release is
+not routine maintenance. A critical security release uses
+`--severity critical --category security` and lists the vulnerable
+versions in `--affected-versions`. Unset `CARGO_BUILD_TARGET` first.
 Pass `--trust-file PATH` to verify against an independently approved public
 trust store. Without it, verification uses the generated trust file and the
 script prints `SELF-CHECK ONLY`; that output must be independently verified
