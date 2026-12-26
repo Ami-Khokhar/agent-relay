@@ -50,10 +50,10 @@ class EdgeTests(unittest.TestCase):
             server.path = path
             slow = stack.enter_context(socket.create_connection(server.server_address))
             slow.sendall(b"POST ")
-            def call(name, bearer=key, host="relay.example.ts.net"):
+            def call(name, bearer=key, host="relay.example.ts.net", args=None, path="/mcp"):
                 with contextlib.closing(HTTPConnection(*server.server_address, timeout=2)) as client:
-                    client.request("POST", "/mcp", json.dumps({
-                        "jsonrpc": "2.0", "method": "tools/call", "id": 1, "params": {"name": name}
+                    client.request("POST", path, json.dumps({
+                        "jsonrpc": "2.0", "method": "tools/call", "id": 1, "params": {"name": name, "arguments": args or {}}
                     }), {"Host": host, "Authorization": "Bearer "+bearer, "Content-Type": "application/json"})
                     response = client.getresponse()
                     return response.status, response.read()
@@ -64,6 +64,17 @@ class EdgeTests(unittest.TestCase):
             self.assertEqual(json.loads(json.loads(body)["result"]["content"][0]["text"]),
                              {"profiles": ["safe"]})
             self.assertIn(b"tool_not_allowed", call("approve")[1])
+            # An expired credential and a missing credential cannot reach the broker.
+            expired = d.issue(db, "expired", ["safe"], d.profiles_at(root), now=1, ttl=1)
+            self.assertEqual(call("list_profiles", expired)[0], 401)
+            self.assertEqual(call("list_profiles", "")[0], 401)
+            # A valid scoped key cannot submit an unscoped profile.
+            scoped = d.issue(db, "scoped", ["safe"], d.profiles_at(root))
+            self.assertIn(b"profile_not_allowed", call("submit_job", scoped,
+                          args={"profile": "toy", "requestId": "r1"})[1])
+            for path in ("/v1/tasks", "/board", "/artifacts"):
+                self.assertNotEqual(call("list_profiles", path=path)[0], 200)
+            self.assertEqual(db.execute("SELECT count(*) FROM jobs").fetchone()[0], 0)
             d.revoke(db, "client")
             self.assertEqual(call("list_profiles")[0], 401)
 
