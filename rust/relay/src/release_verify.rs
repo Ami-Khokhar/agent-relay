@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const MAX_CLOCK_SKEW_SECS: i64 = 300;
 const MAX_VALIDITY_SECS: i64 = 30 * 24 * 60 * 60;
 const EXPIRED: &str = "release metadata has expired";
-const NOT_NEWER: &str = "release version is not newer than installed version";
+pub(crate) const NOT_NEWER: &str = "release version is not newer than installed version";
 const STALE_SEQUENCE: &str = "stale release sequence";
 const OLDER_THAN_KNOWN: &str = "release version older than highest known version";
 
@@ -21,7 +21,7 @@ const OLDER_THAN_KNOWN: &str = "release version older than highest known version
 /// release is no longer on offer. A feed keeps old releases, so one of these
 /// must not fail the check for the others.
 pub(crate) fn no_longer_offered(error: &str) -> bool {
-    [EXPIRED, NOT_NEWER, STALE_SEQUENCE, OLDER_THAN_KNOWN].contains(&error)
+    [EXPIRED, STALE_SEQUENCE, OLDER_THAN_KNOWN].contains(&error)
 }
 
 /// Anti-rollback state persisted by B in the notice store.
