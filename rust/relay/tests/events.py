@@ -46,7 +46,9 @@ class EventServiceTest(unittest.TestCase):
         env = dict(os.environ, AGENT_RELAY_STATE_DIR=str(root / 'state'),
                    AGENT_RELAY_TOKEN=TOKEN, AGENT_RELAY_PORT=str(self.port),
                    AGENT_RELAY_AGENTS_FILE=str(agents),
-                   AGENT_RELAY_PREFERENCES_FILE=str(root / 'preferences.json'))
+                   AGENT_RELAY_PREFERENCES_FILE=str(root / 'preferences.json'),
+                   XDG_STATE_HOME=str(root / 'xdg-state'),
+                   XDG_CONFIG_HOME=str(root / 'xdg-config'))
         for key in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN',
                     'AGENT_RELAY_PARENT_TASK_ID', 'AGENT_RELAY_URL'):
             env.pop(key, None)
