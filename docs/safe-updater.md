@@ -205,13 +205,15 @@ When the candidate's signed metadata does not both read and write the running
 build's `CURRENT_DATA_SCHEMA` (`dataSchema == CURRENT_DATA_SCHEMA` and
 `readsDataSchemas` contains it), preflight takes a snapshot before any phase
 transition or executable swap: SQLite backup-API copies of
-`executions.sqlite3`/`teams.sqlite3` (integrity-checked) plus `agents.json`,
-`app-schema.json`, and `artifacts/` (modes preserved, symlinks refused) under
+`executions.sqlite3`/`teams.sqlite3` (integrity-checked) from the daemon's
+state directory plus the service's agents file, and `app-schema.json` and
+`artifacts/` from the updater's (modes preserved, symlinks refused) under
 `$STATE/update/<transactionId>/snapshot/` with an
 `agent-relay.release-snapshot/v1` manifest recording digests, sizes, modes,
 transaction, revision, and identity digest. Free space is checked with
 `statvfs` first (snapshot bytes x 1.1 plus 16 MiB); on shortage activation is
 refused with `insufficient_space_for_snapshot` before anything is written.
+Activation is also refused when `executions.sqlite3` is not found.
 Preflight records the `snapshotRequired` decision in the transaction journal
 before creating the snapshot, and a later preflight cannot downgrade a
 journaled `true` to `false`. A candidate that reads the old schema but writes
@@ -234,13 +236,15 @@ migration, rollback restores the prior executable through the existing swap
 and restores only this transaction's verified snapshot, re-verifying
 digests before copying anything back. A journaled `snapshotRequired=true`
 with a missing manifest refuses rollback before either the executable or data
-is changed, leaving `recovery_required`; the verified snapshot is checked
-before the swap and copied after it. Once `activated` is durable, cleanup
+is changed, leaving `recovery_required`; the verified snapshot is checked and
+copied back before the swap. Rollback replaces databases only while it holds the
+daemon's `executions.lock`, and skips them when the prior relay is still
+running, because the candidate never opened them. Once `activated` is durable, cleanup
 failures never reopen or restore a snapshot: committed user work is never
 rolled back. If neither version proves healthy, the journal stays
 `recovery_required`, admission stays closed, and `status-native` names the
 snapshot and the recovery command to run. Snapshot and transaction
-artifacts are cleaned up only after a durable terminal outcome
+artifacts are deleted only after a durable terminal outcome
 (`activated`/`rolled_back`), by the existing clear step.
 
 ## Relation to the legacy updater and to automatic checks
