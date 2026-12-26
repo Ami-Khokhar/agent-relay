@@ -90,6 +90,8 @@ fn dispatch(peer_id: &str, body: &Value, request_id: &str) -> (u16, Value) {
                     let _ = db.set_stale(peer_id, request_id, false);
                 }
             }
+            // An event that overtook this answer found no row with its task ID.
+            recorded_events(remote["id"].as_str().unwrap_or("")).iter().for_each(refresh_from_event);
             (200, remote)
         }
         Err(e) => {
@@ -147,23 +149,19 @@ pub fn accept_peer_task(engine: &std::sync::Arc<crate::engine::Engine>, peer: &V
                 let _ = db.put(request_id, peer_id, &owner, task["id"].as_str(), task["id"].as_str(), task["status"].as_str().unwrap_or("queued"), &task);
             }
         }
-        send_earlier_events(task["id"].as_str().unwrap_or(""));
+        // Events recorded before the row existed were withheld from a peer limited to projects.
+        // The outbound queue ignores the ones it already holds.
+        recorded_events(task["id"].as_str().unwrap_or("")).iter().for_each(crate::peer_delivery::enqueue_local);
     }
     (status, task)
 }
 
-/// Events recorded before the submission row existed were withheld from a peer limited to
-/// projects. Offer them again; the outbound queue ignores what it already holds.
-fn send_earlier_events(task_id: &str) {
-    let events = match crate::events::store() {
-        Ok(guard) => guard.as_ref().map(|s| s.for_task(task_id)),
-        Err(e) => Some(Err(e)),
-    };
-    match events {
-        Some(Ok(events)) => events.iter().for_each(crate::peer_delivery::enqueue_local),
-        Some(Err(e)) => eprintln!("relay: earlier task events not sent: {e}"),
-        None => {}
-    }
+fn recorded_events(task_id: &str) -> Vec<Value> {
+    let events = crate::events::store().and_then(|guard| guard.as_ref().map_or(Ok(vec![]), |s| s.for_task(task_id)));
+    events.unwrap_or_else(|e| {
+        eprintln!("relay: events of task {task_id} not read: {e}");
+        vec![]
+    })
 }
 
 pub fn cancel_remote(request_id: &str) -> (u16, Value) {
