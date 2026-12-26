@@ -88,6 +88,28 @@ pub(crate) fn read_task(
     );
     client::task_request("GET", &path, None, wait_ms)
 }
+/// Sends a request that waits, once more at the relay's limit when it refuses the wait as too
+/// long. `wait` is left at the wait that was last sent.
+fn waiting(
+    wait: &mut u64,
+    send: impl Fn(u64) -> Result<Value, client::RequestError>,
+) -> Result<Value, client::RequestError> {
+    let reply = send(*wait);
+    if !matches!(&reply, Err(e) if e.code.as_deref() == Some("invalid_wait")) {
+        return reply;
+    }
+    let health = client::base_url()
+        .ok()
+        .and_then(|base| client::health(&base, std::time::Duration::from_secs(10)));
+    // An older relay reports no limits; its own was fixed.
+    match health.map(|h| h["limits"]["maxWaitMs"].as_u64().unwrap_or(600_000)) {
+        Some(limit) if limit > 0 && limit < *wait => {
+            *wait = limit;
+            send(limit)
+        }
+        _ => reply,
+    }
+}
 fn required<'a>(a: &'a Map<String, Value>, k: &str, max: usize) -> Result<&'a str, (i32, String)> {
     let s = a
         .get(k)
@@ -279,19 +301,24 @@ pub fn call(name: &str, args: &Map<String, Value>, schema: &Value) -> Result<Val
             )
         }
     };
+    let asked = wait;
     let response = match name {
         "get_task" => read_task(
             args["taskId"].as_str().unwrap(),
             args.get("includeInput") == Some(&json!(true)),
             0,
         ),
-        "wait_task" => read_task(args["taskId"].as_str().unwrap(), false, wait),
-        _ => client::task_request(
-            method,
-            &path,
-            if method == "POST" { Some(&body) } else { None },
-            wait,
-        ),
+        "wait_task" => waiting(&mut wait, |ms| {
+            read_task(args["taskId"].as_str().unwrap(), false, ms)
+        }),
+        "delegate" => waiting(&mut wait, |ms| {
+            let mut body = body.clone();
+            if ms > 0 {
+                body["waitMs"] = json!(ms);
+            }
+            client::task_request(method, &path, Some(&body), ms)
+        }),
+        _ => client::task_request(method, &path, None, 0),
     };
     match response {
         Err(e) => Ok(error(e.to_string())),
@@ -302,20 +329,23 @@ pub fn call(name: &str, args: &Map<String, Value>, schema: &Value) -> Result<Val
                 && v.get("waitExpired").is_none()
             {
                 if let Some(id) = v["id"].as_str().map(str::to_owned) {
-                    match client::task_request(
-                        "GET",
-                        &format!("/v1/tasks/{}?waitMs={wait}", enc(&id)),
-                        None,
-                        wait,
-                    ) {
+                    match waiting(&mut wait, |ms| {
+                        let path = format!("/v1/tasks/{}?waitMs={ms}", enc(&id));
+                        client::task_request("GET", &path, None, ms)
+                    }) {
                         Ok(w) => v = w,
                         Err(e) => {
+                            wait = asked;
                             v["waitFailed"] = json!(true);
                             let code = e.code.as_deref().unwrap_or("wait_failed");
                             v["waitError"] = json!({"error":code,"message":format!("the task was created as {id} and its wait failed: {e}. Do not submit it again; call wait_task with this taskId")});
                         }
                     }
                 }
+            }
+            if wait < asked {
+                v["waitMs"] = json!(wait);
+                v["waitClamped"] = json!(true);
             }
             let link = if name == "delegate" && v["notify"].as_str() != Some("silent") {
                 v["id"].as_str().map(str::to_owned)

@@ -5529,7 +5529,7 @@ class LegacyHomeParity(unittest.TestCase):
             ('directory token path', dict(kind='dir', mode=0o700), False,
              {'python': 'cannot load the API token', 'rust': 'unsafe relay token file'}),
             ('empty token file', dict(value=''), False,
-             {'python': 'is empty', 'rust': 'relay token unavailable'}),
+             {'python': 'is empty', 'rust': 'is empty'}),
         ]
         for label, kwargs, accepted, errors in cases:
             for kind in ('python', 'rust'):

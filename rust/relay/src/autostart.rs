@@ -3,7 +3,8 @@
 use crate::client::env_first;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -31,28 +32,21 @@ fn wanted() -> bool {
 }
 
 fn healthy(base: &Url) -> bool {
-    ureq::AgentBuilder::new()
-        .redirects(0)
-        .try_proxy_from_env(false)
-        .timeout(Duration::from_millis(500))
-        .build()
-        .get(&format!("{base}healthz"))
-        .call()
-        .is_ok_and(|reply| reply.status() < 300)
+    crate::client::health(base, Duration::from_millis(500)).is_some()
 }
 
-fn spawn(base: &Url) -> std::io::Result<()> {
-    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let state = home.join(".local/state/agent-relay-native");
+fn spawn(base: &Url, log_path: &Path) -> std::io::Result<Child> {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let state = log_path.parent().unwrap_or(&home);
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(&state)?;
+        .create(state)?;
     let log = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
         .mode(0o600)
-        .open(state.join("relay.log"))?;
+        .open(log_path)?;
     let mut command = Command::new(std::env::current_exe()?);
     command
         .arg("serve")
@@ -64,12 +58,10 @@ fn spawn(base: &Url) -> std::io::Result<()> {
         .stdout(log.try_clone()?)
         .stderr(log);
     let host = base.host_str().unwrap_or_default().trim_matches(['[', ']']);
+    // The daemon listens where the request goes, whatever host this process was given.
+    command.env("AGENT_RELAY_HOST", host);
     let port = base.port().unwrap_or(43124).to_string();
-    for (name, value) in [
-        ("AGENT_RELAY_HOST", host),
-        ("AGENT_RELAY_PORT", &port),
-        ("A2A_RELAY_PORT", &port),
-    ] {
+    for (name, value) in [("AGENT_RELAY_PORT", &port), ("A2A_RELAY_PORT", &port)] {
         if std::env::var_os(name).is_none() {
             command.env(name, value);
         }
@@ -85,9 +77,31 @@ fn spawn(base: &Url) -> std::io::Result<()> {
             Ok(())
         });
     }
-    let mut child = command.spawn()?;
-    std::thread::spawn(move || child.wait());
-    Ok(())
+    command.spawn()
+}
+
+/// Whether the child's relay, or one that took its port first, came to answer.
+fn answers(base: &Url, child: &mut Child) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut exited = None;
+    while Instant::now() < deadline {
+        if healthy(base) {
+            return true;
+        }
+        if exited.is_none() && !matches!(child.try_wait(), Ok(None)) {
+            exited = Some(Instant::now());
+        }
+        // The relay that beat this child to the port may not have bound it yet.
+        if exited.is_some_and(|at| at.elapsed() > Duration::from_secs(1))
+            && base
+                .socket_addrs(|| None)
+                .is_ok_and(|a| std::net::TcpStream::connect(&*a).is_err())
+        {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
 }
 
 /// After a refused connection: `Ok(true)` once the relay answers and the request can be sent
@@ -103,15 +117,19 @@ pub fn maybe_start(base: &Url) -> Result<bool, String> {
     // Without a registry the daemon would only fail in its log.
     crate::service::load_registry()
         .map_err(|e| format!("the relay is not running and was not started: {e}"))?;
-    if spawn(base).is_err() {
+    let log = PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+        .join(".local/state/agent-relay-native/relay.log");
+    let Ok(mut child) = spawn(base, &log) else {
         return Ok(false);
+    };
+    let answered = answers(base, &mut child);
+    std::thread::spawn(move || child.wait());
+    if answered {
+        Ok(true)
+    } else {
+        Err(format!(
+            "the relay was started but did not answer; see {}",
+            log.display()
+        ))
     }
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while Instant::now() < deadline {
-        if healthy(base) {
-            return Ok(true);
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    Ok(false)
 }

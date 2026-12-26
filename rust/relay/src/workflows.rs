@@ -436,7 +436,8 @@ pub fn route(
             return (400, err("invalid_request", &e));
         }
         let (_, agents) = engine.route("GET", "/v1/agents", &BTreeMap::new(), Value::Null, None);
-        // As src/workflows.py compares replays: the real directory, and no readOnly when false.
+        // As src/workflows.py compares replays: the real directory, no null cwd or options,
+        // and no readOnly when false.
         let mut body = body.clone();
         for (position, s) in body["steps"].as_array_mut().unwrap().iter_mut().enumerate() {
             let Some(agent) = agents["agents"]
@@ -475,9 +476,12 @@ pub fn route(
                     }
                 }
             }
-            if s["readOnly"] == false {
-                s.as_object_mut().unwrap().remove("readOnly");
-            }
+            let fields = s.as_object_mut().unwrap();
+            fields.retain(|key, v| match key.as_str() {
+                "cwd" | "options" => !v.is_null(),
+                "readOnly" => *v != false,
+                _ => true,
+            });
         }
         if let Some(request) = body["requestId"].as_str() {
             if let Ok(entries) = std::fs::read_dir(dir()) {

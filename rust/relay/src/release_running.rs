@@ -142,6 +142,7 @@ mod tests {
             format!(r#"{{"ok":true,"revision":{{"commit":"{id}"}},"schema":99}}"#),
             format!(r#"{{"ok":true,"revision":{{"commit":"{id}"}},"schema":"{}"}}"#, crate::release_schema::CURRENT_DATA_SCHEMA),
             format!(r#"{{"ok":true,"revision":{{"commit":"{id}"}},"extra":true}}"#),
+            format!(r#"{{"ok":true,"revision":{{"commit":"{id}"}},"limits":{{}},"extra":true}}"#),
         ] {
             assert!(probe("200 OK", &body, &id).0.is_err());
         }
