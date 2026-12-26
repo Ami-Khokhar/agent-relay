@@ -272,10 +272,16 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             def log_message(self, *args):
                 pass
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        # This fixture starts once per test, so keep server.shutdown polling short.
+        thread = threading.Thread(
+            target=lambda: server.serve_forever(poll_interval=0.02), daemon=True)
         thread.start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
+
+        def stop_server():
+            server.shutdown()
+            thread.join()
+            server.server_close()
+        self.addCleanup(stop_server)
         # Reserve the daemon port only after the adapter server has bound,
         # and hold the reservation until just before the daemon binds it.
         # Picking and freeing a port first let the adapter take the same
