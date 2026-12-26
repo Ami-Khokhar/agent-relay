@@ -14,6 +14,7 @@ import hashlib
 import http.server
 import threading
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -894,6 +895,37 @@ class DoorwayPinParity(unittest.TestCase):
         task = native.wait_task(task['id'])
         self.assertEqual((task['status'], task['error']),
                          ('failed', 'doorway_policy_mismatch: registry changed while queued'), task)
+
+
+class InfoParity(unittest.TestCase):
+    def info(self, command, env):
+        p = subprocess.run([*command, 'info'], env=env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return dict(line.split(': ', 1) for line in p.stdout.splitlines())
+
+    def test_info_answers_like_python(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            # A build inside a checkout, and the same binary installed on its own.
+            built = root / 'checkout/rust/relay/target/debug/agent-relay'
+            installed = root / 'bin/agent-relay'
+            for copy in (built, installed):
+                copy.parent.mkdir(parents=True)
+                shutil.copy(BINARY, copy)
+            (root / 'checkout/rust/relay/Cargo.toml').write_text('')
+            base = {k: v for k, v in os.environ.items() if not k.startswith(('AGENT_RELAY_', 'A2A_'))}
+            base['HOME'] = str(root)
+            for extra in ({}, {'AGENT_RELAY_PORT': '5555', 'AGENT_RELAY_HOST': '0.0.0.0'},
+                          {'AGENT_RELAY_URL': 'http://127.0.0.1:6/', 'A2A_RELAY_PORT': '7'},
+                          {'AGENT_RELAY_TOKEN_FILE': str(root / 'secret')}):
+                with self.subTest(env=extra):
+                    env = dict(base, **extra)
+                    expected = self.info([PYTHON, str(ROOT / 'src/cli.py')], env)
+                    actual = self.info([str(built)], env)
+                    self.assertEqual(actual, dict(expected, checkout=str(root / 'checkout')))
+                    self.assertEqual(self.info([str(installed)], env)['checkout'],
+                                     f'none (this binary is {installed})')
+            self.assertFalse((root / '.config').exists(), 'info must not create a token')
 
 
 if __name__ == '__main__':

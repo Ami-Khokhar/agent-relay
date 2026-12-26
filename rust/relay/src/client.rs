@@ -9,19 +9,57 @@ pub(crate) fn env_first(names: &[&str]) -> Option<String> {
         .find(|v| !v.is_empty())
 }
 
+fn token_path() -> Option<std::path::PathBuf> {
+    env_first(&["AGENT_RELAY_TOKEN_FILE", "A2A_RELAY_TOKEN_FILE"])
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|h| std::path::PathBuf::from(h).join(".config/agent-relay/token"))
+        })
+}
+
+/// The address the environment names, before any check on it.
+fn relay_address() -> String {
+    env_first(&["AGENT_RELAY_URL", "A2A_RELAY_URL"]).unwrap_or_else(|| {
+        let host = env_first(&["AGENT_RELAY_HOST", "A2A_RELAY_HOST"])
+            .unwrap_or_else(|| "127.0.0.1".into());
+        let host = if host == "0.0.0.0" {
+            "127.0.0.1"
+        } else {
+            &host
+        };
+        let port =
+            env_first(&["AGENT_RELAY_PORT", "A2A_RELAY_PORT"]).unwrap_or_else(|| "43124".into());
+        format!("http://{host}:{port}")
+    })
+}
+
+/// What `agent-relay info` prints, as src/cli.py does. It reads no token and no registry.
+pub(crate) fn info(executable: &std::path::Path) -> String {
+    let executable = std::fs::canonicalize(executable).unwrap_or_else(|_| executable.to_owned());
+    // Only a build still inside its source tree has a checkout to name.
+    let checkout = executable
+        .ancestors()
+        .find(|dir| dir.join("rust/relay/Cargo.toml").is_file())
+        .map_or_else(
+            || format!("none (this binary is {})", executable.display()),
+            |dir| dir.display().to_string(),
+        );
+    let token = token_path().map_or_else(|| "unavailable".into(), |p| p.display().to_string());
+    format!(
+        "relay: {}\nartifact: {}\ntoken: {token}\ncheckout: {checkout}\n",
+        relay_address().trim_end_matches('/'),
+        crate::release_discovery::RELEASES_PAGE_URL,
+    )
+}
+
 pub(crate) fn token() -> Result<String, String> {
     if let Some(v) = env_first(&["AGENT_RELAY_TOKEN", "A2A_RELAY_TOKEN"]) {
         if !v.trim().is_empty() {
             return Ok(v.trim().to_owned());
         }
     }
-    let path = env_first(&["AGENT_RELAY_TOKEN_FILE", "A2A_RELAY_TOKEN_FILE"])
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(|h| std::path::PathBuf::from(h).join(".config/agent-relay/token"))
-        })
-        .ok_or("relay token unavailable")?;
+    let path = token_path().ok_or("relay token unavailable")?;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let mut f = std::fs::OpenOptions::new()
         .read(true)
@@ -47,19 +85,7 @@ pub(crate) fn token() -> Result<String, String> {
 }
 
 pub(crate) fn base_url() -> Result<Url, String> {
-    let raw = env_first(&["AGENT_RELAY_URL", "A2A_RELAY_URL"]).unwrap_or_else(|| {
-        let host = env_first(&["AGENT_RELAY_HOST", "A2A_RELAY_HOST"])
-            .unwrap_or_else(|| "127.0.0.1".into());
-        let host = if host == "0.0.0.0" {
-            "127.0.0.1"
-        } else {
-            &host
-        };
-        let port =
-            env_first(&["AGENT_RELAY_PORT", "A2A_RELAY_PORT"]).unwrap_or_else(|| "43124".into());
-        format!("http://{host}:{port}")
-    });
-    validate_base_url(&raw)
+    validate_base_url(&relay_address())
 }
 
 fn validate_base_url(raw: &str) -> Result<Url, String> {

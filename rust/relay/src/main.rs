@@ -126,6 +126,8 @@ enum Command {
         #[command(subcommand)]
         action: Release,
     },
+    /// Print the relay address, releases page, token file and checkout
+    Info,
     /// Print the pin that binds a doorway profile to this worker and workspace
     DoorwayPin { agent_id: String, cwd: String },
 }
@@ -492,6 +494,10 @@ fn run_with(
     output: impl FnOnce(&Value, bool),
 ) -> Result<(), String> {
     let (value, pretty) = match c.command {
+        Command::Info => {
+            print!("{}", client::info(&std::env::current_exe().map_err(|e| e.to_string())?));
+            return Ok(());
+        }
         Command::DoorwayPin { agent_id, cwd } => {
             let agents = service::load_agents()?;
             let agent = agents

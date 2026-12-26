@@ -4,6 +4,7 @@ use std::{cmp::Ordering, sync::OnceLock};
 
 const MAX_TAG: usize = 256;
 const API_URL: &str = "https://api.github.com/repos/Ami-Khokhar/agent-relay/releases?per_page=20";
+pub const RELEASES_PAGE_URL: &str = "https://github.com/Ami-Khokhar/agent-relay/releases";
 const RELEASE_URL: &str = "https://github.com/Ami-Khokhar/agent-relay/releases/tag/";
 
 fn regex(pattern: &'static str) -> &'static Regex {
