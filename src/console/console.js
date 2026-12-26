@@ -126,6 +126,7 @@ function parseSummary(data){
   if(!data.teams.every(t=>has(t,'id','name','status')) ||
     !data.conversations.every(c=>has(c,'id','teamId','status')) ||
     (data.tasks!==undefined && (!Array.isArray(data.tasks) || !data.tasks.every(t=>has(t,'id','teamId','participant','status') && Number.isFinite(t.updatedAt) && Array.isArray(t.dependencies) && t.dependencies.every(d=>typeof d==='string')))) ||
+    (data.questions!==undefined && (!Array.isArray(data.questions) || !data.questions.every(q=>has(q,'id','teamId') && typeof q.question==='string'))) ||
     !data.keys.every(k=>has(k,'name') && has(k,'revision') && typeof k.active==='boolean' && Array.isArray(k.profiles) && k.profiles.length && k.profiles.every(p=>typeof p==='string') && (k.expiresAt===null || Number.isSafeInteger(k.expiresAt))) ||
     !data.jobs.every(j=>has(j,'id','profile','status','source') && ['local','inbox'].includes(j.source) && Number.isSafeInteger(j.expiresAt)) ||
     !data.profiles.every(p=>typeof p==='string')) throw new Error('bad-summary');
@@ -170,8 +171,9 @@ function board(){
   const available=snapshot.capabilities.teamBoard;
   const linked=t=>snapshot.capabilities.conversations && snapshot.conversations.some(c=>c.teamId===t.id);
   const teams=!available?line('Team Board is not available in this Relay runtime.'):snapshot.teams.map((t,i)=>row(t.name,t.status,pairs([['Team',t.id]])+(linked(t)?btn('Open conversations','team-threads','','data-row="'+i+'"'):''))).join('')||line('No teams are recorded.');
+  const questions=(snapshot.questions||[]).map(q=>row('Team question','Awaiting your answer',pairs([['Team',q.teamId],['Question',q.question],['Question ID',q.id]])+line('Answer through the team workflow.'),true)).join('');
   const pending=snapshot.capabilities.doorway?snapshot.jobs.filter(j=>j.source==='local'&&j.status==='pending'):[];
-  return boardTitle+'<div class="board-spread"><div class="board-work"><section class="priority"><h2>Needs you</h2>'+
+  return boardTitle+'<div class="board-spread"><div class="board-work"><section class="priority"><h2>Needs you</h2>'+questions+
     (snapshot.capabilities.doorway?(pending.length?pending.map(j=>row(j.profile,'Pending local review',pairs([['Job',j.id]])+btn('Open Cloud Doorway','nav','','data-page="door"'),true)).join(''):line('No jobs are waiting for local review.')):line('Cloud Doorway is not available in this Relay runtime.'))+
     '</section><section aria-label="Relay teams"><h2>Teams</h2>'+teams+'</section></div><section class="activity"><h2>Conversations</h2>'+
     (snapshot.capabilities.conversations?line(snapshot.conversations.length?'Browse the recorded thread status by team.':'No thread activity is recorded.')+btn('Open conversations','nav','','data-page="threads"'):line('Thread metadata is unavailable.'))+'</section></div>'+releaseSection()+wave;
