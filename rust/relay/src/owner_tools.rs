@@ -14,11 +14,11 @@ pub fn tools() -> Vec<Value> {
     ]
 }
 
-fn invalid(message: impl Into<String>) -> (i32, String) {
+pub(crate) fn invalid(message: impl Into<String>) -> (i32, String) {
     (-32602, message.into())
 }
 
-fn non_empty<'a>(
+pub(crate) fn non_empty<'a>(
     args: &'a Map<String, Value>,
     key: &str,
     max: Option<usize>,
@@ -36,7 +36,7 @@ fn non_empty<'a>(
 }
 
 /// Percent-encode one path segment, as Python's `quote(value, safe="")` does.
-fn segment(value: &str) -> String {
+pub(crate) fn segment(value: &str) -> String {
     value
         .bytes()
         .map(|b| {
@@ -72,7 +72,7 @@ fn relay_within(
 }
 
 /// The version of the source this binary was built from, which is what Python reports.
-fn installed_version() -> Result<&'static str, String> {
+pub(crate) fn installed_version() -> Result<&'static str, String> {
     include_str!("../../../pyproject.toml")
         .lines()
         .find_map(|line| line.strip_prefix("version = \"")?.split('"').next())
@@ -129,7 +129,7 @@ fn wait_workflow_events(args: &Map<String, Value>) -> Result<Result<Value, Value
         let limit = relay("GET", "/healthz", None)
             .ok()
             .and_then(|health| health["limits"]["maxWaitMs"].as_u64())
-            // The native relay reports no limits; its own is fixed.
+            // An older native relay reports no limits; its limit was fixed.
             .unwrap_or(600_000);
         if limit == 0 || limit >= wait {
             return Err(refusal);
@@ -193,6 +193,11 @@ pub fn call(name: &str, args: &Map<String, Value>) -> Result<Value, (i32, String
         "prepare_feedback" => Ok(crate::feedback::prepare(args).map_err(invalid)?),
         _ => relay("GET", "/v1/pressure", None),
     };
+    Ok(tool_result(reply))
+}
+
+/// A tool result carrying the value, or the refusal payload marked as an error.
+pub(crate) fn tool_result(reply: Result<Value, Value>) -> Value {
     let failed = reply.is_err();
     let value = reply.unwrap_or_else(|payload| payload);
     let mut result =
@@ -200,5 +205,5 @@ pub fn call(name: &str, args: &Map<String, Value>) -> Result<Value, (i32, String
     if failed {
         result["isError"] = json!(true);
     }
-    Ok(result)
+    result
 }

@@ -88,6 +88,40 @@ class VerifyTests(unittest.TestCase):
         self.assertIn("missing_delivery_symbol", joined)
 
 
+
+class DeliveryModelScriptTests(unittest.TestCase):
+    """tlc.sh with a stand-in Java, since CI has neither Java nor the checker."""
+
+    def run_script(self, *args, jar=True, java_exit=0):
+        script = Path(__file__).resolve().parents[1] / ".agents/skills/verify-message-delivery/scripts/tlc.sh"
+        with tempfile.TemporaryDirectory() as directory:
+            java = Path(directory) / "bin" / "java"
+            java.parent.mkdir()
+            java.write_text(f'#!/bin/sh\necho "$@"\nexit {java_exit}\n', encoding="utf-8")
+            java.chmod(0o755)
+            tools = Path(directory) / "tla2tools.jar"
+            if jar:
+                tools.touch()
+            return subprocess.run(
+                ["/bin/sh", str(script), *args], capture_output=True, text=True, timeout=10,
+                env={**os.environ, "JAVA_HOME": directory, "TLA2TOOLS_JAR": str(tools)})
+
+    def test_an_unknown_flag_is_refused(self):
+        result = self.run_script("--no-such-variant")
+        self.assertEqual((result.returncode, result.stdout), (2, ""))
+        self.assertIn("usage:", result.stderr)
+
+    def test_a_missing_checker_names_the_install_step(self):
+        result = self.run_script(jar=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("install-tools.sh", result.stderr)
+
+    def test_a_violation_keeps_the_checker_exit_code(self):
+        result = self.run_script("--broken-expiry", java_exit=12)
+        self.assertEqual(result.returncode, 12)
+        self.assertIn("MessageDeliveryBrokenExpiry.cfg", result.stdout)
+
+
 class ReviewMetricsTests(unittest.TestCase):
     def test_later_success_does_not_erase_first_round_changes(self):
         import json

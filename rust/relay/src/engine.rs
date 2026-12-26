@@ -183,6 +183,33 @@ fn limit(name: &str, legacy: &str, default: u64) -> u64 {
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
 }
+/// `AGENT_RELAY_MAX_WAIT_MS`, refused as `_positive_int` in src/server.py refuses it.
+pub(crate) fn max_wait_setting() -> Result<u64, String> {
+    let names = ["AGENT_RELAY_MAX_WAIT_MS", "A2A_RELAY_MAX_WAIT_MS"];
+    let Some(raw) = crate::client::env_first(&names) else {
+        return Ok(600_000);
+    };
+    let wait = raw.trim().parse().ok().filter(|n| *n > 0);
+    wait.ok_or_else(|| format!("{} must be a positive integer", names[0]))
+}
+/// The longest wait one request may ask for. The daemon checks the setting before it serves.
+pub(crate) fn max_wait_ms() -> u64 {
+    max_wait_setting().unwrap_or(600_000)
+}
+fn max_command_input() -> u64 {
+    limit(
+        "AGENT_RELAY_MAX_COMMAND_INPUT_BYTES",
+        "A2A_RELAY_MAX_COMMAND_INPUT_BYTES",
+        65536,
+    )
+    .max(1)
+}
+fn max_timeout() -> u64 {
+    limit("AGENT_RELAY_MAX_TIMEOUT_MS", "A2A_RELAY_MAX_TIMEOUT_MS", 0)
+}
+fn max_stored_tasks() -> u64 {
+    limit("AGENT_RELAY_MAX_TASKS", "A2A_RELAY_MAX_TASKS", 1000).max(1)
+}
 fn max_depth() -> u64 {
     limit(
         "AGENT_RELAY_MAX_DELEGATION_DEPTH",
@@ -257,12 +284,26 @@ fn make_room(s: &mut State, capacity: usize) -> bool {
     }
     true
 }
-fn read_only_refusal(agent: &Value) -> Option<String> {
+pub(crate) fn read_only_refusal(agent: &Value) -> Option<String> {
     let id = agent["id"].as_str().unwrap_or("");
     if !agent["readOnly"].is_object() {
         return Some(format!("agent {id} has no readOnly profile, so it cannot promise a read-only run (GET /v1/agents shows which agents support readOnly)"));
     }
-    (agent["readOnly"]["sandbox"] == true).then(|| format!("agent {id} runs read-only tasks under sandbox-exec, which the native relay does not run"))
+    (agent["readOnly"]["sandbox"] == true && !crate::sandbox::available()).then(|| format!("agent {id} runs read-only tasks under sandbox-exec, which is available on macOS only"))
+}
+/// Why a sandboxed read-only task has no tree to protect.
+pub(crate) fn cwd_required(agent: &Value, task_cwd: Option<&str>) -> Option<String> {
+    let id = agent["id"].as_str().unwrap_or("");
+    let cwd = task_cwd.filter(|c| !c.is_empty()).or_else(|| agent["cwd"].as_str());
+    (agent["readOnly"]["sandbox"] == true && cwd.is_none_or(str::is_empty)).then(|| format!("agent {id} runs read-only tasks in a sandbox that protects the task's cwd; pass cwd, or set cwd on the agent"))
+}
+/// A team's channel opens the relay port, so the owner token must not be readable beside it.
+pub(crate) fn team_token_refusal(agent: &Value) -> Option<String> {
+    (agent["communication"] != "none"
+        && agent["readOnly"]["sandbox"] == true
+        && crate::sandbox::available()
+        && crate::sandbox::owner_token_in_environment())
+    .then(|| "The relay process has AGENT_RELAY_TOKEN or A2A_RELAY_TOKEN in its environment, so a sandboxed read-only team task could read the owner token now that the relay port is reachable. Start the relay with that variable unset and a token file, then retry.".to_owned())
 }
 /// A role's instructions share a command agent's command line with the caller's input.
 fn input_overflow(agent: &Value, role: Option<&Value>, body: &Value) -> Option<(u16, Value)> {
@@ -270,12 +311,7 @@ fn input_overflow(agent: &Value, role: Option<&Value>, body: &Value) -> Option<(
     if agent["type"] != "command" {
         return None;
     }
-    let max = limit(
-        "AGENT_RELAY_MAX_COMMAND_INPUT_BYTES",
-        "A2A_RELAY_MAX_COMMAND_INPUT_BYTES",
-        65536,
-    )
-    .max(1) as usize;
+    let max = max_command_input() as usize;
     let input = body["input"].as_str()?;
     if input.len() > max {
         return Some((413, json!({"error":"command_input_too_large"})));
@@ -292,6 +328,7 @@ fn input_overflow(agent: &Value, role: Option<&Value>, body: &Value) -> Option<(
 fn option_like_input(agent: &Value, role: Option<&Value>, input: &str) -> Option<(u16, Value)> {
     let unsafe_input = agent["type"] == "command"
         && agent["readOnly"]["inputSeparator"].is_null()
+        && agent["readOnly"]["args"].as_array().is_some_and(|a| !a.is_empty())
         && crate::adapter::composed_input(role, input).starts_with('-');
     let id = agent["id"].as_str().unwrap_or("");
     unsafe_input.then(|| (400, json!({"error":"invalid_input","message":format!("agent {id} takes its input as a command-line argument, and an input that starts with \"-\" could be read as an option that overrides its read-only arguments: start the input with another character, or ask the owner to set inputSeparator (for example \"--\") in the agent's readOnly profile")})))
@@ -305,6 +342,11 @@ fn entry_refusal(agent: &Value, data: &Value) -> Option<(String, String)> {
     let team = data.get("teamId").is_some();
     let role = agent.get("_role").filter(|_| !team);
     let input = data["input"].as_str().unwrap_or("");
+    if team && data["readOnly"] == true {
+        if let Some(message) = team_token_refusal(agent) {
+            return Some(("team_owner_token_exposed".into(), message));
+        }
+    }
     if let Err(refusal) = crate::agent_options::resolve(agent, &data["options"]) {
         return Some(coded(refusal));
     }
@@ -318,6 +360,9 @@ fn entry_refusal(agent: &Value, data: &Value) -> Option<(String, String)> {
     if data["readOnly"] == true {
         if let Some(message) = read_only_refusal(agent) {
             return Some(("read_only_unsupported".into(), message));
+        }
+        if let Some(message) = cwd_required(agent, data["cwd"].as_str()) {
+            return Some(("cwd_required".into(), message));
         }
         if let Some(refusal) = option_like_input(agent, role, input) {
             return Some(coded(refusal));
@@ -334,10 +379,14 @@ fn record_role(data: &mut Value, role: &Value) {
     data["rolePromptSha256"] = json!(format!("{digest:x}")[..12]);
 }
 /// `os.path.realpath`: symlinks resolve before `..` applies, and missing parts stay as written.
-fn realpath(path: &str) -> std::path::PathBuf {
+pub(crate) fn realpath(path: &std::path::Path) -> std::path::PathBuf {
+    follow(std::env::current_dir().unwrap_or_default(), path, &mut 40)
+}
+/// A link whose target does not exist still names it: a sandbox must protect the target.
+/// `links` counts down over the whole path, or links that name each other would never end.
+fn follow(mut real: std::path::PathBuf, path: &std::path::Path, links: &mut u8) -> std::path::PathBuf {
     use std::path::Component;
-    let mut real = std::env::current_dir().unwrap_or_default();
-    for part in std::path::Path::new(path).components() {
+    for part in path.components() {
         match part {
             Component::CurDir => {}
             Component::ParentDir => {
@@ -347,6 +396,10 @@ fn realpath(path: &str) -> std::path::PathBuf {
                 real.push(part);
                 if let Ok(resolved) = std::fs::canonicalize(&real) {
                     real = resolved;
+                } else if let Some(target) = std::fs::read_link(&real).ok().filter(|_| *links > 0) {
+                    *links -= 1;
+                    real.pop();
+                    real = follow(real, &target, links);
                 }
             }
         }
@@ -354,7 +407,7 @@ fn realpath(path: &str) -> std::path::PathBuf {
     real
 }
 /// A requested cwd, as the real directory inside the agent's cwd or allowedRoots it names.
-fn resolve_cwd(agent: &Value, requested: &Value) -> Result<String, (u16, Value)> {
+pub(crate) fn resolve_cwd(agent: &Value, requested: &Value) -> Result<String, (u16, Value)> {
     let refuse = |error: &str, message: String| Err((400, json!({"error":error,"message":message})));
     let not_directory = || {
         let text = requested.as_str().map_or_else(|| requested.to_string(), str::to_owned);
@@ -366,11 +419,11 @@ fn resolve_cwd(agent: &Value, requested: &Value) -> Result<String, (u16, Value)>
     if path.contains('\0') {
         return refuse("invalid_cwd", "cwd must be a UTF-8 path without NUL bytes or unpaired surrogates".into());
     }
-    let real = realpath(path);
+    let real = realpath(path.as_ref());
     let roots = agent["allowedRoots"].as_array().into_iter().flatten().chain(agent.get("cwd"));
     // An empty cwd is no root: it would resolve to the directory the relay started in.
     let mut roots = roots.filter_map(Value::as_str).filter(|root| !root.is_empty());
-    if !roots.any(|root| real.starts_with(realpath(root))) {
+    if !roots.any(|root| real.starts_with(realpath(root.as_ref()))) {
         let id = agent["id"].as_str().unwrap_or("");
         return refuse("cwd_not_allowed", format!("cwd is not inside an allowed root for agent {id}"));
     }
@@ -458,11 +511,9 @@ fn listing(agent: &Value) -> Value {
         entry["role"] = role["id"].clone();
         entry["roleDescription"] = role["description"].clone();
     }
-    // The native relay runs no sandbox, so a sandboxed profile is one it cannot honor.
-    let sandboxed = agent["readOnly"]["sandbox"] == true;
-    if agent["readOnly"].is_object() && !sandboxed {
+    if read_only_refusal(agent).is_none() {
         entry["readOnly"] = json!("supported");
-        entry["readOnlySandboxed"] = json!(false);
+        entry["readOnlySandboxed"] = json!(agent["readOnly"]["sandbox"] == true);
     } else {
         entry["readOnly"] = json!("unsupported");
     }
@@ -885,6 +936,8 @@ impl Engine {
             task.http = agent["type"] == "http";
             let data = task.data.clone();
             let pin = task.request["doorwayPin"].as_str().map(str::to_owned);
+            let doorway_state = (task.request["doorwayAuto"] == true)
+                .then(|| task.request["doorwayState"].clone());
             let cancel = task.cancel.clone();
             let delegator = task.delegator.clone();
             self.record_team(&data);
@@ -903,6 +956,9 @@ impl Engine {
             // The check above refused options this entry lacks.
             if let Ok(args) = crate::agent_options::resolve(&agent, &data["options"]) {
                 data["_extra_args"] = json!(args);
+            }
+            if let Some(state) = doorway_state {
+                data["_doorway_state"] = state;
             }
             if let Some(role) = team_role {
                 data["_team_role"] = role;
@@ -980,6 +1036,27 @@ impl Engine {
             None,
             RouteContext::Team(team),
         )
+    }
+    /// `limits` on /healthz, as `_limits` in src/server.py names them, with what applies here.
+    pub fn limits(&self, max_body: u64, max_role_prompt: u64) -> Value {
+        json!({
+            "timeoutMs": default_timeout(),
+            "maxTimeoutMs": Some(max_timeout()).filter(|n| *n > 0),
+            "maxWaitMs": max_wait_ms(),
+            "maxBodyBytes": max_body,
+            "maxCommandInputBytes": max_command_input(),
+            "maxRolePromptBytes": max_role_prompt,
+            "maxOutputBytes": crate::adapter::LIMIT,
+            "maxTasks": max_stored_tasks(),
+            // Finished tasks leave only to make room; nothing expires them by age.
+            "taskRetentionMs": null,
+            "maxActive": self.max_active,
+            "maxSteps": crate::workflow_spec::MAX_STEPS,
+            "maxWorkflows": crate::workflows::MAX_ACTIVE,
+            "maxForEach": crate::workflow_spec::MAX_FOREACH,
+            "maxDelegationDepth": max_depth(),
+            "maxDelegatedTasks": max_tasks(),
+        })
     }
     // Called while holding team_auth, the same lock used by dispatch and authentication.
     pub fn revoke_team(&self, run: &str) {
@@ -1308,7 +1385,7 @@ impl Engine {
                     }
                 }
             }
-            let cap = limit("AGENT_RELAY_MAX_TIMEOUT_MS", "A2A_RELAY_MAX_TIMEOUT_MS", 0);
+            let cap = max_timeout();
             if body["timeoutMs"]
                 .as_u64()
                 .is_some_and(|n| n > i64::MAX as u64 || (cap > 0 && n > cap))
@@ -1352,6 +1429,13 @@ impl Engine {
                     return (400, json!({"error":"doorway_policy_mismatch","message":message}));
                 }
             }
+            let task_cwd = match context {
+                RouteContext::Team(team) => team.cwd.and_then(std::path::Path::to_str),
+                _ => cwd.as_deref(),
+            };
+            if let Some(message) = read_only.then(|| cwd_required(entry, task_cwd)).flatten() {
+                return (400, json!({"error":"cwd_required","message":message}));
+            }
             let input = body["input"].as_str().unwrap_or("");
             if let Some(refusal) = read_only.then(|| option_like_input(entry, role, input)).flatten() {
                 return refusal;
@@ -1393,7 +1477,7 @@ impl Engine {
             }
             request.as_object_mut().unwrap().remove("waitMs");
             if let Some(v) = body.get("waitMs") {
-                if v.as_u64().filter(|n| (1..=600000).contains(n)).is_none() {
+                if v.as_u64().filter(|n| (1..=max_wait_ms()).contains(n)).is_none() {
                     return (400, json!({"error":"invalid_wait"}));
                 }
             }
@@ -1552,8 +1636,7 @@ impl Engine {
                 body.get("notify").and_then(Value::as_str),
                 policy.as_ref().and_then(|p| p["notificationMode"].as_str()),
             );
-            let capacity =
-                limit("AGENT_RELAY_MAX_TASKS", "A2A_RELAY_MAX_TASKS", 1000).max(1) as usize;
+            let capacity = max_stored_tasks() as usize;
             if !queue_for_barrier && !make_room(&mut s, capacity) {
                 return (429, json!({"error":"queue_full"}));
             }
@@ -1836,7 +1919,7 @@ impl Engine {
                 if query.get("waitMs").is_some_and(|v| {
                     v.parse::<u64>()
                         .ok()
-                        .filter(|n| (1..=600000).contains(n))
+                        .filter(|n| (1..=max_wait_ms()).contains(n))
                         .is_none()
                 }) {
                     return (400, json!({"error":"invalid_wait"}));
@@ -1889,6 +1972,34 @@ mod tests {
             workspace: None,
             session_scope: None,
         }
+    }
+    #[test]
+    fn a_host_without_sandbox_exec_refuses_a_sandboxed_read_only_task() {
+        crate::sandbox::EXEC.set("/nonexistent/sandbox-exec");
+        let dir = std::env::temp_dir().join(format!("relay-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let agent = json!({"id":"boxed","type":"command","command":"/bin/echo","cwd":"/","readOnly":{"sandbox":true}});
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let engine = Engine::new(vec![agent.clone()], journal, &dir).unwrap();
+        let body = json!({"agentId":"boxed","input":"x","readOnly":true});
+        let (status, reply) = engine.route("POST", "/v1/tasks", &BTreeMap::new(), body, None);
+        assert_eq!((status, &reply["message"]), (400, &json!("agent boxed runs read-only tasks under sandbox-exec, which is available on macOS only")));
+        assert_eq!(listing(&agent)["readOnly"], "unsupported");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn a_queued_sandboxed_task_is_not_run_once_nothing_names_a_cwd() {
+        let agent = json!({"id":"boxed","type":"command","command":"/bin/echo","readOnly":{"sandbox":true}});
+        let data = json!({"input":"--looks-like-an-option","readOnly":true});
+        if !crate::sandbox::available() {
+            assert_eq!(entry_refusal(&agent, &data).unwrap().0, "read_only_unsupported");
+            return;
+        }
+        assert_eq!(entry_refusal(&agent, &data).unwrap().0, "cwd_required");
+        let mut with_cwd = agent.clone();
+        with_cwd["cwd"] = json!("/");
+        // A profile with no args has nothing for the input to override.
+        assert_eq!(entry_refusal(&with_cwd, &data), None);
     }
     // Public submissions refuse readOnly here, so only a team task can wait with it.
     #[test]
@@ -2377,5 +2488,20 @@ mod tests {
         s.tasks.get_mut("b").unwrap().active = false;
         assert!(make_room(&mut s, 2));
         assert!(s.tasks.is_empty());
+    }
+    #[test]
+    fn a_link_without_a_target_resolves_to_the_name_it_gives() {
+        let dir = std::env::temp_dir().join(format!("relay-links-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let dir = std::fs::canonicalize(dir).unwrap();
+        let [dangling, looping] = [("dangling", "nowhere"), ("a", "a/../a")].map(|(name, target)| {
+            std::os::unix::fs::symlink(target, dir.join(name)).unwrap();
+            dir.join(name)
+        });
+        assert_eq!(realpath(&dangling), dir.join("nowhere"));
+        let (sender, resolved) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sender.send(realpath(&looping)));
+        assert!(resolved.recv_timeout(Duration::from_secs(5)).is_ok(), "a loop must end");
+        std::fs::remove_dir_all(dir).ok();
     }
 }

@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const LIMIT: usize = 1024 * 1024;
+pub(crate) const LIMIT: usize = 1024 * 1024;
 fn failed(s: &str) -> Value {
     json!({"status":"failed","output":"","error":s})
 }
@@ -190,13 +190,12 @@ pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool)
     if kind != "command" && kind != "stdio" {
         return failed("Unsupported adapter");
     }
-    if task["_sandbox"].as_bool().unwrap_or(false)
-        || (task["readOnly"].as_bool().unwrap_or(false)
-            && (agent["readOnly"]["sandbox"].as_bool().unwrap_or(false)
-                || !agent["readOnly"]["args"]
-                    .as_array()
-                    .is_some_and(|a| !a.is_empty())))
-    {
+    let read_only = task["readOnly"].as_bool().unwrap_or(false);
+    let sandboxed = read_only && agent["readOnly"]["sandbox"] == true;
+    let has_args = agent["readOnly"]["args"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty());
+    if read_only && !sandboxed && !has_args {
         return failed("Read-only execution is unsupported");
     }
     if cancel.load(Ordering::SeqCst) {
@@ -216,7 +215,7 @@ pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool)
             }
         }
     }
-    if task["readOnly"].as_bool().unwrap_or(false) {
+    if read_only {
         let profile = &agent["readOnly"];
         if let Some(args) = profile["args"].as_array() {
             for arg in args {
@@ -229,12 +228,12 @@ pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool)
         if kind == "command" {
             if let Some(separator) = profile["inputSeparator"].as_str().filter(|s| !s.is_empty()) {
                 cmd.arg(separator);
-            } else if input.starts_with('-') {
+            } else if has_args && input.starts_with('-') {
                 return failed("Read-only command input starts with an option");
             }
         }
     }
-    if kind == "command" && !task["readOnly"].as_bool().unwrap_or(false) {
+    if kind == "command" && !read_only {
         if let Some(separator) = agent["inputSeparator"].as_str().filter(|s| !s.is_empty()) {
             cmd.arg(separator);
         } else if input.starts_with('-') {
@@ -243,6 +242,24 @@ pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool)
     }
     if kind == "command" {
         cmd.arg(&input);
+    }
+    let timeout_ms = task["timeoutMs"].as_u64().unwrap_or(900000);
+    let deadline = Instant::now()
+        .checked_add(Duration::from_millis(timeout_ms))
+        .unwrap_or_else(Instant::now);
+    if sandboxed {
+        let wrapped = crate::sandbox::wrap(&cmd, agent, task, worker_token, deadline);
+        // Finding the git metadata may have used the task's time up, or outlived a cancel.
+        if cancel.load(Ordering::SeqCst) {
+            return json!({"status":"cancelled","output":""});
+        }
+        if Instant::now() >= deadline {
+            return json!({"status":"timed_out","output":"","error":format!("Agent exceeded {timeout_ms} ms")});
+        }
+        cmd = match wrapped {
+            Ok(wrapped) => wrapped,
+            Err(error) => return failed(&error),
+        };
     }
     cmd.env_clear();
     for name in [
@@ -290,23 +307,7 @@ pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool)
         cmd.env("AGENT_RELAY_PARENT_TASK_ID", task["id"].as_str().unwrap_or(""));
     }
     if !worker_token.is_empty() {
-        let host = std::env::var("AGENT_RELAY_HOST")
-            .or_else(|_| std::env::var("A2A_RELAY_HOST"))
-            .unwrap_or_else(|_| "127.0.0.1".into());
-        let host = if host == "0.0.0.0" {
-            "127.0.0.1"
-        } else if host == "::" {
-            "[::1]"
-        } else {
-            host.as_str()
-        };
-        let port = std::env::var("AGENT_RELAY_PORT")
-            .or_else(|_| std::env::var("A2A_RELAY_PORT"))
-            .ok()
-            .and_then(|s| s.parse::<u16>().ok())
-            .filter(|p| *p > 0)
-            .unwrap_or(43124);
-        cmd.env("AGENT_RELAY_URL", format!("http://{host}:{port}"));
+        cmd.env("AGENT_RELAY_URL", crate::client::local_address());
         if let Some(team_id) = task["teamId"].as_str() {
             cmd.env("AGENT_RELAY_TEAM_TOKEN", worker_token)
                 .env("AGENT_RELAY_TEAM_ID", team_id)
@@ -381,11 +382,6 @@ pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool)
     };
     let (out_reader, out) = pump(Box::new(child.stdout.take().unwrap()), budget.clone());
     let (err_reader, err) = pump(Box::new(child.stderr.take().unwrap()), budget.clone());
-    let deadline = Instant::now()
-        .checked_add(Duration::from_millis(
-            task["timeoutMs"].as_u64().unwrap_or(900000),
-        ))
-        .unwrap_or_else(Instant::now);
     let status = loop {
         if let Ok(Some(s)) = child.try_wait() {
             break Some(s);

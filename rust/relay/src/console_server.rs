@@ -15,7 +15,7 @@ pub(crate) struct Console {
     inbox_state: PathBuf,
     #[arg(long)]
     local_state: PathBuf,
-    #[arg(long, default_value_t = 43127)]
+    #[arg(long, default_value_t = 43130)]
     port: u16,
     #[arg(long)]
     team_db: Option<PathBuf>,
@@ -390,11 +390,17 @@ fn handle(
     fail(stream, 404, "not_found");
 }
 
+fn installed_version() -> String {
+    crate::owner_tools::installed_version()
+        .unwrap_or("unknown")
+        .to_string()
+}
+
 fn release_section(cfg: &Console, now: i64) -> Value {
     let installed = cfg
         .release_installed
         .clone()
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+        .unwrap_or_else(installed_version);
     let fallback = json!({"currentVersion": installed, "installedVersion": installed, "enabled": true, "jitterSeconds": 0, "lastCheckAt": null, "nextCheckAt": null, "pending": [], "approved": null, "skippedVersions": [], "available": false});
     let Ok(state) = crate::release_notices::owner_state_dir() else { return fallback };
     let installation = match &cfg.release_installation {
@@ -422,7 +428,7 @@ fn release_identity(cfg: &Console) -> Result<(PathBuf, String, String), String> 
     let installed = cfg
         .release_installed
         .clone()
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+        .unwrap_or_else(installed_version);
     Ok((state, installation, installed))
 }
 

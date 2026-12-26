@@ -1,6 +1,8 @@
 mod adapter;
 mod agent_options;
 mod artifact_delivery;
+mod artifact_tools;
+mod autostart;
 mod client;
 mod console_data;
 mod console_mutation;
@@ -65,6 +67,7 @@ mod release_stage;
 mod release_status;
 mod release_transition;
 mod revision;
+mod sandbox;
 mod service;
 mod session_capability;
 mod session_resume;
@@ -1023,6 +1026,7 @@ fn run_with(
             } else {
                 !client::worker_context()?
             };
+            autostart::enable();
             mcp::run(owner, participant)?;
             return Ok(());
         }

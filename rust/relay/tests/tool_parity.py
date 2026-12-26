@@ -2,6 +2,8 @@
 import json
 import os
 import re
+import select
+import signal
 import socket
 import subprocess
 import sys
@@ -10,11 +12,14 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'test'))
 sys.path.insert(0, str(ROOT / 'src'))
-from relay_helpers import MCP_SERVER, PYTHON, Relay, SERVER, TOKEN  # noqa: E402
+from relay_helpers import (MCP_SERVER, PYTHON, Relay, SERVER, TOKEN, free_port,  # noqa: E402
+                           start_http_server, stop_http_server)
+from test_artifacts import Artifacts  # noqa: E402
 import mcp_server  # noqa: E402
 
 BINARY = Path(os.environ.get('AGENT_RELAY_NATIVE_BIN') or
@@ -101,6 +106,13 @@ def stable(value):
     return json.loads(re.sub(r'\d{4}-\d\d-\d\dT[0-9:.]+Z', 'TIME', text))
 
 
+class ServerVersion(ToolParity):
+    def test_initialize_reports_the_installed_version_like_python(self):
+        params = {'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 't', 'version': '1'}}
+        python, rust = (self.rpc(r, 'initialize', params)['result']['serverInfo'] for r in RUNTIMES)
+        self.assertEqual(rust, python)
+
+
 class SessionPressureTools(ToolParity):
     NAMES = ('create_session', 'list_sessions', 'rename_session', 'get_pressure')
 
@@ -133,6 +145,12 @@ class SessionPressureTools(ToolParity):
             )]
             return stable(seen)
         self.assertEqual(flow('rust'), flow('python'))
+
+    def test_a_session_id_with_a_dot_is_refused_like_python(self):
+        python, rust = (self.relays[r].request('POST', '/v1/sessions/a.b/rename', {'name': 'x'})
+                        for r in RUNTIMES)
+        self.assertEqual(rust, (400, {'error': 'invalid_session_id'}))
+        self.assertEqual(rust, python)
 
     def test_pressure_answers_like_python(self):
         python, rust = (self.call(runtime, 'get_pressure') for runtime in RUNTIMES)
@@ -350,6 +368,262 @@ class UpdateFeedbackTools(ToolParity):
                              (-32602, None))
 
 
+class ArtifactTools(ToolParity):
+    """The six artifact tools, each runtime against its own disposable Python artifact service."""
+
+    NAMES = ('publish_artifact', 'list_artifacts', 'get_artifact', 'artifact_inbox',
+             'reply_to_comment', 'resolve_comment')
+
+    def setUp(self):
+        super().setUp()
+        self.services = {}
+        for runtime in RUNTIMES:
+            self.services[runtime] = Artifacts()
+            self.addCleanup(self.services[runtime].stop)
+
+    def tool(self, runtime, name, args=None, env=None):
+        url = {'AGENT_ARTIFACTS_URL': self.services[runtime].base + '/'}
+        return self.call(runtime, name, args, dict(url, **(env or {})))
+
+    def refusal(self, runtime, name, args, env=None):
+        url = {'AGENT_ARTIFACTS_URL': self.services[runtime].base}
+        reply = self.rpc(runtime, 'tools/call', {'name': name, 'arguments': args}, dict(url, **(env or {})))
+        return reply.get('error') or reply['result']['structuredContent']
+
+    def comparable(self, runtime, value):
+        service = self.services[runtime]
+        text = json.dumps(value).replace(service.base, 'BASE').replace(service.content, 'CONTENT')
+        text = re.sub(r'"(c[0-9a-f]{16}|r[0-9a-f]{6}|s-[0-9a-f]{8})"', '"ID"', text)
+        return stable(json.loads(re.sub(r'"(leaseUntil|until)": [0-9.]+', r'"\1": 0', text)))
+
+    def test_definitions_match_python(self):
+        self.assert_same_definitions(self.NAMES)
+
+    def test_a_review_answers_like_python(self):
+        (self.tmp / 'page.html').write_bytes(b'<h1>caf\xc3\xa9 \xff</h1>')
+
+        def flow(runtime):
+            seen = []
+
+            def run(name, args=None, env=None):
+                failed, value = self.tool(runtime, name, args, env)
+                self.assertFalse(failed, value)
+                seen.append(value)
+                return value
+
+            run('publish_artifact', {'html': '<p>one</p>', 'slug': 'demo', 'title': 'Demo', 'note': 'n'},
+                {'AGENT_ARTIFACTS_AS': '@codex'})
+            run('publish_artifact', {'file': '~/page.html', 'slug': 'demo'})
+            for body in ('@codex please look', '@agent and you'):
+                self.services[runtime].json('POST', '/v1/artifacts/demo/comments', {'body': body})
+            run('list_artifacts')
+            run('get_artifact', {'slug': 'demo'})
+            # A wait above the service's limit is clamped, and returns at once with a comment waiting.
+            first = run('artifact_inbox', {'slug': 'demo', 'handle': ' @codex ', 'waitMs': 700000})
+            self.assertEqual((first['waitMs'], first['waitClamped'], len(first['comments'])), (600000, True, 1))
+            run('artifact_inbox', {'slug': 'demo'})
+            comment = first['comments'][0]
+            run('reply_to_comment', {'commentId': comment['id'], 'body': 'done'},
+                {'AGENT_ARTIFACTS_AS': '@pi'})
+            run('get_artifact', {'slug': 'demo', 'view': 'summary'})
+            run('resolve_comment', {'commentId': comment['id']})
+            run('artifact_inbox', {'slug': 'demo', 'handle': '@codex', 'waitMs': 1})
+            run('artifact_inbox', {'slug': 'demo', 'handle': '@codex', 'all': True})
+            run('artifact_inbox', {'slug': 'demo', 'since': comment['seq'], 'all': True})
+            seen.append(self.services[runtime].text('/a/demo/raw', content=True))
+            return self.comparable(runtime, seen)
+        self.assertEqual(flow('rust'), flow('python'))
+
+    def test_refusals_match_python(self):
+        big = self.tmp / 'big.html'
+        big.write_bytes(b'x' * (8 * 1024 * 1024 + 1))
+        publish = [{}, {'html': 'a', 'file': 'b'}, {'html': '  '}, {'html': 7}, {'file': ''},
+                   {'file': 7}, {'file': str(self.tmp / 'missing')}, {'file': str(self.tmp)},
+                   {'file': str(big)}, {'html': 'a', 'title': 7}, {'html': 'a', 'slug': None},
+                   {'html': 'a', 'slug': 'Bad Slug'}, {'html': 'a', 'extra': 1}]
+        cases = [('publish_artifact', args) for args in publish] + [
+            ('list_artifacts', {'extra': 1}), ('get_artifact', {}),
+            ('get_artifact', {'slug': 'x' * 129}), ('get_artifact', {'slug': 'absent'}),
+            ('get_artifact', {'slug': 'a/b'}), ('get_artifact', {'slug': '..'}),
+            ('get_artifact', {'slug': '.'}), ('artifact_inbox', {'slug': '.'}),
+            ('get_artifact', {'slug': 'demo', 'view': 'full'}),
+            ('artifact_inbox', {'slug': 'absent'}), ('artifact_inbox', {'slug': '..'}),
+            ('artifact_inbox', {'slug': 'a', 'handle': '  '}),
+            ('artifact_inbox', {'slug': 'a', 'handle': 7}),
+            ('artifact_inbox', {'slug': 'a', 'waitMs': 0}),
+            ('artifact_inbox', {'slug': 'a', 'waitMs': True}),
+            ('artifact_inbox', {'slug': 'a', 'since': -1}),
+            ('artifact_inbox', {'slug': 'a', 'all': 'yes'}),
+            ('reply_to_comment', {'commentId': 'c1'}),
+            ('reply_to_comment', {'commentId': '..', 'body': 'x'}),
+            ('reply_to_comment', {'commentId': 'unknown', 'body': 'x'}),
+            ('resolve_comment', {'commentId': '.'}), ('resolve_comment', {'commentId': 'a?b'})]
+        for runtime in RUNTIMES:  # where a dropped "." segment in an inbox path would land
+            self.tool(runtime, 'publish_artifact', {'html': 'a', 'slug': 'wait'})
+        for name, args in cases:
+            with self.subTest(tool=name, args=str(args)[:80]):
+                self.assertEqual(self.refusal('rust', name, args), self.refusal('python', name, args))
+        absent = {'AGENT_ARTIFACTS_URL': 'http://127.0.0.1:%d' % free_port()}
+        rust = self.refusal('rust', 'list_artifacts', {}, absent)
+        self.assertEqual(rust, self.refusal('python', 'list_artifacts', {}, absent))
+        self.assertEqual(rust['error'], 'relay_unreachable')
+
+    def test_no_credential_is_sent_and_odd_replies_read_like_python(self):
+        replies = {'status': 200, 'body': b'{}'}
+        seen = []
+
+        def service(request):
+            request.rfile.read(int(request.headers.get('content-length') or 0))
+            seen.append((request.headers.get('authorization'), request.headers.get('x-artifacts-client')))
+            request.send_response(replies['status'])
+            request.send_header('location', '/elsewhere')
+            request.send_header('content-length', str(len(replies['body'])))
+            request.end_headers()
+            request.wfile.write(replies['body'])
+
+        server, port = start_http_server(service)
+        self.addCleanup(stop_http_server, server)
+        env = {'AGENT_ARTIFACTS_URL': 'http://127.0.0.1:%d' % port}
+        for status, body in ((200, b'{"a":1}'), (200, b'nonsense'), (200, b'[1]'), (200, b''),
+                             (302, b''), (500, b'[1]'), (409, b'{"message":"busy"}')):
+            replies.update(status=status, body=body)
+            with self.subTest(status=status, body=body):
+                args = {'commentId': 'c1'}
+                rust = self.call('rust', 'resolve_comment', args, env)
+                self.assertEqual(rust, self.call('python', 'resolve_comment', args, env))
+        self.assertEqual(set(seen), {(None, '1')})
+
+    def test_credentials_are_refused(self):
+        for name in self.NAMES:
+            self.assert_refused_to_credentials(name, {})
+        self.assertEqual(self.call('rust', 'list_artifacts', env={'AGENT_RELAY_TEAM_TOKEN': 'synthetic'}),
+                         (-32602, None))
+
+
+class Autostart(unittest.TestCase):
+    """`agent-relay mcp` starts a stopped loopback relay, as Python's MCP server does."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve()
+        # A private path to the binary tells this test's daemons from every other process.
+        self.binary = self.home / 'agent-relay'
+        os.link(BINARY, self.binary)
+        self.config = self.home / '.config/agent-relay'
+        self.config.mkdir(parents=True)
+        (self.config / 'token').write_text(TOKEN)
+        (self.config / 'token').chmod(0o600)
+        (self.config / 'agents.json').write_text(json.dumps({'agents': [ToolParity.agent]}))
+        self.url = 'http://127.0.0.1:%d' % free_port()
+        self.log = self.home / '.local/state/agent-relay-native/relay.log'
+        self.addCleanup(self.stop_daemons)
+
+    def daemons(self):
+        rows = subprocess.run(['ps', '-axww', '-o', 'pid=,command='], capture_output=True,
+                              text=True, check=True).stdout.splitlines()
+        return [int(row.split()[0]) for row in rows
+                if row.split(None, 1)[1:] == ['%s serve' % self.binary]]
+
+    def stop_daemons(self):
+        deadline = time.monotonic() + 10
+        while self.daemons() and time.monotonic() < deadline:
+            for pid in self.daemons():
+                os.kill(pid, signal.SIGTERM)
+            time.sleep(.05)
+        self.assertEqual(self.daemons(), [])
+
+    def client(self, name, env=None, args=None, **options):
+        base = {k: v for k, v in os.environ.items() if not k.startswith(('AGENT_RELAY_', 'A2A_'))}
+        base.update({'HOME': str(self.home), 'AGENT_RELAY_URL': self.url, 'PATH': '/usr/bin:/bin'})
+        base.update(env or {})
+        proc = subprocess.Popen([str(self.binary), 'mcp'], env=base, text=True, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
+        request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                   'params': {'name': name, 'arguments': args or {}}}
+        proc.stdin.write(json.dumps(request) + '\n')
+        proc.stdin.flush()
+        return proc
+
+    def finish(self, proc):
+        # Returns only once every holder of stdout and stderr is gone.
+        out, err = proc.communicate(timeout=30)
+        self.assertEqual(proc.returncode, 0, err)
+        result = json.loads(out.splitlines()[0])['result']
+        return bool(result.get('isError')), result['content'][0]['text']
+
+    def test_a_tool_call_starts_a_detached_relay(self):
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        try:
+            failed, text = self.finish(self.client('list_agents', pass_fds=[write]))
+        finally:
+            os.close(write)
+        self.assertFalse(failed, text)
+        self.assertIn('echo', text)
+        [pid] = self.daemons()
+        self.assertEqual(os.getsid(pid), pid)
+        self.assertTrue(select.select([read], [], [], 5)[0], 'the daemon holds a pipe of its client')
+        self.assertTrue(self.log.is_file())
+        with urlopen(self.url + '/healthz', timeout=5) as reply:
+            self.assertEqual(reply.status, 200)
+
+    def test_owner_tools_and_team_participants_start_it_too(self):
+        failed, text = self.finish(self.client('list_sessions'))
+        self.assertFalse(failed, text)
+        self.stop_daemons()
+        team = self.client('get_team', {'AGENT_RELAY_TEAM_TOKEN': 'synthetic',
+                                        'AGENT_RELAY_PARENT_TASK_ID': 'synthetic'},
+                           {'teamId': 'synthetic'})
+        team.communicate(timeout=30)
+        self.assertEqual(len(self.daemons()), 1)
+
+    def test_two_clients_start_one_relay(self):
+        clients = [self.client('list_sessions') for _ in range(2)]
+        for failed, text in map(self.finish, clients):
+            self.assertFalse(failed, text)
+        deadline = time.monotonic() + 5
+        while len(self.daemons()) > 1 and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertEqual(len(self.daemons()), 1)
+
+    def assert_nothing_started(self, name, env=None):
+        failed, text = self.finish(self.client(name, env))
+        self.assertTrue(failed, text)
+        self.assertEqual(self.daemons(), [])
+        self.assertFalse(self.log.exists())
+        return text
+
+    def test_switches_workers_and_other_hosts_start_nothing(self):
+        for env in ({'AGENT_RELAY_AUTOSTART': '0'}, {'A2A_RELAY_AUTOSTART': 'Off'},
+                    {'AGENT_RELAY_URL': 'http://192.0.2.10:9'}):
+            with self.subTest(env=env):
+                self.assert_nothing_started('list_sessions', env)
+        worker = {'AGENT_RELAY_WORKER_TOKEN': 'synthetic', 'AGENT_RELAY_PARENT_TASK_ID': 'synthetic'}
+        self.assert_nothing_started('list_agents', worker)
+        # Only the MCP server starts a relay: the command line reports the refusal.
+        env = {k: v for k, v in os.environ.items() if not k.startswith(('AGENT_RELAY_', 'A2A_'))}
+        env.update(HOME=str(self.home), AGENT_RELAY_URL=self.url)
+        done = subprocess.run([str(self.binary), 'status'], env=env, capture_output=True, timeout=30)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(self.daemons(), [])
+
+    def test_a_first_run_creates_the_token(self):
+        (self.config / 'token').unlink()
+        failed, text = self.finish(self.client('list_agents'))
+        self.assertFalse(failed, text)
+        self.assertEqual((self.config / 'token').stat().st_mode & 0o777, 0o600)
+
+    def test_a_missing_registry_is_named_and_starts_nothing(self):
+        (self.config / 'agents.json').unlink()
+        for name in ('list_sessions', 'list_agents'):
+            self.assertIn('was not started: registry not found', self.assert_nothing_started(name))
+        (self.config / 'token').unlink()
+        for name in ('list_sessions', 'list_agents'):
+            self.assertIn('was not started: registry not found', self.assert_nothing_started(name))
+        self.assertEqual(list(self.config.iterdir()), [])
+
+
 class AdminReload(ToolParity):
     """POST /v1/admin/reload: the next registry takes over, or the old one keeps serving."""
 
@@ -454,6 +728,31 @@ class AdminReload(ToolParity):
                 self.assertEqual(relay.reload()[1]['error'], 'configuration_error')
                 self.assertEqual(relay.run_task(agentId='echo', input='x')['status'], 'completed')
 
+    def test_sighup_reloads_the_registry_and_keeps_it_when_the_next_is_invalid(self):
+        def flow(runtime):
+            relay = self.relays[runtime]
+
+            def agents():
+                return [agent['id'] for agent in relay.request('GET', '/v1/agents')[1]['agents']]
+            relay.write_registry([ToolParity.agent, dict(ToolParity.agent, id='late')])
+            relay.proc.send_signal(signal.SIGHUP)
+            deadline = time.monotonic() + 10
+            while 'late' not in agents() and time.monotonic() < deadline:
+                time.sleep(.02)
+            seen = [agents()]
+            Path(relay.config).write_text('{"agents": [{"id": "echo", "env": {"KEY": "sekrit-value"')
+            relay.proc.send_signal(signal.SIGHUP)
+            time.sleep(.5)
+            seen.append(agents())
+            relay.proc.terminate()
+            log = relay.proc.communicate(timeout=10)[1].decode()
+            self.assertIn('Configuration error', log)
+            self.assertNotIn('sekrit-value', log)
+            return seen
+        rust = flow('rust')
+        self.assertEqual(rust, [['echo', 'late']] * 2)
+        self.assertEqual(rust, flow('python'))
+
     def test_reload_is_for_the_owner_alone(self):
         def flow(runtime):
             relay = self.relays[runtime]
@@ -472,3 +771,135 @@ class AdminReload(ToolParity):
             relay.request('DELETE', '/v1/tasks/' + task['id'])
             return seen
         self.assertEqual(flow('rust'), flow('python'))
+
+
+class WorkflowStepFields(ToolParity):
+    """A step's `options`, `cwd` and `readOnly` reach its task, or are refused, as in Python."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        (self.root / 'work').mkdir()
+        (self.root / 'link').symlink_to(self.root / 'work')
+        script = 'import os,sys; print(os.path.basename(os.getcwd()), sys.argv[1:])'
+        worker = {'command': PYTHON, 'args': ['-c', script], 'allowedRoots': [str(self.root)],
+                  'options': {'mode': {'fast': ['--fast']}}}
+        self.agent = [dict(worker, id='echo', readOnly={'args': ['--ro'], 'inputSeparator': '--'}),
+                      dict(worker, id='plain')]
+        super().setUp()
+
+    def step(self, agent='echo', **extra):
+        return dict({'id': 'a', 'agentId': agent, 'input': 'x'}, **extra)
+
+    def finish(self, relay, status, run):
+        self.assertIn(status, (200, 202), run)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            run = relay.request('GET', '/v1/workflows/' + run['id'])[1]
+            if run['status'] not in ('queued', 'running'):
+                return run['status'], [(s['status'], s.get('error'), s.get('output')) for s in run['steps']]
+            time.sleep(.05)
+        self.fail('the run never ended: %s' % run)
+
+    def test_step_fields_reach_the_task_like_python(self):
+        def flow(runtime):
+            relay = self.relays[runtime]
+            spec = {'steps': [self.step(cwd=str(self.root / 'link'), options={'mode': 'fast'}, readOnly=True),
+                              self.step(id='b', options={}, readOnly=False)]}
+            return self.finish(relay, *relay.request('POST', '/v1/workflows', spec))
+        rust = flow('rust')
+        self.assertIn("work ['--fast', '--ro', '--', 'x']", rust[1][0][2])
+        self.assertEqual(rust, flow('python'))
+
+    def test_bad_step_fields_refuse_the_run_like_python(self):
+        cases = [{'cwd': ''}, {'cwd': 1}, {'cwd': 'a\0b'}, {'cwd': '/'}, {'cwd': str(self.root / 'missing')},
+                 {'options': []}, {'options': {'mode': 1}}, {'options': {'': 'fast'}},
+                 {'readOnly': 'yes'}, {'readOnly': None}]
+
+        def flow(runtime):
+            return [self.relays[runtime].request('POST', '/v1/workflows', {'steps': [self.step(**case)]})
+                    for case in cases]
+        self.assertEqual(flow('rust'), flow('python'))
+
+    def test_a_step_its_agent_cannot_honor_fails_without_running_like_python(self):
+        def flow(runtime):
+            relay = self.relays[runtime]
+            seen = [self.finish(relay, *relay.request('POST', '/v1/workflows', {'steps': [step]}))
+                    for step in (self.step('plain', readOnly=True), self.step(options={'mode': 'slow'}))]
+            self.assertEqual(relay.request('GET', '/v1/tasks')[1]['tasks'], [])
+            return seen
+        self.assertEqual(flow('rust'), flow('python'))
+
+    def test_replay_and_resume_keep_the_step_fields_like_python(self):
+        def flow(runtime):
+            relay = self.relays[runtime]
+            # The pattern fails the step, so the resume has to run it again.
+            step = self.step(cwd=str(self.root / 'work'), readOnly=True, failIfOutputMatches='ro')
+            spec = {'requestId': 'once', 'steps': [step]}
+            status, run = relay.request('POST', '/v1/workflows', spec)
+            seen = [self.finish(relay, status, run)]
+            for change in ({'cwd': str(self.root / 'link')}, {'readOnly': False}, {'cwd': str(self.root)}):
+                status, body = relay.request('POST', '/v1/workflows', dict(spec, steps=[dict(step, **change)]))
+                seen.append((status, body.get('error') if status == 409 else body['id'] == run['id']))
+            plain = {'requestId': 'plain', 'steps': [self.step()]}
+            first = relay.request('POST', '/v1/workflows', plain)[1]['id']
+            status, again = relay.request('POST', '/v1/workflows', {**plain, 'steps': [self.step(readOnly=False)]})
+            seen.append((status, again['id'] == first))
+            seen.append(self.finish(relay, *relay.request('POST', '/v1/workflows/%s/resume' % run['id'])))
+            return seen
+        rust = flow('rust')
+        self.assertIn("'--ro'", rust[-1][1][0][2])
+        self.assertEqual(rust, flow('python'))
+
+
+class Limits(ToolParity):
+    """/healthz `limits`, and the owner's wait limit on every route that takes a wait."""
+
+    relay_env = {'A2A_RELAY_MAX_WAIT_MS': '1500', 'AGENT_RELAY_MAX_COMMAND_INPUT_BYTES': '2000',
+                 'AGENT_RELAY_MAX_TIMEOUT_MS': '1200000', 'AGENT_RELAY_MAX_ACTIVE': '3',
+                 'AGENT_RELAY_MAX_DELEGATION_DEPTH': '4'}
+
+    def test_healthz_reports_the_limits_like_python(self):
+        python, rust = (self.relays[r].request('GET', '/healthz')[1]['limits'] for r in RUNTIMES)
+        # Fixed in the native relay.
+        self.assertEqual(rust, dict(python, maxOutputBytes=1048576, maxWorkflows=100))
+
+    def test_waits_above_the_limit_are_refused_like_python(self):
+        def flow(runtime):
+            relay = self.relays[runtime]
+            task = relay.run_task(agentId='echo', input='x')['id']
+            run = relay.request('POST', '/v1/workflows', {'steps': [{'id': 'a', 'agentId': 'echo', 'input': 'x'}]})[1]['id']
+            seen = []
+            for wait in (1500, 1501):
+                seen += [relay.request('GET', '/v1/tasks/%s?waitMs=%d' % (task, wait))[0],
+                         relay.request('GET', '/v1/workflows/%s?waitMs=%d' % (run, wait))[0],
+                         relay.request('GET', '/v1/workflows/events?sessionId=s&waitMs=%d' % wait)[0],
+                         relay.request('POST', '/v1/tasks', {'agentId': 'echo', 'input': 'x', 'waitMs': wait})[0]]
+            seen.append(relay.request('GET', '/v1/workflows/%s?waitMs=1501' % run)[1])
+            return seen
+        rust = flow('rust')
+        self.assertEqual(rust[4:8], [400] * 4)
+        self.assertEqual(rust, flow('python'))
+
+    def test_a_longer_tool_wait_is_clamped_like_python(self):
+        def flow(runtime):
+            failed, run = self.call(runtime, 'run_workflow', {'waitMs': 9000, 'spec': {
+                'steps': [{'id': 'a', 'agentId': 'echo', 'input': 'x'}]}})
+            self.assertFalse(failed, run)
+            failed, seen = self.call(runtime, 'get_workflow', {'workflowId': run['id'], 'maxWaitMs': 9000})
+            return failed, seen['status'], seen.get('waitMs'), seen.get('waitClamped')
+        self.assertEqual(flow('rust'), (False, 'completed', 1500, True))
+
+    def test_an_invalid_wait_limit_stops_the_daemon_like_python(self):
+        for value in ('0', '-1', 'soon'):
+            for command in ([PYTHON, str(SERVER)], [str(BINARY), 'serve']):
+                with self.subTest(value=value, command=command[-1]):
+                    env = dict(os.environ, HOME=str(self.tmp), A2A_RELAY_MAX_WAIT_MS=value,
+                               AGENT_RELAY_TOKEN=TOKEN, A2A_AGENTS_FILE=self.relays['rust'].config,
+                               AGENT_RELAY_STATE_DIR=str(self.tmp / 'refused'),
+                               A2A_RELAY_PORT=str(free_port()))
+                    env.pop('AGENT_RELAY_MAX_WAIT_MS', None)
+                    done = subprocess.run(command, env=env, capture_output=True, text=True, timeout=15)
+                    self.assertNotEqual(done.returncode, 0, done.stderr)  # Python exits 1, the CLI 2
+                    self.assertIn('AGENT_RELAY_MAX_WAIT_MS must be a positive integer', done.stderr)

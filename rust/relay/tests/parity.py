@@ -11,24 +11,28 @@ from console import ConsoleTests
 from console_controls import ConsoleControls
 import json
 import hashlib
+import http.client
 import http.server
 import threading
 import os
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'test'))
-from relay_helpers import Relay, TOKEN, PYTHON, free_port  # noqa: E402
+from relay_helpers import (Relay, TOKEN, PYTHON, free_port, send_json, start_http_server,  # noqa: E402
+                           stop_http_server)
 from drain import Rehearsal  # noqa: E402,F401
 from transaction_status import Status  # noqa: E402,F401
-from tool_parity import SessionPressureTools, WorkflowEventTools, UpdateFeedbackTools, AdminReload  # noqa: E402,F401
+from tool_parity import SessionPressureTools, WorkflowEventTools, UpdateFeedbackTools, AdminReload, WorkflowStepFields, Limits, ServerVersion, ArtifactTools, Autostart  # noqa: E402,F401
 
 def _native_binary():
     override = os.environ.get('AGENT_RELAY_NATIVE_BIN')
@@ -274,6 +278,106 @@ class Parity(unittest.TestCase):
         self.assertEqual(replies[3]['result']['structuredContent'], self.relay.request('POST', '/v1/inbox/peek', {'recipient': 'owner'})[1])
 
 
+class LocalhostParity(unittest.TestCase):
+    """`localhost` relay URLs, which src/cli.py and src/mcp_server.py accept."""
+
+    def env(self, url, **extra):
+        env = {k: v for k, v in os.environ.items() if not k.startswith(('AGENT_', 'A2A_'))}
+        return dict(env, AGENT_RELAY_URL=url, AGENT_RELAY_TOKEN=TOKEN, A2A_RELAY_AUTOSTART='0', **extra)
+
+    def sessions(self, command, env):
+        p = subprocess.run([*command, 'sessions', 'list'], env=env, capture_output=True, text=True, timeout=15)
+        return p.returncode, p.stdout
+
+    def test_both_clients_reach_a_relay_named_localhost_without_the_proxy(self):
+        relay = Relay({'id': 'echo', 'command': 'x'})
+        self.addCleanup(relay.close)
+        proxied = []
+        proxy, proxy_port = start_http_server(lambda request: (proxied.append(1), send_json(request, 200, {})))
+        self.addCleanup(stop_http_server, proxy)
+        through = f'http://127.0.0.1:{proxy_port}'
+        for spelling in ('localhost', 'LOCALHOST', '[::ffff:127.0.0.1]'):
+            env = self.env(f'http://{spelling}:{relay.port}', http_proxy=through, HTTP_PROXY=through,
+                           ALL_PROXY=through, no_proxy='', NO_PROXY='')
+            with self.subTest(spelling=spelling):
+                # The Python CLI honours proxy settings for owner requests; the native one never does.
+                python = self.sessions([PYTHON, str(ROOT / 'src/cli.py')], self.env(f'http://{spelling}:{relay.port}'))
+                native = self.sessions([str(BINARY)], env)
+                self.assertEqual(native[0], 0)
+                self.assertEqual(python[0], 0)
+                self.assertEqual(json.loads(native[1]), json.loads(python[1]))
+        p = subprocess.run([str(BINARY), 'mcp'], env=self.env(f'http://localhost:{relay.port}', HTTP_PROXY=through),
+                           input=json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                                             'params': {'name': 'list_sessions', 'arguments': {}}}) + '\n',
+                           capture_output=True, text=True, timeout=15)
+        self.assertFalse(json.loads(p.stdout.splitlines()[0])['result'].get('isError'), p.stdout)
+        self.assertEqual(proxied, [])
+
+    def test_localhost_never_sends_the_token_to_another_listener(self):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.headers.get('authorization'))
+                send_json(self, 200, {'sessions': []})
+
+            def log_message(self, *args):
+                pass
+
+        class V6(http.server.HTTPServer):
+            address_family = socket.AF_INET6
+
+        # A listener on ::1, where `localhost` often resolves first, with no relay on 127.0.0.1.
+        server = V6(('::1', 0), Handler)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+        self.addCleanup(server.shutdown)
+        status, _ = self.sessions([str(BINARY)], self.env(f'http://localhost:{server.server_port}'))
+        self.assertNotEqual(status, 0)
+        self.assertEqual(seen, [])
+
+    def test_a_native_relay_listening_on_localhost_is_reached_by_that_name(self):
+        relay = NativeRelay({'id': 'echo', 'command': 'x'}, env={'AGENT_RELAY_HOST': 'localhost'})
+        self.addCleanup(relay.close)
+        self.assertEqual(self.sessions([str(BINARY)], self.env(f'http://localhost:{relay.port}'))[0], 0)
+
+
+class BoardParity(unittest.TestCase):
+    """The team board page under /board/, which needs no credential of its own."""
+
+    def fetch(self, relay, method, path, headers):
+        connection = http.client.HTTPConnection('127.0.0.1', relay.port, timeout=10)
+        self.addCleanup(connection.close)
+        connection.request(method, path, headers=headers)
+        response = connection.getresponse()
+        kept = {name: response.getheader(name) for name in ('content-type', 'cache-control', 'location')}
+        return response.status, kept, response.read()
+
+    def test_the_board_is_served_like_python(self):
+        agent = {'id': 'echo', 'command': 'x'}
+        python, native = Relay(agent), NativeRelay(agent)
+        for relay in (python, native):
+            self.addCleanup(relay.close)
+        paths = ('/board', '/board/', '/board/index.html', '/board/board.css', '/board/board.js',
+                 '/board/?x=1&x=2', '/board/missing', '/board/../server.py', '/board/%2e%2e/server.py',
+                 '/board//etc/passwd')
+        credentials = [{}, {'Authorization': 'Bearer ' + TOKEN}, {'Authorization': 'Bearer unknown-worker-or-participant'}]
+        for headers in credentials:
+            for method in ('GET', 'POST', 'DELETE'):
+                for path in paths:
+                    with self.subTest(method=method, path=path, headers=headers):
+                        expected, actual = [self.fetch(r, method, path, headers) for r in (python, native)]
+                        self.assertEqual(actual[0], expected[0])
+                        if expected[0] in (200, 301):
+                            self.assertEqual(actual[1:], expected[1:])
+                        else:
+                            self.assertEqual(json.loads(actual[2]), json.loads(expected[2]))
+        self.assertEqual(self.fetch(native, 'GET', '/board/board.js', {})[2],
+                         (ROOT / 'src/team_board/board.js').read_bytes())
+        foreign = {'Origin': 'http://evil.example'}
+        self.assertEqual([self.fetch(r, 'GET', '/board/', foreign)[0] for r in (python, native)], [403, 403])
+
+
 class ReleaseDiscoveryParity(unittest.TestCase):
     KEYS = ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID')
 
@@ -449,6 +553,13 @@ class RegistryParity(unittest.TestCase):
                 {'id': 'web', 'url': 'http://127.0.0.1:9', 'cwd': tmp.name},
             ]}
 
+    def test_an_empty_setting_does_not_hide_its_older_name(self):
+        # The fixture names its port in A2A_RELAY_PORT.
+        agent = {'id': 'echo', 'command': PYTHON, 'args': ['-c', 'import os; print(os.environ["AGENT_RELAY_URL"])']}
+        for relay in self.pair(agent, env={'AGENT_RELAY_PORT': '', 'AGENT_RELAY_HOST': ''}):
+            task = relay.run_task(agentId='echo', input='x')
+            self.assertEqual(task['output'].strip(), f'http://127.0.0.1:{relay.port}')
+
     def test_full_registry_lists_and_runs_like_python(self):
         python, native = self.pair(self.registry(), files={'planner.md': 'Plan first.\n'})
         for query in ('', '?tag=fast', '?tag=fast&tag=review', '?tag=none'):
@@ -524,6 +635,123 @@ DELEGATE = ['-c', 'import json, os, sys, urllib.request, urllib.error\n'
             'print(json.dumps([reply.status, json.load(reply)]))']
 
 
+class FirstRunParity(unittest.TestCase):
+    """`serve` in an empty HOME, as src/server.py starts in one."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+
+    def checkout(self, registry=None):
+        """A source tree holding both programs, so that each finds its own config/agents.json."""
+        tree = Path(tempfile.mkdtemp(dir=self.root))
+        shutil.copytree(ROOT / 'src', tree / 'src')
+        (tree / 'rust/relay').mkdir(parents=True)
+        (tree / 'rust/relay/Cargo.toml').touch()
+        shutil.copy2(BINARY, tree / 'agent-relay')
+        (tree / 'config').mkdir()
+        if registry:
+            (tree / 'config/agents.json').write_text(json.dumps({'agents': [{'id': registry, 'command': 'x'}]}))
+        return {'python': [PYTHON, str(tree / 'src/server.py')], 'native': [str(tree / 'agent-relay'), 'serve']}
+
+    def home(self):
+        return Path(tempfile.mkdtemp(dir=self.root))
+
+    def start(self, command, home, **extra):
+        """The daemon's port once it answers, else None with the exit output in self.stderr."""
+        port = free_port()
+        env = {k: v for k, v in os.environ.items() if not k.startswith(('AGENT_', 'A2A_'))}
+        env.update(HOME=str(home), XDG_STATE_HOME=str(home / 'xdg'), AGENT_RELAY_PORT=str(port),
+                   AGENT_RELAY_STATE_DIR=str(home / 'state'), AGENT_RELAY_PRESSURE_GUARD='0', **extra)
+        log = home / f'{port}.log'
+        with log.open('w') as handle:
+            proc = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=handle, stderr=handle)
+        self.addCleanup(lambda: (proc.kill(), proc.wait()))
+        self.proc = proc
+        deadline = time.time() + 15
+        while time.time() < deadline and proc.poll() is None:
+            try:
+                with urllib.request.urlopen(f'http://127.0.0.1:{port}/healthz', timeout=1):
+                    self.log = log
+                    return port
+            except OSError:
+                time.sleep(0.02)
+        self.assertIsNotNone(proc.poll(), 'daemon neither answered nor exited')
+        self.stderr = log.read_text()
+        return None
+
+    def agents(self, port, token):
+        request = urllib.request.Request(f'http://127.0.0.1:{port}/v1/agents',
+                                         headers={'Authorization': 'Bearer ' + token})
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return [agent['id'] for agent in json.load(response)['agents']]
+
+    def test_the_token_file_is_created_once_and_privately(self):
+        for name, command in self.checkout(registry='checkout').items():
+            with self.subTest(daemon=name):
+                home = self.home()
+                port = self.start(command, home)
+                self.assertIsNotNone(port, getattr(self, 'stderr', ''))
+                path = home / '.config/agent-relay/token'
+                text = path.read_text()
+                self.assertRegex(text, r'\A[A-Za-z0-9_-]{43}\n\Z')
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+                self.assertNotIn(text.strip(), self.log.read_text())
+                self.assertEqual(self.agents(port, text.strip()), ['checkout'])
+                self.proc.kill()
+                self.proc.wait()
+                self.assertIsNotNone(self.start(command, home))
+                self.assertEqual(path.read_text(), text)
+
+    def test_an_unsafe_token_file_is_refused_and_left_alone(self):
+        def shared(path):
+            path.write_text('synthetic\n')
+            path.chmod(0o644)
+
+        def link(path):
+            path.symlink_to(path.with_name('elsewhere'))
+
+        def empty(path):
+            path.touch(mode=0o600)
+
+        commands = self.checkout(registry='checkout')
+        for make in (shared, link, empty):
+            for name, command in commands.items():
+                with self.subTest(case=make.__name__, daemon=name):
+                    home = self.home()
+                    path = home / '.config/agent-relay/token'
+                    path.parent.mkdir(parents=True)
+                    make(path)
+                    before = path.lstat()
+                    self.assertIsNone(self.start(command, home))
+                    self.assertIn('token', self.stderr)
+                    self.assertEqual(path.lstat(), before)
+                    self.assertFalse(path.with_name('elsewhere').exists())
+
+    def test_the_user_registry_wins_over_the_checkout_one(self):
+        for name, command in self.checkout(registry='checkout').items():
+            with self.subTest(daemon=name):
+                home = self.home()
+                user = home / '.config/agent-relay/agents.json'
+                user.parent.mkdir(parents=True)
+                user.write_text(json.dumps({'agents': [{'id': 'user', 'command': 'x'}]}))
+                port = self.start(command, home, AGENT_RELAY_TOKEN=TOKEN)
+                self.assertEqual(self.agents(port, TOKEN), ['user'])
+                self.assertFalse(user.with_name('token').exists())
+
+    def test_no_registry_names_the_file_to_create(self):
+        for name, command in self.checkout().items():
+            with self.subTest(daemon=name):
+                home = self.home()
+                self.assertIsNone(self.start(command, home))
+                self.assertIn('agents.json', self.stderr)
+                if name == 'native':
+                    self.assertIn(f'create {home}/.config/agent-relay/agents.json', self.stderr)
+                self.assertFalse((home / '.config/agent-relay/token').exists())
+
+
 class TaskFieldParity(unittest.TestCase):
     pair = RegistryParity.pair
 
@@ -558,6 +786,8 @@ class TaskFieldParity(unittest.TestCase):
                  {'readOnly': True, 'input': '--write'},
                  {'readOnly': True, 'input': '--write', 'agentId': 'separated'},
                  {'readOnly': True, 'agentId': 'plain'},
+                 {'readOnly': True, 'agentId': 'sandboxed', 'input': '--write'},
+                 {'readOnly': True, 'agentId': 'sandboxed', 'cwd': str(allowed / 'inner')},
                  # An empty cwd must not turn the relay's own directory into an allowed root.
                  {'agentId': 'rootless', 'cwd': os.getcwd()}]
         for case in cases:
@@ -571,9 +801,6 @@ class TaskFieldParity(unittest.TestCase):
                 expected, actual = python.wait_task(expected['id']), native.wait_task(actual['id'])
                 for key in ('status', 'output', 'cwd', 'readOnly'):
                     self.assertEqual(actual.get(key), expected.get(key), key)
-        # The native relay runs no sandbox, so it must refuse what it cannot promise.
-        status, body = native.submit(agentId='sandboxed', input='synthetic', readOnly=True)
-        self.assertEqual((status, body.get('error')), (400, 'read_only_unsupported'), body)
         replay = {'agentId': 'guarded', 'input': 'once', 'requestId': 'replay', 'readOnly': False}
         first = native.submit(**replay)[1]['id']
         del replay['readOnly']
@@ -935,6 +1162,129 @@ class DoorwayPinParity(unittest.TestCase):
                          ('failed', 'doorway_policy_mismatch: registry changed while queued'), task)
 
 
+SANDBOX = sys.platform == 'darwin' and os.access('/usr/bin/sandbox-exec', os.X_OK)
+# Tries each thing a read-only task must not do, and reports what the sandbox let through.
+PROBE = r'''
+import json, os, socket, subprocess, sys
+job = json.loads(os.environ.get('JOB') or sys.argv[-1])
+def tried(action):
+    try:
+        action()
+        return 'allowed'
+    except OSError:
+        return 'denied'
+def write(path):
+    return tried(lambda: open(path, 'a').close())
+git = subprocess.run(['/usr/bin/git', 'rev-parse', '--absolute-git-dir', '--git-common-dir'],
+                     capture_output=True, text=True, check=True).stdout.split()
+print(json.dumps({
+    'cwd': write('new'), 'git': [write(os.path.join(path, 'probe')) for path in git],
+    'token': tried(lambda: open(job['token']).read()), 'private': tried(lambda: open(job['private']).read()),
+    'port': tried(lambda: socket.create_connection(('127.0.0.1', int(
+        job.get('port') or os.environ['AGENT_RELAY_URL'].rsplit(':', 1)[1])), timeout=5).close()),
+    'outside': write(job['outside']),
+    'env': sorted(name for name in ('AGENT_RELAY_TOKEN', 'A2A_RELAY_TOKEN', 'AGENT_RELAY_WORKER_TOKEN')
+                  if name in os.environ)}))
+'''
+
+
+@unittest.skipUnless(SANDBOX, 'needs macOS sandbox-exec')
+class SandboxParity(unittest.TestCase):
+    pair = RegistryParity.pair
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        for name in ('home/.ssh', 'state'):
+            (self.root / name).mkdir(parents=True)
+        self.token, self.private = self.root / 'home/token', self.root / 'home/.ssh/key'
+        self.token.write_text(TOKEN)
+        self.token.chmod(0o600)
+        self.private.write_text('synthetic')
+        git = ['/usr/bin/git', '-c', 'user.name=t', '-c', 'user.email=t@t']
+        main = self.root / 'main'
+        for args, cwd in ((['init', '-q', str(main)], self.root),
+                          (['commit', '-q', '--allow-empty', '-m', 'c'], main),
+                          (['worktree', 'add', '-q', str(self.root / 'linked')], main)):
+            subprocess.run(git + args, cwd=cwd, check=True, capture_output=True)
+        self.env = {'HOME': str(self.root / 'home'), 'AGENT_RELAY_TOKEN': None,
+                    'AGENT_RELAY_TOKEN_FILE': str(self.token),
+                    'AGENT_RELAY_DOORWAY_STATE': str(self.root / 'state')}
+        base = {'command': PYTHON, 'args': ['-c', PROBE], 'cwd': str(main),
+                'allowedRoots': [str(self.root / 'linked')]}
+        self.agents = [{**base, 'id': 'sandboxed', 'readOnly': {'sandbox': True}},
+                       {**base, 'id': 'guarded', 'readOnly': {'args': ['--ro']}}]
+
+    def job(self, relay):
+        return json.dumps({'token': str(self.token), 'private': str(self.private), 'port': relay.port,
+                           'outside': str(self.root / 'state/outside')})
+
+    def probe(self, relay, task):
+        self.assertEqual(task['status'], 'completed', task)
+        return json.loads(task['output'])
+
+    def test_a_read_only_task_is_confined_like_python(self):
+        python, native = self.pair(self.agents, env=self.env)
+        confined = {'cwd': 'denied', 'git': ['denied', 'denied'], 'token': 'denied', 'private': 'allowed',
+                    'port': 'denied', 'outside': 'allowed', 'env': []}
+        for cwd in ('main', 'linked'):
+            for agent, read_only in (('sandboxed', True), ('guarded', True), ('sandboxed', False)):
+                with self.subTest(cwd=cwd, agent=agent, read_only=read_only):
+                    expected, actual = [self.probe(r, r.run_task(
+                        agentId=agent, input=self.job(r), cwd=str(self.root / cwd), readOnly=read_only))
+                        for r in (python, native)]
+                    if agent == 'sandboxed' and read_only:
+                        self.assertEqual(actual, confined)
+                    else:
+                        self.assertEqual(actual['git'] + [actual['cwd'], actual['token']], ['allowed'] * 4)
+                    self.assertEqual(actual, expected)
+        native = NativeRelay({'agents': [{**self.agents[0], 'inheritEnv': ['AGENT_RELAY_TOKEN']}]},
+                             env={**self.env, 'AGENT_RELAY_TOKEN': TOKEN})
+        self.addCleanup(native.close)
+        self.assertEqual(self.probe(native, native.run_task(
+            agentId='sandboxed', input=self.job(native), readOnly=True))['env'], [])
+        listed = [next(a for a in r.request('GET', '/v1/agents')[1]['agents'] if a['id'] == 'sandboxed')
+                  for r in (python, native)]
+        self.assertEqual((listed[1]['readOnly'], listed[1]['readOnlySandboxed']), ('supported', True))
+        self.assertEqual(listed[0]['readOnlySandboxed'], True)
+
+    def test_a_doorway_auto_run_also_cannot_read_private_directories(self):
+        python, native = self.pair(self.agents, env=self.env)
+        cwd = str(self.root / 'main')
+        config = self.root / 'agents.json'
+        config.write_text(json.dumps({'agents': self.agents}))
+        pin = subprocess.run([PYTHON, str(ROOT / 'src/cli.py'), 'doorway-pin', 'sandboxed', cwd],
+                             env=dict(os.environ, AGENT_RELAY_AGENTS_FILE=str(config)),
+                             capture_output=True, text=True, check=True).stdout.strip()
+        results = []
+        for relay in (python, native):
+            status, task = relay.request('POST', '/v1/doorway-tasks', {
+                'agentId': 'sandboxed', 'input': self.job(relay), 'cwd': cwd, 'readOnly': True,
+                'doorwayPin': pin, 'doorwayAuto': True, 'doorwayState': str(self.root / 'state')})
+            self.assertEqual(status, 202, task)
+            results.append(self.probe(relay, relay.wait_task(task['id'])))
+        self.assertEqual((results[1]['private'], results[1]['outside']), ('denied', 'denied'))
+        self.assertEqual(results[1], results[0])
+
+    def test_a_team_research_task_reaches_the_relay_but_cannot_write(self):
+        job = json.dumps({'token': str(self.token), 'private': str(self.private),
+                          'outside': str(self.root / 'state/outside')})
+        results = []
+        for relay in self.pair([{**self.agents[0], 'env': {'JOB': job}}], env=self.env):
+            run = relay.request('POST', '/v1/teams', {
+                'objective': 'goal', 'participants': [{'id': 'sandboxed'}]})[1]['team']['id']
+            base = f'/v1/teams/{run}'
+            relay.request('POST', base + '/assignments', {
+                'participantId': 'sandboxed', 'assignment': 'look', 'purpose': 'research'})
+            aid = relay.request('GET', base)[1]['team']['assignments'][0]['id']
+            status, body = relay.request('POST', base + '/dispatch', {'assignmentId': aid, 'requestId': 'r'})
+            self.assertEqual(status, 202, body)
+            results.append(self.probe(relay, relay.wait_task(body['attempt']['task_id'])))
+        self.assertEqual([results[1][key] for key in ('cwd', 'token', 'port')], ['denied', 'denied', 'allowed'])
+        self.assertEqual(results[1], results[0])
+
+
 class InfoParity(unittest.TestCase):
     def info(self, command, env):
         p = subprocess.run([*command, 'info'], env=env, text=True, capture_output=True, timeout=15)
@@ -955,12 +1305,14 @@ class InfoParity(unittest.TestCase):
             base['HOME'] = str(root)
             for extra in ({}, {'AGENT_RELAY_PORT': '5555', 'AGENT_RELAY_HOST': '0.0.0.0'},
                           {'AGENT_RELAY_URL': 'http://127.0.0.1:6/', 'A2A_RELAY_PORT': '7'},
+                          {'AGENT_RELAY_HOST': '::1', 'AGENT_RELAY_PORT': '', 'A2A_RELAY_PORT': '7'},
                           {'AGENT_RELAY_TOKEN_FILE': str(root / 'secret')}):
                 with self.subTest(env=extra):
                     env = dict(base, **extra)
                     expected = self.info([PYTHON, str(ROOT / 'src/cli.py')], env)
                     actual = self.info([str(built)], env)
                     self.assertEqual(actual, dict(expected, checkout=str(root / 'checkout')))
+                    self.assertTrue(urllib.parse.urlsplit(actual['relay']).port, actual['relay'])
                     self.assertEqual(self.info([str(installed)], env)['checkout'],
                                      f'none (this binary is {installed})')
             self.assertFalse((root / '.config').exists(), 'info must not create a token')

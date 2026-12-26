@@ -22,8 +22,10 @@ over approve, lost reply, deny, revoke, wrong digest and expiry. Each sequence
 starts with a fresh in-memory SQLite database, one connector, one fixed profile
 and one pending job. Expiry advances time to the exact deadline. Lost reply
 returns an empty response after recording the outbound call. Only that call
-is simulated. The independent oracle counts expected calls at every prefix.
-A wrong digest leaves eligibility unchanged. All other actions consume it.
+is simulated. The independent oracle names the expected refusal and counts the
+expected calls at every prefix. Deny, expiry and a dispatch settle the job. A
+revoke ends the key, so a later approval is refused as `unauthorized`. A wrong
+digest changes nothing.
 
 ## Coverage and synchronization
 

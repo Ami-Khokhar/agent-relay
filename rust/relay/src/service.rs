@@ -3,9 +3,10 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs,
     io::{Read, Write},
+    os::fd::IntoRawFd,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicI32, AtomicUsize, Ordering},
         mpsc, Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -13,10 +14,7 @@ use std::{
 use tiny_http::{Response, Server, StatusCode};
 
 fn env(a: &str, b: &str) -> Option<String> {
-    std::env::var(a)
-        .ok()
-        .or_else(|| std::env::var(b).ok())
-        .filter(|s| !s.is_empty())
+    crate::client::env_first(&[a, b])
 }
 fn home() -> Result<PathBuf, String> {
     std::env::var_os("HOME")
@@ -28,6 +26,13 @@ fn positive_env(name: &str, legacy: &str, default: u64) -> u64 {
         .and_then(|v| v.parse().ok())
         .filter(|n| *n > 0)
         .unwrap_or(default)
+}
+fn max_role_prompt() -> u64 {
+    positive_env(
+        "AGENT_RELAY_MAX_ROLE_PROMPT_BYTES",
+        "A2A_RELAY_MAX_ROLE_PROMPT_BYTES",
+        32768,
+    )
 }
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
@@ -46,11 +51,7 @@ fn load_roles(config: &Value, base: &Path) -> Result<serde_json::Map<String, Val
         Some(Value::Object(raw)) => raw,
         _ => return Err("Invalid roles: config.roles must be an object".into()),
     };
-    let max = positive_env(
-        "AGENT_RELAY_MAX_ROLE_PROMPT_BYTES",
-        "A2A_RELAY_MAX_ROLE_PROMPT_BYTES",
-        32768,
-    );
+    let max = max_role_prompt();
     for (id, spec) in raw {
         if !valid_id(id) {
             return Err(format!("Invalid role id: '{id}'"));
@@ -961,10 +962,8 @@ fn route_api(
         if method != "POST" {
             return (405, json!({"error":"method_not_allowed"}));
         }
-        return match load_registry() {
-            Ok((agents, registry)) => {
-                let count = agents.len();
-                engine.set_agents(agents);
+        return match reload_registry(engine) {
+            Ok((count, registry)) => {
                 (200, json!({"ok":true,"agents":count,"registry":registry}))
             }
             // Nothing was swapped, so the registry in use keeps serving.
@@ -1645,7 +1644,7 @@ fn try_acquire_watch(active: &Arc<AtomicUsize>) -> Option<WatchPermit> {
 fn valid_wait_ms(value: Option<&String>) -> bool {
     value
         .and_then(|v| v.parse::<u64>().ok())
-        .is_some_and(|n| (1..=600000).contains(&n))
+        .is_some_and(|n| (1..=crate::engine::max_wait_ms()).contains(&n))
 }
 
 // Blocking-wait forms, recognized from the request line alone. POST
@@ -1682,7 +1681,38 @@ fn body_wait_is_blocking(bytes: &[u8]) -> bool {
     serde_json::from_slice::<Value>(bytes)
         .ok()
         .and_then(|body| body.get("waitMs").and_then(Value::as_u64))
-        .is_some_and(|n| (1..=600000).contains(&n))
+        .is_some_and(|n| (1..=crate::engine::max_wait_ms()).contains(&n))
+}
+
+/// The team board page, answered as src/server.py answers it: no credential is needed, the
+/// page asks for one itself, and only these exact paths name a file.
+fn respond_board(req: tiny_http::Request, method: &str, path: &str) {
+    let asset = match path {
+        "/board/" | "/board/index.html" => Some((
+            "text/html; charset=utf-8",
+            include_str!("../../../src/team_board/index.html"),
+        )),
+        "/board/board.css" => Some((
+            "text/css; charset=utf-8",
+            include_str!("../../../src/team_board/board.css"),
+        )),
+        "/board/board.js" => Some((
+            "text/javascript; charset=utf-8",
+            include_str!("../../../src/team_board/board.js"),
+        )),
+        _ => None,
+    };
+    let (status, header, body) = match asset {
+        _ if method != "GET" => return respond_json(req, 405, json!({"error":"method_not_allowed"})),
+        _ if path == "/board" => (301, ("Location", "/board/"), ""),
+        Some((mime, body)) => (200, ("Content-Type", mime), body),
+        None => return respond_json(req, 404, json!({"error":"not_found"})),
+    };
+    let response = Response::from_data(body.as_bytes())
+        .with_status_code(StatusCode(status))
+        .with_header(tiny_http::Header::from_bytes(header.0, header.1).unwrap())
+        .with_header(tiny_http::Header::from_bytes("Cache-Control", "no-store").unwrap());
+    let _ = req.respond(response);
 }
 
 fn respond_json(req: tiny_http::Request, status: u16, body: Value) {
@@ -1692,11 +1722,43 @@ fn respond_json(req: tiny_http::Request, status: u16, body: Value) {
     let _ = req.respond(response);
 }
 
+/// The named registry, else the user's, else the one in the checkout, as src/server.py picks.
+fn registry_path() -> Result<PathBuf, String> {
+    if let Some(named) =
+        crate::client::env_first(&["AGENT_RELAY_AGENTS_FILE", "A2A_AGENTS_FILE"])
+    {
+        return Ok(named.into());
+    }
+    let user = home()?.join(".config/agent-relay/agents.json");
+    if user.exists() {
+        return Ok(user);
+    }
+    let executable = std::env::current_exe()
+        .and_then(fs::canonicalize)
+        .map_err(|e| format!("registry: {e}"))?;
+    let repo = crate::client::checkout(&executable)
+        .map(|dir| dir.join("config/agents.json"))
+        .filter(|path| path.exists())
+        .ok_or_else(|| {
+            format!(
+                "registry not found: create {} with an \"agents\" list (see config/agents.example.json), or set AGENT_RELAY_AGENTS_FILE",
+                user.display()
+            )
+        })?;
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        eprintln!(
+            "warning: user registry not found at {}; falling back to {}",
+            user.display(),
+            repo.display()
+        )
+    });
+    Ok(repo)
+}
+
 /// The owner's registry, checked and resolved, and the file it came from.
 pub(crate) fn load_registry() -> Result<(Vec<Value>, PathBuf), String> {
-    let registry = env("AGENT_RELAY_AGENTS_FILE", "A2A_AGENTS_FILE")
-        .map(PathBuf::from)
-        .unwrap_or(home()?.join(".config/agent-relay/agents.json"));
+    let registry = registry_path()?;
     let text = fs::read(&registry).map_err(|e| format!("registry: {e}"))?;
     let config: Value = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
     let base = registry.parent().filter(|p| !p.as_os_str().is_empty());
@@ -1705,13 +1767,30 @@ pub(crate) fn load_registry() -> Result<(Vec<Value>, PathBuf), String> {
     Ok((agents, registry))
 }
 
+/// Where the SIGHUP handler writes to wake the reload thread. A handler may not lock or allocate.
+static RELOAD_PIPE: AtomicI32 = AtomicI32::new(-1);
+extern "C" fn request_reload(_: libc::c_int) {
+    unsafe { libc::write(RELOAD_PIPE.load(Ordering::SeqCst), [0u8].as_ptr().cast(), 1) };
+}
+/// Swaps in the registry file's agents; on an error nothing changes.
+fn reload_registry(engine: &crate::engine::Engine) -> Result<(usize, PathBuf), String> {
+    let (agents, registry) = load_registry()?;
+    let count = agents.len();
+    engine.set_agents(agents);
+    Ok((count, registry))
+}
+
 pub fn run() -> Result<(), String> {
+    // Before the port opens: unhandled, SIGHUP ends the daemon.
+    let (mut reloads, wake) = std::io::pipe().map_err(|e| e.to_string())?;
+    RELOAD_PIPE.store(wake.into_raw_fd(), Ordering::SeqCst);
+    let handler = request_reload as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    unsafe { libc::signal(libc::SIGHUP, handler) };
     let host = env("AGENT_RELAY_HOST", "A2A_RELAY_HOST").unwrap_or("127.0.0.1".into());
     if host != "127.0.0.1" && host != "localhost" && host != "::1" {
         return Err("native server requires loopback host".into());
     }
-    let port: u16 = env("AGENT_RELAY_PORT", "A2A_RELAY_PORT")
-        .unwrap_or("43124".into())
+    let port: u16 = crate::client::relay_port()
         .parse()
         .map_err(|_| "invalid port")?;
     let max: u64 = env("AGENT_RELAY_MAX_BODY_BYTES", "A2A_RELAY_MAX_BODY_BYTES")
@@ -1730,6 +1809,8 @@ pub fn run() -> Result<(), String> {
     let (agents, _) = load_registry()?;
     crate::preferences::resolved(None, None, None)?;
     crate::pressure::validate_settings()?;
+    crate::engine::max_wait_setting()?;
+    crate::client::create_token_file()?;
     let owner = Arc::new(crate::client::token()?);
     let state = env("AGENT_RELAY_STATE_DIR", "A2A_RELAY_STATE_DIR")
         .map(PathBuf::from)
@@ -1737,7 +1818,9 @@ pub fn run() -> Result<(), String> {
     if env("AGENT_RELAY_STATE_DIR", "A2A_RELAY_STATE_DIR").is_none() {
         std::env::set_var("AGENT_RELAY_STATE_DIR", &state);
     }
-    let server = Arc::new(Server::http((host.as_str(), port)).map_err(|e| e.to_string())?);
+    // Clients take `localhost` as 127.0.0.1, as src/server.py binds it.
+    let address = if host == "localhost" { "127.0.0.1" } else { &host };
+    let server = Arc::new(Server::http((address, port)).map_err(|e| e.to_string())?);
     fs::create_dir_all(&state).map_err(|e| e.to_string())?;
     let team_state = Arc::new(state.clone());
     let team_auth = Arc::new(std::sync::Mutex::new(crate::team_auth::TeamAuth::default()));
@@ -1746,6 +1829,18 @@ pub fn run() -> Result<(), String> {
     crate::team_recovery::recover(&state)?;
     let engine = crate::engine::Engine::new(agents, journal, &state)?;
     let team_registry = engine.agents();
+    let reload_engine = engine.clone();
+    std::thread::spawn(move || {
+        while reloads.read_exact(&mut [0]).is_ok() {
+            match reload_registry(&reload_engine) {
+                Ok((count, registry)) => eprintln!(
+                    "Reloaded registry from {} ({count} agents)",
+                    registry.display()
+                ),
+                Err(message) => eprintln!("Configuration error: {message}"),
+            }
+        }
+    });
     engine.update_gate.refresh();
     let origins = Arc::new(
         env("AGENT_RELAY_ALLOWED_ORIGINS", "A2A_RELAY_ALLOWED_ORIGINS")
@@ -1861,6 +1956,14 @@ pub fn run() -> Result<(), String> {
                     *tags = all.collect::<Vec<_>>().join("\n");
                 }
                 let method = req.method().as_str().to_owned();
+                if unique_headers
+                    && valid_host
+                    && origin_ok
+                    && (path == "/board" || path.starts_with("/board/"))
+                {
+                    respond_board(req, &method, path);
+                    continue;
+                }
                 if path == "/v1/outcomes/stream"
                     && unique_headers
                     && unique_query
@@ -1896,7 +1999,7 @@ pub fn run() -> Result<(), String> {
                     } else if path == "/healthz" && method == "GET" {
                         (
                             200,
-                            json!({"ok":true,"revision":{"commit":crate::revision::commit()},"schema":crate::release_schema::CURRENT_DATA_SCHEMA}),
+                            json!({"ok":true,"revision":{"commit":crate::revision::commit()},"schema":crate::release_schema::CURRENT_DATA_SCHEMA,"limits":engine.limits(max, max_role_prompt())}),
                         )
                     } else if !path.starts_with("/v1/") {
                         (404, json!({"error":"not_found"}))

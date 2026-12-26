@@ -197,13 +197,14 @@ pub fn run(engine: Arc<Engine>, run: Arc<Mutex<Value>>) {
                         step["id"].as_str().unwrap_or(""),
                     );
                     if code != 200 && code != 202 {
-                        error = Some(
-                            result["message"]
-                                .as_str()
-                                .or_else(|| result["error"].as_str())
-                                .unwrap_or("task_rejected")
-                                .to_string(),
-                        );
+                        // Keeps the refusal's code, so the caller sees which rule refused it.
+                        let code = result["error"].as_str().unwrap_or("");
+                        let message = result["message"].as_str().unwrap_or(code);
+                        error = Some(if message.contains(code) {
+                            message.to_string()
+                        } else {
+                            format!("{code}: {message}")
+                        });
                         break;
                     }
                     ids.push(result["id"].clone());

@@ -665,6 +665,16 @@ class TeamExecutionAPI(unittest.TestCase):
         self.assertEqual(server._auto_resume(server.TEAM_STORE, server.TEAM_STORE.get_run(run_id)), [])
         self.assertEqual(server.TEAM_STORE.get_run(run_id)["assignments"][0]["revision"], 1)
 
+    def test_auto_resume_leaves_a_closed_run_alone(self):
+        run_id, _, _ = self.interrupted_edit(True, commit=True)
+        server.TEAM_STORE.close_run(run_id, "lead")
+        # A closed run cannot record a block, so any checkpoint read here would
+        # repeat on every reconcile pass.
+        with mock.patch.object(server, "checkpoint_for") as checkpoint:
+            self.assertEqual(
+                server._auto_resume(server.TEAM_STORE, server.TEAM_STORE.get_run(run_id)), [])
+        checkpoint.assert_not_called()
+
     def test_auto_resume_records_one_time_limit_block(self):
         run_id, _, _ = self.interrupted_edit(True, commit=True)
         # Setup must finish before the limit; expire the window only for resume.
