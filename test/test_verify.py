@@ -1,4 +1,5 @@
 """Exercise the agent entry point from outside the checkout."""
+import os
 import subprocess
 import sys
 import tempfile
@@ -30,6 +31,61 @@ class VerifyTests(unittest.TestCase):
         result = self.verify("mac")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("no tests executed", result.stderr)
+
+    def test_native_without_binary_names_the_build_command(self):
+        env = {**os.environ, "AGENT_RELAY_NATIVE_BIN": "/no/such/agent-relay"}
+        script = Path(__file__).resolve().parents[1] / "scripts" / "verify.py"
+        result = subprocess.run([sys.executable, str(script), "native"],
+                                capture_output=True, text=True, timeout=10, env=env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cargo build --locked --manifest-path rust/relay/Cargo.toml", result.stderr)
+
+    def load_verify(self):
+        import importlib.util
+        script = Path(__file__).resolve().parents[1] / "scripts" / "verify.py"
+        spec = importlib.util.spec_from_file_location("verify_under_test", script)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_current_docs_and_skills_have_live_references(self):
+        errors = self.load_verify().check_docs(Path(__file__).resolve().parents[1])
+        self.assertEqual(errors, [])
+
+    def test_doc_drift_names_the_file_and_broken_reference(self):
+        module = self.load_verify()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "docs").mkdir()
+            (root / "AGENTS.md").write_text("See [missing](docs/no-such.md) and `src/gone.py`.\n",
+                                            encoding="utf-8")
+            (root / "docs" / "development.md").write_text("ok\n", encoding="utf-8")
+            errors = module.check_docs(root)
+        self.assertTrue(errors)
+        joined = "\n".join(errors)
+        self.assertIn("AGENTS.md", joined)
+        self.assertIn("docs/no-such.md", joined)
+        self.assertIn("src/gone.py", joined)
+
+    def test_stale_delivery_symbol_is_reported(self):
+        module = self.load_verify()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            skill = root / ".agents" / "skills" / "verify-message-delivery"
+            skill.mkdir(parents=True)
+            (root / "src").mkdir()
+            (root / "src" / "teams.py").write_text("def list_inbox():\n    pass\n", encoding="utf-8")
+            (root / "src" / "artifact_store.py").write_text("def inbox():\n    pass\n", encoding="utf-8")
+            (root / "AGENTS.md").write_text("ok\n", encoding="utf-8")
+            (root / "docs").mkdir()
+            (root / "docs" / "development.md").write_text("ok\n", encoding="utf-8")
+            skill.joinpath("SKILL.md").write_text(
+                "Covered functions:\n- `src/teams.py`: `missing_delivery_symbol`\n",
+                encoding="utf-8")
+            errors = module.check_docs(root)
+        joined = "\n".join(errors)
+        self.assertIn("verify-message-delivery/SKILL.md", joined)
+        self.assertIn("missing_delivery_symbol", joined)
 
 
 class ReviewMetricsTests(unittest.TestCase):
