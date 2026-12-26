@@ -1004,7 +1004,7 @@ mod tests {
         Endpoint { base: url::Url::parse(&format!("http://127.0.0.1:{}/", f.port)).unwrap(), token: f.token.clone(), state: f.state.clone(), request: Some(Box::new(move |method, path, body, _| {
             let mut s = fake.borrow_mut();
             s.requests += 1;
-            if s.down { return Err(RequestError { code: None, transport: true, message: "injected unreachable daemon".into() }); }
+            if s.down { return Err(RequestError { code: None, transport: true, message: "injected unreachable daemon".into(), reply: None }); }
             let reply = |s: &Fake| { if let Some(tx) = &s.state_tx_override { return json!({"admissionClosed":true,"barrier":{"transactionId":tx}}); } let id = fs::read_to_string(&barrier).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["transactionId"].as_str().map(str::to_owned)); if let Some(id) = id { json!({"admissionClosed":true,"barrier":{"transactionId":id}}) } else { json!({"admissionClosed":false,"barrier":null}) } };
             if method == "GET" && (path == "/healthz" || path == "/v1/agents") { return Ok(json!({"revision":{"commit":s.rev}})); }
             if method == "POST" && path == DRAIN {
@@ -1015,8 +1015,8 @@ mod tests {
                 s.request_ids.push(req.clone());
                 if let Some(p) = &s.intent_path { s.intent_seen = fs::read(p).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()); }
                 if s.held {
-                    if s.tx.as_deref() != Some(tx.as_str()) { return Err(RequestError { code: Some("drain_held".into()), transport: false, message: format!("held by {}", s.tx.clone().unwrap_or_default()) }); }
-                    if s.drain_rev != rev { return Err(RequestError { code: Some("revision_mismatch".into()), transport: false, message: "revision".into() }); }
+                    if s.tx.as_deref() != Some(tx.as_str()) { return Err(RequestError { code: Some("drain_held".into()), transport: false, message: format!("held by {}", s.tx.clone().unwrap_or_default()), reply: None }); }
+                    if s.drain_rev != rev { return Err(RequestError { code: Some("revision_mismatch".into()), transport: false, message: "revision".into(), reply: None }); }
                     let recovered = s.request_id.as_deref() == Some(req.as_str());
                     let mut v = json!({"transactionId":tx,"revision":rev,"held":true,"quiesced":!s.busy,"active":s.busy as u8,"queued":0,"workflows":0,"reacquired":true,"recovered":recovered});
                     if recovered { v["capability"] = json!(s.capability); }
@@ -1024,29 +1024,29 @@ mod tests {
                 }
                 s.tx = Some(tx.clone()); s.drain_rev = rev.clone(); s.held = true; s.request_id = Some(req);
                 if s.panic_after_accept { panic!("killed after the relay accepted the drain request"); }
-                if s.lost_first_response { s.lost_first_response = false; return Err(RequestError { code: None, transport: true, message: "lost response".into() }); }
+                if s.lost_first_response { s.lost_first_response = false; return Err(RequestError { code: None, transport: true, message: "lost response".into(), reply: None }); }
                 return Ok(json!({"transactionId":tx,"revision":rev,"held":true,"quiesced":!s.busy,"active":s.busy as u8,"queued":0,"workflows":0,"capability":s.capability,"reacquired":false,"recovered":false}));
             }
             if method == "DELETE" && path == DRAIN {
                 let b = body.unwrap();
-                if !s.held { return Err(RequestError { code: Some("drain_not_held".into()), transport: false, message: "absent".into() }); }
+                if !s.held { return Err(RequestError { code: Some("drain_not_held".into()), transport: false, message: "absent".into(), reply: None }); }
                 if b["capability"].as_str() != Some(s.capability.as_str()) || b["transactionId"].as_str() != s.tx.as_deref() || b["revision"].as_str() != Some(s.drain_rev.as_str()) {
-                    return Err(RequestError { code: Some("capability_mismatch".into()), transport: false, message: "refused".into() });
+                    return Err(RequestError { code: Some("capability_mismatch".into()), transport: false, message: "refused".into(), reply: None });
                 }
                 s.held = false; s.deletes += 1;
                 return Ok(json!({"released":true,"transactionId":b["transactionId"]}));
             }
             if method == "GET" && path.starts_with(DRAIN) {
-                if !s.held { return Err(RequestError { code: Some("drain_not_held".into()), transport: false, message: "absent".into() }); }
+                if !s.held { return Err(RequestError { code: Some("drain_not_held".into()), transport: false, message: "absent".into(), reply: None }); }
                 let query = path.split_once('?').map_or("", |(_, q)| q);
                 let mut cap = String::new(); let mut tx = String::new(); let mut rev = String::new();
                 for (k, v) in url::form_urlencoded::parse(query.as_bytes()) { let value = v.into_owned(); match k.as_ref() { "capability" => cap = value, "transactionId" => tx = value, "revision" => rev = value, _ => {} } }
-                if cap != s.capability || tx != s.tx.clone().unwrap_or_default() || rev != s.drain_rev { return Err(RequestError { code: Some("capability_mismatch".into()), transport: false, message: "refused".into() }); }
+                if cap != s.capability || tx != s.tx.clone().unwrap_or_default() || rev != s.drain_rev { return Err(RequestError { code: Some("capability_mismatch".into()), transport: false, message: "refused".into(), reply: None }); }
                 let b = s.busy;
                 return Ok(json!({"transactionId":s.tx.clone().unwrap(),"revision":s.drain_rev,"held":true,"quiesced":!b,"active":b as u8,"queued":0,"workflows":0,"capability":s.capability}));
             }
             if method == "GET" && path == IDLE { let idle = if s.idle_then_busy { s.idle_then_busy = false; s.busy = true; true } else { !s.busy }; let b = s.busy; return Ok(json!({"idle":idle,"revision":{"commit":s.rev},"active":b as u8,"queued":0,"workflows":0,"durableQueued":0,"held":s.held})); }
-            if path == STATE { if method == "POST" { s.posts += 1; let n = s.posts; if let Some(cb) = s.on_post.as_mut() { cb(n); } if s.fail_post_at == Some(n) { return Err(RequestError { code: Some("unavailable".into()), transport: false, message: "injected state failure".into() }); } } return Ok(reply(&s)); }
+            if path == STATE { if method == "POST" { s.posts += 1; let n = s.posts; if let Some(cb) = s.on_post.as_mut() { cb(n); } if s.fail_post_at == Some(n) { return Err(RequestError { code: Some("unavailable".into()), transport: false, message: "injected state failure".into(), reply: None }); } } return Ok(reply(&s)); }
             Err(RequestError::from("unexpected request"))
         })) }
     }

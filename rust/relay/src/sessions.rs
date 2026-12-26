@@ -113,9 +113,12 @@ pub fn route(
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut data = load();
     if path == "/v1/sessions" && method == "GET" {
+        // Python lists in creation order; this map is keyed by id.
+        let mut records: Vec<_> = data.iter().filter(|(_,v)| query.get("name").map(|n| v["name"].as_str().unwrap_or("").to_lowercase() == n.to_lowercase()).unwrap_or(true)).collect();
+        records.sort_by_key(|(_, v)| v["createdAt"].as_str());
         return (
             200,
-            json!({"sessions": data.iter().filter(|(_,v)| query.get("name").map(|n| v["name"].as_str().unwrap_or("").to_lowercase() == n.to_lowercase()).unwrap_or(true)).map(|(id,v)| render(id,v,tasks)).collect::<Vec<_>>() }),
+            json!({"sessions": records.into_iter().map(|(id,v)| render(id,v,tasks)).collect::<Vec<_>>() }),
         );
     }
     let rename = path

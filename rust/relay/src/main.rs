@@ -22,6 +22,7 @@ mod intake_queue;
 mod journal;
 mod ledger;
 mod mcp;
+mod owner_tools;
 mod preferences;
 mod preferences_cli;
 mod release_abort;
