@@ -358,7 +358,7 @@ pub fn dispatch_inner(
                     return response;
                 }
             }
-            return (if code >= 400 { code } else { 502 }, task);
+            return (code, task);
         }
     }
     if let Err(e) = engine.flush_team(id) {
