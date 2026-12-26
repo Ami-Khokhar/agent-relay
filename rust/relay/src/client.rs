@@ -1,3 +1,4 @@
+use base64::Engine as _;
 use std::io::Read;
 use std::time::Duration;
 use url::Url;
@@ -16,6 +17,46 @@ fn token_path() -> Option<std::path::PathBuf> {
             std::env::var_os("HOME")
                 .map(|h| std::path::PathBuf::from(h).join(".config/agent-relay/token"))
         })
+}
+
+/// The source tree this executable was built in, if it is still inside one.
+pub(crate) fn checkout(executable: &std::path::Path) -> Option<std::path::PathBuf> {
+    executable
+        .ancestors()
+        .find(|dir| dir.join("rust/relay/Cargo.toml").is_file())
+        .map(std::path::Path::to_owned)
+}
+
+/// Write a new token file where `token` will read it, as src/server.py does on first run.
+/// An existing file is never touched: `token` decides whether it is safe to use.
+pub(crate) fn create_token_file() -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    if env_first(&["AGENT_RELAY_TOKEN", "A2A_RELAY_TOKEN"]).is_some_and(|v| !v.trim().is_empty()) {
+        return Ok(());
+    }
+    let path = token_path().ok_or("relay token unavailable")?;
+    let failed = |e: std::io::Error| format!("cannot create the token file {}: {e}", path.display());
+    let folder = path.parent().ok_or("relay token unavailable")?;
+    // Only the token's own folder is private; folders above it get the usual mode.
+    std::fs::create_dir_all(folder.parent().unwrap_or(folder)).map_err(failed)?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(folder)
+        .map_err(failed)?;
+    let value = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(crate::doorway_lifecycle::random::<32>()?);
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+    {
+        Ok(mut file) => file.write_all(format!("{value}\n").as_bytes()).map_err(failed),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(failed(e)),
+    }
 }
 
 /// The address the environment names, before any check on it.
@@ -38,9 +79,7 @@ fn relay_address() -> String {
 pub(crate) fn info(executable: &std::path::Path) -> String {
     let executable = std::fs::canonicalize(executable).unwrap_or_else(|_| executable.to_owned());
     // Only a build still inside its source tree has a checkout to name.
-    let checkout = executable
-        .ancestors()
-        .find(|dir| dir.join("rust/relay/Cargo.toml").is_file())
+    let checkout = checkout(&executable)
         .map_or_else(
             || format!("none (this binary is {})", executable.display()),
             |dir| dir.display().to_string(),
