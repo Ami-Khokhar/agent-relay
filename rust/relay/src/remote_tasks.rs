@@ -46,6 +46,10 @@ impl Store {
     pub fn stale_count(&self) -> Result<i64, String> {
         self.db.lock().map_err(|e| e.to_string())?.query_row("SELECT COUNT(*) FROM submissions WHERE stale=1 OR status='pending'", [], |r| r.get(0)).map_err(|e| e.to_string())
     }
+    /// Whether this peer submitted the local task, which entitles it to the task's events.
+    pub fn submitted_by(&self, peer_id: &str, task_id: &str) -> Result<bool, String> {
+        self.db.lock().map_err(|e| e.to_string())?.query_row("SELECT EXISTS(SELECT 1 FROM submissions WHERE peer_id=?1 AND local_task_id=?2)", params![peer_id, task_id], |r| r.get(0)).map_err(|e| e.to_string())
+    }
     pub fn by_remote(&self, remote_id: &str) -> Result<Option<(String, String)>, String> {
         self.db.lock().map_err(|e| e.to_string())?.query_row("SELECT peer_id, request_id FROM submissions WHERE local_task_id IS NULL AND remote_task_id=?1", [remote_id], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(|e| e.to_string())
     }
@@ -86,6 +90,8 @@ fn dispatch(peer_id: &str, body: &Value, request_id: &str) -> (u16, Value) {
                     let _ = db.set_stale(peer_id, request_id, false);
                 }
             }
+            // An event that overtook this answer found no row with its task ID.
+            recorded_events(remote["id"].as_str().unwrap_or("")).iter().for_each(refresh_from_event);
             (200, remote)
         }
         Err(e) => {
@@ -127,6 +133,7 @@ pub fn accept_peer_task(engine: &std::sync::Arc<crate::engine::Engine>, peer: &V
     let Some(db) = guard.as_ref() else { return (500, json!({"error":"remote_unavailable"})); };
     if let Ok(Some(existing)) = db.get(peer_id, request_id) {
         if let Some(local) = existing["localTaskId"].as_str() {
+            drop(guard);
             let (status, task) = engine.route("GET", &format!("/v1/tasks/{local}"), &Default::default(), json!({}), None);
             return (status, task);
         }
@@ -142,8 +149,19 @@ pub fn accept_peer_task(engine: &std::sync::Arc<crate::engine::Engine>, peer: &V
                 let _ = db.put(request_id, peer_id, &owner, task["id"].as_str(), task["id"].as_str(), task["status"].as_str().unwrap_or("queued"), &task);
             }
         }
+        // Events recorded before the row existed were withheld from a peer limited to projects.
+        // The outbound queue ignores the ones it already holds.
+        recorded_events(task["id"].as_str().unwrap_or("")).iter().for_each(crate::peer_delivery::enqueue_local);
     }
     (status, task)
+}
+
+fn recorded_events(task_id: &str) -> Vec<Value> {
+    let events = crate::events::store().and_then(|guard| guard.as_ref().map_or(Ok(vec![]), |s| s.for_task(task_id)));
+    events.unwrap_or_else(|e| {
+        eprintln!("relay: events of task {task_id} not read: {e}");
+        vec![]
+    })
 }
 
 pub fn cancel_remote(request_id: &str) -> (u16, Value) {
@@ -206,6 +224,21 @@ pub fn refresh_from_event(event: &Value) {
     let _ = db.set_stale(&peer_id, &request_id, false);
 }
 
+/// A task event carries only the status, so a finished task is asked for once more: the owner
+/// answers a repeated submission with the task itself, output included.
+fn read_remote(request_id: &str) -> Option<Value> {
+    let outbound = || store().ok().and_then(|g| g.as_ref().and_then(|s| s.get_outbound(request_id).ok().flatten()));
+    let row = outbound()?;
+    let done = matches!(row["status"].as_str(), Some("completed" | "failed" | "timed_out" | "cancelled"));
+    if !done || row["projection"]["id"].is_string() { return Some(row); }
+    let peer = row["ownerDevice"].as_str()?;
+    let Ok(task) = send_peer(peer, "/v1/peer/tasks", &json!({"requestId": request_id})) else { return Some(row); };
+    if let Some(db) = store().ok()?.as_ref() {
+        let _ = db.put(request_id, peer, peer, None, task["id"].as_str(), task["status"].as_str().unwrap_or(""), &task);
+    }
+    outbound()
+}
+
 pub fn route_owner(method: &str, path: &str, body: &Value, is_owner: bool) -> (u16, Value) {
     if !is_owner { return (403, json!({"error":"forbidden"})); }
     if path == "/v1/remote/tasks" && method == "POST" {
@@ -216,7 +249,7 @@ pub fn route_owner(method: &str, path: &str, body: &Value, is_owner: bool) -> (u
             if method != "POST" { return (405, json!({"error":"method_not_allowed"})); }
             cancel_remote(id)
         } else if method == "GET" {
-            match store().ok().and_then(|g| g.as_ref().and_then(|s| s.get_outbound(id).ok().flatten())) {
+            match read_remote(id) {
                 Some(row) => (200, row),
                 None => (404, json!({"error":"not_found"})),
             }
