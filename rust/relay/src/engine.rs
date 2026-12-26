@@ -273,7 +273,9 @@ fn resolve_cwd(agent: &Value, requested: &Value) -> Result<String, (u16, Value)>
     }
     let real = realpath(path);
     let roots = agent["allowedRoots"].as_array().into_iter().flatten().chain(agent.get("cwd"));
-    if !roots.filter_map(Value::as_str).any(|root| real.starts_with(realpath(root))) {
+    // An empty cwd is no root: it would resolve to the directory the relay started in.
+    let mut roots = roots.filter_map(Value::as_str).filter(|root| !root.is_empty());
+    if !roots.any(|root| real.starts_with(realpath(root))) {
         let id = agent["id"].as_str().unwrap_or("");
         return refuse("cwd_not_allowed", format!("cwd is not inside an allowed root for agent {id}"));
     }
@@ -281,6 +283,16 @@ fn resolve_cwd(agent: &Value, requested: &Value) -> Result<String, (u16, Value)>
         Some(real) => Ok(real.to_owned()),
         None => not_directory(),
     }
+}
+/// The policy scope of a stored submission. A worker's child never takes one from its own cwd.
+fn entry_workspace(entry: &crate::intake_queue::Entry, request: &Value) -> Option<String> {
+    if !entry.workspace_id.is_empty() {
+        return Some(entry.workspace_id.clone());
+    }
+    request["cwd"]
+        .as_str()
+        .filter(|_| !entry.submitter_id.starts_with("worker:"))
+        .map(str::to_owned)
 }
 fn default_timeout() -> u64 {
     limit("AGENT_RELAY_TIMEOUT_MS", "A2A_RELAY_TIMEOUT_MS", 900000).max(1)
@@ -497,7 +509,7 @@ impl Engine {
             // Team submissions are never queued by the barrier path; treat as unauthorized here.
             return Some("unauthorized_submitter".into());
         }
-        let workspace = if entry.workspace_id.is_empty() { data["cwd"].as_str().map(str::to_owned) } else { Some(entry.workspace_id.clone()) };
+        let workspace = entry_workspace(entry, &data);
         if crate::preferences::resolved(workspace.as_deref(), data["sessionId"].as_str(), data["parentTaskId"].as_str()).is_err() { return Some("invalid_policy".into()); }
         None
     }
@@ -515,7 +527,7 @@ impl Engine {
             if let Some(ro) = request.as_object_mut() { for k in ["id", "status", "createdAt", "startedAt", "finishedAt", "rootTaskId", "depth", "notify", "urgency", "timeoutMs", "inputChars"] { ro.remove(k); } }
         }
         let delegator = data["parentTaskId"].as_str().map(str::to_owned).unwrap_or_else(|| "owner".into());
-        let workspace = if entry.workspace_id.is_empty() { request["cwd"].as_str().map(str::to_owned) } else { Some(entry.workspace_id.clone()) };
+        let workspace = entry_workspace(entry, &request);
         let session_scope = request["sessionId"].as_str().map(str::to_owned);
         let policy = crate::preferences::resolved(workspace.as_deref(), session_scope.as_deref(), data["parentTaskId"].as_str()).ok().flatten();
         let mut s = self.state.lock().unwrap();
@@ -2030,6 +2042,27 @@ mod tests {
         let failed = engine.intake.get_entry("craft-task").unwrap().unwrap();
         assert_eq!(failed.status, "failed");
         assert_eq!(failed.failure.as_deref(), Some("unauthorized_parent"));
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn a_queued_child_does_not_take_a_policy_scope_from_its_cwd() {
+        let dir = std::env::temp_dir().join(format!("relay-drain-scope-{}", uuid::Uuid::new_v4()));
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let cwd = std::fs::canonicalize(&dir).unwrap().to_str().unwrap().to_owned();
+        let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true","allowedRoots":[cwd],"delegateTo":["echo"]})], journal, &dir).unwrap();
+        let mut parent = task("parent", "parent", "running", true);
+        parent.data["agentId"] = json!("echo");
+        engine.state.lock().unwrap().tasks.insert("parent".into(), parent);
+        for (submitter, id, scope) in [("worker:parent", "child", None), ("owner", "own", Some(&cwd))] {
+            let mut request = json!({"agentId":"echo","input":"hi","cwd":cwd});
+            if submitter != "owner" { request["parentTaskId"] = json!("parent"); }
+            let fp = crate::intake_queue::fingerprint(&request);
+            let stored = json!({"data":request,"request":request}).to_string();
+            engine.intake.enqueue(submitter, "", id, &fp, &stored, id, "2026-01-01T00:00:00+00:00").unwrap();
+            assert_eq!(engine.drain_intake(), 1, "{:?}", engine.intake.get_entry(id).unwrap().unwrap().failure);
+            assert_eq!(engine.state.lock().unwrap().tasks[id].workspace.as_ref(), scope, "{id}");
+        }
         drop(engine);
         std::fs::remove_dir_all(dir).ok();
     }
