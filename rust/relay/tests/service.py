@@ -9,6 +9,11 @@ from release_rehearsal import ReleaseRehearsal
 from release_updates import ReleaseUpdates
 from signed_publish import SignedPublish
 from update_flow import UpdateFlow
+from events import EventServiceTest
+from peers import DeviceTrustTest
+from delivery_peers import DurableDeliveryTest
+from remote_tasks import RemoteTaskTest
+from workspace import WorkspaceTest
 import base64
 import json
 import sqlite3
