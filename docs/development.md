@@ -24,7 +24,9 @@ a case by substring.
 The third runs the whole doorway group. `native` needs a checkout-local debug
 binary and runs a short parity/service smoke; `-k` selects one native case.
 Combine Python groups and paths in one call. For manual approval changes, run
-the [bounded claim check](../.agents/skills/verify-doorway-claims/SKILL.md).
+the [bounded claim check](../.agents/skills/verify-doorway-claims/SKILL.md). For
+inbox, claim, lease or acknowledgement changes, run the
+[message delivery model](../.agents/skills/verify-message-delivery/SKILL.md).
 Unknown targets, an empty selection and a fully skipped selection fail. Choose
 a test file directly for shared helpers and cross-cutting changes.
 
