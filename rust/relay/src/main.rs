@@ -447,7 +447,7 @@ fn maybe_hint() {
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         return;
     }
-    let (Ok(state), Ok(installation)) = (release_notices::store_dir(), release_notices::default_installation()) else { return };
+    let (Ok(state), Ok(installation)) = (release_notices::owner_state_dir(), release_notices::default_installation()) else { return };
     let Ok(list) = release_notices::list_notice(&state, &installation, env!("CARGO_PKG_VERSION"), release_now()) else { return };
     let pending = list["pending"].as_array().cloned().unwrap_or_default();
     let first = pending.iter().find(|n| {
@@ -712,7 +712,7 @@ fn run_with(
             owner()?;
             let installation = resolve_installation(&installation)?;
             let installed = installed.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
-            let state = release_notices::store_dir()?;
+            let state = release_notices::owner_state_dir()?;
             let now = release_now();
             if check {
                 // Signed-metadata-only check: Lane A verification inside
@@ -764,7 +764,7 @@ fn run_with(
         } => {
             owner()?;
             let installation = resolve_installation(&installation)?;
-            let state = release_notices::store_dir()?;
+            let state = release_notices::owner_state_dir()?;
             let now = release_now();
             let updated = match action.as_str() {
                 "snooze" => release_notices::snooze(&state, &installation, &identity_digest, now, release_notices::Surface::Cli)?,
@@ -779,7 +779,7 @@ fn run_with(
         } => {
             owner()?;
             let installation = resolve_installation(&installation)?;
-            let state = release_notices::store_dir()?;
+            let state = release_notices::owner_state_dir()?;
             let now = release_now();
             let digest = match identity_digest {
                 Some(d) => d,
@@ -800,7 +800,7 @@ fn run_with(
         } => {
             owner()?;
             let installation = resolve_installation(&installation)?;
-            release_notices::set_enabled(&release_notices::store_dir()?, &installation, true, release_now(), None)?;
+            release_notices::set_enabled(&release_notices::owner_state_dir()?, &installation, true, release_now(), None)?;
             println!("Update checks enabled.");
             return Ok(());
         }
@@ -809,7 +809,7 @@ fn run_with(
         } => {
             owner()?;
             let installation = resolve_installation(&installation)?;
-            release_notices::set_enabled(&release_notices::store_dir()?, &installation, false, release_now(), None)?;
+            release_notices::set_enabled(&release_notices::owner_state_dir()?, &installation, false, release_now(), None)?;
             println!("Update checks disabled.");
             return Ok(());
         }

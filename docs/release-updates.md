@@ -28,6 +28,15 @@ commands, and the local owner console (`release` summary section plus
 Notices are one SQLite row per installation and exact release identity
 digest, shared across restarts, CLI and console.
 
+The store lives at one owner-specific absolute path. When a native
+service definition exists under `HOME`, that definition's
+`XDG_STATE_HOME/agent-relay` is used even if the shell has another
+working directory or `XDG_STATE_HOME`. Otherwise the absolute
+`XDG_STATE_HOME/agent-relay` or `HOME/.local/state/agent-relay` root is
+used. Relative configured roots are refused. An existing store at the
+legacy consent path is copied once into the resolved location so prior
+preferences and decisions survive. Different `HOME` values stay isolated.
+
 - Newer release: one `noticed` row. `last_notified_at` is set only on
   first human display (CLI listing, one-line TTY hint, console summary).
 - Remind tomorrow: `snooze_until = now + 24h`, state `snoozed`. After
@@ -109,10 +118,6 @@ admission and again immediately before activation.
 
 ## Deviations and integration notes
 
-- One store per installation: when the running binary is the installed
-  native service's, the CLI, the console and the scheduled checker all use
-  the service's state directory, whatever `XDG_STATE_HOME` the shell has.
-  Otherwise the store is in the shell's own state directory.
 - Store timestamps are epoch seconds (UTC), chosen for deterministic
   injected-clock tests.
 - Notice rows are keyed by `identity_digest`; digests come from Lane A's

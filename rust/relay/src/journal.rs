@@ -257,6 +257,22 @@ impl Journal {
                 )?;
             }
         }
+        if crate::release_schema::CURRENT_DATA_SCHEMA >= 2 {
+            let has_generation: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='schemaGeneration')",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?;
+            if !has_generation {
+                db.execute_batch("ALTER TABLE tasks ADD COLUMN schemaGeneration INTEGER NOT NULL DEFAULT 2;")
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        let schema_path = dir.join("app-schema.json");
+        let schema_body = format!("{{\"schema\":{}}}\n", crate::release_schema::CURRENT_DATA_SCHEMA);
+        fs::write(&schema_path, schema_body).map_err(|e| e.to_string())?;
         Ok(Self {
             _lock: lock,
             db: Mutex::new(db),
