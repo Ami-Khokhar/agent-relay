@@ -726,10 +726,14 @@ fn run_with(
                         let mut list = release_notices::list_notice(&state, &installation, &installed, now)?;
                         list["checkOutcome"] = json!("success");
                         list["releasesSeen"] = outcome["releasesSeen"].clone();
+                        list["skipped"] = outcome["skipped"].clone();
                         if json {
                             println!("{}", serde_json::to_string(&list).unwrap_or_default());
                         } else {
                             print_updates(&list);
+                            for release in list["skipped"].as_array().into_iter().flatten() {
+                                println!("Skipped {}: {}", release["tag"], release["error"]);
+                            }
                             println!("Check outcome: success.");
                         }
                     }

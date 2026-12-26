@@ -688,62 +688,82 @@ fn host_platform() -> Option<String> {
     Some(format!("{}-{}", platform, std::env::consts::ARCH))
 }
 
+/// Verify each `(release tag, envelope)` and split host-platform candidates
+/// from releases no longer on offer, which are reported with their reason. Any
+/// other rejection, or nothing but skipped releases, is an error.
+fn select_candidates(
+    envelopes: &[(String, Vec<u8>)], trust: &crate::release_metadata::TrustStore, now: i64,
+    fresh: &crate::release_verify::Freshness, installed_version: &str,
+) -> Result<(Vec<Candidate>, Vec<Value>), String> {
+    let now_time = UNIX_EPOCH + std::time::Duration::from_secs(now.max(0) as u64);
+    let host = host_platform();
+    let (mut out, mut skipped, mut current) = (Vec::new(), Vec::new(), false);
+    let mut first_skip = None;
+    for (tag, raw) in envelopes {
+        match crate::release_verify::verify_envelope(raw, trust, now_time, fresh, installed_version) {
+            Ok(verified) => {
+                current = true;
+                if host.as_deref() == Some(verified.payload.platform.as_str()) {
+                    out.push(Candidate::from_verified(&verified)?);
+                }
+            }
+            Err(e) if crate::release_verify::no_longer_offered(&e) => {
+                skipped.push(json!({"tag": tag, "error": e}));
+                first_skip.get_or_insert(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    match first_skip {
+        Some(e) if !current => Err(e),
+        _ => Ok((out, skipped)),
+    }
+}
+
 /// Fetch signed metadata envelopes from published releases, verify each with
-/// Lane A, and return candidates for this host platform. Unsigned release
-/// listings alone never create a candidate; a present-but-invalid envelope
-/// fails the whole fetch closed. No package bytes are downloaded.
+/// Lane A, and return candidates for this host platform and the skipped
+/// releases. Unsigned release listings alone never create a candidate; a
+/// forged or malformed envelope fails the whole fetch closed. No package bytes
+/// are downloaded.
 pub(crate) fn fetch_signed_candidates(
     state: &Path, installation: &str, installed_version: &str, now: i64,
-) -> Result<Vec<Candidate>, String> {
+) -> Result<(Vec<Candidate>, Vec<Value>), String> {
     let trust = crate::release_metadata::TrustStore::from_env()?;
     if trust.is_empty() { return Err("release trust contains no keys".into()); }
     // Controlled local feed (tests/acceptance only): same signed
     // verification path, private directory instead of GitHub HTTPS.
     // Every lookup/read is appended to `<feed>/access.log` so tests can
     // prove one lookup and zero artifact reads before consent.
-    if let Some(dir) = controlled_feed_dir()? {
-        feed_delay();
-        feed_log(&dir, "lookup releases.json");
-        let raw_list = feed_read(&dir, "releases.json", 512 * 1024)?;
-        let releases = crate::release_discovery::read_releases(std::io::Cursor::new(raw_list))?;
-        let fresh = a_freshness(state, installation)?;
-        let now_time = UNIX_EPOCH + std::time::Duration::from_secs(now.max(0) as u64);
-        let host = host_platform();
-        let mut out = Vec::new();
-        let Some(releases) = releases.as_array() else { return Ok(out) };
-        for release in releases {
-            let Some(assets) = release["assets"].as_array() else { continue };
-            for asset in assets {
-                if asset["name"].as_str() != Some(METADATA_ASSET_NAME) { continue; }
-                let raw = feed_read(&dir, METADATA_ASSET_NAME, 64 * 1024)?;
-                feed_log(&dir, &format!("metadata {METADATA_ASSET_NAME}"));
-                let verified = crate::release_verify::verify_envelope(&raw, &trust, now_time, &fresh, installed_version)?;
-                if host.as_deref() == Some(verified.payload.platform.as_str()) {
-                    out.push(Candidate::from_verified(&verified)?);
-                }
-            }
+    let feed = controlled_feed_dir()?;
+    let releases = match &feed {
+        Some(dir) => {
+            feed_delay();
+            feed_log(dir, "lookup releases.json");
+            let raw_list = feed_read(dir, "releases.json", 512 * 1024)?;
+            crate::release_discovery::read_releases(std::io::Cursor::new(raw_list))?
         }
-        return Ok(out);
-    }
-    let releases = crate::release_discovery::fetch_releases()?;
-    let fresh = a_freshness(state, installation)?;
-    let now_time = UNIX_EPOCH + std::time::Duration::from_secs(now.max(0) as u64);
-    let host = host_platform();
-    let mut out = Vec::new();
-    let Some(releases) = releases.as_array() else { return Ok(out) };
-    for release in releases {
-        let Some(assets) = release["assets"].as_array() else { continue };
-        for asset in assets {
+        None => crate::release_discovery::fetch_releases()?,
+    };
+    let mut envelopes = Vec::new();
+    for release in releases.as_array().into_iter().flatten() {
+        let tag = release["tag_name"].as_str().unwrap_or("unknown");
+        for asset in release["assets"].as_array().into_iter().flatten() {
             if asset["name"].as_str() != Some(METADATA_ASSET_NAME) { continue; }
-            let id = asset["id"].as_u64().ok_or("release metadata asset has no id")?;
-            let raw = crate::release_identity::fetch_asset(id)?;
-            let verified = crate::release_verify::verify_envelope(&raw, &trust, now_time, &fresh, installed_version)?;
-            if host.as_deref() == Some(verified.payload.platform.as_str()) {
-                out.push(Candidate::from_verified(&verified)?);
-            }
+            let raw = match &feed {
+                Some(dir) => {
+                    let raw = feed_read(dir, METADATA_ASSET_NAME, 64 * 1024)?;
+                    feed_log(dir, &format!("metadata {METADATA_ASSET_NAME}"));
+                    raw
+                }
+                None => {
+                    let id = asset["id"].as_u64().ok_or("release metadata asset has no id")?;
+                    crate::release_identity::fetch_asset(id)?
+                }
+            };
+            envelopes.push((tag.to_owned(), raw));
         }
     }
-    Ok(out)
+    select_candidates(&envelopes, &trust, now, &a_freshness(state, installation)?, installed_version)
 }
 
 /// One claimed signed-metadata check shared by the CLI and the console:
@@ -755,7 +775,7 @@ pub(crate) fn run_signed_check(
     match claim_check(state, installation, trigger, now, None)? {
         Claim::Acquired(check_id) => {
             match fetch_signed_candidates(state, installation, installed_version, now) {
-                Ok(cands) => {
+                Ok((cands, skipped)) => {
                     let mut stored = Vec::new();
                     let mut errors = Vec::new();
                     for cand in &cands {
@@ -766,7 +786,7 @@ pub(crate) fn run_signed_check(
                     }
                     let seen = cands.len() as i64;
                     finish_check(state, installation, check_id, now, true, None, seen)?;
-                    Ok(json!({"outcome":"success","releasesSeen":seen,"stored":stored,"errors":errors}))
+                    Ok(json!({"outcome":"success","releasesSeen":seen,"stored":stored,"errors":errors,"skipped":skipped}))
                 }
                 Err(e) => {
                     finish_check(state, installation, check_id, now, false, Some(&e), 0)?;
@@ -913,6 +933,7 @@ pub(crate) fn console_action(
                 let mut out = list_notice(state, installation, installed_version, now)?;
                 out["checkOutcome"] = json!("success");
                 out["releasesSeen"] = outcome["releasesSeen"].clone();
+                out["skipped"] = outcome["skipped"].clone();
                 Ok(out)
             } else {
                 Ok(outcome)
@@ -1541,6 +1562,46 @@ mod tests {
         // Empty trust store fails closed.
         assert!(verify_and_store_candidate(&state, "/inst2", "1.2.0", envelope.to_string().as_bytes(), &TrustStore::default(), now).is_err());
         std::fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn an_old_release_is_skipped_but_a_forged_one_fails_the_check() {
+        use crate::release_metadata::{encode_hex, sign_payload, TrustStore, ENVELOPE_SCHEMA};
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+        let trust = TrustStore::from_entries(vec![("fixture-1".into(), encode_hex(&key.verifying_key().to_bytes()))]).unwrap();
+        let platform = host_platform().unwrap();
+        let envelope = |version: &str, sequence: u64, expires: &str| {
+            let payload = json!({
+                "schema": crate::release_metadata::PAYLOAD_SCHEMA, "repository": crate::release_metadata::REPOSITORY,
+                "sequence": sequence, "issuedAt": "2026-12-01T00:00:00Z", "expiresAt": expires,
+                "version": version, "tag": format!("v{version}"), "commit": "a".repeat(40), "platform": platform,
+                "artifact": {"name": format!("agent-relay-{platform}.tar.gz"), "sha256": "b".repeat(64), "size": 5},
+                "manifest": {"name": "agent-relay-manifest.json", "sha256": "c".repeat(64)},
+                "severity": "routine", "category": "feature", "affectedVersions": [], "notes": "",
+                "dataSchema": 1, "readsDataSchemas": [1],
+            });
+            let signature = sign_payload(&payload, &key);
+            (format!("v{version}"), json!({"schema": ENVELOPE_SCHEMA, "payload": payload,
+                "signatures": [{"keyId": "fixture-1", "algorithm": "ed25519", "signature": signature}]}))
+        };
+        let now = crate::release_metadata::parse_rfc3339_utc("2026-12-25T00:00:00Z").unwrap();
+        let select = |feed: &[&(String, Value)]| {
+            let feed: Vec<_> = feed.iter().map(|(tag, e)| (tag.clone(), e.to_string().into_bytes())).collect();
+            select_candidates(&feed, &trust, now, &Default::default(), "1.2.0")
+        };
+        let good = envelope("1.3.0", 12, "2026-12-31T00:00:00Z");
+        let expired = envelope("1.2.5", 11, "2026-12-02T00:00:00Z");
+        let installed = envelope("1.2.0", 10, "2026-12-31T00:00:00Z");
+        let (found, skipped) = select(&[&expired, &good, &installed]).unwrap();
+        assert_eq!(found.iter().map(|c| c.version.as_str()).collect::<Vec<_>>(), ["1.3.0"]);
+        assert_eq!(skipped, [
+            json!({"tag": "v1.2.5", "error": "release metadata has expired"}),
+            json!({"tag": "v1.2.0", "error": "release version is not newer than installed version"}),
+        ]);
+        assert_eq!(select(&[&expired]).unwrap_err(), "release metadata has expired");
+        let mut forged = expired.clone();
+        forged.1["payload"]["notes"] = json!("changed");
+        assert_eq!(select(&[&good, &forged]).unwrap_err(), "release metadata signature verification failed");
     }
 
     #[test]
