@@ -203,11 +203,99 @@ pub fn admit_below() -> Result<&'static str, String> {
     }
 }
 
+pub fn guard_interval_ms() -> Result<u64, String> {
+    for name in ["AGENT_RELAY_PRESSURE_INTERVAL_MS", "A2A_RELAY_PRESSURE_INTERVAL_MS"] {
+        if let Ok(value) = std::env::var(name) {
+            if value.is_empty() {
+                continue;
+            }
+            return value
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| format!("{name} must be a positive integer"));
+        }
+    }
+    Ok(5_000)
+}
+
 pub fn validate_settings() -> Result<(), String> {
     temperature_warn_c()?;
     guard_hold_ms()?;
+    guard_interval_ms()?;
     admit_below()?;
     Ok(())
+}
+
+pub struct CriticalHold {
+    hold_ms: u64,
+    readings: Vec<Value>,
+    started: Option<Instant>,
+}
+
+impl CriticalHold {
+    pub fn new(hold_ms: u64) -> Self {
+        Self { hold_ms, readings: Vec::new(), started: None }
+    }
+    pub fn reset(&mut self) {
+        self.readings.clear();
+        self.started = None;
+    }
+    pub fn sample(&mut self, reading: Value) {
+        if reading["verdict"] != "critical" {
+            self.reset();
+            return;
+        }
+        if self.readings.is_empty() {
+            self.started = Some(Instant::now());
+        }
+        self.readings.push(reading);
+    }
+    pub fn should_stop(&self) -> bool {
+        let Some(started) = self.started else { return false };
+        if self.hold_ms > 0 && self.readings.len() < 2 {
+            return false;
+        }
+        started.elapsed() >= Duration::from_millis(self.hold_ms)
+    }
+    pub fn message(&self) -> String {
+        let held = self.started.map(|started| started.elapsed().as_secs_f64()).unwrap_or(0.0);
+        let decided = self.readings.iter().map(|reading| {
+            let reasons = reading["reasons"].as_array().cloned().unwrap_or_default()
+                .into_iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<_>>().join(", ");
+            format!("{} {reasons}", reading["sampledAt"].as_str().unwrap_or(""))
+        }).collect::<Vec<_>>().join(" | ");
+        let count = self.readings.len();
+        let plural = if count == 1 { "reading" } else { "readings" };
+        format!("device_pressure: critical for {held:.1}s across {count} {plural}; decided by {decided}")
+    }
+}
+
+pub fn start_guard() {
+    if !guard_enabled() {
+        return;
+    }
+    let Ok(hold_ms) = guard_hold_ms() else { return };
+    let Ok(interval_ms) = guard_interval_ms() else { return };
+    std::thread::spawn(move || {
+        let mut hold = CriticalHold::new(hold_ms);
+        loop {
+            std::thread::sleep(Duration::from_millis(interval_ms));
+            if crate::workflows::active_count() == 0 {
+                hold.reset();
+                continue;
+            }
+            hold.sample(snapshot());
+            if !hold.should_stop() {
+                continue;
+            }
+            let killed = crate::workflows::kill_all(&hold.message());
+            hold.reset();
+            if !killed.is_empty() {
+                eprintln!("relay: device pressure critical: stopped {} workflow run(s)", killed.len());
+            }
+        }
+    });
 }
 
 fn verdict_rank(verdict: &str) -> i32 {
@@ -334,6 +422,21 @@ mod tests {
         assert_eq!(reading["admitBelow"], "critical");
         assert!(reading["memory"]["pressureLevel"].is_null());
         assert_eq!(reading["guard"]["stopsAt"], "critical");
+    }
+
+    #[test]
+    fn critical_hold_requires_two_readings_unless_hold_is_zero() {
+        let reading = json!({"verdict":"critical","reasons":["the kernel reports critical memory pressure"],"sampledAt":"now"});
+        let mut hold = CriticalHold::new(0);
+        hold.sample(reading.clone());
+        assert!(hold.should_stop());
+        let mut hold = CriticalHold::new(10_000);
+        hold.sample(reading.clone());
+        assert!(!hold.should_stop());
+        hold.sample(reading);
+        assert!(!hold.should_stop());
+        hold.sample(json!({"verdict":"ok"}));
+        assert!(!hold.should_stop());
     }
 
     #[test]
