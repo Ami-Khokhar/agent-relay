@@ -61,18 +61,22 @@ pub(crate) fn create_token_file() -> Result<(), String> {
 
 /// The address the environment names, before any check on it.
 fn relay_address() -> String {
-    env_first(&["AGENT_RELAY_URL", "A2A_RELAY_URL"]).unwrap_or_else(|| {
-        let host = env_first(&["AGENT_RELAY_HOST", "A2A_RELAY_HOST"])
-            .unwrap_or_else(|| "127.0.0.1".into());
-        let host = if host == "0.0.0.0" {
-            "127.0.0.1"
-        } else {
-            &host
-        };
-        let port =
-            env_first(&["AGENT_RELAY_PORT", "A2A_RELAY_PORT"]).unwrap_or_else(|| "43124".into());
-        format!("http://{host}:{port}")
-    })
+    env_first(&["AGENT_RELAY_URL", "A2A_RELAY_URL"]).unwrap_or_else(local_address)
+}
+
+pub(crate) fn relay_port() -> String {
+    env_first(&["AGENT_RELAY_PORT", "A2A_RELAY_PORT"]).unwrap_or_else(|| "43124".into())
+}
+
+/// How this host reaches a relay that serves with this environment, as `_relay_url` in src/server.py.
+pub(crate) fn local_address() -> String {
+    let host = env_first(&["AGENT_RELAY_HOST", "A2A_RELAY_HOST"]);
+    let host = match host.as_deref() {
+        None | Some("0.0.0.0" | "::") => "127.0.0.1".into(),
+        Some(host) if host.contains(':') && !host.starts_with('[') => format!("[{host}]"),
+        Some(host) => host.to_owned(),
+    };
+    format!("http://{host}:{}", relay_port())
 }
 
 /// What `agent-relay info` prints, as src/cli.py does. It reads no token and no registry.
