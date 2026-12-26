@@ -4703,6 +4703,27 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(len(blocks), 1, blocks)
         self.assertEqual(store.get_run(run_id)['assignments'][0]['revision'], 1)
 
+    def test_auto_resume_retries_after_missing_source_repository_returns(self):
+        store, run_id, assignment, path, prior, tree = self._auto_resume_fixture('Unmounted source')
+        agents_path = Path(self.env['AGENT_RELAY_AGENTS_FILE'])
+        agents = json.loads(agents_path.read_text())
+        next(a for a in agents['agents'] if a['id'] == 'slow-team-worker')['args'] = [
+            '-c', 'echo resumed']
+        agents_path.write_text(json.dumps(agents))
+        away = self.source_repo.with_name('source-repo-away')
+        self.source_repo.rename(away)
+        self.start()
+        self.assertFalse(any(e['kind'] in ('resumed', 'resume_blocked')
+                             for e in store.get_run(run_id)['events']),
+                         store.get_run(run_id)['events'])
+        status, refused = self.request('POST', path + '/resume', {'assignmentId': assignment})
+        self.assertEqual((status, refused['error']), (503, 'checkpoint_unavailable'))
+        self.stop()
+        away.rename(self.source_repo)
+        self.start()
+        self.assertEqual(len(store.list_attempts(run_id)), 2, store.get_run(run_id)['events'])
+        self.assertTrue(any(e['kind'] == 'resumed' for e in store.get_run(run_id)['events']))
+
     def test_auto_resume_skips_interrupted_non_native_attempt(self):
         store, run_id, assignment, path, prior, tree = self._auto_resume_fixture('Non-native auto resume')
         with sqlite3.connect(Path(self.tmp.name) / 'teams.sqlite3') as db:
