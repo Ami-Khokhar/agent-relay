@@ -1,0 +1,179 @@
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use serde_json::{json, Value};
+use std::{
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
+
+fn state_dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("AGENT_RELAY_STATE_DIR").or_else(|| std::env::var_os("A2A_RELAY_STATE_DIR")).unwrap_or_else(|| ".".into()))
+}
+
+pub struct Store {
+    db: Mutex<Connection>,
+}
+impl Store {
+    pub fn open(dir: &Path) -> Result<Self, String> {
+        let path = dir.join("remote-tasks.sqlite3");
+        std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&path).map_err(|e| e.to_string())?;
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(|e| e.to_string())?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS submissions (request_id TEXT PRIMARY KEY, peer_id TEXT NOT NULL, owner_device TEXT NOT NULL, local_task_id TEXT, remote_task_id TEXT, status TEXT NOT NULL, stale INTEGER NOT NULL DEFAULT 0, projection TEXT NOT NULL);").map_err(|e| e.to_string())?;
+        Ok(Self { db: Mutex::new(db) })
+    }
+    pub fn get(&self, request_id: &str) -> Result<Option<Value>, String> {
+        self.db.lock().map_err(|e| e.to_string())?.query_row("SELECT request_id, peer_id, owner_device, local_task_id, remote_task_id, status, stale, projection FROM submissions WHERE request_id=?1", [request_id], |r| {
+            Ok(json!({"requestId": r.get::<_, String>(0)?, "peerId": r.get::<_, String>(1)?, "ownerDevice": r.get::<_, String>(2)?, "localTaskId": r.get::<_, Option<String>>(3)?, "remoteTaskId": r.get::<_, Option<String>>(4)?, "status": r.get::<_, String>(5)?, "stale": r.get::<_, i64>(6)? != 0, "projection": serde_json::from_str::<Value>(&r.get::<_, String>(7)?).unwrap_or(Value::Null)}))
+        }).optional().map_err(|e| e.to_string())
+    }
+    pub fn put(&self, request_id: &str, peer_id: &str, owner: &str, local: Option<&str>, remote: Option<&str>, status: &str, projection: &Value) -> Result<(), String> {
+        self.db.lock().map_err(|e| e.to_string())?.execute("INSERT INTO submissions (request_id, peer_id, owner_device, local_task_id, remote_task_id, status, projection) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(request_id) DO UPDATE SET local_task_id=COALESCE(excluded.local_task_id, submissions.local_task_id), remote_task_id=COALESCE(excluded.remote_task_id, submissions.remote_task_id), status=CASE WHEN submissions.status IN ('completed','failed','timed_out','cancelled') THEN submissions.status ELSE excluded.status END, projection=excluded.projection", params![request_id, peer_id, owner, local, remote, status, projection.to_string()]).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn by_remote(&self, remote_id: &str) -> Result<Option<String>, String> {
+        self.db.lock().map_err(|e| e.to_string())?.query_row("SELECT request_id FROM submissions WHERE remote_task_id=?1 OR local_task_id=?1", [remote_id], |r| r.get(0)).optional().map_err(|e| e.to_string())
+    }
+}
+
+static STORE: Mutex<Option<Store>> = Mutex::new(None);
+pub fn store() -> Result<std::sync::MutexGuard<'static, Option<Store>>, String> {
+    let mut guard = STORE.lock().map_err(|e| e.to_string())?;
+    if guard.is_none() { *guard = Some(Store::open(&state_dir())?); }
+    Ok(guard)
+}
+
+fn send_peer(peer_id: &str, path: &str, body: &Value) -> Result<Value, String> {
+    let url = {
+        let guard = crate::peers::store()?;
+        let peers = guard.as_ref().ok_or("peers_unavailable")?;
+        let view = peers.view(peer_id)?;
+        if view["revoked"] == true { return Err("revoked".into()); }
+        view["url"].as_str().ok_or("missing url")?.to_owned()
+    };
+    let raw = body.to_string();
+    let secret = crate::peers::peer_secret(peer_id)?;
+    let local = crate::peers::device_id(&state_dir())?;
+    let mac = crate::peers::sign(&secret, "POST", path, &raw);
+    ureq::post(&format!("{}{path}", url.trim_end_matches('/'))).timeout(std::time::Duration::from_secs(3)).set("Content-Type", "application/json").set("Authorization", &format!("Peer {local}:{mac}")).send_string(&raw).map_err(|e| e.to_string())?.into_json().map_err(|e| e.to_string())
+}
+
+pub fn submit_remote(peer_id: &str, body: &Value) -> (u16, Value) {
+    let request_id = body.get("requestId").and_then(Value::as_str).unwrap_or("");
+    if request_id.is_empty() { return (400, json!({"error":"invalid_request"})); }
+    let Ok(guard) = store() else { return (500, json!({"error":"remote_unavailable"})); };
+    let Some(db) = guard.as_ref() else { return (500, json!({"error":"remote_unavailable"})); };
+    if let Ok(Some(existing)) = db.get(request_id) {
+        return (200, existing);
+    }
+    let local = crate::peers::device_id(&state_dir()).unwrap_or_default();
+    let _ = db.put(request_id, peer_id, peer_id, None, None, "pending", &json!({"status":"pending"}));
+    drop(guard);
+    match send_peer(peer_id, "/v1/peer/tasks", body) {
+        Ok(remote) => {
+            if let Ok(guard) = store() {
+                if let Some(db) = guard.as_ref() {
+                    let _ = db.put(request_id, peer_id, peer_id, None, remote["id"].as_str(), remote["status"].as_str().unwrap_or("queued"), &remote);
+                }
+            }
+            (200, remote)
+        }
+        Err(e) => (202, json!({"requestId": request_id, "status":"pending", "ownerDevice": peer_id, "stale": true, "error": e, "localDevice": local})),
+    }
+}
+
+pub fn accept_peer_task(engine: &std::sync::Arc<crate::engine::Engine>, peer: &Value, body: &Value) -> (u16, Value) {
+    if !crate::peers::Store::allows(peer, "tasks.delegate", body.get("projectId").and_then(Value::as_str)) {
+        return (403, json!({"error":"forbidden"}));
+    }
+    let request_id = body.get("requestId").and_then(Value::as_str).unwrap_or("");
+    if request_id.is_empty() { return (400, json!({"error":"invalid_request"})); }
+    let Ok(guard) = store() else { return (500, json!({"error":"remote_unavailable"})); };
+    let Some(db) = guard.as_ref() else { return (500, json!({"error":"remote_unavailable"})); };
+    if let Ok(Some(existing)) = db.get(request_id) {
+        if let Some(local) = existing["localTaskId"].as_str() {
+            let (status, task) = engine.route("GET", &format!("/v1/tasks/{local}"), &Default::default(), json!({}), None);
+            return (status, task);
+        }
+    }
+    drop(guard);
+    let mut submit = json!({"agentId": body["agentId"], "input": body["input"], "requestId": request_id});
+    if let Some(session) = body.get("sessionId") { submit["sessionId"] = session.clone(); }
+    let (status, task) = engine.route("POST", "/v1/tasks", &Default::default(), submit, None);
+    if status == 200 {
+        if let Ok(guard) = store() {
+            if let Some(db) = guard.as_ref() {
+                let owner = crate::peers::device_id(&state_dir()).unwrap_or_default();
+                let _ = db.put(request_id, peer["deviceId"].as_str().unwrap_or(""), &owner, task["id"].as_str(), task["id"].as_str(), task["status"].as_str().unwrap_or("queued"), &task);
+            }
+        }
+    }
+    (status, task)
+}
+
+pub fn cancel_remote(request_id: &str) -> (u16, Value) {
+    let Ok(guard) = store() else { return (500, json!({"error":"remote_unavailable"})); };
+    let Some(db) = guard.as_ref() else { return (500, json!({"error":"remote_unavailable"})); };
+    let Ok(Some(row)) = db.get(request_id) else { return (404, json!({"error":"not_found"})); };
+    if ["completed", "failed", "timed_out"].contains(&row["status"].as_str().unwrap_or("")) {
+        return (200, row);
+    }
+    let peer = row["ownerDevice"].as_str().unwrap_or("").to_owned();
+    drop(guard);
+    match send_peer(&peer, "/v1/peer/cancel", &json!({"requestId": request_id})) {
+        Ok(remote) => {
+            if let Ok(guard) = store() {
+                if let Some(db) = guard.as_ref() {
+                    let status = remote["status"].as_str().unwrap_or("cancelled");
+                    let _ = db.put(request_id, &peer, &peer, None, remote["id"].as_str(), status, &remote);
+                }
+            }
+            (200, remote)
+        }
+        Err(e) => (202, json!({"requestId": request_id, "status": row["status"], "stale": true, "error": e})),
+    }
+}
+
+pub fn accept_cancel(engine: &std::sync::Arc<crate::engine::Engine>, body: &Value) -> (u16, Value) {
+    let request_id = body.get("requestId").and_then(Value::as_str).unwrap_or("");
+    let Ok(guard) = store() else { return (500, json!({"error":"remote_unavailable"})); };
+    let Some(db) = guard.as_ref() else { return (500, json!({"error":"remote_unavailable"})); };
+    let Ok(Some(row)) = db.get(request_id) else { return (404, json!({"error":"not_found"})); };
+    let Some(local) = row["localTaskId"].as_str().map(str::to_owned) else { return (404, json!({"error":"not_found"})); };
+    drop(guard);
+    let (status, task) = engine.route("GET", &format!("/v1/tasks/{local}"), &Default::default(), json!({}), None);
+    if status == 200 && ["completed", "failed", "timed_out"].contains(&task["status"].as_str().unwrap_or("")) {
+        return (200, task);
+    }
+    engine.route("DELETE", &format!("/v1/tasks/{local}"), &Default::default(), json!({}), None)
+}
+
+pub fn refresh_from_event(event: &Value) {
+    let Some(task_id) = event["taskId"].as_str() else { return; };
+    let Ok(guard) = store() else { return; };
+    let Some(db) = guard.as_ref() else { return; };
+    let Ok(Some(request_id)) = db.by_remote(task_id) else { return; };
+    let Ok(Some(row)) = db.get(&request_id) else { return; };
+    let status = event["payload"]["status"].as_str().or(event["kind"].as_str().and_then(|k| k.strip_prefix("task."))).unwrap_or("running");
+    let _ = db.put(&request_id, row["peerId"].as_str().unwrap_or(""), row["ownerDevice"].as_str().unwrap_or(""), row["localTaskId"].as_str(), row["remoteTaskId"].as_str().or(Some(task_id)), status, event);
+}
+
+pub fn route_owner(method: &str, path: &str, body: &Value, is_owner: bool) -> (u16, Value) {
+    if !is_owner { return (403, json!({"error":"forbidden"})); }
+    if path == "/v1/remote/tasks" && method == "POST" {
+        let peer = body.get("peerId").and_then(Value::as_str).unwrap_or("");
+        submit_remote(peer, body)
+    } else if let Some(id) = path.strip_prefix("/v1/remote/tasks/") {
+        if let Some(id) = id.strip_suffix("/cancel") {
+            if method != "POST" { return (405, json!({"error":"method_not_allowed"})); }
+            cancel_remote(id)
+        } else if method == "GET" {
+            match store().ok().and_then(|g| g.as_ref().and_then(|s| s.get(id).ok().flatten())) {
+                Some(row) => (200, row),
+                None => (404, json!({"error":"not_found"})),
+            }
+        } else {
+            (405, json!({"error":"method_not_allowed"}))
+        }
+    } else {
+        (404, json!({"error":"not_found"}))
+    }
+}

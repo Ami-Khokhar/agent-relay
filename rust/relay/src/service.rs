@@ -915,6 +915,8 @@ fn route_api(
         crate::events::route(method, path, query, &body, auth, is_owner, engine)
     } else if path == "/v1/peers" || path.starts_with("/v1/peers/") {
         crate::peers::route_owner(method, path, &body, is_owner)
+    } else if path == "/v1/remote/tasks" || path.starts_with("/v1/remote/tasks/") {
+        crate::remote_tasks::route_owner(method, path, &body, is_owner)
     } else if path == "/v1/teams" || path.starts_with("/v1/teams/") {
         route_teams(method, path, query, &body, auth, is_owner, context)
     } else if path == "/v1/sessions" || path.starts_with("/v1/sessions/") {
@@ -1318,6 +1320,7 @@ pub fn run() -> Result<(), String> {
     crate::peers::ensure_device(&state)?;
     drop(crate::peers::store().map_err(|e| format!("peer store: {e}"))?);
     drop(crate::peer_delivery::store().map_err(|e| format!("peer delivery: {e}"))?);
+    drop(crate::remote_tasks::store().map_err(|e| format!("remote tasks: {e}"))?);
     crate::peer_delivery::start();
     crate::session_resume::recover(&state).map_err(|e| format!("session resume ledger: {e}"))?;
     crate::team_recovery::recover(&state)?;
@@ -1473,7 +1476,7 @@ pub fn run() -> Result<(), String> {
                         } else {
                             let raw = String::from_utf8_lossy(&bytes);
                             let body = if bytes.is_empty() { json!({}) } else { serde_json::from_slice(&bytes).unwrap_or(json!({})) };
-                            crate::peers::route_peer(&method, path, &body, peer_auth.as_deref(), &raw)
+                            crate::peers::route_peer(&method, path, &body, peer_auth.as_deref(), &raw, &engine)
                         }
                     } else if auth.is_none() {
                         (401, json!({"error":"unauthorized"}))

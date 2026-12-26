@@ -20,6 +20,7 @@ mod events;
 mod history_git;
 mod peer_delivery;
 mod peers;
+mod remote_tasks;
 mod http_adapter;
 mod journal;
 mod ledger;

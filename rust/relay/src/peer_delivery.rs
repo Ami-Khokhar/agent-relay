@@ -174,6 +174,7 @@ pub fn deliver(peer: &Value, event: &Value) -> (u16, Value) {
             if fresh {
                 if let Ok(events) = crate::events::store() {
                     if let Some(events) = events.as_ref() {
+                        crate::remote_tasks::refresh_from_event(event);
                         let _ = events.append(
                             event["eventId"].as_str().unwrap_or(""),
                             event["kind"].as_str().unwrap_or("custom.remote"),
