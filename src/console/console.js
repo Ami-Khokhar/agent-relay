@@ -173,9 +173,11 @@ function releaseSection(){
   }).join('');
   const approved=r.approved?row('Approved update '+r.approved.version,'approved',pairs([['Version',r.approved.version],['Identity',r.approved.identityDigest]])+'<div class="actions">'+btn('Cancel approval','release-cancel','danger','data-digest="'+esc(r.approved.identityDigest)+'"')+'</div>'):'';
   const last=r.lastUpdate;
-  const outcome=last?line(esc(last.state==='activated'?'Update '+last.version+' is installed.':'Update '+last.version+' failed. The previous version was restored.')):'';
-  const status=r.available===false?'Update status is unavailable.':r.failureCount>0?'The last update check failed.':!r.lastCheckAt?'No update check has completed yet.':r.pending.length?'Some update reminders are deferred.':r.approved?'An update is approved.':'No updates were found at the last check.';
-  return '<section aria-label="Relay updates"><h2>Updates</h2>'+line('Current version '+esc(r.currentVersion)+'. '+(r.enabled?'Update checks are on.':'Update checks are off.')+' Last check '+(r.lastCheckAt===null?'not recorded':shownDate(r.lastCheckAt))+', next check '+(r.nextCheckAt===null?'not scheduled':shownDate(r.nextCheckAt))+'.')+outcome+approved+items+(!items?line(status):'')+'<div class="actions">'+btn('Check now','release-check')+'</div></section>';
+  const retry=last&&last.retryable===true;
+  const outcome=last?line(esc(last.state==='activated'?'Update '+last.version+' is installed.':'Update '+last.version+' failed. The previous version was restored.'+(retry?' You can approve it again.':''))):'';
+  const again=retry?'<div class="actions">'+btn(r.approved?'Switch approval':'Approve this release',r.approved?'release-switch':'release-approve','','data-digest="'+esc(last.identityDigest)+'" data-version="'+esc(last.version)+'"')+'</div>':'';
+  const status=r.available===false?'Update status is unavailable.':r.failureCount>0?'The last update check failed.':!r.lastCheckAt?'No update check has completed yet.':r.pending.length?'Some update reminders are deferred.':r.approved?'An update is approved.':last&&last.state==='failed'?'':'No updates were found at the last check.';
+  return '<section aria-label="Relay updates"><h2>Updates</h2>'+line('Current version '+esc(r.currentVersion)+'. '+(r.enabled?'Update checks are on.':'Update checks are off.')+' Last check '+(r.lastCheckAt===null?'not recorded':shownDate(r.lastCheckAt))+', next check '+(r.nextCheckAt===null?'not scheduled':shownDate(r.nextCheckAt))+'.')+outcome+again+approved+items+(!items&&status?line(status):'')+'<div class="actions">'+btn('Check now','release-check')+'</div></section>';
 }
 function board(){
   const available=snapshot.capabilities.teamBoard;

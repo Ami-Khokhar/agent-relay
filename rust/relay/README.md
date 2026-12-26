@@ -418,7 +418,7 @@ without side effects, and `recover-native` finishes or rolls back a transaction
 and is idempotent. Responses report `rolled_back`, `activated` or `cleared`.
 When the release was approved through `release approve-release` or the console,
 both commands also record `activated` or `failed` for it, which
-`release updates` shows. A failed release cannot be approved again.
+`release updates` shows. A failed release can be approved again, explicitly.
 When acquisition was interrupted before the journal was written,
 `status-native` reports the persisted intent as `interrupted` with the
 `recover-native` command that reconciles it without touching the drain.

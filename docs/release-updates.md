@@ -57,7 +57,14 @@ preferences and decisions survive. Different `HOME` values stay isolated.
   approval. The console and `release updates` show the last outcome
   (`lastUpdate` in JSON). If the outcome cannot be stored, the command fails
   and keeps the journal; the update itself stays, and `release recover-native`
-  records it. A `failed` release cannot be approved again.
+  records it.
+- A `failed` release is not announced or retried. While its metadata is
+  unexpired and no newer release is on offer, `release updates` and the
+  console say it can be approved again. Approving it takes the same
+  confirmation as the first time, also by exact identity with
+  `release approve-release --identity-digest`. The failed approval is kept
+  in the decision history. `activated`, `skipped` and `superseded` releases
+  cannot be approved.
 
 ## Human surfaces
 
