@@ -1390,6 +1390,27 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
             self.assertEqual(content['text'].encode(), raw)
             self.assertEqual(item['digest'], 'sha256:' + hashlib.sha256(raw).hexdigest())
 
+    def test_pressure_reading_refuses_new_workflows_and_kill_is_owner_only(self):
+        status, reading = self.request('GET', '/v1/pressure')
+        self.assertEqual(status, 200)
+        self.assertEqual(reading['verdict'], 'ok')
+        self.assertEqual(reading['admitBelow'], 'critical')
+        self.assertEqual(reading['guard']['stopsAt'], 'critical')
+        self.assertEqual(self.request('GET', '/v1/pressure', token=None)[0], 401)
+        self.assertEqual(self.request('GET', '/v1/pressure', token='wrong')[0], 403)
+        spec = {'steps': [{'id': 'one', 'agentId': 'echo', 'input': 'ok'}]}
+        self.stop()
+        self.env['AGENT_RELAY_ADMIT_BELOW'] = 'ok'
+        self.start()
+        status, refused = self.request('POST', '/v1/workflows', spec)
+        self.assertEqual(status, 503)
+        self.assertEqual(refused['error'], 'device_pressure')
+        self.assertEqual(refused['pressure']['admitBelow'], 'ok')
+        status, killed = self.request('POST', '/v1/pressure/kill', {})
+        self.assertEqual(status, 200)
+        self.assertEqual(killed['killed'], [])
+        self.assertIn('device_pressure: stopped on request', killed['reason'])
+
     def test_mcp_delegate(self):
         request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
                    'params': {'name': 'delegate', 'arguments': {'agentId': 'echo', 'input': 'mcp echo', 'waitMs': 5000}}}
