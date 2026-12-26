@@ -127,6 +127,8 @@ MCP skill discovery is enabled by default and can be disabled with `AGENT_RELAY_
 
 Task MCP tools include `list_agents`, `delegate`, `get_task`, `list_tasks`, `wait_task`, `cancel_task`, `get_usage`, and `get_delegation_policy`. For example, call `delegate` with `agentId` and `input` (optionally `waitMs`) to submit work, then call `wait_task` with the returned `taskId` and optional `maxWaitMs` to check for completion. Wait requests above the daemon's supported limit are rejected; the Rust client does not automatically clamp or retry them. A timeout or failed wait does not retry task submission, so use `get_task` or `wait_task` to check an already-created task.
 
+`GET /v1/workspace` reports connected devices, pending outbound counts, and stale remote projections. `GET /v1/events/inbox?subscriptionId=` groups missed updates by task or stream while keeping each `eventId` addressable. `notify=silent` hides grouped alerts. Clients without push read the durable inbox; the harness decides whether to resume.
+
 `POST /v1/remote/tasks` delegates to a paired peer with a stable `requestId`. The accepting Relay owns execution status. Cancel is a request to that owner. Retrying the same `requestId` does not start a second task. A timeout leaves a pending projection and does not transfer ownership. A late cancel cannot overwrite an accepted completion.
 
 After pairing, local events enqueue durable outbound rows for authorized peers. Delivery retries with the original origin and event ID, the receiver deduplicates before acknowledging, and a dropped receipt is replayed without a second inbox event. Revocation is rechecked before replay. Direct peers must be online together.

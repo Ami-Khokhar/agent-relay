@@ -29,6 +29,9 @@ impl Store {
         self.db.lock().map_err(|e| e.to_string())?.execute("INSERT INTO submissions (request_id, peer_id, owner_device, local_task_id, remote_task_id, status, projection) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(request_id) DO UPDATE SET local_task_id=COALESCE(excluded.local_task_id, submissions.local_task_id), remote_task_id=COALESCE(excluded.remote_task_id, submissions.remote_task_id), status=CASE WHEN submissions.status IN ('completed','failed','timed_out','cancelled') THEN submissions.status ELSE excluded.status END, projection=excluded.projection", params![request_id, peer_id, owner, local, remote, status, projection.to_string()]).map_err(|e| e.to_string())?;
         Ok(())
     }
+    pub fn stale_count(&self) -> Result<i64, String> {
+        self.db.lock().map_err(|e| e.to_string())?.query_row("SELECT COUNT(*) FROM submissions WHERE stale=1 OR status='pending'", [], |r| r.get(0)).map_err(|e| e.to_string())
+    }
     pub fn by_remote(&self, remote_id: &str) -> Result<Option<String>, String> {
         self.db.lock().map_err(|e| e.to_string())?.query_row("SELECT request_id FROM submissions WHERE remote_task_id=?1 OR local_task_id=?1", [remote_id], |r| r.get(0)).optional().map_err(|e| e.to_string())
     }

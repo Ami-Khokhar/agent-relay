@@ -85,6 +85,7 @@ mod update_gate;
 mod workflow_run;
 mod workflow_spec;
 mod workflows;
+mod workspace;
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, io};
