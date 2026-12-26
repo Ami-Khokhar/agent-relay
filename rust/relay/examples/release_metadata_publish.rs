@@ -4,43 +4,20 @@
 //!   release_metadata_publish --archive PATH --manifest PATH --version V
 //!     --commit HEX --platform NAME --sequence N --key-file PATH --key-id ID
 //!     --data-schema N --reads N[,N] --out PATH --trust-out PATH
-use ed25519_dalek::{Signer, SigningKey};
-use serde_json::{json, Value};
+#[allow(dead_code)]
+#[path = "../src/release_discovery.rs"]
+mod release_discovery;
+#[allow(dead_code)]
+#[path = "../src/release_manifest.rs"]
+mod release_manifest;
+#[allow(dead_code)]
+#[path = "../src/release_metadata.rs"]
+mod release_metadata;
+
+use ed25519_dalek::SigningKey;
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{env, fs, io::Read, os::unix::fs::PermissionsExt, path::Path};
-
-fn canonical(v: &Value, out: &mut Vec<u8>) {
-    match v {
-        Value::Null => out.extend_from_slice(b"null"),
-        Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
-        Value::Number(n) => out.extend_from_slice(n.to_string().as_bytes()),
-        Value::String(s) => out.extend_from_slice(serde_json::to_string(s).unwrap().as_bytes()),
-        Value::Array(a) => {
-            out.push(b'[');
-            a.iter().enumerate().for_each(|(i, x)| {
-                if i > 0 {
-                    out.push(b',');
-                }
-                canonical(x, out);
-            });
-            out.push(b']');
-        }
-        Value::Object(m) => {
-            let mut ks: Vec<_> = m.keys().collect();
-            ks.sort();
-            out.push(b'{');
-            ks.iter().enumerate().for_each(|(i, k)| {
-                if i > 0 {
-                    out.push(b',');
-                }
-                out.extend_from_slice(serde_json::to_string(k).unwrap().as_bytes());
-                out.push(b':');
-                canonical(&m[*k], out);
-            });
-            out.push(b'}');
-        }
-    }
-}
 
 fn arg(args: &[String], name: &str) -> String {
     args.windows(2)
@@ -91,7 +68,7 @@ fn main() {
         panic!("signing key file must be a private regular file");
     }
     let seed_hex = fs::read_to_string(&key_file).expect("signing key").trim().to_string();
-    assert_eq!(seed_hex.len(), 64, "signing key must be 64 lowercase hex characters");
+    assert!(release_metadata::is_lower_hex(&seed_hex, 64), "signing key must be 64 lowercase hex characters");
     let seed: Vec<u8> = (0..32)
         .map(|i| u8::from_str_radix(&seed_hex[2 * i..2 * i + 2], 16).expect("hex seed"))
         .collect();
@@ -135,9 +112,10 @@ fn main() {
         "dataSchema": data_schema,
         "readsDataSchemas": reads_schemas,
     });
-    let mut bytes = Vec::new();
-    canonical(&payload, &mut bytes);
-    let sig: String = key.sign(&bytes).to_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    release_metadata::parse_payload(&payload).expect("invalid release payload");
+    let manifest_bytes = fs::read(&manifest).expect("read manifest");
+    release_manifest::validate(manifest_bytes.as_slice(), &format!("v{version}"), &commit).expect("invalid release manifest");
+    let sig = release_metadata::sign_payload(&payload, &key);
     let pub_hex: String = key
         .verifying_key()
         .to_bytes()

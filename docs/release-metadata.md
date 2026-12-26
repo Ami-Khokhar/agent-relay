@@ -74,7 +74,11 @@ Save each part to a file for tests. Never use fixture keys in production.
 
 Release publishing hashes the final archive and manifest with
 `scripts/publish-signed-release.sh`. That script reads the signing seed
-from a private file outside the repository and verifies the envelope
-with `release_metadata_verify` before writing publishable output. See
-`docs/safe-updater.md` for rotation, revocation, and the first trusted
-build.
+from a private file outside the repository, then verifies staged output
+with `release_metadata_verify` before exposing files in the required empty
+output directory. Supply `--trust-file PATH` to verify with an independently
+approved public trust store. Without it, the script reports `SELF-CHECK ONLY`:
+it verifies against its generated trust file, and the result needs independent
+verification with approved public trust before publishing. The generated
+public trust output is retained either way. See `docs/safe-updater.md` for
+rotation, revocation, and the first trusted build.
