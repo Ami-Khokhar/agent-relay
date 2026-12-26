@@ -93,9 +93,8 @@ pub fn store() -> Result<std::sync::MutexGuard<'static, Option<Store>>, String> 
 }
 
 pub fn enqueue_local(event: &Value) {
-    if event["origin"].as_str() != crate::peers::device_id(&state_dir()).ok().as_deref()
-        && event["origin"].as_str() != Some("local")
-    {
+    // An event of another device, or of a process without a device id, is not ours to send.
+    if event["origin"].as_str() != crate::peers::device_id(&state_dir()).ok().as_deref() {
         return;
     }
     let Ok(peers) = crate::peers::store() else { return; };
@@ -231,5 +230,16 @@ pub fn deliver(peer: &Value, event: &Value) -> (u16, Value) {
     match delivery.receive(event) {
         Ok(fresh) => (200, json!({"ok":true,"duplicate": !fresh, "origin": event["origin"], "eventId": event["eventId"]})),
         Err(e) => (400, json!({"error": e})),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_process_without_a_device_id_opens_no_peer_store() {
+        enqueue_local(&json!({"origin":"local", "eventId":"event-1"}));
+        assert!(STORE.lock().unwrap().is_none());
     }
 }

@@ -799,13 +799,15 @@ mod tests {
         let store = Store::open(&p).unwrap();
         {
             let db = store.db.lock().unwrap();
+            let tx = db.unchecked_transaction().unwrap();
             for i in 0..MAX_EVENTS {
-                db.execute(
+                tx.execute(
                     "INSERT INTO events (id, origin, stream, stream_seq, kind, payload, created_at) VALUES (?1,'local',?2,1,'task.running','{}','t')",
                     params![format!("task.running:{i}"), format!("task:{i}")],
                 )
                 .unwrap();
             }
+            tx.commit().unwrap();
         }
         store
             .append(
