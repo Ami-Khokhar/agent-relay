@@ -125,6 +125,7 @@ pub(crate) fn controlled_artifact_bytes(name: &str) -> Result<Option<Vec<u8>>, S
     let Some(dir) = controlled_feed_dir()? else { return Ok(None) };
     let bytes = feed_read(&dir, name, 512 * 1024 * 1024)?;
     feed_log(&dir, &format!("artifact {name}"));
+    feed_delay(); // lets a test change the approval while a download is running
     Ok(Some(bytes))
 }
 
@@ -749,7 +750,7 @@ fn host_platform() -> Option<String> {
 /// Verify each `(release tag, envelope)` and split host-platform candidates
 /// from releases no longer on offer, which are reported with their reason. Any
 /// other rejection, or nothing but skipped releases, is an error.
-fn select_candidates(
+pub(crate) fn select_candidates(
     envelopes: &[(String, Vec<u8>)], trust: &crate::release_metadata::TrustStore, now: i64,
     fresh: &crate::release_verify::Freshness, installed_version: &str,
 ) -> Result<(Vec<Candidate>, Vec<Value>), String> {
@@ -790,6 +791,13 @@ pub(crate) fn fetch_signed_candidates(
 ) -> Result<(Vec<Candidate>, Vec<Value>), String> {
     let trust = crate::release_metadata::TrustStore::from_env()?;
     if trust.is_empty() { return Err("release trust contains no keys".into()); }
+    let (_, envelopes) = fetch_signed_envelopes()?;
+    select_candidates(&envelopes, &trust, now, &a_freshness(state, installation)?, installed_version)
+}
+
+/// The release list and each `(release tag, signed metadata envelope)`.
+/// Nothing here is verified yet.
+pub(crate) fn fetch_signed_envelopes() -> Result<(Value, Vec<(String, Vec<u8>)>), String> {
     // Controlled local feed (tests/acceptance only): same signed
     // verification path, private directory instead of GitHub HTTPS.
     // Every lookup/read is appended to `<feed>/access.log` so tests can
@@ -823,7 +831,7 @@ pub(crate) fn fetch_signed_candidates(
             envelopes.push((tag.to_owned(), raw));
         }
     }
-    select_candidates(&envelopes, &trust, now, &a_freshness(state, installation)?, installed_version)
+    Ok((releases, envelopes))
 }
 
 /// One claimed signed-metadata check shared by the CLI and the console:

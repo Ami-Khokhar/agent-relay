@@ -394,11 +394,17 @@ definition) with the native service's loopback URL and token:
 ```sh
 export AGENT_RELAY_URL=http://127.0.0.1:43131
 export AGENT_RELAY_TOKEN_FILE=/absolute/path/to/token
+agent-relay release download   # the approved signed release; prints the next command
 agent-relay release prepare-native --tag 1.2.3 --package /absolute/extracted-package
 agent-relay release apply-native --transaction-id update-...
 agent-relay release status-native
 agent-relay release recover-native update-...
 ```
+
+`download` fetches the package of the release approved with
+`release approve-release` into the owner's state directory; see
+[release updates](../../docs/release-updates.md#download). A package obtained
+some other way can be passed to `prepare-native` as before.
 
 `prepare-native` resolves the stable release from the fixed GitHub metadata
 (or reads an independently obtained release identity and manifest from private

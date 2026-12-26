@@ -39,6 +39,7 @@ mod release_coordinator;
 mod release_definition;
 mod pressure;
 mod release_discovery;
+mod release_download;
 mod release_drain;
 mod release_identity;
 mod release_inventory;
@@ -155,6 +156,8 @@ enum Release {
         transaction_id: String,
     },
     Status,
+    /// Fetch the approved release package, ready for prepare-native
+    Download,
     PrepareNative {
         #[arg(long)]
         tag: String,
@@ -604,6 +607,12 @@ fn run_with(
         } => {
             owner()?;
             (release_status::status()?, false)
+        }
+        Command::Release {
+            action: Release::Download,
+        } => {
+            owner()?;
+            (release_download::download()?, false)
         }
         Command::Release {
             action: Release::PrepareNative { tag, package, identity, manifest, wait_seconds },

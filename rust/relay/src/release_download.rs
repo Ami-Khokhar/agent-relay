@@ -1,0 +1,224 @@
+//! Fetch the approved release package into the owner's state directory, ready
+//! for `release prepare-native`. Nothing is installed, paused or restarted.
+use crate::release_notices as notices;
+use crate::release_package_files::ARTIFACTD;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    path::Path,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+/// The metadata check's five seconds apply to connecting and to each read; a
+/// package is too large to fit them as a whole, so it has its own total limit.
+const IDLE_LIMIT: Duration = Duration::from_secs(5);
+const TOTAL_LIMIT: Duration = Duration::from_secs(600);
+
+/// The exact release the owner has approved for this installation right now.
+fn approved(state: &Path, installation: &str) -> Result<String, String> {
+    let now = notices::release_now();
+    let list = notices::list_notice(state, installation, env!("CARGO_PKG_VERSION"), now)?;
+    let identity = list["approved"]["identityDigest"].as_str().ok_or(
+        "not_approved: no release is approved for this installation; run `agent-relay release approve-release`",
+    )?;
+    notices::approval_for_activation(state, installation, identity, now)
+        .map_err(|e| format!("{e}: release approval does not authorize this download"))?;
+    Ok(identity.to_owned())
+}
+
+/// Signed metadata for `identity`, verified again, and the id of its package
+/// asset. No freshness bounds: a newer release does not withdraw an approval,
+/// and the approved digest already pins the exact metadata.
+fn signed_release(identity: &str) -> Result<(notices::Candidate, u64), String> {
+    let trust = crate::release_metadata::TrustStore::from_env()?;
+    let (releases, envelopes) = notices::fetch_signed_envelopes()?;
+    let (candidates, _) = notices::select_candidates(
+        &envelopes,
+        &trust,
+        notices::release_now(),
+        &Default::default(),
+        env!("CARGO_PKG_VERSION"),
+    )?;
+    let release = candidates
+        .into_iter()
+        .find(|c| c.identity_digest == identity)
+        .ok_or("identity_changed: the approved release is not in the signed metadata for this host; run `agent-relay release updates --check`")?;
+    let asset = releases
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["tag_name"] == release.tag.as_str())
+        .flat_map(|r| r["assets"].as_array().into_iter().flatten())
+        .find(|a| a["name"] == release.artifact_name.as_str())
+        .and_then(|a| a["id"].as_u64())
+        .ok_or_else(|| format!("release {} has no asset {}", release.tag, release.artifact_name))?;
+    Ok((release, asset))
+}
+
+fn source(name: &str, asset: u64) -> Result<Box<dyn Read>, String> {
+    if let Some(bytes) = notices::controlled_artifact_bytes(name)? {
+        return Ok(Box::new(std::io::Cursor::new(bytes)));
+    }
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(IDLE_LIMIT)
+        .timeout_read(IDLE_LIMIT)
+        .build();
+    let url = crate::release_identity::asset_url(asset);
+    Ok(Box::new(crate::release_identity::open(&agent, &url, true)?.into_reader()))
+}
+
+fn private_file(path: &Path, mode: u32) -> Result<File, String> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| format!("cannot create {}: {e}", path.display()))
+}
+
+/// Copy at most `size` bytes and require exactly the signed size and digest.
+fn copy_verified(mut from: impl Read, to: &mut File, size: u64, sha256: &str) -> Result<(), String> {
+    let started = Instant::now();
+    let (mut hash, mut total, mut buffer) = (Sha256::new(), 0u64, [0u8; 64 * 1024]);
+    loop {
+        let n = from.read(&mut buffer).map_err(|e| format!("download interrupted: {e}; run it again"))?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > size {
+            return Err("artifact size does not match signed metadata: larger than signed".into());
+        }
+        if started.elapsed() > TOTAL_LIMIT {
+            return Err("download exceeded ten minutes; run it again".into());
+        }
+        hash.update(&buffer[..n]);
+        to.write_all(&buffer[..n]).map_err(|e| format!("cannot write download: {e}"))?;
+    }
+    if total != size {
+        return Err("artifact size does not match signed metadata".into());
+    }
+    if format!("{:x}", hash.finalize()) != sha256 {
+        return Err("artifact sha256 does not match signed metadata".into());
+    }
+    to.sync_all().map_err(|e| format!("cannot write download: {e}"))
+}
+
+fn verified(path: &Path, size: u64, sha256: &str) -> bool {
+    let Ok(file) = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path) else {
+        return false;
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file() && m.len() == size) {
+        return false;
+    }
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file.take(size), &mut hash).is_ok() && format!("{:x}", hash.finalize()) == sha256
+}
+
+fn lists(archive: &Path, entry: &str) -> Result<bool, String> {
+    let listing = Command::new("/usr/bin/tar")
+        .arg("-tzf")
+        .arg(archive)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run /usr/bin/tar: {e}"))?;
+    if !listing.status.success() {
+        return Err("cannot list the release package".into());
+    }
+    Ok(listing.stdout.split(|b| *b == b'\n').any(|line| line == entry.as_bytes()))
+}
+
+/// Unpack the named package files only, one at a time through tar's standard
+/// output, so no name or link inside the archive chooses where bytes land.
+fn unpack(archive: &Path, prefix: &str, package: &Path) -> Result<(), String> {
+    let partial = package.with_extension("partial");
+    let _ = fs::remove_dir_all(&partial);
+    crate::release_consent::prepare_state(&partial)?;
+    for (name, mode) in crate::release_identity::binding::PACKAGE_FILES {
+        if name == ARTIFACTD && !lists(archive, &format!("{prefix}/{name}"))? {
+            continue;
+        }
+        let out = private_file(&partial.join(name), if mode == "100755" { 0o700 } else { 0o600 })?;
+        let status = Command::new("/usr/bin/tar")
+            .arg("-xzOf")
+            .arg(archive)
+            .arg(format!("{prefix}/{name}"))
+            .stdin(Stdio::null())
+            .stdout(out)
+            .status()
+            .map_err(|e| format!("cannot run /usr/bin/tar: {e}"))?;
+        if !status.success() {
+            return Err(format!("cannot unpack {name} from the release package"));
+        }
+    }
+    let _ = fs::remove_dir_all(package);
+    fs::rename(&partial, package).map_err(|e| format!("cannot keep unpacked package: {e}"))
+}
+
+fn quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+pub(crate) fn download() -> Result<Value, String> {
+    let installation = notices::default_installation()?;
+    let state = notices::owner_state_dir()?;
+    // Refuse before any lookup, so nothing is fetched without an approval.
+    let identity = approved(&state, &installation)?;
+    let (release, asset) = signed_release(&identity)?;
+
+    let downloads = state.join("downloads");
+    let folder = downloads.join(&identity);
+    for dir in [&downloads, &folder] {
+        crate::release_consent::prepare_state(dir)?;
+    }
+    let lock = File::open(&folder).map_err(|e| format!("cannot lock download folder: {e}"))?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err("cannot lock download folder".into());
+    }
+    let name = &release.artifact_name;
+    let (size, sha256) = (release.artifact_size, release.artifact_sha256.as_str());
+    let archive = folder.join(name);
+    let downloaded = !verified(&archive, size, sha256);
+    // Room for the archive and its unpacked files.
+    let needed = size.saturating_mul(5);
+    let free = crate::release_snapshot::free_space(&folder)?;
+    if free < needed {
+        return Err(format!("insufficient_space_for_download: need {needed} free bytes, have {free}"));
+    }
+    if downloaded {
+        let partial = folder.join(format!("{name}.partial"));
+        let _ = fs::remove_file(&partial);
+        let result = private_file(&partial, 0o600)
+            .and_then(|mut file| copy_verified(source(name, asset)?, &mut file, size, sha256))
+            .and_then(|()| {
+                if approved(&state, &installation)? != identity {
+                    return Err("superseded: the approval changed during the download".into());
+                }
+                fs::rename(&partial, &archive).map_err(|e| format!("cannot keep download: {e}"))
+            });
+        if result.is_err() {
+            let _ = fs::remove_file(&partial);
+        }
+        result?;
+    }
+    let prefix = name.strip_suffix(".tar.gz").ok_or("release package is not a .tar.gz archive")?;
+    let package = folder.join(prefix);
+    unpack(&archive, prefix, &package)?;
+
+    let binary = std::env::current_exe().map_err(|e| e.to_string())?;
+    let package = package.to_str().ok_or("package path is not UTF-8")?;
+    Ok(json!({
+        "version": release.version, "tag": release.tag, "identityDigest": identity,
+        "downloaded": downloaded, "artifact": archive, "package": package,
+        "next": format!(
+            "{} release prepare-native --tag {} --package {}",
+            quote(&binary.to_string_lossy()), quote(&release.tag), quote(package)
+        ),
+    }))
+}
