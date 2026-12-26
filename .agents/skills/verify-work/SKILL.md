@@ -56,17 +56,49 @@ or a test file for the affected behavior as described in
 [development](../../../docs/development.md). For the Rust artifact service,
 run `cargo test --locked --manifest-path rust/Cargo.toml`. For the native Relay,
 use the checkout-local target so the reference checks exercise the fresh binary
-at `rust/relay/target/debug/agent-relay`.
+at `rust/relay/target/debug/agent-relay`. Warm native smoke is
+`python3 scripts/verify.py native`.
 
 ```sh
 ( set -e
   export CARGO_TARGET_DIR="$PWD/rust/relay/target"
   cargo test --locked --manifest-path rust/relay/Cargo.toml
-  cargo build --locked --manifest-path rust/relay/Cargo.toml
+  python3 scripts/verify.py native
   python3 rust/relay/tests/parity.py
   python3 rust/relay/tests/service.py
 )
 ```
+
+Disposable native daemon (loopback only, temporary state):
+
+```sh
+export CARGO_TARGET_DIR="$PWD/rust/relay/target"
+cargo build --locked --manifest-path rust/relay/Cargo.toml
+RELAY_DIR=$(mktemp -d)
+chmod 700 "$RELAY_DIR"
+RELAY_TOKEN=$(openssl rand -hex 32)
+printf '%s\n' '{"agents":[{"id":"echo","command":"/bin/echo"}]}' > "$RELAY_DIR/agents.json"
+AGENT_RELAY_HOST=127.0.0.1 AGENT_RELAY_PORT=43125 \
+AGENT_RELAY_TOKEN="$RELAY_TOKEN" AGENT_RELAY_AGENTS_FILE="$RELAY_DIR/agents.json" \
+AGENT_RELAY_STATE_DIR="$RELAY_DIR/state" \
+rust/relay/target/debug/agent-relay serve
+```
+
+## Diagnose a failed check
+
+- **Timeout.** A native or updater case hung on a child, port, or lease. Re-run
+  the single test with `-k`, confirm no leftover `agent-relay` or Python server
+  owns the port, and check `service.py` / `test_update.py` durations before
+  raising a CI cap.
+- **Assertion.** Read the first failing assertion and the public response or
+  stored row. Compare with the contract in `docs/decisions.md` and the nearest
+  test, not with a second implementation.
+- **Missing binary.** `verify.py native` fails when
+  `rust/relay/target/debug/agent-relay` is absent. Build with
+  `CARGO_TARGET_DIR=$PWD/rust/relay/target cargo build --locked --manifest-path rust/relay/Cargo.toml`.
+- **Live-lock collision.** `state_dir_locked` or a preferences PTY hang usually
+  means a real relay or terminal is using the owner's state. Re-run with
+  disposable `HOME` / state dirs; do not point tests at the installed service.
 
 Compare behavior with the Python reference and its relevant tests when changing
 a Rust counterpart. Inspect differences against the documented contract rather
