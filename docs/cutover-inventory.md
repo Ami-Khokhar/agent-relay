@@ -104,12 +104,13 @@ moves without this document changing with it.
   `doorway-pin`, `sessions`, `preferences`, `status`, `history`, `usage`,
   `inbox`.
 - **Rust replacement:** the `agent-relay` binary has all eight, plus `serve`,
-  `mcp`, `inspect`, `release`, `console`, `doorway`.
+  `mcp`, `setup`, `inspect`, `release`, `console`, `doorway`. `setup` links
+  `~/.local/bin/agent-relay` to the binary it runs from.
 - **State location:** token `~/.config/agent-relay/token` (or
   `AGENT_RELAY_TOKEN_FILE`); ledger
   `~/.local/state/agent-relay/executions.sqlite3`.
-- **Missing behavior:** nothing installs the binary as `agent-relay` in
-  `~/.local/bin`. The Rust client refuses any non-loopback relay URL,
+- **Missing behavior:** `setup` leaves an existing command, the Python
+  wrapper included, so switching means removing it first. The Rust client refuses any non-loopback relay URL,
   and connects to 127.0.0.1 for `localhost` without resolving it. `info` prints
   `checkout: none` with the binary path. Output was not compared flag by flag
   for this inventory.
@@ -144,13 +145,18 @@ moves without this document changing with it.
   from the example on first install and offers the preferences wizard, runs
   the self-test unless `AGENT_RELAY_SKIP_SELF_TEST=1`, optionally links the
   skill, and prints the MCP registrations and manual start steps.
-- **Rust replacement:** only `agent-relay preferences configure|wizard`.
+- **Rust replacement:** `agent-relay setup [--install-skill]` from the native
+  package. It creates a private registry from the embedded example when there
+  is none, links the command, prints the registrations with the binary's own
+  path and `mcp`, and copies the embedded skill files when asked. It asks,
+  starts and contacts nothing. The daemon creates the token.
 - **State location:** the checkout; `~/.config/agent-relay/`; skill links in
   `~/.claude/skills`, `~/.codex/skills`, `~/.agents/skills`.
-- **Missing behavior:** no setup command. Token and registry creation, the
-  wizard offer on first install, the self-test, skill linking and the printed
-  client registrations are all in the script, and the registrations point at
-  `src/mcp_server.py`.
+- **Missing behavior:** it does not offer the preferences wizard on first
+  install, only names `preferences configure`. The skill is copied, not linked:
+  a file that differs is left, so an update needs it removed first. The skill
+  text still describes `setup.sh` and the Python commands. `setup.sh` itself
+  still registers `src/mcp_server.py`.
 - **Smoke command:** with a temporary `agents.json`,
   `AGENT_RELAY_SOURCE=$PWD AGENT_RELAY_SKIP_SELF_TEST=1 bash skills/agent-relay/scripts/setup.sh`
   prints the MCP registration and installs no service (pinned).
@@ -235,9 +241,7 @@ moves without this document changing with it.
 The list is in the order the work should be done.
 
 1. `agent-relay serve`: decide how it picks up the Python state directory (#698).
-2. `agent-relay` command: install the binary as the wrapper (#698).
-3. `install-native-service.sh`: add an upgrade path from the Python service that keeps state and installs the wrapper (#698).
-4. `scripts/package-native.sh` and releases: provision the production signing key and publish a signed release that carries native archives (#751).
-5. `scripts/update.sh` and the update timer: replace pull and restart with the release flow, and remove the old timer during the switch (#698, #751).
-6. `setup.sh`: provide setup without Python, with registrations that start `agent-relay mcp` (#698).
-7. `funnel_doorway` and `doorway_edge`: port them or decide that they stay in Python (#698, #544).
+2. `install-native-service.sh`: add an upgrade path from the Python service that keeps state and switches the `agent-relay` command (#698).
+3. `scripts/package-native.sh` and releases: provision the production signing key and publish a signed release that carries native archives (#751).
+4. `scripts/update.sh` and the update timer: replace pull and restart with the release flow, and remove the old timer during the switch (#698, #751).
+5. `funnel_doorway` and `doorway_edge`: port them or decide that they stay in Python (#698, #544).

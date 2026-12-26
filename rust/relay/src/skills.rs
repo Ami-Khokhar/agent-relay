@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 const PREFIX: &str = "io.modelcontextprotocol/";
 const VERSION: &str = "2026-07-28";
 const ROOT: &str = "skill://agent-relay/";
-const FILES: [(&str, &str); 4] = [
+pub(crate) const FILES: [(&str, &str); 4] = [
     (
         "SKILL.md",
         include_str!("../../../skills/agent-relay/SKILL.md"),
