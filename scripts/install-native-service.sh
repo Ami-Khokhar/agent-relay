@@ -29,7 +29,7 @@ if [ "$operation" = switch ] || [ "$operation" = switch-back ]; then
   command -v python3 >/dev/null 2>&1 || { printf 'python3 is required to switch services\n' >&2; exit 1; }
   package=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
   exec python3 -I - "$operation" "$platform" "$package/agent-relay" <<'PY'
-import datetime, fcntl, json, os, plistlib, re, shutil, socket, subprocess, sys, tempfile, time, urllib.request
+import contextlib, datetime, fcntl, json, os, plistlib, re, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.request
 from pathlib import Path
 
 operation, platform, binary = sys.argv[1:]
@@ -68,6 +68,11 @@ def start(name, unit):
     else:
         manager('daemon-reload')
         manager('enable', '--now', name)
+
+def turned_off(name):
+    """Whether launchd already keeps a job from loading, which only its owner can have asked for."""
+    listed = subprocess.run(['launchctl', 'print-disabled', f'gui/{uid}'], capture_output=True, text=True, timeout=60)
+    return re.search(rf'"{re.escape(name)}" => (disabled|true)', listed.stdout) is not None
 
 def stop(name):
     """Stops a service and keeps it from returning at the next login."""
@@ -128,23 +133,27 @@ def healthy(port, native):
         time.sleep(.25)
     return False
 
-def idle(port):
-    """Refuses while the Python relay runs or holds back work; returns its registry path."""
-    try:
-        health = get(port, '/healthz')
-        token = token_file.read_text().strip()
-        status = get(port, '/v1/status', token)
-        flows = get(port, '/v1/workflows', token)['workflows']
-    except (OSError, ValueError, KeyError) as exc:
-        raise Refused(f'The Python relay on port {port} did not answer with its token ({exc}). Start it first.') from None
-    if 'schema' in health:
-        raise Refused(f'Port {port} is answered by a native relay, not the Python service.')
+def refuse_work(port):
+    """Refuses while the relay runs or holds back work, which stopping it would cut off."""
+    token = token_file.read_text().strip()
+    status = get(port, '/v1/status', token)
+    flows = get(port, '/v1/workflows', token)['workflows']
     running = sum(flow.get('status') == 'running' for flow in flows)
     if status.get('active') != 0 or status.get('queued') != 0 or running:
         raise Refused(f'The relay has {status.get("active")} running and {status.get("queued")} queued tasks and '
                       f'{running} running workflows. See them with "agent-relay status" and "agent-relay history", '
-                      'and switch when they are done.')
-    return health['registry']
+                      'and switch when they are done or cancelled.')
+
+def idle(port):
+    """Refuses unless the Python relay answers and is idle; returns its registry path."""
+    try:
+        health = get(port, '/healthz')
+        if 'schema' in health:
+            raise Refused(f'Port {port} is answered by a native relay, not the Python service.')
+        refuse_work(port)
+        return health['registry']
+    except (OSError, ValueError, KeyError) as exc:
+        raise Refused(f'The Python relay on port {port} did not answer with its token ({exc}). Start it first.') from None
 
 def check_state():
     # Stores that rust/relay/tests/service.py does not carry from Python to native and back.
@@ -273,9 +282,15 @@ def switch():
     probe(definition, registry)
     idle(port)
     timer_on = timer_unit.exists() and (loaded(TIMER_ID) or (not mac and manager('is-enabled', '--quiet', TIMER_ID, check=False)))
-    record = {'port': port, 'timer_was_on': timer_on, 'timer_disabled': timer_unit.exists()}
+    record = {'port': port, 'timer_was_on': timer_on,
+              'timer_disabled': timer_unit.exists() and not (mac and turned_off(TIMER_ID))}
     work.mkdir(mode=0o700, parents=True, exist_ok=True)
     write(record_file, json.dumps(record).encode())
+
+    def interrupted(number, _):
+        raise Refused(f'Stopped by signal {number}.')
+    signal.signal(signal.SIGHUP, interrupted)
+    signal.signal(signal.SIGTERM, interrupted)
     try:
         if timer_unit.exists():
             stop(TIMER_ID)
@@ -289,12 +304,15 @@ def switch():
             raise Refused('The native relay did not give a healthy, authenticated answer.')
         write(record_file, json.dumps(dict(record, done=True)).encode())
     except BaseException as failure:
-        print(f'Switch failed: {failure}', file=sys.stderr)
+        # Report last: after a closed terminal, printing fails too.
+        for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+            signal.signal(number, signal.SIG_IGN)
+        failed = f'Switch failed: {failure or type(failure).__name__}\n'
         try:
             restore(record)
         except BaseException as again:
-            raise Refused(f'Restoring also failed: {again} Neither service is confirmed running. ' + BACK) from None
-        raise Refused('The Python service is running again; the native service was removed.') from None
+            raise Refused(f'{failed}Restoring also failed: {again} Neither service is confirmed running. ' + BACK) from None
+        raise Refused(failed + 'The Python service is running again; the native service was removed.') from None
     print(f'The native relay now serves port {port}; the Python service and its timer are off.')
     print(f'SQLite files were copied to {copied}. {BACK}')
     print('Do not run scripts/update.sh or scripts/install-service.sh while switched: they start the Python service.')
@@ -303,7 +321,13 @@ try:
     if operation == 'switch':
         switch()
     elif record_file.exists() or native_unit.exists():
-        restore(json.loads(record_file.read_text()) if record_file.exists() else {})
+        record = json.loads(record_file.read_text()) if record_file.exists() else {}
+        port = record.get('port') or python_definition()['port']
+        # A native relay that does not answer has no work to lose, and has to be replaced.
+        with contextlib.suppress(OSError, ValueError, KeyError):
+            if 'schema' in get(port, '/healthz'):
+                refuse_work(port)
+        restore(record)
         print('The Python service is running again. The backup was not restored; current state is kept.')
     else:
         print('Not switched; nothing to do.')

@@ -25,7 +25,7 @@ class Services:
     def __init__(self, home, platform):
         self.home, self.mac = home, platform == 'Darwin'
         self.running, self.disabled, self.log, self.extra = {}, set(), [], {}
-        self.broken = self.kill_caller = False
+        self.broken, self.kill_caller = False, None
 
     def definition(self, name):
         return self.home / (f'Library/LaunchAgents/{name}.plist' if self.mac else f'.config/systemd/user/{name}')
@@ -66,8 +66,8 @@ class Services:
         if verb in ('print', 'is-active', 'is-enabled'):
             return 0 if name in self.running else 1
         if verb in ('bootstrap', 'load', 'enable') and native and self.kill_caller:
-            self.kill_caller = False
-            os.kill(caller, signal.SIGKILL)
+            os.kill(caller, self.kill_caller)
+            self.kill_caller = None
             return 1
         if verb in ('bootstrap', 'load') or (verb == 'enable' and not self.mac):
             if self.mac and name in self.disabled:
@@ -118,7 +118,8 @@ class SwitchFromPython(unittest.TestCase):
             def handle(self):
                 data = json.loads(self.rfile.readline())
                 status = services.handle(data['args'], data['caller'])
-                self.wfile.write(json.dumps(status).encode() + b'\n')
+                disabled = [f'"{name}" => disabled' for name in services.disabled]
+                self.wfile.write(json.dumps([status, disabled]).encode() + b'\n')
 
         server = socketserver.UnixStreamServer(str(control), Handler)
         self.addCleanup(server.server_close)
@@ -136,7 +137,8 @@ class SwitchFromPython(unittest.TestCase):
             command(name, f'#!{sys.executable}\nimport json, os, socket, sys\ns = socket.socket(socket.AF_UNIX)\n'
                     f's.connect({str(control)!r})\n'
                     "s.sendall(json.dumps({'args': sys.argv[1:], 'caller': os.getppid()}).encode() + b'\\n')\n"
-                    "sys.exit(json.loads(s.makefile('rb').readline()))\n")
+                    "status, disabled = json.loads(s.makefile('rb').readline())\n"
+                    "print(*disabled if sys.argv[1] == 'print-disabled' else [], sep='\\n')\nsys.exit(status)\n")
         with socket.socket() as sock:
             sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
         self.assertNotEqual(port, 43124)
@@ -244,7 +246,7 @@ class SwitchFromPython(unittest.TestCase):
         services.broken = False
 
         # Killed after Python stopped: the next run says what to do, switch-back does it.
-        services.kill_caller = True
+        services.kill_caller = signal.SIGKILL
         self.assertEqual(run('switch').returncode, -signal.SIGKILL)
         self.assertNotIn(python_id, services.running)
         again = run('switch')
@@ -253,6 +255,19 @@ class SwitchFromPython(unittest.TestCase):
         self.assertIn('switch-back', again.stderr)
         result = run('switch-back')
         self.assertEqual(result.returncode, 0, result.stderr)
+        python_restored()
+
+        # A closed terminal: Python comes back, and a timer that its owner had turned off stays off.
+        services.stop(timer_id)
+        services.disabled.add(timer_id)
+        services.kill_caller = signal.SIGHUP
+        result = run('switch')
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('Stopped by signal 1', result.stderr)
+        self.assertIn(timer_id, services.disabled)
+        self.assertNotIn(timer_id, services.running)
+        services.disabled.discard(timer_id)
+        services.start(timer_id)
         python_restored()
 
         # The good path, with one history read by both runtimes.
@@ -274,10 +289,18 @@ class SwitchFromPython(unittest.TestCase):
         for args in (['uninstall'], ['install', '--token-file', str(config / 'token'), '--agents-file', str(registry)]):
             self.assertIn('switch-back', run(*args).stderr)
 
+        gate.unlink()
+        third = submit('wait')
+        result = run('switch-back')
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('1 running', result.stderr)
+        self.assertTrue(native())
+        gate.touch()
+        done(third)
         result = run('switch-back')
         self.assertEqual(result.returncode, 0, result.stderr)
         python_restored()
-        self.assertEqual(history(), before | {second})
+        self.assertEqual(history(), before | {second, third})
         self.assertIn('nothing to do', run('switch-back').stdout)
 
 if __name__ == '__main__':
