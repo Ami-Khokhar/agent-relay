@@ -160,6 +160,8 @@ enum Release {
         identity: Option<std::path::PathBuf>,
         #[arg(long)]
         manifest: Option<std::path::PathBuf>,
+        #[arg(long, default_value_t = 120)]
+        wait_seconds: u64,
     },
     ApplyNative {
         #[arg(long)]
@@ -511,7 +513,7 @@ fn run_with(
             return Ok(());
         }
         Command::DoorwayPin { agent_id, cwd } => {
-            let agents = service::load_agents()?;
+            let (agents, _) = service::load_registry()?;
             let agent = agents
                 .iter()
                 .find(|a| a["id"] == agent_id.as_str())
@@ -587,7 +589,7 @@ fn run_with(
             (release_status::status()?, false)
         }
         Command::Release {
-            action: Release::PrepareNative { tag, package, identity, manifest },
+            action: Release::PrepareNative { tag, package, identity, manifest, wait_seconds },
         } => {
             owner()?;
             let metadata = match (identity, manifest) {
@@ -599,7 +601,7 @@ fn run_with(
                 (None, None) => None,
                 _ => return Err("--identity and --manifest must be given together".into()),
             };
-            (release_package_operations::prepare_native(&tag, &package, metadata, std::time::Duration::from_secs(120))?, false)
+            (release_package_operations::prepare_native(&tag, &package, metadata, native_wait(wait_seconds)?)?, false)
         }
         Command::Release {
             action: Release::ApplyNative { transaction_id, wait_seconds },

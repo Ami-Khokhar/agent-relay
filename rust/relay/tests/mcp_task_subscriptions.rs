@@ -106,6 +106,8 @@ impl Drop for Fixture {
 
 #[rustfmt::skip]
 fn handle(mut stream: TcpStream, shared: Arc<(Mutex<State>, Condvar)>) {
+    // macOS hands the listener's non-blocking mode to the accepted socket.
+    stream.set_nonblocking(false).unwrap();
     let _ = stream.set_read_timeout(Some(TIMEOUT));
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];

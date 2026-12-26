@@ -28,7 +28,7 @@ sys.path.insert(0, str(ROOT / 'test'))
 from relay_helpers import Relay, TOKEN, PYTHON, free_port  # noqa: E402
 from drain import Rehearsal  # noqa: E402,F401
 from transaction_status import Status  # noqa: E402,F401
-from tool_parity import SessionPressureTools, WorkflowEventTools, UpdateFeedbackTools  # noqa: E402,F401
+from tool_parity import SessionPressureTools, WorkflowEventTools, UpdateFeedbackTools, AdminReload  # noqa: E402,F401
 
 def _native_binary():
     override = os.environ.get('AGENT_RELAY_NATIVE_BIN')
@@ -660,8 +660,7 @@ class TeamRoleParity(unittest.TestCase):
         roles = {p['id']: p['role'] for p in body['team']['participants']}
         return body['team']['id'], roles
 
-    def dispatch(self, relay, run, participant):
-        """Assign research, dispatch it and return the task with the prompt up to the run's records."""
+    def submit(self, relay, run, participant):
         base = f'/v1/teams/{run}'
         status, body = relay.request('POST', base + '/assignments',
                                      {'participantId': participant, 'assignment': 'look', 'purpose': 'research'})
@@ -669,6 +668,11 @@ class TeamRoleParity(unittest.TestCase):
         assignments = relay.request('GET', base)[1]['team']['assignments']
         aid = next(a['id'] for a in assignments if a['participant_id'] == participant)
         status, body = relay.request('POST', base + '/dispatch', {'assignmentId': aid, 'requestId': participant})
+        return status, body
+
+    def dispatch(self, relay, run, participant):
+        """Assign research, dispatch it and return the task with the prompt up to the run's records."""
+        status, body = self.submit(relay, run, participant)
         if status not in (200, 202):
             return status, body
         return self.outcome(relay, body['attempt']['task_id'])
@@ -688,6 +692,34 @@ class TeamRoleParity(unittest.TestCase):
         participants = relay.request('GET', f'/v1/teams/{run}')[1]['team']['participants']
         return [{k: p.get(k) for k in ('id', 'role', 'communication', 'roles', 'roleUnresolved')}
                 for p in participants]
+
+    def test_a_reload_leaves_a_queued_team_task_as_it_was_admitted(self):
+        registry = self.registry()
+        reviewer, both, plain, two = registry['agents']
+        gate = os.path.join(both['cwd'], 'gate-')
+        wait = 'import os,sys,time\nwhile not os.path.exists(sys.argv[-1]): time.sleep(.02)'
+        registry['agents'].append({'id': 'blocker', 'command': PYTHON, 'args': ['-c', wait]})
+        after = json.loads(json.dumps(registry))
+        after['agents'][1]['roles'] = ['reviewer']  # the queued participant is a planner
+        after['agents'][2]['communication'] = 'none'
+        after['roles']['reviewer']['prompt'] = 'CHANGED'
+        after['roles']['planner']['prompt'] = 'CHANGED'
+        seen = []
+        for relay in self.pair(registry, env={'AGENT_RELAY_MAX_ACTIVE': '1'}):
+            opened = gate + type(relay).__name__
+            relay.submit(agentId='blocker', input=opened)
+            run = self.team(relay, [{'id': 'both'}, {'id': 'plain'}, {'id': 'reviewer'}])[0]
+            tasks = [self.submit(relay, run, p)[1]['attempt']['task_id'] for p in ('both', 'plain', 'reviewer')]
+            relay.write_registry(after)
+            self.assertEqual(relay.reload()[0], 200)
+            Path(opened).touch()
+            seen.append([self.outcome(relay, tasks[0]), relay.wait_task(tasks[1])['error'],
+                         self.outcome(relay, tasks[2])])
+        python, native = seen
+        self.assertEqual(native, python)
+        self.assertEqual((native[0][0], native[0][2]['instructions']), ('planner', 'PLAN FIRST'))
+        self.assertIn('REVIEW ONLY', native[2][3])
+        self.assertTrue(native[1].startswith('team_communication_changed: '), native[1])
 
     def test_team_roles_are_chosen_refused_and_composed_like_python(self):
         python, native = self.pair(self.registry())
