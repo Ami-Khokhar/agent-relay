@@ -31,6 +31,8 @@ struct Task {
     cancel: Arc<AtomicBool>,
     token: Option<String>,
     active: bool,
+    /// Launched over HTTP. A reload can change the registry entry while the task runs.
+    http: bool,
     team_revoked: bool,
     delegator: String,
     policy: Option<Value>,
@@ -398,7 +400,7 @@ impl Engine {
             return Ok(false);
         }
         self.record_team(&data);
-        s.tasks.insert(entry.task_id.clone(), Task { data: data.clone(), request, cancel: Arc::new(AtomicBool::new(false)), token: None, active: false, team_revoked: false, delegator, policy, workspace, session_scope });
+        s.tasks.insert(entry.task_id.clone(), Task { data: data.clone(), request, cancel: Arc::new(AtomicBool::new(false)), token: None, active: false, http: false, team_revoked: false, delegator, policy, workspace, session_scope });
         s.queue.push_back(entry.task_id.clone());
         self.drain(&mut s);
         Ok(true)
@@ -610,6 +612,7 @@ impl Engine {
             let token = uuid::Uuid::new_v4().to_string();
             task.token = Some(token.clone());
             task.active = true;
+            task.http = agent["type"] == "http";
             let data = task.data.clone();
             let cancel = task.cancel.clone();
             let delegator = task.delegator.clone();
@@ -647,12 +650,7 @@ impl Engine {
                         }
                         if let Some(st) = t.data["status"].as_str() { let _ = engine.intake.update_task_status(&id, st); }
                     } else if t.data["status"] == "cancelled" {
-                        let http = engine
-                            .agents()
-                            .iter()
-                            .find(|a| a["id"] == t.data["agentId"])
-                            .is_some_and(|a| a["type"] == "http");
-                        if !http {
+                        if !t.http {
                             t.data["cancellationConfirmed"] = json!(true);
                         }
                         if result["status"] != "cancelled" {
@@ -1290,6 +1288,7 @@ impl Engine {
                     cancel: cancel.clone(),
                     token: None,
                     active: false,
+                    http: false,
                     team_revoked: false,
                     delegator,
                     policy,
@@ -1412,11 +1411,6 @@ impl Engine {
                         }
                     } else {
                         let was_running = t.data["status"] == "running";
-                        let http = self
-                            .agents()
-                            .iter()
-                            .find(|a| a["id"] == t.data["agentId"])
-                            .is_some_and(|a| a["type"] == "http");
                         t.token = None;
                         if t.data.get("teamId").is_some() {
                             t.team_revoked = true;
@@ -1426,7 +1420,7 @@ impl Engine {
                         t.data["finishedAt"] = json!(finished.clone());
                         t.data["cancelledBy"] = json!(id);
                         if was_running {
-                            t.data["cancellation"] = json!(if http {
+                            t.data["cancellation"] = json!(if t.http {
                                 "request_only"
                             } else {
                                 "process_signal"
@@ -1503,6 +1497,7 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             token: None,
             active,
+            http: false,
             team_revoked: false,
             delegator: "owner".into(),
             policy: None,

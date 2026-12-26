@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -386,6 +387,22 @@ class AdminReload(ToolParity):
         rust, python = flow('rust'), flow('python')
         self.assertEqual(rust, python)
         self.assertEqual(rust[2][2][:3], ('failed', '', 'unknown_agent'))
+
+    def test_cancelling_reports_how_the_task_was_launched(self):
+        listener = socket.socket()
+        self.addCleanup(listener.close)
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()  # accepts and never answers
+        remote = {'id': 'echo', 'type': 'http', 'url': 'http://127.0.0.1:%d/' % listener.getsockname()[1]}
+
+        def flow(runtime):
+            relay = self.relays[runtime]
+            self.rewrite(relay, remote)
+            task = relay.submit(agentId='echo', input='x')[1]
+            self.rewrite(relay, ToolParity.agent)
+            cancelled = relay.request('DELETE', '/v1/tasks/' + task['id'])[1]
+            return cancelled.get('cancellation')
+        self.assertEqual(flow('rust'), flow('python'))
 
     def test_an_invalid_registry_leaves_the_old_one_serving(self):
         for runtime in RUNTIMES:
