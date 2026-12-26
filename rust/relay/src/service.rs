@@ -3,9 +3,10 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs,
     io::{Read, Write},
+    os::fd::IntoRawFd,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicI32, AtomicUsize, Ordering},
         mpsc, Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -964,10 +965,8 @@ fn route_api(
         if method != "POST" {
             return (405, json!({"error":"method_not_allowed"}));
         }
-        return match load_registry() {
-            Ok((agents, registry)) => {
-                let count = agents.len();
-                engine.set_agents(agents);
+        return match reload_registry(engine) {
+            Ok((count, registry)) => {
                 (200, json!({"ok":true,"agents":count,"registry":registry}))
             }
             // Nothing was swapped, so the registry in use keeps serving.
@@ -1708,7 +1707,25 @@ pub(crate) fn load_registry() -> Result<(Vec<Value>, PathBuf), String> {
     Ok((agents, registry))
 }
 
+/// Where the SIGHUP handler writes to wake the reload thread. A handler may not lock or allocate.
+static RELOAD_PIPE: AtomicI32 = AtomicI32::new(-1);
+extern "C" fn request_reload(_: libc::c_int) {
+    unsafe { libc::write(RELOAD_PIPE.load(Ordering::SeqCst), [0u8].as_ptr().cast(), 1) };
+}
+/// Swaps in the registry file's agents; on an error nothing changes.
+fn reload_registry(engine: &crate::engine::Engine) -> Result<(usize, PathBuf), String> {
+    let (agents, registry) = load_registry()?;
+    let count = agents.len();
+    engine.set_agents(agents);
+    Ok((count, registry))
+}
+
 pub fn run() -> Result<(), String> {
+    // Before the port opens: unhandled, SIGHUP ends the daemon.
+    let (mut reloads, wake) = std::io::pipe().map_err(|e| e.to_string())?;
+    RELOAD_PIPE.store(wake.into_raw_fd(), Ordering::SeqCst);
+    let handler = request_reload as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    unsafe { libc::signal(libc::SIGHUP, handler) };
     let host = env("AGENT_RELAY_HOST", "A2A_RELAY_HOST").unwrap_or("127.0.0.1".into());
     if host != "127.0.0.1" && host != "localhost" && host != "::1" {
         return Err("native server requires loopback host".into());
@@ -1750,6 +1767,18 @@ pub fn run() -> Result<(), String> {
     crate::team_recovery::recover(&state)?;
     let engine = crate::engine::Engine::new(agents, journal, &state)?;
     let team_registry = engine.agents();
+    let reload_engine = engine.clone();
+    std::thread::spawn(move || {
+        while reloads.read_exact(&mut [0]).is_ok() {
+            match reload_registry(&reload_engine) {
+                Ok((count, registry)) => eprintln!(
+                    "Reloaded registry from {} ({count} agents)",
+                    registry.display()
+                ),
+                Err(message) => eprintln!("Configuration error: {message}"),
+            }
+        }
+    });
     engine.update_gate.refresh();
     let origins = Arc::new(
         env("AGENT_RELAY_ALLOWED_ORIGINS", "A2A_RELAY_ALLOWED_ORIGINS")
