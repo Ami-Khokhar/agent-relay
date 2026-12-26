@@ -3,8 +3,11 @@ import fcntl
 import hashlib
 import http.client
 import http.server
+import calendar
 import json
 import os
+import pty
+import sqlite3
 from pathlib import Path
 import signal
 import socket
@@ -505,6 +508,7 @@ class NativeFixture:
         self.control = root / 'manager.sock'
         self.manager_log, self.children = [], []
         self.active = [None]
+        self.on_restart = None
         self.guard = threading.Lock()
         self.trigger = root / 'interrupt-apply'
         self.service_state = self.home / '.local/state/agent-relay-native-service'
@@ -525,6 +529,8 @@ class NativeFixture:
                         outer.stop_active()
                     else:
                         outer.start_active()
+                        if outer.on_restart is not None:
+                            outer.on_restart()
                 elif args[:3] == ['--user', 'show', 'agent-relay-native.service']:
                     output = 'not-found\n' if outer.active[0] is None else 'loaded\n'
                 elif args[:3] in (['--user', 'enable', '--now'], ['--user', 'disable', '--now']):
@@ -1074,6 +1080,184 @@ class NativeUpdateRegressions(unittest.TestCase):
                 self.assertTrue(fixture.prepare().startswith('update-'))
             finally:
                 fixture.cleanup()
+
+    def schema_binary(self, schema, dest):
+        env = os.environ.copy()
+        env['AGENT_RELAY_DATA_SCHEMA'] = str(schema)
+        target = ROOT / 'rust/relay/target' / f'schema-{schema}'
+        env['CARGO_TARGET_DIR'] = str(target)
+        subprocess.run(['cargo', 'build', '--locked', '--manifest-path',
+                        str(ROOT / 'rust/relay/Cargo.toml')],
+                       check=True, timeout=1200, env=env, capture_output=True)
+        built = target / 'debug/agent-relay'
+        dest.write_bytes(built.read_bytes())
+        dest.chmod(0o755)
+        return dest
+
+    def test_schema_rollback_restores_runtime_data_and_admits_queued_work_once(self):
+        previous = os.environ.get('RELAY_PREVIOUS_NATIVE_BINARY')
+        target = os.environ.get('RELAY_NATIVE_BINARY')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            old_bin, new_bin = root / 'schema1', root / 'schema2'
+            if previous and target:
+                old_bin.write_bytes(Path(previous).read_bytes())
+                new_bin.write_bytes(Path(target).read_bytes())
+            else:
+                self.schema_binary(1, old_bin)
+                self.schema_binary(2, new_bin)
+            self.assertNotEqual(old_bin.read_bytes(), new_bin.read_bytes())
+            fixture = NativeFixture(self, root / 'fixture', old_bin.read_bytes(), new_bin.read_bytes())
+            try:
+                fixture.install()
+                prior = fixture.wait_ready()
+                seeded = fixture.submit('seed before schema upgrade')
+                health = json.loads(urllib.request.urlopen(urllib.request.Request(
+                    f'http://127.0.0.1:{fixture.service_port}/healthz')).read())
+                self.assertEqual(health['schema'], 1)
+                schema_path = fixture.service_state / 'app-schema.json'
+                self.assertEqual(json.loads(schema_path.read_text())['schema'], 1)
+                fixture.write_release('1.3.0')
+                self.approve_schema_candidate(fixture, '1.3.0')
+                artifact = fixture.candidate_package.parent / fixture.artifact_name
+                write_private(artifact, fixture.artifact_bytes)
+                transaction = fixture.prepare('1.3.0')
+                queued_status, queued = fixture.request('POST', '/v1/tasks', {
+                    'agentId': 'echo', 'input': 'queued during schema update', 'requestId': 'schema-queued-1'})
+                self.assertEqual(queued_status, 202, queued)
+                self.assertTrue(queued.get('durableQueued'))
+                queued_id = queued['id']
+                migrated = {'seen': False}
+
+                def fail_after_schema_change():
+                    deadline = time.monotonic() + 8
+                    while time.monotonic() < deadline:
+                        try:
+                            body = json.loads(urllib.request.urlopen(
+                                f'http://127.0.0.1:{fixture.daemon_port}/healthz', timeout=1).read())
+                            if body.get('schema') == 2:
+                                migrated['seen'] = True
+                                break
+                        except (OSError, urllib.error.URLError, ValueError):
+                            time.sleep(0.05)
+                    fixture.stop_active()
+
+                fixture.on_restart = fail_after_schema_change
+                failed = fixture.cli('release', 'apply-native', '--transaction-id', transaction,
+                                     '--wait-seconds', '3')
+                fixture.on_restart = None
+                self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
+                self.assertTrue(migrated['seen'], 'schema 2 build must start and change schema before health fails')
+                self.assertEqual(fixture.installed.read_bytes(), fixture.installed_bytes)
+                self.assertEqual(fixture.wait_ready(prior), prior)
+                restored = json.loads(urllib.request.urlopen(
+                    f'http://127.0.0.1:{fixture.service_port}/healthz').read())
+                self.assertEqual(restored['schema'], 1)
+                self.assertEqual(json.loads(schema_path.read_text())['schema'], 1)
+                with sqlite3.connect(fixture.service_state / 'executions.sqlite3') as db:
+                    row = db.execute('SELECT id FROM tasks WHERE id=?', (seeded,)).fetchone()
+                    self.assertIsNotNone(row)
+                    cols = [r[1] for r in db.execute('PRAGMA table_info(tasks)')]
+                    self.assertNotIn('schemaGeneration', cols)
+                self.assertFalse((fixture.service_state / 'xdg/agent-relay/executions.sqlite3').exists())
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    status, body = fixture.request('GET', '/v1/tasks/' + queued_id)
+                    if status == 200 and body.get('status') == 'completed':
+                        break
+                    time.sleep(0.05)
+                else:
+                    self.fail('queued work was not admitted after rollback')
+                again = fixture.request('POST', '/v1/tasks', {
+                    'agentId': 'echo', 'input': 'queued during schema update', 'requestId': 'schema-queued-1'})
+                self.assertEqual(again[1]['id'], queued_id)
+                snap = fixture.service_state / 'xdg/agent-relay/update' / transaction / 'snapshot'
+                self.assertFalse(any(p.name.startswith('intake-queue') for p in snap.glob('*')) if snap.exists() else True)
+            finally:
+                fixture.cleanup()
+
+    def approve_schema_candidate(self, fixture, version):
+        example = ROOT / 'rust/relay/target/debug/examples/release_metadata_fixture'
+        if not example.exists():
+            subprocess.run(['cargo', 'build', '--locked', '--manifest-path',
+                            str(ROOT / 'rust/relay/Cargo.toml'), '--example',
+                            'release_metadata_fixture'], check=True, timeout=1200, capture_output=True)
+        machine = os.uname().machine
+        arch = 'x86_64' if machine in ('x86_64', 'amd64') else 'aarch64'
+        platform_name = ('linux' if sys.platform.startswith('linux') else 'macos') + '-' + arch
+        fixture.artifact_name = f'agent-relay-{platform_name}.tar.gz'
+        fixture.artifact_bytes = b'schema-2 fixture artifact'
+        manifest = (fixture.root / 'manifest.json').read_bytes()
+        now = calendar.timegm((2026, 12, 24, 12, 0, 0, 0, 0, 0))
+        payload = {
+            'schema': 'agent-relay.release-payload/v1',
+            'repository': 'Ami-Khokhar/agent-relay',
+            'sequence': 21,
+            'issuedAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now - 3600)),
+            'expiresAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now + 7 * 86400)),
+            'version': version, 'tag': version, 'commit': fixture.target_commit,
+            'platform': platform_name,
+            'artifact': {'name': fixture.artifact_name,
+                         'sha256': hashlib.sha256(fixture.artifact_bytes).hexdigest(),
+                         'size': len(fixture.artifact_bytes)},
+            'manifest': {'name': 'agent-relay-manifest.json',
+                         'sha256': hashlib.sha256(manifest).hexdigest()},
+            'severity': 'routine', 'category': 'feature', 'affectedVersions': [],
+            'notes': 'schema rollback fixture',
+            'dataSchema': 2, 'readsDataSchemas': [2],
+        }
+        payload_path = fixture.root / 'payload.json'
+        payload_path.write_text(json.dumps(payload))
+        out = subprocess.run([str(example), str(payload_path), '07' * 32],
+                             capture_output=True, text=True, timeout=60, check=True).stdout
+        envelope, trust = out.split('---TRUST---')
+        feed = fixture.root / 'feed'
+        feed.mkdir(mode=0o700)
+        write_private(feed / 'agent-relay-release-metadata.json', envelope.strip())
+        write_private(feed / 'releases.json', json.dumps([{'tag_name': version, 'assets': [
+            {'name': 'agent-relay-release-metadata.json', 'id': 1},
+            {'name': fixture.artifact_name, 'id': 2}]}]))
+        write_private(feed / fixture.artifact_name, fixture.artifact_bytes)
+        trust_path = fixture.root / 'trust.json'
+        write_private(trust_path, trust.strip())
+        env = dict(fixture.env)
+        env.update(AGENT_RELAY_RELEASE_TRUST_FILE=str(trust_path),
+                   AGENT_RELAY_RELEASE_FEED_DIR=str(feed),
+                   AGENT_RELAY_RELEASE_NOW=str(now))
+        check = subprocess.run([str(fixture.installed), 'release', 'updates', '--check', '--json',
+                                '--installed', '1.2.0'], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(check.returncode, 0, check.stderr)
+        listing = json.loads(check.stdout)
+        digest = listing['pending'][0]['identityDigest']
+        master, slave = pty.openpty()
+        proc = subprocess.Popen(
+            [str(fixture.installed), 'release', 'approve-release', '--identity-digest', digest],
+            env=env, stdin=slave, stdout=slave, stderr=slave)
+        os.close(slave)
+        answers = iter([version, fixture.target_commit, 'approve'])
+        out_buf = b''
+        try:
+            deadline = time.monotonic() + 20
+            answered = 0
+            while time.monotonic() < deadline and answered < 3:
+                ready, _, _ = __import__('select').select([master], [], [], 0.2)
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                out_buf += chunk
+                if b'Type the exact' in chunk or b'Type the word approve' in chunk:
+                    os.write(master, (next(answers) + '\n').encode())
+                    answered += 1
+        finally:
+            proc.wait(timeout=10)
+            os.close(master)
+        self.assertEqual(proc.returncode, 0, out_buf.decode(errors='replace'))
+        fixture.env.update(env)
 
     def test_intent_limit_boundary_status_and_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:

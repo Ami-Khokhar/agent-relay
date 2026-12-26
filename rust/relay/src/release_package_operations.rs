@@ -480,9 +480,10 @@ impl Operations for PackageOperations {
             .unwrap_or_else(|| vec![candidate_schema]);
         let snapshot_required = crate::release_schema::requires_snapshot(candidate_schema, &candidate_reads, current);
         self.record_snapshot_requirement(id, snapshot_required)?;
-        let agents_json = self.state.join("agents.json");
-        crate::release_snapshot::create_snapshot(
+        let agents_json = self.config.agents.clone();
+        crate::release_snapshot::create_snapshot_at(
             &self.state,
+            &self.config.state,
             id,
             revision,
             identity_digest,
@@ -491,6 +492,9 @@ impl Operations for PackageOperations {
             Some(&agents_json),
             Some(&self.installed),
         )?;
+        if snapshot_required {
+            crate::release_snapshot::verify_snapshot(&self.state, id)?;
+        }
         self.confirm_barrier(id)?; Ok(receipt)
     }
     fn transition(&mut self, id: &str, from: &str, to: &str, evidence: Value) -> Result<(), String> {
@@ -516,6 +520,10 @@ impl Operations for PackageOperations {
         let barrier = crate::release_status::record(&self.state.join("update/admission-barrier.json"), BARRIER)?.ok_or("missing admission barrier; refusing replacement")?;
         if barrier["transactionId"] != id || barrier["revision"] != revision || barrier["phase"] != current["phase"] { return Err("admission barrier is not this transaction's persisted barrier".into()); }
         self.confirm_barrier(id)?;
+        let required = current["snapshotRequired"].as_bool().unwrap_or(false);
+        if required {
+            crate::release_snapshot::verify_snapshot(&self.state, id).map_err(|e| format!("{e}; refusing activation without a valid required backup"))?;
+        }
         let old = self.binding["priorExecutableSha256"].as_str().ok_or("invalid prior executable digest")?;
         let new = self.binding["targetExecutableSha256"].as_str().ok_or("invalid target executable digest")?;
         let swap = crate::release_package_swap::Swap::open(&self.installation, old, new)?;
@@ -620,8 +628,8 @@ impl Operations for PackageOperations {
         // present. Committed user work is never touched here: this path runs
         // only before a durable terminal phase.
         if required || snapshot_present {
-            let agents_json = self.state.join("agents.json");
-            crate::release_snapshot::restore_snapshot(&self.state, tx_id, Some(&agents_json))?;
+            let agents_json = self.config.agents.clone();
+            crate::release_snapshot::restore_snapshot_at(&self.state, &self.config.state, tx_id, Some(&agents_json))?;
         }
         Ok(restored)
     }
@@ -962,6 +970,11 @@ mod tests {
         fs::create_dir_all(&daemon_state).unwrap();
         fs::set_permissions(&daemon_state, fs::Permissions::from_mode(0o700)).unwrap();
         write(&daemon_state.join("executions.lock"), b"", 0o600);
+        {
+            let db = rusqlite::Connection::open(daemon_state.join("executions.sqlite3")).unwrap();
+            db.execute_batch("CREATE TABLE IF NOT EXISTS t(id TEXT PRIMARY KEY, v TEXT); INSERT OR IGNORE INTO t VALUES ('id-1','before');").unwrap();
+        }
+        fs::write(daemon_state.join("app-schema.json"), b"{\"schema\":1}\n").unwrap();
         let port = 43125;
         let service = crate::release_native_service::fixture_definition(&home, &binary, port, &token_file, &agents).unwrap();
         let h = host().unwrap();
@@ -1212,12 +1225,9 @@ mod tests {
         use crate::release_coordinator::Operations as _;
         let f = fixture(); let fake = new_fake();
         let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
-        let db_path = f.state.join("executions.sqlite3");
-        {
-            let db = rusqlite::Connection::open(&db_path).unwrap();
-            db.execute_batch("CREATE TABLE t(id TEXT PRIMARY KEY, v TEXT); INSERT INTO t VALUES ('id-1','before');").unwrap();
-        }
-        crate::release_snapshot::create_snapshot(&f.state, &tx, PRIOR, f.binding["identityDigest"].as_str().unwrap_or(""), 2, &[2], None, None).unwrap();
+        let data = f.home.join(".local/state/agent-relay-native-service");
+        let db_path = data.join("executions.sqlite3");
+        crate::release_snapshot::create_snapshot_at(&f.state, &data, &tx, PRIOR, f.binding["identityDigest"].as_str().unwrap_or(""), 2, &[2], None, None).unwrap();
         assert!(f.state.join("update").join(&tx).join("snapshot/manifest.json").exists());
         {
             let db = rusqlite::Connection::open(&db_path).unwrap();
@@ -1266,12 +1276,9 @@ mod tests {
         use crate::release_coordinator::Operations as _;
         let f = fixture(); let fake = new_fake();
         let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
-        let db_path = f.state.join("executions.sqlite3");
-        {
-            let db = rusqlite::Connection::open(&db_path).unwrap();
-            db.execute_batch("CREATE TABLE t(id TEXT PRIMARY KEY, v TEXT); INSERT INTO t VALUES ('id-1','before');").unwrap();
-        }
-        crate::release_snapshot::create_snapshot(&f.state, &tx, PRIOR, f.binding["identityDigest"].as_str().unwrap_or(""), 2, &[2], None, None).unwrap();
+        let data = f.home.join(".local/state/agent-relay-native-service");
+        let db_path = data.join("executions.sqlite3");
+        crate::release_snapshot::create_snapshot_at(&f.state, &data, &tx, PRIOR, f.binding["identityDigest"].as_str().unwrap_or(""), 2, &[2], None, None).unwrap();
         // Simulate the journaled decision preflight writes for a schema-changing release.
         let journal = f.state.join("update/transaction.json");
         let mut record: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
