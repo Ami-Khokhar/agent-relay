@@ -9,8 +9,9 @@ A valid manual approval of an eligible job must dispatch once, after committing
 the claim. A lost reply must never make that job dispatchable again. A duplicate
 could repeat a worker's side effects even when the owner saw no reply.
 
-Run from the repository root with CPython 3.12.14 (SQLite 3.53.1 in the
-reference run). No package install, live Relay or credentials are required.
+Run from the repository root with CPython 3.9+ (CI `fast` uses 3.9; a 3.12
+reference run used SQLite 3.53.1). No package install, live Relay or credentials
+are required.
 
 ```sh
 python3 -m unittest discover -s test -p test_doorway_claims.py -f
@@ -54,5 +55,5 @@ In a disposable worktree remove the pending-status check in `inspect_job`
 while retaining expiry. Run the command and expect approve then approve to
 dispatch twice. Drop the scratch edit and rerun. Advance both commit references
 only after comparing the production code, confirming the bound still describes
-it and observing both failure and recovery. Use /maintain-formal-verification-skill
-when available to revisit coverage after changes.
+it and observing both failure and recovery. Revisit the 258-sequence bound after
+any change to approve, deny, revoke, expiry, or digest checks.
