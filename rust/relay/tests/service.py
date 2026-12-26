@@ -378,7 +378,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             self.proc.stderr.close()
             self.proc = None
 
-    def request(self, method, path, body=None, token=TOKEN):
+    def request(self, method, path, body=None, token=TOKEN, timeout=5):
         headers = {'Content-Type': 'application/json'}
         if token is not None:
             headers['Authorization'] = 'Bearer ' + token
@@ -386,7 +386,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                                      data=None if body is None else json.dumps(body).encode(),
                                      headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=5) as response:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
                 return response.status, json.load(response)
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
@@ -3961,6 +3961,9 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(status, 200)
         snapshot = response['team']
         expected = store.main_view(run['id'])
+        # The server adds what the current registry says about each worker, as src/server.py does.
+        next(p for p in expected['participants'] if p['id'] == 'codex').update(
+            communication='poll', roles=[], roleUnresolved=True)
         self.assertEqual({key: snapshot[key] for key in expected}, expected)
         self.assertEqual(self.request('GET', '/v1/teams/not-a-team')[0], 404)
 
@@ -3990,6 +3993,35 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         invalid_limits = dict(body, limits={'max_messages': 0})
         self.assertEqual(self.request('POST', '/v1/teams', invalid_limits)[0], 400)
         self.assertEqual(len(store.list_runs()), count_before)
+
+    def test_read_only_team_database_serves_inbox_and_refuses_messages(self):
+        database = Path(self.tmp.name) / 'teams.sqlite3'
+        run = TeamStore(database).create_run('Read only', 'lead', [{'id': 'codex', 'agentId': 'echo'}])
+        path = '/v1/teams/' + run['id']
+        database.chmod(0o444)
+        self.addCleanup(database.chmod, 0o600)
+        status, inbox = self.request('GET', path + '/inbox')
+        self.assertEqual(status, 200, inbox)
+        status, refused = self.request('POST', path + '/messages', {'recipientId': 'codex', 'body': 'hello'})
+        self.assertEqual((status, refused['error']), (500, 'team_persistence_error'), refused)
+        self.assertIn('readonly', refused['message'])
+
+    def test_delivery_claim_waits_for_a_busy_team_database(self):
+        database = Path(self.tmp.name) / 'teams.sqlite3'
+        run = TeamStore(database).create_run('Busy', 'lead', [{'id': 'codex', 'agentId': 'echo'}])
+        status, sent = self.request('POST', '/v1/teams/%s/messages' % run['id'],
+                                    {'recipientId': 'codex', 'body': 'hello'})
+        self.assertEqual(status, 200, sent)
+        other = sqlite3.connect(database, check_same_thread=False)
+        self.addCleanup(other.close)
+        other.execute('BEGIN IMMEDIATE')
+        # Longer than the 5 s delivery used on its own, shorter than the shared 10 s.
+        release = threading.Timer(6.5, other.rollback)
+        release.start()
+        self.addCleanup(release.join)
+        status, claimed = self.request('POST', '/v1/inbox/claim', {'recipient': 'codex'}, timeout=15)
+        self.assertEqual(status, 200, claimed)
+        self.assertEqual([item['body'] for item in claimed['items']], ['hello'])
 
     def test_owner_team_message_inbox_ack_round_trip(self):
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
@@ -4702,6 +4734,27 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         blocks = [e for e in store.get_run(run_id)['events'] if e['kind'] == 'resume_blocked']
         self.assertEqual(len(blocks), 1, blocks)
         self.assertEqual(store.get_run(run_id)['assignments'][0]['revision'], 1)
+
+    def test_auto_resume_retries_after_missing_source_repository_returns(self):
+        store, run_id, assignment, path, prior, tree = self._auto_resume_fixture('Unmounted source')
+        agents_path = Path(self.env['AGENT_RELAY_AGENTS_FILE'])
+        agents = json.loads(agents_path.read_text())
+        next(a for a in agents['agents'] if a['id'] == 'slow-team-worker')['args'] = [
+            '-c', 'echo resumed']
+        agents_path.write_text(json.dumps(agents))
+        away = self.source_repo.with_name('source-repo-away')
+        self.source_repo.rename(away)
+        self.start()
+        self.assertFalse(any(e['kind'] in ('resumed', 'resume_blocked')
+                             for e in store.get_run(run_id)['events']),
+                         store.get_run(run_id)['events'])
+        status, refused = self.request('POST', path + '/resume', {'assignmentId': assignment})
+        self.assertEqual((status, refused['error']), (503, 'checkpoint_unavailable'))
+        self.stop()
+        away.rename(self.source_repo)
+        self.start()
+        self.assertEqual(len(store.list_attempts(run_id)), 2, store.get_run(run_id)['events'])
+        self.assertTrue(any(e['kind'] == 'resumed' for e in store.get_run(run_id)['events']))
 
     def test_auto_resume_skips_interrupted_non_native_attempt(self):
         store, run_id, assignment, path, prior, tree = self._auto_resume_fixture('Non-native auto resume')

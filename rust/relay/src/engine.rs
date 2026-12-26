@@ -17,6 +17,7 @@ pub struct TeamContext<'a> {
     pub attempt: &'a str,
     pub cwd: Option<&'a std::path::Path>,
     pub source_repo: Option<&'a std::path::Path>,
+    pub role: Option<&'a Value>,
 }
 
 #[derive(Clone, Copy)]
@@ -370,6 +371,9 @@ fn listing(agent: &Value) -> Value {
             entry[key] = value.clone();
         }
     }
+    if let Some(options) = crate::agent_options::listing(agent) {
+        entry["options"] = options;
+    }
     if let Some(role) = agent.get("_role") {
         entry["roles"] = agent["roles"].clone();
         entry["role"] = role["id"].clone();
@@ -506,6 +510,7 @@ impl Engine {
         if data["input"].as_str().filter(|s| !s.is_empty()).is_none() { return Some("input_required".into()); }
         if data.get("timeoutMs").is_some() && data["timeoutMs"].as_u64().filter(|n| *n > 0).is_none() { return Some("invalid_timeout".into()); }
         // The registry may have changed across the restart that left this entry queued.
+        if let Err((_, refusal)) = crate::agent_options::resolve(agent, &data["options"]) { return refusal["error"].as_str().map(str::to_owned); }
         if data["readOnly"] == true && read_only_refusal(agent).is_some() { return Some("read_only_unsupported".into()); }
         if data.get("teamId").is_none() && data["cwd"].as_str().is_some() {
             if let Err((_, refusal)) = resolve_cwd(agent, &data["cwd"]) { return refusal["error"].as_str().map(str::to_owned); }
@@ -788,6 +793,7 @@ impl Engine {
             let token = task.token.clone().unwrap_or_default();
             task.active = true;
             let data = task.data.clone();
+            let pin = task.request["doorwayPin"].as_str().map(str::to_owned);
             let cancel = task.cancel.clone();
             let delegator = task.delegator.clone();
             self.record_team(&data);
@@ -806,9 +812,23 @@ impl Engine {
                 .cloned()
                 .unwrap_or(Value::Null);
             s.active += 1;
+            // The prompt of a team attempt already holds its participant's instructions, so the
+            // agent's default role must not apply: only adapter delivery still travels.
+            let mut data = data;
+            // Submission, or re-admission after a restart, refused options this entry lacks.
+            if let Ok(args) = crate::agent_options::resolve(&agent, &data["options"]) {
+                data["_extra_args"] = json!(args);
+            }
+            if data["attemptId"].is_string() {
+                data["_team_role"] = agent["_roles"][data["role"].as_str().unwrap_or("")].clone();
+                data["_team_role_precomposed"] = json!(true);
+            }
             let engine = self.clone();
             std::thread::spawn(move || {
-                let result = crate::adapter::run(&agent, &data, &token, &cancel);
+                let result = match pin {
+                    Some(pin) => crate::doorway_pin::run(agent, &data, &pin, &cancel),
+                    None => crate::adapter::run(&agent, &data, &token, &cancel),
+                };
                 let mut s = engine.state.lock().unwrap();
                 let mut finished: Option<String> = None;
                 if let Some(t) = s.tasks.get_mut(&id) {
@@ -1099,10 +1119,16 @@ impl Engine {
             let (durable, ambiguous) = self.durable_counts();
             return (200, json!({"active":s.active,"queued":s.queue.len(),"durableQueued":durable,"intakeAmbiguous":ambiguous}));
         }
-        if path == "/v1/tasks" && method == "POST" {
+        // A doorway job is a task submission with a pin, held to stricter rules.
+        let doorway = path == "/v1/doorway-tasks" && method == "POST";
+        if (path == "/v1/tasks" || doorway) && method == "POST" {
             let Some(obj) = body.as_object() else {
                 return (400, json!({"error":"invalid_request"}));
             };
+            let pinned = |k: &str| ["doorwayPin", "doorwayAuto", "doorwayState"].contains(&k);
+            if !doorway && obj.keys().any(|k| pinned(k)) {
+                return (400, json!({"error":"unknown_field","message":"doorway fields require /v1/doorway-tasks"}));
+            }
             for k in obj.keys() {
                 if ![
                         "agentId",
@@ -1114,10 +1140,12 @@ impl Engine {
                         "parentTaskId",
                         "cwd",
                         "readOnly",
+                        "options",
                         "notify",
                         "urgency",
                     ]
                     .contains(&k.as_str())
+                    && !pinned(k)
                 {
                     return (
                         400,
@@ -1153,11 +1181,19 @@ impl Engine {
             if body["input"].as_str().filter(|s| !s.is_empty()).is_none() {
                 return (400, json!({"error":"input_required"}));
             }
+            if doorway {
+                let entry = self.agents.iter().find(|a| a["id"] == agent).unwrap_or(&Value::Null);
+                if let Some(reason) = crate::doorway_pin::admission_refusal(entry, obj) {
+                    return (400, json!({"error":"doorway_policy_mismatch","message":reason}));
+                }
+            }
+            // A team prompt composes its participant's role itself, so no default applies to it.
             let role = self
                 .agents
                 .iter()
                 .find(|a| a["id"] == agent)
-                .and_then(|a| a.get("_role"));
+                .and_then(|a| a.get("_role"))
+                .filter(|_| !matches!(context, RouteContext::Team(..)));
             if body.get("timeoutMs").is_some()
                 && body["timeoutMs"].as_u64().filter(|n| *n > 0).is_none()
             {
@@ -1202,6 +1238,10 @@ impl Engine {
                 return (400, json!({"error":"invalid_timeout"}));
             }
             let entry = self.agents.iter().find(|a| a["id"] == agent).unwrap_or(&Value::Null);
+            let options = body.get("options").unwrap_or(&Value::Null);
+            if let Err(refusal) = crate::agent_options::resolve(entry, options) {
+                return refusal;
+            }
             let read_only = match body.get("readOnly") {
                 None => false,
                 Some(Value::Bool(value)) => *value,
@@ -1225,6 +1265,16 @@ impl Engine {
                 }
                 _ => None,
             };
+            if doorway {
+                let refusal = match crate::doorway_pin::pin(entry, cwd.as_deref().unwrap_or("")) {
+                    Ok((pin, _)) if body["doorwayPin"] == pin.as_str() => None,
+                    Ok(_) => Some("doorwayPin does not match the current registry and cwd".to_owned()),
+                    Err(reason) => Some(reason),
+                };
+                if let Some(message) = refusal {
+                    return (400, json!({"error":"doorway_policy_mismatch","message":message}));
+                }
+            }
             if read_only
                 && entry["type"] == "command"
                 && entry["readOnly"]["inputSeparator"].is_null()
@@ -1240,6 +1290,10 @@ impl Engine {
                 return refusal;
             }
             let mut request = body.clone();
+            // Absent, null and {} ask for the same options when a requestId is replayed.
+            if options.is_null() || options.as_object().is_some_and(|o| o.is_empty()) {
+                request.as_object_mut().unwrap().remove("options");
+            }
             // Absent and false are the same request when a requestId is replayed.
             if !read_only {
                 request.as_object_mut().unwrap().remove("readOnly");
@@ -1447,11 +1501,18 @@ impl Engine {
                 data["timeoutMs"] =
                     json!(data["timeoutMs"].as_u64().unwrap_or(timeout).min(timeout));
             }
-            // Team prompts compose their participant's role themselves.
-            if let Some(role) = role.filter(|_| !matches!(context, RouteContext::Team(..))) {
+            let recorded = match context {
+                RouteContext::Team(team) => team.role,
+                _ => role,
+            };
+            if let Some(role) = recorded {
                 data["role"] = role["id"].clone();
                 let digest = Sha256::digest(role["instructions"].as_str().unwrap_or("").as_bytes());
                 data["rolePromptSha256"] = json!(format!("{digest:x}")[..12]);
+            }
+            // The pin is enforced from the stored request and, as in Python, not listed.
+            if let Some(data) = data.as_object_mut() {
+                data.retain(|k, _| !pinned(k));
             }
             // The request keeps the caller's spelling for replays; the task runs in the real path.
             if let Some(cwd) = cwd {

@@ -325,6 +325,12 @@ pub fn dispatch_inner(
     if read_only {
         request["readOnly"] = json!(true);
     }
+    // Preparation refused a role this agent cannot take; this only fetches the instructions.
+    let role = registry
+        .iter()
+        .find(|a| a["id"] == p["agentId"])
+        .and_then(|a| crate::team_create::role_for(a, p["role"].as_str().unwrap_or(""), true).ok())
+        .flatten();
     let (code, task) = engine.submit_team(
         request,
         TeamContext {
@@ -334,6 +340,7 @@ pub fn dispatch_inner(
             attempt: id,
             cwd: worktree.as_deref(),
             source_repo: source_repo.as_deref(),
+            role,
         },
     );
     let task_id = task["id"].as_str();
@@ -358,7 +365,7 @@ pub fn dispatch_inner(
                     return response;
                 }
             }
-            return (if code >= 400 { code } else { 502 }, task);
+            return (code, task);
         }
     }
     if let Err(e) = engine.flush_team(id) {
