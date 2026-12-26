@@ -156,6 +156,28 @@ Run the focused proof with:
 python3 scripts/verify.py test/test_funnel_doorway.py -k split_ingress_broker_scoped_mcp_approval_and_status
 ```
 
+The exchange, with identifiers removed:
+
+```text
+initialize                      -> 2025-06-18
+tools/list                      -> list_profiles, submit_job, submit_task, job_status
+list_profiles (key A)           -> toy
+submit_job (key A)              -> <job>, pending
+the same request again          -> the same <job>, still no Relay task
+job_status (key B)              -> unknown_job
+owner approves the shown digest -> one Relay task
+refresh, then job_status (key A) -> <job>, completed
+```
+
+A basic client needs nothing more than these four tools. There are no
+notifications, subscriptions or resumable sessions to support: call
+`job_status` again until the job is finished, within the 30 calls per minute
+that a connector has.
+
+This proof stays on loopback. Reaching the doorway from a vendor's cloud over
+public HTTPS is a separate check (#544). Start it with the constant-only
+[Funnel probe](funnel-mcp-probe.md), which never touches Relay.
+
 Both services cap active exchanges at eight with eight queued connections.
 The HTTP deadline is three seconds and broker sessions have a four second cap
 on socket I/O. Monitor process exits and a local authenticated MCP ping using a
