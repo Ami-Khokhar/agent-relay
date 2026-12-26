@@ -76,3 +76,6 @@ h2+p,.live-notice{margin-top:9px}
 dialog p{overflow-wrap:anywhere}
 .thread-body{white-space:pre-wrap;overflow-wrap:anywhere}
 code,pre{white-space:pre-wrap;overflow-wrap:anywhere}
+.trace-run{margin-bottom:20px;display:flex;gap:14px;align-items:center}.trace-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:35px}.trace-layout h2{margin-bottom:12px}.trace-task{display:flex;width:100%;justify-content:space-between;gap:12px;padding:16px 10px;border:0;border-top:1px solid var(--line);background:transparent;color:var(--ink);text-align:left;overflow-wrap:anywhere}.trace-task[aria-pressed=true]{background:var(--wash);border-left:2px solid var(--blue)}.trace-detail{padding:18px;background:var(--wash);min-width:0}.trace-detail dl{grid-template-columns:max-content minmax(0,1fr)}@media(max-width:670px){.trace-layout{grid-template-columns:1fr;gap:20px}.appbar nav{overflow-x:auto;justify-content:flex-start;gap:20px}}
+main>.actions[aria-label="Local console session"]{margin-top:32px}
+@media(max-width:670px){.appbar nav{overflow:visible;flex-wrap:wrap;justify-content:flex-start;gap:0 20px;padding-bottom:6px}.appbar nav button{min-height:38px}}
