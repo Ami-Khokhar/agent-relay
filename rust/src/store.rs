@@ -686,6 +686,7 @@ pub fn set_status(comment_id: &str, status: &str, author: &str) -> Result<Value,
     let mut artifact = artifact_of_comment(comment_id).ok_or("not_found")?;
     let mut updated = None;
     if let Some(comment) = artifact.comments.iter_mut().find(|c| c.id == comment_id) {
+        let reopening = status == "open" && comment.status == "resolved";
         comment.status = status.to_string();
         if status == "resolved" {
             comment.resolved_by = Some(norm_handle(author)?);
@@ -693,6 +694,11 @@ pub fn set_status(comment_id: &str, status: &str, author: &str) -> Result<Value,
         } else {
             comment.resolved_by = None;
             comment.resolved_at = None;
+            if reopening {
+                comment.claims.clear();
+                comment.delivery_claims.clear();
+                comment.delivery_acks.clear();
+            }
         }
         updated = Some(comment.clone());
     }
@@ -1104,8 +1110,6 @@ mod tests {
         assert_eq!(list_comments("demo", None, true).unwrap().len(), 2);
 
         let reopened = set_status(&id, "open", "owner").unwrap();
-        // The Python reference writes the keys as null on reopen, and parity
-        // consumers read them directly.
         assert_eq!(reopened.get("resolvedBy"), Some(&Value::Null));
         assert_eq!(reopened.get("resolvedAt"), Some(&Value::Null));
         assert!(set_status(&id, "closed", "owner").is_err());
@@ -1358,6 +1362,39 @@ mod tests {
         assert_eq!(ids(&inbox("demo", query).unwrap()), vec![other["id"].as_str().unwrap().to_string()],
             "all claims other agents' open comments, never resolved ones");
 
+        std::env::remove_var("AGENT_ARTIFACTS_DIR");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reopen_requeues_acked_and_claimed_delivery() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = scratch_dir();
+        std::env::set_var("AGENT_ARTIFACTS_DIR", &dir);
+        let mut item = artifact();
+        attach(&mut item, "@ann", Some("s-ann"), None, "origin").unwrap();
+        save_artifact(&mut item).unwrap();
+        let created = add_comment("demo", "Hello", "owner", None, None,
+            Some(vec!["@ann".into(), "@bob".into()])).unwrap();
+        let id = created["id"].as_str().unwrap().to_string();
+        let mut stored = load_artifact("demo").unwrap();
+        stored.comments[0].delivery_acks.insert("@ann".into(), json!({"eventId": id, "receiptHash": "abc"}));
+        stored.comments[0].delivery_claims.insert("@bob".into(), json!({"eventId": id, "receiptHash": "def", "until": now_secs() as f64 + 60.0}));
+        stored.comments[0].claims.insert("@bob".into(), Claim {
+            session: Some("s-bob".into()), at: now_iso(), until: now_secs() as f64 + 60.0,
+        });
+        save_artifact(&mut stored).unwrap();
+        assert_eq!(inbox("demo", inbox_query("@ann")).unwrap()["comments"], json!([]));
+        set_status(&id, "resolved", "owner").unwrap();
+        let reopened = set_status(&id, "open", "owner").unwrap();
+        assert_eq!(reopened["status"], "open");
+        assert_eq!(reopened.get("resolvedBy"), Some(&Value::Null));
+        let raw: Value = serde_json::from_str(&fs::read_to_string(artifact_path("demo")).unwrap()).unwrap();
+        assert!(raw["comments"][0].get("deliveryAcks").is_none());
+        assert!(raw["comments"][0].get("deliveryClaims").is_none());
+        assert_eq!(raw["comments"][0]["claims"], json!({}));
+        assert_eq!(ids(&inbox("demo", inbox_query("@ann")).unwrap()), vec![id.clone()]);
+        assert_eq!(ids(&inbox("demo", inbox_query("@bob")).unwrap()), vec![id]);
         std::env::remove_var("AGENT_ARTIFACTS_DIR");
         let _ = fs::remove_dir_all(&dir);
     }
