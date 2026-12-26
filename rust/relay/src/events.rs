@@ -297,6 +297,9 @@ impl Store {
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())
     }
+    fn event(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+        Ok(json!({"eventId": r.get::<_, String>(0)?, "origin": r.get::<_, String>(1)?, "stream": r.get::<_, String>(2)?, "streamSeq": r.get::<_, i64>(3)?, "kind": r.get::<_, String>(4)?, "taskId": r.get::<_, Option<String>>(5)?, "workflowId": r.get::<_, Option<String>>(6)?, "teamId": r.get::<_, Option<String>>(7)?, "projectId": r.get::<_, Option<String>>(8)?, "sessionId": r.get::<_, Option<String>>(9)?, "payload": serde_json::from_str::<Value>(&r.get::<_, String>(10)?).unwrap_or(Value::Null)}))
+    }
     pub fn read(&self, subscription_id: &str, limit: usize) -> Result<Vec<Value>, String> {
         let db = self.db.lock().map_err(|e| e.to_string())?;
         let Some((_, lifetime, lease, done)) = Self::live(&db, subscription_id)? else {
@@ -306,9 +309,15 @@ impl Store {
             return Err("subscription_expired".into());
         }
         let mut stmt = db.prepare("SELECT e.id, e.origin, e.stream, e.stream_seq, e.kind, e.task_id, e.workflow_id, e.team_id, e.project_id, e.session_id, e.payload FROM inbox i JOIN events e ON e.id=i.event_id WHERE i.subscription_id=?1 AND i.acknowledged_at IS NULL ORDER BY e.seq LIMIT ?2").map_err(|e| e.to_string())?;
-        let rows = stmt.query_map(params![subscription_id, limit as i64], |r| Ok(json!({"eventId": r.get::<_, String>(0)?, "origin": r.get::<_, String>(1)?, "stream": r.get::<_, String>(2)?, "streamSeq": r.get::<_, i64>(3)?, "kind": r.get::<_, String>(4)?, "taskId": r.get::<_, Option<String>>(5)?, "workflowId": r.get::<_, Option<String>>(6)?, "teamId": r.get::<_, Option<String>>(7)?, "projectId": r.get::<_, Option<String>>(8)?, "sessionId": r.get::<_, Option<String>>(9)?, "payload": serde_json::from_str::<Value>(&r.get::<_, String>(10)?).unwrap_or(Value::Null)}))).map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![subscription_id, limit as i64], Self::event).map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())
+    }
+    pub fn for_task(&self, task_id: &str) -> Result<Vec<Value>, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let mut stmt = db.prepare("SELECT id, origin, stream, stream_seq, kind, task_id, workflow_id, team_id, project_id, session_id, payload FROM events WHERE task_id=?1 ORDER BY seq").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([task_id], Self::event).map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
     pub fn ack(&self, subscription_id: &str, event_id: &str) -> Result<bool, String> {
         let db = self.db.lock().map_err(|e| e.to_string())?;

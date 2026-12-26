@@ -75,6 +75,31 @@ class RemoteTaskTest(unittest.TestCase):
         row = self.wait_status(self.a, 'req-out', 'completed')
         self.assertIn('RESULT-FROM-B', json.dumps(row['projection']))
 
+    def test_project_limited_peer_gets_events_only_of_tasks_it_submitted(self):
+        status, own = self.b.request('POST', '/v1/tasks', {'agentId': 'echo', 'input': 'private'})
+        self.assertIn(status, (200, 202), own)
+        status, submitted = self.a.request('POST', '/v1/remote/tasks', {
+            'peerId': self.b.device(), 'agentId': 'echo', 'input': 'shared',
+            'requestId': 'req-scope', 'projectId': 'alpha'})
+        self.assertEqual(status, 200, submitted)
+        self.wait_status(self.a, 'req-scope', 'completed')
+        # task.queued is recorded before B stores who submitted the task.
+        wanted = {'task.queued', 'task.running', 'task.completed'}
+        deadline = time.monotonic() + 5
+        while True:
+            db = sqlite3.connect(self.a.state / 'events.sqlite3')
+            rows = db.execute('SELECT task_id, kind FROM events').fetchall()
+            db.close()
+            db = sqlite3.connect(self.b.state / 'peer-delivery.sqlite3')
+            unsent = db.execute('SELECT COUNT(*) FROM outbound WHERE acked_at IS NULL').fetchone()[0]
+            db.close()
+            kinds = {kind for task, kind in rows if task == submitted['id']}
+            if (wanted <= kinds and not unsent) or time.monotonic() > deadline:
+                break
+            time.sleep(0.05)
+        self.assertLessEqual(wanted, kinds)
+        self.assertNotIn(own['id'], [task for task, _ in rows])
+
     def test_reciprocal_delegation(self):
         status, submitted = self.b.request('POST', '/v1/remote/tasks', {
             'peerId': self.a.device(), 'agentId': 'echo', 'input': 'from-b',

@@ -105,10 +105,17 @@ pub fn enqueue_local(event: &Value) {
     for peer in list {
         if peer["revoked"] == true || peer["confirmed"] != true || peer["remoteConfirmed"] != true { continue; }
         if !crate::peers::Store::allows(&peer, "events.read", event["projectId"].as_str()) { continue; }
+        // Task events carry no project, so a peer limited to projects gets only those of tasks it submitted.
+        if event["projectId"].is_null() && peer["projects"].as_array().is_some_and(|rows| !rows.is_empty()) && !submitted(&peer, event) { continue; }
         if let Err(e) = store.enqueue(peer["deviceId"].as_str().unwrap_or(""), event) {
             eprintln!("relay: outbound enqueue failed: {e}");
         }
     }
+}
+
+fn submitted(peer: &Value, event: &Value) -> bool {
+    let (Some(peer_id), Some(task_id)) = (peer["deviceId"].as_str(), event["taskId"].as_str()) else { return false; };
+    crate::remote_tasks::store().ok().is_some_and(|g| g.as_ref().is_some_and(|s| s.submitted_by(peer_id, task_id).unwrap_or(false)))
 }
 
 fn send_one(peer_id: &str, body: &str) -> Result<(), String> {
