@@ -14,7 +14,15 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'test'))
 from relay_helpers import Relay, TOKEN, PYTHON  # noqa: E402
 
-BINARY = ROOT / 'rust/relay/target/debug/agent-relay'
+def _native_binary():
+    override = os.environ.get('AGENT_RELAY_NATIVE_BIN')
+    if override:
+        return Path(override)
+    target = Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'rust/relay/target'))
+    return target / 'debug/agent-relay'
+
+
+BINARY = _native_binary()
 
 
 class Parity(unittest.TestCase):

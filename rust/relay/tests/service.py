@@ -27,7 +27,15 @@ import team_history
 from teams import TeamStore
 from mcp_skills import PREFIX, VERSION, EXTENSION, URI_ROOT, FILES
 
-BIN = Path(__file__).resolve().parents[1] / 'target/debug/agent-relay'
+def _native_binary():
+    override = os.environ.get('AGENT_RELAY_NATIVE_BIN')
+    if override:
+        return Path(override)
+    target = Path(os.environ.get('CARGO_TARGET_DIR', Path(__file__).resolve().parents[1] / 'target'))
+    return target / 'debug/agent-relay'
+
+
+BIN = _native_binary()
 TOKEN = 'integration-test-token'
 
 
