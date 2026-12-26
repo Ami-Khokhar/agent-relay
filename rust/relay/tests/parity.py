@@ -14,6 +14,7 @@ import hashlib
 import http.server
 import threading
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -625,6 +626,113 @@ class TaskFieldParity(unittest.TestCase):
         body = json.dumps({'agentId': 'plain', 'input': 'child', 'cwd': cwd})
         parent = native.run_task(agentId='parent', input=body)
         self.assertEqual(json.loads(parent['output'])[1].get('notify'), 'all', parent)
+
+
+class TeamRoleParity(unittest.TestCase):
+    """A team uses agents that declare roles, composed once, as src/team_execution.py does it."""
+    pair = RegistryParity.pair
+
+    def registry(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = {'command': PYTHON, 'cwd': tmp.name, 'readOnly': {'args': ['--ro']}}
+        role = {'description': 'd'}
+        return {'roles': {'reviewer': {**role, 'prompt': 'REVIEW ONLY', 'inputHeader': 'Task:'},
+                          'planner': {**role, 'prompt': 'PLAN FIRST', 'delivery': 'adapter'},
+                          'worker': {**role, 'prompt': 'DEFAULT WORKER'}},
+                'agents': [{**base, 'id': 'reviewer', 'args': ARGV, 'role': 'reviewer'},
+                           {**base, 'id': 'both', 'type': 'stdio', 'args': ADAPTER,
+                            'roles': ['planner', 'reviewer']},
+                           {**base, 'id': 'plain', 'args': ARGV},
+                           {**base, 'id': 'two', 'args': ARGV, 'roles': ['reviewer', 'worker']}]}
+
+    def team(self, relay, participants):
+        status, body = relay.request('POST', '/v1/teams', {'objective': 'goal', 'participants': participants})
+        if status != 201:
+            return status, body
+        roles = {p['id']: p['role'] for p in body['team']['participants']}
+        return body['team']['id'], roles
+
+    def dispatch(self, relay, run, participant):
+        """Assign research, dispatch it and return the task with the prompt up to the run's records."""
+        base = f'/v1/teams/{run}'
+        status, body = relay.request('POST', base + '/assignments',
+                                     {'participantId': participant, 'assignment': 'look', 'purpose': 'research'})
+        self.assertIn(status, (200, 201), body)
+        assignments = relay.request('GET', base)[1]['team']['assignments']
+        aid = next(a['id'] for a in assignments if a['participant_id'] == participant)
+        status, body = relay.request('POST', base + '/dispatch', {'assignmentId': aid, 'requestId': participant})
+        if status not in (200, 202):
+            return status, body
+        return self.outcome(relay, body['attempt']['task_id'])
+
+    def outcome(self, relay, task_id):
+        task = relay.wait_task(task_id)
+        self.assertEqual(task['status'], 'completed', task)
+        output = json.loads(task['output'])
+        if isinstance(output, list):
+            prompt, sent = output[1][-1], None
+        else:
+            prompt, sent = output['task']['input'], output.get('role')
+        return (task.get('role'), task.get('rolePromptSha256'), sent,
+                prompt.split('Relevant recorded context')[0])
+
+    def view(self, relay, run):
+        participants = relay.request('GET', f'/v1/teams/{run}')[1]['team']['participants']
+        return [{k: p.get(k) for k in ('id', 'role', 'communication', 'roles', 'roleUnresolved')}
+                for p in participants]
+
+    def test_team_roles_are_chosen_refused_and_composed_like_python(self):
+        python, native = self.pair(self.registry())
+        for item in ({'id': 'reviewer', 'role': 'planner'}, {'id': 'plain', 'role': 'absent'},
+                     {'id': 'plain', 'role': 'planner'}, {'id': 'plain', 'role': ' '},
+                     {'id': 'plain', 'role': 'lead'}, {'id': 'two', 'role': 'planner'}):
+            with self.subTest(refused=item):
+                expected, actual = [self.team(r, [item]) for r in (python, native)]
+                self.assertEqual(expected[0], 400, expected)
+                self.assertEqual(actual, expected)
+        roster = [{'id': 'reviewer'}, {'id': 'both'}, {'id': 'second', 'agentId': 'both', 'role': 'reviewer'},
+                  {'id': 'plain'}, {'id': 'two', 'role': 'worker'}]
+        teams = [self.team(r, roster) for r in (python, native)]
+        self.assertEqual(teams[1][1], teams[0][1], teams)
+        runs = [team[0] for team in teams]
+        self.assertEqual(self.view(native, runs[1]), self.view(python, runs[0]))
+        for item in roster:
+            with self.subTest(participant=item['id']):
+                expected, actual = [self.dispatch(r, run, item['id'])
+                                    for r, run in zip((python, native), runs)]
+                self.assertEqual(actual, expected)
+                self.assertEqual(actual[3].count('REVIEW ONLY') + actual[3].count('DEFAULT WORKER'),
+                                 0 if item['id'] == 'both' else 1, actual[3])
+
+    def test_a_message_wakes_the_worker_with_its_role_once(self):
+        python, native = self.pair(self.registry())
+        woken = []
+        for relay in (python, native):
+            run = self.team(relay, [{'id': 'reviewer'}])[0]
+            self.dispatch(relay, run, 'reviewer')
+            self.view(relay, run)  # reading the run records the finished attempt
+            status, body = relay.request('POST', f'/v1/teams/{run}/messages',
+                                         {'recipientId': 'reviewer', 'body': 'again'})
+            self.assertEqual(body['wake'][0]['status'], 'dispatched', body['wake'])
+            woken.append(self.outcome(relay, body['wake'][0]['attempt']['task_id']))
+        self.assertEqual(woken[1], woken[0])
+        self.assertEqual(woken[1][3].count('REVIEW ONLY'), 1)
+
+    def test_a_role_that_left_the_registry_is_reported_like_python(self):
+        python, native = self.pair(self.registry())
+        replies = []
+        for relay in (python, native):
+            run = self.team(relay, [{'id': 'plain'}, {'id': 'reviewer'}])[0]
+            db = sqlite3.connect(os.path.join(relay.dir, 'state', 'teams.sqlite3'))
+            with db:
+                db.execute("UPDATE participants SET role='gone' WHERE id IN ('plain','reviewer')")
+            db.close()
+            replies.append((self.view(relay, run), self.dispatch(relay, run, 'plain'),
+                            self.dispatch(relay, run, 'reviewer')))
+        self.assertEqual(replies[1], replies[0])
+        self.assertIn('roleUnresolved.\n', replies[1][1][3])
+        self.assertEqual((replies[1][2][0], replies[1][2][1]['error']), (409, 'role_not_supported'))
 
 
 if __name__ == '__main__':

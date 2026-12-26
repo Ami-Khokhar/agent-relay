@@ -17,6 +17,7 @@ pub struct TeamContext<'a> {
     pub attempt: &'a str,
     pub cwd: Option<&'a std::path::Path>,
     pub source_repo: Option<&'a std::path::Path>,
+    pub role: Option<&'a Value>,
 }
 
 #[derive(Clone, Copy)]
@@ -768,6 +769,13 @@ impl Engine {
                 .cloned()
                 .unwrap_or(Value::Null);
             s.active += 1;
+            // The prompt of a team attempt already holds its participant's instructions, so the
+            // agent's default role must not apply: only adapter delivery still travels.
+            let mut data = data;
+            if data["attemptId"].is_string() {
+                data["_team_role"] = agent["_roles"][data["role"].as_str().unwrap_or("")].clone();
+                data["_team_role_precomposed"] = json!(true);
+            }
             let engine = self.clone();
             std::thread::spawn(move || {
                 let result = crate::adapter::run(&agent, &data, &token, &cancel);
@@ -1115,11 +1123,13 @@ impl Engine {
             if body["input"].as_str().filter(|s| !s.is_empty()).is_none() {
                 return (400, json!({"error":"input_required"}));
             }
+            // A team prompt composes its participant's role itself, so no default applies to it.
             let role = self
                 .agents
                 .iter()
                 .find(|a| a["id"] == agent)
-                .and_then(|a| a.get("_role"));
+                .and_then(|a| a.get("_role"))
+                .filter(|_| !matches!(context, RouteContext::Team(..)));
             if body.get("timeoutMs").is_some()
                 && body["timeoutMs"].as_u64().filter(|n| *n > 0).is_none()
             {
@@ -1409,8 +1419,11 @@ impl Engine {
                 data["timeoutMs"] =
                     json!(data["timeoutMs"].as_u64().unwrap_or(timeout).min(timeout));
             }
-            // Team prompts compose their participant's role themselves.
-            if let Some(role) = role.filter(|_| !matches!(context, RouteContext::Team(..))) {
+            let recorded = match context {
+                RouteContext::Team(team) => team.role,
+                _ => role,
+            };
+            if let Some(role) = recorded {
                 data["role"] = role["id"].clone();
                 let digest = Sha256::digest(role["instructions"].as_str().unwrap_or("").as_bytes());
                 data["rolePromptSha256"] = json!(format!("{digest:x}")[..12]);

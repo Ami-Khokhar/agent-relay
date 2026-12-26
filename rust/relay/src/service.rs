@@ -224,6 +224,15 @@ fn validate_agent_metadata(
             return Err(bad(format!("role {role} asks for \"delivery\": \"adapter\", and a command agent receives its input on the command line")));
         }
     }
+    // A team participant takes any role its agent declares, or any registry role if it declares none.
+    let team_roles: serde_json::Map<String, Value> = roles
+        .iter()
+        .filter(|(role, _)| declared.is_empty() || declared.contains(role))
+        .map(|(role, spec)| (role.clone(), spec.clone()))
+        .collect();
+    if !team_roles.is_empty() {
+        obj.insert("_roles".into(), Value::Object(team_roles));
+    }
     if let Some(first) = declared.first() {
         obj.insert("_role".into(), roles[first].clone());
         obj.insert("roles".into(), json!(declared));
@@ -1197,7 +1206,13 @@ fn route_api(
             }
         }
     } else if path == "/v1/teams" || path.starts_with("/v1/teams/") {
-        route_teams(method, path, query, &body, auth, is_owner, context)
+        let mut result = route_teams(method, path, query, &body, auth, is_owner, context);
+        if result.0 == 200 {
+            if let Some(team) = result.1.get_mut("team") {
+                crate::team_create::describe(team, context.team_registry);
+            }
+        }
+        result
     } else if path == "/v1/sessions" || path.starts_with("/v1/sessions/") {
         if !is_owner {
             (403, json!({"error":"forbidden"}))

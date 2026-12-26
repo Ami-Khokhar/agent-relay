@@ -3829,6 +3829,9 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(status, 200)
         snapshot = response['team']
         expected = store.main_view(run['id'])
+        # The server adds what the current registry says about each worker, as src/server.py does.
+        next(p for p in expected['participants'] if p['id'] == 'codex').update(
+            communication='poll', roles=[], roleUnresolved=True)
         self.assertEqual({key: snapshot[key] for key in expected}, expected)
         self.assertEqual(self.request('GET', '/v1/teams/not-a-team')[0], 404)
 
