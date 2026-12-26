@@ -1687,6 +1687,37 @@ fn body_wait_is_blocking(bytes: &[u8]) -> bool {
         .is_some_and(|n| (1..=crate::engine::max_wait_ms()).contains(&n))
 }
 
+/// The team board page, answered as src/server.py answers it: no credential is needed, the
+/// page asks for one itself, and only these exact paths name a file.
+fn respond_board(req: tiny_http::Request, method: &str, path: &str) {
+    let asset = match path {
+        "/board/" | "/board/index.html" => Some((
+            "text/html; charset=utf-8",
+            include_str!("../../../src/team_board/index.html"),
+        )),
+        "/board/board.css" => Some((
+            "text/css; charset=utf-8",
+            include_str!("../../../src/team_board/board.css"),
+        )),
+        "/board/board.js" => Some((
+            "text/javascript; charset=utf-8",
+            include_str!("../../../src/team_board/board.js"),
+        )),
+        _ => None,
+    };
+    let (status, header, body) = match asset {
+        _ if method != "GET" => return respond_json(req, 405, json!({"error":"method_not_allowed"})),
+        _ if path == "/board" => (301, ("Location", "/board/"), ""),
+        Some((mime, body)) => (200, ("Content-Type", mime), body),
+        None => return respond_json(req, 404, json!({"error":"not_found"})),
+    };
+    let response = Response::from_data(body.as_bytes())
+        .with_status_code(StatusCode(status))
+        .with_header(tiny_http::Header::from_bytes(header.0, header.1).unwrap())
+        .with_header(tiny_http::Header::from_bytes("Cache-Control", "no-store").unwrap());
+    let _ = req.respond(response);
+}
+
 fn respond_json(req: tiny_http::Request, status: u16, body: Value) {
     let response = Response::from_string(body.to_string())
         .with_status_code(StatusCode(status))
@@ -1929,6 +1960,14 @@ pub fn run() -> Result<(), String> {
                     *tags = all.collect::<Vec<_>>().join("\n");
                 }
                 let method = req.method().as_str().to_owned();
+                if unique_headers
+                    && valid_host
+                    && origin_ok
+                    && (path == "/board" || path.starts_with("/board/"))
+                {
+                    respond_board(req, &method, path);
+                    continue;
+                }
                 if path == "/v1/outcomes/stream"
                     && unique_headers
                     && unique_query

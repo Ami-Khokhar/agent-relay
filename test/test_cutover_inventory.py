@@ -126,7 +126,6 @@ class RustReplacementPin(unittest.TestCase):
         package = read("scripts/package-native.sh")
         gaps = {
             "no autostart": "autostart" in rust.lower(),
-            "`/board/` is not served": '"/board' in rust,
             "the Funnel Doorway has no Rust version": "funnel" in rust.lower(),
             "`PRODUCTION_PUBLIC_KEYS` is empty": not re.search(
                 r"PRODUCTION_PUBLIC_KEYS:[^=]*= &\[\];", rust),

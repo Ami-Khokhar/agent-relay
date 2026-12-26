@@ -35,13 +35,12 @@ moves without this document changing with it.
     refuses read-only tasks with `read_only_unsupported`), workflow step
     fields, `/healthz` limits (it answers `ok`, `revision` and `schema` only),
     and reload on `SIGHUP` (`POST /v1/admin/reload` already works).
-  - The team board web page under `/board/` is not served. The team data routes
-    under `/v1/teams/` exist.
   - The checkout registry fallback needs a binary that is still inside its
     checkout. An installed binary needs the user registry or a named one.
   - Its default state directory is `~/.local/state/agent-relay-native`, so it
     does not see Python history unless it is pointed at the Python directory.
-  - `/healthz` has no `update` field.
+  - `/healthz` has no `update` field. Python's value is what `update.sh`
+    recorded in its checkout, and that script does not update the native binary.
   - `allowInsecureHttp: true` and unknown registry fields stop it at startup.
 - **Smoke command:** `HOME=$(mktemp -d) AGENT_RELAY_DIR=$HOME/missing bash scripts/install-service.sh --doctor`
   (read-only). The installer only warns on an unknown flag and continues
@@ -230,7 +229,7 @@ moves without this document changing with it.
 The list is in the order the work should be done.
 
 1. `agent-relay serve`: finish the read-only sandbox, the workflow step fields, the `/healthz` limits and `SIGHUP` reload (in progress on #698).
-2. `agent-relay serve`: decide how it serves the `/board/` page and picks up the Python state directory (#698).
+2. `agent-relay serve`: decide how it picks up the Python state directory (#698).
 3. `agent-relay mcp`: add relay autostart and the six artifact tools (#698).
 4. `agent-relay` command: install the binary as the wrapper (#698).
 5. `artifactd`: check the `Host` header before anything runs it by default (#776).

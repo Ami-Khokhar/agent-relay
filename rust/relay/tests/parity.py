@@ -11,6 +11,7 @@ from console import ConsoleTests
 from console_controls import ConsoleControls
 import json
 import hashlib
+import http.client
 import http.server
 import threading
 import os
@@ -339,6 +340,42 @@ class LocalhostParity(unittest.TestCase):
         relay = NativeRelay({'id': 'echo', 'command': 'x'}, env={'AGENT_RELAY_HOST': 'localhost'})
         self.addCleanup(relay.close)
         self.assertEqual(self.sessions([str(BINARY)], self.env(f'http://localhost:{relay.port}'))[0], 0)
+
+
+class BoardParity(unittest.TestCase):
+    """The team board page under /board/, which needs no credential of its own."""
+
+    def fetch(self, relay, method, path, headers):
+        connection = http.client.HTTPConnection('127.0.0.1', relay.port, timeout=10)
+        self.addCleanup(connection.close)
+        connection.request(method, path, headers=headers)
+        response = connection.getresponse()
+        kept = {name: response.getheader(name) for name in ('content-type', 'cache-control', 'location')}
+        return response.status, kept, response.read()
+
+    def test_the_board_is_served_like_python(self):
+        agent = {'id': 'echo', 'command': 'x'}
+        python, native = Relay(agent), NativeRelay(agent)
+        for relay in (python, native):
+            self.addCleanup(relay.close)
+        paths = ('/board', '/board/', '/board/index.html', '/board/board.css', '/board/board.js',
+                 '/board/?x=1&x=2', '/board/missing', '/board/../server.py', '/board/%2e%2e/server.py',
+                 '/board//etc/passwd')
+        credentials = [{}, {'Authorization': 'Bearer ' + TOKEN}, {'Authorization': 'Bearer unknown-worker-or-participant'}]
+        for headers in credentials:
+            for method in ('GET', 'POST', 'DELETE'):
+                for path in paths:
+                    with self.subTest(method=method, path=path, headers=headers):
+                        expected, actual = [self.fetch(r, method, path, headers) for r in (python, native)]
+                        self.assertEqual(actual[0], expected[0])
+                        if expected[0] in (200, 301):
+                            self.assertEqual(actual[1:], expected[1:])
+                        else:
+                            self.assertEqual(json.loads(actual[2]), json.loads(expected[2]))
+        self.assertEqual(self.fetch(native, 'GET', '/board/board.js', {})[2],
+                         (ROOT / 'src/team_board/board.js').read_bytes())
+        foreign = {'Origin': 'http://evil.example'}
+        self.assertEqual([self.fetch(r, 'GET', '/board/', foreign)[0] for r in (python, native)], [403, 403])
 
 
 class ReleaseDiscoveryParity(unittest.TestCase):
