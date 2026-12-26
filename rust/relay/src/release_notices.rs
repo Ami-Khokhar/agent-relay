@@ -707,6 +707,8 @@ fn select_candidates(
                     out.push(Candidate::from_verified(&verified)?);
                 }
             }
+            // Authentic and unexpired, so the feed is live and this install is up to date.
+            Err(e) if e == crate::release_verify::NOT_NEWER => current = true,
             Err(e) if crate::release_verify::no_longer_offered(&e) => {
                 skipped.push(json!({"tag": tag, "error": e}));
                 first_skip.get_or_insert(e);
@@ -1594,10 +1596,8 @@ mod tests {
         let installed = envelope("1.2.0", 10, "2026-12-31T00:00:00Z");
         let (found, skipped) = select(&[&expired, &good, &installed]).unwrap();
         assert_eq!(found.iter().map(|c| c.version.as_str()).collect::<Vec<_>>(), ["1.3.0"]);
-        assert_eq!(skipped, [
-            json!({"tag": "v1.2.5", "error": "release metadata has expired"}),
-            json!({"tag": "v1.2.0", "error": "release version is not newer than installed version"}),
-        ]);
+        assert_eq!(skipped, [json!({"tag": "v1.2.5", "error": "release metadata has expired"})]);
+        assert!(select(&[&installed]).unwrap().0.is_empty(), "an up-to-date install is not a failed check");
         assert_eq!(select(&[&expired]).unwrap_err(), "release metadata has expired");
         let mut forged = expired.clone();
         forged.1["payload"]["notes"] = json!("changed");
