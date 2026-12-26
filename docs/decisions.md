@@ -1,5 +1,9 @@
 # Decisions
 
+## Device trust uses owner-confirmed pairing and peer HMAC, not network location
+
+Two Relays that the owner controls need to recognize each other without treating reachability as identity. Each daemon keeps its existing stable `device-id`, offers a short-lived nonce, and stores a shared secret only after both owners confirm. Later peer calls authenticate with `Authorization: Peer device:hmac` over method, path and body. Permissions and project scopes are stored per peer, and revocation fails closed. Pairing accepts loopback and private addresses, including Tailscale CGNAT, and refuses public hosts. Consequence: a single machine still needs no setup, public Funnel stays out of this path, and a reachable stranger cannot speak as a paired device.
+
 ## Local event subscriptions reuse the journal and stay on one machine
 
 Delegators already receive durable task outcomes, but observers had no scoped way to watch a task, workflow, team or project without polling. Native Relay now records runtime `task.*` events from journal transitions, auto-subscribes the submitting conversation for the task lifetime through final delivery, and accepts explicit owner subscriptions with session leases or opt-in persistence. Callers may publish only bounded `custom.*` events; payloads are stored as data and never executed, and no model is called. Consequence: a single machine needs no extra setup, existing outcome reads stay unchanged, and federation can later forward these same authorized event records.

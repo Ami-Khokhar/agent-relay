@@ -913,6 +913,8 @@ fn route_api(
         || path.starts_with("/v1/subscriptions/")
     {
         crate::events::route(method, path, query, &body, auth, is_owner, engine)
+    } else if path == "/v1/peers" || path.starts_with("/v1/peers/") {
+        crate::peers::route_owner(method, path, &body, is_owner)
     } else if path == "/v1/teams" || path.starts_with("/v1/teams/") {
         route_teams(method, path, query, &body, auth, is_owner, context)
     } else if path == "/v1/sessions" || path.starts_with("/v1/sessions/") {
@@ -1313,6 +1315,8 @@ pub fn run() -> Result<(), String> {
     let team_auth = Arc::new(std::sync::Mutex::new(crate::team_auth::TeamAuth::default()));
     let journal = crate::journal::Journal::open(&state)?;
     drop(crate::events::store().map_err(|e| format!("event store: {e}"))?);
+    crate::peers::ensure_device(&state)?;
+    drop(crate::peers::store().map_err(|e| format!("peer store: {e}"))?);
     crate::session_resume::recover(&state).map_err(|e| format!("session resume ledger: {e}"))?;
     crate::team_recovery::recover(&state)?;
     let engine = crate::engine::Engine::new(agents, journal, &state)?;
@@ -1458,6 +1462,17 @@ pub fn run() -> Result<(), String> {
                         )
                     } else if !path.starts_with("/v1/") {
                         (404, json!({"error":"not_found"}))
+                    } else if path.starts_with("/v1/peer/") {
+                        let peer_auth = header("Authorization");
+                        let mut bytes = Vec::new();
+                        let read_ok = req.as_reader().take(max + 1).read_to_end(&mut bytes).is_ok();
+                        if !read_ok || bytes.len() as u64 > max {
+                            (413, json!({"error":"body_too_large"}))
+                        } else {
+                            let raw = String::from_utf8_lossy(&bytes);
+                            let body = if bytes.is_empty() { json!({}) } else { serde_json::from_slice(&bytes).unwrap_or(json!({})) };
+                            crate::peers::route_peer(&method, path, &body, peer_auth.as_deref(), &raw)
+                        }
                     } else if auth.is_none() {
                         (401, json!({"error":"unauthorized"}))
                     } else if req.body_length().map(|n| n as u64 > max).unwrap_or(false) {

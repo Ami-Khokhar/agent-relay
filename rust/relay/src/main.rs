@@ -18,6 +18,7 @@ mod doorway_tools;
 mod engine;
 mod events;
 mod history_git;
+mod peers;
 mod http_adapter;
 mod journal;
 mod ledger;
