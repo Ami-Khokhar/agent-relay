@@ -283,7 +283,9 @@ trust is empty. The first trusted build is installed by the owner through
 the existing manual native package install. That package is the first
 binary that may carry a provisioned public key. Production key
 provisioning and the first live publish remain a separate maintainer
-action.
+action. `rust/relay/tests/release_rehearsal.py` exercises publishing and
+discovery with isolated test keys and a controlled feed. It does not
+install those keys into `PRODUCTION_PUBLIC_KEYS`.
 
 ## Relation to the legacy updater and to automatic checks
 
