@@ -1,5 +1,8 @@
 use serde_json::{json, Value};
-use std::io::{self, BufRead, Write};
+use std::collections::HashMap;
+use std::io::{self, BufRead};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 const TASK: &[&str] = &[
     "taskId",
@@ -77,7 +80,7 @@ fn tool(name: &str) -> Value {
         props.insert(
             key.into(),
             match key {
-                "changes" => json!({"type":"object","minProperties":1,"additionalProperties":false,"properties":{"profile":{"enum":["conservative","medium","aggressive"]},"mode":{"enum":["explicit","balanced","proactive"]},"concurrency":{"type":"integer","minimum":1,"maximum":100},"maxTasks":{"type":"integer","minimum":1,"maximum":1000},"maxDepth":{"type":"integer","minimum":0,"maximum":20},"timeoutMs":{"type":"integer","minimum":1,"maximum":86400000},"retries":{"type":"integer","minimum":0,"maximum":100},"reviewers":{"type":"integer","minimum":0,"maximum":100},"routing":{"type":"object","additionalProperties":false,"properties":{"light":{"type":["string","null"],"minLength":1,"maxLength":256},"scoped":{"type":["string","null"],"minLength":1,"maxLength":256},"review":{"type":["string","null"],"minLength":1,"maxLength":256}}},"guidance":{"type":"string","maxLength":10000}}}),
+                "changes" => json!({"type":"object","minProperties":1,"additionalProperties":false,"properties":{"profile":{"enum":["conservative","medium","aggressive"]},"mode":{"enum":["explicit","balanced","proactive"]},"notificationMode":{"enum":["automatic","silent","completion","failure","attention","all"]},"concurrency":{"type":"integer","minimum":1,"maximum":100},"maxTasks":{"type":"integer","minimum":1,"maximum":1000},"maxDepth":{"type":"integer","minimum":0,"maximum":20},"timeoutMs":{"type":"integer","minimum":1,"maximum":86400000},"retries":{"type":"integer","minimum":0,"maximum":100},"reviewers":{"type":"integer","minimum":0,"maximum":100},"routing":{"type":"object","additionalProperties":false,"properties":{"light":{"type":["string","null"],"minLength":1,"maxLength":256},"scoped":{"type":["string","null"],"minLength":1,"maxLength":256},"review":{"type":["string","null"],"minLength":1,"maxLength":256}}},"guidance":{"type":"string","maxLength":10000}}}),
                 "spec" => json!({"type":"object","additionalProperties":false,"required":["steps"],"properties":{"name":{"type":"string","minLength":1,"maxLength":128},"sessionId":{"type":"string","minLength":1,"maxLength":128},"requestId":{"type":"string","minLength":1,"maxLength":128},"steps":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","additionalProperties":false,"required":["id","agentId","input"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9_.~-]+$"},"agentId":{"type":"string","minLength":1,"maxLength":128},"input":{"type":"string","minLength":1},"needs":{"type":"array","items":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9_.~-]+$"}},"needsPolicy":{"enum":["any","all"]},"foreach":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":1024}},"retries":{"type":"integer","minimum":0,"maximum":5},"failIfOutputMatches":{"type":"string","minLength":1},"repeat":{"type":"object","additionalProperties":false,"required":["max","untilOutputMatches"],"properties":{"max":{"type":"integer","minimum":1,"maximum":10},"untilOutputMatches":{"type":"string","minLength":1}}},"timeoutMs":{"type":"integer","minimum":1}}}}}}),
                 "waitMs" | "maxWaitMs" => json!({"type":"integer","minimum":1}),
                 "view" => json!({"type":"string","enum":["summary"]}),
@@ -121,7 +124,7 @@ fn handle_context(r: &Value, owner: bool, participant: bool) -> Result<Value, (i
     let invalid = |s: &str| (-32602, s.to_string());
     match r["method"].as_str().unwrap_or("") {
         "initialize" => Ok(
-            json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"agent-relay","version":env!("CARGO_PKG_VERSION")}}),
+            json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false},"resources":{"subscribe":true,"listChanged":false}},"serverInfo":crate::skills::server_info()}),
         ),
         "ping" => Ok(json!({})),
         "tools/list" => {
@@ -151,6 +154,8 @@ fn handle_context(r: &Value, owner: bool, participant: bool) -> Result<Value, (i
             };
             if owner {
                 tools.extend(crate::team_tools::tools());
+                tools.extend(crate::owner_tools::tools());
+                tools.extend(crate::artifact_tools::tools());
             }
             if participant {
                 tools.extend(
@@ -207,6 +212,29 @@ fn handle_context(r: &Value, owner: bool, participant: bool) -> Result<Value, (i
                     .as_object()
                     .ok_or_else(|| invalid("arguments must be an object"))?;
                 return crate::team_tools::call(name, args, schema, false);
+            }
+            if crate::owner_tools::tools().iter().any(|t| t["name"] == name) {
+                let empty = json!({});
+                let args = r["params"]
+                    .get("arguments")
+                    .filter(|args| !args.is_null())
+                    .unwrap_or(&empty)
+                    .as_object()
+                    .ok_or_else(|| invalid("arguments must be an object"))?;
+                return crate::owner_tools::call(name, args);
+            }
+            if crate::artifact_tools::tools()
+                .iter()
+                .any(|t| t["name"] == name)
+            {
+                let empty = json!({});
+                let args = r["params"]
+                    .get("arguments")
+                    .filter(|args| !args.is_null())
+                    .unwrap_or(&empty)
+                    .as_object()
+                    .ok_or_else(|| invalid("arguments must be an object"))?;
+                return crate::artifact_tools::call(name, args);
             }
             let (endpoint, keys, required) = spec(name).ok_or_else(|| invalid("Unknown tool"))?;
             let empty = json!({});
@@ -295,6 +323,14 @@ fn handle_context(r: &Value, owner: bool, participant: bool) -> Result<Value, (i
                 json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value}),
             )
         }
+        "resources/list" => {
+            if r["params"].get("cursor").is_some() {
+                return Err(invalid("No further page"));
+            }
+            Ok(json!({"resources":[]}))
+        }
+        "resources/templates/list" => crate::task_resources::templates(r),
+        "resources/read" => crate::task_resources::read(r),
         _ => Err((-32601, "Method not found".into())),
     }
 }
@@ -373,14 +409,19 @@ fn workflow_call(
             args["workflowId"].as_str().unwrap().to_owned()
         };
         let start = std::time::Instant::now();
-        let limit = ms.min(600_000);
+        // The relay's limit, not this process's: a wait above it is clamped, never raised.
+        let max_wait = crate::client::request("GET", "/healthz", None)
+            .ok()
+            .and_then(|health| health["limits"]["maxWaitMs"].as_u64())
+            .unwrap_or(600_000);
+        let limit = ms.min(max_wait);
         while !id.is_empty()
             && matches!(value["status"].as_str(), Some("queued" | "running"))
             && start.elapsed().as_millis() < limit as u128
         {
             let remaining = limit
                 .saturating_sub(start.elapsed().as_millis() as u64)
-                .clamp(1, 5000);
+                .clamp(1, max_wait.clamp(1, 5000));
             let mut p = format!("/v1/workflows/{}?waitMs={remaining}", encode(&id));
             if !query.is_empty() {
                 p.push('&');
@@ -424,80 +465,208 @@ fn valid_id(id: &Value) -> bool {
 fn participant_tool(name: &str) -> bool {
     matches!(
         name,
-        "get_team" | "get_team_inbox" | "post_team_message" | "ack_team_delivery"
+        "get_team"
+            | "get_team_inbox"
+            | "get_team_requests"
+            | "post_team_message"
+            | "ack_team_delivery"
     )
 }
+/// The reply to one request, and what has to follow it on stdout.
+fn respond(
+    conn: &Arc<crate::task_resources::Connection>,
+    r: &Value,
+    owner: bool,
+    participant: bool,
+) -> (Value, crate::task_resources::Action) {
+    let mut action = crate::task_resources::Action::None;
+    let id = &r["id"];
+    let method = r["method"].as_str().unwrap_or("");
+    let modern_enabled = modern_enabled();
+    let result = if method == "resources/subscribe" {
+        match crate::task_resources::subscribe(conn, r) {
+            Ok((value, next)) => {
+                action = next;
+                Ok(value)
+            }
+            Err(e) => Err(e),
+        }
+    } else if method == "resources/unsubscribe" {
+        crate::task_resources::unsubscribe(conn, r)
+    } else if method == "resources/templates/list" {
+        crate::task_resources::templates(r)
+    } else if method == "resources/read"
+        && r["params"]["uri"]
+            .as_str()
+            .is_none_or(|uri| uri.starts_with("relay://tasks"))
+    {
+        crate::task_resources::read(r)
+    } else {
+        let listed = handle_context(&json!({"method":"tools/list"}), owner, participant).unwrap();
+        let tools = listed["tools"].as_array().unwrap();
+        match crate::skills::handle(r, tools) {
+            Some(result) => result,
+            None => handle_context(r, owner, participant).map(|mut value| {
+                if modern_enabled && crate::skills::modern(r) {
+                    value["resultType"] = json!("complete");
+                    value["_meta"] =
+                        json!({"io.modelcontextprotocol/serverInfo":crate::skills::server_info()});
+                }
+                value
+            }),
+        }
+    };
+    let result = result.map(|mut value| {
+        if modern_enabled
+            && crate::skills::modern(r)
+            && matches!(method, "resources/templates/list" | "resources/read")
+        {
+            value["ttlMs"] = json!(0);
+            value["cacheScope"] = json!("private");
+            value["resultType"] = json!("complete");
+            value["_meta"] =
+                json!({"io.modelcontextprotocol/serverInfo":crate::skills::server_info()});
+        }
+        value
+    });
+    let response = match result {
+        Ok(v) => json!({"jsonrpc":"2.0","id":id,"result":v}),
+        Err((code, message)) => {
+            let mut error = json!({"code":code,"message":message});
+            if code == -32022 {
+                error["data"] = json!({"requested":r["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],"supported":["2026-07-28"]});
+            }
+            json!({"jsonrpc":"2.0","id":id,"error":error})
+        }
+    };
+    (response, action)
+}
+fn modern_enabled() -> bool {
+    std::env::var("AGENT_RELAY_MCP_SKILLS").unwrap_or_else(|_| "1".into()) == "1"
+}
+/// Python starts a thread for every request, without a limit; further calls here wait their turn.
+const WORKERS: usize = 32;
+/// How long calls may still take to answer once stdin has ended. Python waits for all of them,
+/// however long their waits are.
+const EOF_GRACE: Duration = Duration::from_secs(10);
+/// Python reads a line of any length.
+const MAX_LINE: usize = 1024 * 1024;
+/// The calls a client may still cancel, by request id, and whether it has. As in Python only
+/// modern requests are listed: a cancelled legacy call is still answered.
+type Cancellable = Arc<Mutex<HashMap<String, bool>>>;
+
 pub fn run(owner: bool, participant: bool) -> Result<(), String> {
+    let conn = Arc::new(crate::task_resources::Connection::new());
+    let cancellable = Cancellable::default();
+    let (calls, queue) = mpsc::channel::<(Value, Option<String>)>();
+    let queue = Arc::new(Mutex::new(queue));
+    // Nothing is sent on this channel: it closes when the last worker is gone.
+    let (working, finished) = mpsc::channel::<()>();
+    for _ in 0..WORKERS {
+        let (conn, cancellable) = (conn.clone(), cancellable.clone());
+        let (queue, working) = (queue.clone(), working.clone());
+        std::thread::spawn(move || {
+            let _working = working;
+            loop {
+                let next = queue.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                let Ok((r, key)) = next else { break };
+                let listed = || cancellable.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(key) = &key {
+                    let mut listed = listed();
+                    if listed.get(key) == Some(&true) {
+                        listed.remove(key);
+                        continue;
+                    }
+                }
+                let (reply, _) = respond(&conn, &r, owner, participant);
+                // Held over the write, so a cancellation is either seen here or came too late.
+                let mut listed = key.as_ref().map(|_| listed());
+                let cancelled = match (&mut listed, &key) {
+                    (Some(listed), Some(key)) => listed.remove(key) == Some(true),
+                    _ => false,
+                };
+                if !cancelled {
+                    // A client that stopped reading gets no reply; end of stdin ends the session.
+                    let _ = conn.write(&reply);
+                }
+            }
+        });
+    }
+    drop(working);
     let stdin = io::stdin();
     let mut input = stdin.lock();
-    let mut out = io::stdout().lock();
     loop {
         let mut buf = Vec::new();
         let n = (&mut input)
-            .take(1024 * 1024 + 1)
+            .take(MAX_LINE as u64 + 1)
             .read_until(b'\n', &mut buf)
             .map_err(|e| e.to_string())?;
         if n == 0 {
             break;
         }
-        if n > 1024 * 1024 {
-            return Err("MCP input line too large".into());
+        if n > MAX_LINE {
+            if !buf.ends_with(b"\n") {
+                input.skip_until(b'\n').map_err(|e| e.to_string())?;
+            }
+            conn.write(&json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"MCP input line too large"}}))?;
+            continue;
         }
         if buf.iter().all(|b| b.is_ascii_whitespace()) {
             continue;
         }
-        let response = match serde_json::from_slice::<Value>(&buf) {
-            Err(_) => Some(
-                json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}),
-            ),
-            Ok(r) => {
-                if !r.is_object()
-                    || r["jsonrpc"] != "2.0"
-                    || !r["method"].is_string()
-                    || r.get("id").is_some_and(|id| !valid_id(id))
-                {
-                    Some(
-                        json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}),
-                    )
-                } else if r.get("id").is_none() {
-                    None
-                } else {
-                    let id = &r["id"];
-                    let modern_enabled = std::env::var("AGENT_RELAY_MCP_SKILLS")
-                        .unwrap_or_else(|_| "1".into())
-                        == "1";
-                    let listed =
-                        handle_context(&json!({"method":"tools/list"}), owner, participant)
-                            .unwrap();
-                    let tools = listed["tools"].as_array().unwrap();
-                    let result = match crate::skills::handle(&r, tools) {
-                        Some(result) => result,
-                        None => handle_context(&r, owner, participant).map(|mut value| {
-                            if modern_enabled && crate::skills::modern(&r) {
-                                value["resultType"] = json!("complete");
-                                value["_meta"] = json!({"io.modelcontextprotocol/serverInfo":{"name":"agent-relay","version":env!("CARGO_PKG_VERSION")}});
-                            }
-                            value
-                        }),
-                    };
-                    Some(match result {
-                        Ok(v) => json!({"jsonrpc":"2.0","id":id,"result":v}),
-                        Err((code, message)) => {
-                            let mut error = json!({"code":code,"message":message});
-                            if code == -32022 {
-                                error["data"] = json!({"requested":r["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],"supported":["2026-07-28"]});
-                            }
-                            json!({"jsonrpc":"2.0","id":id,"error":error})
-                        }
-                    })
-                }
+        let r = match serde_json::from_slice::<Value>(&buf) {
+            Ok(r) => r,
+            Err(_) => {
+                conn.write(&json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}))?;
+                continue;
             }
         };
-        if let Some(v) = response {
-            writeln!(out, "{v}").map_err(|e| e.to_string())?;
-            out.flush().map_err(|e| e.to_string())?;
+        if !r.is_object()
+            || r["jsonrpc"] != "2.0"
+            || !r["method"].is_string()
+            || r.get("id").is_some_and(|id| !valid_id(id))
+        {
+            conn.write(&json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}))?;
+            continue;
+        }
+        let Some(id) = r.get("id") else {
+            if r["method"] == "notifications/cancelled" {
+                let mut listed = cancellable.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(cancelled) = listed.get_mut(&r["params"]["requestId"].to_string()) {
+                    *cancelled = true;
+                }
+            }
+            continue;
+        };
+        let key = (modern_enabled()
+            && crate::skills::modern(&r)
+            && (id.is_string() || id.is_i64() || id.is_u64()))
+        .then(|| id.to_string());
+        if let Some(key) = &key {
+            let mut listed = cancellable.lock().unwrap_or_else(|e| e.into_inner());
+            if listed.contains_key(key) {
+                drop(listed);
+                conn.write(&json!({"jsonrpc":"2.0","id":id,"error":{"code":-32600,"message":"Duplicate in-flight request ID"}}))?;
+                continue;
+            }
+            if r["method"] == "tools/call" {
+                listed.insert(key.clone(), false);
+            }
+        }
+        // Only tool calls can wait for long. Everything else is answered before the next line is
+        // read, so `initialize` is done before anything that follows it.
+        if r["method"] == "tools/call" {
+            calls.send((r, key)).map_err(|e| e.to_string())?;
+        } else {
+            let (reply, action) = respond(&conn, &r, owner, participant);
+            conn.write(&reply)?;
+            crate::task_resources::emit(&conn, action);
         }
     }
+    drop(calls);
+    // Calls still running after this are cut off when the process exits.
+    let _ = finished.recv_timeout(EOF_GRACE);
+    conn.close();
     Ok(())
 }
 use std::io::Read;
@@ -574,7 +743,7 @@ mod tests {
         assert_eq!(handle(&json!({"method":"tools/call","params":{"name":"get_inbox","arguments":{"recipient":"x","bad":1}}}), true).unwrap_err().0,-32602)
     }
     #[test]
-    fn participants_only_see_and_call_four_team_tools() {
+    fn participants_only_see_and_call_five_team_tools() {
         let listed = handle_context(&json!({"method":"tools/list"}), false, true).unwrap();
         let names: Vec<_> = listed["tools"]
             .as_array()
@@ -582,10 +751,11 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names.len(), 4);
+        assert_eq!(names.len(), 5);
         for name in [
             "get_team",
             "get_team_inbox",
+            "get_team_requests",
             "post_team_message",
             "ack_team_delivery",
         ] {

@@ -9,6 +9,22 @@ ACTIONS = ("approve", "lost_reply", "deny", "revoke", "wrong_digest", "expire")
 NOW = 120
 
 
+def expected_refusal(action, pending, live):
+    """The refusal each action must give, from the job's and the key's state."""
+    if action == "expire":
+        return None
+    if action == "revoke":
+        return None if live else "unknown connector"
+    if not pending:
+        return "job_not_pending"
+    if action == "deny":
+        return None
+    if not live:
+        return "unauthorized"
+    return {"wrong_digest": "approval_code_mismatch",
+            "lost_reply": "unknown_dispatch_result; claim retained"}.get(action)
+
+
 class DoorwayClaims(unittest.TestCase):
     def test_all_short_histories(self):
         # Shortest first so unittest -f reports a minimal counterexample.
@@ -45,10 +61,11 @@ class DoorwayClaims(unittest.TestCase):
                 return {}
             return {"id": "toy-task", "status": "queued"}
 
-        eligible = True
+        pending = live = True
         for action in history:
-            expected = eligible and action in ("approve", "lost_reply")
+            dispatches = pending and live and action in ("approve", "lost_reply")
             before = len(calls)
+            refusal = None
             try:
                 if action == "expire":
                     now = row["expires"]
@@ -59,9 +76,12 @@ class DoorwayClaims(unittest.TestCase):
                 else:
                     code = wrong if action == "wrong_digest" else digest
                     door.approve(db, profiles, job, code, relay, now)
-            except door.Refusal:
-                if expected and action == "approve":
-                    raise
-            self.assertEqual(len(calls) - before, int(expected), f"dispatch mismatch at {action}")
-            if action != "wrong_digest":
-                eligible = False
+            except door.Refusal as exc:
+                refusal = str(exc)
+            self.assertEqual(refusal, expected_refusal(action, pending, live),
+                             f"wrong refusal at {action}")
+            self.assertEqual(len(calls) - before, int(dispatches), f"dispatch mismatch at {action}")
+            if action == "revoke":
+                live = False
+            elif action in ("deny", "expire") or dispatches:
+                pending = False

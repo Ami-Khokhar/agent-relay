@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const LIMIT: usize = 1024 * 1024;
+pub(crate) const LIMIT: usize = 1024 * 1024;
 fn failed(s: &str) -> Value {
     json!({"status":"failed","output":"","error":s})
 }
@@ -41,21 +41,161 @@ fn response(v: Value) -> Value {
     }
     result
 }
+fn stdio_call(agent: &Value, sid: &str, req: &Value) -> Option<Vec<u8>> {
+    if agent["type"] != "stdio" || agent.get("args").is_some_and(|a| !a.is_array()) {
+        return None;
+    }
+    let mut cmd = Command::new(agent["command"].as_str()?);
+    for x in agent["args"].as_array().into_iter().flatten() {
+        cmd.arg(x.as_str()?);
+    }
+    cmd.env_clear();
+    for name in ["PATH", "HOME", "TMPDIR"] {
+        if let Some(v) = std::env::var_os(name) {
+            cmd.env(name, v);
+        }
+    }
+    for (k, v) in agent["env"].as_object().into_iter().flatten() {
+        if let Some(s) = v.as_str() {
+            cmd.env(k, s);
+        }
+    }
+    cmd.env("A2A_ADAPTER_PROTOCOL", "relay.adapter/v1")
+        .env("A2A_SESSION_ID", sid);
+    if let Some(cwd) = agent["cwd"].as_str() {
+        cmd.current_dir(cwd);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let mut child = cmd.spawn().ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let req = req.to_string();
+        thread::spawn(move || {
+            let _ = writeln!(stdin, "{req}");
+        });
+    }
+    let stdout = child.stdout.take()?;
+    let out = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.take((LIMIT + 1) as u64).read_to_end(&mut bytes);
+        bytes
+    });
+    let kill_group = |id: u32| unsafe { libc::kill(-(id as i32), libc::SIGKILL) };
+    let deadline = Instant::now() + Duration::from_millis(crate::session_capability::TIMEOUT_MS);
+    let status = loop {
+        if let Ok(Some(s)) = child.try_wait() {
+            break Some(s);
+        }
+        if Instant::now() >= deadline {
+            kill_group(child.id());
+            let _ = child.wait();
+            break None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    kill_group(child.id());
+    let until = Instant::now() + Duration::from_millis(250);
+    while !out.is_finished() && Instant::now() < until {
+        thread::sleep(Duration::from_millis(5));
+    }
+    if !status?.success() || !out.is_finished() {
+        return None;
+    }
+    let bytes = out.join().ok()?;
+    (bytes.len() <= LIMIT).then_some(bytes)
+}
+pub fn probe_session(agent: &Value, sid: &str, href: &str, ws: &str) -> Option<Value> {
+    let req = json!({"protocolVersion":"relay.adapter/v1","operation":"probeSession","sessionId":sid,"harnessRef":href,"workspace":ws,"timeoutMs":crate::session_capability::TIMEOUT_MS});
+    crate::session_capability::valid_probe(
+        &serde_json::from_slice::<Value>(&stdio_call(agent, sid, &req)?).ok()?,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+pub fn resume_session(
+    agent: &Value,
+    sid: &str,
+    aid: &str,
+    href: &str,
+    ws: &str,
+    trigger: &str,
+    task_id: &str,
+    message: &str,
+) -> Option<Value> {
+    if agent["type"] != "stdio" {
+        return None;
+    }
+    let req = json!({"protocolVersion":"relay.adapter/v1","operation":"resumeSession","sessionId":sid,"agentId":aid,"harnessRef":href,"workspace":ws,"triggerId":trigger,"taskId":task_id,"message":message,"timeoutMs":crate::session_capability::TIMEOUT_MS});
+    let v: Value = serde_json::from_slice(&stdio_call(agent, sid, &req)?).ok()?;
+    let ok = v["protocolVersion"] == "relay.adapter/v1"
+        && v["operation"] == "resumeSession"
+        && v["status"] == "accepted"
+        && v["harnessRef"].as_str() == Some(href)
+        && v["workspace"].as_str() == Some(ws);
+    ok.then_some(v)
+}
+#[allow(clippy::too_many_arguments)]
+pub fn steer_session(
+    agent: &Value,
+    sid: &str,
+    aid: &str,
+    href: &str,
+    ws: &str,
+    event_id: &str,
+    message: &str,
+    urgency: &str,
+) -> Option<Value> {
+    if agent["type"] != "stdio" {
+        return None;
+    }
+    let req = json!({"protocolVersion":"relay.adapter/v1","operation":"steerSession","sessionId":sid,"agentId":aid,"harnessRef":href,"workspace":ws,"eventId":event_id,"message":message,"urgency":urgency,"timeoutMs":crate::session_capability::TIMEOUT_MS});
+    let v: Value = serde_json::from_slice(&stdio_call(agent, sid, &req)?).ok()?;
+    let ok = v["protocolVersion"] == "relay.adapter/v1"
+        && v["operation"] == "steerSession"
+        && matches!(v["status"].as_str(), Some("accepted" | "refused"))
+        && v["harnessRef"].as_str() == Some(href)
+        && v["workspace"].as_str() == Some(ws)
+        && v["eventId"].as_str() == Some(event_id);
+    ok.then_some(v)
+}
+/// The task text as a worker receives it: a prepending role's instructions, then the input.
+pub(crate) fn composed_input(role: Option<&Value>, input: &str) -> String {
+    let Some(r) = role.filter(|r| r["delivery"] == "prepend") else {
+        return input.to_owned();
+    };
+    let header = r["inputHeader"]
+        .as_str()
+        .map(|s| format!("{s}\n\n"))
+        .unwrap_or_default();
+    format!(
+        "{}\n\n{header}{input}",
+        r["instructions"].as_str().unwrap_or("")
+    )
+}
 pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool) -> Value {
     let kind = agent["type"].as_str().unwrap_or("command");
+    let role = task.get("_team_role").or_else(|| agent.get("_role"));
+    let precomposed = task["_team_role_precomposed"].as_bool().unwrap_or(false);
+    let input = composed_input(
+        role.filter(|_| !precomposed),
+        task["input"].as_str().unwrap_or(""),
+    );
     if kind == "http" {
-        return crate::http_adapter::run(agent, task, cancel);
+        let mut task = task.clone();
+        task["input"] = json!(input);
+        task["role"] = role.cloned().unwrap_or(Value::Null);
+        return crate::http_adapter::run(agent, &task, cancel);
     }
     if kind != "command" && kind != "stdio" {
         return failed("Unsupported adapter");
     }
-    if task["_sandbox"].as_bool().unwrap_or(false)
-        || (task["readOnly"].as_bool().unwrap_or(false)
-            && (agent["readOnly"]["sandbox"].as_bool().unwrap_or(false)
-                || !agent["readOnly"]["args"]
-                    .as_array()
-                    .is_some_and(|a| !a.is_empty())))
-    {
+    let read_only = task["readOnly"].as_bool().unwrap_or(false);
+    let sandboxed = read_only && agent["readOnly"]["sandbox"] == true;
+    let has_args = agent["readOnly"]["args"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty());
+    if read_only && !sandboxed && !has_args {
         return failed("Read-only execution is unsupported");
     }
     if cancel.load(Ordering::SeqCst) {
@@ -75,23 +215,7 @@ pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool)
             }
         }
     }
-    let mut input = task["input"].as_str().unwrap_or("").to_owned();
-    let role = task.get("_team_role").or_else(|| agent.get("_role"));
-    if let Some(r) = role {
-        if r["delivery"] == "prepend" && !task["_team_role_precomposed"].as_bool().unwrap_or(false)
-        {
-            input = format!(
-                "{}\n\n{}{}",
-                r["instructions"].as_str().unwrap_or(""),
-                r["inputHeader"]
-                    .as_str()
-                    .map(|s| format!("{s}\n\n"))
-                    .unwrap_or_default(),
-                input
-            );
-        }
-    }
-    if task["readOnly"].as_bool().unwrap_or(false) {
+    if read_only {
         let profile = &agent["readOnly"];
         if let Some(args) = profile["args"].as_array() {
             for arg in args {
@@ -104,12 +228,12 @@ pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool)
         if kind == "command" {
             if let Some(separator) = profile["inputSeparator"].as_str().filter(|s| !s.is_empty()) {
                 cmd.arg(separator);
-            } else if input.starts_with('-') {
+            } else if has_args && input.starts_with('-') {
                 return failed("Read-only command input starts with an option");
             }
         }
     }
-    if kind == "command" && !task["readOnly"].as_bool().unwrap_or(false) {
+    if kind == "command" && !read_only {
         if let Some(separator) = agent["inputSeparator"].as_str().filter(|s| !s.is_empty()) {
             cmd.arg(separator);
         } else if input.starts_with('-') {
@@ -118,6 +242,24 @@ pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool)
     }
     if kind == "command" {
         cmd.arg(&input);
+    }
+    let timeout_ms = task["timeoutMs"].as_u64().unwrap_or(900000);
+    let deadline = Instant::now()
+        .checked_add(Duration::from_millis(timeout_ms))
+        .unwrap_or_else(Instant::now);
+    if sandboxed {
+        let wrapped = crate::sandbox::wrap(&cmd, agent, task, worker_token, deadline);
+        // Finding the git metadata may have used the task's time up, or outlived a cancel.
+        if cancel.load(Ordering::SeqCst) {
+            return json!({"status":"cancelled","output":""});
+        }
+        if Instant::now() >= deadline {
+            return json!({"status":"timed_out","output":"","error":format!("Agent exceeded {timeout_ms} ms")});
+        }
+        cmd = match wrapped {
+            Ok(wrapped) => wrapped,
+            Err(error) => return failed(&error),
+        };
     }
     cmd.env_clear();
     for name in [
@@ -160,24 +302,12 @@ pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool)
         cmd.env_remove(name);
     }
     cmd.env("A2A_ADAPTER_PROTOCOL", "relay.adapter/v1");
+    // Marks a worker even without a capability, so the relay's tools never treat it as the owner.
+    if task["teamId"].is_null() {
+        cmd.env("AGENT_RELAY_PARENT_TASK_ID", task["id"].as_str().unwrap_or(""));
+    }
     if !worker_token.is_empty() {
-        let host = std::env::var("AGENT_RELAY_HOST")
-            .or_else(|_| std::env::var("A2A_RELAY_HOST"))
-            .unwrap_or_else(|_| "127.0.0.1".into());
-        let host = if host == "0.0.0.0" {
-            "127.0.0.1"
-        } else if host == "::" {
-            "[::1]"
-        } else {
-            host.as_str()
-        };
-        let port = std::env::var("AGENT_RELAY_PORT")
-            .or_else(|_| std::env::var("A2A_RELAY_PORT"))
-            .ok()
-            .and_then(|s| s.parse::<u16>().ok())
-            .filter(|p| *p > 0)
-            .unwrap_or(43124);
-        cmd.env("AGENT_RELAY_URL", format!("http://{host}:{port}"));
+        cmd.env("AGENT_RELAY_URL", crate::client::local_address());
         if let Some(team_id) = task["teamId"].as_str() {
             cmd.env("AGENT_RELAY_TEAM_TOKEN", worker_token)
                 .env("AGENT_RELAY_TEAM_ID", team_id)
@@ -186,10 +316,7 @@ pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool)
                     task["participantId"].as_str().unwrap_or(""),
                 );
         } else {
-            cmd.env("AGENT_RELAY_WORKER_TOKEN", worker_token).env(
-                "AGENT_RELAY_PARENT_TASK_ID",
-                task["id"].as_str().unwrap_or(""),
-            );
+            cmd.env("AGENT_RELAY_WORKER_TOKEN", worker_token);
         }
     }
     cmd.env("A2A_TASK_ID", task["id"].as_str().unwrap_or(""))
@@ -233,9 +360,12 @@ pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool)
         });
     }
     let budget = Arc::new(Mutex::new((0usize, false)));
+    // Readers append to a shared buffer: a descendant outside the group can hold a
+    // pipe open past the grace below, and what was already read must still be returned.
     let pump = |mut pipe: Box<dyn Read + Send>, budget: Arc<Mutex<(usize, bool)>>| {
-        thread::spawn(move || {
-            let mut out = Vec::new();
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let sink = out.clone();
+        let reader = thread::spawn(move || {
             let mut buf = [0u8; 8192];
             while let Ok(n) = pipe.read(&mut buf) {
                 if n == 0 {
@@ -243,20 +373,15 @@ pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool)
                 }
                 let mut used = budget.lock().unwrap();
                 let take = n.min(LIMIT.saturating_sub(used.0));
-                out.extend_from_slice(&buf[..take]);
+                sink.lock().unwrap().extend_from_slice(&buf[..take]);
                 used.0 += take;
                 used.1 |= take < n;
             }
-            out
-        })
+        });
+        (reader, out)
     };
-    let out = pump(Box::new(child.stdout.take().unwrap()), budget.clone());
-    let err = pump(Box::new(child.stderr.take().unwrap()), budget.clone());
-    let deadline = Instant::now()
-        .checked_add(Duration::from_millis(
-            task["timeoutMs"].as_u64().unwrap_or(900000),
-        ))
-        .unwrap_or_else(Instant::now);
+    let (out_reader, out) = pump(Box::new(child.stdout.take().unwrap()), budget.clone());
+    let (err_reader, err) = pump(Box::new(child.stderr.take().unwrap()), budget.clone());
     let status = loop {
         if let Ok(Some(s)) = child.try_wait() {
             break Some(s);
@@ -274,23 +399,15 @@ pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool)
         libc::kill(-(child.id() as i32), libc::SIGKILL);
     }
     let wait_until = Instant::now() + Duration::from_millis(250);
-    while (!out.is_finished() || !err.is_finished()) && Instant::now() < wait_until {
+    while (!out_reader.is_finished() || !err_reader.is_finished()) && Instant::now() < wait_until {
         thread::sleep(Duration::from_millis(5));
     }
-    let stdout = String::from_utf8_lossy(&if out.is_finished() {
-        out.join().unwrap_or_default()
-    } else {
-        Vec::new()
-    })
-    .trim()
-    .to_string();
-    let stderr = String::from_utf8_lossy(&if err.is_finished() {
-        err.join().unwrap_or_default()
-    } else {
-        Vec::new()
-    })
-    .trim()
-    .to_string();
+    let stdout = String::from_utf8_lossy(&out.lock().unwrap())
+        .trim()
+        .to_string();
+    let stderr = String::from_utf8_lossy(&err.lock().unwrap())
+        .trim()
+        .to_string();
     let truncated = budget.lock().unwrap().1;
     let Some(status) = status else {
         return json!({"status":if cancel.load(Ordering::SeqCst) {"cancelled"} else {"timed_out"},"output":stdout,"error":"Adapter stopped"});
@@ -335,6 +452,28 @@ mod tests {
             &AtomicBool::new(false),
         );
         assert_eq!(result["status"], "timed_out");
+    }
+    #[test]
+    fn output_survives_a_descendant_that_keeps_the_pipes_open() {
+        // setsid takes the child out of the group the adapter kills; the pipe read
+        // makes the parent exit only after that has happened.
+        let script = r#"use POSIX; pipe(R, W);
+if (fork) { close W; <R>; print "answer"; print STDERR "why"; exit $ARGV[0] }
+POSIX::setsid(); close W; sleep 2"#;
+        for (code, status, error) in [
+            ("0", "completed", Value::Null),
+            ("1", "failed", json!("why")),
+        ] {
+            let result = run(
+                &json!({"type":"command","command":"/usr/bin/perl","args":["-e",script]}),
+                &json!({"input":code, "timeoutMs":10000}),
+                "",
+                &AtomicBool::new(false),
+            );
+            assert_eq!(result["status"], status);
+            assert_eq!(result["output"], "answer");
+            assert_eq!(result["error"], error);
+        }
     }
     #[test]
     fn read_only_fails_closed() {

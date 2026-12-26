@@ -9,9 +9,9 @@ jobs, scheduled wake-ups, or macOS worker isolation.
 
 ## Run locally
 
-Use a new random URL-safe value (at least 24 characters); do not reuse a Relay
-key. Enter it at a hidden terminal prompt. The probe accepts only a Bearer
-credential and does not log requests. On macOS (zsh):
+Use a new random URL-safe value of 24–128 characters (letters, digits, `-`,
+`_`); do not reuse a Relay key. Enter it at a hidden terminal prompt. The probe
+accepts only a Bearer credential and does not log requests. On macOS (zsh):
 
 ```sh
 read -rs 'RELAY_PROBE_KEY?Temporary probe key: '
@@ -19,9 +19,11 @@ RELAY_PROBE_KEY="$RELAY_PROBE_KEY" python3 scripts/funnel_mcp_probe.py
 unset RELAY_PROBE_KEY
 ```
 
-It listens only on `127.0.0.1:8765`. The checked-in HTTP tests exercise the
-initialize, tools/list and tools/call requests through that same CLI. The probe
-uses stateless Streamable HTTP and does not offer an SSE stream.
+It listens only on `127.0.0.1:8765` and answers MCP 2025-06-18, the revision
+Relay uses, so a pass measures the production handshake. The checked-in HTTP
+tests exercise the initialize, tools/list and tools/call requests through that
+same CLI. The probe uses stateless Streamable HTTP and does not offer an SSE
+stream.
 
 ## Temporary Funnel test (manual)
 

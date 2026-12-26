@@ -1,9 +1,10 @@
+use sha2::{Digest, Sha256};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, RwLock,
     },
     time::{Duration, Instant},
 };
@@ -16,6 +17,7 @@ pub struct TeamContext<'a> {
     pub attempt: &'a str,
     pub cwd: Option<&'a std::path::Path>,
     pub source_repo: Option<&'a std::path::Path>,
+    pub role: Option<&'a Value>,
 }
 
 #[derive(Clone, Copy)]
@@ -25,13 +27,23 @@ enum RouteContext<'a> {
     Team(TeamContext<'a>),
 }
 
+/// What a team attempt was admitted with. Its prompt says so already, so a reload cannot change it.
+struct TeamAdmission {
+    role: Value,
+    channel: bool,
+}
+
 struct Task {
     data: Value,
     request: Value,
+    team: Option<TeamAdmission>,
     cancel: Arc<AtomicBool>,
     token: Option<String>,
     active: bool,
+    /// Launched over HTTP. A reload can change the registry entry while the task runs.
+    http: bool,
     team_revoked: bool,
+    delegator: String,
     policy: Option<Value>,
     workspace: Option<String>,
     session_scope: Option<String>,
@@ -40,14 +52,34 @@ struct State {
     tasks: HashMap<String, Task>,
     queue: VecDeque<String>,
     active: usize,
+    reserved: HashSet<String>,
 }
 pub struct Engine {
-    agents: Vec<Value>,
+    pub(crate) update_gate: crate::update_gate::Gate,
+    /// Swapped whole by a reload; a caller keeps the snapshot it took.
+    agents: RwLock<Arc<Vec<Value>>>,
     journal: crate::journal::Journal,
     state: Mutex<State>,
     changed: Condvar,
     max_active: usize,
     team_writer: std::sync::mpsc::Sender<TeamWrite>,
+    state_dir: std::path::PathBuf,
+    intake: crate::intake_queue::IntakeQueue,
+    intake_drain_lock: Mutex<()>,
+}
+/// Keeps a session idle while a resume is dispatched into it. Its tasks are admitted
+/// but stay queued, so no lock is held across the adapter call and other sessions run.
+pub(crate) struct SessionReservation {
+    engine: Arc<Engine>,
+    session: String,
+}
+impl Drop for SessionReservation {
+    fn drop(&mut self) {
+        let mut s = self.engine.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.reserved.remove(&self.session);
+        self.engine.drain(&mut s);
+        self.engine.changed.notify_all();
+    }
 }
 enum TeamWrite {
     Transition(Value),
@@ -151,6 +183,33 @@ fn limit(name: &str, legacy: &str, default: u64) -> u64 {
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
 }
+/// `AGENT_RELAY_MAX_WAIT_MS`, refused as `_positive_int` in src/server.py refuses it.
+pub(crate) fn max_wait_setting() -> Result<u64, String> {
+    let names = ["AGENT_RELAY_MAX_WAIT_MS", "A2A_RELAY_MAX_WAIT_MS"];
+    let Some(raw) = crate::client::env_first(&names) else {
+        return Ok(600_000);
+    };
+    let wait = raw.trim().parse().ok().filter(|n| *n > 0);
+    wait.ok_or_else(|| format!("{} must be a positive integer", names[0]))
+}
+/// The longest wait one request may ask for. The daemon checks the setting before it serves.
+pub(crate) fn max_wait_ms() -> u64 {
+    max_wait_setting().unwrap_or(600_000)
+}
+fn max_command_input() -> u64 {
+    limit(
+        "AGENT_RELAY_MAX_COMMAND_INPUT_BYTES",
+        "A2A_RELAY_MAX_COMMAND_INPUT_BYTES",
+        65536,
+    )
+    .max(1)
+}
+fn max_timeout() -> u64 {
+    limit("AGENT_RELAY_MAX_TIMEOUT_MS", "A2A_RELAY_MAX_TIMEOUT_MS", 0)
+}
+fn max_stored_tasks() -> u64 {
+    limit("AGENT_RELAY_MAX_TASKS", "A2A_RELAY_MAX_TASKS", 1000).max(1)
+}
 fn max_depth() -> u64 {
     limit(
         "AGENT_RELAY_MAX_DELEGATION_DEPTH",
@@ -225,11 +284,300 @@ fn make_room(s: &mut State, capacity: usize) -> bool {
     }
     true
 }
+pub(crate) fn read_only_refusal(agent: &Value) -> Option<String> {
+    let id = agent["id"].as_str().unwrap_or("");
+    if !agent["readOnly"].is_object() {
+        return Some(format!("agent {id} has no readOnly profile, so it cannot promise a read-only run (GET /v1/agents shows which agents support readOnly)"));
+    }
+    (agent["readOnly"]["sandbox"] == true && !crate::sandbox::available()).then(|| format!("agent {id} runs read-only tasks under sandbox-exec, which is available on macOS only"))
+}
+/// Why a sandboxed read-only task has no tree to protect.
+pub(crate) fn cwd_required(agent: &Value, task_cwd: Option<&str>) -> Option<String> {
+    let id = agent["id"].as_str().unwrap_or("");
+    let cwd = task_cwd.filter(|c| !c.is_empty()).or_else(|| agent["cwd"].as_str());
+    (agent["readOnly"]["sandbox"] == true && cwd.is_none_or(str::is_empty)).then(|| format!("agent {id} runs read-only tasks in a sandbox that protects the task's cwd; pass cwd, or set cwd on the agent"))
+}
+/// A team's channel opens the relay port, so the owner token must not be readable beside it.
+pub(crate) fn team_token_refusal(agent: &Value) -> Option<String> {
+    (agent["communication"] != "none"
+        && agent["readOnly"]["sandbox"] == true
+        && crate::sandbox::available()
+        && crate::sandbox::owner_token_in_environment())
+    .then(|| "The relay process has AGENT_RELAY_TOKEN or A2A_RELAY_TOKEN in its environment, so a sandboxed read-only team task could read the owner token now that the relay port is reachable. Start the relay with that variable unset and a token file, then retry.".to_owned())
+}
+/// A role's instructions share a command agent's command line with the caller's input.
+fn input_overflow(agent: &Value, role: Option<&Value>, body: &Value) -> Option<(u16, Value)> {
+    let id = agent["id"].as_str().unwrap_or("");
+    if agent["type"] != "command" {
+        return None;
+    }
+    let max = max_command_input() as usize;
+    let input = body["input"].as_str()?;
+    if input.len() > max {
+        return Some((413, json!({"error":"command_input_too_large"})));
+    }
+    let role = role?;
+    let size = crate::adapter::composed_input(Some(role), input).len();
+    (size > max).then(|| {
+        let id_role = role["id"].as_str().unwrap_or("");
+        let prompt = size - input.len();
+        (413, json!({"error":"role_input_too_large","message":format!("agent {id} carries role {id_role} and takes its input on its command line: {prompt} bytes of instructions plus this input need {size} bytes, over AGENT_RELAY_MAX_COMMAND_INPUT_BYTES ({max})")}))
+    })
+}
+/// A read-only run's input must not be readable as an option that undoes its arguments.
+fn option_like_input(agent: &Value, role: Option<&Value>, input: &str) -> Option<(u16, Value)> {
+    let unsafe_input = agent["type"] == "command"
+        && agent["readOnly"]["inputSeparator"].is_null()
+        && agent["readOnly"]["args"].as_array().is_some_and(|a| !a.is_empty())
+        && crate::adapter::composed_input(role, input).starts_with('-');
+    let id = agent["id"].as_str().unwrap_or("");
+    unsafe_input.then(|| (400, json!({"error":"invalid_input","message":format!("agent {id} takes its input as a command-line argument, and an input that starts with \"-\" could be read as an option that overrides its read-only arguments: start the input with another character, or ask the owner to set inputSeparator (for example \"--\") in the agent's readOnly profile")})))
+}
+/// Why a task accepted under an earlier registry must not start under this entry, as (code, message).
+fn entry_refusal(agent: &Value, data: &Value) -> Option<(String, String)> {
+    let coded = |(_, v): (u16, Value)| {
+        let text = |key: &str| v[key].as_str().unwrap_or("").to_owned();
+        (text("error"), text("message"))
+    };
+    let team = data.get("teamId").is_some();
+    let role = agent.get("_role").filter(|_| !team);
+    let input = data["input"].as_str().unwrap_or("");
+    if team && data["readOnly"] == true {
+        if let Some(message) = team_token_refusal(agent) {
+            return Some(("team_owner_token_exposed".into(), message));
+        }
+    }
+    if let Err(refusal) = crate::agent_options::resolve(agent, &data["options"]) {
+        return Some(coded(refusal));
+    }
+    if let Some(name) = data["role"].as_str().filter(|_| !team && role.is_none()) {
+        let id = agent["id"].as_str().unwrap_or("");
+        return Some(("role_removed".into(), format!("agent {id} carried role {name} when this task was accepted and no longer does, so it would run without that role's instructions: restore the role and reload, or submit the task again")));
+    }
+    if let Some(refusal) = input_overflow(agent, role, data) {
+        return Some(coded(refusal));
+    }
+    if data["readOnly"] == true {
+        if let Some(message) = read_only_refusal(agent) {
+            return Some(("read_only_unsupported".into(), message));
+        }
+        if let Some(message) = cwd_required(agent, data["cwd"].as_str()) {
+            return Some(("cwd_required".into(), message));
+        }
+        if let Some(refusal) = option_like_input(agent, role, input) {
+            return Some(coded(refusal));
+        }
+    }
+    if !team && data["cwd"].is_string() {
+        return resolve_cwd(agent, &data["cwd"]).err().map(coded);
+    }
+    None
+}
+fn record_role(data: &mut Value, role: &Value) {
+    data["role"] = role["id"].clone();
+    let digest = Sha256::digest(role["instructions"].as_str().unwrap_or("").as_bytes());
+    data["rolePromptSha256"] = json!(format!("{digest:x}")[..12]);
+}
+/// `os.path.realpath`: symlinks resolve before `..` applies, and missing parts stay as written.
+pub(crate) fn realpath(path: &std::path::Path) -> std::path::PathBuf {
+    follow(std::env::current_dir().unwrap_or_default(), path, &mut 40)
+}
+/// A link whose target does not exist still names it: a sandbox must protect the target.
+/// `links` counts down over the whole path, or links that name each other would never end.
+fn follow(mut real: std::path::PathBuf, path: &std::path::Path, links: &mut u8) -> std::path::PathBuf {
+    use std::path::Component;
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                real.pop();
+            }
+            part => {
+                real.push(part);
+                if let Ok(resolved) = std::fs::canonicalize(&real) {
+                    real = resolved;
+                } else if let Some(target) = std::fs::read_link(&real).ok().filter(|_| *links > 0) {
+                    *links -= 1;
+                    real.pop();
+                    real = follow(real, &target, links);
+                }
+            }
+        }
+    }
+    real
+}
+/// A requested cwd, as the real directory inside the agent's cwd or allowedRoots it names.
+pub(crate) fn resolve_cwd(agent: &Value, requested: &Value) -> Result<String, (u16, Value)> {
+    let refuse = |error: &str, message: String| Err((400, json!({"error":error,"message":message})));
+    let not_directory = || {
+        let text = requested.as_str().map_or_else(|| requested.to_string(), str::to_owned);
+        refuse("invalid_cwd", format!("cwd is not a directory: {text}"))
+    };
+    let Some(path) = requested.as_str().filter(|s| !s.is_empty()) else {
+        return not_directory();
+    };
+    if path.contains('\0') {
+        return refuse("invalid_cwd", "cwd must be a UTF-8 path without NUL bytes or unpaired surrogates".into());
+    }
+    let real = realpath(path.as_ref());
+    let roots = agent["allowedRoots"].as_array().into_iter().flatten().chain(agent.get("cwd"));
+    // An empty cwd is no root: it would resolve to the directory the relay started in.
+    let mut roots = roots.filter_map(Value::as_str).filter(|root| !root.is_empty());
+    if !roots.any(|root| real.starts_with(realpath(root.as_ref()))) {
+        let id = agent["id"].as_str().unwrap_or("");
+        return refuse("cwd_not_allowed", format!("cwd is not inside an allowed root for agent {id}"));
+    }
+    match real.to_str().filter(|_| real.is_dir()) {
+        Some(real) => Ok(real.to_owned()),
+        None => not_directory(),
+    }
+}
+/// The policy scope of a stored submission. A worker's child never takes one from its own cwd.
+fn entry_workspace(entry: &crate::intake_queue::Entry, request: &Value) -> Option<String> {
+    if !entry.workspace_id.is_empty() {
+        return Some(entry.workspace_id.clone());
+    }
+    request["cwd"]
+        .as_str()
+        .filter(|_| !entry.submitter_id.starts_with("worker:"))
+        .map(str::to_owned)
+}
+fn default_timeout() -> u64 {
+    limit("AGENT_RELAY_TIMEOUT_MS", "A2A_RELAY_TIMEOUT_MS", 900000).max(1)
+}
+/// Why a command or stdio worker cannot start, judged as `_worker_launchability` in src/server.py.
+fn launchability(agent: &Value) -> Value {
+    use std::os::unix::fs::PermissionsExt;
+    let blocked = |reason: &str, message: &str| json!({"status":"blocked","reason":reason,"message":message});
+    if agent["type"] == "http" {
+        return json!({"status":"unverified","reason":"http_not_probed"});
+    }
+    let path_like = |s: &str| !s.is_empty() && !s.contains('\0');
+    let command = agent["command"].as_str().unwrap_or("");
+    if !path_like(command) {
+        return blocked("invalid_worker_command", "Worker command is empty or malformed; check the registry.");
+    }
+    let cwd = agent["cwd"].as_str();
+    if cwd.is_some_and(|c| !path_like(c)) {
+        return blocked("invalid_worker_cwd", "Worker directory setting is empty or malformed; check the registry.");
+    }
+    let executable = |path: &std::path::Path| {
+        std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    };
+    let dir = std::env::current_dir().unwrap_or_default().join(cwd.unwrap_or(""));
+    if !dir.is_dir() || !executable(&dir) {
+        return blocked("worker_cwd_unavailable", "Worker directory is missing or inaccessible.");
+    }
+    let path = agent["env"]["PATH"]
+        .as_str()
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    let found = |candidate: std::path::PathBuf| candidate.is_file() && executable(&candidate);
+    if if command.contains('/') {
+        found(dir.join(command))
+    } else {
+        std::env::split_paths(&path).any(|entry| found(dir.join(entry).join(command)))
+    } {
+        json!({"status":"launchable"})
+    } else {
+        blocked("worker_command_unavailable", "Worker command is not executable in its effective cwd and PATH.")
+    }
+}
+/// The public view of a registry entry, field for field what `_agent_listing` in src/server.py
+/// reports. Never add `command`, `args`, `env` or `url`: they can carry secrets.
+fn listing(agent: &Value) -> Value {
+    let mut entry = json!({
+        "id": agent["id"],
+        "name": agent["name"].as_str().filter(|s| !s.is_empty()).map_or(agent["id"].clone(), |s| json!(s)),
+        "adapter": agent["type"],
+        "communication": agent["communication"],
+        "launchability": launchability(agent),
+        "timeoutMs": agent.get("timeoutMs").cloned().unwrap_or_else(|| json!(default_timeout())),
+        "capabilities": agent["capabilities"],
+    });
+    entry["capabilities"]["cancellation"] =
+        json!(if agent["type"] == "http" { "request_only" } else { "process_signal" });
+    for key in ["description", "model", "tags", "cwd", "allowedRoots", "delegateTo"] {
+        if let Some(value) = agent.get(key) {
+            entry[key] = value.clone();
+        }
+    }
+    if let Some(options) = crate::agent_options::listing(agent) {
+        entry["options"] = options;
+    }
+    if let Some(role) = agent.get("_role") {
+        entry["roles"] = agent["roles"].clone();
+        entry["role"] = role["id"].clone();
+        entry["roleDescription"] = role["description"].clone();
+    }
+    if read_only_refusal(agent).is_none() {
+        entry["readOnly"] = json!("supported");
+        entry["readOnlySandboxed"] = json!(agent["readOnly"]["sandbox"] == true);
+    } else {
+        entry["readOnly"] = json!("unsupported");
+    }
+    entry
+}
 fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 fn terminal(v: &Value) -> bool {
     !matches!(v["status"].as_str(), Some("queued" | "running"))
+}
+fn cancelled_ancestor<'a>(
+    tasks: &'a HashMap<String, Task>,
+    mut cursor: Option<&'a str>,
+) -> Option<String> {
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = cursor {
+        if !seen.insert(id.to_owned()) {
+            return None;
+        }
+        let task = tasks.get(id)?;
+        if task.data["status"] == "cancelled" {
+            return Some(id.to_owned());
+        }
+        cursor = task.data["parentTaskId"].as_str();
+    }
+    None
+}
+fn subtree_ids(s: &State, root: &str) -> Vec<String> {
+    let mut children: HashMap<String, Vec<String>> = HashMap::new();
+    for task in s.tasks.values() {
+        if let Some(parent) = task.data["parentTaskId"].as_str() {
+            children
+                .entry(parent.to_owned())
+                .or_default()
+                .push(task.data["id"].as_str().unwrap_or_default().to_owned());
+        }
+    }
+    for ids in children.values_mut() {
+        ids.sort_by(|a, b| {
+            let created = |id: &String| {
+                s.tasks
+                    .get(id)
+                    .and_then(|t| t.data["createdAt"].as_str())
+                    .unwrap_or("")
+                    .to_owned()
+            };
+            created(a).cmp(&created(b)).then_with(|| a.cmp(b))
+        });
+    }
+    let mut order = Vec::new();
+    let mut queue = VecDeque::from([root.to_owned()]);
+    let mut seen = std::collections::HashSet::from([root.to_owned()]);
+    while let Some(id) = queue.pop_front() {
+        order.push(id.clone());
+        if let Some(kids) = children.get(&id) {
+            for kid in kids {
+                if seen.insert(kid.clone()) {
+                    queue.push_back(kid.clone());
+                }
+            }
+        }
+    }
+    order
 }
 fn visible(v: &Value, include: bool) -> Value {
     let mut v = v.clone();
@@ -254,6 +602,171 @@ fn waited(data: &Value, include: bool, ms: Option<u64>) -> Value {
     result
 }
 impl Engine {
+    /// Durable intake counts (queued, ambiguous) for status and idle views.
+    pub(crate) fn durable_counts(&self) -> (usize, usize) {
+        (
+            self.intake.queued_count().unwrap_or(0),
+            self.intake.ambiguous_count().unwrap_or(0),
+        )
+    }
+
+    pub(crate) fn drain_counts(&self) -> (usize, usize) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            state.active,
+            state
+                .queue
+                .iter()
+                .filter(|id| {
+                    state
+                        .tasks
+                        .get(*id)
+                        .is_some_and(|task| task.data["status"] == "queued")
+                })
+                .count(),
+        )
+    }
+
+    fn intake_reject_reason(&self, entry: &crate::intake_queue::Entry) -> Option<String> {
+        if entry.status == "cancelled" {
+            return Some("cancelled".into());
+        }
+        if entry.status == "failed" {
+            return Some(entry.failure.clone().unwrap_or_else(|| "failed".into()));
+        }
+        let data = entry.request();
+        let agent_id = data["agentId"].as_str().unwrap_or("");
+        let agents = self.agents();
+        let Some(agent) = agents.iter().find(|a| a["id"] == agent_id) else { return Some("unknown_agent".into()); };
+        if data["input"].as_str().filter(|s| !s.is_empty()).is_none() { return Some("input_required".into()); }
+        if data.get("timeoutMs").is_some() && data["timeoutMs"].as_u64().filter(|n| *n > 0).is_none() { return Some("invalid_timeout".into()); }
+        // The registry may have changed across the restart that left this entry queued.
+        if let Some((code, _)) = entry_refusal(agent, &data) { return Some(code); }
+        if let Some(parent) = entry.submitter_id.strip_prefix("worker:") {
+            let s = self.state.lock().unwrap();
+            let Some(p) = s.tasks.get(parent) else { return Some("unauthorized_parent".into()); };
+            if p.data["status"] != "running" || cancelled_ancestor(&s.tasks, p.data["parentTaskId"].as_str()).is_some() { return Some("unauthorized_parent".into()); }
+            let agents = self.agents();
+            let parent_agent = agents.iter().find(|a| a["id"] == p.data["agentId"]);
+            if !parent_agent.and_then(|a| a["delegateTo"].as_array()).is_some_and(|a| a.iter().any(|v| v == agent_id || v == "*")) { return Some("delegation_not_allowed".into()); }
+            if data["parentTaskId"].as_str() != Some(parent) { return Some("unauthorized_parent".into()); }
+        } else if entry.submitter_id.starts_with("owner") {
+            let current = crate::intake_queue::owner_submitter(&self.state_dir);
+            if entry.submitter_id != "owner" && entry.submitter_id != current { return Some("foreign_installation".into()); }
+        } else if entry.submitter_id.starts_with("team:") {
+            // Team submissions are never queued by the barrier path; treat as unauthorized here.
+            return Some("unauthorized_submitter".into());
+        }
+        let workspace = entry_workspace(entry, &data);
+        if crate::preferences::resolved(workspace.as_deref(), data["sessionId"].as_str(), data["parentTaskId"].as_str()).is_err() { return Some("invalid_policy".into()); }
+        None
+    }
+    /// Take over a transferred entry. `false` means nothing started: it was cancelled,
+    /// or the journal refused the write and the next drain retries it.
+    fn adopt_entry(self: &Arc<Self>, entry: &crate::intake_queue::Entry) -> Result<bool, String> {
+        let mut data = entry.request();
+        let Some(obj) = data.as_object_mut() else { return Err("invalid stored task".into()); };
+        obj.insert("id".into(), json!(entry.task_id));
+        obj.insert("status".into(), json!("queued"));
+        obj.insert("createdAt".into(), json!(entry.receipt_at));
+        for k in ["startedAt", "finishedAt", "output", "error", "usage", "durableQueued", "inputChars", "outputTruncated"] { obj.remove(k); }
+        let mut request = entry.submission_request();
+        if !entry.is_wrapped() {
+            if let Some(ro) = request.as_object_mut() { for k in ["id", "status", "createdAt", "startedAt", "finishedAt", "rootTaskId", "depth", "notify", "urgency", "timeoutMs", "inputChars"] { ro.remove(k); } }
+        }
+        let delegator = data["parentTaskId"].as_str().map(str::to_owned).unwrap_or_else(|| "owner".into());
+        let workspace = entry_workspace(entry, &request);
+        let session_scope = request["sessionId"].as_str().map(str::to_owned);
+        let policy = crate::preferences::resolved(workspace.as_deref(), session_scope.as_deref(), data["parentTaskId"].as_str()).ok().flatten();
+        let mut s = self.state.lock().unwrap();
+        if s.tasks.contains_key(&entry.task_id) { return Ok(true); }
+        // Cancellation holds the state lock too, so it finds either this entry or the task.
+        if !matches!(self.intake.get_entry(&entry.task_id), Ok(Some(e)) if e.status == "transferred") { return Ok(false); }
+        if let Err(e) = self.journal.record(&data, &delegator) {
+            eprintln!("relay: intake transfer {} not adopted, the next drain retries it: {e}", entry.task_id);
+            return Ok(false);
+        }
+        self.record_team(&data);
+        s.tasks.insert(entry.task_id.clone(), Task { data: data.clone(), request, team: None, cancel: Arc::new(AtomicBool::new(false)), token: None, active: false, http: false, team_revoked: false, delegator, policy, workspace, session_scope });
+        s.queue.push_back(entry.task_id.clone());
+        self.drain(&mut s);
+        Ok(true)
+    }
+    /// Drain queued intake after the final active version is healthy.
+    /// Returns the number adopted this pass. Never launches a cancelled,
+    /// unauthorized, incompatible, already-transferred or ambiguous entry twice.
+    pub(crate) fn drain_intake(self: &Arc<Self>) -> usize {
+        let Ok(_guard) = self.intake_drain_lock.try_lock() else { return 0; };
+        // Callers refresh the gate at trigger points (startup, update/state
+        // POST); here we only honour the live in-memory refusal so a stale
+        // on-disk read cannot block a drain the triggers already cleared.
+        { let g = self.update_gate.lock(); if crate::update_gate::Gate::refusal(&g).is_some() { return 0; } }
+        let mut adopted = 0usize;
+        if let Ok(transfers) = self.intake.list_transfers("committed") {
+            for (task_id, _, _) in transfers {
+                let in_engine = self.state.lock().unwrap().tasks.contains_key(&task_id);
+                let in_journal = matches!(self.journal.task_status(&task_id), Ok(Some(_)));
+                if in_engine || in_journal { let _ = self.intake.mark_dispatched(&task_id); continue; }
+                match self.intake.get_entry(&task_id) {
+                    Ok(Some(entry)) => {
+                        // A transfer committed by the prior process/version is
+                        // re-authorized and revalidated before adoption just
+                        // like an ordinarily queued entry; a restart must not
+                        // bypass revocation, cancellation or compatibility.
+                        if let Some(reason) = self.intake_reject_reason(&entry) {
+                            eprintln!("relay: committed intake transfer {task_id} rejected: {reason}");
+                            let _ = self.intake.reject_transfer(&task_id, &reason);
+                            continue;
+                        }
+                        match self.adopt_entry(&entry) {
+                            Ok(true) => { let _ = self.intake.mark_dispatched(&task_id); adopted += 1; }
+                            Ok(false) => {}
+                            Err(e) => { eprintln!("relay: intake transfer {task_id} ambiguous: {e}"); let _ = self.intake.mark_ambiguous(&task_id, &e); }
+                        }
+                    }
+                    _ => { let _ = self.intake.mark_ambiguous(&task_id, "transfer_without_entry"); }
+                }
+            }
+        }
+        let entries = self.intake.list_queued(1000).unwrap_or_default();
+        for entry in entries {
+            if let Some(reason) = self.intake_reject_reason(&entry) {
+                eprintln!("relay: intake entry {} rejected: {}", entry.task_id, reason);
+                let _ = self.intake.mark_failed(&entry.task_id, &reason);
+                continue;
+            }
+            let transfer_id = uuid::Uuid::new_v4().to_string();
+            if let Err(e) = self.intake.commit_transfer(&entry.task_id, &transfer_id, &crate::intake_queue::now_rfc3339(), &entry.request_json) {
+                eprintln!("relay: intake transfer commit failed for {}: {}", entry.task_id, e);
+                continue;
+            }
+            match self.adopt_entry(&entry) {
+                Ok(true) => { let _ = self.intake.mark_dispatched(&entry.task_id); adopted += 1; }
+                Ok(false) => {}
+                Err(e) => { eprintln!("relay: intake adoption failed for {}: {}", entry.task_id, e); let _ = self.intake.mark_ambiguous(&entry.task_id, &e); }
+            }
+        }
+        adopted
+    }
+    /// `None` when the session has a queued or running task. Checked and reserved under
+    /// one state lock, so no task can start in between.
+    pub(crate) fn reserve_idle_session(
+        self: &Arc<Self>,
+        session: &str,
+    ) -> Option<SessionReservation> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let busy = s
+            .tasks
+            .values()
+            .any(|t| t.data["sessionId"].as_str() == Some(session) && !terminal(&t.data));
+        if busy || !s.reserved.insert(session.to_owned()) {
+            return None;
+        }
+        Some(SessionReservation {
+            engine: self.clone(),
+            session: session.to_owned(),
+        })
+    }
     pub fn task_snapshot(&self) -> Vec<Value> {
         self.state
             .lock()
@@ -274,18 +787,31 @@ impl Engine {
             .and_then(|s| s.parse().ok())
             .filter(|n| *n > 0)
             .unwrap_or(4);
+        let intake = crate::intake_queue::IntakeQueue::open(state_dir)?;
+        intake.settle_after_restart(|id| journal.task_status(id))?;
         Ok(Arc::new(Self {
-            agents,
+            intake,
+            intake_drain_lock: Mutex::new(()),
+            update_gate: crate::update_gate::Gate::new(),
+            agents: RwLock::new(Arc::new(agents)),
             journal,
             state: Mutex::new(State {
                 tasks: HashMap::new(),
                 queue: VecDeque::new(),
                 active: 0,
+                reserved: HashSet::new(),
             }),
             changed: Condvar::new(),
             max_active,
             team_writer: team_writer(state_dir.to_owned()),
+            state_dir: state_dir.to_owned(),
         }))
+    }
+    pub(crate) fn agents(&self) -> Arc<Vec<Value>> {
+        self.agents.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    pub(crate) fn set_agents(&self, agents: Vec<Value>) {
+        *self.agents.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(agents);
     }
     fn record_team(&self, task: &Value) {
         if task["attemptId"].is_string() {
@@ -325,8 +851,11 @@ impl Engine {
         while s.active < self.max_active {
             let Some(pos) = s.queue.iter().position(|id| {
                 s.tasks.get(id).is_some_and(|t| {
-                    s.active
-                        < t.policy
+                    !t.data["sessionId"]
+                        .as_str()
+                        .is_some_and(|session| s.reserved.contains(session))
+                        && s.active
+                            < t.policy
                             .as_ref()
                             .and_then(|p| p["concurrency"].as_u64())
                             .unwrap_or(self.max_active as u64) as usize
@@ -335,44 +864,120 @@ impl Engine {
                 break;
             };
             let Some(id) = s.queue.remove(pos) else { break };
+            let blocked_by = s
+                .tasks
+                .get(&id)
+                .and_then(|t| cancelled_ancestor(&s.tasks, t.data["parentTaskId"].as_str()));
+            if let Some(cancelled_by) = blocked_by {
+                if let Some(task) = s.tasks.get_mut(&id) {
+                    if task.data["status"] == "queued" {
+                        task.token = None;
+                        if task.data.get("teamId").is_some() {
+                            task.team_revoked = true;
+                        }
+                        task.cancel.store(true, Ordering::SeqCst);
+                        task.data["status"] = json!("cancelled");
+                        task.data["finishedAt"] = json!(now());
+                        task.data["cancelledBy"] = json!(cancelled_by);
+                        task.data["cancellationConfirmed"] = json!(true);
+                        self.record_team(&task.data);
+                        if self.journal.record(&task.data, &task.delegator).is_err() {
+                            eprintln!("relay: failed to record task transition");
+                        }
+                    }
+                }
+                continue;
+            }
             let Some(task) = s.tasks.get_mut(&id) else {
                 continue;
             };
             if task.data["status"] != "queued" {
                 continue;
             }
+            let agents = self.agents();
+            let agent = agents.iter().find(|a| a["id"] == task.data["agentId"]);
+            let channel_changed = |a: &&Value| {
+                task.team.as_ref().is_some_and(|team| team.channel != (a["communication"] != "none"))
+            };
+            let refusal = match agent {
+                None => Some("unknown_agent".to_owned()),
+                Some(a) if channel_changed(&a) => Some("team_communication_changed: the worker team channel was enabled or disabled after admission; review its configuration and submit a new request".to_owned()),
+                Some(a) => entry_refusal(a, &task.data).map(|(code, message)| match message.as_str() {
+                    "" => code,
+                    _ => format!("{code}: {message}"),
+                }),
+            };
+            if let Some(error) = refusal {
+                task.data["status"] = json!("failed");
+                task.data["finishedAt"] = json!(now());
+                task.data["error"] = json!(error);
+                self.record_team(&task.data);
+                if self.journal.record(&task.data, &task.delegator).is_err() {
+                    eprintln!("relay: failed to record task transition");
+                }
+                let _ = self.intake.update_task_status(&id, "failed");
+                self.changed.notify_all();
+                continue;
+            }
+            let agent = agent.cloned().unwrap_or(Value::Null);
+            let team_role = task.team.as_ref().map(|team| team.role.clone());
+            // The record names what runs: a reload may have replaced the default instructions.
+            if let Some(role) = agent.get("_role").filter(|_| team_role.is_none()) {
+                record_role(&mut task.data, role);
+            }
             task.data["status"] = json!("running");
             task.data["startedAt"] = json!(now());
-            let token = uuid::Uuid::new_v4().to_string();
-            task.token = Some(token.clone());
+            // As in src/server.py, a read-only task gets no worker capability, so it cannot
+            // delegate work that is not read-only. A team's token is its scoped message channel.
+            task.token = (task.data["readOnly"] != true || task.data.get("teamId").is_some())
+                .then(|| uuid::Uuid::new_v4().to_string());
+            let token = task.token.clone().unwrap_or_default();
             task.active = true;
+            task.http = agent["type"] == "http";
             let data = task.data.clone();
+            let pin = task.request["doorwayPin"].as_str().map(str::to_owned);
+            let doorway_state = (task.request["doorwayAuto"] == true)
+                .then(|| task.request["doorwayState"].clone());
             let cancel = task.cancel.clone();
+            let delegator = task.delegator.clone();
             self.record_team(&data);
             if let Some(session) = data["sessionId"].as_str() {
                 if crate::sessions::touch(session).is_err() {
                     eprintln!("relay: failed to update session");
                 }
             }
-            if self.journal.record(&data).is_err() {
+            if self.journal.record(&data, &delegator).is_err() {
                 eprintln!("relay: failed to record task transition");
             }
-            let agent = self
-                .agents
-                .iter()
-                .find(|a| a["id"] == data["agentId"])
-                .cloned()
-                .unwrap_or(Value::Null);
             s.active += 1;
+            // The prompt of a team attempt already holds its participant's instructions, so the
+            // agent's default role must not apply: only adapter delivery still travels.
+            let mut data = data;
+            // The check above refused options this entry lacks.
+            if let Ok(args) = crate::agent_options::resolve(&agent, &data["options"]) {
+                data["_extra_args"] = json!(args);
+            }
+            if let Some(state) = doorway_state {
+                data["_doorway_state"] = state;
+            }
+            if let Some(role) = team_role {
+                data["_team_role"] = role;
+                data["_team_role_precomposed"] = json!(true);
+            }
             let engine = self.clone();
             std::thread::spawn(move || {
-                let result = crate::adapter::run(&agent, &data, &token, &cancel);
+                let result = match pin {
+                    Some(pin) => crate::doorway_pin::run(agent, &data, &pin, &cancel),
+                    None => crate::adapter::run(&agent, &data, &token, &cancel),
+                };
                 let mut s = engine.state.lock().unwrap();
+                let mut finished: Option<String> = None;
                 if let Some(t) = s.tasks.get_mut(&id) {
                     t.token = None;
                     t.active = false;
                     if !terminal(&t.data) {
                         let status = result["status"].as_str().unwrap_or("failed");
+                        finished = Some(status.to_owned());
                         t.data["status"] = json!(status);
                         t.data["finishedAt"] = json!(now());
                         for key in ["output", "outputTruncated", "error", "usage"] {
@@ -381,14 +986,29 @@ impl Engine {
                             }
                         }
                         engine.record_team(&t.data);
-                        if engine.journal.record(&t.data).is_err() {
+                        if engine.journal.record(&t.data, &t.delegator).is_err() {
                             eprintln!("relay: failed to record task transition");
+                        }
+                        if let Some(st) = t.data["status"].as_str() { let _ = engine.intake.update_task_status(&id, st); }
+                    } else if t.data["status"] == "cancelled" {
+                        if !t.http {
+                            t.data["cancellationConfirmed"] = json!(true);
+                        }
+                        if result["status"] != "cancelled" {
+                            t.data["lateResultSuppressed"] = json!(true);
                         }
                     }
                 }
                 s.active -= 1;
                 engine.drain(&mut s);
                 engine.changed.notify_all();
+                drop(s);
+                if matches!(
+                    finished.as_deref(),
+                    Some("completed" | "failed" | "timed_out" | "interrupted")
+                ) {
+                    let _ = engine.attempt_session_resume(&id, None, false);
+                }
             });
         }
     }
@@ -417,12 +1037,81 @@ impl Engine {
             RouteContext::Team(team),
         )
     }
+    /// `limits` on /healthz, as `_limits` in src/server.py names them, with what applies here.
+    pub fn limits(&self, max_body: u64, max_role_prompt: u64) -> Value {
+        json!({
+            "timeoutMs": default_timeout(),
+            "maxTimeoutMs": Some(max_timeout()).filter(|n| *n > 0),
+            "maxWaitMs": max_wait_ms(),
+            "maxBodyBytes": max_body,
+            "maxCommandInputBytes": max_command_input(),
+            "maxRolePromptBytes": max_role_prompt,
+            "maxOutputBytes": crate::adapter::LIMIT,
+            "maxTasks": max_stored_tasks(),
+            // Finished tasks leave only to make room; nothing expires them by age.
+            "taskRetentionMs": null,
+            "maxActive": self.max_active,
+            "maxSteps": crate::workflow_spec::MAX_STEPS,
+            "maxWorkflows": crate::workflows::MAX_ACTIVE,
+            "maxForEach": crate::workflow_spec::MAX_FOREACH,
+            "maxDelegationDepth": max_depth(),
+            "maxDelegatedTasks": max_tasks(),
+        })
+    }
     // Called while holding team_auth, the same lock used by dispatch and authentication.
     pub fn revoke_team(&self, run: &str) {
         let mut state = self.state.lock().unwrap();
         for task in state.tasks.values_mut().filter(|t| t.data["teamId"] == run) {
             task.team_revoked = true;
         }
+    }
+    pub fn outcomes(&self, delegator: &str) -> Result<Vec<Value>, String> {
+        self.journal.outcomes(delegator)
+    }
+    pub fn pending_outcomes(
+        &self,
+        delegator: &str,
+        limit: usize,
+        after_seq: Option<i64>,
+    ) -> Result<(Vec<Value>, Option<String>), String> {
+        self.journal.pending_outcomes(delegator, limit, after_seq)
+    }
+    pub fn stream_outcomes(
+        &self,
+        delegator: &str,
+        limit: usize,
+        after_seq: Option<i64>,
+    ) -> Result<Vec<(i64, String, Value)>, String> {
+        self.journal.stream_outcomes(delegator, limit, after_seq)
+    }
+    pub fn decode_outcome_cursor(&self, delegator: &str, cursor: &str) -> Result<i64, String> {
+        self.journal.decode_outcome_cursor(delegator, cursor)
+    }
+    pub fn acknowledge_outcome(&self, delegator: &str, event_id: &str) -> Result<bool, String> {
+        self.journal.acknowledge_outcome(delegator, event_id)
+    }
+    pub fn alerts(&self, delegator: &str, now: f64) -> Result<Value, String> {
+        self.journal.alerts(delegator, now)
+    }
+    pub fn outcome_for_task(&self, task_id: &str) -> Result<Option<Value>, String> {
+        self.journal.outcome_for_task(task_id)
+    }
+    #[rustfmt::skip]
+    pub fn attempt_session_resume(self: &Arc<Self>, task_id: &str, agent: Option<&str>, manual: bool) -> (u16, Value) {
+        crate::session_resume::attempt(self, &self.state_dir, &self.agents(), task_id, agent, manual, None)
+    }
+    pub fn delegator_for_token(&self, token: &str) -> Option<String> {
+        let state = self.state.lock().unwrap();
+        state
+            .tasks
+            .values()
+            .find(|t| {
+                t.token.as_deref() == Some(token)
+                    && t.data["status"] == "running"
+                    && t.data.get("teamId").is_none()
+                    && cancelled_ancestor(&state.tasks, t.data["parentTaskId"].as_str()).is_none()
+            })
+            .and_then(|t| t.data["id"].as_str().map(str::to_owned))
     }
     pub fn team_scope(&self, token: &str) -> Option<(String, String)> {
         let s = self.state.lock().unwrap();
@@ -433,6 +1122,7 @@ impl Engine {
                     && t.data["status"] == "running"
                     && !t.team_revoked
                     && t.data["teamId"].is_string()
+                    && cancelled_ancestor(&s.tasks, t.data["parentTaskId"].as_str()).is_none()
             })
             .and_then(|t| {
                 Some((
@@ -466,6 +1156,7 @@ impl Engine {
                 t.token.as_deref() == Some(token)
                     && t.data["status"] == "running"
                     && t.data.get("teamId").is_none()
+                    && cancelled_ancestor(&s.tasks, t.data["parentTaskId"].as_str()).is_none()
             }) {
                 Some((id, _)) => Some(id.clone()),
                 None => return (401, json!({"error":"unauthorized"})),
@@ -530,7 +1221,7 @@ impl Engine {
                     }
                 }
             }
-            let mut policy = resolved.unwrap_or_else(|| json!({"profile":null,"mode":null,"concurrency":self.max_active,"maxTasks":max_tasks(),"maxDepth":max_depth(),"timeoutMs":900000,"retries":null,"reviewers":null,"routing":null}));
+            let mut policy = resolved.unwrap_or_else(|| json!({"profile":null,"mode":null,"notificationMode":null,"concurrency":self.max_active,"maxTasks":max_tasks(),"maxDepth":max_depth(),"timeoutMs":900000,"retries":null,"reviewers":null,"routing":null}));
             cap_policy(&mut policy);
             if path.ends_with("policy") {
                 return (200, json!({"configured":configured,"policy":policy}));
@@ -564,22 +1255,39 @@ impl Engine {
             );
         }
         if method == "GET" && path == "/v1/agents" {
+            let tags: Vec<&str> = query.get("tag").map_or(Vec::new(), |t| t.split('\n').collect());
+            let agents = self
+                .agents()
+                .iter()
+                .filter(|a| {
+                    tags.iter().all(|tag| {
+                        a["tags"].as_array().is_some_and(|t| t.iter().any(|v| v == tag))
+                    })
+                })
+                .map(listing)
+                .collect::<Vec<_>>();
             return (
                 200,
-                json!({"agents":self.agents.iter().map(|a|json!({"id":a["id"],"type":a["type"]})).collect::<Vec<_>>()}),
+                json!({"agents":agents,"revision":{"commit":crate::revision::commit()}}),
             );
         }
         if method == "GET" && path == "/v1/status" {
             let s = self.state.lock().unwrap();
-            return (200, json!({"active":s.active,"queued":s.queue.len()}));
+            let (durable, ambiguous) = self.durable_counts();
+            return (200, json!({"active":s.active,"queued":s.queue.len(),"durableQueued":durable,"intakeAmbiguous":ambiguous}));
         }
-        if path == "/v1/tasks" && method == "POST" {
+        // A doorway job is a task submission with a pin, held to stricter rules.
+        let doorway = path == "/v1/doorway-tasks" && method == "POST";
+        if (path == "/v1/tasks" || doorway) && method == "POST" {
             let Some(obj) = body.as_object() else {
                 return (400, json!({"error":"invalid_request"}));
             };
+            let pinned = |k: &str| ["doorwayPin", "doorwayAuto", "doorwayState"].contains(&k);
+            if !doorway && obj.keys().any(|k| pinned(k)) {
+                return (400, json!({"error":"unknown_field","message":"doorway fields require /v1/doorway-tasks"}));
+            }
             for k in obj.keys() {
-                if !(k == "readOnly" && matches!(context, RouteContext::Team(..)))
-                    && ![
+                if ![
                         "agentId",
                         "input",
                         "sessionId",
@@ -587,8 +1295,14 @@ impl Engine {
                         "timeoutMs",
                         "waitMs",
                         "parentTaskId",
+                        "cwd",
+                        "readOnly",
+                        "options",
+                        "notify",
+                        "urgency",
                     ]
                     .contains(&k.as_str())
+                    && !pinned(k)
                 {
                     return (
                         400,
@@ -596,15 +1310,45 @@ impl Engine {
                     );
                 }
             }
+            if let Some(v) = body.get("notify") {
+                if !v
+                    .as_str()
+                    .is_some_and(crate::preferences::valid_notify_mode)
+                {
+                    return (
+                        400,
+                        json!({"error":"invalid_notify","message":"notify must be one of automatic, silent, completion, failure, attention, all"}),
+                    );
+                }
+            }
+            if let Some(v) = body.get("urgency") {
+                if !v.as_str().is_some_and(crate::preferences::valid_urgency) {
+                    return (
+                        400,
+                        json!({"error":"invalid_urgency","message":"urgency must be one of routine, urgent"}),
+                    );
+                }
+            }
             let Some(agent) = body["agentId"].as_str() else {
                 return (404, json!({"error":"unknown_agent"}));
             };
-            if !self.agents.iter().any(|a| a["id"] == agent) {
+            // One snapshot: a reload must not change the entry halfway through these checks.
+            let agents = self.agents();
+            let Some(entry) = agents.iter().find(|a| a["id"] == agent) else {
                 return (404, json!({"error":"unknown_agent"}));
-            }
+            };
             if body["input"].as_str().filter(|s| !s.is_empty()).is_none() {
                 return (400, json!({"error":"input_required"}));
             }
+            if doorway {
+                if let Some(reason) = crate::doorway_pin::admission_refusal(entry, obj) {
+                    return (400, json!({"error":"doorway_policy_mismatch","message":reason}));
+                }
+            }
+            // A team prompt composes its participant's role itself, so no default applies to it.
+            let role = entry
+                .get("_role")
+                .filter(|_| !matches!(context, RouteContext::Team(..)));
             if body.get("timeoutMs").is_some()
                 && body["timeoutMs"].as_u64().filter(|n| *n > 0).is_none()
             {
@@ -641,14 +1385,73 @@ impl Engine {
                     }
                 }
             }
-            let cap = limit("AGENT_RELAY_MAX_TIMEOUT_MS", "A2A_RELAY_MAX_TIMEOUT_MS", 0);
+            let cap = max_timeout();
             if body["timeoutMs"]
                 .as_u64()
                 .is_some_and(|n| n > i64::MAX as u64 || (cap > 0 && n > cap))
             {
                 return (400, json!({"error":"invalid_timeout"}));
             }
+            let options = body.get("options").unwrap_or(&Value::Null);
+            if let Err(refusal) = crate::agent_options::resolve(entry, options) {
+                return refusal;
+            }
+            let read_only = match body.get("readOnly") {
+                None => false,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => {
+                    return (
+                        400,
+                        json!({"error":"invalid_read_only","message":"readOnly must be true or false"}),
+                    )
+                }
+            };
+            if let Some(message) = read_only.then(|| read_only_refusal(entry)).flatten() {
+                return (400, json!({"error":"read_only_unsupported","message":message}));
+            }
+            // A team's cwd is the worktree the relay made itself, outside the agent's roots.
+            let cwd = match body.get("cwd").filter(|v| !v.is_null()) {
+                Some(requested) if !matches!(context, RouteContext::Team(..)) => {
+                    match resolve_cwd(entry, requested) {
+                        Ok(cwd) => Some(cwd),
+                        Err(refusal) => return refusal,
+                    }
+                }
+                _ => None,
+            };
+            if doorway {
+                let refusal = match crate::doorway_pin::pin(entry, cwd.as_deref().unwrap_or("")) {
+                    Ok((pin, _)) if body["doorwayPin"] == pin.as_str() => None,
+                    Ok(_) => Some("doorwayPin does not match the current registry and cwd".to_owned()),
+                    Err(reason) => Some(reason),
+                };
+                if let Some(message) = refusal {
+                    return (400, json!({"error":"doorway_policy_mismatch","message":message}));
+                }
+            }
+            let task_cwd = match context {
+                RouteContext::Team(team) => team.cwd.and_then(std::path::Path::to_str),
+                _ => cwd.as_deref(),
+            };
+            if let Some(message) = read_only.then(|| cwd_required(entry, task_cwd)).flatten() {
+                return (400, json!({"error":"cwd_required","message":message}));
+            }
+            let input = body["input"].as_str().unwrap_or("");
+            if let Some(refusal) = read_only.then(|| option_like_input(entry, role, input)).flatten() {
+                return refusal;
+            }
+            if let Some(refusal) = input_overflow(entry, role, &body) {
+                return refusal;
+            }
             let mut request = body.clone();
+            // Absent, null and {} ask for the same options when a requestId is replayed.
+            if options.is_null() || options.as_object().is_some_and(|o| o.is_empty()) {
+                request.as_object_mut().unwrap().remove("options");
+            }
+            // Absent and false are the same request when a requestId is replayed.
+            if !read_only {
+                request.as_object_mut().unwrap().remove("readOnly");
+            }
             if let RouteContext::Team(team) = context {
                 request["teamId"] = json!(team.run);
                 request["participantId"] = json!(team.participant);
@@ -659,7 +1462,7 @@ impl Engine {
                         return (400, json!({"error":"invalid_cwd"}));
                     };
                     if self
-                        .agents
+                        .agents()
                         .iter()
                         .any(|a| a["id"] == agent && a["type"] == "http")
                     {
@@ -674,10 +1477,15 @@ impl Engine {
             }
             request.as_object_mut().unwrap().remove("waitMs");
             if let Some(v) = body.get("waitMs") {
-                if v.as_u64().filter(|n| (1..=600000).contains(n)).is_none() {
+                if v.as_u64().filter(|n| (1..=max_wait_ms()).contains(n)).is_none() {
                     return (400, json!({"error":"invalid_wait"}));
                 }
             }
+            let admission = if matches!(context, RouteContext::Public) {
+                Some(self.update_gate.lock())
+            } else {
+                None
+            };
             let mut s = self.state.lock().unwrap();
             let parent_scope = worker_id.as_ref().and_then(|id| s.tasks.get(id));
             let team_workspace = match context {
@@ -687,20 +1495,14 @@ impl Engine {
                     .map(str::to_owned),
                 _ => None,
             };
-            let workspace = team_workspace
-                .or_else(|| request["cwd"].as_str().map(str::to_owned))
-                .or_else(|| parent_scope.and_then(|t| t.workspace.clone()))
-                .or_else(|| {
-                    if worker_id.is_none() {
-                        self.agents
-                            .iter()
-                            .find(|a| a["id"] == agent)
-                            .and_then(|a| a["cwd"].as_str())
-                            .map(str::to_owned)
-                    } else {
-                        None
-                    }
-                });
+            // A child keeps its parent's policy scope whatever cwd it asks for.
+            let workspace = match parent_scope {
+                Some(parent) => parent.workspace.clone(),
+                None => team_workspace
+                    .or_else(|| cwd.clone())
+                    .or_else(|| request["cwd"].as_str().map(str::to_owned))
+                    .or_else(|| entry["cwd"].as_str().map(str::to_owned)),
+            };
             let session_scope = parent_scope
                 .and_then(|t| t.session_scope.clone())
                 .or_else(|| {
@@ -714,10 +1516,14 @@ impl Engine {
                 let Some(p) = s.tasks.get(parent) else {
                     return (401, json!({"error":"unauthorized"}));
                 };
-                if p.token.as_deref() != worker || p.data["status"] != "running" {
+                if p.token.as_deref() != worker
+                    || p.data["status"] != "running"
+                    || cancelled_ancestor(&s.tasks, p.data["parentTaskId"].as_str()).is_some()
+                {
                     return (401, json!({"error":"unauthorized"}));
                 }
-                let parent_agent = self.agents.iter().find(|a| a["id"] == p.data["agentId"]);
+                let agents = self.agents();
+                let parent_agent = agents.iter().find(|a| a["id"] == p.data["agentId"]);
                 if !parent_agent
                     .and_then(|a| a["delegateTo"].as_array())
                     .is_some_and(|a| a.iter().any(|v| v == agent || v == "*"))
@@ -759,6 +1565,16 @@ impl Engine {
                         return (409, json!({"error":"request_id_conflict"}));
                     }
                     return (200, visible(&t.data, false));
+                }
+            }
+            let mut queue_for_barrier = false;
+            if let Some(ref guard) = admission {
+                if guard.drain.is_held()
+                    || guard.barrier.as_ref().is_some_and(|b| !b["transactionId"].is_null())
+                {
+                    queue_for_barrier = true;
+                } else if let Some(refusal) = crate::update_gate::Gate::refusal(guard) {
+                    return refusal;
                 }
             }
             let mut policy = match crate::preferences::resolved(
@@ -816,25 +1632,43 @@ impl Engine {
                     );
                 }
             }
-            let capacity =
-                limit("AGENT_RELAY_MAX_TASKS", "A2A_RELAY_MAX_TASKS", 1000).max(1) as usize;
-            if !make_room(&mut s, capacity) {
+            let notify_mode = crate::preferences::effective_mode(
+                body.get("notify").and_then(Value::as_str),
+                policy.as_ref().and_then(|p| p["notificationMode"].as_str()),
+            );
+            let capacity = max_stored_tasks() as usize;
+            if !queue_for_barrier && !make_room(&mut s, capacity) {
                 return (429, json!({"error":"queue_full"}));
             }
             let id = uuid::Uuid::new_v4().to_string();
             let mut data = request.clone();
             if data.get("timeoutMs").is_none() {
                 data["timeoutMs"] = self
-                    .agents
+                    .agents()
                     .iter()
                     .find(|a| a["id"] == agent)
                     .and_then(|a| a.get("timeoutMs"))
                     .cloned()
-                    .unwrap_or(json!(900000));
+                    .unwrap_or(json!(default_timeout()));
             }
             if let Some(timeout) = policy.as_ref().and_then(|p| p["timeoutMs"].as_u64()) {
                 data["timeoutMs"] =
                     json!(data["timeoutMs"].as_u64().unwrap_or(timeout).min(timeout));
+            }
+            let recorded = match context {
+                RouteContext::Team(team) => team.role,
+                _ => role,
+            };
+            if let Some(role) = recorded {
+                record_role(&mut data, role);
+            }
+            // The pin is enforced from the stored request and, as in Python, not listed.
+            if let Some(data) = data.as_object_mut() {
+                data.retain(|k, _| !pinned(k));
+            }
+            // The request keeps the caller's spelling for replays; the task runs in the real path.
+            if let Some(cwd) = cwd {
+                data["cwd"] = json!(cwd);
             }
             data["id"] = json!(id);
             if data.get("rootTaskId").is_none() {
@@ -842,11 +1676,66 @@ impl Engine {
                 data["depth"] = json!(0);
             }
             data["status"] = json!("queued");
+            data["notify"] = json!(notify_mode);
+            data["urgency"] = json!(body
+                .get("urgency")
+                .and_then(Value::as_str)
+                .unwrap_or("routine"));
             data["createdAt"] = json!(now());
             if data.get("sessionId").is_none() {
                 data["sessionId"] = json!(uuid::Uuid::new_v4().to_string());
             }
-            if self.journal.record(&data).is_err() {
+            if queue_for_barrier {
+                let submitter = worker_id
+                    .as_ref()
+                    .map(|w| format!("worker:{w}"))
+                    .unwrap_or_else(|| crate::intake_queue::owner_submitter(&self.state_dir));
+                let workspace_id = workspace
+                    .as_deref()
+                    .map(|w| std::fs::canonicalize(w).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| w.to_owned()))
+                    .unwrap_or_default();
+                let client_task_id = body["requestId"].as_str().map(str::to_owned).unwrap_or_else(|| id.clone());
+                let fp = crate::intake_queue::fingerprint(&request);
+                let receipt_at = data["createdAt"].as_str().unwrap_or("").to_owned();
+                let stored = json!({"data":data,"request":request}).to_string();
+                return match self.intake.enqueue(&submitter, &workspace_id, &client_task_id, &fp, &stored, &id, &receipt_at) {
+                    Ok(enq) => {
+                        let shape = self.intake.current_entry(&enq.task_id).ok().flatten().map(|e| e.visible()).or_else(|| self.intake.get_dedupe_by_task(&enq.task_id).ok().flatten().map(|e| e.visible())).unwrap_or_else(|| visible(&data, false));
+                        (if enq.replay { 200 } else { 202 }, shape)
+                    }
+                    Err(crate::intake_queue::EnqueueError::Conflict) => (409, json!({"error":"request_id_conflict"})),
+                    Err(crate::intake_queue::EnqueueError::Full) => (429, json!({"error":"intake_queue_full"})),
+                    Err(crate::intake_queue::EnqueueError::StorageFull(m)) => (507, json!({"error":"intake_storage_full","message":m})),
+                    Err(crate::intake_queue::EnqueueError::Other(m)) => (500, json!({"error":"intake_unavailable","message":m})),
+                };
+            }
+            if !matches!(context, RouteContext::Workflow(..)) {
+                if let Some(req_id) = body["requestId"].as_str().map(str::to_owned) {
+                    let submitter = match context {
+                        RouteContext::Team(team) => format!("team:{}:{}", team.run, team.participant),
+                        _ => worker_id.as_ref().map(|w| format!("worker:{w}")).unwrap_or_else(|| crate::intake_queue::owner_submitter(&self.state_dir)),
+                    };
+                    let workspace_id = workspace.as_deref().map(|w| std::fs::canonicalize(w).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| w.to_owned())).unwrap_or_default();
+                    let fp = crate::intake_queue::fingerprint(&request);
+                    let receipt_at = data["createdAt"].as_str().unwrap_or("").to_owned();
+                    match self.intake.reserve_normal(&submitter, &workspace_id, &req_id, &fp, &id, &receipt_at, &data.to_string()) {
+                        Ok(enq) if enq.replay => {
+                            if let Some(existing) = s.tasks.get(&enq.task_id) { return (200, visible(&existing.data, false)); }
+                            if let Ok(Some(e)) = self.intake.current_entry(&enq.task_id) { return (200, e.visible()); }
+                            if let Ok(Some(e)) = self.intake.get_dedupe_by_task(&enq.task_id) { return (200, e.visible()); }
+                            return (200, visible(&data, false));
+                        }
+                        Ok(_) => {}
+                        Err(crate::intake_queue::EnqueueError::Conflict) => return (409, json!({"error":"request_id_conflict"})),
+                        Err(crate::intake_queue::EnqueueError::StorageFull(m)) => return (507, json!({"error":"intake_storage_full","message":m})),
+                        Err(crate::intake_queue::EnqueueError::Other(m)) => return (500, json!({"error":"intake_unavailable","message":m})),
+                        Err(crate::intake_queue::EnqueueError::Full) => return (429, json!({"error":"intake_queue_full"})),
+                    }
+                }
+            }
+            let delegator = worker_id.clone().unwrap_or_else(|| "owner".into());
+            if self.journal.record(&data, &delegator).is_err() {
+                let _ = self.intake.release_reservation(&id);
                 return (500, json!({"error":"journal_error"}));
             }
             self.record_team(&data);
@@ -856,16 +1745,26 @@ impl Engine {
                 Task {
                     data: data.clone(),
                     request,
+                    team: match context {
+                        RouteContext::Team(team) => Some(TeamAdmission {
+                            role: team.role.cloned().unwrap_or(Value::Null),
+                            channel: entry["communication"] != "none",
+                        }),
+                        _ => None,
+                    },
                     cancel: cancel.clone(),
                     token: None,
                     active: false,
+                    http: false,
                     team_revoked: false,
+                    delegator,
                     policy,
                     workspace,
                     session_scope,
                 },
             );
             s.queue.push_back(id.clone());
+            drop(admission);
             self.drain(&mut s);
             if let Some(ms) = body["waitMs"].as_u64() {
                 let deadline = Instant::now() + Duration::from_millis(ms);
@@ -902,6 +1801,20 @@ impl Engine {
                 })
                 .map(|t| visible(&t.data, false))
                 .collect();
+            if query.get("status").is_none_or(|v| v == "queued") {
+                let known: std::collections::HashSet<String> = tasks.iter().filter_map(|t| t["id"].as_str().map(str::to_owned)).collect();
+                if let Ok(entries) = self.intake.list_queued(1000) {
+                    for e in entries {
+                        if known.contains(&e.task_id) { continue; }
+                        if let Some(w) = worker_id.as_ref() {
+                            if e.request()["parentTaskId"] != *w { continue; }
+                        }
+                        let shape = e.visible();
+                        if query.get("sessionId").is_some_and(|v| shape["sessionId"] != *v) { continue; }
+                        tasks.push(shape);
+                    }
+                }
+            }
             tasks.sort_by(|a, b| b["createdAt"].as_str().cmp(&a["createdAt"].as_str()));
             tasks.truncate(
                 query
@@ -916,9 +1829,29 @@ impl Engine {
                 .strip_suffix("/cancel")
                 .map(|v| (v, true))
                 .unwrap_or((rest, false));
+            let cancel_request = (cancel && method == "POST") || (!cancel && method == "DELETE");
+            let _dispatch = cancel_request.then(crate::session_resume::lock_dispatch);
             let mut s = self.state.lock().unwrap();
             if !s.tasks.contains_key(id) {
-                return (404, json!({"error":"unknown_task"}));
+                return match self.intake.current_entry(id) {
+                    Ok(Some(entry)) => {
+                        if worker_id.as_ref().is_some_and(|w| entry.request()["parentTaskId"] != *w) {
+                            (403, json!({"error":"forbidden"}))
+                        } else if cancel_request {
+                            match self.intake.cancel_entry(id, &now()) {
+                                Ok(Some(cancelled)) if cancelled.status == "cancelled" => (200, cancelled.visible()),
+                                Ok(_) => (200, entry.visible()),
+                                Err(m) => (500, json!({"error":"intake_unavailable","message":m})),
+                            }
+                        } else if !cancel && method == "GET" {
+                            (200, entry.visible())
+                        } else {
+                            (404, json!({"error":"not_found"}))
+                        }
+                    }
+                    Ok(None) => (404, json!({"error":"unknown_task"})),
+                    Err(m) => (500, json!({"error":"intake_unavailable","message":m})),
+                };
             }
             if worker_id
                 .as_ref()
@@ -926,28 +1859,67 @@ impl Engine {
             {
                 return (403, json!({"error":"forbidden"}));
             }
-            if (cancel && method == "POST") || (!cancel && method == "DELETE") {
-                let t = s.tasks.get_mut(id).unwrap();
-                if !terminal(&t.data) {
-                    t.token = None;
-                    t.cancel.store(true, Ordering::SeqCst);
-                    t.data["status"] = json!("cancelled");
-                    t.data["finishedAt"] = json!(now());
-                    self.record_team(&t.data);
-                    if self.journal.record(&t.data).is_err() {
-                        eprintln!("relay: failed to record task transition");
+            if cancel_request {
+                let order = subtree_ids(&s, id);
+                let wanted: std::collections::HashSet<&str> =
+                    order.iter().map(String::as_str).collect();
+                let finished = now();
+                let mut stale = Vec::new();
+                let mut result = Value::Null;
+                for task_id in &order {
+                    let Some(t) = s.tasks.get_mut(task_id) else {
+                        continue;
+                    };
+                    if terminal(&t.data) {
+                        if task_id != id && t.data["status"] != "cancelled" {
+                            t.data["stale"] = json!(true);
+                            t.data["supersededBy"] = json!(id);
+                            stale.push(task_id.clone());
+                        }
+                    } else {
+                        let was_running = t.data["status"] == "running";
+                        t.token = None;
+                        if t.data.get("teamId").is_some() {
+                            t.team_revoked = true;
+                        }
+                        t.cancel.store(true, Ordering::SeqCst);
+                        t.data["status"] = json!("cancelled");
+                        t.data["finishedAt"] = json!(finished.clone());
+                        t.data["cancelledBy"] = json!(id);
+                        if was_running {
+                            t.data["cancellation"] = json!(if t.http {
+                                "request_only"
+                            } else {
+                                "process_signal"
+                            });
+                            t.data["cancellationConfirmed"] = json!(false);
+                        } else {
+                            t.data["cancellationConfirmed"] = json!(true);
+                        }
+                        self.record_team(&t.data);
+                        if self.journal.record(&t.data, &t.delegator).is_err() {
+                            eprintln!("relay: failed to record task transition");
+                        }
+                        let _ = self.intake.update_task_status(task_id, "cancelled");
                     }
-                    self.changed.notify_all();
+                    if task_id == id {
+                        result = visible(&t.data, false);
+                    }
                 }
-                let result = visible(&t.data, false);
-                s.queue.retain(|queued| queued != id);
+                if !stale.is_empty() {
+                    if let Err(e) = self.journal.mark_stale(&stale) {
+                        eprintln!("relay: failed to mark stale outcomes: {e}");
+                    }
+                }
+                s.queue.retain(|queued| !wanted.contains(queued.as_str()));
+                self.changed.notify_all();
                 return (200, result);
             }
             if !cancel && method == "GET" {
                 if query.get("waitMs").is_some_and(|v| {
                     v.parse::<u64>()
                         .ok()
-                        .filter(|n| (1..=600000).contains(n))
+                        .filter(|n| (1..=max_wait_ms()).contains(n))
                         .is_none()
                 }) {
                     return (400, json!({"error":"invalid_wait"}));
@@ -989,14 +1961,66 @@ mod tests {
         Task {
             data: json!({"id":id,"rootTaskId":root,"status":status,"createdAt":id}),
             request: json!({}),
+            team: None,
             cancel: Arc::new(AtomicBool::new(false)),
             token: None,
             active,
+            http: false,
             team_revoked: false,
+            delegator: "owner".into(),
             policy: None,
             workspace: None,
             session_scope: None,
         }
+    }
+    #[test]
+    fn a_host_without_sandbox_exec_refuses_a_sandboxed_read_only_task() {
+        crate::sandbox::EXEC.set("/nonexistent/sandbox-exec");
+        let dir = std::env::temp_dir().join(format!("relay-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let agent = json!({"id":"boxed","type":"command","command":"/bin/echo","cwd":"/","readOnly":{"sandbox":true}});
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let engine = Engine::new(vec![agent.clone()], journal, &dir).unwrap();
+        let body = json!({"agentId":"boxed","input":"x","readOnly":true});
+        let (status, reply) = engine.route("POST", "/v1/tasks", &BTreeMap::new(), body, None);
+        assert_eq!((status, &reply["message"]), (400, &json!("agent boxed runs read-only tasks under sandbox-exec, which is available on macOS only")));
+        assert_eq!(listing(&agent)["readOnly"], "unsupported");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn a_queued_sandboxed_task_is_not_run_once_nothing_names_a_cwd() {
+        let agent = json!({"id":"boxed","type":"command","command":"/bin/echo","readOnly":{"sandbox":true}});
+        let data = json!({"input":"--looks-like-an-option","readOnly":true});
+        if !crate::sandbox::available() {
+            assert_eq!(entry_refusal(&agent, &data).unwrap().0, "read_only_unsupported");
+            return;
+        }
+        assert_eq!(entry_refusal(&agent, &data).unwrap().0, "cwd_required");
+        let mut with_cwd = agent.clone();
+        with_cwd["cwd"] = json!("/");
+        // A profile with no args has nothing for the input to override.
+        assert_eq!(entry_refusal(&with_cwd, &data), None);
+    }
+    // Public submissions refuse readOnly here, so only a team task can wait with it.
+    #[test]
+    fn a_queued_read_only_task_is_not_run_once_a_reload_drops_the_profile() {
+        let dir = std::env::temp_dir().join(format!("relay-reload-{}", uuid::Uuid::new_v4()));
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let guarded = json!({"id":"echo","type":"command","command":"/bin/echo","readOnly":{"args":["-n"]}});
+        let engine = Engine::new(vec![guarded], journal, &dir).unwrap();
+        // Over HTTP nothing could keep the promise.
+        engine.set_agents(vec![json!({"id":"echo","type":"http","url":"http://127.0.0.1:9/"})]);
+        let mut s = engine.state.lock().unwrap();
+        let mut queued = task("t", "t", "queued", false);
+        queued.data["agentId"] = json!("echo");
+        queued.data["readOnly"] = json!(true);
+        s.tasks.insert("t".into(), queued);
+        s.queue.push_back("t".into());
+        engine.drain(&mut s);
+        assert_eq!(s.tasks["t"].data["status"], "failed");
+        assert!(s.tasks["t"].data["error"].as_str().unwrap().starts_with("read_only_unsupported: "));
+        drop(s);
+        std::fs::remove_dir_all(dir).ok();
     }
     #[test]
     fn team_writer_isolates_attempt_failures_and_flushes_in_order() {
@@ -1144,11 +2168,331 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
+    fn drain_cancels_queued_child_of_cancelled_parent_without_starting_it() {
+        let dir = std::env::temp_dir().join(format!("relay-drain-{}", uuid::Uuid::new_v4()));
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let engine = Engine::new(vec![], journal, &dir).unwrap();
+        {
+            let mut state = engine.state.lock().unwrap();
+            let mut parent = task("parent", "parent", "cancelled", false);
+            parent.data["finishedAt"] = json!("2024-01-01T00:00:00Z");
+            let mut child = task("child", "parent", "queued", false);
+            child.data["parentTaskId"] = json!("parent");
+            child.data["agentId"] = json!("missing");
+            state.tasks.insert("parent".into(), parent);
+            state.tasks.insert("child".into(), child);
+            state.queue.push_back("child".into());
+            engine.drain(&mut state);
+            let child = state.tasks.get("child").unwrap();
+            assert_eq!(child.data["status"], "cancelled");
+            assert_eq!(child.data["cancelledBy"], "parent");
+            assert_eq!(child.data["cancellationConfirmed"], true);
+            assert_eq!(state.active, 0);
+            assert!(state.queue.is_empty());
+        }
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn barrier_submission_is_durable_queued_and_cancellable() {
+        let dir = std::env::temp_dir().join(format!("relay-barrier-queue-{}", uuid::Uuid::new_v4()));
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true"})], journal, &dir).unwrap();
+        engine.update_gate.lock().barrier = Some(json!({"transactionId":"tx1"}));
+        let (status, body) = engine.route("POST", "/v1/tasks", &BTreeMap::new(), json!({"agentId":"echo","input":"hi","requestId":"r1"}), None);
+        assert_eq!(status, 202, "{body}");
+        assert_eq!(body["durableQueued"], json!(true));
+        assert_eq!(body["status"], json!("queued"));
+        let id = body["id"].as_str().unwrap().to_owned();
+        let (s2, st) = engine.route("GET", "/v1/status", &BTreeMap::new(), json!({}), None);
+        assert_eq!(s2, 200);
+        assert_eq!(st["durableQueued"], json!(1));
+        let (s3, got) = engine.route("GET", &format!("/v1/tasks/{id}"), &BTreeMap::new(), json!({}), None);
+        assert_eq!(s3, 200);
+        assert_eq!(got["durableQueued"], json!(true));
+        let mut q = BTreeMap::new(); q.insert("status".into(), "queued".into());
+        let (_, list) = engine.route("GET", "/v1/tasks", &q, json!({}), None);
+        assert_eq!(list["tasks"].as_array().unwrap().len(), 1);
+        let (s4, cancelled) = engine.route("DELETE", &format!("/v1/tasks/{id}"), &BTreeMap::new(), json!({}), None);
+        assert_eq!(s4, 200);
+        assert_eq!(cancelled["status"], json!("cancelled"));
+        let (_, list2) = engine.route("GET", "/v1/tasks", &q, json!({}), None);
+        assert_eq!(list2["tasks"].as_array().unwrap().len(), 0);
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn normal_retry_crosses_restart_through_durable_dedupe() {
+        let dir = std::env::temp_dir().join(format!("relay-dedupe-restart-{}", uuid::Uuid::new_v4()));
+        let agents = || vec![json!({"id":"echo","type":"command","command":"/bin/true"})];
+        let id;
+        {
+            let journal = crate::journal::Journal::open(&dir).unwrap();
+            let engine = Engine::new(agents(), journal, &dir).unwrap();
+            let (status, body) = engine.route("POST", "/v1/tasks", &BTreeMap::new(), json!({"agentId":"echo","input":"hi","requestId":"cross-1","waitMs":5000}), None);
+            assert_eq!(status, 200, "{body}");
+            id = body["id"].as_str().unwrap().to_owned();
+            assert!(matches!(body["status"].as_str(), Some("completed" | "failed")), "{body}");
+            // The reply comes before the launch thread lets go of the engine, and with it the
+            // journal lock the reopen below needs.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::sync::Arc::strong_count(&engine) > 1 {
+                assert!(std::time::Instant::now() < deadline, "the launch thread kept the engine");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        // The finished task's thread can hold the old engine, and so its journal, a moment longer.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let journal = loop {
+            match crate::journal::Journal::open(&dir) {
+                Err(_) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(10)),
+                opened => break opened.unwrap(),
+            }
+        };
+        let engine = Engine::new(agents(), journal, &dir).unwrap();
+        let (status, replay) = engine.route("POST", "/v1/tasks", &BTreeMap::new(), json!({"agentId":"echo","input":"hi","requestId":"cross-1"}), None);
+        assert_eq!(status, 200, "{replay}");
+        assert_eq!(replay["id"], json!(id));
+        let (status, conflict) = engine.route("POST", "/v1/tasks", &BTreeMap::new(), json!({"agentId":"echo","input":"changed","requestId":"cross-1"}), None);
+        assert_eq!(status, 409);
+        assert_eq!(conflict["error"], json!("request_id_conflict"));
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn a_crash_settles_reserved_keys_from_the_journal() {
+        let dir = std::env::temp_dir().join(format!("relay-dedupe-crash-{}", uuid::Uuid::new_v4()));
+        let agents = || vec![json!({"id":"echo","type":"command","command":"/bin/true"})];
+        let at = &now();
+        let request = |key: &str| json!({"agentId":"echo","input":"hi","requestId":key});
+        {
+            // The state a killed relay leaves: rows still open, tasks still running in the journal.
+            let journal = crate::journal::Journal::open(&dir).unwrap();
+            let intake = crate::intake_queue::IntakeQueue::open(&dir).unwrap();
+            let owner = crate::intake_queue::owner_submitter(&dir);
+            for key in ["ran", "never-started", "from-queue"] {
+                let task = json!({"id":format!("task-{key}"),"agentId":"echo","status":"running","createdAt":at,"startedAt":at});
+                let fp = crate::intake_queue::fingerprint(&request(key));
+                if key == "from-queue" {
+                    let stored = json!({"data":request(key),"request":request(key)}).to_string();
+                    intake.enqueue(&owner, "", key, &fp, &stored, "task-from-queue", at).unwrap();
+                    intake.commit_transfer("task-from-queue", "xfer", at, &stored).unwrap();
+                    intake.mark_dispatched("task-from-queue").unwrap();
+                } else {
+                    intake.reserve_normal(&owner, "", key, &fp, &format!("task-{key}"), at, &request(key).to_string()).unwrap();
+                }
+                if key != "never-started" { journal.record(&task, "owner").unwrap(); }
+            }
+        }
+        let engine = Engine::new(agents(), crate::journal::Journal::open(&dir).unwrap(), &dir).unwrap();
+        for key in ["ran", "from-queue"] {
+            let (status, replay) = engine.route("POST", "/v1/tasks", &BTreeMap::new(), request(key), None);
+            assert_eq!((status, &replay["id"], &replay["status"]), (200, &json!(format!("task-{key}")), &json!("interrupted")), "{replay}");
+            assert!(replay.get("durableQueued").is_none(), "{replay}");
+        }
+        assert_eq!(engine.route("GET", "/v1/tasks/task-from-queue", &BTreeMap::new(), json!({}), None).1["status"], json!("interrupted"));
+        let (status, fresh) = engine.route("POST", "/v1/tasks", &BTreeMap::new(), request("never-started"), None);
+        assert_eq!(status, 202, "{fresh}");
+        assert_ne!(fresh["id"], json!("task-never-started"), "nothing ran, so the retry must start the work");
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn committed_transfer_recovery_reapplies_authorization_checks() {
+        let dir = std::env::temp_dir().join(format!("relay-transfer-auth-{}", uuid::Uuid::new_v4()));
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true"})], journal, &dir).unwrap();
+        let req = json!({"agentId":"echo","input":"child","parentTaskId":"missing-parent"});
+        let fp = crate::intake_queue::fingerprint(&req);
+        let stored = json!({"data": req, "request": req}).to_string();
+        engine.intake.enqueue("worker:missing-parent", "", "w-committed", &fp, &stored, "t-committed", "2026-01-01T00:00:00+00:00").unwrap();
+        engine.intake.commit_transfer("t-committed", "xfer-committed", "2026-01-01T00:01:00+00:00", &stored).unwrap();
+        // Recovery after a crash/restart must not adopt a committed transfer
+        // whose submitter is no longer authorized.
+        assert_eq!(engine.drain_intake(), 0);
+        let entry = engine.intake.get_entry("t-committed").unwrap().unwrap();
+        assert_eq!(entry.status, "failed");
+        assert_eq!(entry.failure.as_deref(), Some("unauthorized_parent"));
+        assert!(engine.task_snapshot().is_empty(), "unauthorized committed transfer was not launched");
+        assert!(engine.intake.list_transfers("committed").unwrap().is_empty());
+        assert_eq!(engine.drain_intake(), 0, "rejected transfer is not retried");
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn drain_adopts_queued_entry_once_with_same_id() {
+        let dir = std::env::temp_dir().join(format!("relay-drain-intake-{}", uuid::Uuid::new_v4()));
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true"})], journal, &dir).unwrap();
+        engine.update_gate.lock().barrier = Some(json!({"transactionId":"tx1"}));
+        let (status, body) = engine.route("POST", "/v1/tasks", &BTreeMap::new(), json!({"agentId":"echo","input":"hi","requestId":"q1"}), None);
+        assert_eq!(status, 202, "{body}");
+        let id = body["id"].as_str().unwrap().to_owned();
+        engine.update_gate.lock().barrier = None;
+        assert_eq!(engine.drain_intake(), 1);
+        assert!(engine.task_snapshot().iter().any(|t| t["id"] == id));
+        assert_eq!(engine.intake.get_entry(&id).unwrap().unwrap().status, "transferred");
+        assert_eq!(engine.drain_intake(), 0);
+        let (s2, replay) = engine.route("POST", "/v1/tasks", &BTreeMap::new(), json!({"agentId":"echo","input":"hi","requestId":"q1"}), None);
+        assert_eq!(s2, 200, "{replay}");
+        assert_eq!(replay["id"], json!(id));
+        assert_eq!(engine.task_snapshot().iter().filter(|t| t["requestId"] == "q1").count(), 1);
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn drain_never_launches_cancelled_or_unauthorized_entries() {
+        let dir = std::env::temp_dir().join(format!("relay-drain-reject-{}", uuid::Uuid::new_v4()));
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true"})], journal, &dir).unwrap();
+        engine.update_gate.lock().barrier = Some(json!({"transactionId":"tx1"}));
+        let (_, body) = engine.route("POST", "/v1/tasks", &BTreeMap::new(), json!({"agentId":"echo","input":"hi","requestId":"qc"}), None);
+        let cancelled_id = body["id"].as_str().unwrap().to_owned();
+        let (cs, _) = engine.route("DELETE", &format!("/v1/tasks/{cancelled_id}"), &BTreeMap::new(), json!({}), None);
+        assert_eq!(cs, 200);
+        let data = json!({"agentId":"echo","input":"hi","parentTaskId":"missing-parent","sessionId":"s","id":"craft-task","status":"queued","createdAt":"2026-01-01T00:00:00+00:00"});
+        let req = json!({"agentId":"echo","input":"hi","parentTaskId":"missing-parent","sessionId":"s"});
+        let stored = json!({"data":data,"request":req}).to_string();
+        let fp = crate::intake_queue::fingerprint(&json!({"agentId":"echo","input":"hi","parentTaskId":"missing-parent","sessionId":"s"}));
+        engine.intake.enqueue("worker:missing-parent", "", "craft-1", &fp, &stored, "craft-task", "2026-01-01T00:00:00+00:00").unwrap();
+        engine.update_gate.lock().barrier = None;
+        assert_eq!(engine.drain_intake(), 0);
+        assert!(!engine.task_snapshot().iter().any(|t| t["id"] == cancelled_id || t["id"] == "craft-task"));
+        let failed = engine.intake.get_entry("craft-task").unwrap().unwrap();
+        assert_eq!(failed.status, "failed");
+        assert_eq!(failed.failure.as_deref(), Some("unauthorized_parent"));
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn a_queued_child_does_not_take_a_policy_scope_from_its_cwd() {
+        let dir = std::env::temp_dir().join(format!("relay-drain-scope-{}", uuid::Uuid::new_v4()));
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let cwd = std::fs::canonicalize(&dir).unwrap().to_str().unwrap().to_owned();
+        let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true","allowedRoots":[cwd],"delegateTo":["echo"]})], journal, &dir).unwrap();
+        let mut parent = task("parent", "parent", "running", true);
+        parent.data["agentId"] = json!("echo");
+        engine.state.lock().unwrap().tasks.insert("parent".into(), parent);
+        for (submitter, id, scope) in [("worker:parent", "child", None), ("owner", "own", Some(&cwd))] {
+            let mut request = json!({"agentId":"echo","input":"hi","cwd":cwd});
+            if submitter != "owner" { request["parentTaskId"] = json!("parent"); }
+            let fp = crate::intake_queue::fingerprint(&request);
+            let stored = json!({"data":request,"request":request}).to_string();
+            engine.intake.enqueue(submitter, "", id, &fp, &stored, id, "2026-01-01T00:00:00+00:00").unwrap();
+            assert_eq!(engine.drain_intake(), 1, "{:?}", engine.intake.get_entry(id).unwrap().unwrap().failure);
+            assert_eq!(engine.state.lock().unwrap().tasks[id].workspace.as_ref(), scope, "{id}");
+        }
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn crash_after_transfer_commit_recovers_exactly_once() {
+        let dir = std::env::temp_dir().join(format!("relay-drain-crash-{}", uuid::Uuid::new_v4()));
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true"})], journal, &dir).unwrap();
+        engine.update_gate.lock().barrier = Some(json!({"transactionId":"tx1"}));
+        let (_, body) = engine.route("POST", "/v1/tasks", &BTreeMap::new(), json!({"agentId":"echo","input":"hi","requestId":"qx"}), None);
+        let id = body["id"].as_str().unwrap().to_owned();
+        let entry = engine.intake.get_entry(&id).unwrap().unwrap();
+        engine.intake.commit_transfer(&id, "transfer-1", "2026-01-01T00:01:00+00:00", &entry.request_json).unwrap();
+        engine.update_gate.lock().barrier = None;
+        assert_eq!(engine.drain_intake(), 1);
+        assert_eq!(engine.drain_intake(), 0);
+        assert_eq!(engine.task_snapshot().iter().filter(|t| t["id"] == id).count(), 1);
+        assert_eq!(engine.intake.list_transfers("dispatched").unwrap().len(), 1);
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn cancelling_a_transfer_the_engine_has_not_adopted_stops_it() {
+        let dir = std::env::temp_dir().join(format!("relay-cancel-transfer-{}", uuid::Uuid::new_v4()));
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true"})], journal, &dir).unwrap();
+        let request = json!({"agentId":"echo","input":"hi"});
+        let stored = json!({"data":request,"request":request}).to_string();
+        for id in ["before-drain", "during-drain"] {
+            engine.intake.enqueue("owner", "", id, &crate::intake_queue::fingerprint(&request), &stored, id, &now()).unwrap();
+            engine.intake.commit_transfer(id, "xfer", &now(), &stored).unwrap();
+        }
+        let in_hand = engine.intake.get_entry("during-drain").unwrap().unwrap();
+        for id in ["before-drain", "during-drain"] {
+            let (status, body) = engine.route("DELETE", &format!("/v1/tasks/{id}"), &BTreeMap::new(), json!({}), None);
+            assert_eq!((status, &body["status"]), (200, &json!("cancelled")), "{body}");
+        }
+        assert!(!engine.adopt_entry(&in_hand).unwrap(), "the drain already held this entry when it was cancelled");
+        assert_eq!(engine.drain_intake(), 0);
+        assert!(engine.task_snapshot().is_empty());
+        for id in ["before-drain", "during-drain"] {
+            assert_eq!(engine.route("GET", &format!("/v1/tasks/{id}"), &BTreeMap::new(), json!({}), None).1["status"], json!("cancelled"));
+        }
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn a_failed_journal_write_leaves_the_transfer_for_the_next_drain() {
+        let dir = std::env::temp_dir().join(format!("relay-adopt-journal-{}", uuid::Uuid::new_v4()));
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true"})], journal, &dir).unwrap();
+        let request = json!({"agentId":"echo","input":"hi"});
+        let stored = json!({"data":request,"request":request}).to_string();
+        engine.intake.enqueue("owner", "", "k", &crate::intake_queue::fingerprint(&request), &stored, "t1", &now()).unwrap();
+        let db = rusqlite::Connection::open(dir.join("executions.sqlite3")).unwrap();
+        db.execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON tasks BEGIN SELECT RAISE(ABORT,'disk'); END;").unwrap();
+        assert_eq!(engine.drain_intake(), 0);
+        assert!(engine.task_snapshot().is_empty());
+        db.execute_batch("DROP TRIGGER refuse;").unwrap();
+        assert_eq!(engine.drain_intake(), 1);
+        assert!(engine.task_snapshot().iter().any(|t| t["id"] == "t1"));
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn drain_rejects_revoked_and_unknown_submitters_and_marks_ambiguous_transfers() {
+        let dir = std::env::temp_dir().join(format!("relay-intake-reject-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let engine = Engine::new(vec![json!({"id":"echo","type":"bogus-test-agent"})], journal, &dir).unwrap();
+        let fp = crate::intake_queue::fingerprint;
+        let at = "2026-01-01T00:00:00+00:00";
+        // Worker whose parent task no longer runs: revoked at drain.
+        let worker_req = json!({"agentId":"echo","input":"child","parentTaskId":"parent-1"});
+        engine.intake.enqueue("worker:parent-1", "", "w1", &fp(&worker_req), &worker_req.to_string(), "t-worker", at).unwrap();
+        // Team submitters are never authorized on the queued path.
+        let team_req = json!({"agentId":"echo","input":"team"});
+        engine.intake.enqueue("team:t1:p1", "", "t1", &fp(&team_req), &team_req.to_string(), "t-team", at).unwrap();
+        // Unknown agent is incompatible with the restored version.
+        let unknown_req = json!({"agentId":"missing","input":"x"});
+        engine.intake.enqueue("owner", "", "u1", &fp(&unknown_req), &unknown_req.to_string(), "t-unknown", at).unwrap();
+        // A committed transfer with a malformed application payload is
+        // revalidated on recovery and fails closed instead of being adopted.
+        engine.intake.enqueue("owner", "", "a1", &fp(&team_req), "123", "t-bad-committed", at).unwrap();
+        engine.intake.commit_transfer("t-bad-committed", "xfer-bad", at, "123").unwrap();
+        // An unadoptable committed transfer surfaced for reconciliation is
+        // never relaunched by a later drain.
+        engine.intake.enqueue("owner", "", "a2", &fp(&team_req), &team_req.to_string(), "t-ambiguous", at).unwrap();
+        engine.intake.mark_ambiguous("t-ambiguous", "adoption_failed").unwrap();
+        assert_eq!(engine.drain_intake(), 0, "nothing adopted");
+        assert_eq!(engine.intake.get_entry("t-worker").unwrap().unwrap().status, "failed");
+        assert_eq!(engine.intake.get_entry("t-worker").unwrap().unwrap().failure.as_deref(), Some("unauthorized_parent"));
+        assert_eq!(engine.intake.get_entry("t-team").unwrap().unwrap().failure.as_deref(), Some("unauthorized_submitter"));
+        assert_eq!(engine.intake.get_entry("t-unknown").unwrap().unwrap().failure.as_deref(), Some("unknown_agent"));
+        assert_eq!(engine.intake.get_entry("t-bad-committed").unwrap().unwrap().status, "failed");
+        assert_eq!(engine.intake.get_entry("t-bad-committed").unwrap().unwrap().failure.as_deref(), Some("unknown_agent"));
+        assert!(engine.intake.list_transfers("committed").unwrap().is_empty(), "rejected committed transfer is retired from recovery");
+        assert_eq!(engine.intake.ambiguous_count().unwrap(), 1, "intakeAmbiguous surfaces the unresolved transfer");
+        assert_eq!(engine.intake.list_queued(10).unwrap().len(), 0);
+        assert!(engine.task_snapshot().is_empty(), "no rejected work was launched");
+        assert_eq!(engine.drain_intake(), 0, "second drain relaunches nothing");
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
     fn retention_evicts_only_inactive_terminal_trees() {
         let mut s = State {
             tasks: HashMap::new(),
             queue: VecDeque::new(),
             active: 0,
+            reserved: HashSet::new(),
         };
         s.tasks
             .insert("a".into(), task("a", "a", "completed", false));
@@ -1158,5 +2502,20 @@ mod tests {
         s.tasks.get_mut("b").unwrap().active = false;
         assert!(make_room(&mut s, 2));
         assert!(s.tasks.is_empty());
+    }
+    #[test]
+    fn a_link_without_a_target_resolves_to_the_name_it_gives() {
+        let dir = std::env::temp_dir().join(format!("relay-links-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let dir = std::fs::canonicalize(dir).unwrap();
+        let [dangling, looping] = [("dangling", "nowhere"), ("a", "a/../a")].map(|(name, target)| {
+            std::os::unix::fs::symlink(target, dir.join(name)).unwrap();
+            dir.join(name)
+        });
+        assert_eq!(realpath(&dangling), dir.join("nowhere"));
+        let (sender, resolved) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sender.send(realpath(&looping)));
+        assert!(resolved.recv_timeout(Duration::from_secs(5)).is_ok(), "a loop must end");
+        std::fs::remove_dir_all(dir).ok();
     }
 }

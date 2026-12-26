@@ -22,9 +22,8 @@ The installed timer runs only the bounded canonical release metadata checker. It
 validated offer in a local cache without marking it as offered. On POSIX, the cache uses
 restrictive directory and file permissions and serializes whole transactions across processes;
 elsewhere it relies on the operating system's user-cache defaults and atomic replacement,
-without cross-process deduplication. MCP initialization reads and
-validates that cache without network access, then offers at most one version and canonical
-release URL notice per version to the client. Release notes are returned only by an explicit
+without cross-process deduplication. MCP initialization never reads that cache or mentions a
+release (#721). Release notes are returned only by an explicit
 `check_updates` call as bounded data. Neither path installs a release, pulls source, restarts
 the relay, or implies an update-now capability. Older timer definitions keep running the
 legacy pull/restart script until the owner reruns the installer; the manual script remains a

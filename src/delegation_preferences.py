@@ -30,6 +30,7 @@ _LIMITS = {"concurrency": (1, 100), "maxTasks": (1, 1000), "maxDepth": (0, 20),
            "timeoutMs": (1, 86400000), "retries": (0, 100), "reviewers": (0, 100)}
 _TTL = 86400
 _LOCK = threading.RLock()
+_NOTIFICATION_MODES = {"automatic", "silent", "completion", "failure", "attention", "all"}
 
 
 def _path():
@@ -39,6 +40,65 @@ def _path():
 
 def _empty():
     return {"version": 1, "revision": 0, "policies": {}, "history": [], "proposals": []}
+
+
+def _native_path(path=None):
+    # Sibling store for native-only fields (notificationMode). Prior Python
+    # runtimes ignore this file and reject unknown fields in the shared one,
+    # so native runtimes must never persist notificationMode in the shared file.
+    path = path or _path()
+    if path.suffix == ".json":
+        return path.with_name(path.stem + ".native.json")
+    return path.with_name(path.name + ".native.json")
+
+
+def _empty_native():
+    return {"version": 1, "policies": {}, "proposals": []}
+
+
+def _validate_native(data):
+    if (not isinstance(data, dict) or set(data) != {"version", "policies", "proposals"}
+            or data.get("version") != 1 or not isinstance(data.get("policies"), dict)
+            or not isinstance(data.get("proposals"), list)):
+        raise ValueError("invalid delegation preferences file")
+    for scope, entry in data["policies"].items():
+        if scope != "global":
+            kind, separator, value = scope.partition(":")
+            if not separator or kind not in ("workspace", "session", "task"):
+                raise ValueError("invalid delegation preferences file")
+            _scope(**{kind if kind == "workspace" else kind + "_id": value})
+        if (not isinstance(entry, dict) or set(entry.get("changes", {})) != {"notificationMode"}
+                or (entry.get("expiresAt") is not None
+                    and type(entry["expiresAt"]) not in (int, float))):
+            raise ValueError("invalid delegation preferences file")
+        _validate(entry["changes"], allow_native=True)
+    for item in data["proposals"]:
+        if (not isinstance(item, dict) or not isinstance(item.get("id"), str)
+                or item.get("status") not in ("pending", "approved", "dismissed")
+                or not isinstance(item.get("scope"), str) or not isinstance(item.get("revision"), int)
+                or not isinstance(item.get("reason"), str)
+                or "notificationMode" not in item.get("changes", {})):
+            raise ValueError("invalid delegation preferences file")
+        scope = item["scope"]
+        if scope != "global":
+            kind, separator, value = scope.partition(":")
+            if not separator or kind not in ("workspace", "session", "task"):
+                raise ValueError("invalid delegation preferences file")
+            _scope(**{kind if kind == "workspace" else kind + "_id": value})
+        _validate(item.get("changes"), allow_native=True)
+    return data
+
+
+def _read_native(path=None):
+    path = _native_path(path)
+    try:
+        with path.open(encoding="utf-8") as stream:
+            data = json.load(stream)
+    except FileNotFoundError:
+        return _empty_native()
+    except (json.JSONDecodeError, UnicodeError) as exc:
+        raise ValueError("invalid delegation preferences file") from exc
+    return _validate_native(data)
 
 
 def _read(path):
@@ -60,7 +120,7 @@ def _read(path):
                 or not isinstance(entry.get("changes"), dict)
                 or (entry.get("expiresAt") is not None and type(entry["expiresAt"]) not in (int, float))):
             raise ValueError("invalid delegation preferences file")
-        _validate(entry["changes"])
+        _validate(entry["changes"], allow_native=True)
     for item in data["proposals"]:
         if (not isinstance(item, dict) or not isinstance(item.get("id"), str)
                 or item.get("status") not in ("pending", "approved", "dismissed")
@@ -73,8 +133,60 @@ def _read(path):
             if not separator or kind not in ("workspace", "session", "task"):
                 raise ValueError("invalid delegation preferences file")
             _scope(**{kind if kind == "workspace" else kind + "_id": value})
-        _validate(item.get("changes"))
+        _validate(item.get("changes"), allow_native=True)
+    _read_native(path)
     return data
+
+
+def _atomic_write(path, data):
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=".delegation-", delete=False) as stream:
+            temporary = stream.name
+            try:
+                os.chmod(temporary, 0o600)
+            except OSError:
+                pass
+            json.dump(data, stream, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        temporary = None
+    finally:
+        if temporary is not None:
+            os.unlink(temporary)
+
+
+def _split_native(data):
+    # Move native-only fields out of the shared document before it is
+    # written, so prior Python runtimes can still read it. Existing native
+    # policies/proposals are preserved; fields extracted from a legacy
+    # shared file win. A scope listed by reset_policy is dropped entirely.
+    shared = copy.deepcopy(data)
+    native = _read_native()
+    for scope in shared.pop("_native_remove_scopes", []):
+        native["policies"].pop(scope, None)
+    for scope, entry in list(shared["policies"].items()):
+        changes = entry.get("changes", {})
+        if "notificationMode" in changes:
+            native["policies"][scope] = {
+                "changes": {"notificationMode": changes.pop("notificationMode")},
+                "expiresAt": entry.get("expiresAt")}
+            if not changes:
+                del shared["policies"][scope]
+    kept, moved = [], []
+    native_ids = {item["id"] for item in native["proposals"]}
+    for proposal in shared["proposals"]:
+        if "notificationMode" in proposal.get("changes", {}):
+            if proposal["id"] not in native_ids:
+                moved.append(proposal)
+        else:
+            kept.append(proposal)
+    shared["proposals"] = kept
+    native["proposals"] = native["proposals"] + moved
+    return shared, native
 
 
 @contextlib.contextmanager
@@ -94,20 +206,11 @@ def _write():
             data = _read(path)
             data["policies"] = {key: entry for key, entry in data["policies"].items() if _active(entry)}
             yield data
-            temporary = None
-            try:
-                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
-                                                 prefix=".delegation-", delete=False) as stream:
-                    temporary = stream.name
-                    json.dump(data, stream, sort_keys=True)
-                    stream.write("\n")
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                os.replace(temporary, path)
-                temporary = None
-            finally:
-                if temporary is not None:
-                    os.unlink(temporary)
+            shared, native = _split_native(data)
+            existing_native = _read_native(path)
+            if native != existing_native:
+                _atomic_write(_native_path(path), native)
+            _atomic_write(path, shared)
         finally:
             if fcntl is not None:
                 fcntl.flock(fd, fcntl.LOCK_UN)
@@ -140,10 +243,14 @@ def _scope(workspace=None, session_id=None, task_id=None):
     return kind + ":" + value
 
 
-def _validate(changes):
+def _validate(changes, allow_native=False):
     if not isinstance(changes, dict) or not changes:
         raise ValueError("changes must be a nonempty object")
     allowed = set(_LIMITS) | {"profile", "mode", "routing", "guidance"}
+    if allow_native:
+        # Tolerating a stored native-only field while reading existing files
+        # is not accepting it as new Python input (see set_policy/propose).
+        allowed.add("notificationMode")
     if set(changes) - allowed:
         raise ValueError("unknown preference: " + ", ".join(sorted(map(str, set(changes) - allowed))))
     result = copy.deepcopy(changes)
@@ -154,6 +261,9 @@ def _validate(changes):
     for key, (low, high) in _LIMITS.items():
         if key in result and (type(result[key]) is not int or not low <= result[key] <= high):
             raise ValueError("invalid " + key)
+    if "notificationMode" in result and (not isinstance(result["notificationMode"], str)
+                                         or result["notificationMode"] not in _NOTIFICATION_MODES):
+        raise ValueError("invalid notificationMode")
     if "guidance" in result and (not isinstance(result["guidance"], str) or len(result["guidance"]) > 10000):
         raise ValueError("invalid guidance")
     if "routing" in result:
@@ -174,6 +284,9 @@ def _apply(target, changes):
     if "profile" in changes:
         target.update(_PRESETS[changes["profile"]])
     for key, value in changes.items():
+        if key == "notificationMode":
+            # Native-only: never expose or apply it through Python.
+            continue
         if key == "routing":
             target.setdefault("routing", {}).update(value)
         else:
@@ -258,6 +371,7 @@ def reset_policy(workspace=None, session_id=None, task_id=None):
     scope = _scope(workspace, session_id, task_id)
     with _write() as data:
         data["policies"].pop(scope, None)
+        data.setdefault("_native_remove_scopes", []).append(scope)
         data["revision"] += 1
         _audit(data, "reset", scope)
     return effective(workspace, session_id, task_id)

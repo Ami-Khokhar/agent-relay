@@ -42,21 +42,20 @@ class WorkerBoundaryTests(unittest.TestCase):
 
     def test_participant_guidance_and_missing_credentials(self):
         handle = mcp_server.create_http_handler("http://127.0.0.1:1", server_info={})
-        with unittest.mock.patch.object(mcp_server.release_discovery, "cached_notice", side_effect=AssertionError("owner notice consumed")):
-            with unittest.mock.patch.dict(os.environ, {"AGENT_RELAY_PARENT_TASK_ID": "p", "AGENT_RELAY_TEAM_TOKEN": "t"}, clear=True):
-                self.assertEqual({t["name"] for t in handle({"method": "tools/list"})["tools"]}, mcp_server.TEAM_PARTICIPANT_TOOLS)
-                instructions = handle({"method": "initialize"})["instructions"]
-                for name in ("get_team", "get_team_inbox", "ack_team_delivery", "post_team_message"):
-                    self.assertIn(name, instructions)
-                self.assertNotIn("delegate", instructions)
-            with unittest.mock.patch.dict(os.environ, {"AGENT_RELAY_PARENT_TASK_ID": "p"}, clear=True):
-                self.assertEqual(handle({"method": "tools/list"})["tools"], [])
-                self.assertIn("credential is missing", handle({"method": "initialize"})["instructions"])
-            with unittest.mock.patch.dict(os.environ, {"AGENT_RELAY_WORKER_TOKEN": "w"}, clear=True):
-                handle({"method": "initialize"})
-                for name in (None, [], {}):
-                    with self.assertRaises(mcp_server.RpcError):
-                        handle({"method": "tools/call", "params": {"name": name}})
+        with unittest.mock.patch.dict(os.environ, {"AGENT_RELAY_PARENT_TASK_ID": "p", "AGENT_RELAY_TEAM_TOKEN": "t"}, clear=True):
+            self.assertEqual({t["name"] for t in handle({"method": "tools/list"})["tools"]}, mcp_server.TEAM_PARTICIPANT_TOOLS)
+            instructions = handle({"method": "initialize"})["instructions"]
+            for name in ("get_team", "get_team_inbox", "ack_team_delivery", "post_team_message"):
+                self.assertIn(name, instructions)
+            self.assertNotIn("delegate", instructions)
+        with unittest.mock.patch.dict(os.environ, {"AGENT_RELAY_PARENT_TASK_ID": "p"}, clear=True):
+            self.assertEqual(handle({"method": "tools/list"})["tools"], [])
+            self.assertIn("credential is missing", handle({"method": "initialize"})["instructions"])
+        with unittest.mock.patch.dict(os.environ, {"AGENT_RELAY_WORKER_TOKEN": "w"}, clear=True):
+            handle({"method": "initialize"})
+            for name in (None, [], {}):
+                with self.assertRaises(mcp_server.RpcError):
+                    handle({"method": "tools/call", "params": {"name": name}})
 
     def test_worker_tools_and_scope(self):
         with unittest.mock.patch.dict(os.environ, {"AGENT_RELAY_PARENT_TASK_ID": "parent",
@@ -222,18 +221,6 @@ class FakeReleaseOpener:
 
 
 class McpHandlerTests(unittest.TestCase):
-    def setUp(self):
-        # An in-process initialize reads the notice cache, so every handler test runs
-        # against a private cache instead of the developer's real one.
-        self._cache_home = tempfile.TemporaryDirectory(prefix="agent-relay-handler-cache-")
-        self._cache_env = unittest.mock.patch.dict(
-            os.environ, {"XDG_CACHE_HOME": self._cache_home.name})
-        self._cache_env.start()
-
-    def tearDown(self):
-        self._cache_env.stop()
-        self._cache_home.cleanup()
-
     def test_initialize_advertises_relay_instructions(self):
         handle = mcp_server.create_http_handler("http://127.0.0.1:1", timeout=1)
         result = handle({"method": "initialize"})
@@ -370,7 +357,7 @@ class McpHandlerTests(unittest.TestCase):
                               "resume_workflow", "get_pressure", "get_delegation_policy", "get_usage",
                               "propose_policy_change", "list_policy_changes", "get_task_history", "get_conversation_history", "get_usage_summary", "create_team", "list_teams",
                               "get_team", "assign_team_work", "post_team_message",
-                              "conclude_team_discussion", "set_team_phase", "close_team", "reopen_team",
+                              "get_team_requests", "conclude_team_discussion", "set_team_phase", "close_team", "reopen_team",
                               "dispatch_team_assignment", "get_team_inbox", "ack_team_delivery",
                               "get_team_attempts", "set_team_summary", "get_team_summary",
                               "get_team_questions", "ask_team_user_question", "answer_team_user_question",
@@ -1552,75 +1539,6 @@ class ArtifactToolTests(unittest.TestCase):
         self.assertEqual(seen, [None])
 
 
-class McpNoticeIsolationTests(unittest.TestCase):
-    def test_default_initialization_cannot_consume_the_developers_notice_cache(self):
-        # The sentinel stands in for the developer's real XDG cache: a valid, undelivered
-        # offer that initialize would mark delivered if it were allowed to read that cache.
-        installed = mcp_server.release_discovery.installed_version()
-        offer_version = newer_version(installed)
-        params = {"protocolVersion": "2025-06-18", "capabilities": {},
-                  "clientInfo": {"name": "isolation-test", "version": "1"}}
-
-        def seed(cache_home):
-            cache_dir = os.path.join(cache_home, "agent-relay")
-            os.mkdir(cache_dir, 0o700)
-            cache_file = os.path.join(cache_dir, "release-notices.json")
-            with open(cache_file, "w", encoding="utf-8") as handle:
-                json.dump({"offer": {"version": offer_version,
-                                      "url": mcp_server.release_discovery.RELEASE_URL + offer_version,
-                                      "notes": "sentinel notes",
-                                      "checkedAt": time.time()},
-                           "notifiedVersion": None}, handle)
-            os.chmod(cache_file, 0o600)
-            with open(cache_file, "rb") as handle:
-                return handle.read()
-
-        def notice_cache_bytes(cache_home):
-            with open(os.path.join(cache_home, "agent-relay", "release-notices.json"),
-                      "rb") as handle:
-                return handle.read()
-
-        with tempfile.TemporaryDirectory() as parent_home, \
-                tempfile.TemporaryDirectory() as fixture_home:
-            sentinel = seed(parent_home)
-            with unittest.mock.patch.dict(os.environ, {"XDG_CACHE_HOME": parent_home}):
-                client = McpClient("http://127.0.0.1:1", env={"A2A_RELAY_AUTOSTART": "0"})
-                try:
-                    initialized = client.call("initialize", params)
-                    # Without the helper's private cache the subprocess consumes the
-                    # sentinel here: the notice appears and the cache bytes change.
-                    self.assertNotIn("Cached release notice:", initialized["result"]["instructions"])
-                    self.assertEqual(notice_cache_bytes(parent_home), sentinel)
-                    private_cache = client.cache_home.name
-                finally:
-                    client.close()
-                self.assertFalse(os.path.exists(private_cache))  # close() removed the helper cache
-
-                # In-process initialize runs under the same private-cache fixture.
-                with unittest.mock.patch.dict(os.environ, {"XDG_CACHE_HOME": fixture_home}):
-                    handle = mcp_server.create_http_handler("http://127.0.0.1:1", timeout=1)
-                    result = handle({"method": "initialize"})
-                self.assertNotIn("Cached release notice:", result["instructions"])
-                self.assertEqual(notice_cache_bytes(parent_home), sentinel)
-
-                # A caller-supplied private cache is still honored, marked once, and kept.
-                with tempfile.TemporaryDirectory() as explicit_home:
-                    seed(explicit_home)
-                    explicit = McpClient("http://127.0.0.1:1", env={
-                        "A2A_RELAY_AUTOSTART": "0", "XDG_CACHE_HOME": explicit_home})
-                    try:
-                        explicit_result = explicit.call("initialize", params)
-                    finally:
-                        explicit.close()
-                    instructions = explicit_result["result"]["instructions"]
-                    self.assertIn("Cached release notice: agent-relay version %s is available"
-                                  % offer_version, instructions)
-                    self.assertTrue(os.path.isdir(explicit_home))  # caller-owned, not removed
-                    cached = json.loads(notice_cache_bytes(explicit_home).decode("utf-8"))
-                    self.assertEqual(cached["notifiedVersion"], offer_version)
-                    self.assertEqual(notice_cache_bytes(parent_home), sentinel)
-
-
 def _make_checkout(tmp, *, worktree=False, object_format="sha1"):
     repo = os.path.join(tmp, "checkout")
     copied = os.path.join(repo, "src")
@@ -1660,7 +1578,7 @@ def _make_stale(repo):
 
 
 class McpServeTests(unittest.TestCase):
-    def test_cached_release_notice_is_local_version_only_and_shown_once_by_real_process(self):
+    def test_a_cached_release_offer_never_reaches_mcp_initialize(self):
         # The offer must outrank whatever pyproject currently declares, so it is derived
         # from the installed version instead of a hardcoded tag.
         installed = mcp_server.release_discovery.installed_version()
@@ -1676,6 +1594,8 @@ class McpServeTests(unittest.TestCase):
                                       "checkedAt": time.time()},
                            "notifiedVersion": None}, handle)
             os.chmod(cache_file, 0o600)
+            with open(cache_file, "rb") as handle:
+                seeded = handle.read()
             proxy = FakeUpstream(lambda method, path, body: (200, {}))
             env = {**os.environ, "XDG_CACHE_HOME": cache_home,
                    "A2A_RELAY_URL": proxy.url, "A2A_RELAY_AUTOSTART": "0",
@@ -1701,21 +1621,12 @@ class McpServeTests(unittest.TestCase):
                 return response["result"]["instructions"]
 
             try:
-                first = initialize()
-                second = initialize()
-                self.assertIn("version %s is available" % offer_version, first)
-                self.assertIn(mcp_server.release_discovery.RELEASE_URL + offer_version, first)
-                self.assertNotIn("UNTRUSTED RELEASE NOTES", first)
-                self.assertNotIn("version %s is available" % offer_version, second)
+                instructions = initialize()
+                self.assertNotIn("release", instructions.lower())
+                self.assertNotIn(offer_version, instructions)
                 self.assertEqual(proxy.calls, [])
-                with open(cache_file, "w", encoding="utf-8") as handle:
-                    handle.write("not json")
-                third = initialize()
-                self.assertNotIn("Cached release notice:", third)
-                with open(cache_file, encoding="utf-8") as handle:
-                    self.assertEqual(handle.read(), "not json")
-                if os.name == "posix":
-                    self.assertEqual(os.stat(cache_file).st_mode & 0o777, 0o600)
+                with open(cache_file, "rb") as handle:
+                    self.assertEqual(handle.read(), seeded)
             finally:
                 proxy.close()
 

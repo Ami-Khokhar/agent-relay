@@ -7,7 +7,7 @@ pub fn tools() -> Vec<Value> {
         (
             "delegate",
             "Submit a task to an agent; optionally wait for completion. Supply a stable requestId for each task so an uncertain network failure can be recovered by retrying with the same requestId without creating a duplicate.",
-            json!({"agentId":{"type":"string"},"input":{"type":"string"},"sessionId":{"type":"string"},"requestId":{"type":"string"},"timeoutMs":{"type":"integer","minimum":1},"cwd":{"type":"string"},"options":{"type":"object","additionalProperties":{"type":"string"}},"readOnly":{"type":"boolean"},"waitMs":{"type":"integer","minimum":1}}),
+            json!({"agentId":{"type":"string"},"input":{"type":"string"},"sessionId":{"type":"string"},"requestId":{"type":"string"},"timeoutMs":{"type":"integer","minimum":1},"cwd":{"type":"string"},"options":{"type":"object","additionalProperties":{"type":"string"}},"readOnly":{"type":"boolean"},"waitMs":{"type":"integer","minimum":1},"notify":{"type":"string","enum":["automatic","silent","completion","failure","attention","all"]},"urgency":{"type":"string","enum":["routine","urgent"]}}),
             vec!["agentId", "input"],
         ),
         (
@@ -30,7 +30,7 @@ pub fn tools() -> Vec<Value> {
         ),
         (
             "cancel_task",
-            "Cancel a task",
+            "Cancel a task and its dependent descendants, revoke their worker access, and mark already-finished descendants stale. HTTP tasks report request_only cancellation with cancellationConfirmed=false because the remote adapter is not told to stop.",
             json!({"taskId":{"type":"string"}}),
             vec!["taskId"],
         ),
@@ -55,6 +55,61 @@ fn invalid(s: impl Into<String>) -> (i32, String) {
 fn enc(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
+pub(crate) fn valid_task_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+pub(crate) fn read_task(
+    task_id: &str,
+    include_input: bool,
+    wait_ms: u64,
+) -> Result<Value, client::RequestError> {
+    if !valid_task_id(task_id) {
+        return Err("invalid task id".into());
+    }
+    let mut query = Vec::new();
+    if wait_ms > 0 {
+        query.push(format!("waitMs={wait_ms}"));
+    }
+    if include_input {
+        query.push("includeInput=true".into());
+    }
+    let path = format!(
+        "/v1/tasks/{}{}",
+        enc(task_id),
+        if query.is_empty() {
+            String::new()
+        } else {
+            format!("?{}", query.join("&"))
+        }
+    );
+    client::task_request("GET", &path, None, wait_ms)
+}
+/// Sends a request that waits, once more at the relay's limit when it refuses the wait as too
+/// long. `wait` is left at the wait that was last sent.
+fn waiting(
+    wait: &mut u64,
+    send: impl Fn(u64) -> Result<Value, client::RequestError>,
+) -> Result<Value, client::RequestError> {
+    let reply = send(*wait);
+    if !matches!(&reply, Err(e) if e.code.as_deref() == Some("invalid_wait")) {
+        return reply;
+    }
+    let health = client::base_url()
+        .ok()
+        .and_then(|base| client::health(&base, std::time::Duration::from_secs(10)));
+    // An older relay reports no limits; its own was fixed.
+    match health.map(|h| h["limits"]["maxWaitMs"].as_u64().unwrap_or(600_000)) {
+        Some(limit) if limit > 0 && limit < *wait => {
+            *wait = limit;
+            send(limit)
+        }
+        _ => reply,
+    }
+}
 fn required<'a>(a: &'a Map<String, Value>, k: &str, max: usize) -> Result<&'a str, (i32, String)> {
     let s = a
         .get(k)
@@ -63,8 +118,18 @@ fn required<'a>(a: &'a Map<String, Value>, k: &str, max: usize) -> Result<&'a st
         .ok_or_else(|| invalid(format!("{k} must be a non-empty string")))?;
     Ok(s)
 }
-fn result(v: Value) -> Value {
-    json!({"content":[{"type":"text","text":v.to_string()}],"structuredContent":v})
+fn result(v: Value, task_id: Option<String>) -> Value {
+    let mut content = vec![json!({"type":"text","text":v.to_string()})];
+    if let Some(id) = task_id {
+        content.push(json!({
+            "type":"resource_link",
+            "uri":format!("relay://tasks/{id}"),
+            "name":format!("Task {id}"),
+            "description":"Subscribe to be notified when this task reaches a state its notify mode selects, then read it with resources/read.",
+            "mimeType":"application/json"
+        }));
+    }
+    json!({"content":content,"structuredContent":v})
 }
 fn error(e: String) -> Value {
     json!({"content":[{"type":"text","text":e}],"isError":true})
@@ -77,7 +142,7 @@ pub fn call(name: &str, args: &Map<String, Value>, schema: &Value) -> Result<Val
             .ok_or_else(|| invalid(format!("Unknown argument: {k}")))?;
         match p["type"].as_str().unwrap_or("") {
             "string" => {
-                required(
+                let s = required(
                     args,
                     k,
                     if k == "workspace" {
@@ -89,6 +154,12 @@ pub fn call(name: &str, args: &Map<String, Value>, schema: &Value) -> Result<Val
                         usize::MAX
                     },
                 )?;
+                if k == "notify" && !crate::preferences::valid_notify_mode(s) {
+                    return Err(invalid("invalid notify"));
+                }
+                if k == "urgency" && !crate::preferences::valid_urgency(s) {
+                    return Err(invalid("invalid urgency"));
+                }
             }
             "integer" => {
                 if v.as_u64().filter(|n| *n > 0).is_none() {
@@ -134,32 +205,10 @@ pub fn call(name: &str, args: &Map<String, Value>, schema: &Value) -> Result<Val
             }
             ("POST", "/v1/tasks".into())
         }
-        "get_task" => (
-            "GET",
-            format!(
-                "/v1/tasks/{}{}",
-                id(),
-                if args.get("includeInput") == Some(&json!(true)) {
-                    "?includeInput=true"
-                } else {
-                    ""
-                }
-            ),
-        ),
+        "get_task" => ("GET", String::new()),
         "wait_task" => {
             wait = args.get("maxWaitMs").and_then(Value::as_u64).unwrap_or(0);
-            (
-                "GET",
-                format!(
-                    "/v1/tasks/{}{}",
-                    id(),
-                    if wait > 0 {
-                        format!("?waitMs={wait}")
-                    } else {
-                        String::new()
-                    }
-                ),
-            )
+            ("GET", String::new())
         }
         "cancel_task" => ("DELETE", format!("/v1/tasks/{}", id())),
         "list_tasks" => {
@@ -252,12 +301,25 @@ pub fn call(name: &str, args: &Map<String, Value>, schema: &Value) -> Result<Val
             )
         }
     };
-    let response = client::task_request(
-        method,
-        &path,
-        if method == "POST" { Some(&body) } else { None },
-        wait,
-    );
+    let asked = wait;
+    let response = match name {
+        "get_task" => read_task(
+            args["taskId"].as_str().unwrap(),
+            args.get("includeInput") == Some(&json!(true)),
+            0,
+        ),
+        "wait_task" => waiting(&mut wait, |ms| {
+            read_task(args["taskId"].as_str().unwrap(), false, ms)
+        }),
+        "delegate" => waiting(&mut wait, |ms| {
+            let mut body = body.clone();
+            if ms > 0 {
+                body["waitMs"] = json!(ms);
+            }
+            client::task_request(method, &path, Some(&body), ms)
+        }),
+        _ => client::task_request(method, &path, None, 0),
+    };
     match response {
         Err(e) => Ok(error(e.to_string())),
         Ok(mut v) => {
@@ -267,14 +329,13 @@ pub fn call(name: &str, args: &Map<String, Value>, schema: &Value) -> Result<Val
                 && v.get("waitExpired").is_none()
             {
                 if let Some(id) = v["id"].as_str().map(str::to_owned) {
-                    match client::task_request(
-                        "GET",
-                        &format!("/v1/tasks/{}?waitMs={wait}", enc(&id)),
-                        None,
-                        wait,
-                    ) {
+                    match waiting(&mut wait, |ms| {
+                        let path = format!("/v1/tasks/{}?waitMs={ms}", enc(&id));
+                        client::task_request("GET", &path, None, ms)
+                    }) {
                         Ok(w) => v = w,
                         Err(e) => {
+                            wait = asked;
                             v["waitFailed"] = json!(true);
                             let code = e.code.as_deref().unwrap_or("wait_failed");
                             v["waitError"] = json!({"error":code,"message":format!("the task was created as {id} and its wait failed: {e}. Do not submit it again; call wait_task with this taskId")});
@@ -282,7 +343,16 @@ pub fn call(name: &str, args: &Map<String, Value>, schema: &Value) -> Result<Val
                     }
                 }
             }
-            Ok(result(v))
+            if wait < asked {
+                v["waitMs"] = json!(wait);
+                v["waitClamped"] = json!(true);
+            }
+            let link = if name == "delegate" && v["notify"].as_str() != Some("silent") {
+                v["id"].as_str().map(str::to_owned)
+            } else {
+                None
+            };
+            Ok(result(v, link))
         }
     }
 }
@@ -299,5 +369,43 @@ mod tests {
             &tools()[0]
         )
         .is_err());
+        assert!(call(
+            "delegate",
+            &Map::from_iter([
+                ("agentId".into(), json!("echo")),
+                ("input".into(), json!("x")),
+                ("notify".into(), json!("sometimes")),
+            ]),
+            &tools()[1]
+        )
+        .is_err());
+        assert!(call(
+            "delegate",
+            &Map::from_iter([
+                ("agentId".into(), json!("echo")),
+                ("input".into(), json!("x")),
+                ("urgency".into(), json!("whenever")),
+            ]),
+            &tools()[1]
+        )
+        .is_err());
+    }
+    #[test]
+    fn task_ids_are_strict_path_segments() {
+        for id in ["abc", "task-1", "A_b9"] {
+            assert!(valid_task_id(id), "{id}");
+        }
+        for id in [
+            "",
+            "..",
+            "a/b",
+            "a?b",
+            "a%2e",
+            "a b",
+            "a:b",
+            &"x".repeat(129),
+        ] {
+            assert!(!valid_task_id(id), "{id}");
+        }
     }
 }

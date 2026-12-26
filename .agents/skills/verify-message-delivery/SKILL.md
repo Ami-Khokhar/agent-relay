@@ -49,10 +49,10 @@ SHA-256 checksums are pinned in `scripts/install-tools.sh`, which downloads them
 | Model | Code it stands for |
 |---|---|
 | `Init` with `RecordDelivery` | `TeamStore._event` inserts the `deliveries` row with the event (`src/teams.py:178-185`). Without the row the event exists but no inbox join returns it: `missing`. |
-| `Read(h)` | `artifact_store.inbox` claims a pending comment with `until = now + seconds` (`src/artifact_store.py:688-750`); `TeamStore.list_inbox` returns unacknowledged delivery rows (`src/teams.py:851-861`). |
-| `Ack(h)` | `TeamStore.acknowledge_delivery` on a live delivery (`src/teams.py:863-871`). `artifact_store` has no per-recipient ack; its copy stays `claimed` while the lease is live, then expires back to `pending`. |
+| `Read(h)` | `artifact_store.inbox` claims a pending comment with `until = now + seconds` (`src/artifact_store.py:688-750`); `TeamStore.list_inbox` returns unacknowledged delivery rows (`src/teams.py:851-861`). The unified inbox claims either kind with `claim_delivery` (`src/artifact_store.py:897-912`, `src/teams.py:888-899`), which treats an expired lease as free. |
+| `Ack(h)` | `finish_delivery` with `ack`, which needs a live claim and its receipt (`src/artifact_store.py:915-941`, `src/teams.py:901-918`). `TeamStore.acknowledge_delivery` (`src/teams.py:863-871`) needs no claim. The model leaves that out: an ack only ends an obligation, so it cannot break `NoLost`. |
 | `Advance` with `Expiry` | `claim_live` and the prune loop in `inbox` (`src/artifact_store.py:560-564, 719-721`), and the live-claim filter in `with_delivery` (`567-596`). An expired claim is treated as dead, so the next read redelivers. |
-| `Finish(m)` | `set_status(..., "resolved")` (`src/artifact_store.py:641-657`) and `close_run` (`src/teams.py:816-828`). A closed message owes no delivery. |
+| `Finish(m)` | `set_status(..., "resolved")` (`src/artifact_store.py:641-657`). A resolved comment owes no delivery. `close_run` (`src/teams.py:816-828`) is not a `Finish`: the delivery rows stay, and `list_inbox` and `acknowledge_delivery` still serve them. The behaviors without a `Finish`, which TLC also checks, cover closed runs. |
 
 `NoLost` fails in exactly two ways: a copy is `missing` (no delivery record), or it
 is `claimed` past its `until` while still blocking a read (a stale lease that never
@@ -71,10 +71,11 @@ Covered functions:
 
 - `src/artifact_store.py`: `lease_seconds` and `heartbeat` (466-482), `claim_live`
   (560-564), `with_delivery` (567-596), `reply` (614-638), `set_status` (641-657),
-  `release` (660-673), `inbox` (688-750).
+  `release` (660-673), `inbox` (688-750), `claim_delivery` (897-912),
+  `finish_delivery` (915-941).
 - `src/teams.py`: `_event` (178-185), `post_message` (755-783), `list_inbox`
-  (851-861), `acknowledge_delivery` (863-871), `conclude` (785-797), `close_run`
-  (816-828).
+  (851-861), `acknowledge_delivery` (863-871), `claim_delivery` (888-899),
+  `finish_delivery` (901-918), `conclude` (785-797), `close_run` (816-828).
 
 If the diff is empty, the model still describes the code. If it is not, read each
 changed function against the table above. Move the sync commit forward only after
@@ -98,9 +99,10 @@ finding replays in the code; a modeling error does not.
   change product code unless the user asks.
 
 A pass covers the model in the scope below. It does not replace replaying the trace
-against a real inbox. `test/test_artifact_core.py::test_all_never_steals_a_live_claim`
-covers a live claim, not lease expiry and redelivery; no current test covers the
-expiry path this model checks.
+against a real inbox. `test_a_claim_is_leased_and_redelivered_after_it_expires` in
+`test/test_artifacts.py` covers lease expiry and redelivery for one handle and one
+lease. The model adds a second recipient and every order of read, ack, resolve and
+time inside the bound.
 
 ## Prove the guard still matters
 
@@ -123,12 +125,13 @@ repair the model before trusting a pass.
 - Expiry is eager: a claim becomes `pending` at the tick its lease ends. The code
   prunes lazily on the next read. These are equivalent for delivery because an
   expired claim is never treated as live.
-- `Ack` models `teams.py` only. An `artifact_store` copy with no resolution simply
-  cycles `claimed` to `pending` and stays deliverable, which `NoLost` allows.
+- A copy that is never acknowledged or resolved cycles `claimed` to `pending` and
+  stays deliverable, which `NoLost` allows.
 - Not modeled: message/elapsed limits, recipient and participant validation,
   `thread_id` integrity, message bodies, the cross-process `guard()` lock, a crash
   between `save` and returning the claim, several sessions for one handle, the
   `--all`/`include_all` widening path, presence/heartbeat liveness, server restart,
+  a claim released early, a reply (it becomes the new event and clears old acks),
   and a second live claim on one comment. Those need their own checks.
 
 ## After an intended change

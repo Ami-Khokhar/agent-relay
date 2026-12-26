@@ -67,7 +67,7 @@ def _contending_notice_worker(start, results, write_delay):
             return slowed(*args, **kwargs)
 
         discovery._write_cache = delayed
-    results.put(discovery.cached_notice("0.3.0"))
+    results.put(discovery._notify_once({"version": "0.4.0"}))
 
 
 def _refresh_worker(start, results):
@@ -92,7 +92,8 @@ def _client_worker(start, results):
 
     discovery._write_cache = delayed
     start.wait(20)
-    results.put(discovery.cached_notice("0.3.0"))
+    # Either process may write last, so both write the same notes.
+    results.put(discovery._notify_once({"version": "0.4.0", "notes": "refreshed"}))
 
 
 class ReleaseDiscoveryTests(unittest.TestCase):
@@ -337,9 +338,6 @@ class ReleaseDiscoveryTests(unittest.TestCase):
                 self.assertEqual(cached["offer"]["version"], offer_version)
                 self.assertEqual(cached["offer"]["notes"], "notes are data")
                 self.assertIsNone(cached["notifiedVersion"])
-                # The stored offer is still deliverable exactly once by the notice path.
-                self.assertEqual(discovery.cached_notice(installed)["version"], offer_version)
-                self.assertIsNone(discovery.cached_notice(installed))
             self.assertIn("Cached release offer: %s" % offer_version, output.getvalue())
             self.assertNotIn("Available version:", output.getvalue())
 
@@ -382,49 +380,14 @@ class ReleaseDiscoveryTests(unittest.TestCase):
             self.assertIs(offer["notesTruncated"], True)
             cache = json.loads((Path(temp) / "agent-relay" / "release-notices.json").read_text())
             self.assertIs(cache["offer"]["notesTruncated"], True)
-            self.assertEqual(discovery.cached_notice("0.3.0"),
-                             {"version": "0.4.0", "url": discovery.RELEASE_URL + "0.4.0"})
 
-    def test_cached_notice_validates_fresh_canonical_offer_and_marks_only_version(self):
-        with tempfile.TemporaryDirectory() as temp:
-            with patch.dict(os.environ, {"XDG_CACHE_HOME": temp}):
-                offer = {"version": "0.4.0", "url": discovery.RELEASE_URL + "0.4.0",
-                         "notes": "notes are not included in the notice", "checkedAt": time.time()}
-                discovery._write_cache(offer)
-                self.assertEqual(discovery.cached_notice("0.3.0"),
-                                 {"version": "0.4.0", "url": discovery.RELEASE_URL + "0.4.0"})
-                cache_path = Path(temp) / "agent-relay" / "release-notices.json"
-                self.assertEqual(json.loads(cache_path.read_text())["notifiedVersion"], "0.4.0")
-                self.assertIsNone(discovery.cached_notice("0.3.0"))
-                cache = json.loads(cache_path.read_text())
-                self.assertEqual(cache["notifiedVersion"], "0.4.0")
-                self.assertEqual(cache["offer"]["notes"], "notes are not included in the notice")
-
-    def test_cached_notice_ignores_untrusted_or_expired_cache_data(self):
-        with tempfile.TemporaryDirectory() as temp:
+    @unittest.skipUnless(os.name == "posix", "file modes are a POSIX guarantee")
+    def test_cache_readable_by_others_stays_untrusted(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {"XDG_CACHE_HOME": temp}):
+            discovery._write_cache({"version": "0.4.0"})
             path = Path(temp) / "agent-relay" / "release-notices.json"
-            with patch.dict(os.environ, {"XDG_CACHE_HOME": temp}):
-                path.parent.mkdir(mode=0o700)
-                offer = {"version": "0.4.0", "url": "https://attacker.invalid/release",
-                         "notes": "x", "checkedAt": time.time()}
-                path.write_text(json.dumps({"offer": offer, "notifiedVersion": None}))
-                os.chmod(path, 0o600)
-                self.assertIsNone(discovery.cached_notice("0.3.0"))
-                offer["url"] = discovery.RELEASE_URL + "0.4.0"
-                offer["checkedAt"] = time.time() - discovery.OFFER_MAX_AGE - 1
-                path.write_text(json.dumps({"offer": offer, "notifiedVersion": None}))
-                self.assertIsNone(discovery.cached_notice("0.3.0"))
-                offer["checkedAt"] = time.time()
-                offer["notesTruncated"] = "yes"
-                path.write_text(json.dumps({"offer": offer, "notifiedVersion": None}))
-                self.assertIsNone(discovery.cached_notice("0.3.0"))
-                # Clear the invalid flag so the permission case below is rejected by the mode
-                # check alone, not by the field validation that already made the cache unusable.
-                offer.pop("notesTruncated")
-                path.write_text(json.dumps({"offer": offer, "notifiedVersion": None}))
-                if os.name == "posix":
-                    os.chmod(path, 0o644)
-                    self.assertIsNone(discovery.cached_notice("0.3.0"))
+            path.chmod(0o644)
+            self.assertEqual(discovery._read_cache(), {})
 
     def test_scheduled_refresh_preserves_notice_history_and_caches_no_offer(self):
         # The refresh passes an explicit installed baseline so the assertions never
@@ -434,7 +397,7 @@ class ReleaseDiscoveryTests(unittest.TestCase):
                 first = {"version": "0.4.0", "url": discovery.RELEASE_URL + "0.4.0",
                          "notes": "old", "checkedAt": time.time()}
                 discovery._write_cache(first)
-                self.assertEqual(discovery.cached_notice("0.3.0")["version"], "0.4.0")
+                self.assertTrue(discovery._notify_once({"version": "0.4.0"}))
                 with patch.object(discovery, "build_opener",
                                   return_value=fake_api([release("0.5.0")])):
                     installed, offer = discovery.cache_latest_offer(installed="0.3.0")
@@ -442,7 +405,7 @@ class ReleaseDiscoveryTests(unittest.TestCase):
                 self.assertEqual(offer["version"], "0.5.0")
                 cache = json.loads((Path(temp) / "agent-relay" / "release-notices.json").read_text())
                 self.assertEqual(cache["notifiedVersion"], "0.4.0")
-                self.assertEqual(discovery.cached_notice(installed)["version"], "0.5.0")
+                self.assertTrue(discovery._notify_once({"version": "0.5.0"}))
                 with patch.object(discovery, "build_opener", return_value=fake_api([])):
                     installed, offer = discovery.cache_latest_offer(installed="0.3.0")
                 self.assertEqual(installed, "0.3.0")
@@ -461,8 +424,7 @@ class ReleaseDiscoveryTests(unittest.TestCase):
                 self.assertIsNone(cache["offer"])
                 self.assertEqual(cache["notifiedVersion"], "0.5.0")
 
-    def test_version_length_bound_applies_to_discovery_and_cached_notices(self):
-        notes = "\U0001F680" * discovery.MAX_NOTES
+    def test_version_length_bound_applies_to_discovery(self):
         prefix = "1.0.0-"
         for length in (discovery.MAX_VERSION, discovery.MAX_VERSION + 1):
             tag = prefix + "a" * (length - len(prefix))
@@ -473,25 +435,6 @@ class ReleaseDiscoveryTests(unittest.TestCase):
                     self.assertEqual(offer["version"], tag)
                 else:
                     self.assertIsNone(offer)
-                with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {"XDG_CACHE_HOME": temp}):
-                    directory = Path(temp) / "agent-relay"
-                    directory.mkdir(mode=0o700)
-                    path = directory / "release-notices.json"
-                    path.write_text(json.dumps({"offer": {
-                        "version": tag, "url": discovery.RELEASE_URL + tag,
-                        "notes": notes, "checkedAt": time.time()}, "notifiedVersion": None}),
-                        encoding="utf-8")
-                    path.chmod(0o600)
-                    before = path.read_bytes()
-                    notice = discovery.cached_notice("0.0.0")
-                    if length == discovery.MAX_VERSION:
-                        self.assertEqual(notice, {"version": tag, "url": discovery.RELEASE_URL + tag})
-                        self.assertLessEqual(path.stat().st_size, discovery.MAX_CACHE)
-                        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["offer"]["notes"], notes)
-                        self.assertIsNone(discovery.cached_notice("0.0.0"))
-                    else:
-                        self.assertIsNone(notice)
-                        self.assertEqual(path.read_bytes(), before)
 
     def test_maximum_astral_notes_survive_cache_round_trip_and_deliver_once(self):
         notes = "\U0001F680" * discovery.MAX_NOTES
@@ -505,16 +448,15 @@ class ReleaseDiscoveryTests(unittest.TestCase):
             self.assertEqual(fetched["notes"], notes)
             cache_path = Path(temp) / "agent-relay" / "release-notices.json"
             self.assertLessEqual(cache_path.stat().st_size, discovery.MAX_CACHE)
-            self.assertEqual(discovery.cached_notice("0.3.0"),
-                             {"version": "0.4.0", "url": discovery.RELEASE_URL + "0.4.0"})
-            self.assertIsNone(discovery.cached_notice("0.3.0"))
+            self.assertTrue(discovery._notify_once(fetched))
+            self.assertFalse(discovery._notify_once(fetched))
             saved = json.loads(cache_path.read_text(encoding="utf-8"))
             self.assertEqual(saved["offer"]["notes"], notes)
             self.assertEqual(len(saved["offer"]["notes"]), discovery.MAX_NOTES)
             self.assertEqual(saved["notifiedVersion"], "0.4.0")
 
     @unittest.skipUnless(os.name == "posix", "cross-process cache locking is a POSIX guarantee")
-    def test_concurrent_cached_notice_calls_deliver_exactly_one_notice(self):
+    def test_concurrent_notify_calls_deliver_exactly_one_notice(self):
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {"XDG_CACHE_HOME": temp}):
             discovery._write_cache({"version": "0.4.0", "url": discovery.RELEASE_URL + "0.4.0",
                                     "notes": "notes", "checkedAt": time.time()})
@@ -536,7 +478,7 @@ class ReleaseDiscoveryTests(unittest.TestCase):
                     if process.exitcode is None:
                         process.terminate()
                         process.join(5)
-            self.assertEqual(sum(1 for notice in notices if notice is not None), 1)
+            self.assertEqual(sum(notices), 1)
             cache = json.loads((Path(temp) / "agent-relay" / "release-notices.json").read_text())
             self.assertEqual(cache["notifiedVersion"], "0.4.0")
 
@@ -567,10 +509,9 @@ class ReleaseDiscoveryTests(unittest.TestCase):
                         if process.exitcode is None:
                             process.terminate()
                             process.join(5)
-            self.assertEqual(notice["version"], "0.4.0")
+            self.assertTrue(notice)
             self.assertEqual(installed, "0.3.0")
             self.assertEqual(offer["version"], "0.4.0")
-            self.assertIsNone(discovery.cached_notice("0.3.0"))
             cache = json.loads((Path(temp) / "agent-relay" / "release-notices.json").read_text())
             self.assertEqual(cache["offer"]["notes"], "refreshed")
             self.assertEqual(cache["notifiedVersion"], "0.4.0")
@@ -590,7 +531,6 @@ class ReleaseDiscoveryTests(unittest.TestCase):
                                    side_effect=BlockingIOError(11, "Resource temporarily unavailable"))
             with patch.object(discovery, "LOCK_TIMEOUT", 0.05), blocked, \
                     patch.object(discovery, "build_opener", return_value=fake_api([release(offer_version)])):
-                self.assertIsNone(discovery.cached_notice(installed))
                 with self.assertRaisesRegex(discovery.DiscoveryError, "lock"):
                     discovery._notify_once(offer)
                 error = io.StringIO()
@@ -598,8 +538,8 @@ class ReleaseDiscoveryTests(unittest.TestCase):
                     self.assertEqual(discovery.main(["--notify"]), 1)
                 self.assertIn("Release notice failed", error.getvalue())
                 self.assertIn("lock", error.getvalue())
-            self.assertEqual(discovery.cached_notice(installed)["version"], offer_version)
-            self.assertIsNone(discovery.cached_notice(installed))
+            self.assertTrue(discovery._notify_once(offer))
+            self.assertFalse(discovery._notify_once(offer))
 
     @unittest.skipUnless(os.name == "posix", "the notice cache lock is a POSIX flock")
     def test_untrusted_cache_lock_is_refused_not_followed(self):
@@ -616,13 +556,11 @@ class ReleaseDiscoveryTests(unittest.TestCase):
                      "notes": "notes", "checkedAt": time.time()}
             with self.assertRaisesRegex(discovery.DiscoveryError, "lock"):
                 discovery._write_cache(offer)
-            self.assertIsNone(discovery.cached_notice("0.3.0"))
             self.assertEqual(decoy.read_text(), "untouched")
             (directory / "release-notices.lock").unlink()
             (directory / "release-notices.lock").mkdir()
             with self.assertRaisesRegex(discovery.DiscoveryError, "lock"):
                 discovery._write_cache(offer)
-            self.assertIsNone(discovery.cached_notice("0.3.0"))
 
     def test_oversize_cache_files_stay_untrusted(self):
         """Guard: an oversize cache read stays untrusted on every write policy."""
@@ -635,7 +573,7 @@ class ReleaseDiscoveryTests(unittest.TestCase):
                                   "notifiedVersion": None}).encode("utf-8")
             path.write_bytes(b" " * (discovery.MAX_CACHE + 1 - len(payload)) + payload)
             path.chmod(0o600)
-            self.assertIsNone(discovery.cached_notice("0.3.0"))
+            self.assertEqual(discovery._read_cache(), {})
 
     @unittest.skipUnless(os.name == "posix", "creating a symlink needs POSIX")
     def test_symlinked_cache_files_stay_untrusted(self):
@@ -647,7 +585,7 @@ class ReleaseDiscoveryTests(unittest.TestCase):
             decoy.write_text("untouched")
             decoy.chmod(0o600)
             path.symlink_to(decoy)
-            self.assertIsNone(discovery.cached_notice("0.3.0"))
+            self.assertEqual(discovery._read_cache(), {})
             self.assertEqual(decoy.read_text(), "untouched")
 
     @unittest.skipUnless(os.name == "posix", "the notice cache lock is a POSIX flock")
@@ -672,20 +610,6 @@ class ReleaseDiscoveryTests(unittest.TestCase):
             with patch.object(discovery.os, "open", side_effect=open_after_swap):
                 with self.assertRaisesRegex(discovery.DiscoveryError, "regular file"):
                     discovery._acquire_cache_lock()
-
-    def test_cached_notice_reads_only_the_local_cache(self):
-        """Guard: a cached notice never fetches release metadata over the network."""
-        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {"XDG_CACHE_HOME": temp}):
-            discovery._write_cache({"version": "0.4.0", "url": discovery.RELEASE_URL + "0.4.0",
-                                    "notes": "notes", "checkedAt": time.time()})
-
-            def no_network(*args, **kwargs):
-                raise AssertionError("cached_notice must not touch the network")
-
-            with patch.object(discovery, "build_opener", side_effect=no_network), \
-                    patch.object(discovery, "fetch_releases", side_effect=no_network), \
-                    patch.object(discovery, "discover", side_effect=no_network):
-                self.assertEqual(discovery.cached_notice("0.3.0")["version"], "0.4.0")
 
 
 if __name__ == "__main__":

@@ -14,12 +14,16 @@ fn path() -> PathBuf {
     )
     .join("named-sessions.json")
 }
-fn valid_id(id: &str) -> bool {
+pub fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && id
             .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-' || c == b'.')
+}
+/// A named session's ID as src/named_sessions.py accepts it: unlike `valid_id`, without dots.
+fn valid_named_id(id: &str) -> bool {
+    valid_id(id) && !id.contains('.')
 }
 fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
@@ -38,7 +42,7 @@ fn load() -> BTreeMap<String, Value> {
                 })
                 .unwrap_or(false)
             };
-            valid_id(id)
+            valid_named_id(id)
                 && v.get("name").and_then(Value::as_str).is_some()
                 && stamp(v.get("createdAt").and_then(Value::as_str))
                 && stamp(
@@ -91,6 +95,9 @@ fn render(id: &str, v: &Value, tasks: &[Value]) -> Value {
         );
     json!({"sessionId":id,"name":v["name"],"activeTasks":active,"createdAt":v["createdAt"],"lastActivityAt":latest})
 }
+pub fn exists(session_id: &str) -> bool {
+    valid_id(session_id) && load().contains_key(session_id)
+}
 pub fn touch(session_id: &str) -> Result<(), String> {
     let _guard = LOCK.lock().map_err(|e| e.to_string())?;
     let mut data = load();
@@ -110,9 +117,12 @@ pub fn route(
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut data = load();
     if path == "/v1/sessions" && method == "GET" {
+        // Python lists in creation order; this map is keyed by id.
+        let mut records: Vec<_> = data.iter().filter(|(_,v)| query.get("name").map(|n| v["name"].as_str().unwrap_or("").to_lowercase() == n.to_lowercase()).unwrap_or(true)).collect();
+        records.sort_by_key(|(_, v)| v["createdAt"].as_str());
         return (
             200,
-            json!({"sessions": data.iter().filter(|(_,v)| query.get("name").map(|n| v["name"].as_str().unwrap_or("").to_lowercase() == n.to_lowercase()).unwrap_or(true)).map(|(id,v)| render(id,v,tasks)).collect::<Vec<_>>() }),
+            json!({"sessions": records.into_iter().map(|(id,v)| render(id,v,tasks)).collect::<Vec<_>>() }),
         );
     }
     let rename = path
@@ -133,7 +143,7 @@ pub fn route(
         return (400, json!({"error":"invalid_request"}));
     }
     if let Some(id) = rename {
-        if !valid_id(id) {
+        if !valid_named_id(id) {
             return (400, json!({"error":"invalid_session_id"}));
         }
     }

@@ -13,6 +13,58 @@ const LIMITS: [(&str, i64, i64); 6] = [
     ("retries", 0, 100),
     ("reviewers", 0, 100),
 ];
+pub const NOTIFY_MODES: [&str; 6] = [
+    "automatic",
+    "silent",
+    "completion",
+    "failure",
+    "attention",
+    "all",
+];
+
+pub fn valid_notify_mode(mode: &str) -> bool {
+    NOTIFY_MODES.contains(&mode)
+}
+
+pub const URGENCIES: [&str; 2] = ["routine", "urgent"];
+
+pub fn valid_urgency(urgency: &str) -> bool {
+    URGENCIES.contains(&urgency)
+}
+
+fn notify_set(mode: &str) -> (bool, bool, bool) {
+    match mode {
+        "silent" => (false, false, false),
+        "completion" => (true, false, false),
+        "failure" => (false, true, false),
+        "attention" => (false, true, true),
+        _ => (true, true, true),
+    }
+}
+
+pub fn effective_mode(requested: Option<&str>, policy: Option<&str>) -> String {
+    let (rs, rf, ra) = notify_set(requested.unwrap_or("automatic"));
+    let (ps, pf, pa) = notify_set(policy.unwrap_or("automatic"));
+    match (rs && ps, rf && pf, ra && pa) {
+        (false, false, false) => "silent",
+        (true, false, false) => "completion",
+        (false, true, false) => "failure",
+        (false, true, true) => "attention",
+        _ => "all",
+    }
+    .into()
+}
+
+pub fn alerts(mode: Option<&str>, status: &str) -> bool {
+    let (success, failure, attention) = notify_set(mode.unwrap_or("automatic"));
+    match status {
+        "completed" => success,
+        "failed" | "timed_out" | "interrupted" => failure,
+        "cancelled" => attention,
+        _ => false,
+    }
+}
+
 fn preset(name: &str) -> Value {
     match name {
         "conservative" => {
@@ -34,7 +86,7 @@ fn validate(v: &Value) -> Result<(), String> {
     let mut unknown: Vec<_> = m
         .keys()
         .filter(|k| {
-            !["profile", "mode", "routing", "guidance"].contains(&k.as_str())
+            !["profile", "mode", "routing", "guidance", "notificationMode"].contains(&k.as_str())
                 && !LIMITS.iter().any(|(n, _, _)| n == &k.as_str())
         })
         .cloned()
@@ -58,6 +110,13 @@ fn validate(v: &Value) -> Result<(), String> {
         )
     {
         return Err("invalid mode".into());
+    }
+    if m.contains_key("notificationMode")
+        && !m["notificationMode"]
+            .as_str()
+            .is_some_and(valid_notify_mode)
+    {
+        return Err("invalid notificationMode".into());
     }
     for (key, lo, hi) in LIMITS {
         if let Some(v) = m.get(key) {
@@ -140,7 +199,7 @@ fn scope(kind: &str, value: &str) -> Result<String, String> {
     }
     Ok(format!("workspace:{}", normalized.display()))
 }
-fn read() -> Result<Value, String> {
+fn preferences_path() -> PathBuf {
     let path = std::env::var_os("AGENT_RELAY_PREFERENCES_FILE")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -148,12 +207,179 @@ fn read() -> Result<Value, String> {
             PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
                 .join(".config/agent-relay/delegation.json")
         });
-    let path = if path.starts_with("~") {
+    if path.starts_with("~") {
         PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
             .join(path.strip_prefix("~").unwrap())
     } else {
         path
+    }
+}
+/// Sibling store for native-only fields (currently `notificationMode`).
+/// The shared file must stay readable by prior Python runtimes that reject
+/// unknown preferences, so Rust never persists native fields there.
+fn native_path_for(shared: &Path) -> PathBuf {
+    let name = shared
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "delegation.json".into());
+    let stem = name.strip_suffix(".json").unwrap_or(&name);
+    shared.with_file_name(format!("{stem}.native.json"))
+}
+fn empty_native() -> Value {
+    json!({"version":1,"policies":{},"proposals":[]})
+}
+fn read_native(path: &Path) -> Result<Value, String> {
+    let invalid = || "invalid delegation preferences file".to_string();
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(empty_native()),
+        Err(e) => return Err(e.to_string()),
     };
+    let data: Value =
+        serde_json::from_slice(&bytes).map_err(|_| "invalid delegation preferences file")?;
+    let obj = data.as_object().ok_or_else(invalid)?;
+    if data["version"] != 1
+        || !data["policies"].is_object()
+        || !data["proposals"].is_array()
+        || obj.keys().any(|k| !["version", "policies", "proposals"].contains(&k.as_str()))
+    {
+        return Err(invalid());
+    }
+    for (scope_name, entry) in data["policies"].as_object().unwrap() {
+        if scope_name != "global" {
+            let (k, v) = scope_name.split_once(':').ok_or_else(invalid)?;
+            if !["workspace", "session", "task"].contains(&k) {
+                return Err(invalid());
+            }
+            scope(k, v)?;
+        }
+        let changes = entry["changes"].as_object().ok_or_else(invalid)?;
+        if changes.len() != 1 || !changes.contains_key("notificationMode") {
+            return Err(invalid());
+        }
+        validate(&entry["changes"])?;
+        if !entry["expiresAt"].is_null() && !entry["expiresAt"].is_number() {
+            return Err(invalid());
+        }
+    }
+    for item in data["proposals"].as_array().unwrap() {
+        if !item.is_object()
+            || !item["id"].is_string()
+            || !matches!(
+                item["status"].as_str(),
+                Some("pending" | "approved" | "dismissed")
+            )
+            || !item["scope"].is_string()
+            || !item["revision"].is_i64()
+            || !item["reason"].is_string()
+            || !item["changes"]
+                .as_object()
+                .is_some_and(|c| c.contains_key("notificationMode"))
+        {
+            return Err(invalid());
+        }
+        let s = item["scope"].as_str().unwrap();
+        if s != "global" {
+            let (k, v) = s.split_once(':').ok_or_else(invalid)?;
+            if !["workspace", "session", "task"].contains(&k) {
+                return Err(invalid());
+            }
+            scope(k, v)?;
+        }
+        validate(&item["changes"])?;
+    }
+    Ok(data)
+}
+fn has_notification_mode(changes: &Value) -> bool {
+    changes.as_object().is_some_and(|m| m.contains_key("notificationMode"))
+}
+fn is_dirty(shared: &Value) -> bool {
+    shared["policies"]
+        .as_object()
+        .is_some_and(|p| p.values().any(|e| has_notification_mode(&e["changes"])))
+        || shared["proposals"]
+            .as_array()
+            .is_some_and(|ps| ps.iter().any(|p| has_notification_mode(&p["changes"])))
+}
+fn merged_expiry(a: &Value, b: &Value) -> Value {
+    match (a.as_f64(), b.as_f64()) {
+        (Some(x), Some(y)) => json!(x.min(y)),
+        (Some(x), None) => json!(x),
+        (None, Some(y)) => json!(y),
+        (None, None) => Value::Null,
+    }
+}
+/// Overlay native-only fields onto the shared document. Native wins when a
+/// crash between the two renames left a field in both files.
+fn merge(shared: &Value, native: &Value) -> Value {
+    let mut data = shared.clone();
+    if let Some(policies) = data["policies"].as_object_mut() {
+        for (scope_name, entry) in native["policies"].as_object().unwrap() {
+            let mode = entry["changes"]["notificationMode"].clone();
+            match policies.get_mut(scope_name) {
+                Some(existing) => {
+                    existing["changes"]["notificationMode"] = mode;
+                    let expiry = merged_expiry(&existing["expiresAt"], &entry["expiresAt"]);
+                    existing["expiresAt"] = expiry;
+                }
+                None => {
+                    policies.insert(
+                        scope_name.clone(),
+                        json!({"changes":{"notificationMode":mode},"expiresAt":entry["expiresAt"]}),
+                    );
+                }
+            }
+        }
+    }
+    let proposals = data["proposals"].as_array_mut().unwrap();
+    for proposal in native["proposals"].as_array().unwrap() {
+        match proposals.iter_mut().find(|p| p["id"] == proposal["id"]) {
+            Some(existing) => *existing = proposal.clone(),
+            None => proposals.push(proposal.clone()),
+        }
+    }
+    proposals.sort_by(|a, b| {
+        a["at"]
+            .as_f64()
+            .unwrap_or(0.0)
+            .partial_cmp(&b["at"].as_f64().unwrap_or(0.0))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    data
+}
+/// Inverse of `merge`: shared document plus native sibling document.
+fn split(data: &Value) -> (Value, Value) {
+    let mut shared = data.clone();
+    let mut native = empty_native();
+    if let Some(policies) = shared["policies"].as_object_mut() {
+        let names: Vec<String> = policies.keys().cloned().collect();
+        for name in names {
+            let entry = &mut policies[&name];
+            if let Some(changes) = entry["changes"].as_object_mut() {
+                if let Some(mode) = changes.remove("notificationMode") {
+                    native["policies"][&name] =
+                        json!({"changes":{"notificationMode":mode},"expiresAt":entry["expiresAt"]});
+                }
+            }
+            if entry["changes"].as_object().is_some_and(|c| c.is_empty()) {
+                policies.remove(&name);
+            }
+        }
+    }
+    if let Some(proposals) = shared["proposals"].as_array_mut() {
+        let mut kept = Vec::new();
+        for proposal in proposals.drain(..) {
+            if has_notification_mode(&proposal["changes"]) {
+                native["proposals"].as_array_mut().unwrap().push(proposal);
+            } else {
+                kept.push(proposal);
+            }
+        }
+        *proposals = kept;
+    }
+    (shared, native)
+}
+fn read_shared(path: &Path) -> Result<Value, String> {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -204,6 +430,59 @@ fn read() -> Result<Value, String> {
     }
     Ok(data)
 }
+fn read_merged(path: &Path) -> Result<Value, String> {
+    Ok(merge(
+        &read_shared(path)?,
+        &read_native(&native_path_for(path))?,
+    ))
+}
+fn read() -> Result<Value, String> {
+    let path = preferences_path();
+    let shared = read_shared(&path)?;
+    let merged = merge(&shared, &read_native(&native_path_for(&path))?);
+    if is_dirty(&shared) {
+        // Best-effort legacy migration: a failed attempt must not fail the
+        // read, and the next writer migrates under lock regardless.
+        let _ = migrate(&path);
+    }
+    Ok(merged)
+}
+#[cfg(unix)]
+fn migrate(path: &Path) -> Result<(), String> {
+    use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
+    let parent = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let lockpath = std::ffi::OsString::from(format!("{}.lock", path.display()));
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(lockpath)
+        .map_err(|e| e.to_string())?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let result = (|| {
+        let shared = read_shared(path)?;
+        if is_dirty(&shared) {
+            let merged = merge(&shared, &read_native(&native_path_for(path))?);
+            persist_locked(path, &merged)
+        } else {
+            Ok(())
+        }
+    })();
+    unsafe {
+        libc::flock(lock.as_raw_fd(), libc::LOCK_UN);
+    }
+    result
+}
+#[cfg(not(unix))]
+fn migrate(_path: &Path) -> Result<(), String> {
+    Err("migration unsupported on this platform".into())
+}
 fn scopes(
     workspace: Option<&str>,
     session: Option<&str>,
@@ -232,6 +511,7 @@ fn resolve(data: &Value, scopes: &[String]) -> Option<Value> {
     let mut result = preset("medium");
     result["profile"] = json!("medium");
     result["routing"] = json!({"light":null,"scoped":null,"review":null});
+    result["notificationMode"] = json!("automatic");
     let mut ceilings = HashMap::new();
     let mut found = false;
     let now = SystemTime::now()
@@ -290,6 +570,7 @@ pub fn effective(
         let mut v = preset("medium");
         v["profile"] = json!("medium");
         v["routing"] = json!({"light":null,"scoped":null,"review":null});
+        v["notificationMode"] = json!("automatic");
         v
     }))
 }
@@ -311,23 +592,110 @@ mod tests {
     fn validation() {
         assert!(validate(&json!({"concurrency":true})).is_err());
         assert!(validate(&json!({"routing":{"light":null}})).is_ok());
+        assert!(validate(&json!({"notificationMode":"failure"})).is_ok());
+        assert!(validate(&json!({"notificationMode":"sometimes"})).is_err());
+        assert!(validate(&json!({"notificationMode":1})).is_err());
+    }
+    #[test]
+    fn notification_modes_intersect_and_alert() {
+        for mode in NOTIFY_MODES {
+            assert!(valid_notify_mode(mode));
+        }
+        assert!(!valid_notify_mode("sometimes"));
+        assert_eq!(effective_mode(None, None), "all");
+        assert_eq!(effective_mode(Some("all"), Some("failure")), "failure");
+        assert_eq!(effective_mode(Some("automatic"), Some("silent")), "silent");
+        assert_eq!(
+            effective_mode(Some("completion"), Some("failure")),
+            "silent"
+        );
+        assert_eq!(
+            effective_mode(Some("attention"), Some("failure")),
+            "failure"
+        );
+        assert_eq!(effective_mode(Some("all"), None), "all");
+        for status in [
+            "completed",
+            "failed",
+            "timed_out",
+            "interrupted",
+            "cancelled",
+        ] {
+            assert!(alerts(None, status), "{status}");
+            assert!(!alerts(Some("silent"), status), "{status}");
+        }
+        assert!(alerts(Some("completion"), "completed"));
+        assert!(!alerts(Some("completion"), "failed"));
+        assert!(alerts(Some("failure"), "timed_out"));
+        assert!(!alerts(Some("failure"), "completed"));
+        assert!(!alerts(Some("failure"), "cancelled"));
+        assert!(alerts(Some("attention"), "cancelled"));
+        assert!(!alerts(Some("attention"), "completed"));
+        assert!(!alerts(Some("all"), "running"));
+        assert!(valid_urgency("routine"));
+        assert!(valid_urgency("urgent"));
+        assert!(!valid_urgency("whenever"));
+    }
+    #[test]
+    fn split_keeps_notification_mode_out_of_shared_file() {
+        let data = json!({"version":1,"revision":2,"history":[],
+            "policies":{"global":{"changes":{"concurrency":2,"notificationMode":"failure"},"expiresAt":null},"session:s":{"changes":{"notificationMode":"silent"},"expiresAt":999.0}},
+            "proposals":[{"id":"a","status":"pending","scope":"global","revision":2,"reason":"r","at":1.0,"changes":{"notificationMode":"all","retries":1}},{"id":"b","status":"pending","scope":"global","revision":2,"reason":"r","at":2.0,"changes":{"retries":2}}]});
+        let (shared, native) = split(&data);
+        assert!(!is_dirty(&shared));
+        assert_eq!(shared["policies"]["global"]["changes"], json!({"concurrency":2}));
+        assert!(shared["policies"].get("session:s").is_none());
+        assert_eq!(native["policies"]["global"]["changes"]["notificationMode"], "failure");
+        assert_eq!(native["policies"]["session:s"]["expiresAt"], 999.0);
+        assert_eq!(shared["proposals"].as_array().unwrap().len(), 1);
+        assert_eq!(native["proposals"][0]["id"], "a");
+        // Merged view round-trips unchanged.
+        assert_eq!(merge(&shared, &native), data);
+    }
+    #[test]
+    fn merge_native_wins_and_expiry_is_the_earlier_one() {
+        let shared = json!({"version":1,"revision":1,"history":[],"policies":{"global":{"changes":{"concurrency":2,"notificationMode":"silent"},"expiresAt":200.0}},"proposals":[{"id":"a","status":"pending","scope":"global","revision":1,"reason":"r","at":1.0,"changes":{"notificationMode":"silent"}}]});
+        let native = json!({"version":1,"policies":{"global":{"changes":{"notificationMode":"failure"},"expiresAt":100.0}},"proposals":[{"id":"a","status":"dismissed","scope":"global","revision":1,"reason":"r","at":1.0,"changes":{"notificationMode":"failure"}}]});
+        let merged = merge(&shared, &native);
+        assert_eq!(merged["policies"]["global"]["changes"]["notificationMode"], "failure");
+        assert_eq!(merged["policies"]["global"]["expiresAt"], 100.0);
+        assert_eq!(merged["proposals"][0]["status"], "dismissed");
+        assert!(is_dirty(&shared));
     }
 }
 
-fn write_path() -> PathBuf {
-    let p = std::env::var_os("AGENT_RELAY_PREFERENCES_FILE")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-                .join(".config/agent-relay/delegation.json")
-        });
-    if p.starts_with("~") {
-        PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-            .join(p.strip_prefix("~").unwrap())
-    } else {
-        p
+#[cfg(unix)]
+fn write_atomic(path: &Path, data: &Value) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let temp = parent.join(format!(".delegation-{}", uuid::Uuid::new_v4().simple()));
+    let result = (|| {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)
+            .map_err(|e| e.to_string())?;
+        serde_json::to_writer(&mut f, &data).map_err(|e| e.to_string())?;
+        f.write_all(b"\n").map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+        std::fs::rename(&temp, path).map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
     }
+    result
+}
+/// Caller must hold the shared `.lock`. Native first, then shared: a crash
+/// in between leaves the native copy plus a legacy-dirty shared file that
+/// `merge` deduplicates, never a lost notificationMode.
+#[cfg(unix)]
+fn persist_locked(path: &Path, data: &Value) -> Result<(), String> {
+    let (shared, native) = split(data);
+    write_atomic(&native_path_for(path), &native)?;
+    write_atomic(path, &shared)
 }
 fn now() -> f64 {
     SystemTime::now()
@@ -417,6 +785,7 @@ fn effective_data(
         let mut v = preset("medium");
         v["profile"] = json!("medium");
         v["routing"] = json!({"light":null,"scoped":null,"review":null});
+        v["notificationMode"] = json!("automatic");
         v
     }))
 }
@@ -503,9 +872,8 @@ fn mutate(data: &mut Value, action: &str, args: &Value) -> Result<Value, String>
 }
 #[cfg(unix)]
 fn with_write(action: &str, args: &Value) -> Result<Value, String> {
-    use std::io::Write;
     use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
-    let path = write_path();
+    let path = preferences_path();
     let parent = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let lockpath = std::ffi::OsString::from(format!("{}.lock", path.display()));
@@ -522,30 +890,14 @@ fn with_write(action: &str, args: &Value) -> Result<Value, String> {
         return Err(std::io::Error::last_os_error().to_string());
     }
     let result = (|| {
-        let mut data = read()?;
+        let mut data = read_merged(&path)?;
         data["policies"]
             .as_object_mut()
             .unwrap()
             .retain(|_, v| active(v));
         let value = mutate(&mut data, action, args)?;
-        let temp = parent.join(format!(".delegation-{}", uuid::Uuid::new_v4().simple()));
-        let res = (|| {
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temp)
-                .map_err(|e| e.to_string())?;
-            serde_json::to_writer(&mut f, &data).map_err(|e| e.to_string())?;
-            f.write_all(b"\n").map_err(|e| e.to_string())?;
-            f.sync_all().map_err(|e| e.to_string())?;
-            std::fs::rename(&temp, &path).map_err(|e| e.to_string())?;
-            Ok(value)
-        })();
-        if res.is_err() {
-            let _ = std::fs::remove_file(temp);
-        }
-        res
+        persist_locked(&path, &data)?;
+        Ok(value)
     })();
     unsafe {
         libc::flock(lock.as_raw_fd(), libc::LOCK_UN);

@@ -54,6 +54,7 @@ pub fn call(
         "reopen_team" => ("/reopen", "POST"),
         "dispatch_team_assignment" => ("/dispatch", "POST"),
         "get_team_inbox" => ("/inbox", "GET"),
+        "get_team_requests" => ("/requests", "GET"),
         "ack_team_delivery" => ("/ack", "POST"),
         "get_team_attempts" => ("/attempts", "GET"),
         "set_team_summary" => ("/summary", "POST"),

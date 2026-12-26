@@ -176,6 +176,125 @@ Admission is then reopened on the live relay.
   transaction is left in place and refused by name, so hand-deleting
   `admission-barrier.json` is never the remedy.
 
+## Idle-first activation (lane C1)
+
+`prepare-native` now waits for the relay to be idle before taking the drain
+hold. The wait polls the owner-only read-only probe
+`GET /v1/admin/update/idle` (`{idle, revision, active, queued, workflows,
+durableQueued, held}`), which never acquires the hold, so admission stays
+open while active work finishes. At idle the updater acquires the existing
+drain atomically and rechecks quiescence plus lane-B approval
+(`approval_for_activation`, via the adapter in `release_activation.rs` until
+lane B lands); a task that wins that race releases the hold at once and the
+command returns `deferred: relay stayed busy; no work was interrupted`
+without writing a journal or barrier. `apply-native` preflight rechecks
+approval and quiescence the same way and likewise defers, leaving the
+transaction `prepared`, when the relay is busy. A daemon predating the idle
+route is detected by its 404 and falls back to the legacy
+acquire-then-wait path. `/healthz` now also reports `schema`, the build's
+`CURRENT_DATA_SCHEMA` (`release_schema.rs`, compile-time
+`AGENT_RELAY_DATA_SCHEMA` override for two-build tests).
+
+Known deviation from the frozen contract: deferral at prepare time leaves
+no transaction yet (rather than a `prepared` one), because the #697 journal
+model treats a live `prepared` record as admission-closed by itself.
+
+## Incompatible-schema snapshot (lane C2)
+
+When the candidate's signed metadata does not both read and write the running
+build's `CURRENT_DATA_SCHEMA` (`dataSchema == CURRENT_DATA_SCHEMA` and
+`readsDataSchemas` contains it), preflight takes a snapshot before any phase
+transition or executable swap. Application databases and `app-schema.json`
+are read from the installed native service `AGENT_RELAY_STATE_DIR`, not from
+the updater journal root. Artifacts are read from the journal root, which is
+where the service keeps them. SQLite backup-API copies of
+`executions.sqlite3`/`teams.sqlite3` (integrity-checked) plus the service
+`agents.json`, `app-schema.json`, and `artifacts/` (modes preserved, symlinks
+refused) are stored under the updater journal
+`$STATE/update/<transactionId>/snapshot/` with an
+`agent-relay.release-snapshot/v1` manifest recording digests, sizes, modes,
+transaction, revision, and identity digest. Free space is checked with
+`statvfs` first (snapshot bytes x 1.1 plus 16 MiB); on shortage activation is
+refused with `insufficient_space_for_snapshot` before anything is written.
+Activation is also refused when `executions.sqlite3` is not found. Preflight
+records the `snapshotRequired` decision in the transaction journal once the
+snapshot exists, so a failed snapshot can still be recovered. A later attempt
+takes a new snapshot, because the relay may have written since, and cannot
+downgrade a
+journaled `true` to `false`. A candidate that reads the old schema but writes
+a new `dataSchema` still requires the snapshot because the prior release
+cannot read the migrated format. Only a candidate that both reads and writes
+the same current schema skips the snapshot.
+Excluded from the snapshot and from restore: `intake-queue.sqlite3*`,
+`update/`, `release-notices*`, consent and device state, `*.lock`, and `mcp/`
+so queued durable work and updater state survive a rollback untouched.
+
+## Activation proof and snapshot rollback (lane C3)
+
+Before the coordinator may write the durable `activated` phase, the
+restarted relay must prove all of: `/v1/agents` reports the exact target
+commit, `/healthz` reports that same commit and `schema` equal to the
+candidate's declared `dataSchema`, and the update-state endpoint still
+names this transaction's barrier. A schema or revision mismatch never
+proves; activation stays blocked and rolls back. On failure after a schema
+migration, rollback restores the prior executable through the existing swap
+and restores only this transaction's verified snapshot, re-verifying
+digests before copying anything back. A journaled `snapshotRequired=true`
+with a missing manifest refuses rollback before either the executable or data
+is changed, leaving `recovery_required`; the verified snapshot is checked and
+copied back before the swap. Rollback replaces databases only while the
+candidate is still installed and it holds the daemon's `executions.lock`. It
+skips them when the prior relay is still running or is already back in place, so
+work that relay has recorded is kept. Once `activated` is durable, cleanup
+failures never reopen or restore a snapshot: committed user work is never
+rolled back. If neither version proves healthy, the journal stays
+`recovery_required`, admission stays closed, and `status-native` names the
+snapshot and the recovery command to run. Snapshot and transaction
+artifacts are deleted only after a durable terminal outcome
+(`activated`/`rolled_back`), by the existing clear step.
+
+## Signed publishing, key rotation, and the first trusted build
+
+Signed metadata uses the existing `agent-relay.release-metadata/v1`
+envelope. `scripts/publish-signed-release.sh` hashes the final packaged
+archive and manifest, writes version, platform, schema compatibility and
+those digests into the payload, signs with a private key read from a
+0600 file outside this repository, then stages and verifies both output
+files privately before placing them in the required empty output directory.
+The archive name must be the release file from `scripts/package-native.sh`
+(`agent-relay-native-{linux,macos}-{x86_64,arm64}.tar.gz`). Pass
+`--severity`, `--category`, and `--affected-versions` when the release is
+not routine maintenance. A critical security release uses
+`--severity critical --category security` and lists the vulnerable
+versions in `--affected-versions`. Unset `CARGO_BUILD_TARGET` first.
+Pass `--trust-file PATH` to verify against an independently approved public
+trust store. Without it, verification uses the generated trust file and the
+script prints `SELF-CHECK ONLY`; that output must be independently verified
+with approved public trust before publishing. The generated public trust
+file is still included in the output in either case. The signing key is
+never passed on argv, written into the envelope, or stored in the repository.
+
+A protected release job is the only place that job may run. Pull-request
+jobs must not receive the private key. Production verification keys are
+compiled into `PRODUCTION_PUBLIC_KEYS`. That list stays empty until a
+maintainer provisions an approved public key; empty trust rejects every
+envelope and leaves automatic updates disabled.
+
+Rotation: ship a binary that trusts the old and new `keyId`s, then sign
+later releases with the new key. Revocation: ship a binary whose
+compiled store drops the compromised `keyId`. There is no remote
+revocation list.
+
+An existing installation cannot discover a signed release while compiled
+trust is empty. The first trusted build is installed by the owner through
+the existing manual native package install. That package is the first
+binary that may carry a provisioned public key. Production key
+provisioning and the first live publish remain a separate maintainer
+action. `rust/relay/tests/release_rehearsal.py` exercises publishing and
+discovery with isolated test keys and a controlled feed, then stages that
+publisher output for busy deferral, recovery, and upgrade. It does not
+install those keys into `PRODUCTION_PUBLIC_KEYS`.
+
 ## Relation to the legacy updater and to automatic checks
 
 `scripts/update.sh` is the legacy manual flow: it fast-forwards the source
@@ -185,3 +304,35 @@ flow: the safe updater never calls it, and staging never executes it. The
 metadata-only release check (`src/release_discovery.py`, the 6-hour timer, and
 MCP startup notice) never installs anything either — it offers bounded release
 metadata to the operator, who runs the safe-update commands above by hand.
+
+## Two-build incompatible-schema acceptance (commands and remaining gap)
+
+Unit coverage `forced_migration_failure_restores_ids_settings_relationships_and_deliveries`
+and `queued_intake_survives_snapshot_and_restore` in
+`release_snapshot.rs` simulate two builds: snapshot at schema 1, a
+schema-2 build rewrites both databases, restore returns the exact prior
+IDs/settings/relationships/artifacts/pending deliveries, and a queued
+intake entry survives untouched.
+
+The full real-process variant needs two distinct binaries and a signed
+candidate declaring `dataSchema=2, readsDataSchemas=[2]` against an
+installed schema 1:
+
+```
+AGENT_RELAY_DATA_SCHEMA=1 cargo build --locked --manifest-path rust/relay/Cargo.toml
+cp rust/relay/target/debug/agent-relay /tmp/agent-relay-schema1
+AGENT_RELAY_DATA_SCHEMA=2 cargo build --locked --manifest-path rust/relay/Cargo.toml
+cp rust/relay/target/debug/agent-relay /tmp/agent-relay-schema2
+RELAY_PREVIOUS_NATIVE_BINARY=/tmp/agent-relay-schema1 \
+RELAY_NATIVE_BINARY=/tmp/agent-relay-schema2 \
+python3 rust/relay/tests/native_update.py
+```
+
+`native_update.py` now includes
+`test_schema_rollback_restores_runtime_data_and_admits_queued_work_once`.
+That case uses two debug builds (`AGENT_RELAY_DATA_SCHEMA=1` and `=2`),
+approves a signed candidate that writes schema 2, snapshots the live
+runtime database root, lets the schema 2 build start, then forces the
+health proof to fail. Rollback restores the prior executable, schema 1
+marker and seeded task row. Work queued during the hold is admitted once.
+A missing required snapshot refuses activation and rollback.

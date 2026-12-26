@@ -110,3 +110,40 @@ pub(crate) fn resume_expected(
         json!({"attempt":result["attempt"],"checkpoint":commit,"revision":result["attempt"]["assignment_revision"],"priorAttempt":prior_id}),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resume_refuses_a_prior_attempt_that_is_no_longer_the_latest() {
+        let dir = std::env::temp_dir().join(format!("team-resume-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let db = rusqlite::Connection::open(dir.join("teams.sqlite3")).unwrap();
+        db.execute_batch(include_str!("team_schema.sql")).unwrap();
+        db.execute_batch("INSERT INTO runs VALUES('run','objective','lead','build',NULL,1,0,'{}',0,0,NULL); INSERT INTO assignments(id,run_id,participant_id,text,dependencies,updated) VALUES('assignment','run','codex','edit','[]',0); INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,created,updated) VALUES('latest','run','assignment',1,'request','prompt','implementation','interrupted',0,0); INSERT INTO dispatch_provenance(run_id,assignment_id,assignment_revision,created) VALUES('run','assignment',1,0);").unwrap();
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let engine = Engine::new(vec![], journal, &dir).unwrap();
+
+        let (status, body) = resume_expected(
+            &engine,
+            &dir,
+            &[],
+            "run",
+            &json!({"assignmentId":"assignment"}),
+            Some("inspected"),
+        );
+
+        assert_eq!((status, body), (409, json!({"error":"resume_stale"})));
+        let attempts: (i64, i64) = db
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM attempts),(SELECT revision FROM assignments)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(attempts, (1, 1));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

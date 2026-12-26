@@ -27,8 +27,7 @@ def _relay_url():
     explicit = server._env("AGENT_RELAY_URL", "A2A_RELAY_URL")
     if explicit:
         return explicit.rstrip("/")
-    host = server.HOST if server.HOST != "0.0.0.0" else "127.0.0.1"
-    return f"http://{host}:{server.PORT}"
+    return server._relay_url()
 
 
 def _print_info():

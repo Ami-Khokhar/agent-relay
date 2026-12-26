@@ -29,12 +29,12 @@ Read the matching prose section below before changing the named paths.
 | D020 | accepted | Workflow causes prioritize failed steps and diagnostic limit reports | — |
 | D021 | accepted | Pressure admission aliases share validation and cause-neutral refusal advice | — |
 | D022 | accepted | Release discovery is metadata-only | — |
-| D023 | accepted | Scheduled checks only offer release metadata | — |
+| D023 | superseded | Scheduled checks only offer release metadata | — |
 | D024 | accepted | The release notice cache serializes whole transactions behind a private sibling lock | — |
 | D025 | accepted | Non-POSIX notice caches retain atomic writes without transaction serialization | — |
 | D026 | accepted | Truncated release notes say so instead of ending mid-sentence | — |
 | D027 | accepted | A foreach step matches fail patterns per item | — |
-| D028 | accepted | Tests never read or consume the device notice cache | `src/mcp_server.py` |
+| D028 | superseded | Tests never read or consume the device notice cache | `src/mcp_server.py` |
 | D029 | accepted | The release-check timer's units carry no relay environment | `src/release_discovery.py` |
 | D030 | accepted | A state directory that cannot be made private refuses the update | — |
 | D031 | accepted | Release identity is resolved from canonical tag refs and consent is a private device-local record | — |
@@ -90,6 +90,42 @@ Read the matching prose section below before changing the named paths.
 | D081 | accepted | Python workflow history in the native relay | `rust/relay/` |
 | D082 | accepted | Native release discovery uses a fixed metadata endpoint | — |
 | D083 | accepted | Resume interrupted native team edits at recorded checkpoints | `rust/relay/` |
+| D084 | accepted | A team request resolves once through a validated reply link | — |
+| D085 | accepted | Notify MCP clients through connection-local task resource subscriptions | — |
+| D086 | accepted | Persist delegated task outcomes for the authenticated recipient | — |
+| D087 | accepted | Outcome replay uses a recipient-bound cursor and per-event acknowledgement | — |
+| D088 | accepted | A bound harness session is identified by a live probe, never by history alone | — |
+| D089 | accepted | Let delegators filter task outcome alerts by notification mode | — |
+| D090 | accepted | Cancel delegated branches through their lineage, without claiming remote stops | — |
+| D091 | accepted | Batch routine alerts and deliver urgent alerts immediately | — |
+| D092 | accepted | Outcome streaming replays the same pending rows over SSE, inclusively | — |
+| D093 | accepted | Outcome delivery surfaces share notification filtering | — |
+| D094 | accepted | A consented idle harness session resumes once per finished outcome, never by replay | — |
+| D095 | accepted | Explicit opt-in steering applies one update to a busy session at most once | — |
+| D096 | accepted | Session dispatch is delegator-bound, ledger-fail-closed and gated against races | — |
+| D097 | accepted | Native manifest validation uses caller-supplied expectations | — |
+| D098 | accepted | Native release staging consumes shared consent | — |
+| D099 | accepted | Native drain rehearsal requires independent staged proof | — |
+| D100 | accepted | Native source activation remains an internal primitive | — |
+| D101 | accepted | Native service boundaries keep environment values private | — |
+| D102 | accepted | Incompatible upgrades snapshot before activation and restore on rollback | — |
+| D103 | accepted | Update seams join by manifest digest, unsigned offers store nothing | — |
+| D104 | accepted | 2026-12-24 — Controlled release feed/clock are test-only (E2) | — |
+| D105 | accepted | 2026-12-24 — Snapshot unless read and write schemas match; required snapshots and committed transfers fail closed | — |
+| D106 | accepted | Session authority follows the whole delegation chain and reserves the session | — |
+| D107 | accepted | One old release does not fail an update check, and a bad signature always does | — |
+| D108 | accepted | Team messages and artifact reviews keep two stores behind one inbox | — |
+| D109 | accepted | The Rust relay runs on macOS and Linux, and retiring Python ends native Windows support | — |
+| D110 | accepted | An MCP session never mentions a release | `src/mcp_server.py` |
+| D111 | accepted | Local event subscriptions reuse the journal and stay on one machine | — |
+| D112 | accepted | Device trust uses owner-confirmed pairing and peer HMAC, not network location | — |
+| D113 | accepted | Peer delivery stores outbound rows with local events and deduplicates before ack | — |
+| D114 | accepted | The accepting Relay is the only writer of a remote task | — |
+| D115 | accepted | Workspace reads stay on demand and fall back to the durable inbox | — |
+| D116 | accepted | A native update always needs an approval of the exact release | `rust/relay/src/release_activation.rs` |
+## A team request resolves once through a validated reply link
+
+A thread alone cannot say which of several requests in it a reply answered, so native team messages gain two nullable event columns: `request_kind` (`question`, `blocker`, `review_request`, `request`, derived from `kind` when `requestKind` is omitted) and `reply_to`. A reply names the request event ID, must stay in that thread, must be addressed to the request author, and may come only from the addressed recipient or the lead; the first valid reply resolves that request and a second is refused with `409 request_resolved`, while cross-team targets, non-requests, mismatched threads/recipients, and unauthorized repliers are refused without inserting anything. `GET /v1/teams/{teamId}/requests` (and MCP `get_team_requests`, also available to read-only participants, whose scope this extends by that one read) returns only unresolved requests the caller may see, and automatic relay turns never carry a request kind. Consequence: the link is opt-in native behavior — opening an existing database on a native write backfills legacy participant `question`/`request` rows as requests, the Python server keeps no request state, so it refuses `requestKind`, `replyTo` and the requests endpoint with `400 native_relay_required` instead of dropping them, and a Python-opened request resolves only through a native `replyTo` reply.
 
 ## Owner history federates read views without replaying work
 
@@ -588,19 +624,15 @@ This pilot deliberately omits public transport and vendor integration;
 hosted identity, pairing, revocation reconciliation and isolation remain
 separate release requirements.
 
-### Validate the Tailscale Funnel route without publishing Relay
+## Validate the Tailscale Funnel route without publishing Relay
 
-**Context:** The cloud client's ability to call a private machine cannot be
-inferred from a loopback integration test. Production job execution and
-connector compatibility have different acceptance checks.
-
-**Decision:** Test Funnel with a standalone, constant-only MCP endpoint and a
-disposable credential before making a scoped Relay endpoint reachable.
-
-**Consequence:** Probe success confirms connector reachability and
-authentication only. It grants no local job, filesystem, or owner API access
-and does not authorize deployment.
-
+The cloud client's ability to call a private machine cannot be inferred from a
+loopback integration test, and production job execution and connector
+compatibility have different acceptance checks. Test Funnel with a standalone,
+constant-only MCP endpoint and a disposable credential before making a scoped
+Relay endpoint reachable. Consequence: probe success confirms connector
+reachability and authentication only; it grants no local job, filesystem, or
+owner API access and does not authorize deployment.
 
 ## Keep cloud job requests on a separate scoped MCP listener
 
@@ -702,3 +734,234 @@ undo that preparation only while it remains taskless and unchanged; an uncertain
 submission stays durable for recovery. A leftover worktree is reusable only if it is clean and
 still at the checkpoint. This prevents a retry from silently replaying work or reusing edits
 whose origin is unknown.
+
+## Notify MCP clients through connection-local task resource subscriptions
+
+Leads need to learn when delegated work ends without calling `wait_task` repeatedly. The stdio MCP server exposes the templated resource `relay://tasks/{taskId}`, adds a resource link to successful delegation results, and lets clients subscribe and unsubscribe on their connection. A completed, failed, cancelled or timed-out task sends one URI-only update; results stay behind the existing authorized task read path. Empty legacy `resources/list`, skill resources in modern discovery, and all existing tool behavior remain compatible.
+
+Watches are scoped to one stdio connection and bridge to the existing authenticated `GET /v1/tasks/{id}?waitMs=` long wait in chunks on background threads, bounded per connection, with authorization checked again before delivery. This avoids a server-wide event bus, a thread per unbounded subscription and tight polling. Notification state is in memory only: disconnected clients get no replay and can read the task again or resubscribe while it remains available. Durable inbox replay, preferences, questions and HTTP streaming stay separate follow-up work.
+
+## Persist delegated task outcomes for the authenticated recipient
+
+A lead that disconnects before delegated work finishes needs the outcome to survive a Relay restart, without replaying work or exposing results to unrelated recipients. The native journal now stores one `task_outcomes` row in `executions.sqlite3` for every terminal task transition: stable event ID `task-outcome:<taskId>`, the authenticated delegator (`owner` for owner requests or the worker's parent task ID), terminal status and `finishedAt`. Payloads contain only references and state, never prompt, output, error or credentials. Writes are idempotent by event ID and task ID, the task row also records the delegator so startup can emit one `interrupted` outcome for interrupted tasks, and rows created by older installations without an authenticated delegator are not guessed or emitted. `GET /v1/outcomes` returns only the caller's own rows to owner or live worker credentials; unrelated recipients see none, revoked worker credentials get `401`, and unknown parameters or methods are rejected. Consequence: outcome persistence is native-only and pull-only in this slice — replay cursors, acknowledgement and retry, preferences, and push delivery remain separate follow-ups, and clients using the Python relay keep existing task-read and wait fallbacks.
+
+## Outcome replay uses a recipient-bound cursor and per-event acknowledgement
+
+This extends the outcome decision above: `GET /v1/outcomes` keeps its #626 shape (all of the caller's rows, no query) for existing callers, while delivery adds `GET /v1/outcomes/pending?limit=N&cursor=C` and `POST /v1/outcomes/ack` with `{"eventId":...}` on the native daemon only. Pending reads return only unacknowledged rows oldest-first, bounded to 1–100 per page (default 50); polling without a cursor restarts the scan, which is the reconnect retry — a row read but not acknowledged is delivered again with its original `task-outcome:<taskId>` ID. The cursor is an HMAC-signed, recipient-bound position after the last returned row: another recipient, a tampered or malformed cursor, an expired cursor (cursors expire 7 days after issue; restarting the poll without one recovers every still-unacknowledged row), or a cursor presented after access is revoked gets no data (`400 invalid_cursor` or `401`), and the signing secret is generated once per state directory and stored with the outcomes so cursors survive a restart while access holds. Acknowledgement is per-event, durable (`acknowledgedAt` on the outcome row, set once), and idempotent — repeating it returns the same success — while an unknown or other recipient's event returns a uniform `404`. Access is rechecked against the authenticated delegator on every read and acknowledgement, so a finished or revoked worker token loses both. Consequence: at-least-once replay lives entirely in the pending poll (no streaming, push, or in-memory subscription state to lose), acknowledged rows stay visible in the legacy `GET /v1/outcomes` history read, and Python-relay clients keep the `get_task`/`wait_task` and subscription fallbacks.
+
+## A bound harness session is identified by a live probe, never by history alone
+
+A named relay session is only a grouping label, and a Git checkpoint or worktree provenance record proves only that edits landed on a branch; neither says a harness session still exists, is idle, or belongs to the caller. The native relay therefore binds a harness session explicitly: an owner-only `harness_sessions.json` file in the state directory keyed by relay session and agent, with one active harness reference, a canonical workspace, the auth-derived owner, a revision, and a revocable tombstone. Binding requires a registry opt-in (`sessionResume.enabled`, `stdio`/`http` only; `command` agents have no non-turn probe and stay unsupported) and fails closed on ambiguity — a pair bound to a different reference or workspace, or an active reference reused elsewhere, is a conflict until revoked. Identification sends a distinct `probeSession` operation that can never start a turn, validates the bounded reply strictly, and trusts an `idle` verdict only when the reference and workspace match the binding exactly; busy, expired, unknown, mismatched, garbled, timed-out, and error replies are all `unknown`, and a queued or running relay task vetoes as `busy` before any probe runs. There is no cached verdict or TTL: every capability read probes live, so a binding that survives a restart still fails closed when the harness moved on. `canSteer` is the conjunction of the registry and probe flags and remains reporting only; no resume or steer route exists yet. Consequence: checkpoints and task history alone read `unbound` and always fall back to a fresh task, only the owner ever sees a harness reference, and a later resume or steer step must re-probe and recheck the binding rather than inherit this verdict.
+
+## Let delegators filter task outcome alerts by notification mode
+
+A delegator that wants only failures, or no alerts at all, should not have to poll or discard routine completions. The native relay accepts an optional per-delegation `notify` mode (`automatic`, `silent`, `completion`, `failure`, `attention`, `all`) on task submission and MCP `delegate`, and an owner `notificationMode` preference at the usual scopes. The effective mode stored on the task and its outcome row is the intersection of the requested mode and the owner policy, so owner policy only narrows agent preference and disjoint choices become `silent`. With neither choice present, `automatic` resolves to `all`, the pre-existing alert behavior, and rows recorded before modes existed also alert as `all`. `GET /v1/outcomes` returns only outcomes the effective mode selects, and MCP task subscription updates apply the same filter; every outcome row is still persisted and suppressed tasks remain readable through task reads and history. Invalid modes are rejected before a task is created, and an invalid stored owner policy rejects submissions. Consequence: outcome alerts are native-only and pull-based as before (batching, replay and push stay follow-ups under #627, #630 and #631), the Python relay rejects `notify` as an unknown field and clients there omit it, and no notification starts or steers a model turn.
+
+## Cancel delegated branches through their lineage, without claiming remote stops
+
+**Context:** Cancelling one native task left its delegated descendants running with live worker credentials. Their late results could complete outcomes for a branch the caller had already cancelled, while an HTTP adapter gave no way to tell whether remote work had stopped.
+
+**Decision:** Native cancellation walks the in-memory `parentTaskId` subtree under the engine lock. Non-terminal descendants are cancelled, dequeued, and stripped of their worker/team credential; a queued descendant blocked by a cancelled ancestor is cancelled instead of started; worker and team credential checks also reject a task with a cancelled ancestor. Already-terminal non-cancelled descendants keep their audit status and gain `stale`/`supersededBy` on the task and `stale: true` on their preserved outcome row. Newly cancelled tasks carry `cancelledBy`, `cancellation` (`process_signal` or `request_only`), and `cancellationConfirmed`: true for never-started tasks and, for local adapters, once the adapter thread exits; false in the cancel response for running work, and permanently false for HTTP tasks because the `relay.adapter/v1` protocol has no remote cancellation request to confirm. Late results never overwrite a cancelled task or its outcome, stale tasks send no MCP subscription notification, and repeated cancellation changes no `finishedAt` and adds no outcome row. Siblings outside the subtree are untouched.
+
+**Consequence:** Callers can act on the distinction between "relay-local state is cancelled" and "remote work confirmed stopped", and stale results are visible as stale instead of actionable. The cascade is native-only, in-memory lineage only (evicted tasks keep their journal history without a stale mark), and excludes OS process isolation beyond the adapter process group the native adapter already signals. The Python relay keeps its existing single-task cancellation and workflow cancellation behaviour.
+
+## Batch routine alerts and deliver urgent alerts immediately
+
+Ten routine completions should cost a delegator one summary, not ten interruptions, while a delegator-marked urgent outcome should not wait out the batch. The native relay therefore accepts `urgency` (`routine` default, `urgent`) on task submission and MCP `delegate`, stores it on the task and its outcome row, and batches at read time in the journal: `GET /v1/alerts` groups one recipient's alerting routine outcomes into 60-second windows anchored at the earliest pending outcome's `finishedAt` (everything finished by the deadline joins that summary; later outcomes start the next window) and returns urgent outcomes immediately, outside every batch. Urgency never widens the effective `notify` mode above — it only skips the wait for outcomes that mode already selects, so silent and owner-policy-narrowed alerts stay suppressed and retrievable. Recipient access is resolved from the authenticated credential on every read, so revoked worker credentials lose pending batches and urgent alerts, and recipients are never mixed. Consequence: `/v1/outcomes`, MCP per-task subscriptions, task reads and team inbox delivery keep their immediate behavior as the fallback for clients that never poll `/v1/alerts`; alerts remain hints that start and steer no turn, and steering and wake calls are excluded from batching. The Python relay rejects `urgency` as an unknown field and has no alerts route, so clients there omit it.
+## Outcome streaming replays the same pending rows over SSE, inclusively
+
+This extends the replay decision above with a native-only `GET /v1/outcomes/stream` that sends the same unacknowledged rows oldest-first as Server-Sent Events, one minimal outcome object per frame. Each frame's `id:` is the row's ordinary recipient-bound #627 cursor and `data:` carries only `eventId`/`taskId`/`delegator`/`status`/`finishedAt`; heartbeat comments carry no `id:` and never move the resume position. Resume is inclusive by design: `Last-Event-ID` names the last row the client saw, so that row is replayed before later rows unless it has since been acknowledged — at-least-once delivery whose duplicates collapse on the stable `eventId`, and no row is skipped merely because the connection dropped after it was sent. A pending `nextCursor` therefore also works as a `Last-Event-ID`. Streaming never acknowledges; `POST /v1/outcomes/ack` remains the only acknowledgement, and the pending poll is unchanged. Recipient access is rechecked before every frame, so revoking a worker token ends its stream cleanly with no later frame, and a reconnect then returns `401`; invalid, tampered, expired or cross-recipient resume values return `400 invalid_cursor` before streaming. Streams run on detached threads with global (16) and per-recipient (4) caps answered `429 stream_limit` before streaming, a 5-second heartbeat, a 100 ms poll, a 5-minute maximum age ending in a clean EOF, and an 8 KiB frame bound; no journal lock is held while sleeping or writing, so a slow reader holds only its own slot. Consequence: SSE is a convenience view over the durable pending store, not a second delivery state — disconnect, restart and max-age all recover through the same cursor and ack rules, and Python-relay clients keep the pending-poll shape unavailable there and fall back to `get_task`/`wait_task`.
+
+## Outcome delivery surfaces share notification filtering
+
+Pending replay (#627), batch alerts (#630) and HTTP outcome streaming (#631) were built on outcome rows at different times. In the combined relay every delivery surface — `GET /v1/outcomes`, `GET /v1/outcomes/pending`, `GET /v1/outcomes/stream` and `GET /v1/alerts` — returns only rows the task's effective `notify` mode selects for its terminal status, so a `silent` or owner-policy-narrowed task never alerts on any surface while its outcome row remains persisted and the task stays readable. Stale rows remain visible with `stale: true` on the pull surfaces that carry the flag; MCP subscription updates still suppress stale tasks. Urgency only affects batching on `/v1/alerts` and never widens the notify filter.
+
+## A consented idle harness session resumes once per finished outcome, never by replay
+
+**Context:** Session capability (#632) could prove a bound harness session was idle, and outcome replay (#627), notification modes (#629) and cancellation (#633) could say which finished work was visible and still actionable; none of them could start the one continuation turn that makes a finished delegation useful to a waiting owner session.
+
+**Decision:** Resume is a separate owner opt-in on top of a binding, stored in `session_resume.json` as a consent snapshot (binding revision, harness reference and workspace) plus one ledger row per stable trigger `task-outcome:<taskId>`. The live engine attempts it once when it records a terminal outcome for a task in a consented session, and the owner may also call `POST /v1/sessions/{id}/resume-once` explicitly (which is the only retry path for restart-interrupted outcomes); there is no watcher. Only `stdio` adapters support the bounded `resumeSession` operation, and only an `accepted` reply matching the bound reference and workspace counts; `http` and `command` agents keep the pending-outcome fallback. Before claiming, and again after a live idle probe and before dispatch, the relay rechecks the binding and consent snapshot, the journal's cancelled/stale flags and cancelled lineage, the effective `notify` mode, relay tasks on the session, and probe identity, so busy, revoked, stale, cancelled and filtered outcomes never dispatch. Claiming persists `claimed`, then `dispatching` before the operation is sent, under a durable per-session-and-agent lease (with the trigger row as its dedup key), so racing deliveries collapse onto one row and at most one turn starts; a restart rewrites in-flight rows to `unknown`, and unknown submission status is never blindly replayed. Pre-dispatch refusals stay retryable `pending`, cancelled/stale/notify-filtered triggers stay `suppressed`, and the outcome is acknowledged only on an accepted continuation — every other state leaves it in the pending inbox for a manual ack or a fresh task. This supersedes the "no resume route exists yet" consequence in the harness-binding decision above; `canSteer` remains reporting only and active steering stays excluded.
+
+**Consequence:** A consented session continues exactly once per finished task through the same outcome the delegator can already poll, acknowledge or stream, while a hint or notification alone still grants no execution and a Git checkpoint or task history alone still qualifies nothing. The Python relay has no resume surface and keeps the fresh-task fallback.
+
+## Explicit opt-in steering applies one update to a busy session at most once
+
+**Context:** Session capability (#632) reports `canSteer` only on an idle probe, and resume (#634) deliberately excluded active steering; an urgent question arriving during active work therefore queued in the inbox by default, which is safe but slow when the owner wants that one update delivered into the running turn.
+
+**Decision:** Steering is a separate explicit owner opt-in on top of the same binding, never automatic. It requires every layer at once: the registry owner policy (`sessionResume.enabled` plus `canSteer` on a `stdio` agent), a steering consent snapshot (binding revision, harness reference and workspace) stored in the same `session_resume.json` under its own key, and a live busy probe reporting `canSteer` for the exact bound reference and workspace; `http` and `command` agents, an idle or unknown probe, and a missing layer never reach the adapter. The owner sends one bounded `steerSession` operation per stable `eventId`, rechecking binding, consent, policy and any associated `task-outcome:` cancelled/stale state before claiming and again after the probe. Attempts share the resume ledger and per-session-and-agent lease (key `steer:<eventId>`), persist `dispatching` before sending, and a restart rewrites in-flight rows to `unknown`, so steer and resume cannot race and unknown submissions are never blindly replayed. Only an `accepted` reply echoing the bound reference, workspace and `eventId` counts; an explicit `refused` and an `unknown` submission are terminal for that event id, cancelled/stale outcomes are `suppressed`, and pre-dispatch refusals stay retryable `pending`. Every non-accepted state returns `fallback: "inbox"` without consuming or acknowledging anything, the message is never stored or echoed, urgency is metadata only, and a duplicate delivery returns the stored row with `duplicate: true`. This supersedes the "`canSteer` remains reporting only" consequence in the resume decision above. The capability read is unchanged: it still reports `canSteer` for an idle capable session, so a busy steerable session reads `canSteer: false` there while the steer route's own busy probe succeeds.
+
+**Consequence:** An urgent question during active work still queues by default, and the owner can permit exactly one supported steering action for it when all layers pass, with duplicate delivery, revocation, cancellation or staleness unable to cause another. The Python relay has no steering surface and keeps the inbox and fresh-task fallbacks.
+
+## Session dispatch is delegator-bound, ledger-fail-closed and gated against races
+
+**Context:** Integrated resume (#634), steering (#635), replay (#627/#631) and cancellation (#633) each checked ownership, consent, staleness and capacity at a different layer, leaving gaps a review of the combined stack found: a worker-supplied child session ID could select an unrelated consented session, a revocation or cancellation landing between the last check and launch could still start a turn, a malformed resume ledger could be silently treated as empty and overwritten, stale outcomes looked actionable on reconnect, capability `canSteer` disagreed with the busy-probe steering action, eight blocking MCP watches could starve ordinary HTTP requests, and a non-reading SSE client could hold a stream permit past expiry.
+
+**Decision:** Resume now validates outcome trust before any adapter call: an owner-delegated outcome is trusted, and a worker-delegated child requires its parent task to be the delegator and the parent task's session to be the target session, otherwise automatic resume does nothing (no probe, no acknowledgement) and manual `resume-once` returns `403 untrusted_session`. Final binding, consent, outcome and relay-busy rechecks and the adapter launch run under one dispatch gate shared with consent and steering-opt-in changes, binding bind/revoke and task cancellation, so a change completing after the probe but before launch prevents the launch and leaves the attempt retryable `pending` (or `suppressed` for cancelled/stale outcomes) with no acknowledgement. The session ledger is strict: only a missing `session_resume.json` loads empty, while a malformed or unreadable ledger fails consent, opt-in, resume and steer calls with `500 session_ledger_unavailable`, leaves the prior bytes untouched, makes no dispatch, and refuses startup; restoring the valid ledger returns the stored row for accepted or unknown triggers, which are never launched again. Stale outcome rows are omitted from pending and SSE replay (whose payloads keep the same five fields) while remaining in legacy `GET /v1/outcomes` with `stale: true`, superseding the shared-filtering decision above for those two surfaces. Capability `canSteer` is true only for an active, non-revoked bound `stdio` agent with registry `sessionResume.enabled` and `canSteer` whose matching live probe is `busy` and reports `canSteer` (idle, unsupported, `http`/`command`, mismatched and unknown probes are false; a relay-busy session still computes it from the live probe), superseding the steering decision's idle-read consequence, and the separate steering opt-in is still required to act. For availability the HTTP pool reserves 8 ordinary workers plus 16 watch workers so blocking task watches cannot starve ordinary requests, and SSE writes are bounded by stream max age and a 2-second per-write deadline (capped by remaining max age) with the stream permit released at the deadline even if the detached writer is blocked on an unread socket.
+
+**Consequence:** At most one authorized continuation or steering update still starts per trigger, but only for the delegator who owned the outcome, only while consent and binding still stand at launch, and never from a corrupted ledger, a stale replay row, or a capacity-starved or write-blocked client; every refused path keeps the existing pending-outcome and inbox fallbacks, and the Python relay is unchanged.
+## Native manifest validation uses caller-supplied expectations
+
+The native CLI checks a bounded manifest against the caller’s tag and commit, rejects duplicate JSON keys and duplicate or aliased paths, and hashes the exact input bytes. These expectations and the digest do not authenticate the manifest or its origin; later updater stages must independently establish release identity.
+
+## Native release staging consumes shared consent
+
+The owner-only native staging command consumes the Python-compatible consent under the same lock, then creates and verifies a private detached clone and receipt. Consent remains spent after a failure, so a retry requires a new interactive approval. Staging never activates the release or restarts a service.
+
+## Native drain rehearsal requires independent staged proof
+
+The native owner CLI can rehearse against a Python relay without installing an
+update. It requires an independently supplied identity, a verified stage under
+local state, consumed consent and the same source checkout and running revision.
+This keeps admission changes bound to the release the owner staged and limits
+release to a hold acquired or recovered by that invocation.
+
+## Native source activation remains an internal primitive
+
+Native source activation and rollback operate only on an exact journaled commit
+in a clean canonical checkout, using an isolated local Git fetch from the
+verified stage. The caller must hold the transaction lock and verify the stage
+receipt, manifest and inventory before the source swap; the primitives do not
+advance the journal or restart a service. The revision and owned admission
+barrier must be proven after a restart before activation can be finalized. No
+native activation command is exposed until that orchestration is implemented.
+
+## Native service boundaries keep environment values private
+
+Native activation infrastructure inspects one supported per-user systemd unit
+or launchd job and returns only its kind, label, path and definition digest.
+The restart boundary rechecks that digest, refuses root, and runs only the
+fixed per-user manager commands; callers must first establish quiescence. Unit
+and property-list environment values are validated but never added to the
+receipt or transaction journal. Unsupported definitions fail closed. The
+macOS property-list conversion uses the system `plutil` executable, and the
+service boundary remains internal until an owner workflow connects it.
+
+## Incompatible upgrades snapshot before activation and restore on rollback
+
+Context: a candidate build that cannot read the current data schema can
+destroy application data while migrating, and the prior executable alone
+cannot undo that. Decision: when `readsDataSchemas` lacks
+`CURRENT_DATA_SCHEMA`, preflight snapshots the application databases
+(SQLite backup API, integrity-checked), affected config, and artifacts
+under the transaction directory with a digest manifest, refusing first on
+insufficient disk space; rollback verifies that manifest and restores only
+that transaction's snapshot alongside the prior executable. Consequence:
+updater-owned state (intake queue, notices, consent, device, locks) is
+excluded so queued durable work survives rollback, and a durable
+`activated` is never rolled back over committed user work.
+
+## Update seams join by manifest digest, unsigned offers store nothing
+
+Context: lanes A/B/C/D landed in parallel with three different identity
+namespaces (Lane A signed-payload digest, Lane B notice/approval keyed by
+that digest, Lane C native binding `identityDigest` from the legacy #697
+release identity). Decision (integration E): the signed-metadata check
+(CLI and console share `run_signed_check`) downloads only the
+`agent-relay-release-metadata.json` asset, verifies it with Lane A, and
+stores host-platform candidates; unsigned listings store nothing. Lane C
+authorizes activation by joining its binding to the Lane B store on
+manifest digest + target commit and requiring
+`approval_for_activation`; the binding's legacy digest is never the
+approval key, and approved `dataSchema`/`readsDataSchemas` come from the
+joined signed candidate. With no notice store present the legacy #697
+consent path stays authoritative; once a store exists, approval is
+required and fails closed by named error. Consequence: one approval
+record governs notice, staging, and activation, and the temporary
+unsigned-offer and read-only adapter seams are removed.
+
+## 2026-12-24 — Controlled release feed/clock are test-only (E2)
+
+The controlled feed (`AGENT_RELAY_RELEASE_FEED_DIR`), clock
+(`AGENT_RELAY_RELEASE_NOW`) and delay hooks exist so real CLI/console
+processes can be acceptance-tested. They are honored only with an
+explicit fixture trust file and no worker/team/task environment;
+otherwise the feed refuses and production defaults (GitHub HTTPS,
+compiled trust, system clock) apply. Consequence: acceptance gains
+real-process evidence without weakening production verification, and a
+misconfigured environment fails closed instead of silently fetching.
+
+## 2026-12-24 — Snapshot unless read and write schemas match; required snapshots and committed transfers fail closed
+
+This supersedes the compatibility rule in "Incompatible upgrades snapshot
+before activation and restore on rollback". A snapshot is skipped only when
+the candidate's declared `dataSchema` equals the running build's
+`CURRENT_DATA_SCHEMA` and its `readsDataSchemas` contains that schema; a
+candidate that can read the old schema while writing a new one still needs
+the backup because the prior release cannot read the migrated format.
+Preflight records `snapshotRequired` in the transaction journal before
+creating the snapshot and may not later downgrade it; rollback verifies the
+manifest exists (refusing before executable or data changes when required
+and missing) and verifies it before the swap. Committed durable transfers
+recovered after a restart repeat the same cancellation, submitter/worker/team
+authorization and compatibility checks as queued entries; rejected committed
+transfers are recorded `failed` with their reason and retired from recovery
+instead of being adopted. Consequence: a failed migration or restart cannot
+silently skip a required backup or bypass revocation checks.
+
+## Session authority follows the whole delegation chain and reserves the session
+
+**Context:** A review of "Session dispatch is delegator-bound, ledger-fail-closed and gated against races" (#655) found that checking only the parent's session let a worker plant a child in another session and have that child delegate a trusted grandchild there; that task admission and queue drain do not take the dispatch gate, so a task could start between the idle check and the resume; and that an unreadable `harness_sessions.json` loaded as empty, restarting revisions and dropping other bindings on the next save.
+
+**Decision:** A worker-delegated outcome is trusted only when every ancestor up to the root, read from the journal, is in the target session; this supersedes the parent-only rule above. The final idle check reserves the session in engine state until the adapter answers: tasks are still admitted, but that session's stay `queued`. A global lock was rejected because it would stall all admissions behind one adapter call. The binding store follows the ledger's rule: only a missing file is empty, anything else returns `500` and is left untouched.
+
+**Consequence:** A missing or cross-session ancestor keeps the outcome in the inbox. A same-session task can wait up to the adapter timeout. A damaged binding store needs manual repair or removal before any binding call works again.
+
+## One old release does not fail an update check, and a bad signature always does
+
+**Context:** The checker verified every signed release in the feed and stopped at the first rejection. A feed keeps its old releases, so one expired or already installed release hid a newer one, and an up-to-date install reported a failed check.
+
+**Decision:** Rejections made after the signature check that only mean "no longer on offer" skip that release and report the reason. A signed, unexpired release that is not newer means the install is up to date. A bad signature, an unknown key, malformed metadata or a reused sequence still fails the whole check, and so does a feed with nothing but skipped releases.
+
+**Consequence:** Tampering and a frozen feed stay visible. A retired signing key must stay trusted until its releases leave the feed.
+
+## Team messages and artifact reviews keep two stores behind one inbox
+
+**Context:** #531 proposed moving artifact comments into the relay's message table and turning the artifact page into a proxy. The parts readers needed have landed since: `/v1/inbox/*` and the `get_inbox`, `claim_inbox`, `ack_delivery` and `release_delivery` tools return deliveries from both surfaces, each naming its surface and source, and a reply in an artifact thread reaches the addressed agent once.
+
+**Decision:** Keep the team database and the artifact files as separate stores, and merge them only in the inbox. The proxy, the dual write and the store cut-over are dropped.
+
+**Consequence:** An artifact can be reviewed while the relay is down, and the artifact page never needs relay access. The Python and Rust artifact stores both stay, so a change to delivery rules must be made in both and in the team store.
+
+## The Rust relay runs on macOS and Linux, and retiring Python ends native Windows support
+
+**Context:** #471 asked whether the Rust rewrite should be Unix-only and how many programs it should ship. The packager and the native service installer accept only macOS and Linux, the Rust artifact service does not compile elsewhere, and file ownership checks, service control and the update path all rely on Unix facilities. The Python relay still has Windows branches for finding git.
+
+**Decision:** The Rust relay supports macOS and Linux only. It stays two programs: `rust/relay` for the relay, CLI and MCP server, and `rust` for the artifact service. The Windows branches stay in the Python relay until it is retired, and are not ported.
+
+**Consequence:** Windows users need WSL once Python is retired, and the release notes for that version must say so. #698 tracks the remaining cut-over in place of #471.
+
+## An MCP session never mentions a release
+
+**Context:** "Scheduled checks only offer release metadata" (D023) let MCP initialization tell a client once about a new version. #721 asks for the opposite: an update notice must never reach a coding agent, because an agent that learns of a release may act on it or spend a turn on it.
+
+**Decision:** MCP initialization reads no release cache and says nothing about releases, in Python and in Rust. The owner learns of a release from a terminal, the owner console or an explicit `check_updates` call. This supersedes that part of D023; the scheduled check still only stores metadata and never installs. It also supersedes D028, because starting an MCP server no longer reads the notice cache.
+
+**Consequence:** The offer that `--cache-offer` stores has no reader. The option stays while installed timers call it, and goes with the timer (#698).
+
+## Local event subscriptions reuse the journal and stay on one machine
+
+Delegators already receive durable task outcomes, but observers had no scoped way to watch a task, workflow, team or project without polling. Native Relay now records runtime `task.*` events from journal transitions, auto-subscribes the submitting conversation for the task lifetime through final delivery, and accepts explicit owner subscriptions with session leases or opt-in persistence. Callers may publish only bounded `custom.*` events; payloads are stored as data and never executed, and no model is called. Runtime event IDs stay reserved, a reused custom event ID stays with its publisher, a worker can publish only into its own task scope, and a restart emits `task.interrupted` for tasks the journal recovers. Project subscriptions match events that carry `projectId`; tasks do not yet record a project. Consequence: a single machine needs no extra setup, existing outcome reads stay unchanged, and federation can later forward these same authorized event records.
+
+## Device trust uses owner-confirmed pairing and peer HMAC, not network location
+
+Two Relays that the owner controls need to recognize each other without treating reachability as identity. Each daemon keeps its existing stable `device-id`, offers a short-lived single-use nonce, and stores a shared secret derived from that nonce. A confirmed device ID cannot be overwritten by a later pair. Each owner confirm marks only the local side; `remote_confirmed` is set only when the other device presents a valid peer MAC to `/v1/peer/confirm`. Later peer calls authenticate with `Authorization: Peer device:unixTime:hmac` over method, path, body and a timestamp within 60 seconds. Permissions and project scopes are stored per peer, and revocation fails closed. Pairing accepts loopback and private addresses, including Tailscale CGNAT, and refuses public hosts. Consequence: a single machine still needs no setup, public Funnel stays out of this path, a reachable stranger cannot speak as a paired device, and pairing still assumes the private path does not expose the nonce.
+
+## Peer delivery stores outbound rows with local events and deduplicates before ack
+
+A paired peer can disappear after accepting a record, so each origin keeps an outbound row with a stable origin and event ID, a per-stream sequence, and bounded backoff up to 30 seconds. The receiver stores the event first, then inserts a receipt and acknowledges; a failed store returns an error so the sender retries, and a replay is a duplicate only after that receipt exists. The event `origin` must equal the authenticated peer, and the stored row keeps that origin. Permissions are rechecked before send and receive, a hop list stops forwarding loops, acked outbound rows expire after 7 days, handled receipts after 30 days, and a full outbound queue returns `storage_full` rather than dropping silently. Direct peers must overlap online; there is no third-device forwarder in this milestone.
+
+## The accepting Relay is the only writer of a remote task
+
+A delegating peer stores a submission ID and a read-only projection. The Relay that accepts execution owns status, records that submission when the task is accepted, and is the only cancel target. Stored submissions are keyed by submitting peer and request ID, and the engine receives a peer-scoped request ID. Cancel requires `tasks.cancel` and is accepted only from the peer that submitted the task. Retrying a pending request ID resends to that owner; retrying an accepted ID returns the existing submission. A timeout leaves the projection pending or stale and never starts a second execution or transfers ownership. A received task event updates the projection only when its origin is the owning peer. An accepted completion stays completed if a cancel arrives later. There is no automatic failover.
+
+## Workspace reads stay on demand and fall back to the durable inbox
+
+A returning owner needs connected devices, pending counts, and stale remote work without a background model turn. `GET /v1/workspace` reports those counts on demand. Missed updates are grouped by task or stream, each item keeps its event ID, and notification preferences can hide a group without deleting the record. If the harness has no push support, the durable inbox is the delivery path and the harness decides resumption.
+
+## A native update always needs an approval of the exact release
+
+**Context:** "Update seams join by manifest digest, unsigned offers store nothing" kept a fallback: without a notice store, `prepare-native` and `apply-native` went ahead. Nothing on that path asked the owner anything, so a package could be installed with no consent at all. #721 requires that with no approval nothing is downloaded, paused, installed or restarted, and #722 that only direct local owner approval authorizes download and staging.
+
+**Decision:** `prepare-native` and `apply-native` refuse with `not_approved` unless the notice store holds an approval of this exact release for this installation. This supersedes the sentence "With no notice store present the legacy #697 consent path stays authoritative". No option skips the approval. `status-native` and `recover-native` need none, so a transaction prepared by an older version can be cancelled but not activated, and an interrupted update can always be finished.
+
+**Consequence:** A native update needs signed release metadata, a hand-installed package included. While the compiled trust store has no key, no release can be approved and so none can be installed with these commands.
