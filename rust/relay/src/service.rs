@@ -529,6 +529,7 @@ pub fn run() -> Result<(), String> {
         eprintln!("relay: automatic team recovery failed: {e}");
     }
     crate::team_wake::reconcile(engine.clone(), team_state.clone(), team_registry.clone());
+    crate::pressure::start_guard();
     let mut workers = Vec::new();
     for _ in 0..8 {
         let server = server.clone();
