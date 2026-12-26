@@ -2,7 +2,7 @@ use chrono::{SecondsFormat, Utc};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 static LOCK: Mutex<()> = Mutex::new(());
 static DISPATCH_GATE: Mutex<()> = Mutex::new(());
@@ -31,7 +31,7 @@ fn trusted(outcome: &Value, sid: &str) -> bool {
     }
     !delegator.is_empty()
         && outcome["parentTaskId"].as_str() == Some(delegator)
-        && outcome["parentSessionId"]
+        && outcome["ancestorSessionId"]
             .as_str()
             .is_some_and(|ps| !ps.is_empty() && ps == sid)
 }
@@ -157,6 +157,11 @@ fn pending(state: &Path, e: Value, expected: Option<&str>, reason: &str) -> (u16
         Err(_) => ledger_unavailable(),
     }
 }
+// A claim left behind would hold the session lease until a restart.
+fn release_claim(state: &Path, claimed: Value) -> (u16, Value) {
+    let _ = apply(state, &claimed, Some("claimed"), "pending", "state_unavailable");
+    ledger_unavailable()
+}
 fn synthetic(trigger: &str, task_id: &str, sid: &str, reason: &str) -> (u16, Value) {
     (200, entry(trigger, sid, "", task_id, "pending", reason))
 }
@@ -166,7 +171,7 @@ enum Block {
 }
 #[rustfmt::skip]
 fn consent_blocker(state: &Path, sid: &str, aid: &str, prefix: &str) -> Result<Value, Block> {
-    let binding = crate::session_capability::binding(state, sid, aid).ok_or(Block::Reason("unbound"))?;
+    let binding = crate::session_capability::binding(state, sid, aid).map_err(|_| Block::Unavailable)?.ok_or(Block::Reason("unbound"))?;
     if binding["revoked"] == true {
         return Err(Block::Reason("revoked"));
     }
@@ -197,7 +202,7 @@ fn cancelled_lineage(engine: &crate::engine::Engine, task_id: &str) -> bool {
 // Manual calls return 4xx for validation/no-consent; every persisted attempt returns 200 with its ledger state.
 // The outcome is acked only when the adapter accepts the resumeSession operation.
 #[rustfmt::skip]
-pub fn attempt(engine: &crate::engine::Engine, state: &Path, agents: &[Value], task_id: &str, hint: Option<&str>, manual: bool, expected_sid: Option<&str>) -> (u16, Value) {
+pub fn attempt(engine: &Arc<crate::engine::Engine>, state: &Path, agents: &[Value], task_id: &str, hint: Option<&str>, manual: bool, expected_sid: Option<&str>) -> (u16, Value) {
     let outcome = match engine.outcome_for_task(task_id) {
         Ok(Some(o)) => o,
         Ok(None) => return if manual { err(404, "unknown_task") } else { synthetic("", task_id, "", "unknown_task") },
@@ -278,7 +283,7 @@ pub fn attempt(engine: &crate::engine::Engine, state: &Path, agents: &[Value], t
     let _dispatch = lock_dispatch();
     let binding = match consent_blocker(state, &sid, &aid, "consent") {
         Ok(b) => b,
-        Err(Block::Unavailable) => return ledger_unavailable(),
+        Err(Block::Unavailable) => return release_claim(state, claimed),
         Err(Block::Reason(reason)) => return pending(state, claimed, Some("claimed"), reason),
     };
     match engine.outcome_for_task(task_id) {
@@ -296,7 +301,7 @@ pub fn attempt(engine: &crate::engine::Engine, state: &Path, agents: &[Value], t
         }
         _ => return pending(state, claimed, Some("claimed"), "outcome_unavailable"),
     }
-    if relay_busy(engine, &sid) { return pending(state, claimed, Some("claimed"), "relay_busy"); }
+    let Some(_idle) = engine.reserve_idle_session(&sid) else { return pending(state, claimed, Some("claimed"), "relay_busy"); };
     let dispatching = match set_state(state, &claimed, Some("claimed"), "dispatching", "dispatching") {
         Ok(Some(v)) => v,
         Ok(None) => return match current(state, &trigger) {
@@ -460,7 +465,7 @@ pub fn steer_attempt(engine: &crate::engine::Engine, state: &Path, agents: &[Val
     let _dispatch = lock_dispatch();
     let binding = match consent_blocker(state, sid, aid, "steer-consent") {
         Ok(b) => b,
-        Err(Block::Unavailable) => return ledger_unavailable(),
+        Err(Block::Unavailable) => return release_claim(state, claimed),
         Err(Block::Reason(reason)) => return steer_finish(state, claimed, "pending", reason),
     };
     if let Some(reason) = steer_suppress(engine, event).0 {
@@ -483,7 +488,7 @@ pub fn steer_attempt(engine: &crate::engine::Engine, state: &Path, agents: &[Val
     }
 }
 #[rustfmt::skip]
-pub fn route(engine: &crate::engine::Engine, method: &str, path: &str, query: &BTreeMap<String, String>, body: &Value, agents: &[Value], state: &Path) -> (u16, Value) {
+pub fn route(engine: &Arc<crate::engine::Engine>, method: &str, path: &str, query: &BTreeMap<String, String>, body: &Value, agents: &[Value], state: &Path) -> (u16, Value) {
     let parts: Vec<&str> = path.split('/').collect();
     if parts.len() < 5 || parts[1] != "v1" || parts[2] != "sessions" {
         return err(404, "not_found");
@@ -513,7 +518,10 @@ pub fn route(engine: &crate::engine::Engine, method: &str, path: &str, query: &B
             return err(409, "unsupported_agent");
         }
         let _dispatch = lock_dispatch();
-        let binding = crate::session_capability::binding(state, sid, aid);
+        let binding = match crate::session_capability::binding(state, sid, aid) {
+            Ok(b) => b,
+            Err(e) => return e,
+        };
         if enabled && binding.as_ref().is_none_or(|b| b["revoked"] == true) {
             return (409, json!({"error": if binding.is_none() { "unbound_binding" } else { "binding_revoked" }}));
         }
@@ -566,7 +574,10 @@ pub fn route(engine: &crate::engine::Engine, method: &str, path: &str, query: &B
             return err(409, "policy_disabled");
         }
         let _dispatch = lock_dispatch();
-        let binding = crate::session_capability::binding(state, sid, aid);
+        let binding = match crate::session_capability::binding(state, sid, aid) {
+            Ok(b) => b,
+            Err(e) => return e,
+        };
         if enabled && binding.as_ref().is_none_or(|b| b["revoked"] == true) {
             return (409, json!({"error": if binding.is_none() { "unbound_binding" } else { "binding_revoked" }}));
         }
@@ -635,14 +646,14 @@ mod tests {
         let sid = "sess-a";
         assert!(trusted(&json!({"delegator": "owner"}), sid));
         assert!(trusted(
-            &json!({"delegator": "parent-1", "parentTaskId": "parent-1", "parentSessionId": "sess-a"}),
+            &json!({"delegator": "parent-1", "parentTaskId": "parent-1", "ancestorSessionId": "sess-a"}),
             sid
         ));
         for outcome in [
-            json!({"delegator": "parent-1", "parentTaskId": "parent-1", "parentSessionId": "sess-b"}),
-            json!({"delegator": "parent-1", "parentTaskId": "parent-2", "parentSessionId": "sess-a"}),
-            json!({"delegator": "", "parentTaskId": "", "parentSessionId": "sess-a"}),
-            json!({"delegator": "parent-1", "parentTaskId": "parent-1", "parentSessionId": null}),
+            json!({"delegator": "parent-1", "parentTaskId": "parent-1", "ancestorSessionId": "sess-b"}),
+            json!({"delegator": "parent-1", "parentTaskId": "parent-2", "ancestorSessionId": "sess-a"}),
+            json!({"delegator": "", "parentTaskId": "", "ancestorSessionId": "sess-a"}),
+            json!({"delegator": "parent-1", "parentTaskId": "parent-1", "ancestorSessionId": null}),
             json!({}),
         ] {
             assert!(!trusted(&outcome, sid), "{outcome}");

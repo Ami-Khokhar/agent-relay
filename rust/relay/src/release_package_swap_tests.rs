@@ -86,21 +86,31 @@ fn prepare_recovers_partial_journal_and_published_hard_link() {
     assert_eq!(f.current(), b"original executable");
 }
 #[test]
-fn partial_copy_requires_matching_candidate_and_can_resume() {
+fn partial_copy_can_resume_or_rollback_without_the_candidate() {
     let f = Fixture::new();
     let swap = f.open();
     swap.prepare(&f.candidate).unwrap();
-    fs::remove_file(swap.tx().join("new")).unwrap();
-    fs::write(swap.tx().join("new.partial"), b"replac").unwrap();
-    fs::set_permissions(
-        swap.tx().join("new.partial"),
-        fs::Permissions::from_mode(0o600),
-    )
-    .unwrap();
-    assert!(swap.rollback().is_err());
+    let interrupt = || {
+        fs::remove_file(swap.tx().join("new")).unwrap();
+        fs::write(swap.tx().join("new.partial"), b"replac").unwrap();
+        fs::set_permissions(
+            swap.tx().join("new.partial"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    };
+    interrupt();
     swap.prepare(&f.candidate).unwrap();
+    interrupt();
+    fs::remove_file(&f.candidate).unwrap();
+    // Only the still-installed prior executable proves the copy was never used.
+    fs::write(f.dir.join(BIN), b"replacement executable").unwrap();
+    assert!(swap.rollback().is_err());
+    assert!(swap.tx().join("new.partial").exists());
+    fs::write(f.dir.join(BIN), b"original executable").unwrap();
     swap.rollback().unwrap();
     assert_eq!(f.current(), b"original executable");
+    assert!(!swap.tx().exists());
 }
 #[test]
 fn commit_decision_resumes_after_backup_removal_and_final_directory_rename() {
