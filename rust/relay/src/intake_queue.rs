@@ -94,6 +94,9 @@ fn without_input(request_json: &str) -> String {
 #[derive(Debug)]
 pub(crate) enum EnqueueError { Conflict, Full, StorageFull(String), Other(String) }
 impl EnqueueError {
+    fn message(self) -> String {
+        match self { Self::Conflict => "request id conflict".into(), Self::Full => "intake queue is full".into(), Self::StorageFull(m) | Self::Other(m) => m }
+    }
     fn from_sql(e: rusqlite::Error) -> Self {
         let m = e.to_string(); let l = m.to_ascii_lowercase();
         if l.contains("full") || l.contains("disk") || l.contains("nospc") { EnqueueError::StorageFull(m) } else { EnqueueError::Other(m) }
@@ -118,6 +121,7 @@ impl IntakeQueue {
             "CREATE TABLE IF NOT EXISTS entries(entry_id TEXT PRIMARY KEY, submitter_id TEXT NOT NULL, workspace_id TEXT NOT NULL, client_task_id TEXT NOT NULL, fingerprint TEXT NOT NULL, fingerprint_version TEXT NOT NULL, task_id TEXT NOT NULL UNIQUE, request_json TEXT NOT NULL, receipt_at TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('queued','transferred','ambiguous','cancelled','failed')), transferred_at TEXT, cancel_requested_at TEXT, failure TEXT, UNIQUE(submitter_id, workspace_id, client_task_id));",
             "CREATE TABLE IF NOT EXISTS dedupe(submitter_id TEXT NOT NULL, workspace_id TEXT NOT NULL, client_task_id TEXT NOT NULL, fingerprint TEXT NOT NULL, fingerprint_version TEXT NOT NULL, task_id TEXT NOT NULL, status TEXT NOT NULL, first_receipt_at TEXT NOT NULL, updated_at TEXT NOT NULL, retain_until TEXT NOT NULL, PRIMARY KEY(submitter_id, workspace_id, client_task_id));",
             "CREATE TABLE IF NOT EXISTS transfers(task_id TEXT PRIMARY KEY, transfer_id TEXT NOT NULL, committed_at TEXT NOT NULL, application_task_json TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('committed','dispatched','ambiguous')));",
+            "CREATE INDEX IF NOT EXISTS dedupe_task ON dedupe(task_id);",
             "INSERT OR IGNORE INTO meta(key,value) VALUES('schema','agent-relay.intake-queue/v1');")).map_err(|e| e.to_string()))?;
         let _g = q.lock()?; let db = q.connect()?;
         let has_req: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('dedupe') WHERE name='request_json')", [], |r| r.get(0)).map_err(|e| e.to_string())?;
@@ -202,19 +206,18 @@ impl IntakeQueue {
     /// status after recovery; a reservation it never recorded did not start, so it is
     /// released for a retry. Entries still waiting for a drain are left alone.
     pub(crate) fn settle_after_restart(&self, journal_status: impl Fn(&str) -> Result<Option<String>, String>) -> Result<(), String> {
-        let open: Vec<(String, bool)> = self.with_db(|db| {
-            let mut st = db.prepare("SELECT d.task_id, e.task_id IS NOT NULL FROM dedupe d LEFT JOIN entries e ON e.task_id=d.task_id WHERE d.status IN ('queued','transferred')").map_err(|e| e.to_string())?;
-            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?;
-            rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
-        })?;
-        for (task_id, has_entry) in open {
-            match journal_status(&task_id)? {
-                Some(status) => self.update_task_status(&task_id, &status)?,
-                None if !has_entry => self.release_reservation(&task_id)?,
-                None => {}
+        self.with_tx(|db| {
+            let mut st = db.prepare("SELECT d.task_id, e.task_id IS NOT NULL FROM dedupe d LEFT JOIN entries e ON e.task_id=d.task_id WHERE d.status IN ('queued','transferred')").map_err(EnqueueError::from_sql)?;
+            let open: Vec<(String, bool)> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).and_then(Iterator::collect).map_err(EnqueueError::from_sql)?;
+            for (task_id, has_entry) in open {
+                match journal_status(&task_id).map_err(EnqueueError::Other)? {
+                    Some(status) => db.execute("UPDATE dedupe SET status=?2, updated_at=?3 WHERE task_id=?1", params![task_id, status, now_rfc3339()]),
+                    None if !has_entry => db.execute("DELETE FROM dedupe WHERE task_id=?1", params![task_id]),
+                    None => Ok(0),
+                }.map_err(EnqueueError::from_sql)?;
             }
-        }
-        Ok(())
+            Ok(())
+        }).map_err(EnqueueError::message)
     }
     pub(crate) fn update_task_status(&self, task_id: &str, status: &str) -> Result<(), String> {
         self.with_db(|db| { db.execute("UPDATE dedupe SET status=?2, updated_at=?3 WHERE task_id=?1", params![task_id, status, now_rfc3339()]).map_err(|e| e.to_string())?; Ok(()) })
@@ -232,18 +235,19 @@ impl IntakeQueue {
             db.execute("INSERT OR IGNORE INTO transfers(task_id,transfer_id,committed_at,application_task_json,state) VALUES(?1,?2,?3,?4,'committed')", params![task_id, transfer_id, committed_at, without_input(application_json)]).map_err(EnqueueError::from_sql)?;
             db.execute("UPDATE dedupe SET status='transferred', updated_at=?2 WHERE task_id=?1", params![task_id, committed_at]).map_err(EnqueueError::from_sql)?;
             Ok(())
-        }).map_err(|e| match e { EnqueueError::StorageFull(m) | EnqueueError::Other(m) => m, _ => "transfer commit failed".into() })
+        }).map_err(EnqueueError::message)
     }
     pub(crate) fn mark_dispatched(&self, task_id: &str) -> Result<(), String> {
-        self.with_db(|db| { db.execute("UPDATE transfers SET state='dispatched' WHERE task_id=?1", params![task_id]).and_then(|_| Self::forget_input(db, task_id)).map_err(|e| e.to_string()) })
+        self.with_tx(|db| { db.execute("UPDATE transfers SET state='dispatched' WHERE task_id=?1", params![task_id]).and_then(|_| Self::forget_input(db, task_id)).map_err(EnqueueError::from_sql) }).map_err(EnqueueError::message)
     }
     pub(crate) fn mark_failed(&self, task_id: &str, reason: &str) -> Result<(), String> {
         self.with_tx(|db| {
-            db.execute("UPDATE entries SET status='failed', failure=?2 WHERE task_id=?1", params![task_id, reason]).map_err(EnqueueError::from_sql)?;
+            // A cancellation that landed first stands.
+            if db.execute("UPDATE entries SET status='failed', failure=?2 WHERE task_id=?1 AND status='queued'", params![task_id, reason]).map_err(EnqueueError::from_sql)? == 0 { return Ok(()); }
             Self::forget_input(db, task_id).map_err(EnqueueError::from_sql)?;
             db.execute("UPDATE dedupe SET status='failed', updated_at=?2 WHERE task_id=?1", params![task_id, now_rfc3339()]).map_err(EnqueueError::from_sql)?;
             Ok(())
-        }).map_err(|e| match e { EnqueueError::StorageFull(m) | EnqueueError::Other(m) => m, _ => "mark failed failed".into() })
+        }).map_err(EnqueueError::message)
     }
     /// Close a committed transfer that failed drain-time revalidation. No
     /// task was launched (journal has no record), so the entry is failed with
@@ -251,12 +255,13 @@ impl IntakeQueue {
     /// is retired from `committed` so later drains cannot adopt it.
     pub(crate) fn reject_transfer(&self, task_id: &str, reason: &str) -> Result<(), String> {
         self.with_tx(|db| {
-            db.execute("UPDATE entries SET status='failed', failure=?2 WHERE task_id=?1", params![task_id, reason]).map_err(EnqueueError::from_sql)?;
+            // A cancellation that landed first stands.
+            if db.execute("UPDATE entries SET status='failed', failure=?2 WHERE task_id=?1 AND status='transferred'", params![task_id, reason]).map_err(EnqueueError::from_sql)? == 0 { return Ok(()); }
             Self::forget_input(db, task_id).map_err(EnqueueError::from_sql)?;
             db.execute("UPDATE transfers SET state='ambiguous' WHERE task_id=?1", params![task_id]).map_err(EnqueueError::from_sql)?;
             db.execute("UPDATE dedupe SET status='failed', updated_at=?2 WHERE task_id=?1", params![task_id, now_rfc3339()]).map_err(EnqueueError::from_sql)?;
             Ok(())
-        }).map_err(|e| match e { EnqueueError::StorageFull(m) | EnqueueError::Other(m) => m, _ => "reject transfer failed".into() })
+        }).map_err(EnqueueError::message)
     }
     pub(crate) fn mark_ambiguous(&self, task_id: &str, reason: &str) -> Result<(), String> {
         self.with_tx(|db| {
@@ -264,14 +269,14 @@ impl IntakeQueue {
             db.execute("UPDATE transfers SET state='ambiguous' WHERE task_id=?1", params![task_id]).map_err(EnqueueError::from_sql)?;
             db.execute("UPDATE dedupe SET status='ambiguous', updated_at=?2 WHERE task_id=?1", params![task_id, now_rfc3339()]).map_err(EnqueueError::from_sql)?;
             Ok(())
-        }).map_err(|e| match e { EnqueueError::StorageFull(m) | EnqueueError::Other(m) => m, _ => "mark ambiguous failed".into() })
+        }).map_err(EnqueueError::message)
     }
     pub(crate) fn list_transfers(&self, state: &str) -> Result<Vec<(String, String, String)>, String> {
         self.with_db(|db| { let mut st = db.prepare("SELECT task_id,state,application_task_json FROM transfers WHERE state=?1 ORDER BY committed_at").map_err(|e| e.to_string())?; let rows = st.query_map(params![state], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).map_err(|e| e.to_string())?; let mut out = Vec::new(); for r in rows { out.push(r.map_err(|e| e.to_string())?); } Ok(out) })
     }
     pub(crate) fn ambiguous_count(&self) -> Result<usize, String> { self.with_db(|db| Ok(db.query_row("SELECT COUNT(*) FROM entries WHERE status='ambiguous'", [], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())? as usize)) }
     #[allow(dead_code)]
-    pub(crate) fn prune(&self, now: &str) -> Result<(), String> { self.with_db(|db| Self::prune_dedupe(db, now).map_err(|e| match e { EnqueueError::StorageFull(m) | EnqueueError::Other(m) => m, _ => "prune failed".into() })) }
+    pub(crate) fn prune(&self, now: &str) -> Result<(), String> { self.with_db(|db| Self::prune_dedupe(db, now).map_err(EnqueueError::message)) }
     pub(crate) fn queued_count(&self) -> Result<usize, String> { self.with_db(|db| Ok(db.query_row("SELECT COUNT(*) FROM entries WHERE status='queued'", [], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())? as usize)) }
     const ENTRY_COLS: &'static str = "task_id,submitter_id,workspace_id,client_task_id,fingerprint,status,request_json,receipt_at,failure";
     fn row_entry(r: &rusqlite::Row) -> Result<Entry, rusqlite::Error> { Ok(Entry { task_id: r.get(0)?, submitter_id: r.get(1)?, workspace_id: r.get(2)?, client_task_id: r.get(3)?, fingerprint: r.get(4)?, status: r.get(5)?, request_json: r.get(6)?, receipt_at: r.get(7)?, failure: r.get(8)? }) }
@@ -291,18 +296,17 @@ impl IntakeQueue {
             let mut out = Vec::new(); for r in rows { out.push(r.map_err(|e| e.to_string())?); } Ok(out)
         })
     }
+    /// Cancel an entry whose task never started. Work the engine has taken keeps its own status.
     pub(crate) fn cancel_entry(&self, task_id: &str, now: &str) -> Result<Option<Entry>, String> {
-        let _g = self.lock()?; let db = self.connect()?;
-        db.execute_batch("BEGIN IMMEDIATE").map_err(|e| e.to_string())?;
-        let existing = db.query_row(&format!("SELECT {} FROM entries WHERE task_id=?1", Self::ENTRY_COLS), params![task_id], Self::row_entry).optional().map_err(|e| e.to_string())?;
-        let Some(entry) = existing else { let _ = db.execute_batch("ROLLBACK"); return Ok(None); };
-        if entry.status == "queued" {
-            db.execute("UPDATE entries SET status='cancelled', cancel_requested_at=?2 WHERE task_id=?1", params![task_id, now]).map_err(|e| e.to_string())?;
-            db.execute("UPDATE dedupe SET status='cancelled', updated_at=?2 WHERE task_id=?1", params![task_id, now]).map_err(|e| e.to_string())?;
-            Self::forget_input(&db, task_id).map_err(|e| e.to_string())?;
-        }
-        db.execute_batch("COMMIT").map_err(|e| e.to_string())?;
-        if entry.status == "queued" { let mut e2 = entry; e2.status = "cancelled".into(); Ok(Some(e2)) } else { Ok(Some(entry)) }
+        self.with_tx(|db| {
+            let cancelled = db.execute("UPDATE entries SET status='cancelled', failure=NULL, cancel_requested_at=?2 WHERE task_id=?1 AND (status IN ('queued','ambiguous') OR (status='transferred' AND EXISTS(SELECT 1 FROM transfers t JOIN dedupe d ON d.task_id=t.task_id WHERE t.task_id=?1 AND t.state='committed' AND d.status='transferred')))", params![task_id, now]).map_err(EnqueueError::from_sql)?;
+            if cancelled > 0 {
+                db.execute("UPDATE transfers SET state='ambiguous' WHERE task_id=?1", params![task_id]).map_err(EnqueueError::from_sql)?;
+                db.execute("UPDATE dedupe SET status='cancelled', updated_at=?2 WHERE task_id=?1", params![task_id, now]).map_err(EnqueueError::from_sql)?;
+                Self::forget_input(db, task_id).map_err(EnqueueError::from_sql)?;
+            }
+            db.query_row(&format!("SELECT {} FROM entries WHERE task_id=?1", Self::ENTRY_COLS), params![task_id], Self::row_entry).optional().map_err(EnqueueError::from_sql)
+        }).map_err(EnqueueError::message)
     }
 }
 pub(crate) fn owner_submitter(state_dir: &Path) -> String {
@@ -412,6 +416,40 @@ mod tests {
         assert!(q.list_transfers("committed").unwrap().is_empty());
         assert_eq!(q.get_entry("t1").unwrap().unwrap().status, "cancelled");
         assert_eq!(q.get_dedupe_by_task("t1").unwrap().unwrap().status, "cancelled");
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn a_cancellation_survives_a_late_rejection() {
+        let dir = tmp(); let q = IntakeQueue::open(&dir).unwrap(); let r = req("x"); let at = "2026-01-01T00:00:00+00:00";
+        q.enqueue("owner", "", "k", &fingerprint(&r), &r.to_string(), "t1", at).unwrap();
+        q.cancel_entry("t1", at).unwrap();
+        q.mark_failed("t1", "unknown_agent").unwrap();
+        assert_eq!(q.get_entry("t1").unwrap().unwrap().visible()["status"], json!("cancelled"));
+        assert_eq!(q.get_dedupe_by_task("t1").unwrap().unwrap().status, "cancelled");
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn only_work_that_never_started_can_be_cancelled_here() {
+        let dir = tmp(); let q = IntakeQueue::open(&dir).unwrap(); let r = req("x"); let at = "2026-01-01T00:00:00+00:00";
+        for id in ["unadoptable", "interrupted", "dispatched"] { q.enqueue("owner", "", id, &fingerprint(&r), &r.to_string(), id, at).unwrap(); }
+        for id in ["interrupted", "dispatched"] { q.commit_transfer(id, "xfer", at, &r.to_string()).unwrap(); }
+        q.mark_ambiguous("unadoptable", "invalid stored task").unwrap();
+        q.update_task_status("interrupted", "interrupted").unwrap(); // it ran, then the relay stopped
+        q.mark_dispatched("dispatched").unwrap();
+        assert_eq!(q.cancel_entry("unadoptable", at).unwrap().unwrap().status, "cancelled");
+        assert_eq!(q.ambiguous_count().unwrap(), 0);
+        for id in ["interrupted", "dispatched"] { assert_eq!(q.cancel_entry(id, at).unwrap().unwrap().status, "transferred"); }
+        assert_eq!(q.get_dedupe_by_task("interrupted").unwrap().unwrap().status, "interrupted");
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn a_transfer_is_not_dispatched_while_its_prompt_remains() {
+        let dir = tmp(); let q = IntakeQueue::open(&dir).unwrap(); let r = req("x"); let at = "2026-01-01T00:00:00+00:00";
+        q.enqueue("owner", "", "k", &fingerprint(&r), &r.to_string(), "t1", at).unwrap();
+        q.commit_transfer("t1", "xfer", at, &r.to_string()).unwrap();
+        q.with_db(|db| db.execute_batch("CREATE TRIGGER refuse BEFORE UPDATE OF request_json ON entries BEGIN SELECT RAISE(ABORT,'disk'); END;").map_err(|e| e.to_string())).unwrap();
+        assert!(q.mark_dispatched("t1").is_err());
+        assert_eq!(q.list_transfers("committed").unwrap().len(), 1, "the next drain must retry it");
         std::fs::remove_dir_all(dir).ok();
     }
     #[test]

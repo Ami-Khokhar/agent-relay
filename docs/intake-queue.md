@@ -51,7 +51,8 @@ and only then returns `202` with `"durableQueued": true`.
   - `GET /v1/tasks?status=queued` includes durable queued entries;
   - `DELETE /v1/tasks/:id` on a durable queued entry marks it `cancelled`
     durably (entry + dedupe) and returns the cancelled shape. A cancelled
-    entry is never dispatched by the drain (D4).
+    entry is never dispatched by the drain (D4). The same applies to an
+    `ambiguous` entry and to a transfer the engine has not adopted yet.
 - A foreign/invalid update state (barrier without a transaction id) still
   fails closed with the previous refusal instead of queueing.
 
@@ -104,7 +105,7 @@ key also deletes its entry and transfer rows.
 A queued entry must survive a restart, so `entries.request_json` holds the
 prompt while the entry can still be launched. It is replaced by its length
 (`inputChars`) once the entry is dispatched, failed or cancelled. An
-`ambiguous` entry keeps it for the owner to reconcile. `dedupe` and
+`ambiguous` entry keeps it until the owner cancels it. `dedupe` and
 `transfers` rows, and ordinary submissions with a `requestId`, never store
 it. The database uses `secure_delete`.
 
@@ -135,10 +136,13 @@ For each queued entry, in receipt order:
    silently dropped.
 2. Transfer commit: one SQLite transaction flips entry+dedupe to
    `transferred` and inserts the `transfers` row (`state='committed'`).
-   It is refused if the entry was cancelled since the pass began. Only after that commit does the engine
-   adopt the preassigned task id: journal record first, then in-memory
-   insertion and normal dispatch. A successful hand-off marks the
-   transfer `dispatched`.
+   It is refused if the entry was cancelled since the pass began. Only
+   after that commit does the engine adopt the preassigned task id. Under
+   the engine state lock, which cancellation also holds, it rechecks that
+   the entry was not cancelled, records the task in the journal, inserts it
+   in memory and dispatches it normally. If the journal write fails, nothing
+   starts and the transfer stays `committed` for the next pass. A successful
+   hand-off marks the transfer `dispatched`.
 3. Crash recovery (next drain pass): a `committed` transfer whose task
    already exists in the engine or journal is reconciled to `dispatched`
    without launching again; a committed transfer with no task record first
@@ -146,7 +150,7 @@ For each queued entry, in receipt order:
    team authorization, compatibility). A rejected committed transfer is
    marked `failed` with its exact reason and retired from `committed` so it
    cannot be adopted later; a valid one is re-adopted at most once from the
-   stored submission; an adoption failure after the transfer commit marks
+   stored submission; one with no usable stored submission marks
    entry+transfer `ambiguous` (counted as `intakeAmbiguous` in `/v1/status`)
    for reconciliation and is never silently relaunched. Duplicate drain/replay
    therefore never spawns a second adapter for one logical task.
