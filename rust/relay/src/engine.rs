@@ -2234,7 +2234,14 @@ mod tests {
             id = body["id"].as_str().unwrap().to_owned();
             assert!(matches!(body["status"].as_str(), Some("completed" | "failed")), "{body}");
         }
-        let journal = crate::journal::reopen(&dir);
+        // The finished task's thread can hold the old engine, and so its journal, a moment longer.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let journal = loop {
+            match crate::journal::Journal::open(&dir) {
+                Err(_) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(10)),
+                opened => break opened.unwrap(),
+            }
+        };
         let engine = Engine::new(agents(), journal, &dir).unwrap();
         let (status, replay) = engine.route("POST", "/v1/tasks", &BTreeMap::new(), json!({"agentId":"echo","input":"hi","requestId":"cross-1"}), None);
         assert_eq!(status, 200, "{replay}");
@@ -2270,7 +2277,7 @@ mod tests {
                 if key != "never-started" { journal.record(&task, "owner").unwrap(); }
             }
         }
-        let engine = Engine::new(agents(), crate::journal::reopen(&dir), &dir).unwrap();
+        let engine = Engine::new(agents(), crate::journal::Journal::open(&dir).unwrap(), &dir).unwrap();
         for key in ["ran", "from-queue"] {
             let (status, replay) = engine.route("POST", "/v1/tasks", &BTreeMap::new(), request(key), None);
             assert_eq!((status, &replay["id"], &replay["status"]), (200, &json!(format!("task-{key}")), &json!("interrupted")), "{replay}");

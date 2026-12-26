@@ -3,6 +3,7 @@
 //! All operations require a private package directory and the held swap lock.
 //! An interrupted candidate copy can be resumed by prepare or discarded by
 //! rollback; a durable commit decision can only be finalized.
+use crate::file_lock::FileLock;
 use crate::release_package_files::{
     checked, digest_ok, exists, hash, open_file, remove_private, rename_no_replace, sync_checksums,
     sync_dir, validate_checksums, verify_installed_checksums, BIN, DONE, LIMIT, LOCK, SWAP,
@@ -12,13 +13,12 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     os::unix::{
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-        io::AsRawFd,
     },
     path::{Path, PathBuf},
 };
 pub(crate) struct Swap {
     dir: PathBuf,
-    lock: File,
+    lock: FileLock,
     directory: File,
     old: String,
     new: String,
@@ -51,9 +51,7 @@ impl Swap {
         {
             return Err("unsafe swap lock".into());
         }
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err("package swap is locked".into());
-        }
+        let lock = FileLock::try_new(lock).map_err(|_| "package swap is locked")?;
         Ok(Self {
             dir,
             lock,
@@ -85,7 +83,7 @@ impl Swap {
         {
             return Err("package directory changed".into());
         }
-        let held = self.lock.metadata().map_err(|_| "swap lock unavailable")?;
+        let held = self.lock.0.metadata().map_err(|_| "swap lock unavailable")?;
         let named = fs::symlink_metadata(self.dir.join(LOCK)).map_err(|_| "swap lock changed")?;
         if !named.is_file()
             || named.dev() != held.dev()

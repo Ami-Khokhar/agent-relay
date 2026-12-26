@@ -1,12 +1,13 @@
 //! Locked owner-authenticated activation of a verified native package update.
 #![allow(dead_code)]
+use crate::file_lock::FileLock;
 use crate::release_coordinator::Operations;
 use crate::release_identity::binding::{self, Host};
 use crate::release_native_restart::NativeService;
 use crate::release_native_service::Config as NativeConfig;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{fs::{self, File, OpenOptions}, os::unix::{fs::{MetadataExt, OpenOptionsExt, PermissionsExt}, io::AsRawFd}, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+use std::{fs::{self, File, OpenOptions}, os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt}, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
 const JOURNAL: &str = "agent-relay.update-transaction/v1";
 const BARRIER: &str = "agent-relay.update-barrier/v1";
@@ -73,8 +74,8 @@ impl Context {
 }
 pub(crate) struct PackageOperations {
     host: Host, home: PathBuf, installed: PathBuf, state: PathBuf, installation: PathBuf, candidate: PathBuf,
-    binding: Value, config: NativeConfig, boundary: NativeService, endpoint: Endpoint, deadline: Duration, _lock: File,
-    exclusion: Option<File>,
+    binding: Value, config: NativeConfig, boundary: NativeService, endpoint: Endpoint, deadline: Duration, _lock: FileLock,
+    exclusion: Option<FileLock>,
     #[cfg(test)] restart_fake: Option<Box<dyn FnMut(&[String]) -> Result<(), String>>>,
 }
 fn endpoint_revision(endpoint: &mut Endpoint) -> Result<String, String> {
@@ -152,7 +153,7 @@ impl PackageOperations {
         let meta = lock.metadata().map_err(|_| "cannot inspect transaction lock")?;
         if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } { return Err("transaction lock must be a user-owned regular file".into()); }
         lock.set_permissions(fs::Permissions::from_mode(0o600)).map_err(|_| "cannot secure transaction lock")?;
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 { return Err("another updater owns the transaction lock".into()); }
+        let lock = FileLock::try_new(lock).map_err(|_| "another updater owns the transaction lock")?;
         let installation = config.binary.parent().ok_or("installed executable has no package directory")?.to_path_buf();
         Ok(Self { host: ctx.host, home: ctx.home, installed: ctx.installed, state, installation, candidate, binding, config, boundary, endpoint, deadline: ctx.deadline, _lock: lock, exclusion: None, #[cfg(test)] restart_fake: ctx.restart_fake })
     }
@@ -418,10 +419,8 @@ impl PackageOperations {
         if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
             return Err("daemon execution lock must be a private user-owned regular file; refusing recovery; retry recovery".into());
         }
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err("daemon still holds the execution lock; refusing recovery without an owned drain; retry recovery after stopping the daemon".into());
-        }
-        self.exclusion = Some(file);
+        let lock = FileLock::try_new(file).map_err(|_| "daemon still holds the execution lock; refusing recovery without an owned drain; retry recovery after stopping the daemon")?;
+        self.exclusion = Some(lock);
         Ok(())
     }
 }
@@ -933,6 +932,7 @@ fn remove_own_terminal_barrier(ops: &PackageOperations, record: &Value, id: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::AsRawFd;
     use crate::client::RequestError;
     use crate::release_identity::binding::{self, host};
     use std::{cell::{Cell, RefCell}, os::unix::fs::PermissionsExt, rc::Rc};
