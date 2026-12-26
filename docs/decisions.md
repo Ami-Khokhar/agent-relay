@@ -116,6 +116,13 @@ Read the matching prose section below before changing the named paths.
 | D107 | accepted | One old release does not fail an update check, and a bad signature always does | — |
 | D108 | accepted | Team messages and artifact reviews keep two stores behind one inbox | — |
 | D109 | accepted | The Rust relay runs on macOS and Linux, and retiring Python ends native Windows support | — |
+| D110 | accepted | An MCP session never mentions a release | `src/mcp_server.py` |
+| D111 | accepted | Local event subscriptions reuse the journal and stay on one machine | — |
+| D112 | accepted | Device trust uses owner-confirmed pairing and peer HMAC, not network location | — |
+| D113 | accepted | Peer delivery stores outbound rows with local events and deduplicates before ack | — |
+| D114 | accepted | The accepting Relay is the only writer of a remote task | — |
+| D115 | accepted | Workspace reads stay on demand and fall back to the durable inbox | — |
+
 ## A team request resolves once through a validated reply link
 
 A thread alone cannot say which of several requests in it a reply answered, so native team messages gain two nullable event columns: `request_kind` (`question`, `blocker`, `review_request`, `request`, derived from `kind` when `requestKind` is omitted) and `reply_to`. A reply names the request event ID, must stay in that thread, must be addressed to the request author, and may come only from the addressed recipient or the lead; the first valid reply resolves that request and a second is refused with `409 request_resolved`, while cross-team targets, non-requests, mismatched threads/recipients, and unauthorized repliers are refused without inserting anything. `GET /v1/teams/{teamId}/requests` (and MCP `get_team_requests`, also available to read-only participants, whose scope this extends by that one read) returns only unresolved requests the caller may see, and automatic relay turns never carry a request kind. Consequence: the link is opt-in native behavior — opening an existing database on a native write backfills legacy participant `question`/`request` rows as requests, the Python server keeps no request state, so it refuses `requestKind`, `replyTo` and the requests endpoint with `400 native_relay_required` instead of dropping them, and a Python-opened request resolves only through a native `replyTo` reply.
@@ -930,3 +937,23 @@ silently skip a required backup or bypass revocation checks.
 **Decision:** MCP initialization reads no release cache and says nothing about releases, in Python and in Rust. The owner learns of a release from a terminal, the owner console or an explicit `check_updates` call. This supersedes that part of D023; the scheduled check still only stores metadata and never installs. It also supersedes D028, because starting an MCP server no longer reads the notice cache.
 
 **Consequence:** The offer that `--cache-offer` stores has no reader. The option stays while installed timers call it, and goes with the timer (#698).
+
+## Local event subscriptions reuse the journal and stay on one machine
+
+Delegators already receive durable task outcomes, but observers had no scoped way to watch a task, workflow, team or project without polling. Native Relay now records runtime `task.*` events from journal transitions, auto-subscribes the submitting conversation for the task lifetime through final delivery, and accepts explicit owner subscriptions with session leases or opt-in persistence. Callers may publish only bounded `custom.*` events; payloads are stored as data and never executed, and no model is called. Runtime event IDs stay reserved, a reused custom event ID stays with its publisher, a worker can publish only into its own task scope, and a restart emits `task.interrupted` for tasks the journal recovers. Project subscriptions match events that carry `projectId`; tasks do not yet record a project. Consequence: a single machine needs no extra setup, existing outcome reads stay unchanged, and federation can later forward these same authorized event records.
+
+## Device trust uses owner-confirmed pairing and peer HMAC, not network location
+
+Two Relays that the owner controls need to recognize each other without treating reachability as identity. Each daemon keeps its existing stable `device-id`, offers a short-lived single-use nonce, and stores a shared secret derived from that nonce. A confirmed device ID cannot be overwritten by a later pair. Each owner confirm marks only the local side; `remote_confirmed` is set only when the other device presents a valid peer MAC to `/v1/peer/confirm`. Later peer calls authenticate with `Authorization: Peer device:unixTime:hmac` over method, path, body and a timestamp within 60 seconds. Permissions and project scopes are stored per peer, and revocation fails closed. Pairing accepts loopback and private addresses, including Tailscale CGNAT, and refuses public hosts. Consequence: a single machine still needs no setup, public Funnel stays out of this path, a reachable stranger cannot speak as a paired device, and pairing still assumes the private path does not expose the nonce.
+
+## Peer delivery stores outbound rows with local events and deduplicates before ack
+
+A paired peer can disappear after accepting a record, so each origin keeps an outbound row with a stable origin and event ID, a per-stream sequence, and bounded backoff up to 30 seconds. The receiver stores the event first, then inserts a receipt and acknowledges; a failed store returns an error so the sender retries, and a replay is a duplicate only after that receipt exists. The event `origin` must equal the authenticated peer, and the stored row keeps that origin. Permissions are rechecked before send and receive, a hop list stops forwarding loops, acked outbound rows expire after 7 days, handled receipts after 30 days, and a full outbound queue returns `storage_full` rather than dropping silently. Direct peers must overlap online; there is no third-device forwarder in this milestone.
+
+## The accepting Relay is the only writer of a remote task
+
+A delegating peer stores a submission ID and a read-only projection. The Relay that accepts execution owns status, records that submission when the task is accepted, and is the only cancel target. Stored submissions are keyed by submitting peer and request ID, and the engine receives a peer-scoped request ID. Cancel requires `tasks.cancel` and is accepted only from the peer that submitted the task. Retrying a pending request ID resends to that owner; retrying an accepted ID returns the existing submission. A timeout leaves the projection pending or stale and never starts a second execution or transfers ownership. A received task event updates the projection only when its origin is the owning peer. An accepted completion stays completed if a cancel arrives later. There is no automatic failover.
+
+## Workspace reads stay on demand and fall back to the durable inbox
+
+A returning owner needs connected devices, pending counts, and stale remote work without a background model turn. `GET /v1/workspace` reports those counts on demand. Missed updates are grouped by task or stream, each item keeps its event ID, and notification preferences can hide a group without deleting the record. If the harness has no push support, the durable inbox is the delivery path and the harness decides resumption.
