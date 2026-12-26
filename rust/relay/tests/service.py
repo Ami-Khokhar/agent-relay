@@ -333,6 +333,8 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                         AGENT_ARTIFACTS_DIR=str(Path(self.tmp.name) / 'artifacts'),
                         AGENT_RELAY_AGENTS_FILE=str(agents), A2A_AGENTS_FILE=str(agents),
                         AGENT_RELAY_MAX_ACTIVE='1',
+                        # An empty path turns a probe off: a busy machine would refuse every workflow.
+                        AGENT_RELAY_SYSCTL='', AGENT_RELAY_PMSET='',
                         AGENT_RELAY_PREFERENCES_FILE=str(Path(self.tmp.name) / 'preferences.json'))
         # The daemon must start as owner; a caller shell's worker tokens and relay URL are not the test's.
         for key in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID', 'AGENT_RELAY_URL'):
