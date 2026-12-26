@@ -92,7 +92,8 @@ def _client_worker(start, results):
 
     discovery._write_cache = delayed
     start.wait(20)
-    results.put(discovery._notify_once({"version": "0.4.0"}))
+    # Either process may write last, so both write the same notes.
+    results.put(discovery._notify_once({"version": "0.4.0", "notes": "refreshed"}))
 
 
 class ReleaseDiscoveryTests(unittest.TestCase):
