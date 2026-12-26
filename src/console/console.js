@@ -70,11 +70,11 @@ function syncWave(){
 waveMedia.addEventListener('change',refreshWave);
 document.addEventListener('visibilitychange',refreshWave);
 
-const views={board:'Team Board',threads:'Conversations',keys:'API Keys',door:'Cloud Doorway'};
+const views={board:'Team Board',trace:'Run Trace',threads:'Conversations',keys:'API Keys',door:'Cloud Doorway'};
 const out=document.querySelector('#view'), dialog=document.querySelector('#keydialog'), nav=document.querySelector('#nav');
 const origin=location.origin;
 const loopback=location.protocol==='http:' && ['127.0.0.1','[::1]','localhost'].includes(location.hostname);
-let page='board', session=null, snapshot=null, selectedTeam=null, selectedThread=null, selectedThreadTeam=null;
+let page='board', session=null, snapshot=null, selectedTeam=null, selectedThread=null, selectedThreadTeam=null, selectedRun=null, selectedTask=null;
 let loading=false, connectionError='', notice='', action=null, busy=false;
 let threadLoad=null, threadGeneration=0, sessionGeneration=0;
 function clearThread(){threadLoad=null;threadGeneration++;}
@@ -99,7 +99,7 @@ function clearDialog(){
 }
 function signedOut(){
   sessionGeneration++;busy=false;loading=false;
-  session=null; snapshot=null; selectedTeam=null; selectedThread=null; selectedThreadTeam=null; clearDialog();clearThread();
+  session=null; snapshot=null; selectedTeam=null; selectedThread=null; selectedThreadTeam=null; selectedRun=null; selectedTask=null; clearDialog();clearThread();
 }
 function publishNotice(s){
   notice=s; document.querySelector('#toast').textContent=s;
@@ -125,9 +125,13 @@ function parseSummary(data){
   const has=(o,...fields)=>!!o && fields.every(f=>typeof o[f]==='string' && o[f].length>0);
   if(!data.teams.every(t=>has(t,'id','name','status')) ||
     !data.conversations.every(c=>has(c,'id','teamId','status')) ||
+    (data.tasks!==undefined && (!Array.isArray(data.tasks) || !data.tasks.every(t=>has(t,'id','teamId','participant','status') && Number.isFinite(t.updatedAt) && Array.isArray(t.dependencies) && t.dependencies.every(d=>typeof d==='string')))) ||
+    (data.questions!==undefined && (!Array.isArray(data.questions) || !data.questions.every(q=>has(q,'id','teamId') && (q.question===undefined || (data.capabilities.conversationText && typeof q.question==='string'))))) ||
     !data.keys.every(k=>has(k,'name') && has(k,'revision') && typeof k.active==='boolean' && Array.isArray(k.profiles) && k.profiles.length && k.profiles.every(p=>typeof p==='string') && (k.expiresAt===null || Number.isSafeInteger(k.expiresAt))) ||
     !data.jobs.every(j=>has(j,'id','profile','status','source') && ['local','inbox'].includes(j.source) && Number.isSafeInteger(j.expiresAt)) ||
     !data.profiles.every(p=>typeof p==='string')) throw new Error('bad-summary');
+  if(data.release!==undefined && (!data.release || typeof data.release!=='object' || typeof data.release.currentVersion!=='string' || !Array.isArray(data.release.pending) ||
+    !data.release.pending.every(p=>has(p,'identityDigest','version','tag','severity','category','state')))) throw new Error('bad-summary');
   return data;
 }
 const csrfOf=response=>{
@@ -157,15 +161,41 @@ function connect(){
   return title('Local console')+line('Enter the one-time launch code from the local Relay terminal. Do not enter a Relay owner token or a connector key.')+
     '<form id="connect-form" class="connect-form" autocomplete="off"><label class="field">Local launch code<input required type="password" name="code" autocomplete="off" spellcheck="false" autocapitalize="none" maxlength="256"></label><button class="btn primary">Connect</button></form>';
 }
+function releaseSection(){
+  const r=snapshot.release;
+  if(!r) return '<section aria-label="Relay updates"><h2>Updates</h2>'+line('Update status is not available in this Relay runtime.')+'</section>';
+  const visible=r.pending.filter(p=>p.visible===true || (p.state==='newer_available' && r.approved));
+  const items=visible.map(p=>{
+    const attrs='data-digest="'+esc(p.identityDigest)+'" data-version="'+esc(p.version)+'"';
+    const eligible=['noticed','snoozed','newer_available'].includes(p.state);
+    const decisions=eligible?(r.approved?btn('Switch approval','release-switch','',attrs)+btn('Keep approved release','release-keep','',attrs):btn('Approve this release','release-approve','',attrs))+btn('Remind tomorrow','release-snooze','',attrs)+btn('Skip this version','release-skip','',attrs):'';
+    return row('Update '+p.version,p.state,'<p>'+esc(text(p.notes))+'</p>'+pairs([['Version',p.version],['Tag',p.tag],['Severity',p.severity],['Category',p.category],['Identity',p.identityDigest]])+'<div class="actions">'+decisions+btn('Cancel release','release-cancel','danger',attrs)+'</div>',true);
+  }).join('');
+  const approved=r.approved?row('Approved update '+r.approved.version,'approved',pairs([['Version',r.approved.version],['Identity',r.approved.identityDigest]])+'<div class="actions">'+btn('Cancel approval','release-cancel','danger','data-digest="'+esc(r.approved.identityDigest)+'"')+'</div>'):'';
+  const status=r.available===false?'Update status is unavailable.':r.failureCount>0?'The last update check failed.':!r.lastCheckAt?'No update check has completed yet.':r.pending.length?'Some update reminders are deferred.':r.approved?'An update is approved.':'No updates were found at the last check.';
+  return '<section aria-label="Relay updates"><h2>Updates</h2>'+line('Current version '+esc(r.currentVersion)+'. '+(r.enabled?'Update checks are on.':'Update checks are off.')+' Last check '+(r.lastCheckAt===null?'not recorded':shownDate(r.lastCheckAt))+', next check '+(r.nextCheckAt===null?'not scheduled':shownDate(r.nextCheckAt))+'.')+approved+items+(!items?line(status):'')+'<div class="actions">'+btn('Check now','release-check')+'</div></section>';
+}
 function board(){
   const available=snapshot.capabilities.teamBoard;
   const linked=t=>snapshot.capabilities.conversations && snapshot.conversations.some(c=>c.teamId===t.id);
   const teams=!available?line('Team Board is not available in this Relay runtime.'):snapshot.teams.map((t,i)=>row(t.name,t.status,pairs([['Team',t.id]])+(linked(t)?btn('Open conversations','team-threads','','data-row="'+i+'"'):''))).join('')||line('No teams are recorded.');
+  const questions=(snapshot.questions||[]).map(q=>row('Team question','Awaiting your answer',pairs([['Team',q.teamId],['Question ID',q.id],...(q.question===undefined?[]:[['Question',q.question]])])+line(q.question===undefined?'Question text is hidden. Ask the team lead about this question and answer through the team workflow.':'Answer through the team workflow.'),true)).join('');
   const pending=snapshot.capabilities.doorway?snapshot.jobs.filter(j=>j.source==='local'&&j.status==='pending'):[];
-  return boardTitle+'<div class="board-spread"><div class="board-work"><section class="priority"><h2>Needs you</h2>'+
+  return boardTitle+'<div class="board-spread"><div class="board-work"><section class="priority"><h2>Needs you</h2>'+questions+
     (snapshot.capabilities.doorway?(pending.length?pending.map(j=>row(j.profile,'Pending local review',pairs([['Job',j.id]])+btn('Open Cloud Doorway','nav','','data-page="door"'),true)).join(''):line('No jobs are waiting for local review.')):line('Cloud Doorway is not available in this Relay runtime.'))+
     '</section><section aria-label="Relay teams"><h2>Teams</h2>'+teams+'</section></div><section class="activity"><h2>Conversations</h2>'+
-    (snapshot.capabilities.conversations?line(snapshot.conversations.length?'Browse the recorded thread status by team.':'No thread activity is recorded.')+btn('Open conversations','nav','','data-page="threads"'):line('Thread metadata is unavailable.'))+'</section></div>'+wave;
+    (snapshot.capabilities.conversations?line(snapshot.conversations.length?'Browse the recorded thread status by team.':'No thread activity is recorded.')+btn('Open conversations','nav','','data-page="threads"'):line('Thread metadata is unavailable.'))+'</section></div>'+releaseSection()+wave;
+}
+function trace(){
+  if(!snapshot.capabilities.teamBoard || !snapshot.tasks) return title('Run Trace')+line('Run metadata is not available in this Relay runtime.');
+  const run=snapshot.teams.find(t=>t.id===selectedRun)||snapshot.teams[0];
+  if(!run) return title('Run Trace')+line('No runs are recorded.');
+  const tasks=snapshot.tasks.filter(t=>t.teamId===run.id);
+  const task=tasks.find(t=>t.id===selectedTask)||tasks[0];
+  const picker='<label class="field selectfield">Run<select id="run-picker">'+snapshot.teams.map((t,i)=>'<option value="'+i+'" '+(t===run?'selected':'')+'>'+esc(t.name)+' · '+esc(t.id)+'</option>').join('')+'</select></label>';
+  const list=tasks.map((t,i)=>'<button type="button" class="trace-task" data-act="trace-task" data-row="'+i+'" aria-pressed="'+(t===task)+'"><strong>'+esc(t.participant)+'</strong>'+state(t.status)+'</button>').join('');
+  const detail=task?'<section class="trace-detail" aria-label="Selected task"><h2>Selected task</h2>'+pairs([['Assignment',task.id],['Participant',task.participant],['Status',task.status.replaceAll('_',' ')],['Updated',new Date(task.updatedAt*1000).toLocaleString()],['Depends on',task.dependencies.join(', ')||'None recorded']])+'</section>':'';
+  return title('Run Trace')+picker+'<p class="trace-run">'+esc(run.name)+' '+state(run.status)+'</p><div class="trace-layout"><section aria-label="Run tasks"><h2>Tasks</h2>'+(list||line(snapshot.tasks.length>=200?'No tasks for this run are in the displayed records.':'No tasks are recorded for this run.'))+(snapshot.tasks.length>=200?line('Only the 200 most recently updated assignments are shown across runs.'): '')+'</section>'+detail+'</div>';
 }
 function conversations(){
   if(!snapshot.capabilities.conversations) return title('Conversations')+line('Thread metadata is not available in this Relay runtime.');
@@ -203,7 +233,7 @@ function render(){
   out.innerHTML = !session ? err+connect()
     : loading&&!snapshot ? title(views[page])+controls+'<p role="status">Loading Relay state…</p>'
     : !snapshot ? title(views[page])+controls+err
-    : ({board,threads:conversations,keys:apiKeys,door:doorway}[page])()+controls;
+    : ({board,trace,threads:conversations,keys:apiKeys,door:doorway}[page])()+controls;
   if(!notice) document.querySelector('#toast').textContent='';
   syncWave();
   paintThread();
@@ -281,6 +311,14 @@ function showKey(key){
 async function commit(form){
   if(!action || !session || busy || loading || !snapshot) return;
   const generation=sessionGeneration;
+  if(action.op==='release-consent'){
+    const {endpoint,payload}=action;
+    busy=true;clearDialog();
+    try{await api('release/'+endpoint,'POST',payload);if(generation===sessionGeneration)publishNotice('Approval saved for version '+payload.version+'.');}
+    catch(e){if(generation===sessionGeneration){if(e.status===401){signedOut();connectionError='Session expired. Enter a new one-time launch code.';}else publishNotice('Approval not confirmed. Check current state before retrying.');}}
+    finally{if(generation===sessionGeneration){busy=false;await refresh({quiet:true});}}
+    return;
+  }
   const {op,key,job,profiles}=action, data=new FormData(form);
   const selected=data.getAll('profile').map(index=>profiles[Number(index)]);
   const fault=message=>{const node=dialog.querySelector('#action-error');if(node) node.textContent=message;};
@@ -334,13 +372,30 @@ document.addEventListener('click',async ev=>{
     publishNotice('');render();
     return;
   }
+  if(act==='trace-task'){const run=snapshot.teams.find(t=>t.id===selectedRun)||snapshot.teams[0];selectedTask=snapshot.tasks.filter(t=>t.teamId===run?.id)[Number(r)]?.id||null;render();out.querySelector('.trace-task[aria-pressed=true]')?.focus();return;}
   if(act==='load-text'){await readThread();return;}
   if(act==='all-threads'){clearThread();selectedTeam=null;selectedThread=null;selectedThreadTeam=null;render();out.querySelector('#thread-picker')?.focus();return;}
   if(act==='team-threads' && snapshot?.capabilities.conversations){selectedTeam=snapshot.teams[Number(r)]?.id||null;selectedThread=null;selectedThreadTeam=null;page='threads';render();out.querySelector('#thread-picker')?.focus();return;}
+  if(act.startsWith('release-')&&snapshot){
+    const ep=act.slice(8), payload=ep==='check'?{}:(ep==='approve'||ep==='switch')?{identityDigest:b.dataset.digest||'',version:b.dataset.version||'',confirm:true}:{identityDigest:b.dataset.digest||''};
+    if(ep!=='check'&&!payload.identityDigest) return;
+    if(ep==='approve'||ep==='switch'){
+      if(!payload.version) return;
+      dialog.innerHTML='<h2 id="dialogtitle">Confirm update approval</h2><p>'+esc((ep==='switch'?'Replace the current approval and approve':'Approve')+' version '+payload.version+' for this installation? This approval applies to the exact release identity '+payload.identityDigest+'.')+'</p><form id="action-form"><div class="actions">'+btn('Cancel','close')+'<button class="btn primary" type="submit">Confirm approval</button></div></form>';
+      action={op:'release-consent',endpoint:ep,payload};dialog.showModal();return;
+    }
+    busy=true;
+    try{const result=await api('release/'+ep,'POST',payload);publishNotice(ep==='check'&&result.checkOutcome!=='success'?'Update check did not complete. Check current state before retrying.':'Update state saved.');}
+    catch(e){if(e.status===401){signedOut();connectionError='Session expired. Enter a new one-time launch code.';}else publishNotice('Change not confirmed. Check current state before retrying.');}
+    finally{busy=false;await refresh({quiet:true});}
+    return;
+  }
   if(['create','replace','revoke','deny'].includes(act)) openAction(act,Number(r));
 });
 document.addEventListener('change',e=>{
-  if(e.target.id!=='thread-picker' || !snapshot) return;
+  if(!snapshot) return;
+  if(e.target.id==='run-picker'){selectedRun=snapshot.teams[Number(e.target.value)]?.id||null;selectedTask=null;render();out.querySelector('#run-picker')?.focus();return;}
+  if(e.target.id!=='thread-picker') return;
   const item=snapshot.conversations.filter(c=>!selectedTeam||c.teamId===selectedTeam)[Number(e.target.value)];
   if(!item) return;
   clearThread();selectedThread=item.id;selectedThreadTeam=item.teamId; render(); out.querySelector('#thread-picker')?.focus();

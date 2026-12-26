@@ -213,27 +213,66 @@ fn owned_file(path: &Path, private: bool, executable: bool) -> Result<File, Stri
     Ok(file)
 }
 #[derive(Clone)]
-pub(crate) struct Config { pub kind: String, pub label: String, pub path: PathBuf, pub digest: String, pub port: u16, pub binary: PathBuf, pub state: PathBuf, pub xdg: PathBuf, pub token_file: PathBuf }
+pub(crate) struct Config { pub kind: String, pub label: String, pub path: PathBuf, pub digest: String, pub port: u16, pub binary: PathBuf, pub state: PathBuf, pub xdg: PathBuf, pub token_file: PathBuf, pub agents: PathBuf }
 impl Config {
     pub(crate) fn receipt(&self) -> Value { json!({"kind":self.kind,"label":self.label,"path":self.path.to_str().unwrap_or(""),"digest":self.digest,"port":self.port}) }
 }
+fn definition_path(home: &Path, kind: &str) -> Result<(PathBuf, &'static str), String> {
+    if kind == "systemd" {
+        Ok((
+            home.join(".config/systemd/user/agent-relay-native.service"),
+            "agent-relay-native.service",
+        ))
+    } else if kind == "launchd" {
+        Ok((
+            home.join("Library/LaunchAgents/com.agent-relay.native.plist"),
+            "com.agent-relay.native",
+        ))
+    } else {
+        Err("unsupported service manager".into())
+    }
+}
+
+/// Notice/consent state recorded by the native installer for this HOME.
+/// Unlike `inspect_config_with`, this does not require the running binary to
+/// match the service executable: a shell in another working directory still
+/// has to open the same owner store the service writes.
+pub(crate) fn configured_notice_state(home: &Path) -> Result<Option<PathBuf>, String> {
+    if !home.is_absolute() {
+        return Err("home must be an absolute owner path".into());
+    }
+    let kind = if cfg!(target_os = "linux") {
+        "systemd"
+    } else if cfg!(target_os = "macos") {
+        "launchd"
+    } else {
+        return Ok(None);
+    };
+    let (path, _) = definition_path(home, kind)?;
+    if std::fs::symlink_metadata(&path).is_err() {
+        return Ok(None);
+    }
+    let file = owned_file(&path, true, false)?;
+    let mut raw = Vec::new();
+    file.take(8193)
+        .read_to_end(&mut raw)
+        .map_err(|_| "cannot read service definition")?;
+    if raw.len() > 8192 {
+        return Err("service definition is oversized".into());
+    }
+    let cfg = parse(&raw, kind)?;
+    let state = home.join(".local/state/agent-relay-native-service");
+    if Path::new(&cfg.state) != state || Path::new(&cfg.xdg) != state.join("xdg") {
+        return Err("native service state differs from installer".into());
+    }
+    Ok(Some(PathBuf::from(cfg.xdg).join("agent-relay")))
+}
+
 pub(crate) fn inspect_config_with(home: &Path, exe: &Path, kind: &str) -> Result<(Value, Config), String> {
     if !home.is_absolute() || !exe.is_absolute() {
         return Err("service paths must be absolute".into());
     }
-    let (path, label) = if kind == "systemd" {
-        (
-            home.join(".config/systemd/user/agent-relay-native.service"),
-            "agent-relay-native.service",
-        )
-    } else if kind == "launchd" {
-        (
-            home.join("Library/LaunchAgents/com.agent-relay.native.plist"),
-            "com.agent-relay.native",
-        )
-    } else {
-        return Err("unsupported service manager".into());
-    };
+    let (path, label) = definition_path(home, kind)?;
     let file = owned_file(&path, true, false)?;
     let mut raw = Vec::new();
     file.take(8193)
@@ -270,7 +309,7 @@ pub(crate) fn inspect_config_with(home: &Path, exe: &Path, kind: &str) -> Result
     {
         return Err("service executable differs from this binary".into());
     }
-    let config = Config { kind: kind.into(), label: label.into(), path, digest: format!("{:x}", Sha256::digest(&raw)), port, binary: PathBuf::from(cfg.binary), state: PathBuf::from(cfg.state), xdg: PathBuf::from(cfg.xdg), token_file: PathBuf::from(cfg.token) };
+    let config = Config { kind: kind.into(), label: label.into(), path, digest: format!("{:x}", Sha256::digest(&raw)), port, binary: PathBuf::from(cfg.binary), state: PathBuf::from(cfg.state), xdg: PathBuf::from(cfg.xdg), token_file: PathBuf::from(cfg.token), agents: PathBuf::from(cfg.agents) };
     let receipt = config.receipt(); Ok((receipt, config))
 }
 pub(crate) fn inspect_with(home: &Path, exe: &Path, kind: &str) -> Result<Value, String> {
@@ -449,6 +488,28 @@ mod tests {
             symlink(&agents, &path).unwrap();
             assert!(inspect_with(&home, &binary, kind).is_err());
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn configured_notice_state_reads_installer_xdg_without_matching_binary() {
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!("notice-state-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let home = root.join("home");
+        fs::create_dir(&home).unwrap();
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(configured_notice_state(&home).unwrap(), None);
+        let binary = home.join("agent-relay");
+        write_exe(&binary, "#!/bin/sh\nexit 0\n");
+        let token = home.join("token");
+        fs::write(&token, "tok").unwrap();
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+        let agents = home.join("agents.json");
+        fs::write(&agents, "{}").unwrap();
+        fixture_definition(&home, &binary, 43125, &token, &agents).unwrap();
+        let expected = home.join(".local/state/agent-relay-native-service/xdg/agent-relay");
+        assert_eq!(configured_notice_state(&home).unwrap(), Some(expected));
         fs::remove_dir_all(root).unwrap();
     }
 }

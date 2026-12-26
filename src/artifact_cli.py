@@ -30,7 +30,6 @@ SERVER = Path(__file__).resolve().parent / "artifact_server.py"
 HANDLE_OK = re.compile(r"@[a-z0-9](?:[a-z0-9._-]{0,38}[a-z0-9])?")
 
 
-# ---------------------------------------------------------------- environment
 
 
 LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
@@ -143,7 +142,6 @@ def guess_session() -> str:
     return ""
 
 
-# ---------------------------------------------------------------------- http
 
 
 def call(method: str, path: str, payload=None, timeout=30):
@@ -212,7 +210,6 @@ def ensure_server(allow_start=True):
     raise SystemExit(f"artifact: server did not start{hint}\n{tail}")
 
 
-# ------------------------------------------------------------------- printing
 
 
 def remembered_session(slug: str, handle: str) -> str:
@@ -318,7 +315,6 @@ def emit(value, as_json, human):
         print(human(value))
 
 
-# ------------------------------------------------------------------- commands
 
 
 def cmd_publish(args):
@@ -558,7 +554,6 @@ def cmd_rm(args):
     emit(result, args.json, lambda r: f"deleted {r['deleted']}")
 
 
-# --------------------------------------------------------------------- parser
 
 
 def build_parser():
