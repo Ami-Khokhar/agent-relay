@@ -76,7 +76,7 @@ pub(crate) fn check() -> Result<Value, String> {
 mod tests {
     use super::*;
     use std::{
-        io::{Read, Write},
+        io::Write,
         net::TcpListener,
         thread,
     };
@@ -89,10 +89,9 @@ mod tests {
         );
         let worker = thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            let mut buf = [0; 4096];
-            let n = s.read(&mut buf).unwrap();
+            let request = crate::release_discovery::read_request(&mut s);
             s.write_all(response.as_bytes()).unwrap();
-            String::from_utf8_lossy(&buf[..n]).into_owned()
+            request
         });
         let result = compare(local, &url);
         (result, worker.join().unwrap())
