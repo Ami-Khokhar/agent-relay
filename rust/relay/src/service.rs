@@ -4,7 +4,10 @@ use std::{
     fs,
     io::{Read, Write},
     path::PathBuf,
-    sync::{mpsc, Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 use tiny_http::{Response, Server, StatusCode};
@@ -166,7 +169,29 @@ struct TeamContext<'a> {
 }
 
 const ORDINARY_HTTP_WORKERS: usize = 8;
+// Bounded hand-off between the dispatcher and the ordinary pool. When it
+// is full the dispatcher stops accepting classification work and the
+// listen backlog applies backpressure; the queue can never grow past
+// this. Watch requests never enter it.
+const ORDINARY_QUEUE_CAPACITY: usize = 64;
 const SSE_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+// POST /v1/tasks bodies are read by a small fixed pool of
+// submission-reader threads fed by a bounded queue, never by the sole
+// dispatcher. The dispatcher hands off with try_send: beyond
+// SUBMISSION_READERS readers + SUBMISSION_QUEUE_CAPACITY queued jobs
+// a submission gets a prompt 503 instead of queueing unboundedly or
+// blocking unrelated requests behind a slow-drip client.
+const SUBMISSION_READERS: usize = 4;
+const SUBMISSION_QUEUE_CAPACITY: usize = 12;
+const DEFAULT_BODY_READ_TIMEOUT_MS: u64 = 5000;
+// When a submission is rejected or times out with body bytes unread,
+// dropping its tiny_http Request drains the remaining Content-Length
+// from the socket (EqualReader::drop). That drain must not block:
+// `abandon_unread_body` shuts the read side down first so the drain
+// sees EOF at once (an idle read timeout alone would still let a
+// one-byte-at-a-time drip feed the drain indefinitely). The short
+// timeout is a backstop for the drain read during the drop.
+const BODY_DRAIN_TIMEOUT: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Copy)]
 struct StreamConfig {
@@ -175,6 +200,10 @@ struct StreamConfig {
     heartbeat: Duration,
     max_age: Duration,
     poll: Duration,
+    // Test seam only: when set, cancellation establishment always fails
+    // so the rejection path runs end to end. Fail-closed (503 stream),
+    // never a weaker production path.
+    force_cancel_missing: bool,
 }
 
 fn stream_config() -> StreamConfig {
@@ -203,6 +232,8 @@ fn stream_config() -> StreamConfig {
             3600000,
         )),
         poll: Duration::from_millis(number("AGENT_RELAY_STREAM_POLL_MS", 100, 10, 1000)),
+        force_cancel_missing: std::env::var("AGENT_RELAY_STREAM_FORCE_CANCEL_MISSING").as_deref()
+            == Ok("1"),
     }
 }
 
@@ -282,12 +313,167 @@ fn write_frame(writer: &mut dyn Write, chunked: bool, frame: &[u8]) -> std::io::
 
 type FrameSender = mpsc::Sender<(Vec<u8>, mpsc::Sender<bool>)>;
 
-// The writer thread owns the socket and is detached: closing the channel makes
-// it write the terminating chunk and exit, but run_outcome_stream never joins
-// it, so a blocked write cannot hold the stream permit past its deadline.
-fn spawn_frame_writer(writer: Box<dyn Write + Send>, chunked: bool) -> FrameSender {
+// tiny_http 0.12 gives no handle to the underlying socket (`into_writer`
+// returns an opaque `Box<dyn Write>`), so a writer thread blocked in a
+// socket write to a client that has stopped reading cannot be timed out
+// or interrupted through that API. Locate the live socket instead: scan
+// this process's fds and match getpeername() against the request's
+// remote address (unique per connection), then dup the fd. The dup
+// shares the socket, so setting SO_SNDTIMEO on it bounds every actual
+// write at the I/O boundary, and shutdown() on it wakes a blocked
+// writer immediately. Returns None off Unix or when no fd matches; the
+// caller must reject the stream in that case (see prepare_stream_cancel)
+// rather than accept a writer that cannot be woken or timed out.
+#[cfg(unix)]
+fn socket_peer_addr(fd: libc::c_int) -> Option<std::net::SocketAddr> {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getpeername(
+            fd,
+            &mut storage as *mut libc::sockaddr_storage as *mut libc::sockaddr,
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    match storage.ss_family as libc::c_int {
+        libc::AF_INET => {
+            let addr = unsafe { &*(&storage as *const _ as *const libc::sockaddr_in) };
+            Some(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr)),
+                u16::from_be(addr.sin_port),
+            )))
+        }
+        libc::AF_INET6 => {
+            let addr = unsafe { &*(&storage as *const _ as *const libc::sockaddr_in6) };
+            Some(SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::from(addr.sin6_addr.s6_addr),
+                u16::from_be(addr.sin6_port),
+                addr.sin6_flowinfo,
+                addr.sin6_scope_id,
+            )))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
+fn stream_socket_dup(remote: &std::net::SocketAddr) -> Option<std::net::TcpStream> {
+    use std::os::unix::io::FromRawFd;
+    for dir in ["/proc/self/fd", "/dev/fd"] {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(fd) = entry.file_name().to_string_lossy().parse::<libc::c_int>() else {
+                continue;
+            };
+            if socket_peer_addr(fd).as_ref() == Some(remote) {
+                let dup_fd = unsafe { libc::dup(fd) };
+                if dup_fd >= 0 {
+                    return Some(unsafe { std::net::TcpStream::from_raw_fd(dup_fd) });
+                }
+                return None;
+            }
+        }
+        return None;
+    }
+    None
+}
+
+#[cfg(not(unix))]
+fn stream_socket_dup(_remote: &std::net::SocketAddr) -> Option<std::net::TcpStream> {
+    None
+}
+
+// Establish the cancellation handle every accepted stream must carry:
+// a dup of the client socket with SO_SNDTIMEO set on the shared socket.
+// Without it a writer blocked on a stalled client can be neither woken
+// (shutdown) nor timed out at the write boundary, so FrameWriter's join
+// would be unbounded and the stream permit held forever. Callers reject
+// the stream on Err before taking a permit or spawning a writer.
+fn prepare_stream_cancel(
+    remote: Option<&std::net::SocketAddr>,
+    force_cancel_missing: bool,
+) -> Result<std::net::TcpStream, String> {
+    if force_cancel_missing {
+        return Err("stream cancellation socket unavailable (forced)".to_owned());
+    }
+    let socket = remote
+        .and_then(stream_socket_dup)
+        .ok_or_else(|| "stream cancellation socket unavailable".to_owned())?;
+    socket
+        .set_write_timeout(Some(SSE_WRITE_TIMEOUT))
+        .map_err(|e| format!("stream write timeout setup failed: {e}"))?;
+    Ok(socket)
+}
+
+struct FrameWriter {
+    tx: Option<FrameSender>,
+    // Non-optional by construction (prepare_stream_cancel): every writer
+    // can be shut down and its writes are SO_SNDTIMEO-bounded, so the
+    // join in close() cannot block indefinitely on a stalled client.
+    cancel: std::net::TcpStream,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FrameWriter {
+    fn send(&self, started: Instant, max_age: Duration, frame: &[u8]) -> bool {
+        let Some(tx) = &self.tx else {
+            return false;
+        };
+        let Some(remaining) = max_age.checked_sub(started.elapsed()) else {
+            return false;
+        };
+        if remaining.is_zero() {
+            return false;
+        }
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if tx.send((frame.to_owned(), ack_tx)).is_err() {
+            return false;
+        }
+        matches!(
+            ack_rx.recv_timeout(remaining.min(SSE_WRITE_TIMEOUT)),
+            Ok(true)
+        )
+    }
+
+    // Close the channel so the writer writes its terminating chunk (only on
+    // a graceful end), optionally shut the socket down to wake a writer
+    // blocked on a stalled client, then join it. Bounded: dropping tx ends
+    // the writer's recv, shutdown wakes a blocked write, and SO_SNDTIMEO
+    // (set by prepare_stream_cancel on the shared socket) bounds any
+    // remaining write, including the terminating chunk on a graceful end.
+    // Nothing that owns the socket or a thread outlives this call.
+    fn close(&mut self, graceful: bool) {
+        if let Some(tx) = self.tx.take() {
+            drop(tx);
+        }
+        if !graceful {
+            let _ = self.cancel.shutdown(std::net::Shutdown::Both);
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for FrameWriter {
+    fn drop(&mut self) {
+        self.close(false);
+    }
+}
+
+fn spawn_frame_writer(
+    writer: Box<dyn Write + Send>,
+    chunked: bool,
+    cancel: std::net::TcpStream,
+) -> FrameWriter {
     let (frame_tx, frame_rx) = mpsc::channel::<(Vec<u8>, mpsc::Sender<bool>)>();
-    std::thread::spawn(move || {
+    let join = std::thread::spawn(move || {
         let mut writer = writer;
         while let Ok((frame, ack)) = frame_rx.recv() {
             let ok = write_frame(&mut writer, chunked, &frame).is_ok();
@@ -301,28 +487,24 @@ fn spawn_frame_writer(writer: Box<dyn Write + Send>, chunked: bool) -> FrameSend
             let _ = writer.flush();
         }
     });
-    frame_tx
+    FrameWriter {
+        tx: Some(frame_tx),
+        cancel,
+        join: Some(join),
+    }
 }
 
-fn send_frame(frame_tx: &FrameSender, started: Instant, max_age: Duration, frame: &[u8]) -> bool {
-    let Some(remaining) = max_age.checked_sub(started.elapsed()) else {
-        return false;
-    };
-    if remaining.is_zero() {
-        return false;
-    }
-    let (ack_tx, ack_rx) = mpsc::channel();
-    if frame_tx.send((frame.to_owned(), ack_tx)).is_err() {
-        return false;
-    }
-    matches!(
-        ack_rx.recv_timeout(remaining.min(SSE_WRITE_TIMEOUT)),
-        Ok(true)
-    )
-}
-
-fn run_outcome_stream(writer: Box<dyn Write + Send>, chunked: bool, mut stream: OutcomeStream) {
-    let frame_tx = spawn_frame_writer(writer, chunked);
+fn run_outcome_stream(
+    writer: Box<dyn Write + Send>,
+    chunked: bool,
+    cancel: std::net::TcpStream,
+    mut stream: OutcomeStream,
+) {
+    let mut frames = spawn_frame_writer(writer, chunked, cancel);
+    // A failed send means the writer is blocked or gone; close ungracefully
+    // so its socket is shut down and the thread joined before the permit
+    // (held by `stream`) drops on return.
+    let mut failed = false;
     while stream.started.elapsed() < stream.config.max_age {
         match stream
             .engine
@@ -336,12 +518,8 @@ fn run_outcome_stream(writer: Box<dyn Write + Send>, chunked: bool, mut stream: 
                 let frame = format!("id: {cursor}\nevent: outcome\ndata: {value}\n\n");
                 stream.after = Some(seq);
                 stream.last_send = Instant::now();
-                if !send_frame(
-                    &frame_tx,
-                    stream.started,
-                    stream.config.max_age,
-                    frame.as_bytes(),
-                ) {
+                if !frames.send(stream.started, stream.config.max_age, frame.as_bytes()) {
+                    failed = true;
                     break;
                 }
             }
@@ -351,12 +529,8 @@ fn run_outcome_stream(writer: Box<dyn Write + Send>, chunked: bool, mut stream: 
                         break;
                     }
                     stream.last_send = Instant::now();
-                    if !send_frame(
-                        &frame_tx,
-                        stream.started,
-                        stream.config.max_age,
-                        b": heartbeat\n\n",
-                    ) {
+                    if !frames.send(stream.started, stream.config.max_age, b": heartbeat\n\n") {
+                        failed = true;
                         break;
                     }
                 } else {
@@ -369,8 +543,10 @@ fn run_outcome_stream(writer: Box<dyn Write + Send>, chunked: bool, mut stream: 
             }
         }
     }
-    // Dropping frame_tx and stream on return releases the permit at once; the
-    // detached writer thread finishes (or fails on the broken pipe) on its own.
+    // Join the writer (shutting its socket down first on failure) before
+    // `stream` and its permit drop, so admission accounting never runs
+    // ahead of the threads and sockets actually in use.
+    frames.close(!failed);
 }
 
 fn respond_stream_json(req: tiny_http::Request, status: u16, body: Value) {
@@ -421,6 +597,28 @@ fn handle_outcome_stream(
             }
         },
     };
+    // Establish cancellation BEFORE taking a stream permit, writing 200
+    // headers, or spawning a writer. A stream whose cleanup cannot be
+    // bounded (no socket dup, e.g. non-Unix, or SO_SNDTIMEO setup failed)
+    // is rejected with 503 and consumes no permit: accepting it would let
+    // a permanently blocked writer hang FrameWriter's join and hold the
+    // permit forever.
+    let remote = req.remote_addr().copied();
+    let cancel = match prepare_stream_cancel(remote.as_ref(), config.force_cancel_missing) {
+        Ok(socket) => socket,
+        Err(e) => {
+            eprintln!("relay: outcome stream rejected: {e}");
+            respond_stream_json(
+                req,
+                503,
+                json!({
+                    "error": "stream_unavailable",
+                    "message": "stream cancellation could not be established"
+                }),
+            );
+            return;
+        }
+    };
     let Some(permit) = acquire_stream(&counts, &delegator, config) else {
         respond_stream_json(req, 429, json!({"error":"stream_limit"}));
         return;
@@ -428,6 +626,8 @@ fn handle_outcome_stream(
     let chunked = (req.http_version().0, req.http_version().1) >= (1, 1);
     let version = if chunked { "HTTP/1.1" } else { "HTTP/1.0" };
     let mut writer = req.into_writer();
+    // SO_SNDTIMEO was set on the shared socket above, so even this header
+    // write is bounded at the I/O boundary.
     let headers = format!(
         "{version} 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n{}\r\n",
         if chunked {
@@ -444,6 +644,7 @@ fn handle_outcome_stream(
         run_outcome_stream(
             writer,
             chunked,
+            cancel,
             OutcomeStream {
                 engine,
                 token: auth,
@@ -919,6 +1120,186 @@ fn route_team_participant(
     }
 }
 
+// One accepted request handed from the dispatcher to a worker pool.
+// `pre_body` is set only for POST /v1/tasks, whose body a
+// submission-reader thread read (bounded by the body limit) to
+// classify a body `waitMs` before any worker was occupied.
+struct HttpJob {
+    req: tiny_http::Request,
+    pre_body: Option<Vec<u8>>,
+}
+
+// One POST /v1/tasks request handed from the dispatcher to the
+// submission-reader pool. `deadline` is absolute, set at handoff, so
+// queue wait counts against the body-read deadline.
+struct SubmissionJob {
+    req: tiny_http::Request,
+    deadline: Instant,
+}
+
+enum BodyReadError {
+    Timeout,
+    TooLarge,
+    Io,
+}
+
+// Read a submission body to EOF, the body limit, or the absolute
+// deadline, whichever comes first. The deadline is enforced at the
+// socket boundary: SO_RCVTIMEO is set on a dup of the request socket
+// (read-only use of `stream_socket_dup`) and re-armed to the remaining
+// time before every read, so a client that drips one byte at a time
+// cannot extend the deadline and a silent client cannot hold a reader
+// past it. The socket timeout is cleared again before returning so
+// the shared socket is left as found for the response. Off Unix (no
+// dup) the deadline is still checked between reads.
+fn read_submission_body(
+    req: &mut tiny_http::Request,
+    max: u64,
+    deadline: Instant,
+) -> Result<Vec<u8>, BodyReadError> {
+    let socket = req.remote_addr().and_then(|addr| stream_socket_dup(addr));
+    let result = (|| {
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or(BodyReadError::Timeout)?;
+            if let Some(socket) = &socket {
+                let _ = socket.set_read_timeout(Some(remaining));
+            }
+            match req.as_reader().read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    bytes.extend_from_slice(&chunk[..n]);
+                    if bytes.len() as u64 > max {
+                        return Err(BodyReadError::TooLarge);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Err(BodyReadError::Timeout);
+                }
+                Err(_) => return Err(BodyReadError::Io),
+            }
+        }
+        Ok(bytes)
+    })();
+    if let Some(socket) = &socket {
+        // A fully consumed body leaves nothing for EqualReader's drop
+        // to drain, so restore the socket. Anything else keeps a
+        // short drain timeout; the error paths also shut the read
+        // side down via `abandon_unread_body` before responding.
+        let fully_read = matches!(req.body_length(), Some(n) if result.as_ref().map(|b| b.len() == n).unwrap_or(false));
+        let _ = socket.set_read_timeout(if fully_read {
+            None
+        } else {
+            Some(BODY_DRAIN_TIMEOUT)
+        });
+    }
+    result
+}
+
+// Make dropping `req` after an error response non-blocking: shut the
+// read side of a dup of its socket down so EqualReader's drain-on-drop
+// sees EOF immediately instead of reading (and waiting on) whatever
+// body bytes a slow client has not sent yet. Writes are unaffected,
+// so the error response is still delivered. Read-only use of
+// `stream_socket_dup`; the helper itself is unchanged.
+fn abandon_unread_body(req: &tiny_http::Request) {
+    if let Some(socket) = req.remote_addr().and_then(|addr| stream_socket_dup(addr)) {
+        let _ = socket.set_read_timeout(Some(BODY_DRAIN_TIMEOUT));
+        let _ = socket.shutdown(std::net::Shutdown::Read);
+    }
+}
+
+// Server-side cap on simultaneously admitted blocking waits. The permit
+// is held for the whole handler run and released on drop, including
+// when the client disconnects and the response write fails.
+struct WatchPermit {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for WatchPermit {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn try_acquire_watch(active: &Arc<AtomicUsize>) -> Option<WatchPermit> {
+    let mut current = active.load(Ordering::SeqCst);
+    loop {
+        if current >= crate::task_resources::MAX_WATCHES {
+            return None;
+        }
+        match active.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => return Some(WatchPermit { active: active.clone() }),
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+fn valid_wait_ms(value: Option<&String>) -> bool {
+    value
+        .and_then(|v| v.parse::<u64>().ok())
+        .is_some_and(|n| (1..=600000).contains(&n))
+}
+
+// Blocking-wait forms, recognized from the request line alone. POST
+// /v1/tasks carries its wait in the body and is classified by the
+// dispatcher after reading that body. Invalid wait values return 400
+// immediately in the handlers, so they stay ordinary and keep the
+// existing error semantics. The outcome stream holds its worker for
+// the life of the stream, so it is blocking too.
+fn is_blocking_request(
+    method: &str,
+    path: &str,
+    query: &BTreeMap<String, String>,
+) -> bool {
+    if path == "/v1/outcomes/stream" {
+        return true;
+    }
+    if method != "GET" {
+        return false;
+    }
+    if path.starts_with("/v1/tasks/") {
+        return valid_wait_ms(query.get("waitMs"));
+    }
+    if path.starts_with("/v1/workflows/") {
+        // `/wait` blocks on a default wait even without a waitMs parameter.
+        return path.ends_with("/wait")
+            || query
+                .get("waitMs")
+                .is_some_and(|v| v.parse::<u64>().is_ok_and(|n| n > 0));
+    }
+    false
+}
+
+fn body_wait_is_blocking(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(bytes)
+        .ok()
+        .and_then(|body| body.get("waitMs").and_then(Value::as_u64))
+        .is_some_and(|n| (1..=600000).contains(&n))
+}
+
+fn respond_json(req: tiny_http::Request, status: u16, body: Value) {
+    let response = Response::from_string(body.to_string())
+        .with_status_code(StatusCode(status))
+        .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap());
+    let _ = req.respond(response);
+}
+
 pub fn run() -> Result<(), String> {
     let host = env("AGENT_RELAY_HOST", "A2A_RELAY_HOST").unwrap_or("127.0.0.1".into());
     if host != "127.0.0.1" && host != "localhost" && host != "::1" {
@@ -935,6 +1316,12 @@ pub fn run() -> Result<(), String> {
     if max == 0 || port == 0 {
         return Err("invalid server limit".into());
     }
+    let body_timeout = Duration::from_millis(
+        env("AGENT_RELAY_BODY_READ_TIMEOUT_MS", "A2A_RELAY_BODY_READ_TIMEOUT_MS")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_BODY_READ_TIMEOUT_MS)
+            .clamp(100, 60000),
+    );
     let registry = env("AGENT_RELAY_AGENTS_FILE", "A2A_AGENTS_FILE")
         .map(PathBuf::from)
         .unwrap_or(home()?.join(".config/agent-relay/agents.json"));
@@ -998,10 +1385,27 @@ pub fn run() -> Result<(), String> {
     let stream_counts: StreamCounts = Arc::new(Mutex::new(HashMap::new()));
     let stream_cfg = stream_config();
     let mut workers = Vec::new();
-    // Blocking task watches (waitMs) get one extra worker each past the
-    // ordinary pool so they cannot starve ordinary requests.
-    for _ in 0..(ORDINARY_HTTP_WORKERS + crate::task_resources::MAX_WATCHES) {
-        let server = server.clone();
+    // One dispatcher thread owns recv() and classification, so a blocking
+    // request can never occupy an ordinary worker: ordinary requests go
+    // to a reserved ordinary pool, and blocking waits (waitMs long polls
+    // and the outcome stream) are admitted server-side up to
+    // MAX_WATCHES on a dedicated watch pool. Above that cap the
+    // dispatcher rejects promptly with 503 instead of queueing.
+    let (ordinary_tx, ordinary_rx) = mpsc::sync_channel(ORDINARY_QUEUE_CAPACITY);
+    let (watch_tx, watch_rx) =
+        mpsc::sync_channel::<(HttpJob, Option<WatchPermit>)>(crate::task_resources::MAX_WATCHES);
+    let (submission_tx, submission_rx) =
+        mpsc::sync_channel::<SubmissionJob>(SUBMISSION_QUEUE_CAPACITY);
+    let submission_rx = Arc::new(Mutex::new(submission_rx));
+    let ordinary_rx = Arc::new(Mutex::new(ordinary_rx));
+    let watch_rx = Arc::new(Mutex::new(watch_rx));
+    let watch_active = Arc::new(AtomicUsize::new(0));
+    for index in 0..(ORDINARY_HTTP_WORKERS + crate::task_resources::MAX_WATCHES) {
+        let receiver = if index < ORDINARY_HTTP_WORKERS {
+            ordinary_rx.clone()
+        } else {
+            watch_rx.clone()
+        };
         let engine = engine.clone();
         let owner = owner.clone();
         let origins = origins.clone();
@@ -1010,7 +1414,13 @@ pub fn run() -> Result<(), String> {
         let team_auth = team_auth.clone();
         let stream_counts = stream_counts.clone();
         workers.push(std::thread::spawn(move || {
-            while let Ok(mut req) = server.recv() {
+            // Lock only to receive: the guard must drop before handling,
+            // or one worker would serialize the whole pool.
+            while let Ok((job, _permit)) = {
+                let receiver = receiver.lock().unwrap();
+                receiver.recv()
+            } {
+                let HttpJob { mut req, pre_body } = job;
                 let header = |name: &'static str| {
                     req.headers()
                         .iter()
@@ -1087,8 +1497,13 @@ pub fn run() -> Result<(), String> {
                         (413, json!({"error":"body_too_large"}))
                     } else {
                         let mut bytes = Vec::new();
-                        let read = req.as_reader().take(max + 1).read_to_end(&mut bytes);
-                        if read.is_err() || bytes.len() as u64 > max {
+                        let read_ok = if let Some(pre) = pre_body {
+                            bytes = pre;
+                            true
+                        } else {
+                            req.as_reader().take(max + 1).read_to_end(&mut bytes).is_ok()
+                        };
+                        if !read_ok || bytes.len() as u64 > max {
                             (413, json!({"error":"body_too_large"}))
                         } else {
                             let body = if bytes.is_empty() {
@@ -1124,6 +1539,153 @@ pub fn run() -> Result<(), String> {
             }
         }));
     }
+    // Submission readers: read POST /v1/tasks bodies off the
+    // dispatcher under the absolute body deadline, then route exactly
+    // as the dispatcher used to: a watch permit is acquired only
+    // here, when a blocking submission is actually admitted, and
+    // ordinary submissions go to the ordinary pool. A full bounded
+    // queue never blocks a reader pool slot on the dispatcher side;
+    // the dispatcher rejects with 503 instead (see below).
+    for _ in 0..SUBMISSION_READERS {
+        let receiver = submission_rx.clone();
+        let ordinary_tx = ordinary_tx.clone();
+        let watch_tx = watch_tx.clone();
+        let watch_active = watch_active.clone();
+        workers.push(std::thread::spawn(move || {
+            while let Ok(job) = {
+                let receiver = receiver.lock().unwrap();
+                receiver.recv()
+            } {
+                let SubmissionJob { mut req, deadline } = job;
+                match read_submission_body(&mut req, max, deadline) {
+                    Err(BodyReadError::Timeout) => {
+                        abandon_unread_body(&req);
+                        respond_json(
+                            req,
+                            408,
+                            json!({"error":"body_read_timeout",
+                                   "message":"Timed out reading the request body; send the complete body within the deadline and retry"}),
+                        )
+                    }
+                    Err(BodyReadError::TooLarge | BodyReadError::Io) => {
+                        abandon_unread_body(&req);
+                        respond_json(req, 413, json!({"error":"body_too_large"}))
+                    }
+                    Ok(bytes) => {
+                        let blocking = body_wait_is_blocking(&bytes);
+                        let job = HttpJob {
+                            req,
+                            pre_body: Some(bytes),
+                        };
+                        if blocking {
+                            match try_acquire_watch(&watch_active) {
+                                Some(permit) => {
+                                    let _ = watch_tx.send((job, Some(permit)));
+                                }
+                                None => respond_json(
+                                    job.req,
+                                    503,
+                                    json!({"error":"watch_capacity_exceeded",
+                                           "message":"Too many blocking watches are active; retry when one finishes"}),
+                                ),
+                            }
+                        } else {
+                            let _ = ordinary_tx.send((job, None));
+                        }
+                    }
+                }
+            }
+        }));
+    }
+    workers.push(std::thread::spawn(move || {
+        while let Ok(req) = server.recv() {
+            let header = |name: &'static str| {
+                req.headers()
+                    .iter()
+                    .find(|h| h.field.equiv(name))
+                    .map(|h| h.value.as_str().to_owned())
+            };
+            let host = header("Host").unwrap_or_default().to_ascii_lowercase();
+            let unique_headers = ["Host", "Origin", "Authorization"]
+                .iter()
+                .all(|name| req.headers().iter().filter(|h| h.field.equiv(name)).count() <= 1);
+            let valid_host = [
+                format!("localhost:{port}"),
+                format!("127.0.0.1:{port}"),
+                format!("[::1]:{port}"),
+            ]
+            .contains(&host);
+            let origin_ok = header("Origin")
+                .map(|o| origins.contains(&o))
+                .unwrap_or(true);
+            let auth_present = header("Authorization")
+                .and_then(|a| a.strip_prefix("Bearer ").map(str::to_owned))
+                .is_some();
+            let url = req.url().to_owned();
+            let (path, raw_query) = url.split_once('?').unwrap_or((&url, ""));
+            let pairs: Vec<(String, String)> =
+                url::form_urlencoded::parse(raw_query.as_bytes())
+                    .into_owned()
+                    .collect();
+            let query: BTreeMap<String, String> = pairs.iter().cloned().collect();
+            let unique_query = pairs.len() == query.len();
+            let method = req.method().as_str().to_owned();
+            // Requests that fail the cheap header checks stay ordinary so
+            // workers reproduce the original 401/403 ordering. Only a
+            // request that passes them may take a watch permit.
+            let checks_pass = unique_headers && valid_host && origin_ok && auth_present;
+            let mut blocking = false;
+            if checks_pass && method == "POST" && path == "/v1/tasks" {
+                // The wait for a submitted task is in the body, so the
+                // body must be read before routing. Never read it here:
+                // hand the request to the bounded submission-reader
+                // pool with an absolute deadline and keep dispatching.
+                // try_send is non-blocking; when readers and the queue
+                // are full the submission gets a prompt 503 and every
+                // other request kind stays responsive.
+                let job = SubmissionJob {
+                    req,
+                    deadline: Instant::now() + body_timeout,
+                };
+                match submission_tx.try_send(job) {
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Full(job))
+                    | Err(mpsc::TrySendError::Disconnected(job)) => {
+                        abandon_unread_body(&job.req);
+                        respond_json(
+                            job.req,
+                            503,
+                            json!({"error":"submission_capacity_exceeded",
+                                   "message":"Too many task submissions are being received; retry shortly"}),
+                        )
+                    }
+                }
+                continue;
+            } else if checks_pass {
+                blocking = is_blocking_request(&method, path, &query)
+                    && (path != "/v1/outcomes/stream" || unique_query);
+            }
+            // POST /v1/tasks never reaches here: it continues above
+            // after handoff to the submission readers, which attach
+            // the body they read before routing to a worker pool.
+            let job = HttpJob { req, pre_body: None };
+            if blocking {
+                match try_acquire_watch(&watch_active) {
+                    Some(permit) => {
+                        let _ = watch_tx.send((job, Some(permit)));
+                    }
+                    None => respond_json(
+                        job.req,
+                        503,
+                        json!({"error":"watch_capacity_exceeded",
+                               "message":"Too many blocking watches are active; retry when one finishes"}),
+                    ),
+                }
+            } else {
+                let _ = ordinary_tx.send((job, None));
+            }
+        }
+    }));
     for worker in workers {
         worker.join().map_err(|_| "server worker failed")?;
     }
@@ -1134,6 +1696,34 @@ pub fn run() -> Result<(), String> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+    #[cfg(unix)]
+    #[test]
+    fn stream_socket_dup_finds_the_connected_socket_by_peer() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        let peer = accepted.peer_addr().unwrap();
+        let dup = stream_socket_dup(&peer).expect("dup for the accepted socket");
+        dup.set_write_timeout(Some(SSE_WRITE_TIMEOUT)).unwrap();
+        // The dup shares the socket: data written through it reaches the client.
+        use std::io::Write as _;
+        let mut dup = dup;
+        dup.write_all(b"ping").unwrap();
+        let mut buf = [0u8; 4];
+        client.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ping");
+        // Shutdown through the dup wakes the peer side, as cancellation needs.
+        dup.shutdown(std::net::Shutdown::Both).unwrap();
+        drop(accepted);
+        let _ = client.read(&mut buf);
+        // A peer with no live socket in this process finds nothing.
+        let bogus: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        assert!(stream_socket_dup(&bogus).is_none());
+    }
+
     #[test]
     fn registry_validation_and_type_defaults() {
         assert_eq!(
@@ -1184,6 +1774,7 @@ mod tests {
             heartbeat: Duration::from_millis(100),
             max_age: Duration::from_secs(1),
             poll: Duration::from_millis(10),
+            force_cancel_missing: false,
         };
         let counts: StreamCounts = Arc::new(Mutex::new(HashMap::new()));
         let first = acquire_stream(&counts, "owner", config).unwrap();
@@ -1195,6 +1786,71 @@ mod tests {
         let replacement = acquire_stream(&counts, "owner", config).unwrap();
         drop((first, third, replacement));
         assert!(counts.lock().unwrap().is_empty());
+    }
+    #[test]
+    fn blocking_classification_covers_all_wait_forms() {
+        let query = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        assert!(is_blocking_request("GET", "/v1/tasks/a", &query(&[("waitMs", "4200")])));
+        assert!(!is_blocking_request("GET", "/v1/tasks/a", &query(&[])));
+        assert!(!is_blocking_request("GET", "/v1/tasks/a", &query(&[("waitMs", "0")])));
+        assert!(!is_blocking_request("GET", "/v1/tasks/a", &query(&[("waitMs", "bogus")])));
+        assert!(!is_blocking_request("DELETE", "/v1/tasks/a", &query(&[("waitMs", "5")])));
+        assert!(is_blocking_request("GET", "/v1/workflows/w/wait", &query(&[])));
+        assert!(is_blocking_request("GET", "/v1/workflows/w", &query(&[("waitMs", "10")])));
+        assert!(!is_blocking_request("GET", "/v1/workflows/w", &query(&[("waitMs", "bogus")])));
+        assert!(is_blocking_request("GET", "/v1/outcomes/stream", &query(&[])));
+        assert!(!is_blocking_request("GET", "/v1/status", &query(&[("waitMs", "5")])));
+        assert!(body_wait_is_blocking(br#"{"waitMs":4200}"#));
+        assert!(!body_wait_is_blocking(br#"{"waitMs":0}"#));
+        assert!(!body_wait_is_blocking(br#"{"agentId":"x"}"#));
+        assert!(!body_wait_is_blocking(b"not json"));
+    }
+    #[test]
+    fn watch_permits_cap_at_max_watches() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let permits: Vec<_> = (0..crate::task_resources::MAX_WATCHES)
+            .map(|_| try_acquire_watch(&active).expect("permit"))
+            .collect();
+        assert!(try_acquire_watch(&active).is_none());
+        drop(permits);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert!(try_acquire_watch(&active).is_some());
+    }
+
+    fn loopback_cancel_socket() -> std::net::TcpStream {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _accepted = listener.accept().unwrap();
+        client
+    }
+
+    #[test]
+    fn prepare_stream_cancel_rejects_when_cancellation_cannot_be_established() {
+        // No remote address: nothing to dup, so no bounded cleanup.
+        assert!(prepare_stream_cancel(None, false).is_err());
+        // A peer with no live socket in this process finds no fd.
+        let bogus: std::net::SocketAddr = "127.0.0.1:1".parse().unwrap();
+        assert!(prepare_stream_cancel(Some(&bogus), false).is_err());
+        #[cfg(unix)]
+        {
+            // Forced missing (test seam) rejects even a live peer.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let _client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let (accepted, _) = listener.accept().unwrap();
+            let peer = accepted.peer_addr().unwrap();
+            assert!(prepare_stream_cancel(Some(&peer), true).is_err());
+            // A live peer yields a handle with the write timeout set, so
+            // every accepted stream carries bounded cancellation.
+            let socket = prepare_stream_cancel(Some(&peer), false).expect("cancel socket");
+            assert_eq!(socket.write_timeout().ok().flatten(), Some(SSE_WRITE_TIMEOUT));
+        }
     }
 
     struct GateWriter {
@@ -1222,15 +1878,16 @@ mod tests {
             released: released.clone(),
             seen: Arc::new(Mutex::new(Vec::new())),
         };
-        let frame_tx = spawn_frame_writer(Box::new(writer), true);
+        let mut frames = spawn_frame_writer(Box::new(writer), true, loopback_cancel_socket());
         let begin = Instant::now();
-        let sent = send_frame(&frame_tx, begin, Duration::from_millis(200), b"hello");
+        let sent = frames.send(begin, Duration::from_millis(200), b"hello");
         released.store(true, Ordering::SeqCst);
         assert!(!sent);
         assert!(
             begin.elapsed() < Duration::from_secs(2),
-            "send_frame blocked past its write deadline"
+            "send blocked past its write deadline"
         );
+        frames.close(false);
     }
 
     #[test]
@@ -1240,14 +1897,9 @@ mod tests {
             released: Arc::new(AtomicBool::new(true)),
             seen: seen.clone(),
         };
-        let frame_tx = spawn_frame_writer(Box::new(writer), true);
-        assert!(send_frame(
-            &frame_tx,
-            Instant::now(),
-            Duration::from_secs(5),
-            b"hello",
-        ));
-        drop(frame_tx);
+        let mut frames = spawn_frame_writer(Box::new(writer), true, loopback_cancel_socket());
+        assert!(frames.send(Instant::now(), Duration::from_secs(5), b"hello"));
+        frames.close(true);
         let expected = b"5\r\nhello\r\n0\r\n\r\n".to_vec();
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
