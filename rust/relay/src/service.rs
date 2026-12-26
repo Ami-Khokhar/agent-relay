@@ -949,6 +949,28 @@ fn route_api(
     let TeamContext {
         engine, team_auth, ..
     } = *context;
+    if path == "/v1/admin/reload" {
+        if !is_owner {
+            // As Python answers: a live worker is known and refused, anyone else is not known.
+            return if auth.and_then(|token| engine.delegator_for_token(token)).is_some() {
+                (403, json!({"error":"forbidden"}))
+            } else {
+                (401, json!({"error":"unauthorized"}))
+            };
+        }
+        if method != "POST" {
+            return (405, json!({"error":"method_not_allowed"}));
+        }
+        return match load_registry() {
+            Ok((agents, registry)) => {
+                let count = agents.len();
+                engine.set_agents(agents);
+                (200, json!({"ok":true,"agents":count,"registry":registry}))
+            }
+            // Nothing was swapped, so the registry in use keeps serving.
+            Err(message) => (400, json!({"error":"configuration_error","message":message})),
+        };
+    }
     if path == "/v1/admin/update/state" {
         if !is_owner {
             return (403, json!({"error":"forbidden"}));
@@ -1670,8 +1692,8 @@ fn respond_json(req: tiny_http::Request, status: u16, body: Value) {
     let _ = req.respond(response);
 }
 
-/// The owner's registry, checked and resolved.
-pub(crate) fn load_agents() -> Result<Vec<Value>, String> {
+/// The owner's registry, checked and resolved, and the file it came from.
+pub(crate) fn load_registry() -> Result<(Vec<Value>, PathBuf), String> {
     let registry = env("AGENT_RELAY_AGENTS_FILE", "A2A_AGENTS_FILE")
         .map(PathBuf::from)
         .unwrap_or(home()?.join(".config/agent-relay/agents.json"));
@@ -1680,7 +1702,7 @@ pub(crate) fn load_agents() -> Result<Vec<Value>, String> {
     let base = registry.parent().filter(|p| !p.as_os_str().is_empty());
     let mut agents = validate_registry(&config, base.unwrap_or(Path::new(".")))?;
     crate::agent_options::order(&mut agents, &text)?;
-    Ok(agents)
+    Ok((agents, registry))
 }
 
 pub fn run() -> Result<(), String> {
@@ -1705,7 +1727,7 @@ pub fn run() -> Result<(), String> {
             .unwrap_or(DEFAULT_BODY_READ_TIMEOUT_MS)
             .clamp(100, 60000),
     );
-    let agents = load_agents()?;
+    let (agents, _) = load_registry()?;
     crate::preferences::resolved(None, None, None)?;
     crate::pressure::validate_settings()?;
     let owner = Arc::new(crate::client::token()?);
@@ -1717,13 +1739,13 @@ pub fn run() -> Result<(), String> {
     }
     let server = Arc::new(Server::http((host.as_str(), port)).map_err(|e| e.to_string())?);
     fs::create_dir_all(&state).map_err(|e| e.to_string())?;
-    let team_registry = Arc::new(agents.clone());
     let team_state = Arc::new(state.clone());
     let team_auth = Arc::new(std::sync::Mutex::new(crate::team_auth::TeamAuth::default()));
     let journal = crate::journal::Journal::open(&state)?;
     crate::session_resume::recover(&state).map_err(|e| format!("session resume ledger: {e}"))?;
     crate::team_recovery::recover(&state)?;
     let engine = crate::engine::Engine::new(agents, journal, &state)?;
+    let team_registry = engine.agents();
     engine.update_gate.refresh();
     let origins = Arc::new(
         env("AGENT_RELAY_ALLOWED_ORIGINS", "A2A_RELAY_ALLOWED_ORIGINS")
@@ -1763,7 +1785,7 @@ pub fn run() -> Result<(), String> {
     crate::release_notices::start_scheduled_checks();
     let stream_counts: StreamCounts = Arc::new(Mutex::new(HashMap::new()));
     let stream_cfg = stream_config();
-    crate::team_wake::reconcile(engine.clone(), team_state.clone(), team_registry.clone());
+    crate::team_wake::reconcile(engine.clone(), team_state.clone());
     crate::pressure::start_guard();
     let mut workers = Vec::new();
     // One dispatcher thread owns recv() and classification, so a blocking
@@ -1790,7 +1812,6 @@ pub fn run() -> Result<(), String> {
         let engine = engine.clone();
         let owner = owner.clone();
         let origins = origins.clone();
-        let team_registry = team_registry.clone();
         let team_state = team_state.clone();
         let team_auth = team_auth.clone();
         let stream_counts = stream_counts.clone();
@@ -1910,7 +1931,7 @@ pub fn run() -> Result<(), String> {
                                     is_owner,
                                     &TeamContext {
                                         engine: &engine,
-                                        team_registry: &team_registry,
+                                        team_registry: &engine.agents(),
                                         team_state: &team_state,
                                         team_auth: &team_auth,
                                     },

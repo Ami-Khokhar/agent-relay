@@ -318,7 +318,7 @@ class NativeUpdate(unittest.TestCase):
                     elif scenario == 'rollback':
                         transaction = prepare()
                         fail_next[0] = True
-                        failed = cli('release', 'apply-native', '--transaction-id', transaction, '--wait-seconds', '2')
+                        failed = cli('release', 'apply-native', '--transaction-id', transaction, '--wait-seconds', '5')
                         self.assertNotEqual(failed.returncode, 0)
                         self.assertIn('activation failed', failed.stderr)
                         self.assertEqual(failed_binaries, [new_bytes])

@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -347,3 +348,127 @@ class UpdateFeedbackTools(ToolParity):
                              (-32602, None))
             self.assertEqual(self.call('rust', name, args, dict(worker, **self.feed_env)),
                              (-32602, None))
+
+
+class AdminReload(ToolParity):
+    """POST /v1/admin/reload: the next registry takes over, or the old one keeps serving."""
+
+    relay_env = {'AGENT_RELAY_MAX_ACTIVE': '1'}
+    blocker = {'id': 'blocker', 'command': PYTHON, 'args': [
+        '-c', 'import os,sys,time\nwhile not os.path.exists(sys.argv[-1]): time.sleep(.02)', '--']}
+
+    def setUp(self):
+        self.agent = [self.blocker, ToolParity.agent]
+        super().setUp()
+
+    def rewrite(self, relay, *agents):
+        relay.write_registry(list(agents))
+        status, body = relay.reload()
+        self.assertEqual((status, os.path.realpath(body.pop('registry', ''))),
+                         (200, os.path.realpath(relay.config)), body)
+        return body
+
+    def test_queued_tasks_run_as_the_new_registry_says(self):
+        def flow(runtime):
+            relay = self.relays[runtime]
+            gate = str(self.tmp / ('gate-' + runtime))
+            running = relay.submit(agentId='blocker', input=gate)[1]
+            queued = {agent: relay.submit(agentId=agent, input='x')[1]['id']
+                      for agent in ('echo', 'blocker')}
+            late = dict(ToolParity.agent, id='late')
+            # echo changes, blocker goes away while one of its tasks runs and another waits.
+            loaded = self.rewrite(relay, dict(ToolParity.agent, args=['-c', "print('new')"]), late)
+            listed = [agent['id'] for agent in relay.request('GET', '/v1/agents')[1]['agents']]
+            Path(gate).touch()
+            done = [relay.wait_task(task) for task in (running['id'], queued['echo'], queued['blocker'])]
+            done.append(relay.run_task(agentId='late', input='x'))
+            return loaded, listed, [(task['status'], task.get('output', '').strip(),
+                                     task.get('error'), 'startedAt' in task) for task in done]
+        rust, python = flow('rust'), flow('python')
+        self.assertEqual(rust, python)
+        self.assertEqual(rust[2][2][:3], ('failed', '', 'unknown_agent'))
+
+    def test_a_queued_task_is_checked_again_against_the_new_entry(self):
+        def flow(runtime):
+            relay = self.relays[runtime]
+            gate = str(self.tmp / ('again-' + runtime))
+            work = str(self.tmp / 'work')
+            os.makedirs(work, exist_ok=True)
+
+            def registry(option, roles, allowed):
+                shown = "import sys; print(sys.argv[1:])"
+                base = {'command': PYTHON, 'args': ['-c', shown], 'cwd': str(ROOT)}
+                relay.write_registry({
+                    'roles': {name: {'description': name, 'prompt': prompt} for name, prompt in roles.items()},
+                    'agents': [self.blocker, dict(base, id='tuned', options={'effort': option}),
+                               dict(base, id='kept', roles=['kept']),
+                               dict(base, id='bare', **({'roles': ['gone']} if 'gone' in roles else {})),
+                               dict(base, id='placed', allowedRoots=allowed)]})
+                self.assertEqual(relay.reload()[1].get('message'), None)
+            registry({'high': ['--high'], 'low': ['--low']}, {'kept': 'OLD RULES', 'gone': 'RULES'}, [work])
+            running = relay.submit(agentId='blocker', input=gate)[1]
+            queued = [relay.submit(input='x', **request)[1] for request in (
+                {'agentId': 'tuned', 'options': {'effort': 'high'}},
+                {'agentId': 'tuned', 'options': {'effort': 'low'}},
+                {'agentId': 'kept'}, {'agentId': 'bare'}, {'agentId': 'placed', 'cwd': work})]
+            registry({'high': ['--higher']}, {'kept': 'NEW RULES'}, [])
+            Path(gate).touch()
+            relay.wait_task(running['id'])
+            return [(task['status'], task.get('output', '').strip(), task.get('error'), task.get('rolePromptSha256'))
+                    for task in map(relay.wait_task, [task['id'] for task in queued])]
+        rust, python = flow('rust'), flow('python')
+        # Python does not look at the folder again; the native relay holds it to the new roots.
+        self.assertEqual(python[4][0], 'completed')
+        self.assertEqual(rust[4][:3], ('failed', '', 'cwd_not_allowed: cwd is not inside an allowed root for agent placed'))
+        self.assertEqual(rust[:4], python[:4])
+        self.assertEqual([task[0] for task in rust], ['completed', 'failed', 'completed', 'failed', 'failed'])
+        self.assertIn('--higher', rust[0][1])
+        self.assertIn('NEW RULES', rust[2][1])
+
+    def test_cancelling_reports_how_the_task_was_launched(self):
+        listener = socket.socket()
+        self.addCleanup(listener.close)
+        listener.bind(('127.0.0.1', 0))
+        listener.listen()  # accepts and never answers
+        remote = {'id': 'echo', 'type': 'http', 'url': 'http://127.0.0.1:%d/' % listener.getsockname()[1]}
+
+        def flow(runtime):
+            relay = self.relays[runtime]
+            self.rewrite(relay, remote)
+            task = relay.submit(agentId='echo', input='x')[1]
+            self.rewrite(relay, ToolParity.agent)
+            cancelled = relay.request('DELETE', '/v1/tasks/' + task['id'])[1]
+            return cancelled.get('cancellation')
+        self.assertEqual(flow('rust'), flow('python'))
+
+    def test_an_invalid_registry_leaves_the_old_one_serving(self):
+        for runtime in RUNTIMES:
+            with self.subTest(runtime=runtime):
+                relay = self.relays[runtime]
+                for text in ('{', '{"agents": {}}', '{"agents": [{"id": "echo", "command": 1}]}'):
+                    Path(relay.config).write_text(text)
+                    status, body = relay.reload()
+                    self.assertEqual((status, body['error']), (400, 'configuration_error'), body)
+                    self.assertTrue(body['message'])
+                os.unlink(relay.config)
+                self.assertEqual(relay.reload()[1]['error'], 'configuration_error')
+                self.assertEqual(relay.run_task(agentId='echo', input='x')['status'], 'completed')
+
+    def test_reload_is_for_the_owner_alone(self):
+        def flow(runtime):
+            relay = self.relays[runtime]
+            out = self.tmp / ('token-' + runtime)
+            script = ('import os,time\np=%r\nopen(p+".tmp","w").write(os.environ["AGENT_RELAY_WORKER_TOKEN"])\n'
+                      'os.rename(p+".tmp",p)\ntime.sleep(30)' % str(out))
+            self.rewrite(relay, {'id': 'worker', 'type': 'command', 'command': PYTHON, 'args': ['-c', script]})
+            task = relay.submit(agentId='worker', input='x')[1]
+            deadline = time.monotonic() + 10
+            while not out.exists() and time.monotonic() < deadline:
+                time.sleep(.02)
+            seen = [relay.request('POST', '/v1/admin/reload', token=out.read_text())[0],
+                    relay.request('POST', '/v1/admin/reload', token='wrong')[0],
+                    relay.request('POST', '/v1/admin/reload', token=None)[0],
+                    relay.request('GET', '/v1/admin/reload')[0]]
+            relay.request('DELETE', '/v1/tasks/' + task['id'])
+            return seen
+        self.assertEqual(flow('rust'), flow('python'))
