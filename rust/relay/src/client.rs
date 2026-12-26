@@ -1,3 +1,4 @@
+use base64::Engine as _;
 use std::io::Read;
 use std::time::Duration;
 use url::Url;
@@ -9,7 +10,7 @@ pub(crate) fn env_first(names: &[&str]) -> Option<String> {
         .find(|v| !v.is_empty())
 }
 
-fn token_path() -> Option<std::path::PathBuf> {
+pub(crate) fn token_path() -> Option<std::path::PathBuf> {
     env_first(&["AGENT_RELAY_TOKEN_FILE", "A2A_RELAY_TOKEN_FILE"])
         .map(std::path::PathBuf::from)
         .or_else(|| {
@@ -18,29 +19,71 @@ fn token_path() -> Option<std::path::PathBuf> {
         })
 }
 
+/// The source tree this executable was built in, if it is still inside one.
+pub(crate) fn checkout(executable: &std::path::Path) -> Option<std::path::PathBuf> {
+    executable
+        .ancestors()
+        .find(|dir| dir.join("rust/relay/Cargo.toml").is_file())
+        .map(std::path::Path::to_owned)
+}
+
+/// Write a new token file where `token` will read it, as src/server.py does on first run.
+/// An existing file is never touched: `token` decides whether it is safe to use.
+pub(crate) fn create_token_file() -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    if token_from_environment().is_some() {
+        return Ok(());
+    }
+    let path = token_path().ok_or("relay token unavailable")?;
+    let failed = |e: std::io::Error| format!("cannot create the token file {}: {e}", path.display());
+    let folder = path.parent().ok_or("relay token unavailable")?;
+    // Only the token's own folder is private; folders above it get the usual mode.
+    std::fs::create_dir_all(folder.parent().unwrap_or(folder)).map_err(failed)?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(folder)
+        .map_err(failed)?;
+    let value = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(crate::doorway_lifecycle::random::<32>()?);
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+    {
+        Ok(mut file) => file.write_all(format!("{value}\n").as_bytes()).map_err(failed),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(failed(e)),
+    }
+}
+
 /// The address the environment names, before any check on it.
 fn relay_address() -> String {
-    env_first(&["AGENT_RELAY_URL", "A2A_RELAY_URL"]).unwrap_or_else(|| {
-        let host = env_first(&["AGENT_RELAY_HOST", "A2A_RELAY_HOST"])
-            .unwrap_or_else(|| "127.0.0.1".into());
-        let host = if host == "0.0.0.0" {
-            "127.0.0.1"
-        } else {
-            &host
-        };
-        let port =
-            env_first(&["AGENT_RELAY_PORT", "A2A_RELAY_PORT"]).unwrap_or_else(|| "43124".into());
-        format!("http://{host}:{port}")
-    })
+    env_first(&["AGENT_RELAY_URL", "A2A_RELAY_URL"]).unwrap_or_else(local_address)
+}
+
+pub(crate) fn relay_port() -> String {
+    env_first(&["AGENT_RELAY_PORT", "A2A_RELAY_PORT"]).unwrap_or_else(|| "43124".into())
+}
+
+/// How this host reaches a relay that serves with this environment, as `_relay_url` in src/server.py.
+pub(crate) fn local_address() -> String {
+    let host = env_first(&["AGENT_RELAY_HOST", "A2A_RELAY_HOST"]);
+    let host = match host.as_deref() {
+        None | Some("0.0.0.0" | "::") => "127.0.0.1".into(),
+        Some(host) if host.contains(':') && !host.starts_with('[') => format!("[{host}]"),
+        Some(host) => host.to_owned(),
+    };
+    format!("http://{host}:{}", relay_port())
 }
 
 /// What `agent-relay info` prints, as src/cli.py does. It reads no token and no registry.
 pub(crate) fn info(executable: &std::path::Path) -> String {
     let executable = std::fs::canonicalize(executable).unwrap_or_else(|_| executable.to_owned());
     // Only a build still inside its source tree has a checkout to name.
-    let checkout = executable
-        .ancestors()
-        .find(|dir| dir.join("rust/relay/Cargo.toml").is_file())
+    let checkout = checkout(&executable)
         .map_or_else(
             || format!("none (this binary is {})", executable.display()),
             |dir| dir.display().to_string(),
@@ -53,19 +96,27 @@ pub(crate) fn info(executable: &std::path::Path) -> String {
     )
 }
 
+fn token_from_environment() -> Option<String> {
+    let value = env_first(&["AGENT_RELAY_TOKEN", "A2A_RELAY_TOKEN"])?;
+    Some(value.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
 pub(crate) fn token() -> Result<String, String> {
-    if let Some(v) = env_first(&["AGENT_RELAY_TOKEN", "A2A_RELAY_TOKEN"]) {
-        if !v.trim().is_empty() {
-            return Ok(v.trim().to_owned());
-        }
+    if let Some(value) = token_from_environment() {
+        return Ok(value);
     }
     let path = token_path().ok_or("relay token unavailable")?;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let mut f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)
-        .map_err(|_| "relay token unavailable")?;
+        .open(&path)
+        .map_err(|_| {
+            format!(
+                "relay token unavailable: no readable token file at {}",
+                path.display()
+            )
+        })?;
     let m = f.metadata().map_err(|_| "relay token unavailable")?;
     if !m.is_file() || !private_token(m.uid(), unsafe { libc::geteuid() }, m.mode(), m.len()) {
         return Err("unsafe relay token file".into());
@@ -90,7 +141,16 @@ pub(crate) fn base_url() -> Result<Url, String> {
 }
 
 fn validate_base_url(raw: &str) -> Result<Url, String> {
-    let u = Url::parse(raw).map_err(|_| "invalid relay URL")?;
+    let mut u = Url::parse(raw).map_err(|_| "invalid relay URL")?;
+    // `localhost` is never resolved, so no resolver or hosts file picks where the token goes.
+    let address = match u.host() {
+        Some(url::Host::Domain("localhost")) => Some(std::net::Ipv4Addr::LOCALHOST),
+        Some(url::Host::Ipv6(ip)) => ip.to_ipv4_mapped(),
+        _ => None,
+    };
+    if let Some(ip) = address {
+        u.set_ip_host(ip.into()).map_err(|_| "invalid relay URL")?;
+    }
     let loopback = match u.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
@@ -229,7 +289,7 @@ pub fn task_request(
             .trim()
             .to_owned()
     } else {
-        token()?
+        owner_token()?
     };
     send_request(
         method,
@@ -272,7 +332,32 @@ pub(crate) fn owner_request(
     {
         return Err("invalid relay path".into());
     }
-    send_request(method, path, body, token()?, timeout)
+    send_request(method, path, body, owner_token()?, timeout)
+}
+
+/// The owner's token. A first run has none until the relay it starts on demand creates it.
+fn owner_token() -> Result<String, RequestError> {
+    let missing = |path| std::fs::symlink_metadata(path).is_err();
+    if token_from_environment().is_none() && token_path().is_some_and(missing) {
+        start_relay(&base_url()?)?;
+    }
+    Ok(token()?)
+}
+
+/// `true` once a relay answers. An error names what kept one from being started.
+fn start_relay(base: &Url) -> Result<bool, RequestError> {
+    crate::autostart::maybe_start(base).map_err(|message| RequestError {
+        code: None,
+        transport: true,
+        reply: Some(serde_json::json!({"error": "relay_unreachable", "message": message})),
+        message,
+    })
+}
+
+fn refused(error: &ureq::Error) -> bool {
+    std::iter::successors(Some(error as &dyn std::error::Error), |e| e.source())
+        .filter_map(|e| e.downcast_ref::<std::io::Error>())
+        .any(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
 }
 
 fn send_request(
@@ -295,10 +380,15 @@ fn send_request(
     let req = agent
         .request(method, url.as_str())
         .set("Authorization", &format!("Bearer {credential}"));
-    let response = match body {
-        Some(v) => req.send_json(v),
-        None => req.call(),
+    let send = || match body {
+        Some(v) => req.clone().send_json(v),
+        None => req.clone().call(),
     };
+    let mut response = send();
+    // Only a refused connection is sent again: not a byte of it reached a relay.
+    if matches!(&response, Err(e) if refused(e)) && start_relay(&base)? {
+        response = send();
+    }
     let response = match response {
         Ok(r) => r,
         Err(ureq::Error::Status(code, response)) => {
@@ -393,8 +483,15 @@ mod tests {
         ] {
             assert!(validate_base_url(value).is_ok(), "{value}");
         }
+        for value in ["http://localhost:43124", "http://LocalHost:43124/", "http://[::ffff:127.0.0.1]:43124"] {
+            let url = validate_base_url(value).unwrap();
+            assert_eq!(url.as_str(), "http://127.0.0.1:43124/", "{value}");
+        }
         for value in [
-            "http://localhost",
+            "http://localhost.",
+            "http://localhost.example.com",
+            "http://[::ffff:192.0.2.1]",
+            "http://0.0.0.0",
             "http://example.com",
             "https://127.0.0.1",
             "http://127.0.0.1@evil.example",

@@ -31,17 +31,12 @@ moves without this document changing with it.
   `~/.config/agent-relay/agents.json`, else checkout `config/agents.json`;
   logs `~/.local/state/agent-relay/relay.log` and `artifacts.log`.
 - **Missing behavior:** the daemon itself differs from `src/server.py`.
-  - In progress on #698: the read-only sandbox (a `"sandbox": true` profile
-    refuses read-only tasks with `read_only_unsupported`), workflow step
-    fields, `/healthz` limits (it answers `ok`, `revision` and `schema` only),
-    and reload on `SIGHUP` (`POST /v1/admin/reload` already works).
-  - The team board web page under `/board/` is not served. The team data routes
-    under `/v1/teams/` exist.
-  - The daemon does not create the token file, and it does not fall back to the
-    checkout registry.
+  - The checkout registry fallback needs a binary that is still inside its
+    checkout. An installed binary needs the user registry or a named one.
   - Its default state directory is `~/.local/state/agent-relay-native`, so it
     does not see Python history unless it is pointed at the Python directory.
-  - `/healthz` has no `update` field.
+  - `/healthz` has no `update` field. Python's value is what `update.sh`
+    recorded in its checkout, and that script does not update the native binary.
   - `allowInsecureHttp: true` and unknown registry fields stop it at startup.
 - **Smoke command:** `HOME=$(mktemp -d) AGENT_RELAY_DIR=$HOME/missing bash scripts/install-service.sh --doctor`
   (read-only). The installer only warns on an unknown flag and continues
@@ -109,8 +104,8 @@ moves without this document changing with it.
   `AGENT_RELAY_TOKEN_FILE`); ledger
   `~/.local/state/agent-relay/executions.sqlite3`.
 - **Missing behavior:** nothing installs the binary as `agent-relay` in
-  `~/.local/bin`. The Rust client refuses `localhost` and any non-loopback relay
-  URL; it needs a numeric loopback address. `info` prints
+  `~/.local/bin`. The Rust client refuses any non-loopback relay URL,
+  and connects to 127.0.0.1 for `localhost` without resolving it. `info` prints
   `checkout: none` with the binary path. Output was not compared flag by flag
   for this inventory.
 - **Smoke command:** `HOME=$(mktemp -d) AGENT_RELAY_PORT=43199 python3 src/cli.py info`
@@ -127,10 +122,13 @@ moves without this document changing with it.
   protocol `2025-06-18`, also serves `2026-07-28`, and embeds the skill files.
 - **State location:** client config (command, environment, `A2A_RELAY_URL`); the
   token file as in section 4; autostart log
-  `~/.local/state/agent-relay/relay.log` (Python only).
-- **Missing behavior:** no autostart, so a tool call against a stopped relay
-  fails. Six artifact tools are missing: `list_artifacts`, `get_artifact`,
-  `publish_artifact`, `artifact_inbox`, `reply_to_comment`, `resolve_comment`.
+  `~/.local/state/agent-relay/relay.log` (Python) or
+  `~/.local/state/agent-relay-native/relay.log` (Rust).
+- **Missing behavior:** it starts `agent-relay serve` as Python starts
+  `server.py`, but only when there is a registry; without one it says which file
+  to create. It has the same 58 tools. It handles one request at a time, so an
+  `artifact_inbox` long poll delays the next call, and its artifact calls ignore
+  `AGENT_RELAY_HTTP_TIMEOUT_MS` and proxy variables.
 - **Smoke command:** `printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | A2A_RELAY_AUTOSTART=0 python3 src/mcp_server.py`,
   and the same piped into `agent-relay mcp`.
 
@@ -187,9 +185,7 @@ moves without this document changing with it.
   The native service sets its own `XDG_STATE_HOME` (section 2), so it reads a
   different store unless `AGENT_ARTIFACTS_DIR` points at this one.
 - **Missing behavior:** `artifactd` is not packaged or installed as a service;
-  `package-native.sh` ships only `agent-relay`. It does not check the `Host`
-  header, which the Python server does (#776). The six MCP artifact tools are
-  missing from `agent-relay mcp` (section 5).
+  `package-native.sh` ships only `agent-relay`.
 - **Smoke command:** `cargo test --locked --manifest-path rust/Cargo.toml`; on a
   real install, `curl -sS http://127.0.0.1:43126/healthz`. Do not use
   `artifactd serve --help` as a probe: it starts the server.
@@ -202,7 +198,7 @@ moves without this document changing with it.
   with `src/doorway_edge.py broker|serve`; the cloud lab
   `python3 -m src.cloud_doorway serve` (43128) with
   `src/doorway_poll.py serve-inbox|sync-once` (43129); and
-  `python3 -m src.owner_console` (43127). `agent-relay doorway-pin` prints the
+  `python3 -m src.owner_console` (43130). `agent-relay doorway-pin` prints the
   pin a Funnel profile needs. `scripts/funnel_mcp_probe.py` is a reachability
   probe.
 - **Rust replacement:** for the cloud lab,
@@ -217,9 +213,8 @@ moves without this document changing with it.
 - **Missing behavior:** the Funnel Doorway has no Rust version: its ingress and
   broker, screening (`route`), `watch`, `archive`, `history`, `key-rotate`,
   `key-list` and the reachability probe are Python. No doorway or console is
-  installed as a service. The console defaults to 43127, which the artifact
-  service uses for content, so one of them needs another port. Conversation
-  text, key management and job denial are off unless their flags are given.
+  installed as a service. Conversation text, key management and job denial are
+  off unless their flags are given.
 - **Smoke command:** in a temporary state directory, follow
   `docs/cloud-doorway.md`: `key-add toy-connector toy-check`, then `pending`,
   with `python3 -m src.cloud_doorway --state <temp>` or
@@ -229,15 +224,11 @@ moves without this document changing with it.
 
 The list is in the order the work should be done.
 
-1. `agent-relay serve`: finish the read-only sandbox, the workflow step fields, the `/healthz` limits and `SIGHUP` reload (in progress on #698).
-2. `agent-relay serve`: decide how it serves the `/board/` page, creates the token, finds the registry and picks up the Python state directory (#698).
-3. `agent-relay mcp`: add relay autostart and the six artifact tools (#698).
-4. `agent-relay` command: install the binary as the wrapper and handle configs that use `localhost` (#698).
-5. `artifactd`: check the `Host` header before anything runs it by default (#776).
-6. `artifactd`: package it and install it as a service (#698).
-7. `install-native-service.sh`: add an upgrade path from the Python service that keeps state, installs the wrapper, offers a health check and does not take the Funnel Doorway's port (#698).
-8. `scripts/package-native.sh` and releases: provision the production signing key and publish a signed release that carries native archives (#751).
-9. `scripts/update.sh` and the update timer: replace pull and restart with the release flow, and remove the old timer during the switch (#698, #751).
-10. `setup.sh`: provide setup without Python, with registrations that start `agent-relay mcp` (#698).
-11. `funnel_doorway` and `doorway_edge`: port them or decide that they stay in Python (#698, #544).
-12. `agent-relay console`: give it a default port that does not clash with the artifact content port (#698).
+1. `agent-relay serve`: decide how it picks up the Python state directory (#698).
+2. `agent-relay` command: install the binary as the wrapper (#698).
+3. `artifactd`: package it and install it as a service (#698).
+4. `install-native-service.sh`: add an upgrade path from the Python service that keeps state, installs the wrapper, offers a health check and does not take the Funnel Doorway's port (#698).
+5. `scripts/package-native.sh` and releases: provision the production signing key and publish a signed release that carries native archives (#751).
+6. `scripts/update.sh` and the update timer: replace pull and restart with the release flow, and remove the old timer during the switch (#698, #751).
+7. `setup.sh`: provide setup without Python, with registrations that start `agent-relay mcp` (#698).
+8. `funnel_doorway` and `doorway_edge`: port them or decide that they stay in Python (#698, #544).

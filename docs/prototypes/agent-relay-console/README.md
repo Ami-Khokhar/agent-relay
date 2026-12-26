@@ -6,7 +6,7 @@ prototype. There is no build, installation, service, or sign-in required.
 
 ![Team Board prototype showing fixture tasks, a recent activity column, and the wave at the bottom](preview.png)
 
-This is the approved design prototype, not a shipped console or an extension of
+This is a design prototype, not a shipped console or an extension of
 Relay's current read-only `/board/`. All tasks, actors, keys and approvals are
 fixtures. State lives in memory and reload resets it. Nothing calls Relay or a
 cloud endpoint, uses a credential, launches a process, or stores an approval.

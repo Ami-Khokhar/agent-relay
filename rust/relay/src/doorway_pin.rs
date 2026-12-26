@@ -173,10 +173,9 @@ pub(crate) fn admission_refusal(
     {
         return Some("configure protected doorway state");
     }
-    if agent["readOnly"]["sandbox"] != true {
-        return Some("doorwayAuto requires a command or stdio profile with readOnly sandbox true");
-    }
-    Some("doorwayAuto needs a sandboxed run, and the native relay runs no sandbox")
+    (!matches!(agent["type"].as_str(), Some("command" | "stdio"))
+        || agent["readOnly"]["sandbox"] != true)
+        .then_some("doorwayAuto requires a command or stdio profile with readOnly sandbox true")
 }
 
 /// Runs a pinned task, unless the worker changed while it was queued. It launches the resolved

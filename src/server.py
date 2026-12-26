@@ -3439,7 +3439,7 @@ class Handler(BaseHTTPRequestHandler):
                                   headers={"www-authenticate": "Bearer"})
             if path.startswith("/v1/") and not owner and worker is None and (not team_path or principal is None):
                 return self._json(403, {"error": "forbidden"})
-            if worker is not None:
+            if worker is not None and path.startswith("/v1/"):
                 allowed = ((path == "/v1/agents" and method == "GET")
                            or (path == "/v1/tasks" and method in ("GET", "POST"))
                            or (path in ("/v1/delegation/policy", "/v1/delegation/usage") and method == "GET")

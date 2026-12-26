@@ -122,7 +122,7 @@ fn handle_context(r: &Value, owner: bool, participant: bool) -> Result<Value, (i
     let invalid = |s: &str| (-32602, s.to_string());
     match r["method"].as_str().unwrap_or("") {
         "initialize" => Ok(
-            json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false},"resources":{"subscribe":true,"listChanged":false}},"serverInfo":{"name":"agent-relay","version":env!("CARGO_PKG_VERSION")}}),
+            json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false},"resources":{"subscribe":true,"listChanged":false}},"serverInfo":crate::skills::server_info()}),
         ),
         "ping" => Ok(json!({})),
         "tools/list" => {
@@ -153,6 +153,7 @@ fn handle_context(r: &Value, owner: bool, participant: bool) -> Result<Value, (i
             if owner {
                 tools.extend(crate::team_tools::tools());
                 tools.extend(crate::owner_tools::tools());
+                tools.extend(crate::artifact_tools::tools());
             }
             if participant {
                 tools.extend(
@@ -219,6 +220,19 @@ fn handle_context(r: &Value, owner: bool, participant: bool) -> Result<Value, (i
                     .as_object()
                     .ok_or_else(|| invalid("arguments must be an object"))?;
                 return crate::owner_tools::call(name, args);
+            }
+            if crate::artifact_tools::tools()
+                .iter()
+                .any(|t| t["name"] == name)
+            {
+                let empty = json!({});
+                let args = r["params"]
+                    .get("arguments")
+                    .filter(|args| !args.is_null())
+                    .unwrap_or(&empty)
+                    .as_object()
+                    .ok_or_else(|| invalid("arguments must be an object"))?;
+                return crate::artifact_tools::call(name, args);
             }
             let (endpoint, keys, required) = spec(name).ok_or_else(|| invalid("Unknown tool"))?;
             let empty = json!({});
@@ -393,14 +407,19 @@ fn workflow_call(
             args["workflowId"].as_str().unwrap().to_owned()
         };
         let start = std::time::Instant::now();
-        let limit = ms.min(600_000);
+        // The relay's limit, not this process's: a wait above it is clamped, never raised.
+        let max_wait = crate::client::request("GET", "/healthz", None)
+            .ok()
+            .and_then(|health| health["limits"]["maxWaitMs"].as_u64())
+            .unwrap_or(600_000);
+        let limit = ms.min(max_wait);
         while !id.is_empty()
             && matches!(value["status"].as_str(), Some("queued" | "running"))
             && start.elapsed().as_millis() < limit as u128
         {
             let remaining = limit
                 .saturating_sub(start.elapsed().as_millis() as u64)
-                .clamp(1, 5000);
+                .clamp(1, max_wait.clamp(1, 5000));
             let mut p = format!("/v1/workflows/{}?waitMs={remaining}", encode(&id));
             if !query.is_empty() {
                 p.push('&');
@@ -520,7 +539,7 @@ pub fn run(owner: bool, participant: bool) -> Result<(), String> {
                             None => handle_context(&r, owner, participant).map(|mut value| {
                                 if modern_enabled && crate::skills::modern(&r) {
                                     value["resultType"] = json!("complete");
-                                    value["_meta"] = json!({"io.modelcontextprotocol/serverInfo":{"name":"agent-relay","version":env!("CARGO_PKG_VERSION")}});
+                                    value["_meta"] = json!({"io.modelcontextprotocol/serverInfo":crate::skills::server_info()});
                                 }
                                 value
                             }),
@@ -534,7 +553,7 @@ pub fn run(owner: bool, participant: bool) -> Result<(), String> {
                             value["ttlMs"] = json!(0);
                             value["cacheScope"] = json!("private");
                             value["resultType"] = json!("complete");
-                            value["_meta"] = json!({"io.modelcontextprotocol/serverInfo":{"name":"agent-relay","version":env!("CARGO_PKG_VERSION")}});
+                            value["_meta"] = json!({"io.modelcontextprotocol/serverInfo":crate::skills::server_info()});
                         }
                         value
                     });

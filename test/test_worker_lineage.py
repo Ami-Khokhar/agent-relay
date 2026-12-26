@@ -5,6 +5,8 @@ import sys
 import tempfile
 import time
 import unittest
+from urllib import error as urlerror
+from urllib import request as urlrequest
 
 sys.path.insert(0, os.path.dirname(__file__))
 from relay_helpers import PYTHON, McpClient, Relay
@@ -91,6 +93,26 @@ class WorkerLineageTests(unittest.TestCase):
         for method, path in [('POST', '/v1/admin/reload'), ('GET', '/v1/delegation/history'),
                              ('POST', '/v1/teams'), ('POST', '/v1/doorway-tasks')]:
             self.assertEqual(self.request(method, path)[0], 403, path)
+
+    def test_worker_credential_reaches_public_paths(self):
+        status, health = self.request('GET', '/healthz')
+        self.assertEqual(status, 200, health)
+        self.assertIs(health['ok'], True)
+
+        class NoRedirect(urlrequest.HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+                return None
+
+        opener = urlrequest.build_opener(NoRedirect)
+        board = urlrequest.Request(
+            self.relay.base + '/board', method='GET',
+            headers={'authorization': f"Bearer {self.info['token']}"})
+        try:
+            with opener.open(board, timeout=10) as response:
+                status = response.status
+        except urlerror.HTTPError as exc:
+            status = exc.code
+        self.assertNotEqual(status, 403, 'worker allow-list must not gate public /board')
 
     def test_stdio_adapter_receives_worker_credential_and_parent(self):
         script = r"""

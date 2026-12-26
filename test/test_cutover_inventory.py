@@ -99,7 +99,7 @@ class RustReplacementPin(unittest.TestCase):
         for name in python | extras:
             self.assertIn(f"`{name}`", doc_text())
 
-    def test_mcp_tools_missing_from_rust_are_the_ones_listed(self):
+    def test_rust_mcp_has_every_python_tool(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = dict(base_env(tmp), A2A_RELAY_AUTOSTART="0",
                        PYTHONDONTWRITEBYTECODE="1")
@@ -112,25 +112,17 @@ class RustReplacementPin(unittest.TestCase):
                  json.loads(done.stdout.splitlines()[0])["result"]["tools"]]
         rust = rust_sources()
         missing = {name for name in names if f'"{name}"' not in rust}
-        self.assertEqual(missing, {
-            "list_artifacts", "get_artifact", "publish_artifact",
-            "artifact_inbox", "reply_to_comment", "resolve_comment"})
-        for name in missing:
-            self.assertIn(f"`{name}`", doc_text())
+        self.assertEqual(missing, set())
         self.assertIn(f"exposes {len(names)} tools", doc_text())
 
     def test_listed_rust_gaps_are_still_absent(self):
         # Each entry: what the document says is missing, and whether source now has it.
         rust = rust_sources()
-        artifactd = read("rust/src/http.rs")
         package = read("scripts/package-native.sh")
         gaps = {
-            "no autostart": "autostart" in rust.lower(),
-            "`/board/` is not served": '"/board' in rust,
             "the Funnel Doorway has no Rust version": "funnel" in rust.lower(),
             "`PRODUCTION_PUBLIC_KEYS` is empty": not re.search(
                 r"PRODUCTION_PUBLIC_KEYS:[^=]*= &\[\];", rust),
-            "does not check the `Host` header": "invalid_host" in artifactd,
             "`artifactd` is not packaged or installed": any(
                 "artifactd" in text for text in (
                     package, read("scripts/install-service.sh"),
@@ -145,12 +137,17 @@ class RustReplacementPin(unittest.TestCase):
         self.assertIn("port=43125\n", read("scripts/install-native-service.sh"))
         self.assertIn('serve.add_argument("--port", default=43125',
                       read("src/funnel_doorway.py"))
-        self.assertIn("default_value_t = 43127",
-                      read("rust/relay/src/console_server.rs"))
-        self.assertIn('PORT + 1, "AGENT_ARTIFACTS_CONTENT_PORT"',
-                      read("src/artifact_store.py"))
         self.assertIn("default port 43125 is also the default port", doc_text())
-        self.assertIn("console defaults to 43127", doc_text())
+
+    def test_nothing_else_uses_the_consoles_default_port(self):
+        consoles = {"rust/relay/src/console_server.rs", "src/owner_console.py"}
+        port = re.search(r"default_value_t = (\d+)",
+                         read("rust/relay/src/console_server.rs")).group(1)
+        users = {str(path.relative_to(ROOT))
+                 for folder in ("src", "rust/src", "rust/relay/src", "scripts", "skills")
+                 for path in (ROOT / folder).rglob("*")
+                 if path.is_file() and port.encode() in path.read_bytes()}
+        self.assertEqual(users, consoles)
 
 
 class InstallServicePin(unittest.TestCase):
@@ -285,8 +282,8 @@ class McpAutostartPin(unittest.TestCase):
         return done.stdout.splitlines()
 
     def test_autostart_off_and_nonloopback_never_spawn_a_relay(self):
-        # Gap pinned: Python MCP autostarts server.py detached for loopback
-        # URLs; the Rust `mcp` command has no autostart at all.
+        # Python MCP autostarts server.py detached for loopback URLs. The Rust
+        # `mcp` command's autostart is tested in rust/relay/tests/tool_parity.py.
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
             home.mkdir()
