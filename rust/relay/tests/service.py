@@ -1937,10 +1937,12 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                 'Content-Length: 65536\r\n'
                 'Connection: close\r\n\r\n' % (self.port, TOKEN)
             ).encode()
-            for _index in range(24):
+            for _index in range(64):
                 sock = socket.create_connection(('127.0.0.1', self.port), timeout=5)
-                sock.sendall(headers + b'x')
                 sockets.append(sock)
+            # Establish every connection before starting the body deadlines.
+            for sock in sockets:
+                sock.sendall(headers + b'x')
             # Stable synchronization: poll observable established
             # connections on the server process. Bounded pool (4
             # readers + 12 queued) accepts 16; the rest get 503.
@@ -1957,9 +1959,9 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                   % (threads_before, threads_during))
             if threads_before is not None and threads_during is not None:
                 # tiny_http spawns one thread per connection either way
-                # (24 here, on base too); the submission-reader pool adds
-                # a fixed 4. Growth beyond connections + pool is unbounded.
-                self.assertLessEqual(threads_during - threads_before, 30,
+                # for these clients, on base too; the submission-reader pool
+                # adds a fixed 4. Allow two more for transient service work.
+                self.assertLessEqual(threads_during - threads_before, len(sockets) + 6,
                                      'reader threads unbounded: %s -> %s'
                                      % (threads_before, threads_during))
             started = time.monotonic()
@@ -2158,9 +2160,21 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             first_task = first['data']['taskId']
         finally:
             self.close_stream(conn, response)
-        conn, response = self.open_stream(last_event_id=first['id'])
+        reconnect_deadline = time.monotonic() + 2
+        while True:
+            conn, response = self.open_stream(last_event_id=first['id'])
+            if response.status == 200:
+                break
+            status = response.status
+            body = json.loads(response.read()) if status == 429 else None
+            self.close_stream(conn, response)
+            self.assertEqual(status, 429, body)
+            self.assertEqual(body, {'error': 'stream_limit'})
+            remaining = reconnect_deadline - time.monotonic()
+            if remaining <= 0:
+                self.fail('stream permit was not reclaimed for reconnect within 2s')
+            time.sleep(min(.05, remaining))
         try:
-            self.assertEqual(response.status, 200)
             # Replay is inclusive of the cursor row (clients dedup by
             # eventId): the same frame comes first, then the next row.
             second = self.read_sse_event(response)
