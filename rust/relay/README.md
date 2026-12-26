@@ -375,7 +375,8 @@ agent-relay release recover-native update-...
 `--identity PATH --manifest PATH` files) and verifies the candidate package
 inventory, installed service definition, installed executable digest and
 running revision. It acquires the owned quiescent drain and writes the private
-journal and admission barrier; it does not swap or restart anything.
+journal and admission barrier; it does not swap or restart anything. A relay
+that stays busy for `--wait-seconds` (1-600, default 120) defers the update.
 
 `apply-native` takes the exclusive transaction lock, revalidates the service
 and candidate, swaps only the executable, restarts the service and verifies

@@ -249,7 +249,7 @@ class ReleaseRehearsal(unittest.TestCase):
                 time.sleep(0.2)
                 running = fixture.request('GET', '/v1/tasks/' + busy[1]['id'])[1]
                 self.assertIn(running.get('status'), ('queued', 'running'), running)
-                deferred = fixture.cli(*fixture.prepare_args('v1.2.3'), check=None, timeout=150)
+                deferred = fixture.cli(*fixture.prepare_args('v1.2.3'), '--wait-seconds', '2', check=None)
                 self.assertNotEqual(deferred.returncode, 0, deferred.stdout + deferred.stderr)
                 self.assertIn('deferred', (deferred.stdout + deferred.stderr).lower())
                 fixture.request('DELETE', '/v1/tasks/' + busy[1]['id'])
