@@ -586,7 +586,7 @@ class Autostart(unittest.TestCase):
     def test_two_clients_start_one_relay(self):
         clients = [self.client('list_sessions') for _ in range(2)]
         for failed, text in map(self.finish, clients):
-            self.assertFalse(failed, text)
+            self.assertFalse(failed, text + self.log.read_text())
         deadline = time.monotonic() + 5
         while len(self.daemons()) > 1 and time.monotonic() < deadline:
             time.sleep(.05)
