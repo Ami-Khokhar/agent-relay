@@ -140,6 +140,21 @@ first refusal and says what was left and which command continues. A new
 version that fails its health proof is rolled back and reported. A successful
 install removes the downloads.
 
+`apply-native` and `install` replace only `agent-relay`, not `artifactd`
+(#824). When the installed package has `artifactd`, the old one stays and
+keeps running. `install` then says so in an `artifactd` field of its result
+and keeps the downloads. Update it by hand: stop the artifact service
+(`com.agent-relay.native.artifacts` on macOS,
+`agent-relay-native-artifacts.service` on Linux), copy `artifactd` from the new
+package over the one in the installed package folder, and start the service
+again.
+
+No step installs a release that is not newer than the installed version, even
+with an earlier approval (`not_newer`). The installation is the resolved folder
+of the binary, so a symlink to it is the same installation. An approval that an
+older build recorded under a symlink's folder is not found any more: run
+`release updates --check` and approve again.
+
 ## Severity rules (exact)
 
 1. Critical security: candidate `severity=critical`, `category=security`,

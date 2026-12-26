@@ -1352,7 +1352,7 @@ class NativeUpdateRegressions(unittest.TestCase):
         fixture.env.update(env)
 
     @contextlib.contextmanager
-    def install_fixture(self):
+    def install_fixture(self, through_symlink=False):
         """An installed service with the next release approved and on the feed."""
         previous, target = os.environ.get('RELAY_PREVIOUS_NATIVE_BINARY'), os.environ.get('RELAY_NATIVE_BINARY')
         old = Path(previous or DEFAULT_BINARY).read_bytes()
@@ -1366,6 +1366,10 @@ class NativeUpdateRegressions(unittest.TestCase):
                     {'id': 'sleep', 'type': 'command', 'command': '/bin/sleep'}]}))
                 fixture.install()
                 fixture.prior = fixture.wait_ready()
+                if through_symlink:
+                    (root / 'bin').mkdir(mode=0o700)
+                    (root / 'bin/agent-relay').symlink_to(fixture.installed)
+                    fixture.installed = root / 'bin/agent-relay'
                 fixture.write_release('1.3.0')
                 stem = 'agent-relay-native-{}-{}'.format(fixture.platform, fixture.arch)
                 packed = io.BytesIO()
@@ -1416,8 +1420,13 @@ class NativeUpdateRegressions(unittest.TestCase):
             self.assertFalse(fixture.downloads.exists(), 'an installed release leaves no download')
 
     def test_install_of_an_unhealthy_release_ends_on_the_old_version(self):
-        with self.install_fixture() as fixture:
+        # The CLI is started through a symlink, as from a folder on PATH.
+        with self.install_fixture(through_symlink=True) as fixture:
             started = []
+            direct = subprocess.run([str(fixture.old_package / 'agent-relay'), 'release', 'updates', '--json'],
+                                    env=fixture.env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(direct.returncode, 0, direct.stderr)
+            self.assertIsNotNone(json.loads(direct.stdout)['approved'], 'a symlink is the same installation')
 
             def fail_new_version():
                 if fixture.installed.read_bytes() == fixture.candidate_bytes:
@@ -1438,6 +1447,11 @@ class NativeUpdateRegressions(unittest.TestCase):
             fixture.submit('after rollback')
             self.assertIsNone(json.loads(fixture.cli('release', 'status-native').stdout)['transaction'])
             self.assertEqual(len(list(fixture.downloads.iterdir())), 1)
+            # The failed release needs a new approval before it is tried again.
+            again = fixture.cli('release', 'install', check=None, timeout=120)
+            self.assertNotEqual(again.returncode, 0, again.stdout)
+            self.assertIn('not_approved', again.stderr)
+            self.assertEqual(fixture.installed.read_bytes(), fixture.installed_bytes)
 
     def test_intent_limit_boundary_status_and_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:

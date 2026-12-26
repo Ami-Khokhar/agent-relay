@@ -59,8 +59,9 @@ type StoredTask = (
 );
 
 pub struct Journal {
-    _lock: FileLock,
     db: Mutex<Connection>,
+    /// Declared after `db`: fields drop in order, and SQLite closes first.
+    _lock: FileLock,
 }
 impl Journal {
     pub fn open(dir: &Path) -> Result<Self, String> {
