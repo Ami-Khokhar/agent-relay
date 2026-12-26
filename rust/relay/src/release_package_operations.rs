@@ -466,8 +466,8 @@ impl Operations for PackageOperations {
         // A candidate needs a snapshot unless it both reads and writes the
         // current schema: a new write schema is unreadable by the prior
         // release even when the candidate can read the old data. Record the
-        // decision in the journal before creating the snapshot so rollback
-        // cannot silently skip a missing required backup after a crash.
+        // decision once the snapshot exists: nothing has changed yet, so a
+        // failed snapshot must stay recoverable without one.
         let approved = crate::release_activation::approved_signed_candidate(&self.state, &self.binding);
         let current = crate::release_schema::CURRENT_DATA_SCHEMA;
         let candidate_schema = self.binding["dataSchema"].as_u64()
@@ -479,7 +479,6 @@ impl Operations for PackageOperations {
             .or_else(|| approved.as_ref().map(|c| c.reads_data_schemas.clone()))
             .unwrap_or_else(|| vec![candidate_schema]);
         let snapshot_required = crate::release_schema::requires_snapshot(candidate_schema, &candidate_reads, current);
-        self.record_snapshot_requirement(id, snapshot_required)?;
         let agents_json = self.config.agents.clone();
         crate::release_snapshot::create_snapshot_at(
             &self.state,
@@ -495,6 +494,7 @@ impl Operations for PackageOperations {
         if snapshot_required {
             crate::release_snapshot::verify_snapshot(&self.state, id)?;
         }
+        self.record_snapshot_requirement(id, snapshot_required)?;
         self.confirm_barrier(id)?; Ok(receipt)
     }
     fn transition(&mut self, id: &str, from: &str, to: &str, evidence: Value) -> Result<(), String> {
@@ -616,21 +616,24 @@ impl Operations for PackageOperations {
         if crate::release_package_files::exists(&backup)? {
             crate::release_package_files::checked(&backup, old).map_err(|_| "swap backup digest mismatch; recovery required; retry recovery after inspecting the backup")?;
         }
-        let restored = if current == old {
-            if crate::release_package_files::exists(&tx)? { crate::release_package_swap::Swap::open(installation, old, new)?.rollback()?; }
-            false
-        } else if current == new {
+        let restored = if current == old { false } else if current == new {
             if !crate::release_package_files::exists(&backup)? { return Err("rollback backup missing; recovery required; retry recovery after inspecting swap state".into()); }
-            crate::release_package_swap::Swap::open(installation, old, new)?.rollback()?; true
+            true
         } else { return Err("installed executable changed; recovery required; retry recovery".into()); };
-        binding::verify_installed(&native, &self.host, &self.installed, record["revision"].as_str())?;
         // Restore only this transaction's verified snapshot when required or
         // present. Committed user work is never touched here: this path runs
-        // only before a durable terminal phase.
-        if required || snapshot_present {
-            let agents_json = self.config.agents.clone();
-            crate::release_snapshot::restore_snapshot_at(&self.state, &self.config.state, tx_id, Some(&agents_json))?;
+        // only before a durable terminal phase. Only an installed candidate can
+        // have changed the data, so this comes before the swap, and a retry
+        // after the swap keeps what the prior relay has written since. A prior
+        // relay that is still running never gave up its databases; otherwise
+        // hold the daemon's lifetime lock so that no daemon has them open.
+        let revision = record["revision"].as_str().ok_or("missing revision")?;
+        if restored && snapshot_present && !self.running_revision(revision)? {
+            self.prove_exclusion()?;
+            crate::release_snapshot::restore_snapshot_at(&self.state, &self.config.state, tx_id, Some(&self.config.agents))?;
         }
+        if restored || crate::release_package_files::exists(&tx)? { crate::release_package_swap::Swap::open(installation, old, new)?.rollback()?; }
+        binding::verify_installed(&native, &self.host, &self.installed, Some(revision))?;
         Ok(restored)
     }
     fn running_revision(&mut self, revision: &str) -> Result<bool, String> {
@@ -683,6 +686,7 @@ impl Operations for PackageOperations {
                 crate::release_package_swap::Swap::open(&self.installation, old, new)?.commit()?;
             }
         }
+        crate::release_snapshot::remove_snapshot(&self.state, id)?;
         fs::remove_file(update.join("transaction.json")).map_err(|_| "cannot clear terminal journal")?;
         File::open(update).and_then(|f| f.sync_all()).map_err(|_| "cannot sync update directory".into())
     }
@@ -1055,6 +1059,32 @@ mod tests {
     fn prep(f: &F, fake: Rc<RefCell<Fake>>) -> Result<Value, String> { prepare_with(ctx(f, fake), &f.binding) }
     fn open_ops(f: &F, fake: Rc<RefCell<Fake>>, create: bool) -> Result<PackageOperations, String> { PackageOperations::open_with(ctx(f, fake), f.binding.clone(), create) }
     fn open_recovery_ops(f: &F, fake: Rc<RefCell<Fake>>) -> Result<PackageOperations, String> { PackageOperations::open_recovery_with(ctx(f, fake), f.binding.clone()) }
+    /// Where the daemon keeps its databases, unlike the updater's `f.state`.
+    fn data(f: &F) -> PathBuf { f.home.join(".local/state/agent-relay-native-service") }
+    fn task_db(f: &F, sql: &str) -> rusqlite::Connection {
+        let db = rusqlite::Connection::open(data(f).join("executions.sqlite3")).unwrap();
+        db.execute_batch(sql).unwrap(); db
+    }
+    /// Approve a release that writes schema 2, so activation needs a snapshot.
+    fn approve_new_schema(f: &F) {
+        use crate::release_notices::{approve_verified, store_candidate, Candidate, Surface};
+        let installation = crate::release_notices::default_installation().unwrap();
+        let now = crate::release_notices::release_now();
+        let cand = Candidate {
+            repository: "Ami-Khokhar/agent-relay".into(),
+            version: "1.3.0".into(), tag: "v1.3.0".into(), commit: TARGET.into(),
+            platform: host().unwrap().platform.into(),
+            severity: "routine".into(), category: "feature".into(), sequence: 12,
+            metadata_digest: "d".repeat(64), identity_digest: "e".repeat(64),
+            artifact_sha256: "b".repeat(64),
+            manifest_digest: f.binding["identity"]["manifestDigest"].as_str().unwrap().into(),
+            notes: "notes".into(), expires_at: now + 3600,
+            affected_versions: vec![], data_schema: 2, reads_data_schemas: vec![1, 2],
+            artifact_name: "agent-relay-linux-x86_64.tar.gz".into(), artifact_size: 10,
+        };
+        store_candidate(&f.state, &installation, "1.2.0", &cand, now).unwrap();
+        approve_verified(&f.state, &installation, &cand, Surface::Cli, now).unwrap();
+    }
     fn intent_path(f: &F) -> PathBuf { f.state.join("update").join(INTENT_FILE) }
     fn daemon_lock_path(f: &F) -> PathBuf { f.home.join(".local/state/agent-relay-native-service/executions.lock") }
     fn try_daemon_lock(path: &Path) -> Result<File, String> {
@@ -1233,10 +1263,11 @@ mod tests {
             let db = rusqlite::Connection::open(&db_path).unwrap();
             db.execute("UPDATE t SET v='migrated' WHERE id='id-1'", []).unwrap();
         }
+        activate_target(&f);
+        fake.borrow_mut().down = true; // the migrated build crashed
         let mut ops = open_recovery_ops(&f, fake.clone()).unwrap();
         let record = ops.read().unwrap().unwrap();
-        let restored = ops.restore_source(&record).unwrap();
-        assert!(!restored);
+        assert!(ops.restore_source(&record).unwrap());
         let db = rusqlite::Connection::open(&db_path).unwrap();
         let v: String = db.query_row("SELECT v FROM t WHERE id='id-1'", [], |r| r.get(0)).unwrap();
         assert_eq!(v, "before");
@@ -1245,31 +1276,100 @@ mod tests {
     #[test]
     fn preflight_requires_snapshot_for_new_write_schema_and_records_it() {
         use crate::release_coordinator::Operations as _;
-        use crate::release_notices::{approve_verified, store_candidate, Candidate, Surface};
         let f = fixture(); let fake = new_fake();
         let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
-        let installation = crate::release_notices::default_installation().unwrap();
-        let now = crate::release_notices::release_now();
-        let cand = Candidate {
-            repository: "Ami-Khokhar/agent-relay".into(),
-            version: "1.3.0".into(), tag: "v1.3.0".into(), commit: TARGET.into(),
-            platform: host().unwrap().platform.into(),
-            severity: "routine".into(), category: "feature".into(), sequence: 12,
-            metadata_digest: "d".repeat(64), identity_digest: "e".repeat(64),
-            artifact_sha256: "b".repeat(64),
-            manifest_digest: f.binding["identity"]["manifestDigest"].as_str().unwrap().into(),
-            notes: "notes".into(), expires_at: now + 3600,
-            affected_versions: vec![], data_schema: 2, reads_data_schemas: vec![1, 2],
-            artifact_name: "agent-relay-linux-x86_64.tar.gz".into(), artifact_size: 10,
-        };
-        store_candidate(&f.state, &installation, "1.2.0", &cand, now).unwrap();
-        approve_verified(&f.state, &installation, &cand, Surface::Cli, now).unwrap();
+        approve_new_schema(&f);
         let mut ops = open_ops(&f, fake.clone(), false).unwrap();
         let record = ops.read().unwrap().unwrap();
         ops.preflight(&record).unwrap();
         let journal: Value = serde_json::from_slice(&fs::read(f.state.join("update/transaction.json")).unwrap()).unwrap();
         assert_eq!(journal["snapshotRequired"], json!(true), "new write schema must journal the snapshot requirement");
         assert!(f.state.join("update").join(&tx).join("snapshot/manifest.json").exists(), "snapshot created for schema 2 writer that still reads schema 1");
+    }
+    #[test]
+    fn rollback_leaves_the_databases_of_a_prior_relay_that_never_stopped() {
+        use crate::release_coordinator::Operations as _;
+        let f = fixture(); let fake = new_fake();
+        let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
+        let live = task_db(&f, "CREATE TABLE w(v TEXT);");
+        crate::release_snapshot::create_snapshot_at(&f.state, &data(&f), &tx, PRIOR, "", 2, &[2], None, None).unwrap();
+        activate_target(&f); // installed, but the restart never happened
+        let mut ops = open_recovery_ops(&f, fake.clone()).unwrap();
+        let record = ops.read().unwrap().unwrap();
+        ops.restore_source(&record).unwrap();
+        live.execute("INSERT INTO w VALUES ('after')", []).unwrap();
+        drop(live);
+        let kept: i64 = task_db(&f, "").query_row("SELECT count(*) FROM w", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 1, "the running relay must keep writing to the file it has open");
+    }
+    #[test]
+    fn rollback_never_replaces_databases_another_process_still_holds() {
+        use crate::release_coordinator::Operations as _;
+        let f = fixture(); let fake = new_fake();
+        let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
+        task_db(&f, "CREATE TABLE w(v TEXT);");
+        crate::release_snapshot::create_snapshot_at(&f.state, &data(&f), &tx, PRIOR, "", 2, &[2], None, None).unwrap();
+        task_db(&f, "INSERT INTO w VALUES ('candidate')");
+        let held = File::open(data(&f).join("executions.lock")).unwrap();
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        fake.borrow_mut().rev = TARGET.into();
+        activate_target(&f);
+        let mut ops = open_recovery_ops(&f, fake.clone()).unwrap();
+        let record = ops.read().unwrap().unwrap();
+        let err = ops.restore_source(&record).unwrap_err();
+        assert!(err.contains("execution lock"), "{err}");
+        assert_eq!(fs::read(&f.binary).unwrap(), b"target binary", "with the prior executable back, a retry would skip the data");
+        let kept: i64 = task_db(&f, "").query_row("SELECT count(*) FROM w", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 1);
+    }
+    #[test]
+    fn a_retried_rollback_keeps_what_the_restored_relay_wrote() {
+        use crate::release_coordinator::Operations as _;
+        let f = fixture(); let fake = new_fake();
+        let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
+        task_db(&f, "CREATE TABLE w(v TEXT);");
+        crate::release_snapshot::create_snapshot_at(&f.state, &data(&f), &tx, PRIOR, "", 2, &[2], None, None).unwrap();
+        activate_target(&f);
+        fake.borrow_mut().down = true;
+        let mut ops = open_recovery_ops(&f, fake.clone()).unwrap();
+        let record = ops.read().unwrap().unwrap();
+        assert!(ops.restore_source(&record).unwrap());
+        task_db(&f, "INSERT INTO w VALUES ('acknowledged by the prior relay')");
+        assert!(!ops.restore_source(&record).unwrap());
+        let kept: i64 = task_db(&f, "").query_row("SELECT count(*) FROM w", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 1);
+    }
+    #[test]
+    fn a_failed_snapshot_can_be_recovered() {
+        use crate::release_coordinator::Operations as _;
+        let f = fixture(); let fake = new_fake();
+        let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
+        approve_new_schema(&f);
+        fs::remove_file(data(&f).join("executions.sqlite3")).unwrap();
+        {
+            let mut ops = open_ops(&f, fake.clone(), false).unwrap();
+            let record = ops.read().unwrap().unwrap();
+            let err = ops.preflight(&record).unwrap_err();
+            assert!(err.contains("executions.sqlite3 not found"), "{err}");
+        }
+        assert_eq!(recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap()["phase"], "rolled_back");
+        assert!(!f.state.join("update/transaction.json").exists());
+    }
+    #[test]
+    fn clearing_a_finished_update_deletes_its_snapshot() {
+        use crate::release_coordinator::Operations as _;
+        let f = fixture(); let fake = new_fake();
+        let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
+        task_db(&f, "CREATE TABLE w(v TEXT);");
+        crate::release_snapshot::create_snapshot_at(&f.state, &data(&f), &tx, PRIOR, "", 2, &[2], None, None).unwrap();
+        let journal = f.state.join("update/transaction.json");
+        let mut record: Value = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+        record["phase"] = json!("rolled_back");
+        write(&journal, record.to_string().as_bytes(), 0o600);
+        fs::remove_file(f.state.join("update/admission-barrier.json")).unwrap();
+        open_recovery_ops(&f, fake.clone()).unwrap().clear(&tx).unwrap();
+        assert!(!journal.exists());
+        assert!(!f.state.join("update").join(&tx).exists(), "it holds a copy of every task database");
     }
     #[test]
     fn rollback_refuses_missing_required_snapshot_manifest() {
