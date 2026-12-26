@@ -25,6 +25,10 @@ pub(crate) struct Console {
     allow_key_management: bool,
     #[arg(long)]
     allow_job_denial: bool,
+    #[arg(long)]
+    release_installation: Option<PathBuf>,
+    #[arg(long)]
+    release_installed: Option<String>,
 }
 struct Request {
     method: String,
@@ -263,7 +267,13 @@ fn handle(
                 )
             })();
             match result {
-                Ok(value) => json_response(stream, 200, value, None),
+                Ok(mut value) => {
+                    if let Some(obj) = value.as_object_mut() {
+                        let now = crate::release_notices::release_now();
+                        obj.insert("release".into(), release_section(cfg, now));
+                    }
+                    json_response(stream, 200, value, None)
+                }
                 Err(_) => fail(stream, 503, "lab_unavailable"),
             };
             return;
@@ -310,7 +320,7 @@ fn handle(
         return;
     }
     if req.method == "POST"
-        && ["/keys", "/keys/replace", "/keys/revoke", "/jobs/deny"].contains(&suffix)
+        && (["/keys", "/keys/replace", "/keys/revoke", "/jobs/deny"].contains(&suffix) || suffix.starts_with("/release/"))
     {
         let csrf = req.values("x-console-csrf");
         if csrf.len() != 1
@@ -320,6 +330,24 @@ fn handle(
                 .is_none()
         {
             fail(stream, 403, "session_or_csrf_required");
+            return;
+        }
+        if suffix.starts_with("/release/") {
+            let Some(data) = req.payload() else {
+                fail(stream, 400, "invalid_request");
+                return;
+            };
+            let action = suffix.trim_start_matches("/release/").to_string();
+            let outcome = release_identity(cfg).and_then(|(state, installation, installed)| {
+                let now = crate::release_notices::release_now();
+                crate::release_notices::console_action(&state, &installation, &installed, &action, &data, now)
+            });
+            match outcome {
+                Ok(value) => json_response(stream, 200, value, None),
+                Err(e) if e == "invalid_request" => fail(stream, 400, "invalid_request"),
+                Err(e) if e.contains("not_found") || e.contains("not_snoozable") || e.contains("not_cancellable") => fail(stream, 404, "not_found"),
+                Err(_) => fail(stream, 503, "release_unavailable"),
+            }
             return;
         }
         if (suffix == "/jobs/deny" && !cfg.allow_job_denial)
@@ -361,6 +389,43 @@ fn handle(
     }
     fail(stream, 404, "not_found");
 }
+
+fn release_section(cfg: &Console, now: i64) -> Value {
+    let installed = cfg
+        .release_installed
+        .clone()
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+    let fallback = json!({"currentVersion": installed, "installedVersion": installed, "enabled": true, "jitterSeconds": 0, "lastCheckAt": null, "nextCheckAt": null, "pending": [], "approved": null, "skippedVersions": [], "available": false});
+    let Ok(state) = crate::release_notices::owner_state_dir() else { return fallback };
+    let installation = match &cfg.release_installation {
+        Some(path) => crate::release_notices::installation_id(path),
+        None => crate::release_notices::default_installation(),
+    };
+    let Ok(installation) = installation else { return fallback };
+    let list = crate::release_notices::list_notice(&state, &installation, &installed, now).unwrap_or(fallback);
+    // Human display in the local console counts as notification.
+    if let Some(pending) = list["pending"].as_array().cloned() {
+        for notice in pending.iter().filter(|n| n["visible"].as_bool().unwrap_or(false)) {
+            if let Some(digest) = notice["identityDigest"].as_str() {
+                let _ = crate::release_notices::mark_notified(&state, &installation, digest, now);
+            }
+        }
+    }
+    list
+}
+fn release_identity(cfg: &Console) -> Result<(PathBuf, String, String), String> {
+    let state = crate::release_notices::owner_state_dir()?;
+    let installation = match &cfg.release_installation {
+        Some(path) => crate::release_notices::installation_id(path)?,
+        None => crate::release_notices::default_installation()?,
+    };
+    let installed = cfg
+        .release_installed
+        .clone()
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+    Ok((state, installation, installed))
+}
+
 pub(crate) fn serve(cfg: Console) -> Result<(), String> {
     if unsafe { libc::isatty(libc::STDOUT_FILENO) } != 1 {
         return Err("start the console manually in a private terminal".into());
