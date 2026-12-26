@@ -1335,6 +1335,26 @@ mod tests {
         assert_eq!(kept, 1);
     }
     #[test]
+    fn an_interrupted_candidate_copy_recovers_without_the_candidate() {
+        let f = fixture(); let fake = new_fake();
+        let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
+        let install = f.binary.parent().unwrap();
+        let old = f.binding["priorExecutableSha256"].as_str().unwrap();
+        let new = f.binding["targetExecutableSha256"].as_str().unwrap();
+        crate::release_package_swap::Swap::open(install, old, new).unwrap().prepare(&f.candidate.join(crate::release_package_files::BIN)).unwrap();
+        // Leave the swap as a kill or a full disk during the candidate copy would.
+        let swap = install.join(crate::release_package_files::SWAP);
+        fs::rename(swap.join("new"), swap.join("new.partial")).unwrap();
+        fs::remove_dir_all(&f.candidate).unwrap();
+        set_phase(&f, "transaction.json", "activating");
+        set_phase(&f, "admission-barrier.json", "activating");
+        assert_eq!(recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap()["phase"], "rolled_back");
+        assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
+        assert!(!swap.exists());
+        assert!(!f.state.join("update/transaction.json").exists() && !f.state.join("update/admission-barrier.json").exists());
+        assert!(!fake.borrow().held);
+    }
+    #[test]
     fn a_failed_snapshot_can_be_recovered() {
         use crate::release_coordinator::Operations as _;
         let f = fixture(); let fake = new_fake();
