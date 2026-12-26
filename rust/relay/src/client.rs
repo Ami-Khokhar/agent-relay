@@ -129,7 +129,16 @@ pub(crate) fn base_url() -> Result<Url, String> {
 }
 
 fn validate_base_url(raw: &str) -> Result<Url, String> {
-    let u = Url::parse(raw).map_err(|_| "invalid relay URL")?;
+    let mut u = Url::parse(raw).map_err(|_| "invalid relay URL")?;
+    // `localhost` is never resolved, so no resolver or hosts file picks where the token goes.
+    let address = match u.host() {
+        Some(url::Host::Domain("localhost")) => Some(std::net::Ipv4Addr::LOCALHOST),
+        Some(url::Host::Ipv6(ip)) => ip.to_ipv4_mapped(),
+        _ => None,
+    };
+    if let Some(ip) = address {
+        u.set_ip_host(ip.into()).map_err(|_| "invalid relay URL")?;
+    }
     let loopback = match u.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
@@ -432,8 +441,15 @@ mod tests {
         ] {
             assert!(validate_base_url(value).is_ok(), "{value}");
         }
+        for value in ["http://localhost:43124", "http://LocalHost:43124/", "http://[::ffff:127.0.0.1]:43124"] {
+            let url = validate_base_url(value).unwrap();
+            assert_eq!(url.as_str(), "http://127.0.0.1:43124/", "{value}");
+        }
         for value in [
-            "http://localhost",
+            "http://localhost.",
+            "http://localhost.example.com",
+            "http://[::ffff:192.0.2.1]",
+            "http://0.0.0.0",
             "http://example.com",
             "https://127.0.0.1",
             "http://127.0.0.1@evil.example",
