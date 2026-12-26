@@ -128,8 +128,9 @@ moves without this document changing with it.
   token file as in section 4; autostart log
   `~/.local/state/agent-relay/relay.log` (Python only).
 - **Missing behavior:** no autostart, so a tool call against a stopped relay
-  fails. Six artifact tools are missing: `list_artifacts`, `get_artifact`,
-  `publish_artifact`, `artifact_inbox`, `reply_to_comment`, `resolve_comment`.
+  fails. It has the same 58 tools. It handles one request at a time, so an
+  `artifact_inbox` long poll delays the next call, and its artifact calls ignore
+  `AGENT_RELAY_HTTP_TIMEOUT_MS` and proxy variables.
 - **Smoke command:** `printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | A2A_RELAY_AUTOSTART=0 python3 src/mcp_server.py`,
   and the same piped into `agent-relay mcp`.
 
@@ -187,8 +188,7 @@ moves without this document changing with it.
   different store unless `AGENT_ARTIFACTS_DIR` points at this one.
 - **Missing behavior:** `artifactd` is not packaged or installed as a service;
   `package-native.sh` ships only `agent-relay`. It does not check the `Host`
-  header, which the Python server does (#776). The six MCP artifact tools are
-  missing from `agent-relay mcp` (section 5).
+  header, which the Python server does (#776).
 - **Smoke command:** `cargo test --locked --manifest-path rust/Cargo.toml`; on a
   real install, `curl -sS http://127.0.0.1:43126/healthz`. Do not use
   `artifactd serve --help` as a probe: it starts the server.
@@ -229,7 +229,7 @@ The list is in the order the work should be done.
 
 1. `agent-relay serve`: finish the read-only sandbox, the workflow step fields, the `/healthz` limits and `SIGHUP` reload (in progress on #698).
 2. `agent-relay serve`: decide how it picks up the Python state directory (#698).
-3. `agent-relay mcp`: add relay autostart and the six artifact tools (#698).
+3. `agent-relay mcp`: add relay autostart (#698).
 4. `agent-relay` command: install the binary as the wrapper (#698).
 5. `artifactd`: check the `Host` header before anything runs it by default (#776).
 6. `artifactd`: package it and install it as a service (#698).

@@ -153,6 +153,7 @@ fn handle_context(r: &Value, owner: bool, participant: bool) -> Result<Value, (i
             if owner {
                 tools.extend(crate::team_tools::tools());
                 tools.extend(crate::owner_tools::tools());
+                tools.extend(crate::artifact_tools::tools());
             }
             if participant {
                 tools.extend(
@@ -219,6 +220,19 @@ fn handle_context(r: &Value, owner: bool, participant: bool) -> Result<Value, (i
                     .as_object()
                     .ok_or_else(|| invalid("arguments must be an object"))?;
                 return crate::owner_tools::call(name, args);
+            }
+            if crate::artifact_tools::tools()
+                .iter()
+                .any(|t| t["name"] == name)
+            {
+                let empty = json!({});
+                let args = r["params"]
+                    .get("arguments")
+                    .filter(|args| !args.is_null())
+                    .unwrap_or(&empty)
+                    .as_object()
+                    .ok_or_else(|| invalid("arguments must be an object"))?;
+                return crate::artifact_tools::call(name, args);
             }
             let (endpoint, keys, required) = spec(name).ok_or_else(|| invalid("Unknown tool"))?;
             let empty = json!({});

@@ -99,7 +99,7 @@ class RustReplacementPin(unittest.TestCase):
         for name in python | extras:
             self.assertIn(f"`{name}`", doc_text())
 
-    def test_mcp_tools_missing_from_rust_are_the_ones_listed(self):
+    def test_rust_mcp_has_every_python_tool(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = dict(base_env(tmp), A2A_RELAY_AUTOSTART="0",
                        PYTHONDONTWRITEBYTECODE="1")
@@ -112,11 +112,7 @@ class RustReplacementPin(unittest.TestCase):
                  json.loads(done.stdout.splitlines()[0])["result"]["tools"]]
         rust = rust_sources()
         missing = {name for name in names if f'"{name}"' not in rust}
-        self.assertEqual(missing, {
-            "list_artifacts", "get_artifact", "publish_artifact",
-            "artifact_inbox", "reply_to_comment", "resolve_comment"})
-        for name in missing:
-            self.assertIn(f"`{name}`", doc_text())
+        self.assertEqual(missing, set())
         self.assertIn(f"exposes {len(names)} tools", doc_text())
 
     def test_listed_rust_gaps_are_still_absent(self):

@@ -15,7 +15,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'test'))
 sys.path.insert(0, str(ROOT / 'src'))
-from relay_helpers import MCP_SERVER, PYTHON, Relay, SERVER, TOKEN, free_port  # noqa: E402
+from relay_helpers import (MCP_SERVER, PYTHON, Relay, SERVER, TOKEN, free_port,  # noqa: E402
+                           start_http_server, stop_http_server)
+from test_artifacts import Artifacts  # noqa: E402
 import mcp_server  # noqa: E402
 
 BINARY = Path(os.environ.get('AGENT_RELAY_NATIVE_BIN') or
@@ -362,6 +364,138 @@ class UpdateFeedbackTools(ToolParity):
                              (-32602, None))
             self.assertEqual(self.call('rust', name, args, dict(worker, **self.feed_env)),
                              (-32602, None))
+
+
+class ArtifactTools(ToolParity):
+    """The six artifact tools, each runtime against its own disposable Python artifact service."""
+
+    NAMES = ('publish_artifact', 'list_artifacts', 'get_artifact', 'artifact_inbox',
+             'reply_to_comment', 'resolve_comment')
+
+    def setUp(self):
+        super().setUp()
+        self.services = {}
+        for runtime in RUNTIMES:
+            self.services[runtime] = Artifacts()
+            self.addCleanup(self.services[runtime].stop)
+
+    def tool(self, runtime, name, args=None, env=None):
+        url = {'AGENT_ARTIFACTS_URL': self.services[runtime].base + '/'}
+        return self.call(runtime, name, args, dict(url, **(env or {})))
+
+    def refusal(self, runtime, name, args, env=None):
+        url = {'AGENT_ARTIFACTS_URL': self.services[runtime].base}
+        reply = self.rpc(runtime, 'tools/call', {'name': name, 'arguments': args}, dict(url, **(env or {})))
+        return reply.get('error') or reply['result']['structuredContent']
+
+    def comparable(self, runtime, value):
+        service = self.services[runtime]
+        text = json.dumps(value).replace(service.base, 'BASE').replace(service.content, 'CONTENT')
+        text = re.sub(r'"(c[0-9a-f]{16}|r[0-9a-f]{6}|s-[0-9a-f]{8})"', '"ID"', text)
+        return stable(json.loads(re.sub(r'"(leaseUntil|until)": [0-9.]+', r'"\1": 0', text)))
+
+    def test_definitions_match_python(self):
+        self.assert_same_definitions(self.NAMES)
+
+    def test_a_review_answers_like_python(self):
+        (self.tmp / 'page.html').write_bytes(b'<h1>caf\xc3\xa9 \xff</h1>')
+
+        def flow(runtime):
+            seen = []
+
+            def run(name, args=None, env=None):
+                failed, value = self.tool(runtime, name, args, env)
+                self.assertFalse(failed, value)
+                seen.append(value)
+                return value
+
+            run('publish_artifact', {'html': '<p>one</p>', 'slug': 'demo', 'title': 'Demo', 'note': 'n'},
+                {'AGENT_ARTIFACTS_AS': '@codex'})
+            run('publish_artifact', {'file': '~/page.html', 'slug': 'demo'})
+            for body in ('@codex please look', '@agent and you'):
+                self.services[runtime].json('POST', '/v1/artifacts/demo/comments', {'body': body})
+            run('list_artifacts')
+            run('get_artifact', {'slug': 'demo'})
+            # A wait above the service's limit is clamped, and returns at once with a comment waiting.
+            first = run('artifact_inbox', {'slug': 'demo', 'handle': ' @codex ', 'waitMs': 700000})
+            self.assertEqual((first['waitMs'], first['waitClamped'], len(first['comments'])), (600000, True, 1))
+            run('artifact_inbox', {'slug': 'demo'})
+            comment = first['comments'][0]
+            run('reply_to_comment', {'commentId': comment['id'], 'body': 'done'},
+                {'AGENT_ARTIFACTS_AS': '@pi'})
+            run('get_artifact', {'slug': 'demo', 'view': 'summary'})
+            run('resolve_comment', {'commentId': comment['id']})
+            run('artifact_inbox', {'slug': 'demo', 'handle': '@codex', 'waitMs': 1})
+            run('artifact_inbox', {'slug': 'demo', 'handle': '@codex', 'all': True})
+            run('artifact_inbox', {'slug': 'demo', 'since': comment['seq'], 'all': True})
+            seen.append(self.services[runtime].text('/a/demo/raw', content=True))
+            return self.comparable(runtime, seen)
+        self.assertEqual(flow('rust'), flow('python'))
+
+    def test_refusals_match_python(self):
+        big = self.tmp / 'big.html'
+        big.write_bytes(b'x' * (8 * 1024 * 1024 + 1))
+        publish = [{}, {'html': 'a', 'file': 'b'}, {'html': '  '}, {'html': 7}, {'file': ''},
+                   {'file': 7}, {'file': str(self.tmp / 'missing')}, {'file': str(self.tmp)},
+                   {'file': str(big)}, {'html': 'a', 'title': 7}, {'html': 'a', 'slug': None},
+                   {'html': 'a', 'slug': 'Bad Slug'}, {'html': 'a', 'extra': 1}]
+        cases = [('publish_artifact', args) for args in publish] + [
+            ('list_artifacts', {'extra': 1}), ('get_artifact', {}),
+            ('get_artifact', {'slug': 'x' * 129}), ('get_artifact', {'slug': 'absent'}),
+            ('get_artifact', {'slug': 'a/b'}), ('get_artifact', {'slug': '..'}),
+            ('get_artifact', {'slug': '.'}), ('artifact_inbox', {'slug': '.'}),
+            ('get_artifact', {'slug': 'demo', 'view': 'full'}),
+            ('artifact_inbox', {'slug': 'absent'}), ('artifact_inbox', {'slug': '..'}),
+            ('artifact_inbox', {'slug': 'a', 'handle': '  '}),
+            ('artifact_inbox', {'slug': 'a', 'handle': 7}),
+            ('artifact_inbox', {'slug': 'a', 'waitMs': 0}),
+            ('artifact_inbox', {'slug': 'a', 'waitMs': True}),
+            ('artifact_inbox', {'slug': 'a', 'since': -1}),
+            ('artifact_inbox', {'slug': 'a', 'all': 'yes'}),
+            ('reply_to_comment', {'commentId': 'c1'}),
+            ('reply_to_comment', {'commentId': '..', 'body': 'x'}),
+            ('reply_to_comment', {'commentId': 'unknown', 'body': 'x'}),
+            ('resolve_comment', {'commentId': '.'}), ('resolve_comment', {'commentId': 'a?b'})]
+        for runtime in RUNTIMES:  # where a dropped "." segment in an inbox path would land
+            self.tool(runtime, 'publish_artifact', {'html': 'a', 'slug': 'wait'})
+        for name, args in cases:
+            with self.subTest(tool=name, args=str(args)[:80]):
+                self.assertEqual(self.refusal('rust', name, args), self.refusal('python', name, args))
+        absent = {'AGENT_ARTIFACTS_URL': 'http://127.0.0.1:%d' % free_port()}
+        rust = self.refusal('rust', 'list_artifacts', {}, absent)
+        self.assertEqual(rust, self.refusal('python', 'list_artifacts', {}, absent))
+        self.assertEqual(rust['error'], 'relay_unreachable')
+
+    def test_no_credential_is_sent_and_odd_replies_read_like_python(self):
+        replies = {'status': 200, 'body': b'{}'}
+        seen = []
+
+        def service(request):
+            request.rfile.read(int(request.headers.get('content-length') or 0))
+            seen.append((request.headers.get('authorization'), request.headers.get('x-artifacts-client')))
+            request.send_response(replies['status'])
+            request.send_header('location', '/elsewhere')
+            request.send_header('content-length', str(len(replies['body'])))
+            request.end_headers()
+            request.wfile.write(replies['body'])
+
+        server, port = start_http_server(service)
+        self.addCleanup(stop_http_server, server)
+        env = {'AGENT_ARTIFACTS_URL': 'http://127.0.0.1:%d' % port}
+        for status, body in ((200, b'{"a":1}'), (200, b'nonsense'), (200, b'[1]'), (200, b''),
+                             (302, b''), (500, b'[1]'), (409, b'{"message":"busy"}')):
+            replies.update(status=status, body=body)
+            with self.subTest(status=status, body=body):
+                args = {'commentId': 'c1'}
+                rust = self.call('rust', 'resolve_comment', args, env)
+                self.assertEqual(rust, self.call('python', 'resolve_comment', args, env))
+        self.assertEqual(set(seen), {(None, '1')})
+
+    def test_credentials_are_refused(self):
+        for name in self.NAMES:
+            self.assert_refused_to_credentials(name, {})
+        self.assertEqual(self.call('rust', 'list_artifacts', env={'AGENT_RELAY_TEAM_TOKEN': 'synthetic'}),
+                         (-32602, None))
 
 
 class AdminReload(ToolParity):

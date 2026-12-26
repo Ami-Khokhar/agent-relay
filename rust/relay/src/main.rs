@@ -1,6 +1,7 @@
 mod adapter;
 mod agent_options;
 mod artifact_delivery;
+mod artifact_tools;
 mod client;
 mod console_data;
 mod console_mutation;
