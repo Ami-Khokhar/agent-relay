@@ -254,10 +254,10 @@ pub fn wake(
 pub fn reconcile(
     engine: Arc<crate::engine::Engine>,
     state: Arc<std::path::PathBuf>,
-    registry: Arc<Vec<Value>>,
 ) {
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_secs(2));
+        let registry = engine.agents();
         let path = state.join("teams.sqlite3");
         if !path.exists() {
             continue;
