@@ -19,8 +19,12 @@ class RemoteTaskTest(unittest.TestCase):
         hold = Path(self.tmp.name) / 'hold.sh'
         hold.write_text('#!/bin/sh\nsleep 30\n')
         hold.chmod(0o755)
+        slow = Path(self.tmp.name) / 'slow.sh'
+        slow.write_text('#!/bin/sh\nsleep 1\necho RESULT-FROM-B\n')
+        slow.chmod(0o755)
         agents = [{'id': 'echo', 'command': '/bin/echo'},
-                  {'id': 'hold', 'command': str(hold)}]
+                  {'id': 'hold', 'command': str(hold)},
+                  {'id': 'slow', 'command': str(slow)}]
         self.a = Peer(self.tmp.name, 'a', 'token-a', agents)
         self.b = Peer(self.tmp.name, 'b', 'token-b', agents)
         self.addCleanup(self.a.stop)
@@ -62,6 +66,14 @@ class RemoteTaskTest(unittest.TestCase):
             'peerId': self.b.device(), 'agentId': 'echo', 'input': 'from-a',
             'requestId': 'req-1', 'projectId': 'alpha'})
         self.assertEqual(again[1]['requestId'], 'req-1')
+
+    def test_output_of_a_remote_task_reaches_the_asking_relay(self):
+        status, submitted = self.a.request('POST', '/v1/remote/tasks', {
+            'peerId': self.b.device(), 'agentId': 'slow', 'input': 'x',
+            'requestId': 'req-out', 'projectId': 'alpha'})
+        self.assertEqual(status, 200, submitted)
+        row = self.wait_status(self.a, 'req-out', 'completed')
+        self.assertIn('RESULT-FROM-B', json.dumps(row['projection']))
 
     def test_reciprocal_delegation(self):
         status, submitted = self.b.request('POST', '/v1/remote/tasks', {

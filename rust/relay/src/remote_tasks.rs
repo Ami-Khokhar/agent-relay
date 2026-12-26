@@ -206,6 +206,21 @@ pub fn refresh_from_event(event: &Value) {
     let _ = db.set_stale(&peer_id, &request_id, false);
 }
 
+/// A task event carries only the status, so a finished task is asked for once more: the owner
+/// answers a repeated submission with the task itself, output included.
+fn read_remote(request_id: &str) -> Option<Value> {
+    let outbound = || store().ok().and_then(|g| g.as_ref().and_then(|s| s.get_outbound(request_id).ok().flatten()));
+    let row = outbound()?;
+    let done = matches!(row["status"].as_str(), Some("completed" | "failed" | "timed_out" | "cancelled"));
+    if !done || row["projection"]["id"].is_string() { return Some(row); }
+    let peer = row["ownerDevice"].as_str()?;
+    let Ok(task) = send_peer(peer, "/v1/peer/tasks", &json!({"requestId": request_id})) else { return Some(row); };
+    if let Some(db) = store().ok()?.as_ref() {
+        let _ = db.put(request_id, peer, peer, None, task["id"].as_str(), task["status"].as_str().unwrap_or(""), &task);
+    }
+    outbound()
+}
+
 pub fn route_owner(method: &str, path: &str, body: &Value, is_owner: bool) -> (u16, Value) {
     if !is_owner { return (403, json!({"error":"forbidden"})); }
     if path == "/v1/remote/tasks" && method == "POST" {
@@ -216,7 +231,7 @@ pub fn route_owner(method: &str, path: &str, body: &Value, is_owner: bool) -> (u
             if method != "POST" { return (405, json!({"error":"method_not_allowed"})); }
             cancel_remote(id)
         } else if method == "GET" {
-            match store().ok().and_then(|g| g.as_ref().and_then(|s| s.get_outbound(id).ok().flatten())) {
+            match read_remote(id) {
                 Some(row) => (200, row),
                 None => (404, json!({"error":"not_found"})),
             }
