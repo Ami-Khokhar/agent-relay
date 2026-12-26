@@ -217,7 +217,8 @@ transaction, revision, and identity digest. Free space is checked with
 refused with `insufficient_space_for_snapshot` before anything is written.
 Activation is also refused when `executions.sqlite3` is not found. Preflight
 records the `snapshotRequired` decision in the transaction journal once the
-snapshot exists, so a failed snapshot can still be recovered; a later preflight cannot downgrade a
+snapshot exists, so a failed snapshot can still be recovered. A later preflight
+cannot downgrade a
 journaled `true` to `false`. A candidate that reads the old schema but writes
 a new `dataSchema` still requires the snapshot because the prior release
 cannot read the migrated format. Only a candidate that both reads and writes

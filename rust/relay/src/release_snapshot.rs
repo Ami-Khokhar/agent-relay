@@ -356,9 +356,8 @@ pub(crate) fn remove_snapshot(journal: &Path, transaction_id: &str) -> Result<()
 }
 
 /// Restore verified snapshot data into the live runtime root. No process may
-/// have the databases open. Snapshot
-/// manifests stay under the updater journal; `intake-queue.sqlite3*` is
-/// never copied back.
+/// have the databases open. Snapshot manifests stay under the updater journal;
+/// `intake-queue.sqlite3*` is never copied back.
 pub(crate) fn restore_snapshot_at(journal: &Path, data: &Path, transaction_id: &str, agents_json: Option<&Path>) -> Result<Value, String> {
     let manifest = verify_snapshot(journal, transaction_id)?;
     let dir = snapshot_dir(journal, transaction_id);

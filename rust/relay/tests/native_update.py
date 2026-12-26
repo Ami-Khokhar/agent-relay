@@ -1175,7 +1175,7 @@ class NativeUpdateRegressions(unittest.TestCase):
                     'agentId': 'echo', 'input': 'queued during schema update', 'requestId': 'schema-queued-1'})
                 self.assertEqual(again[1]['id'], queued_id)
                 snap = fixture.service_state / 'xdg/agent-relay/update' / transaction / 'snapshot'
-                self.assertFalse(any(p.name.startswith('intake-queue') for p in snap.glob('*')) if snap.exists() else True)
+                self.assertFalse(snap.exists(), 'a finished update must not keep a copy of the task databases')
             finally:
                 fixture.cleanup()
 
