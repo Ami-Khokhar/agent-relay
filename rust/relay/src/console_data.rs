@@ -61,7 +61,7 @@ pub(crate) fn team_reader(path: &Path) -> Result<Connection, String> {
     }
     Ok(db)
 }
-fn metadata(path: &Path) -> Result<(Vec<Value>, Vec<Value>, Vec<Value>, Vec<Value>), String> {
+fn metadata(path: &Path, show_text: bool) -> Result<(Vec<Value>, Vec<Value>, Vec<Value>, Vec<Value>), String> {
     let db = team_reader(path)?;
     let mut stmt = db
         .prepare("SELECT id,phase FROM runs ORDER BY updated DESC LIMIT 40")
@@ -112,7 +112,11 @@ fn metadata(path: &Path) -> Result<(Vec<Value>, Vec<Value>, Vec<Value>, Vec<Valu
     for row in rows {
         let (id, team, question) = row.map_err(|_| "invalid questions")?;
         if crate::doorway_read::name(&id) && crate::doorway_read::name(&team) {
-            questions.push(json!({"id":id,"teamId":team,"question":question}));
+            let mut item = json!({"id":id,"teamId":team});
+            if show_text {
+                item["question"] = json!(question);
+            }
+            questions.push(item);
         }
     }
     Ok((teams, threads, tasks, questions))
@@ -223,7 +227,7 @@ pub(crate) fn summary(
             .into_iter()
             .filter(|v| !ids.contains(v["id"].as_str().unwrap_or(""))),
     );
-    let info = team_db.and_then(|p| metadata(p).ok());
+    let info = team_db.and_then(|p| metadata(p, show_text).ok());
     let available = info.is_some();
     let (teams, threads, tasks, questions) = info.unwrap_or_default();
     let mut profiles = advertised.to_vec();
@@ -244,9 +248,12 @@ mod tests {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         let path = dir.join("teams.sqlite3");
         let db = Connection::open(&path).unwrap();
-        db.execute_batch("CREATE TABLE runs(id TEXT,phase TEXT,updated INTEGER); CREATE TABLE events(seq INTEGER,id TEXT,run_id TEXT,thread_id TEXT,kind TEXT,actor TEXT,body TEXT); CREATE TABLE user_questions(event_id TEXT,answer_event_id TEXT); CREATE TABLE assignments(id TEXT,run_id TEXT,participant_id TEXT,updated REAL,dependencies TEXT,revision INTEGER); CREATE TABLE attempts(id TEXT,assignment_id TEXT,assignment_revision INTEGER,updated REAL,status TEXT); INSERT INTO runs VALUES('team1','running',1); INSERT INTO assignments VALUES('task1','team1','worker',1,'[]',1); INSERT INTO events VALUES(1,'m1','team1','thread1','message','bad actor','hello'); INSERT INTO events VALUES(2,'m2','team1','thread1','conclusion','agent','done'); INSERT INTO events VALUES(3,'m3','team1','thread1','secret','agent','private');").unwrap();
+        db.execute_batch("CREATE TABLE runs(id TEXT,phase TEXT,updated INTEGER); CREATE TABLE events(seq INTEGER,id TEXT,run_id TEXT,thread_id TEXT,kind TEXT,actor TEXT,body TEXT); CREATE TABLE user_questions(event_id TEXT,answer_event_id TEXT); CREATE TABLE assignments(id TEXT,run_id TEXT,participant_id TEXT,updated REAL,dependencies TEXT,revision INTEGER); CREATE TABLE attempts(id TEXT,assignment_id TEXT,assignment_revision INTEGER,updated REAL,status TEXT); INSERT INTO runs VALUES('team1','running',1); INSERT INTO assignments VALUES('task1','team1','worker',1,'[]',1); INSERT INTO events VALUES(1,'m1','team1','thread1','message','bad actor','hello'); INSERT INTO events VALUES(2,'m2','team1','thread1','conclusion','agent','done'); INSERT INTO events VALUES(3,'m3','team1','thread1','secret','agent','private'); INSERT INTO events VALUES(4,'q1','team1',NULL,'user_question','lead','sensitive question'); INSERT INTO user_questions VALUES('q1',NULL);").unwrap();
         drop(db);
-        let (teams, threads, tasks, _) = metadata(&path).unwrap();
+        let (teams, threads, tasks, questions) = metadata(&path, false).unwrap();
+        assert_eq!(questions[0], json!({"id":"q1","teamId":"team1"}));
+        let (_, _, _, questions) = metadata(&path, true).unwrap();
+        assert_eq!(questions[0]["question"], "sensitive question");
         assert_eq!(tasks[0]["status"], "not_started");
         assert_eq!(tasks[0]["participant"], "worker");
         assert_eq!(teams[0]["name"], "Team team1");
