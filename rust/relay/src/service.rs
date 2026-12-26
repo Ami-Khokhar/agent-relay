@@ -14,10 +14,7 @@ use std::{
 use tiny_http::{Response, Server, StatusCode};
 
 fn env(a: &str, b: &str) -> Option<String> {
-    std::env::var(a)
-        .ok()
-        .or_else(|| std::env::var(b).ok())
-        .filter(|s| !s.is_empty())
+    crate::client::env_first(&[a, b])
 }
 fn home() -> Result<PathBuf, String> {
     std::env::var_os("HOME")
@@ -1793,8 +1790,7 @@ pub fn run() -> Result<(), String> {
     if host != "127.0.0.1" && host != "localhost" && host != "::1" {
         return Err("native server requires loopback host".into());
     }
-    let port: u16 = env("AGENT_RELAY_PORT", "A2A_RELAY_PORT")
-        .unwrap_or("43124".into())
+    let port: u16 = crate::client::relay_port()
         .parse()
         .map_err(|_| "invalid port")?;
     let max: u64 = env("AGENT_RELAY_MAX_BODY_BYTES", "A2A_RELAY_MAX_BODY_BYTES")

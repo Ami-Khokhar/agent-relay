@@ -553,6 +553,13 @@ class RegistryParity(unittest.TestCase):
                 {'id': 'web', 'url': 'http://127.0.0.1:9', 'cwd': tmp.name},
             ]}
 
+    def test_an_empty_setting_does_not_hide_its_older_name(self):
+        # The fixture names its port in A2A_RELAY_PORT.
+        agent = {'id': 'echo', 'command': PYTHON, 'args': ['-c', 'import os; print(os.environ["AGENT_RELAY_URL"])']}
+        for relay in self.pair(agent, env={'AGENT_RELAY_PORT': '', 'AGENT_RELAY_HOST': ''}):
+            task = relay.run_task(agentId='echo', input='x')
+            self.assertEqual(task['output'].strip(), f'http://127.0.0.1:{relay.port}')
+
     def test_full_registry_lists_and_runs_like_python(self):
         python, native = self.pair(self.registry(), files={'planner.md': 'Plan first.\n'})
         for query in ('', '?tag=fast', '?tag=fast&tag=review', '?tag=none'):
@@ -1176,12 +1183,14 @@ class InfoParity(unittest.TestCase):
             base['HOME'] = str(root)
             for extra in ({}, {'AGENT_RELAY_PORT': '5555', 'AGENT_RELAY_HOST': '0.0.0.0'},
                           {'AGENT_RELAY_URL': 'http://127.0.0.1:6/', 'A2A_RELAY_PORT': '7'},
+                          {'AGENT_RELAY_HOST': '::1', 'AGENT_RELAY_PORT': '', 'A2A_RELAY_PORT': '7'},
                           {'AGENT_RELAY_TOKEN_FILE': str(root / 'secret')}):
                 with self.subTest(env=extra):
                     env = dict(base, **extra)
                     expected = self.info([PYTHON, str(ROOT / 'src/cli.py')], env)
                     actual = self.info([str(built)], env)
                     self.assertEqual(actual, dict(expected, checkout=str(root / 'checkout')))
+                    self.assertTrue(urllib.parse.urlsplit(actual['relay']).port, actual['relay'])
                     self.assertEqual(self.info([str(installed)], env)['checkout'],
                                      f'none (this binary is {installed})')
             self.assertFalse((root / '.config').exists(), 'info must not create a token')

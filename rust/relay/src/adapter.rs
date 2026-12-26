@@ -290,23 +290,7 @@ pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool)
         cmd.env("AGENT_RELAY_PARENT_TASK_ID", task["id"].as_str().unwrap_or(""));
     }
     if !worker_token.is_empty() {
-        let host = std::env::var("AGENT_RELAY_HOST")
-            .or_else(|_| std::env::var("A2A_RELAY_HOST"))
-            .unwrap_or_else(|_| "127.0.0.1".into());
-        let host = if host == "0.0.0.0" {
-            "127.0.0.1"
-        } else if host == "::" {
-            "[::1]"
-        } else {
-            host.as_str()
-        };
-        let port = std::env::var("AGENT_RELAY_PORT")
-            .or_else(|_| std::env::var("A2A_RELAY_PORT"))
-            .ok()
-            .and_then(|s| s.parse::<u16>().ok())
-            .filter(|p| *p > 0)
-            .unwrap_or(43124);
-        cmd.env("AGENT_RELAY_URL", format!("http://{host}:{port}"));
+        cmd.env("AGENT_RELAY_URL", crate::client::local_address());
         if let Some(team_id) = task["teamId"].as_str() {
             cmd.env("AGENT_RELAY_TEAM_TOKEN", worker_token)
                 .env("AGENT_RELAY_TEAM_ID", team_id)
