@@ -1,6 +1,6 @@
 # Native Rust relay client
 
-Opt-in Rust CLI for the local Agent Relay service (issue [#564](https://github.com/Ami-Khokhar/agent-relay/issues/564)). It complements the existing Python client; it does not replace or install it. The executable is named `agent-relay`. Supported platforms are Unix systems; token file ownership checks use Unix facilities.
+Opt-in Rust CLI for the local Agent Relay service (issue [#564](https://github.com/Ami-Khokhar/agent-relay/issues/564)). It complements the existing Python client; it does not replace or install it. The executable is named `agent-relay`. It runs on macOS and Linux; native Windows is not supported.
 
 ## Build and check
 
