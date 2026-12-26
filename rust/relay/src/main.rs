@@ -65,6 +65,7 @@ mod release_stage;
 mod release_status;
 mod release_transition;
 mod revision;
+mod sandbox;
 mod service;
 mod session_capability;
 mod session_resume;

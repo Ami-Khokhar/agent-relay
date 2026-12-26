@@ -284,12 +284,18 @@ fn make_room(s: &mut State, capacity: usize) -> bool {
     }
     true
 }
-fn read_only_refusal(agent: &Value) -> Option<String> {
+pub(crate) fn read_only_refusal(agent: &Value) -> Option<String> {
     let id = agent["id"].as_str().unwrap_or("");
     if !agent["readOnly"].is_object() {
         return Some(format!("agent {id} has no readOnly profile, so it cannot promise a read-only run (GET /v1/agents shows which agents support readOnly)"));
     }
-    (agent["readOnly"]["sandbox"] == true).then(|| format!("agent {id} runs read-only tasks under sandbox-exec, which the native relay does not run"))
+    (agent["readOnly"]["sandbox"] == true && !crate::sandbox::available()).then(|| format!("agent {id} runs read-only tasks under sandbox-exec, which is available on macOS only"))
+}
+/// Why a sandboxed read-only task has no tree to protect.
+pub(crate) fn cwd_required(agent: &Value, task_cwd: Option<&str>) -> Option<String> {
+    let id = agent["id"].as_str().unwrap_or("");
+    let cwd = task_cwd.filter(|c| !c.is_empty()).or_else(|| agent["cwd"].as_str());
+    (agent["readOnly"]["sandbox"] == true && cwd.is_none_or(str::is_empty)).then(|| format!("agent {id} runs read-only tasks in a sandbox that protects the task's cwd; pass cwd, or set cwd on the agent"))
 }
 /// A role's instructions share a command agent's command line with the caller's input.
 fn input_overflow(agent: &Value, role: Option<&Value>, body: &Value) -> Option<(u16, Value)> {
@@ -314,6 +320,7 @@ fn input_overflow(agent: &Value, role: Option<&Value>, body: &Value) -> Option<(
 fn option_like_input(agent: &Value, role: Option<&Value>, input: &str) -> Option<(u16, Value)> {
     let unsafe_input = agent["type"] == "command"
         && agent["readOnly"]["inputSeparator"].is_null()
+        && agent["readOnly"]["args"].as_array().is_some_and(|a| !a.is_empty())
         && crate::adapter::composed_input(role, input).starts_with('-');
     let id = agent["id"].as_str().unwrap_or("");
     unsafe_input.then(|| (400, json!({"error":"invalid_input","message":format!("agent {id} takes its input as a command-line argument, and an input that starts with \"-\" could be read as an option that overrides its read-only arguments: start the input with another character, or ask the owner to set inputSeparator (for example \"--\") in the agent's readOnly profile")})))
@@ -341,6 +348,9 @@ fn entry_refusal(agent: &Value, data: &Value) -> Option<(String, String)> {
         if let Some(message) = read_only_refusal(agent) {
             return Some(("read_only_unsupported".into(), message));
         }
+        if let Some(message) = cwd_required(agent, data["cwd"].as_str()) {
+            return Some(("cwd_required".into(), message));
+        }
         if let Some(refusal) = option_like_input(agent, role, input) {
             return Some(coded(refusal));
         }
@@ -356,7 +366,7 @@ fn record_role(data: &mut Value, role: &Value) {
     data["rolePromptSha256"] = json!(format!("{digest:x}")[..12]);
 }
 /// `os.path.realpath`: symlinks resolve before `..` applies, and missing parts stay as written.
-fn realpath(path: &std::path::Path) -> std::path::PathBuf {
+pub(crate) fn realpath(path: &std::path::Path) -> std::path::PathBuf {
     follow(std::env::current_dir().unwrap_or_default(), path, &mut 40)
 }
 /// A link whose target does not exist still names it: a sandbox must protect the target.
@@ -488,11 +498,9 @@ fn listing(agent: &Value) -> Value {
         entry["role"] = role["id"].clone();
         entry["roleDescription"] = role["description"].clone();
     }
-    // The native relay runs no sandbox, so a sandboxed profile is one it cannot honor.
-    let sandboxed = agent["readOnly"]["sandbox"] == true;
-    if agent["readOnly"].is_object() && !sandboxed {
+    if read_only_refusal(agent).is_none() {
         entry["readOnly"] = json!("supported");
-        entry["readOnlySandboxed"] = json!(false);
+        entry["readOnlySandboxed"] = json!(agent["readOnly"]["sandbox"] == true);
     } else {
         entry["readOnly"] = json!("unsupported");
     }
@@ -1403,6 +1411,13 @@ impl Engine {
                     return (400, json!({"error":"doorway_policy_mismatch","message":message}));
                 }
             }
+            let task_cwd = match context {
+                RouteContext::Team(team) => team.cwd.and_then(std::path::Path::to_str),
+                _ => cwd.as_deref(),
+            };
+            if let Some(message) = read_only.then(|| cwd_required(entry, task_cwd)).flatten() {
+                return (400, json!({"error":"cwd_required","message":message}));
+            }
             let input = body["input"].as_str().unwrap_or("");
             if let Some(refusal) = read_only.then(|| option_like_input(entry, role, input)).flatten() {
                 return refusal;
@@ -1939,6 +1954,34 @@ mod tests {
             workspace: None,
             session_scope: None,
         }
+    }
+    #[test]
+    fn a_host_without_sandbox_exec_refuses_a_sandboxed_read_only_task() {
+        crate::sandbox::EXEC.set("/nonexistent/sandbox-exec");
+        let dir = std::env::temp_dir().join(format!("relay-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let agent = json!({"id":"boxed","type":"command","command":"/bin/echo","cwd":"/","readOnly":{"sandbox":true}});
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let engine = Engine::new(vec![agent.clone()], journal, &dir).unwrap();
+        let body = json!({"agentId":"boxed","input":"x","readOnly":true});
+        let (status, reply) = engine.route("POST", "/v1/tasks", &BTreeMap::new(), body, None);
+        assert_eq!((status, &reply["message"]), (400, &json!("agent boxed runs read-only tasks under sandbox-exec, which is available on macOS only")));
+        assert_eq!(listing(&agent)["readOnly"], "unsupported");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn a_queued_sandboxed_task_is_not_run_once_nothing_names_a_cwd() {
+        let agent = json!({"id":"boxed","type":"command","command":"/bin/echo","readOnly":{"sandbox":true}});
+        let data = json!({"input":"--looks-like-an-option","readOnly":true});
+        if !crate::sandbox::available() {
+            assert_eq!(entry_refusal(&agent, &data).unwrap().0, "read_only_unsupported");
+            return;
+        }
+        assert_eq!(entry_refusal(&agent, &data).unwrap().0, "cwd_required");
+        let mut with_cwd = agent.clone();
+        with_cwd["cwd"] = json!("/");
+        // A profile with no args has nothing for the input to override.
+        assert_eq!(entry_refusal(&with_cwd, &data), None);
     }
     // Public submissions refuse readOnly here, so only a team task can wait with it.
     #[test]
