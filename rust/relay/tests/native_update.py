@@ -1107,7 +1107,9 @@ class NativeUpdateRegressions(unittest.TestCase):
                 self.schema_binary(1, old_bin)
                 self.schema_binary(2, new_bin)
             self.assertNotEqual(old_bin.read_bytes(), new_bin.read_bytes())
-            fixture = NativeFixture(self, root / 'fixture', old_bin.read_bytes(), new_bin.read_bytes())
+            fixture_root = root / 'fixture'
+            fixture_root.mkdir(mode=0o700)
+            fixture = NativeFixture(self, fixture_root, old_bin.read_bytes(), new_bin.read_bytes())
             try:
                 fixture.install()
                 prior = fixture.wait_ready()
@@ -1141,10 +1143,11 @@ class NativeUpdateRegressions(unittest.TestCase):
                         except (OSError, urllib.error.URLError, ValueError):
                             time.sleep(0.05)
                     fixture.stop_active()
+                    fixture.on_restart = None
 
                 fixture.on_restart = fail_after_schema_change
                 failed = fixture.cli('release', 'apply-native', '--transaction-id', transaction,
-                                     '--wait-seconds', '3')
+                                     '--wait-seconds', '3', check=None)
                 fixture.on_restart = None
                 self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
                 self.assertTrue(migrated['seen'], 'schema 2 build must start and change schema before health fails')
