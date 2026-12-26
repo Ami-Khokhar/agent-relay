@@ -1,6 +1,7 @@
+use sha2::{Digest, Sha256};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Condvar, Mutex,
@@ -41,6 +42,7 @@ struct State {
     tasks: HashMap<String, Task>,
     queue: VecDeque<String>,
     active: usize,
+    reserved: HashSet<String>,
 }
 pub struct Engine {
     pub(crate) update_gate: crate::update_gate::Gate,
@@ -53,6 +55,20 @@ pub struct Engine {
     state_dir: std::path::PathBuf,
     intake: crate::intake_queue::IntakeQueue,
     intake_drain_lock: Mutex<()>,
+}
+/// Keeps a session idle while a resume is dispatched into it. Its tasks are admitted
+/// but stay queued, so no lock is held across the adapter call and other sessions run.
+pub(crate) struct SessionReservation {
+    engine: Arc<Engine>,
+    session: String,
+}
+impl Drop for SessionReservation {
+    fn drop(&mut self) {
+        let mut s = self.engine.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.reserved.remove(&self.session);
+        self.engine.drain(&mut s);
+        self.engine.changed.notify_all();
+    }
 }
 enum TeamWrite {
     Transition(Value),
@@ -230,6 +246,145 @@ fn make_room(s: &mut State, capacity: usize) -> bool {
     }
     true
 }
+fn read_only_refusal(agent: &Value) -> Option<String> {
+    let id = agent["id"].as_str().unwrap_or("");
+    if !agent["readOnly"].is_object() {
+        return Some(format!("agent {id} has no readOnly profile, so it cannot promise a read-only run (GET /v1/agents shows which agents support readOnly)"));
+    }
+    (agent["readOnly"]["sandbox"] == true).then(|| format!("agent {id} runs read-only tasks under sandbox-exec, which the native relay does not run"))
+}
+/// `os.path.realpath`: symlinks resolve before `..` applies, and missing parts stay as written.
+fn realpath(path: &str) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut real = std::env::current_dir().unwrap_or_default();
+    for part in std::path::Path::new(path).components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                real.pop();
+            }
+            part => {
+                real.push(part);
+                if let Ok(resolved) = std::fs::canonicalize(&real) {
+                    real = resolved;
+                }
+            }
+        }
+    }
+    real
+}
+/// A requested cwd, as the real directory inside the agent's cwd or allowedRoots it names.
+fn resolve_cwd(agent: &Value, requested: &Value) -> Result<String, (u16, Value)> {
+    let refuse = |error: &str, message: String| Err((400, json!({"error":error,"message":message})));
+    let not_directory = || {
+        let text = requested.as_str().map_or_else(|| requested.to_string(), str::to_owned);
+        refuse("invalid_cwd", format!("cwd is not a directory: {text}"))
+    };
+    let Some(path) = requested.as_str().filter(|s| !s.is_empty()) else {
+        return not_directory();
+    };
+    if path.contains('\0') {
+        return refuse("invalid_cwd", "cwd must be a UTF-8 path without NUL bytes or unpaired surrogates".into());
+    }
+    let real = realpath(path);
+    let roots = agent["allowedRoots"].as_array().into_iter().flatten().chain(agent.get("cwd"));
+    // An empty cwd is no root: it would resolve to the directory the relay started in.
+    let mut roots = roots.filter_map(Value::as_str).filter(|root| !root.is_empty());
+    if !roots.any(|root| real.starts_with(realpath(root))) {
+        let id = agent["id"].as_str().unwrap_or("");
+        return refuse("cwd_not_allowed", format!("cwd is not inside an allowed root for agent {id}"));
+    }
+    match real.to_str().filter(|_| real.is_dir()) {
+        Some(real) => Ok(real.to_owned()),
+        None => not_directory(),
+    }
+}
+/// The policy scope of a stored submission. A worker's child never takes one from its own cwd.
+fn entry_workspace(entry: &crate::intake_queue::Entry, request: &Value) -> Option<String> {
+    if !entry.workspace_id.is_empty() {
+        return Some(entry.workspace_id.clone());
+    }
+    request["cwd"]
+        .as_str()
+        .filter(|_| !entry.submitter_id.starts_with("worker:"))
+        .map(str::to_owned)
+}
+fn default_timeout() -> u64 {
+    limit("AGENT_RELAY_TIMEOUT_MS", "A2A_RELAY_TIMEOUT_MS", 900000).max(1)
+}
+/// Why a command or stdio worker cannot start, judged as `_worker_launchability` in src/server.py.
+fn launchability(agent: &Value) -> Value {
+    use std::os::unix::fs::PermissionsExt;
+    let blocked = |reason: &str, message: &str| json!({"status":"blocked","reason":reason,"message":message});
+    if agent["type"] == "http" {
+        return json!({"status":"unverified","reason":"http_not_probed"});
+    }
+    let path_like = |s: &str| !s.is_empty() && !s.contains('\0');
+    let command = agent["command"].as_str().unwrap_or("");
+    if !path_like(command) {
+        return blocked("invalid_worker_command", "Worker command is empty or malformed; check the registry.");
+    }
+    let cwd = agent["cwd"].as_str();
+    if cwd.is_some_and(|c| !path_like(c)) {
+        return blocked("invalid_worker_cwd", "Worker directory setting is empty or malformed; check the registry.");
+    }
+    let executable = |path: &std::path::Path| {
+        std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    };
+    let dir = std::env::current_dir().unwrap_or_default().join(cwd.unwrap_or(""));
+    if !dir.is_dir() || !executable(&dir) {
+        return blocked("worker_cwd_unavailable", "Worker directory is missing or inaccessible.");
+    }
+    let path = agent["env"]["PATH"]
+        .as_str()
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    let found = |candidate: std::path::PathBuf| candidate.is_file() && executable(&candidate);
+    if if command.contains('/') {
+        found(dir.join(command))
+    } else {
+        std::env::split_paths(&path).any(|entry| found(dir.join(entry).join(command)))
+    } {
+        json!({"status":"launchable"})
+    } else {
+        blocked("worker_command_unavailable", "Worker command is not executable in its effective cwd and PATH.")
+    }
+}
+/// The public view of a registry entry, field for field what `_agent_listing` in src/server.py
+/// reports. Never add `command`, `args`, `env` or `url`: they can carry secrets.
+fn listing(agent: &Value) -> Value {
+    let mut entry = json!({
+        "id": agent["id"],
+        "name": agent["name"].as_str().filter(|s| !s.is_empty()).map_or(agent["id"].clone(), |s| json!(s)),
+        "adapter": agent["type"],
+        "communication": agent["communication"],
+        "launchability": launchability(agent),
+        "timeoutMs": agent.get("timeoutMs").cloned().unwrap_or_else(|| json!(default_timeout())),
+        "capabilities": agent["capabilities"],
+    });
+    entry["capabilities"]["cancellation"] =
+        json!(if agent["type"] == "http" { "request_only" } else { "process_signal" });
+    for key in ["description", "model", "tags", "cwd", "allowedRoots", "delegateTo"] {
+        if let Some(value) = agent.get(key) {
+            entry[key] = value.clone();
+        }
+    }
+    if let Some(role) = agent.get("_role") {
+        entry["roles"] = agent["roles"].clone();
+        entry["role"] = role["id"].clone();
+        entry["roleDescription"] = role["description"].clone();
+    }
+    // The native relay runs no sandbox, so a sandboxed profile is one it cannot honor.
+    let sandboxed = agent["readOnly"]["sandbox"] == true;
+    if agent["readOnly"].is_object() && !sandboxed {
+        entry["readOnly"] = json!("supported");
+        entry["readOnlySandboxed"] = json!(false);
+    } else {
+        entry["readOnly"] = json!("unsupported");
+    }
+    entry
+}
 fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
@@ -350,7 +505,11 @@ impl Engine {
         let Some(agent) = self.agents.iter().find(|a| a["id"] == agent_id) else { return Some("unknown_agent".into()); };
         if data["input"].as_str().filter(|s| !s.is_empty()).is_none() { return Some("input_required".into()); }
         if data.get("timeoutMs").is_some() && data["timeoutMs"].as_u64().filter(|n| *n > 0).is_none() { return Some("invalid_timeout".into()); }
-        if data["readOnly"].as_bool() == Some(true) && agent["type"] == "http" { return Some("readOnly_unsupported_for_http_agent".into()); }
+        // The registry may have changed across the restart that left this entry queued.
+        if data["readOnly"] == true && read_only_refusal(agent).is_some() { return Some("read_only_unsupported".into()); }
+        if data.get("teamId").is_none() && data["cwd"].as_str().is_some() {
+            if let Err((_, refusal)) = resolve_cwd(agent, &data["cwd"]) { return refusal["error"].as_str().map(str::to_owned); }
+        }
         if let Some(parent) = entry.submitter_id.strip_prefix("worker:") {
             let s = self.state.lock().unwrap();
             let Some(p) = s.tasks.get(parent) else { return Some("unauthorized_parent".into()); };
@@ -365,7 +524,7 @@ impl Engine {
             // Team submissions are never queued by the barrier path; treat as unauthorized here.
             return Some("unauthorized_submitter".into());
         }
-        let workspace = if entry.workspace_id.is_empty() { data["cwd"].as_str().map(str::to_owned) } else { Some(entry.workspace_id.clone()) };
+        let workspace = entry_workspace(entry, &data);
         if crate::preferences::resolved(workspace.as_deref(), data["sessionId"].as_str(), data["parentTaskId"].as_str()).is_err() { return Some("invalid_policy".into()); }
         None
     }
@@ -383,7 +542,7 @@ impl Engine {
             if let Some(ro) = request.as_object_mut() { for k in ["id", "status", "createdAt", "startedAt", "finishedAt", "rootTaskId", "depth", "notify", "urgency", "timeoutMs", "inputChars"] { ro.remove(k); } }
         }
         let delegator = data["parentTaskId"].as_str().map(str::to_owned).unwrap_or_else(|| "owner".into());
-        let workspace = if entry.workspace_id.is_empty() { request["cwd"].as_str().map(str::to_owned) } else { Some(entry.workspace_id.clone()) };
+        let workspace = entry_workspace(entry, &request);
         let session_scope = request["sessionId"].as_str().map(str::to_owned);
         let policy = crate::preferences::resolved(workspace.as_deref(), session_scope.as_deref(), data["parentTaskId"].as_str()).ok().flatten();
         let mut s = self.state.lock().unwrap();
@@ -456,6 +615,25 @@ impl Engine {
         }
         adopted
     }
+    /// `None` when the session has a queued or running task. Checked and reserved under
+    /// one state lock, so no task can start in between.
+    pub(crate) fn reserve_idle_session(
+        self: &Arc<Self>,
+        session: &str,
+    ) -> Option<SessionReservation> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let busy = s
+            .tasks
+            .values()
+            .any(|t| t.data["sessionId"].as_str() == Some(session) && !terminal(&t.data));
+        if busy || !s.reserved.insert(session.to_owned()) {
+            return None;
+        }
+        Some(SessionReservation {
+            engine: self.clone(),
+            session: session.to_owned(),
+        })
+    }
     pub fn task_snapshot(&self) -> Vec<Value> {
         self.state
             .lock()
@@ -488,12 +666,37 @@ impl Engine {
                 tasks: HashMap::new(),
                 queue: VecDeque::new(),
                 active: 0,
+                reserved: HashSet::new(),
             }),
             changed: Condvar::new(),
             max_active,
             team_writer: team_writer(state_dir.to_owned()),
             state_dir: state_dir.to_owned(),
         }))
+    }
+    /// A role's instructions share a command agent's command line with the caller's input.
+    fn input_overflow(&self, id: &str, role: Option<&Value>, body: &Value) -> Option<(u16, Value)> {
+        let agent = self.agents.iter().find(|a| a["id"] == id)?;
+        if agent["type"] != "command" {
+            return None;
+        }
+        let max = limit(
+            "AGENT_RELAY_MAX_COMMAND_INPUT_BYTES",
+            "A2A_RELAY_MAX_COMMAND_INPUT_BYTES",
+            65536,
+        )
+        .max(1) as usize;
+        let input = body["input"].as_str()?;
+        if input.len() > max {
+            return Some((413, json!({"error":"command_input_too_large"})));
+        }
+        let role = role?;
+        let size = crate::adapter::composed_input(Some(role), input).len();
+        (size > max).then(|| {
+            let id_role = role["id"].as_str().unwrap_or("");
+            let prompt = size - input.len();
+            (413, json!({"error":"role_input_too_large","message":format!("agent {id} carries role {id_role} and takes its input on its command line: {prompt} bytes of instructions plus this input need {size} bytes, over AGENT_RELAY_MAX_COMMAND_INPUT_BYTES ({max})")}))
+        })
     }
     fn record_team(&self, task: &Value) {
         if task["attemptId"].is_string() {
@@ -533,8 +736,11 @@ impl Engine {
         while s.active < self.max_active {
             let Some(pos) = s.queue.iter().position(|id| {
                 s.tasks.get(id).is_some_and(|t| {
-                    s.active
-                        < t.policy
+                    !t.data["sessionId"]
+                        .as_str()
+                        .is_some_and(|session| s.reserved.contains(session))
+                        && s.active
+                            < t.policy
                             .as_ref()
                             .and_then(|p| p["concurrency"].as_u64())
                             .unwrap_or(self.max_active as u64) as usize
@@ -575,8 +781,11 @@ impl Engine {
             }
             task.data["status"] = json!("running");
             task.data["startedAt"] = json!(now());
-            let token = uuid::Uuid::new_v4().to_string();
-            task.token = Some(token.clone());
+            // As in src/server.py, a read-only task gets no worker capability, so it cannot
+            // delegate work that is not read-only. A team's token is its scoped message channel.
+            task.token = (task.data["readOnly"] != true || task.data.get("teamId").is_some())
+                .then(|| uuid::Uuid::new_v4().to_string());
+            let token = task.token.clone().unwrap_or_default();
             task.active = true;
             let data = task.data.clone();
             let cancel = task.cancel.clone();
@@ -711,7 +920,7 @@ impl Engine {
         self.journal.outcome_for_task(task_id)
     }
     #[rustfmt::skip]
-    pub fn attempt_session_resume(&self, task_id: &str, agent: Option<&str>, manual: bool) -> (u16, Value) {
+    pub fn attempt_session_resume(self: &Arc<Self>, task_id: &str, agent: Option<&str>, manual: bool) -> (u16, Value) {
         crate::session_resume::attempt(self, &self.state_dir, &self.agents, task_id, agent, manual, None)
     }
     pub fn delegator_for_token(&self, token: &str) -> Option<String> {
@@ -869,9 +1078,20 @@ impl Engine {
             );
         }
         if method == "GET" && path == "/v1/agents" {
+            let tags: Vec<&str> = query.get("tag").map_or(Vec::new(), |t| t.split('\n').collect());
+            let agents = self
+                .agents
+                .iter()
+                .filter(|a| {
+                    tags.iter().all(|tag| {
+                        a["tags"].as_array().is_some_and(|t| t.iter().any(|v| v == tag))
+                    })
+                })
+                .map(listing)
+                .collect::<Vec<_>>();
             return (
                 200,
-                json!({"agents":self.agents.iter().map(|a|json!({"id":a["id"],"type":a["type"]})).collect::<Vec<_>>(),"revision":{"commit":crate::revision::commit()}}),
+                json!({"agents":agents,"revision":{"commit":crate::revision::commit()}}),
             );
         }
         if method == "GET" && path == "/v1/status" {
@@ -884,8 +1104,7 @@ impl Engine {
                 return (400, json!({"error":"invalid_request"}));
             };
             for k in obj.keys() {
-                if !(k == "readOnly" && matches!(context, RouteContext::Team(..)))
-                    && ![
+                if ![
                         "agentId",
                         "input",
                         "sessionId",
@@ -893,6 +1112,8 @@ impl Engine {
                         "timeoutMs",
                         "waitMs",
                         "parentTaskId",
+                        "cwd",
+                        "readOnly",
                         "notify",
                         "urgency",
                     ]
@@ -932,6 +1153,11 @@ impl Engine {
             if body["input"].as_str().filter(|s| !s.is_empty()).is_none() {
                 return (400, json!({"error":"input_required"}));
             }
+            let role = self
+                .agents
+                .iter()
+                .find(|a| a["id"] == agent)
+                .and_then(|a| a.get("_role"));
             if body.get("timeoutMs").is_some()
                 && body["timeoutMs"].as_u64().filter(|n| *n > 0).is_none()
             {
@@ -975,7 +1201,49 @@ impl Engine {
             {
                 return (400, json!({"error":"invalid_timeout"}));
             }
+            let entry = self.agents.iter().find(|a| a["id"] == agent).unwrap_or(&Value::Null);
+            let read_only = match body.get("readOnly") {
+                None => false,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => {
+                    return (
+                        400,
+                        json!({"error":"invalid_read_only","message":"readOnly must be true or false"}),
+                    )
+                }
+            };
+            if let Some(message) = read_only.then(|| read_only_refusal(entry)).flatten() {
+                return (400, json!({"error":"read_only_unsupported","message":message}));
+            }
+            // A team's cwd is the worktree the relay made itself, outside the agent's roots.
+            let cwd = match body.get("cwd").filter(|v| !v.is_null()) {
+                Some(requested) if !matches!(context, RouteContext::Team(..)) => {
+                    match resolve_cwd(entry, requested) {
+                        Ok(cwd) => Some(cwd),
+                        Err(refusal) => return refusal,
+                    }
+                }
+                _ => None,
+            };
+            if read_only
+                && entry["type"] == "command"
+                && entry["readOnly"]["inputSeparator"].is_null()
+                && crate::adapter::composed_input(role, body["input"].as_str().unwrap_or(""))
+                    .starts_with('-')
+            {
+                return (
+                    400,
+                    json!({"error":"invalid_input","message":format!("agent {agent} takes its input as a command-line argument, and an input that starts with \"-\" could be read as an option that overrides its read-only arguments: start the input with another character, or ask the owner to set inputSeparator (for example \"--\") in the agent's readOnly profile")}),
+                );
+            }
+            if let Some(refusal) = self.input_overflow(agent, role, &body) {
+                return refusal;
+            }
             let mut request = body.clone();
+            // Absent and false are the same request when a requestId is replayed.
+            if !read_only {
+                request.as_object_mut().unwrap().remove("readOnly");
+            }
             if let RouteContext::Team(team) = context {
                 request["teamId"] = json!(team.run);
                 request["participantId"] = json!(team.participant);
@@ -1019,20 +1287,14 @@ impl Engine {
                     .map(str::to_owned),
                 _ => None,
             };
-            let workspace = team_workspace
-                .or_else(|| request["cwd"].as_str().map(str::to_owned))
-                .or_else(|| parent_scope.and_then(|t| t.workspace.clone()))
-                .or_else(|| {
-                    if worker_id.is_none() {
-                        self.agents
-                            .iter()
-                            .find(|a| a["id"] == agent)
-                            .and_then(|a| a["cwd"].as_str())
-                            .map(str::to_owned)
-                    } else {
-                        None
-                    }
-                });
+            // A child keeps its parent's policy scope whatever cwd it asks for.
+            let workspace = match parent_scope {
+                Some(parent) => parent.workspace.clone(),
+                None => team_workspace
+                    .or_else(|| cwd.clone())
+                    .or_else(|| request["cwd"].as_str().map(str::to_owned))
+                    .or_else(|| entry["cwd"].as_str().map(str::to_owned)),
+            };
             let session_scope = parent_scope
                 .and_then(|t| t.session_scope.clone())
                 .or_else(|| {
@@ -1179,11 +1441,21 @@ impl Engine {
                     .find(|a| a["id"] == agent)
                     .and_then(|a| a.get("timeoutMs"))
                     .cloned()
-                    .unwrap_or(json!(900000));
+                    .unwrap_or(json!(default_timeout()));
             }
             if let Some(timeout) = policy.as_ref().and_then(|p| p["timeoutMs"].as_u64()) {
                 data["timeoutMs"] =
                     json!(data["timeoutMs"].as_u64().unwrap_or(timeout).min(timeout));
+            }
+            // Team prompts compose their participant's role themselves.
+            if let Some(role) = role.filter(|_| !matches!(context, RouteContext::Team(..))) {
+                data["role"] = role["id"].clone();
+                let digest = Sha256::digest(role["instructions"].as_str().unwrap_or("").as_bytes());
+                data["rolePromptSha256"] = json!(format!("{digest:x}")[..12]);
+            }
+            // The request keeps the caller's spelling for replays; the task runs in the real path.
+            if let Some(cwd) = cwd {
+                data["cwd"] = json!(cwd);
             }
             data["id"] = json!(id);
             if data.get("rootTaskId").is_none() {
@@ -1812,6 +2084,27 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
     #[test]
+    fn a_queued_child_does_not_take_a_policy_scope_from_its_cwd() {
+        let dir = std::env::temp_dir().join(format!("relay-drain-scope-{}", uuid::Uuid::new_v4()));
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let cwd = std::fs::canonicalize(&dir).unwrap().to_str().unwrap().to_owned();
+        let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true","allowedRoots":[cwd],"delegateTo":["echo"]})], journal, &dir).unwrap();
+        let mut parent = task("parent", "parent", "running", true);
+        parent.data["agentId"] = json!("echo");
+        engine.state.lock().unwrap().tasks.insert("parent".into(), parent);
+        for (submitter, id, scope) in [("worker:parent", "child", None), ("owner", "own", Some(&cwd))] {
+            let mut request = json!({"agentId":"echo","input":"hi","cwd":cwd});
+            if submitter != "owner" { request["parentTaskId"] = json!("parent"); }
+            let fp = crate::intake_queue::fingerprint(&request);
+            let stored = json!({"data":request,"request":request}).to_string();
+            engine.intake.enqueue(submitter, "", id, &fp, &stored, id, "2026-01-01T00:00:00+00:00").unwrap();
+            assert_eq!(engine.drain_intake(), 1, "{:?}", engine.intake.get_entry(id).unwrap().unwrap().failure);
+            assert_eq!(engine.state.lock().unwrap().tasks[id].workspace.as_ref(), scope, "{id}");
+        }
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
     fn crash_after_transfer_commit_recovers_exactly_once() {
         let dir = std::env::temp_dir().join(format!("relay-drain-crash-{}", uuid::Uuid::new_v4()));
         let journal = crate::journal::Journal::open(&dir).unwrap();
@@ -1918,6 +2211,7 @@ mod tests {
             tasks: HashMap::new(),
             queue: VecDeque::new(),
             active: 0,
+            reserved: HashSet::new(),
         };
         s.tasks
             .insert("a".into(), task("a", "a", "completed", false));
