@@ -54,7 +54,7 @@ fn native_kind() -> Result<&'static str, String> {
     else if cfg!(target_os = "macos") { Ok("launchd") }
     else { Err("unsupported platform".into()) }
 }
-fn inspect_service() -> Result<(PathBuf, PathBuf, Value, NativeConfig), String> {
+pub(crate) fn inspect_service() -> Result<(PathBuf, PathBuf, Value, NativeConfig), String> {
     let home = std::env::var_os("HOME").map(PathBuf::from).ok_or("home unavailable")?;
     let installed = std::env::current_exe().and_then(|p| p.canonicalize()).map_err(|_| "current executable unavailable")?;
     let (receipt, config) = inspect(&home, &installed, native_kind()?)?;

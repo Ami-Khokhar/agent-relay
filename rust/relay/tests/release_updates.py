@@ -31,6 +31,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from doorway_dispatch import BINARY, door  # noqa: E402
+from native_update import NativeFixture  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
 EXAMPLE = ROOT / 'rust/relay/target/debug/examples/release_metadata_fixture'
@@ -309,6 +310,33 @@ class ReleaseUpdates(unittest.TestCase):
         finally:
             proc.terminate()
             proc.communicate(timeout=10)
+
+    def test_owner_shell_sees_what_the_installed_service_found(self):
+        current = BINARY.read_bytes()
+        native = self.root / 'native'
+        native.mkdir(mode=0o700)
+        fixture = NativeFixture(self, native, current, current)
+        release = {key: value for key, value in self.env().items()
+                   if key.startswith('AGENT_RELAY_RELEASE_')}
+        fixture.daemon_env.update(release)
+        fixture.env.update(release)
+        self.assertNotEqual(fixture.env['XDG_STATE_HOME'], fixture.daemon_env['XDG_STATE_HOME'])
+        try:
+            fixture.install()
+            store = fixture.service_state / 'xdg/agent-relay/release-notices.sqlite3'
+            deadline = time.monotonic() + 15
+            listing = {'pending': []}
+            while not listing['pending'] and time.monotonic() < deadline:
+                time.sleep(0.1)
+                listing = json.loads(fixture.cli('release', 'updates', '--json').stdout)
+            self.assertTrue(store.exists(), 'the service stored its notice elsewhere')
+            self.assertEqual([p['version'] for p in listing['pending']], ['1.3.0'])
+            digest = listing['pending'][0]['identityDigest']
+            fixture.cli('release', 'notice', '--action', 'skip', '--identity-digest', digest)
+            self.assertFalse(Path(fixture.env['XDG_STATE_HOME']).exists(),
+                             'the owner acted on a second store')
+        finally:
+            fixture.cleanup()
 
     def test_signed_discovery_notice_consent_lifecycle(self):
         # Concurrent manual checks: exactly one feed lookup, one notice.

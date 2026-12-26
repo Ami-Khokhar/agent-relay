@@ -109,6 +109,10 @@ admission and again immediately before activation.
 
 ## Deviations and integration notes
 
+- One store per installation: when the running binary is the installed
+  native service's, the CLI, the console and the scheduled checker all use
+  the service's state directory, whatever `XDG_STATE_HOME` the shell has.
+  Otherwise the store is in the shell's own state directory.
 - Store timestamps are epoch seconds (UTC), chosen for deterministic
   injected-clock tests.
 - Notice rows are keyed by `identity_digest`; digests come from Lane A's
