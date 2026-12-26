@@ -20,8 +20,9 @@ fn download_url(location: &str) -> bool {
         )
 }
 
-pub(crate) fn fetch(url: &str, asset: bool) -> Result<Vec<u8>, String> {
-    let agent = crate::release_discovery::transport();
+/// One GET under the release address rules: no credentials, and only an asset
+/// request may follow one redirect, to a GitHub asset host.
+pub(crate) fn open(agent: &ureq::Agent, url: &str, asset: bool) -> Result<ureq::Response, String> {
     let mut current = url.to_string();
     let mut redirect = asset;
     loop {
@@ -56,17 +57,21 @@ pub(crate) fn fetch(url: &str, asset: bool) -> Result<Vec<u8>, String> {
             redirect = false;
             continue;
         }
-        let mut bytes = Vec::new();
-        response
-            .into_reader()
-            .take((LIMIT + 1) as u64)
-            .read_to_end(&mut bytes)
-            .map_err(|e| format!("cannot read release response: {e}"))?;
-        if bytes.len() > LIMIT {
-            return Err("release response exceeded the size limit".into());
-        }
-        return Ok(bytes);
+        return Ok(response);
     }
+}
+pub(crate) fn fetch(url: &str, asset: bool) -> Result<Vec<u8>, String> {
+    let response = open(&crate::release_discovery::transport(), url, asset)?;
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .take((LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read release response: {e}"))?;
+    if bytes.len() > LIMIT {
+        return Err("release response exceeded the size limit".into());
+    }
+    Ok(bytes)
 }
 fn object(raw: &[u8]) -> Result<Value, String> {
     let crate::release_manifest::Strict(value) =
@@ -148,7 +153,10 @@ pub(crate) fn fetch_asset(id: u64) -> Result<Vec<u8>, String> {
     if id == 0 {
         return Err("invalid release asset id".into());
     }
-    fetch(&format!("{BASE}/releases/assets/{id}"), true)
+    fetch(&asset_url(id), true)
+}
+pub(crate) fn asset_url(id: u64) -> String {
+    format!("{BASE}/releases/assets/{id}")
 }
 
 pub fn inspect(tag: &str) -> Result<Value, String> {

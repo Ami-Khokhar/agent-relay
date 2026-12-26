@@ -16,7 +16,7 @@ use std::{
 pub(crate) const SCHEMA: &str = "agent-relay.native-binding/v1";
 // Every entry is required except `ARTIFACTD`: an older release stays a valid
 // target, but a release that lists it must ship it, and the reverse.
-const PACKAGE_FILES: [(&str, &str); 6] = [
+pub(crate) const PACKAGE_FILES: [(&str, &str); 6] = [
     ("agent-relay", "100755"), (ARTIFACTD, "100755"), ("LICENSE", "100644"), ("README.txt", "100644"),
     ("install-native-service.sh", "100755"), ("SHA256SUMS", "100644"),
 ];

@@ -101,6 +101,35 @@ added beside it:
   `cancelled` with a decision audit row. It survives restart, and
   `approval_for_activation` refuses it by name (`cancelled`).
 
+## Download
+
+`agent-relay release download` fetches the package of the release that is
+approved for this installation (the directory of the running binary). It is
+for the relay owner only and neither pauses nor restarts the relay.
+
+- Before any lookup, a current approval is required. The signed metadata is
+  then fetched and verified again and must still contain the approved identity
+  digest for this host. A newer routine release does not withdraw the
+  approval.
+- The package is the release asset named by the signed `artifact.name`,
+  requested by its asset id under the same address and redirect rules as the
+  signed metadata: HTTPS, no credentials, one redirect to a GitHub asset
+  host. Connecting and each read are limited to five seconds, and the whole
+  download to ten minutes.
+- Files go to `<state>/downloads/<identity digest>/` (folders 0700, files
+  0600, executables 0700). Free space of five times the signed size is
+  required. Reading stops past the signed size. A wrong size or SHA-256
+  deletes the partial file. The approval is checked again before the file is
+  renamed to its final name.
+- The five package files are unpacked beside the archive with `/usr/bin/tar`.
+  `prepare-native` verifies them.
+- A run with a verified archive already there downloads nothing. An
+  interrupted run can be repeated.
+
+It prints JSON with `version`, `tag`, `identityDigest`, `downloaded`,
+`artifact`, `package` and `next`, the `release prepare-native` command to run.
+Old download folders are not removed.
+
 ## Severity rules (exact)
 
 1. Critical security: candidate `severity=critical`, `category=security`,
@@ -176,7 +205,8 @@ local controlled feed. It changes nothing in production:
 - `AGENT_RELAY_RELEASE_NOW`: epoch seconds or RFC3339, used as the
   release clock by owner CLI and console processes.
 - `AGENT_RELAY_RELEASE_FEED_DELAY_MS`: optional fetch delay so
-  concurrent-launch tests can overlap claims.
+  concurrent-launch tests can overlap claims. It also delays an artifact
+  read, so a test can change the approval during a download.
 
 Both hooks are honored only with an explicit fixture trust file
 (`AGENT_RELAY_RELEASE_TRUST_FILE`) and no worker/team/parent-task

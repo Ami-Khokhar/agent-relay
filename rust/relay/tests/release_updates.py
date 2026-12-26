@@ -15,6 +15,7 @@ import calendar
 import errno
 import hashlib
 import http.client
+import io
 import json
 import os
 import sqlite3
@@ -26,6 +27,7 @@ import select
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -66,6 +68,8 @@ def rfc(epoch):
 
 
 class ReleaseUpdates(unittest.TestCase):
+    declared_size = None  # overrides the signed artifact size
+
     @classmethod
     def setUpClass(cls):
         if not BINARY.exists():
@@ -122,7 +126,7 @@ class ReleaseUpdates(unittest.TestCase):
             'platform': self.platform,
             'artifact': {'name': self.artifact_name,
                          'sha256': hashlib.sha256(self.artifact_bytes).hexdigest(),
-                         'size': len(self.artifact_bytes)},
+                         'size': self.declared_size or len(self.artifact_bytes)},
             'manifest': {'name': 'agent-relay-manifest.json',
                          'sha256': hashlib.sha256(mbytes).hexdigest()},
             'severity': severity, 'category': category,
@@ -846,11 +850,11 @@ class ReleaseUpdates(unittest.TestCase):
         self.assertIn(b'Update available: 1.10.0', tty_updates())
         self.assertNotIn(b'Update available:', tty_updates())
 
-    def approve_via_pty(self, digest, version, commit, now):
+    def approve_via_pty(self, digest, version, commit, now, installation=None):
         master, slave = pty.openpty()
         proc = subprocess.Popen(
             [str(BINARY), 'release', 'approve-release', '--installation',
-             str(self.install), '--identity-digest', digest],
+             str(installation or self.install), '--identity-digest', digest],
             env=self.env(now), stdin=slave, stdout=slave, stderr=slave)
         os.close(slave)
         answers = iter([version, commit, 'approve'])
@@ -879,6 +883,155 @@ class ReleaseUpdates(unittest.TestCase):
             os.close(master)
         self.assertEqual(proc.returncode, 0, out.decode(errors='replace'))
         self.assertIn(b'Consent recorded', out)
+    # ---------- release download ----------
+    PACKAGE = ('agent-relay', 'artifactd', 'LICENSE', 'README.txt',
+               'install-native-service.sh', 'SHA256SUMS')
+
+    def approve_package(self, approve=True, files=PACKAGE):
+        """Publish a real archive and approve it for the binary's own installation,
+        which is what `release download` and `prepare-native` act for."""
+        stem = self.artifact_name.removesuffix('.tar.gz')
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode='w:gz') as archive:
+            for name in files:
+                info = tarfile.TarInfo(f'{stem}/{name}')
+                data = f'fixture {name}'.encode()
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+        self.artifact_bytes = buffer.getvalue()
+        self.publish_artifact(self.artifact_bytes)
+        payload = self.set_feed('1.3.0', 12, 'routine', 'feature', [], T0)
+        self.here = BINARY.resolve().parent
+        listing = json.loads(self.cli(
+            'release', 'updates', '--check', '--json', '--installation', str(self.here)).stdout)
+        digest = listing['pending'][0]['identityDigest']
+        if approve:
+            self.approve_via_pty(digest, '1.3.0', payload['commit'], T0, self.here)
+        (self.feed / 'access.log').unlink()
+        self.folder = self.state_home / 'agent-relay/downloads' / digest
+        return digest
+
+    def publish_artifact(self, data):
+        (self.feed / self.artifact_name).write_bytes(data)
+        (self.feed / self.artifact_name).chmod(0o600)
+
+    def refused(self, reason, **extra):
+        r = self.cli('release', 'download', expect=None, **extra)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn(reason, r.stderr)
+
+    def kept_files(self):
+        downloads = self.state_home / 'agent-relay/downloads'
+        return sorted(p.name for p in downloads.rglob('*') if p.is_file())
+
+    def test_download_keeps_the_approved_package_once(self):
+        digest = self.approve_package()
+        first = json.loads(self.cli('release', 'download').stdout)
+        archive, package = self.folder / self.artifact_name, Path(first['package'])
+        self.assertEqual((first['downloaded'], first['identityDigest'], first['tag']),
+                         (True, digest, 'v1.3.0'))
+        self.assertEqual(archive.read_bytes(), self.artifact_bytes)
+        self.assertEqual(package.parent, self.folder)  # prepare-native reads the archive beside it
+        self.assertEqual(sorted(p.name for p in package.iterdir()), sorted(self.PACKAGE))
+        self.assertEqual((package / 'LICENSE').read_bytes(), b'fixture LICENSE')
+        for path, mode in ((self.folder.parent, 0o700), (self.folder, 0o700), (package, 0o700),
+                           (archive, 0o600), (package / 'LICENSE', 0o600),
+                           (package / 'agent-relay', 0o700)):
+            self.assertEqual(path.stat().st_mode & 0o777, mode, path)
+        self.assertEqual(first['next'],
+                         f"'{BINARY}' release prepare-native --tag 'v1.3.0' "
+                         f"--package '{package}'")
+
+        second = json.loads(self.cli('release', 'download').stdout)
+        self.assertFalse(second['downloaded'])
+        self.assertEqual(self.access_log().count('artifact '), 1)
+
+    def test_download_accepts_a_package_from_before_artifactd(self):
+        files = [name for name in self.PACKAGE if name != 'artifactd']
+        self.approve_package(files=files)
+        package = Path(json.loads(self.cli('release', 'download').stdout)['package'])
+        self.assertEqual(sorted(p.name for p in package.iterdir()), sorted(files))
+
+    def test_a_killed_download_does_not_stop_the_next_one(self):
+        self.approve_package()
+        archive = Path(json.loads(self.cli('release', 'download').stdout)['artifact'])
+        archive.rename(archive.with_name(archive.name + '.partial'))
+        self.assertTrue(json.loads(self.cli('release', 'download').stdout)['downloaded'])
+        self.assertEqual(archive.read_bytes(), self.artifact_bytes)
+
+    def test_download_needs_a_current_approval(self):
+        digest = self.approve_package(approve=False)  # noticed is not approved
+        self.refused('not_approved')
+        self.assertEqual(self.access_log(), '')
+        self.approve_via_pty(digest, '1.3.0',
+                             hashlib.sha256(b'commit-1.3.0').hexdigest()[:40], T0, self.here)
+        self.cli('release', 'notice', '--action', 'cancel', '--identity-digest', digest,
+                 '--installation', str(self.here))
+        self.refused('not_approved')
+        self.assertEqual(self.access_log(), '')
+        self.assertEqual(self.kept_files(), [])
+
+    def test_download_refuses_bytes_that_are_not_the_signed_ones(self):
+        self.approve_package()
+        good = self.artifact_bytes
+        for data, reason in ((good[:-1] + bytes([good[-1] ^ 1]), 'sha256 does not match'),
+                             (good + b'x', 'larger than signed'),
+                             (good[:-1], 'size does not match')):
+            self.publish_artifact(data)
+            self.refused(reason)
+            self.assertEqual(self.kept_files(), [], reason)
+        self.publish_artifact(good)
+        self.cli('release', 'download')
+
+    def test_download_checks_free_space_before_reading(self):
+        self.declared_size = 2 ** 50
+        self.approve_package()
+        self.refused('insufficient_space_for_download')
+        self.assertNotIn('artifact ', self.access_log())
+
+    def test_download_refuses_metadata_that_changed_after_approval(self):
+        self.approve_package()
+        self.set_feed('1.3.0', 13, 'important', 'feature', [], T0)
+        self.refused('identity_changed')
+        self.assertNotIn('artifact ', self.access_log())
+
+    def test_download_refuses_metadata_for_another_platform(self):
+        self.approve_package()
+        self.platform = 'linux-x86_64' if self.platform != 'linux-x86_64' else 'linux-aarch64'
+        self.artifact_name = 'agent-relay-native-linux-{}.tar.gz'.format(
+            'x86_64' if self.platform == 'linux-x86_64' else 'arm64')
+        self.publish_artifact(self.artifact_bytes)
+        self.set_feed('1.3.0', 13, 'routine', 'feature', [], T0)
+        self.refused('not in the signed metadata for this host')
+        self.assertNotIn('artifact ', self.access_log())
+
+    def test_download_is_for_the_owner_only(self):
+        self.approve_package()
+        for name in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN',
+                     'AGENT_RELAY_PARENT_TASK_ID'):
+            self.refused('only to the relay owner', **{name: 'x'})
+        self.assertEqual(self.access_log(), '')
+
+    def test_approval_cancelled_during_the_download_keeps_nothing(self):
+        digest = self.approve_package()
+        proc = subprocess.Popen(
+            [str(BINARY), 'release', 'download'], stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+            env=self.env(AGENT_RELAY_RELEASE_FEED_DELAY_MS='4000'))
+        try:
+            deadline = time.monotonic() + 30
+            while 'artifact ' not in self.access_log():
+                self.assertLess(time.monotonic(), deadline, 'download never read the artifact')
+                time.sleep(0.05)
+            self.cli('release', 'notice', '--action', 'cancel', '--identity-digest', digest,
+                     '--installation', str(self.here))
+            out, err = proc.communicate(timeout=30)
+        finally:
+            proc.kill()
+            proc.wait()
+        self.assertNotEqual(proc.returncode, 0, out)
+        self.assertIn('not_approved', err)
+        self.assertEqual(self.kept_files(), [])
 
 
 if __name__ == '__main__':
