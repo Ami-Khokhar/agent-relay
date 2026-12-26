@@ -111,6 +111,13 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(body["questions"], [{"id": "q1", "teamId": self.team, "question": "Choose a date"}])
         self.assertNotIn("fictional private content", str(body))
 
+    def test_closing_a_team_takes_its_questions_off_the_waiting_list(self):
+        self.store.ask_user_question(self.team, "lead", "Ship on Friday?")
+        self.sign_in()
+        self.assertEqual(len(self.call("GET", "/summary")[1]["questions"]), 1)
+        self.store.close_run(self.team, "lead", "Done")
+        self.assertEqual(self.call("GET", "/summary")[1]["questions"], [])
+
     def test_summary_exposes_read_only_trace_metadata(self):
         first = self.store.assign(self.team, "lead", "worker", "private assignment")
         self.sign_in()

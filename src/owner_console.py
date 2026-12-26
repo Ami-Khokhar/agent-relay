@@ -78,6 +78,7 @@ def team_metadata(path, show_text=False):
                           **({"question": row["question"]} if show_text else {})}
                          for row in db.execute("""SELECT e.id,e.run_id,substr(e.body,1,2000) AS question
                              FROM user_questions q JOIN events e ON e.id=q.event_id
+                             JOIN runs r ON r.id=e.run_id AND r.closed=0
                              WHERE q.answer_event_id IS NULL AND e.kind='user_question'
                              ORDER BY e.seq DESC LIMIT 100""")
                          if named(row["id"]) and named(row["run_id"])]
