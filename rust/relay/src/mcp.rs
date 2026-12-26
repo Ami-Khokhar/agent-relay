@@ -393,14 +393,19 @@ fn workflow_call(
             args["workflowId"].as_str().unwrap().to_owned()
         };
         let start = std::time::Instant::now();
-        let limit = ms.min(600_000);
+        // The relay's limit, not this process's: a wait above it is clamped, never raised.
+        let max_wait = crate::client::request("GET", "/healthz", None)
+            .ok()
+            .and_then(|health| health["limits"]["maxWaitMs"].as_u64())
+            .unwrap_or(600_000);
+        let limit = ms.min(max_wait);
         while !id.is_empty()
             && matches!(value["status"].as_str(), Some("queued" | "running"))
             && start.elapsed().as_millis() < limit as u128
         {
             let remaining = limit
                 .saturating_sub(start.elapsed().as_millis() as u64)
-                .clamp(1, 5000);
+                .clamp(1, max_wait.clamp(1, 5000));
             let mut p = format!("/v1/workflows/{}?waitMs={remaining}", encode(&id));
             if !query.is_empty() {
                 p.push('&');

@@ -2,6 +2,9 @@ use regex::Regex;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
+pub(crate) const MAX_STEPS: usize = 64;
+pub(crate) const MAX_FOREACH: usize = 32;
+
 fn templates(s: &str) -> Result<Vec<String>, String> {
     let re = Regex::new(r"\{\{\s*([^{}]*?)\s*\}\}").unwrap();
     let rest = re.replace_all(s, "");
@@ -36,8 +39,8 @@ pub fn validate(spec: &Value) -> Result<(), String> {
         .and_then(Value::as_array)
         .filter(|s| !s.is_empty())
         .ok_or("steps must be a non-empty array")?;
-    if steps.len() > 64 {
-        return Err("steps exceeds limit of 64".into());
+    if steps.len() > MAX_STEPS {
+        return Err(format!("steps exceeds limit of {MAX_STEPS}"));
     }
     let id_re = Regex::new(r"^[A-Za-z0-9_.~-]{1,128}$").unwrap();
     let mut deps: HashMap<String, Vec<String>> = HashMap::new();
@@ -103,8 +106,8 @@ pub fn validate(spec: &Value) -> Result<(), String> {
                 .as_array()
                 .filter(|a| !a.is_empty())
                 .ok_or("invalid foreach")?;
-            if a.len() > 32 {
-                return Err("foreach exceeds limit of 32".into());
+            if a.len() > MAX_FOREACH {
+                return Err(format!("foreach exceeds limit of {MAX_FOREACH}"));
             }
             if !a.iter().all(|x| {
                 x.as_str()

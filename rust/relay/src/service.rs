@@ -29,6 +29,13 @@ fn positive_env(name: &str, legacy: &str, default: u64) -> u64 {
         .filter(|n| *n > 0)
         .unwrap_or(default)
 }
+fn max_role_prompt() -> u64 {
+    positive_env(
+        "AGENT_RELAY_MAX_ROLE_PROMPT_BYTES",
+        "A2A_RELAY_MAX_ROLE_PROMPT_BYTES",
+        32768,
+    )
+}
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id
@@ -46,11 +53,7 @@ fn load_roles(config: &Value, base: &Path) -> Result<serde_json::Map<String, Val
         Some(Value::Object(raw)) => raw,
         _ => return Err("Invalid roles: config.roles must be an object".into()),
     };
-    let max = positive_env(
-        "AGENT_RELAY_MAX_ROLE_PROMPT_BYTES",
-        "A2A_RELAY_MAX_ROLE_PROMPT_BYTES",
-        32768,
-    );
+    let max = max_role_prompt();
     for (id, spec) in raw {
         if !valid_id(id) {
             return Err(format!("Invalid role id: '{id}'"));
@@ -1645,7 +1648,7 @@ fn try_acquire_watch(active: &Arc<AtomicUsize>) -> Option<WatchPermit> {
 fn valid_wait_ms(value: Option<&String>) -> bool {
     value
         .and_then(|v| v.parse::<u64>().ok())
-        .is_some_and(|n| (1..=600000).contains(&n))
+        .is_some_and(|n| (1..=crate::engine::max_wait_ms()).contains(&n))
 }
 
 // Blocking-wait forms, recognized from the request line alone. POST
@@ -1682,7 +1685,7 @@ fn body_wait_is_blocking(bytes: &[u8]) -> bool {
     serde_json::from_slice::<Value>(bytes)
         .ok()
         .and_then(|body| body.get("waitMs").and_then(Value::as_u64))
-        .is_some_and(|n| (1..=600000).contains(&n))
+        .is_some_and(|n| (1..=crate::engine::max_wait_ms()).contains(&n))
 }
 
 fn respond_json(req: tiny_http::Request, status: u16, body: Value) {
@@ -1730,6 +1733,7 @@ pub fn run() -> Result<(), String> {
     let (agents, _) = load_registry()?;
     crate::preferences::resolved(None, None, None)?;
     crate::pressure::validate_settings()?;
+    crate::engine::max_wait_setting()?;
     let owner = Arc::new(crate::client::token()?);
     let state = env("AGENT_RELAY_STATE_DIR", "A2A_RELAY_STATE_DIR")
         .map(PathBuf::from)
@@ -1896,7 +1900,7 @@ pub fn run() -> Result<(), String> {
                     } else if path == "/healthz" && method == "GET" {
                         (
                             200,
-                            json!({"ok":true,"revision":{"commit":crate::revision::commit()},"schema":crate::release_schema::CURRENT_DATA_SCHEMA}),
+                            json!({"ok":true,"revision":{"commit":crate::revision::commit()},"schema":crate::release_schema::CURRENT_DATA_SCHEMA,"limits":engine.limits(max, max_role_prompt())}),
                         )
                     } else if !path.starts_with("/v1/") {
                         (404, json!({"error":"not_found"}))

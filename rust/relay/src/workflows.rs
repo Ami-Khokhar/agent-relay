@@ -5,6 +5,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Runs that may be unfinished at once.
+pub(crate) const MAX_ACTIVE: usize = 100;
 type Run = Arc<Mutex<Value>>;
 static ADMISSION: Mutex<()> = Mutex::new(());
 static LIVE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
@@ -504,7 +506,7 @@ pub fn route(
         if let Some(refusal) = crate::pressure::should_refuse(&crate::pressure::snapshot()) {
             return (503, refusal);
         }
-        if active_count() >= 100 {
+        if active_count() >= MAX_ACTIVE {
             return (503, json!({"error":"workflow_capacity_reached"}));
         }
         let id = {
@@ -660,7 +662,7 @@ pub fn route(
             return (200, public(&v, true, false));
         }
         drop(v);
-        if active_count() >= 100 {
+        if active_count() >= MAX_ACTIVE {
             return (503, json!({"error":"workflow_capacity_reached"}));
         }
         v = run.lock().unwrap();
@@ -683,12 +685,14 @@ pub fn route(
         return (200, public(&v, true, false));
     }
     if method == "GET" {
+        let max_wait = crate::engine::max_wait_ms();
         if let Some(wait) = query.get("waitMs") {
-            if !wait.parse::<u64>().is_ok_and(|n| n > 0) {
-                return (
-                    400,
-                    err("invalid_wait", "waitMs must be a positive integer"),
-                );
+            if !wait
+                .parse::<u64>()
+                .is_ok_and(|n| (1..=max_wait).contains(&n))
+            {
+                let message = format!("waitMs must be an integer from 1 to {max_wait}; GET /v1/tasks/:id?waitMs= waits on an existing task");
+                return (400, err("invalid_wait", &message));
             }
         }
         if path.ends_with("/wait") || query.contains_key("waitMs") {
@@ -699,7 +703,7 @@ pub fn route(
                         .or_else(|| query.get("timeoutMs"))
                         .and_then(|s| s.parse::<u64>().ok())
                         .unwrap_or(30000)
-                        .min(600000),
+                        .min(max_wait),
                 );
             while Instant::now() < deadline {
                 if ["completed", "failed", "cancelled"]

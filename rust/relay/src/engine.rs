@@ -183,6 +183,33 @@ fn limit(name: &str, legacy: &str, default: u64) -> u64 {
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
 }
+/// `AGENT_RELAY_MAX_WAIT_MS`, refused as `_positive_int` in src/server.py refuses it.
+pub(crate) fn max_wait_setting() -> Result<u64, String> {
+    let names = ["AGENT_RELAY_MAX_WAIT_MS", "A2A_RELAY_MAX_WAIT_MS"];
+    let Some(raw) = crate::client::env_first(&names) else {
+        return Ok(600_000);
+    };
+    let wait = raw.trim().parse().ok().filter(|n| *n > 0);
+    wait.ok_or_else(|| format!("{} must be a positive integer", names[0]))
+}
+/// The longest wait one request may ask for. The daemon checks the setting before it serves.
+pub(crate) fn max_wait_ms() -> u64 {
+    max_wait_setting().unwrap_or(600_000)
+}
+fn max_command_input() -> u64 {
+    limit(
+        "AGENT_RELAY_MAX_COMMAND_INPUT_BYTES",
+        "A2A_RELAY_MAX_COMMAND_INPUT_BYTES",
+        65536,
+    )
+    .max(1)
+}
+fn max_timeout() -> u64 {
+    limit("AGENT_RELAY_MAX_TIMEOUT_MS", "A2A_RELAY_MAX_TIMEOUT_MS", 0)
+}
+fn max_stored_tasks() -> u64 {
+    limit("AGENT_RELAY_MAX_TASKS", "A2A_RELAY_MAX_TASKS", 1000).max(1)
+}
 fn max_depth() -> u64 {
     limit(
         "AGENT_RELAY_MAX_DELEGATION_DEPTH",
@@ -270,12 +297,7 @@ fn input_overflow(agent: &Value, role: Option<&Value>, body: &Value) -> Option<(
     if agent["type"] != "command" {
         return None;
     }
-    let max = limit(
-        "AGENT_RELAY_MAX_COMMAND_INPUT_BYTES",
-        "A2A_RELAY_MAX_COMMAND_INPUT_BYTES",
-        65536,
-    )
-    .max(1) as usize;
+    let max = max_command_input() as usize;
     let input = body["input"].as_str()?;
     if input.len() > max {
         return Some((413, json!({"error":"command_input_too_large"})));
@@ -981,6 +1003,27 @@ impl Engine {
             RouteContext::Team(team),
         )
     }
+    /// `limits` on /healthz, as `_limits` in src/server.py names them, with what applies here.
+    pub fn limits(&self, max_body: u64, max_role_prompt: u64) -> Value {
+        json!({
+            "timeoutMs": default_timeout(),
+            "maxTimeoutMs": Some(max_timeout()).filter(|n| *n > 0),
+            "maxWaitMs": max_wait_ms(),
+            "maxBodyBytes": max_body,
+            "maxCommandInputBytes": max_command_input(),
+            "maxRolePromptBytes": max_role_prompt,
+            "maxOutputBytes": crate::adapter::LIMIT,
+            "maxTasks": max_stored_tasks(),
+            // Finished tasks leave only to make room; nothing expires them by age.
+            "taskRetentionMs": null,
+            "maxActive": self.max_active,
+            "maxSteps": crate::workflow_spec::MAX_STEPS,
+            "maxWorkflows": crate::workflows::MAX_ACTIVE,
+            "maxForEach": crate::workflow_spec::MAX_FOREACH,
+            "maxDelegationDepth": max_depth(),
+            "maxDelegatedTasks": max_tasks(),
+        })
+    }
     // Called while holding team_auth, the same lock used by dispatch and authentication.
     pub fn revoke_team(&self, run: &str) {
         let mut state = self.state.lock().unwrap();
@@ -1308,7 +1351,7 @@ impl Engine {
                     }
                 }
             }
-            let cap = limit("AGENT_RELAY_MAX_TIMEOUT_MS", "A2A_RELAY_MAX_TIMEOUT_MS", 0);
+            let cap = max_timeout();
             if body["timeoutMs"]
                 .as_u64()
                 .is_some_and(|n| n > i64::MAX as u64 || (cap > 0 && n > cap))
@@ -1393,7 +1436,7 @@ impl Engine {
             }
             request.as_object_mut().unwrap().remove("waitMs");
             if let Some(v) = body.get("waitMs") {
-                if v.as_u64().filter(|n| (1..=600000).contains(n)).is_none() {
+                if v.as_u64().filter(|n| (1..=max_wait_ms()).contains(n)).is_none() {
                     return (400, json!({"error":"invalid_wait"}));
                 }
             }
@@ -1552,8 +1595,7 @@ impl Engine {
                 body.get("notify").and_then(Value::as_str),
                 policy.as_ref().and_then(|p| p["notificationMode"].as_str()),
             );
-            let capacity =
-                limit("AGENT_RELAY_MAX_TASKS", "A2A_RELAY_MAX_TASKS", 1000).max(1) as usize;
+            let capacity = max_stored_tasks() as usize;
             if !queue_for_barrier && !make_room(&mut s, capacity) {
                 return (429, json!({"error":"queue_full"}));
             }
@@ -1836,7 +1878,7 @@ impl Engine {
                 if query.get("waitMs").is_some_and(|v| {
                     v.parse::<u64>()
                         .ok()
-                        .filter(|n| (1..=600000).contains(n))
+                        .filter(|n| (1..=max_wait_ms()).contains(n))
                         .is_none()
                 }) {
                     return (400, json!({"error":"invalid_wait"}));
