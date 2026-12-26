@@ -354,7 +354,7 @@ fn realpath(path: &str) -> std::path::PathBuf {
     real
 }
 /// A requested cwd, as the real directory inside the agent's cwd or allowedRoots it names.
-fn resolve_cwd(agent: &Value, requested: &Value) -> Result<String, (u16, Value)> {
+pub(crate) fn resolve_cwd(agent: &Value, requested: &Value) -> Result<String, (u16, Value)> {
     let refuse = |error: &str, message: String| Err((400, json!({"error":error,"message":message})));
     let not_directory = || {
         let text = requested.as_str().map_or_else(|| requested.to_string(), str::to_owned);

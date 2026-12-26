@@ -123,11 +123,6 @@ pub fn validate(spec: &Value) -> Result<(), String> {
                 return Err("invalid timeoutMs".into());
             }
         }
-        for key in ["cwd", "options", "readOnly"] {
-            if o.get(key).is_some_and(|v| !v.is_null()) {
-                return Err(format!("Step {id}: {key} is not supported"));
-            }
-        }
         if let Some(v) = o.get("failIfOutputMatches").filter(|v| !v.is_null()) {
             pattern(v)?;
         }
@@ -190,6 +185,41 @@ pub fn validate(spec: &Value) -> Result<(), String> {
                 return Err(format!("invalid template reference: {r}"));
             }
         }
+    }
+    Ok(())
+}
+/// The shape of the fields a step hands to its task, refused as src/workflows.py refuses them.
+pub fn step_fields(step: &Value, position: usize) -> Result<(), (&'static str, String)> {
+    let id = step["id"].as_str().unwrap_or("");
+    let cwd = &step["cwd"];
+    if !cwd.is_null() {
+        let Some(cwd) = cwd.as_str().filter(|s| !s.is_empty()) else {
+            return Err((
+                "invalid_cwd",
+                format!("Step {id}.cwd must be a non-empty string"),
+            ));
+        };
+        if cwd.contains('\0') {
+            return Err((
+                "invalid_cwd",
+                format!("steps[{position}].cwd must be a path that is UTF-8 text without a NUL"),
+            ));
+        }
+    }
+    let options = &step["options"];
+    if !options.is_null()
+        && !options
+            .as_object()
+            .is_some_and(|o| o.iter().all(|(k, v)| !k.is_empty() && v.is_string()))
+    {
+        return Err(("invalid_options", format!("Step {id}.options must be an object of option names to value strings; list_agents shows what each agent allows")));
+    }
+    // Present but not a boolean (even null) is refused: a safety flag must not fall back to writable.
+    if step.get("readOnly").is_some_and(|v| !v.is_boolean()) {
+        return Err((
+            "invalid_read_only",
+            format!("Step {id}.readOnly must be true or false"),
+        ));
     }
     Ok(())
 }
