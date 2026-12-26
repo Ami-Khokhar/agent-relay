@@ -16,6 +16,7 @@ mod doorway_server;
 mod doorway_sync;
 mod doorway_tools;
 mod engine;
+mod events;
 mod history_git;
 mod http_adapter;
 mod journal;
