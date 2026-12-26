@@ -192,6 +192,19 @@ class TeamAPI(unittest.TestCase):
                                    body={"participantId": "reviewer-a",
                                          "assignment": "edit"})[0], 403)
 
+    def test_tracked_requests_are_refused_instead_of_silently_dropped(self):
+        run_id = self.create_team()
+        path = "/v1/teams/" + run_id
+        for token in ("owner-secret", self.credential(run_id)):
+            status, body = self.call("GET", path + "/requests", token=token)
+            self.assertEqual((status, body["error"]), (400, "native_relay_required"))
+        before = server.TEAM_STORE.get_run(run_id)["events"]
+        for extra in ({"requestKind": "blocker"}, {"replyTo": "does-not-exist"}):
+            status, body = self.call("POST", path + "/messages", body={
+                "recipientId": "reviewer-a", "body": "Which schema?", **extra})
+            self.assertEqual((status, body["error"]), (400, "native_relay_required"), extra)
+        self.assertEqual(server.TEAM_STORE.get_run(run_id)["events"], before)
+
     def test_minting_replaces_the_participants_previous_credential(self):
         run_id = self.create_team()
         first = self.credential(run_id)
