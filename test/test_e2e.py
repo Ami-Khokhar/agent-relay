@@ -173,7 +173,7 @@ class EndToEndTests(unittest.TestCase):
         def proxy(request):
             length = int(request.headers.get("content-length", 0))
             body = request.rfile.read(length) if length else None
-            seen.append((request.command, request.path))
+            payload = json.loads(body.decode("utf-8")) if body else None
             headers = {"content-type": "application/json"}
             auth = request.headers.get("authorization")
             if auth:
@@ -182,27 +182,34 @@ class EndToEndTests(unittest.TestCase):
                                            method=request.command, headers=headers)
             try:
                 with urlrequest.urlopen(forwarded, timeout=15) as response:
-                    send_json(request, response.status,
-                              json.loads(response.read().decode("utf-8") or "null"))
+                    result = json.loads(response.read().decode("utf-8") or "null")
+                    seen.append((request.command, request.path, payload, result))
+                    send_json(request, response.status, result)
             except urlerror.HTTPError as exc:
-                send_json(request, exc.code, json.loads(exc.read().decode("utf-8") or "null"))
+                result = json.loads(exc.read().decode("utf-8") or "null")
+                seen.append((request.command, request.path, payload, result))
+                send_json(request, exc.code, result)
 
         server, port = start_http_server(proxy)
         client = McpClient(f"http://127.0.0.1:{port}")
         try:
-            started = time.monotonic()
             result = client.call_tool(
                 "delegate", {"agentId": "slow", "input": "x", "waitMs": 900000}, timeout=15)
-            elapsed = time.monotonic() - started
             self.assertNotIn("isError", result)
             task = result["structuredContent"]
             self.assertTrue(task["id"])
             self.assertEqual(task["waitMs"], 500)
             self.assertIs(task["waitClamped"], True)
             self.assertIs(task["waitExpired"], True)
-            # One clamped wait of 0.5 s, not the same wait twice.
-            self.assertLess(elapsed, 0.9)
-            self.assertEqual([path for method, path in seen
+            wait_posts = [(path, payload, response) for method, path, payload, response in seen
+                          if method == "POST" and payload and payload.get("waitMs") == 500]
+            self.assertEqual(len(wait_posts), 1, seen)
+            path, payload, response = wait_posts[0]
+            self.assertEqual(path, "/v1/tasks")
+            self.assertEqual(payload["waitMs"], 500)
+            self.assertEqual(response["id"], task["id"])
+            self.assertIn(response["status"], ("queued", "running"))
+            self.assertEqual([(method, path) for method, path, _, _ in seen
                               if method == "GET" and "waitMs=" in path], [])
             client.call_tool("cancel_task", {"taskId": task["id"]})
         finally:
