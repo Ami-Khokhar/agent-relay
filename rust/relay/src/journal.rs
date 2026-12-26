@@ -510,15 +510,17 @@ impl Journal {
             })
             .map_err(|e| e.to_string())
     }
+    /// `ancestorSessionId` is set only when every ancestor up to the root is in one session:
+    /// a worker may place a child in any session, so the parent alone proves nothing.
     #[rustfmt::skip]
     pub fn outcome_for_task(&self, task_id: &str) -> Result<Option<Value>, String> {
         let db = self.db.lock().map_err(|e| e.to_string())?;
-        db.query_row("SELECT t.sessionId, t.agentId, t.status, t.notify, o.id, o.delegator, o.status, o.stale, o.acknowledgedAt, t.parentTaskId, (SELECT sessionId FROM tasks WHERE id = t.parentTaskId) FROM tasks t LEFT JOIN task_outcomes o ON o.taskId = t.id WHERE t.id = ?1", [task_id], |r| {
+        db.query_row("SELECT t.sessionId, t.agentId, t.status, t.notify, o.id, o.delegator, o.status, o.stale, o.acknowledgedAt, t.parentTaskId, (WITH RECURSIVE a(id, parentTaskId, sessionId) AS (SELECT id, parentTaskId, sessionId FROM tasks WHERE id = t.parentTaskId UNION SELECT p.id, p.parentTaskId, p.sessionId FROM tasks p JOIN a ON p.id = a.parentTaskId) SELECT CASE WHEN COUNT(sessionId) = COUNT(*) AND COUNT(DISTINCT sessionId) = 1 AND SUM(parentTaskId IS NULL) = 1 THEN MIN(sessionId) END FROM a) FROM tasks t LEFT JOIN task_outcomes o ON o.taskId = t.id WHERE t.id = ?1", [task_id], |r| {
             Ok(json!({"taskId": task_id, "sessionId": r.get::<_, Option<String>>(0)?, "agentId": r.get::<_, Option<String>>(1)?,
                 "taskStatus": r.get::<_, Option<String>>(2)?, "notify": r.get::<_, Option<String>>(3)?.unwrap_or_else(|| "all".into()),
                 "eventId": r.get::<_, Option<String>>(4)?, "delegator": r.get::<_, Option<String>>(5)?, "status": r.get::<_, Option<String>>(6)?,
                 "stale": r.get::<_, Option<i64>>(7)?.unwrap_or(0) != 0, "acknowledged": r.get::<_, Option<String>>(8)?.is_some(),
-                "parentTaskId": r.get::<_, Option<String>>(9)?, "parentSessionId": r.get::<_, Option<String>>(10)?}))
+                "parentTaskId": r.get::<_, Option<String>>(9)?, "ancestorSessionId": r.get::<_, Option<String>>(10)?}))
         }).optional().map_err(|e| e.to_string())
     }
     pub fn decode_outcome_cursor(&self, delegator: &str, cursor: &str) -> Result<i64, String> {

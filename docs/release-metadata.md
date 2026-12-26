@@ -34,6 +34,13 @@ The envelope is published as the release asset
 `agent-relay-release-metadata.json`. The checker downloads only that
 asset before consent (never a package artifact), verifies it as above,
 and keeps host-platform candidates only.
+A signed, unexpired release that is not newer than the installed version means
+the install is up to date, and the check succeeds. A signed release that has
+expired, or is behind the freshness sequence or highest known version, is
+skipped and listed with its reason under `skipped`. If every release is skipped,
+the check fails with the first reason, so a frozen feed is noticed. Any other
+rejection, including a bad signature or unknown key on any release, fails the
+whole check.
 
 For tests and fixtures only, `AGENT_RELAY_RELEASE_TRUST_FILE` points at a
 private 0600 owner-only file
