@@ -46,6 +46,10 @@ impl Store {
     pub fn stale_count(&self) -> Result<i64, String> {
         self.db.lock().map_err(|e| e.to_string())?.query_row("SELECT COUNT(*) FROM submissions WHERE stale=1 OR status='pending'", [], |r| r.get(0)).map_err(|e| e.to_string())
     }
+    /// Whether this peer submitted the local task, which entitles it to the task's events.
+    pub fn submitted_by(&self, peer_id: &str, task_id: &str) -> Result<bool, String> {
+        self.db.lock().map_err(|e| e.to_string())?.query_row("SELECT EXISTS(SELECT 1 FROM submissions WHERE peer_id=?1 AND local_task_id=?2)", params![peer_id, task_id], |r| r.get(0)).map_err(|e| e.to_string())
+    }
     pub fn by_remote(&self, remote_id: &str) -> Result<Option<(String, String)>, String> {
         self.db.lock().map_err(|e| e.to_string())?.query_row("SELECT peer_id, request_id FROM submissions WHERE local_task_id IS NULL AND remote_task_id=?1", [remote_id], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(|e| e.to_string())
     }
@@ -127,6 +131,7 @@ pub fn accept_peer_task(engine: &std::sync::Arc<crate::engine::Engine>, peer: &V
     let Some(db) = guard.as_ref() else { return (500, json!({"error":"remote_unavailable"})); };
     if let Ok(Some(existing)) = db.get(peer_id, request_id) {
         if let Some(local) = existing["localTaskId"].as_str() {
+            drop(guard);
             let (status, task) = engine.route("GET", &format!("/v1/tasks/{local}"), &Default::default(), json!({}), None);
             return (status, task);
         }
@@ -142,8 +147,23 @@ pub fn accept_peer_task(engine: &std::sync::Arc<crate::engine::Engine>, peer: &V
                 let _ = db.put(request_id, peer_id, &owner, task["id"].as_str(), task["id"].as_str(), task["status"].as_str().unwrap_or("queued"), &task);
             }
         }
+        send_earlier_events(task["id"].as_str().unwrap_or(""));
     }
     (status, task)
+}
+
+/// Events recorded before the submission row existed were withheld from a peer limited to
+/// projects. Offer them again; the outbound queue ignores what it already holds.
+fn send_earlier_events(task_id: &str) {
+    let events = match crate::events::store() {
+        Ok(guard) => guard.as_ref().map(|s| s.for_task(task_id)),
+        Err(e) => Some(Err(e)),
+    };
+    match events {
+        Some(Ok(events)) => events.iter().for_each(crate::peer_delivery::enqueue_local),
+        Some(Err(e)) => eprintln!("relay: earlier task events not sent: {e}"),
+        None => {}
+    }
 }
 
 pub fn cancel_remote(request_id: &str) -> (u16, Value) {
