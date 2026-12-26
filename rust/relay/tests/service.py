@@ -36,7 +36,15 @@ import team_history
 from teams import TeamStore
 from mcp_skills import PREFIX, VERSION, EXTENSION, URI_ROOT, FILES
 
-BIN = Path(__file__).resolve().parents[1] / 'target/debug/agent-relay'
+def _native_binary():
+    override = os.environ.get('AGENT_RELAY_NATIVE_BIN')
+    if override:
+        return Path(override)
+    target = Path(os.environ.get('CARGO_TARGET_DIR', Path(__file__).resolve().parents[1] / 'target'))
+    return target / 'debug/agent-relay'
+
+
+BIN = _native_binary()
 TOKEN = 'integration-test-token'
 
 
@@ -272,10 +280,16 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             def log_message(self, *args):
                 pass
         server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        # This fixture starts once per test, so keep server.shutdown polling short.
+        thread = threading.Thread(
+            target=lambda: server.serve_forever(poll_interval=0.02), daemon=True)
         thread.start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
+
+        def stop_server():
+            server.shutdown()
+            thread.join()
+            server.server_close()
+        self.addCleanup(stop_server)
         # Reserve the daemon port only after the adapter server has bound,
         # and hold the reservation until just before the daemon binds it.
         # Picking and freeing a port first let the adapter take the same
@@ -327,6 +341,8 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                         AGENT_ARTIFACTS_DIR=str(Path(self.tmp.name) / 'artifacts'),
                         AGENT_RELAY_AGENTS_FILE=str(agents), A2A_AGENTS_FILE=str(agents),
                         AGENT_RELAY_MAX_ACTIVE='1',
+                        # An empty path turns a probe off: a busy machine would refuse every workflow.
+                        AGENT_RELAY_SYSCTL='', AGENT_RELAY_PMSET='',
                         AGENT_RELAY_PREFERENCES_FILE=str(Path(self.tmp.name) / 'preferences.json'))
         # The daemon must start as owner; a caller shell's worker tokens and relay URL are not the test's.
         for key in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID', 'AGENT_RELAY_URL'):
@@ -4303,6 +4319,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         (orphan / 'ignored').unlink()
         self.assertEqual(self.request('POST', '/v1/tasks/' + occupying['id'] + '/cancel', {})[0], 200)
         self.wait(occupying)
+        self.team_token_file.unlink(missing_ok=True)  # left by the first attempt's worker
         status, resumed = self.request('POST', path + '/resume', {'assignmentId': assignment})
         self.assertEqual(status, 202, resumed)
         self.assertEqual(resumed['checkpoint'], checkpoint)
@@ -4311,6 +4328,12 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertNotEqual(resumed['attempt']['id'], prior)
         self.assertEqual(self.request('POST', path + '/resume', {'assignmentId': assignment})[1]['error'], 'resume_not_interrupted')
         self.assertEqual(len(store.list_attempts(run_id)), 2)
+        # The worker writes its token into self.tmp as it starts. Let it finish
+        # that before cleanup deletes the directory.
+        deadline = time.monotonic() + 5
+        while not self.team_token_file.exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertTrue(self.team_token_file.exists(), 'resumed worker did not start')
 
     def _auto_resume_fixture(self, objective):
         self.init_dispatch_repo()
@@ -4377,8 +4400,10 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         status, repeated = self.request('POST', '/v1/tasks', task_request)
         self.assertEqual(status, 200)
         self.assertEqual(repeated['id'], first['id'])
-        for path, data in [('/v1/tasks', {'agentId': 'echo', 'input': 'new'}),
-                           ('/v1/workflows', {'steps': []}), ('/v1/teams/run/dispatch', {})]:
+        status, queued = self.request('POST', '/v1/tasks', {'agentId': 'echo', 'input': 'new'})
+        self.assertEqual(status, 202)
+        self.assertTrue(queued['durableQueued'])
+        for path, data in [('/v1/workflows', {'steps': []}), ('/v1/teams/run/dispatch', {})]:
             status, blocked = self.request('POST', path, data)
             self.assertEqual((status, blocked['error']), (503, 'drain_active'))
         wrong = {'transactionId': 'txn', 'revision': revision, 'capability': '0' * 64}
@@ -4400,7 +4425,9 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertTrue(self.request('POST', '/v1/admin/update/state')[1]['admissionClosed'])
         self.assertEqual(self.request('DELETE', '/v1/admin/update/drain', params)[0], 200)
         self.assertEqual(self.request('GET', '/v1/admin/update/drain?' + urlencode(params))[1]['error'], 'drain_not_held')
-        self.assertEqual(self.request('POST', '/v1/tasks', {'agentId': 'echo', 'input': 'new'})[1]['error'], 'update_barrier_active')
+        status, queued_barrier = self.request('POST', '/v1/tasks', {'agentId': 'echo', 'input': 'new'})
+        self.assertEqual(status, 202)
+        self.assertTrue(queued_barrier['durableQueued'])
         (state / 'update' / tx.JOURNAL_NAME).unlink()
         (state / 'update' / tx.BARRIER_NAME).unlink()
         self.assertFalse(self.request('POST', '/v1/admin/update/state')[1]['admissionClosed'])
@@ -4412,6 +4439,27 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         update_drain.release_drain(base, 'python-client', token=TOKEN,
                                    revision=revision, capability=acquired['capability'])
         self.assertEqual(self.request('POST', '/v1/tasks', {'agentId': 'echo', 'input': 'open'})[0], 202)
+
+    def test_intake_storage_full_returns_507_without_acknowledgement(self):
+        # Restart the daemon with the test-only storage fault injected.
+        self.stop()
+        self.env['AGENT_RELAY_INTAKE_FAULT'] = 'storage_full'
+        self.start()
+        status, body = self.request('POST', '/v1/tasks',
+                                     {'agentId': 'echo', 'input': 'full', 'requestId': 'fault-507'})
+        self.assertEqual((status, body.get('error')), (507, 'intake_storage_full'))
+        _, tasks = self.request('GET', '/v1/tasks')
+        self.assertEqual(tasks.get('tasks'), [], 'rejected submission created no task')
+        status_body = self.request('GET', '/v1/status')[1]
+        self.assertEqual(status_body.get('durableQueued'), 0)
+        # Fault cleared: the same submission is accepted (retry contract).
+        self.stop()
+        self.env.pop('AGENT_RELAY_INTAKE_FAULT', None)
+        self.start()
+        status, created = self.request('POST', '/v1/tasks',
+                                        {'agentId': 'echo', 'input': 'full', 'requestId': 'fault-507'})
+        self.assertEqual(status, 202, created)
+        self.assertIn('id', created)
 
     def test_native_drain_counts_live_workflows(self):
         revision = self.request('GET', '/healthz', token=None)[1]['revision']['commit']

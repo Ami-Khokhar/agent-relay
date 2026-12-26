@@ -54,7 +54,6 @@ class ArtifactCoreTests(unittest.TestCase):
         caught.exception.close()
         return body
 
-    # ------------------------------------------------------------- #410 host
 
     def test_a_rebound_non_loopback_host_header_is_rejected(self):
         request = urlrequest.Request(self.service.base + "/healthz")
@@ -115,7 +114,6 @@ class ArtifactCoreTests(unittest.TestCase):
             self.assertEqual(artifact_store.content_base(),
                              f"http://[::1]:{artifact_store.CONTENT_PORT}")
 
-    # ------------------------------------------------------ #412 sessions
 
     def test_attach_ignores_a_client_supplied_role(self):
         artifact = self.publish(**{"as": "@pi-deepseek", "session": "s-origin"})
@@ -184,7 +182,6 @@ class ArtifactCoreTests(unittest.TestCase):
         self.assertEqual(shown["versions"][1]["session"], "s-two")
         self.assertIn("s-two", [item["id"] for item in shown["sessions"]])
 
-    # --------------------------------------------------------- #420 grammar
 
     def test_handles_that_a_mention_cannot_reach_are_rejected(self):
         for handle in ("@codex.", "@codex-", "@codex_"):
@@ -198,7 +195,6 @@ class ArtifactCoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             artifact_store.reply(comment["id"], 5)
 
-    # --------------------------------------------------- #425 inbox/wait
 
     def test_a_wait_timeout_reports_the_renewed_presence(self):
         artifact = self.publish()

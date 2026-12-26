@@ -693,9 +693,40 @@ fn route_api(
             "POST" => engine.update_gate.refresh(),
             _ => return (405, json!({"error":"method_not_allowed"})),
         };
+        if method == "POST" && barrier.is_none() {
+            let drain_engine = (*engine).clone();
+            std::thread::spawn(move || { drain_engine.drain_intake(); });
+        }
         return (
             200,
             json!({"admissionClosed":barrier.is_some(),"barrier":barrier}),
+        );
+    }
+    if path == "/v1/admin/update/idle" {
+        if !is_owner {
+            return (403, json!({"error":"forbidden"}));
+        }
+        if method != "GET" {
+            return (405, json!({"error":"method_not_allowed"}));
+        }
+        // Read-only probe: counts only, never acquires the drain hold, so
+        // admission stays open while an updater waits for idle.
+        let live = crate::workflows::live_guard();
+        let workflows = live.len();
+        let (active, queued) = engine.drain_counts();
+        drop(live);
+        let (durable_queued, _ambiguous) = engine.durable_counts();
+        let held = engine.update_gate.lock().drain.is_held();
+        return (
+            200,
+            crate::update_drain::idle_view(
+                crate::revision::commit(),
+                active,
+                queued,
+                workflows,
+                durable_queued,
+                held,
+            ),
         );
     }
     if path == "/v1/admin/update/drain" {
@@ -712,7 +743,7 @@ fn route_api(
         let workflows = live.len();
         let (active, queued) = engine.drain_counts();
         drop(live);
-        return guard.drain.route(
+        let result = guard.drain.route(
             method,
             query,
             &body,
@@ -721,6 +752,12 @@ fn route_api(
             queued,
             workflows,
         );
+        drop(guard);
+        if method == "DELETE" {
+            let drain_engine = (*engine).clone();
+            std::thread::spawn(move || { drain_engine.drain_intake(); });
+        }
+        return result;
     }
     let creates_work = method == "POST"
         && is_owner
@@ -1456,8 +1493,12 @@ pub fn run() -> Result<(), String> {
             {
                 eprintln!("relay: automatic team recovery failed: {e}");
             }
+            drop(guard);
+            let drain_engine = engine.clone();
+            std::thread::spawn(move || { drain_engine.drain_intake(); });
         }
     }
+    crate::release_notices::start_scheduled_checks();
     let stream_counts: StreamCounts = Arc::new(Mutex::new(HashMap::new()));
     let stream_cfg = stream_config();
     crate::team_wake::reconcile(engine.clone(), team_state.clone(), team_registry.clone());
@@ -1565,7 +1606,7 @@ pub fn run() -> Result<(), String> {
                     } else if path == "/healthz" && method == "GET" {
                         (
                             200,
-                            json!({"ok":true,"revision":{"commit":crate::revision::commit()}}),
+                            json!({"ok":true,"revision":{"commit":crate::revision::commit()},"schema":crate::release_schema::CURRENT_DATA_SCHEMA}),
                         )
                     } else if !path.starts_with("/v1/") {
                         (404, json!({"error":"not_found"}))

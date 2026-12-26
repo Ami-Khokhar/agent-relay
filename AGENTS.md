@@ -1,15 +1,54 @@
-# First change in Agent Relay
+# Agent Relay
+
+Local runtime that lets one owner delegate new tasks across coding-agent
+harnesses, keep addressed team and artifact messages, and retain authority over
+assignment, consent, and updates. Python in `src/` is the full relay on `main`.
+The native binary in `rust/relay/` is an opt-in client and daemon, not a drop-in
+replacement. `rust/` is the separate artifact daemon `artifactd`.
+
+Non-goals: resume a native harness session by default, public bind without an
+explicit operator choice, silent update activation, and treating a comment as a
+substitute for a type, test, or lint.
+
+## Ownership
+
+| Surface | Owner | Verify |
+|---|---|---|
+| Tasks, queue, adapters, pressure | `src/server.py`, `src/cli.py` | `python3 scripts/verify.py core` |
+| MCP | `src/mcp_server.py`, `src/mcp_skills.py` | `python3 scripts/verify.py mcp` |
+| Teams, worktrees, wake | `src/teams.py`, `src/team_*.py` | `python3 scripts/verify.py teams` |
+| Inbox / delivery | `src/delivery.py`, `src/inbox_cli.py` | `python3 scripts/verify.py delivery` |
+| Artifacts | `src/artifact_*.py`, `rust/` | `python3 scripts/verify.py artifacts` and `cargo test --locked --manifest-path rust/Cargo.toml` |
+| Console | `src/owner_console.py`, `src/console/` | `python3 scripts/verify.py doorway` and `node test/overlay.test.cjs` |
+| Doorway | `src/funnel_doorway.py`, `src/doorway_*.py` | `python3 scripts/verify.py doorway` |
+| Updater | `src/safe_update.py`, `src/update_*.py` | `python3 scripts/verify.py updates` |
+| Native relay | `rust/relay/` | `python3 scripts/verify.py native` after `cargo build --locked --manifest-path rust/relay/Cargo.toml` |
+
+Cutover state lives in [decisions](docs/decisions.md) (`D079`, `D080`,
+`D081`). Do not assume native parity with Python.
+
+## Invariants
+
+- HTTP and MCP share validation, error codes, and redaction. Owner tokens and
+  private worker output stay out of public responses.
+- Claims are durable before dispatch. A lost reply cannot launch twice.
+- Addressed messages stay acknowledged, pending, or under a live lease.
+- One writer holds `teams.lock` in a state folder.
+- Encode invariants in types, tests, or lints. A comment states why, never what.
+
+## First change
 
 1. Check `git status -sb` and the intended PR base. Find the behavior in the
    [development map](docs/development.md) and read its nearest test. Follow
    [source](src/AGENTS.md) and [test](test/AGENTS.md) guidance when editing there.
-2. From the repo root run `python3 scripts/verify.py fast`. To reproduce a
-   single case use a file and a name, for example
+2. From the repo root run `python3 scripts/verify.py fast`. Reproduce a single
+   case with a file and a name, for example
    `python3 scripts/verify.py test/test_native_worker.py -k queued_registry`.
+   Native changes use `python3 scripts/verify.py native`.
 3. Cover the change with a failing behavior test. Run the owning group after
    editing, for example `python3 scripts/verify.py src/funnel_doorway.py`.
-4. Before shipping run `python3 -m unittest discover -s test -p 'test_*.py'`
-   and `git diff --check`. Record skips, platform limits and the actual results.
+4. Before shipping run `python3 scripts/ci_tests.py` and `git diff --check`.
+   Record skips, platform limits and the actual results.
 
 Coding agents working in this repository should use
 [verify-work](.agents/skills/verify-work/SKILL.md) to assess evidence and product
