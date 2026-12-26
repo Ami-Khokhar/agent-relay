@@ -26,7 +26,15 @@ from relay_helpers import Relay, TOKEN, PYTHON  # noqa: E402
 from drain import Rehearsal  # noqa: E402,F401
 from transaction_status import Status  # noqa: E402,F401
 
-BINARY = ROOT / 'rust/relay/target/debug/agent-relay'
+def _native_binary():
+    override = os.environ.get('AGENT_RELAY_NATIVE_BIN')
+    if override:
+        return Path(override)
+    target = Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'rust/relay/target'))
+    return target / 'debug/agent-relay'
+
+
+BINARY = _native_binary()
 
 
 class ReleaseApproval(unittest.TestCase):

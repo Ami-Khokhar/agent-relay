@@ -1,5 +1,114 @@
 # Decisions
 
+## Index
+
+Stable IDs for agents. Status is `accepted` unless a later decision supersedes it.
+Read the matching prose section below before changing the named paths.
+
+| ID | Status | Decision | Paths |
+|---|---|---|---|
+| D001 | accepted | Owner history federates read views without replaying work | — |
+| D002 | accepted | Automatic resume is opt-in and the state folder has one writer | — |
+| D003 | accepted | A stopped team edit resumes from its branch tip on a new revision | — |
+| D004 | accepted | Communication capability is declared, recorded, and refused rather than silently degraded | — |
+| D005 | accepted | Ordered roles supersede the single-role worker contract | — |
+| D006 | accepted | A worker's MCP channel is a per-task file, and a read-only team token reaches only the message surface | — |
+| D007 | accepted | Team delivery is a watcher and a non-blocking read, not a resident adapter | — |
+| D008 | accepted | Delegation preferences guide planning and leave approval with the owner | — |
+| D009 | accepted | Named sessions persist grouping labels, not worker conversations (#468) | — |
+| D010 | accepted | Feedback drafts have one length bound: the published field caps | — |
+| D011 | accepted | `?tag=` is a repeatable all-match filter, and `model`/`tags` stay listing-only metadata | — |
+| D012 | accepted | Worker launchability uses an unlocked admission check | — |
+| D013 | accepted | The release-check timer can migrate independently of Relay services | — |
+| D014 | accepted | A failed foreach step keeps its JSON array output | — |
+| D015 | accepted | A resume continues the change feed instead of replaying it | — |
+| D016 | accepted | prepare-activation proves the checkout against the stage receipt's source commit | `scripts/update.sh`, `test/test_safe_update_acceptance.py` |
+| D017 | accepted | Temperature configuration errors stay visible and tests isolate owner probes | — |
+| D018 | accepted | The example network option declares only its enabling value | — |
+| D019 | accepted | Quota labels require task-error diagnostics and contextual HTTP status codes | — |
+| D020 | accepted | Workflow causes prioritize failed steps and diagnostic limit reports | — |
+| D021 | accepted | Pressure admission aliases share validation and cause-neutral refusal advice | — |
+| D022 | accepted | Release discovery is metadata-only | — |
+| D023 | accepted | Scheduled checks only offer release metadata | — |
+| D024 | accepted | The release notice cache serializes whole transactions behind a private sibling lock | — |
+| D025 | accepted | Non-POSIX notice caches retain atomic writes without transaction serialization | — |
+| D026 | accepted | Truncated release notes say so instead of ending mid-sentence | — |
+| D027 | accepted | A foreach step matches fail patterns per item | — |
+| D028 | accepted | Tests never read or consume the device notice cache | `src/mcp_server.py` |
+| D029 | accepted | The release-check timer's units carry no relay environment | `src/release_discovery.py` |
+| D030 | accepted | A state directory that cannot be made private refuses the update | — |
+| D031 | accepted | Release identity is resolved from canonical tag refs and consent is a private device-local record | — |
+| D032 | accepted | The update drain is a server-held shared lock with an opaque, transaction-bound capability | `src/safe_update.py` |
+| D033 | accepted | The holder's acquire may be repeated, and only its creator releases the drain | `src/safe_update.py` |
+| D034 | accepted | The activation transaction is a durable journal and a restart-surviving admission barrier | `src/update_transaction.py` |
+| D035 | accepted | Failed activation rolls back to the exact journaled revision, automatically, with the barrier until it is proven | `src/safe_update.py` |
+| D036 | superseded | A worker carries a role, and the role carries its instructions | — |
+| D037 | accepted | Terminal rollback recovery proves the live drain is gone | — |
+| D038 | accepted | Workflow summary previews stay bounded and selectors are checked before waiting | — |
+| D039 | accepted | Service inspection validates the executable the manager launches | — |
+| D040 | accepted | No MCP call waits unless the caller asks for a wait | — |
+| D041 | accepted | The update check runs when the session loads, and the last attempt is a record, not a log line | `scripts/update.sh`, `scripts/install-service.sh` |
+| D042 | accepted | A running MCP server says when the install changed under it, and never restarts itself | `src/server.py` |
+| D043 | accepted | Systemd environment inspection preserves logical directives | — |
+| D044 | accepted | Fresh instructions keep their original bound and invalid commit metadata stays unknown | — |
+| D045 | accepted | The local commit reader supports full SHA-256 IDs too | — |
+| D046 | accepted | needsPolicy changes admission, not the run outcome | — |
+| D047 | accepted | The installer writes one command into the per-user bin directory | `src/cli.py` |
+| D048 | accepted | The installed command reports the port it was installed with, and install never replaces a foreign file | — |
+| D049 | accepted | Malformed task and workflow text is refused before a codec can turn it into a 500 | — |
+| D050 | accepted | Every write to a live task dict holds LOCK | — |
+| D051 | accepted | A resume takes the same stored-run slot as a submission | — |
+| D052 | accepted | The trusted git allowlist names each platform's own installation | — |
+| D053 | accepted | A timed-out task's error carries both captured streams | — |
+| D054 | accepted | A timed-out wait is reported, never re-issued | — |
+| D055 | accepted | An evicted workflow run keeps its requestId so a replay never repeats its work | — |
+| D056 | accepted | The terminal journal write is ordered by what held admission closed | — |
+| D057 | accepted | Team collaboration separates lead authority from peer discussion | — |
+| D058 | accepted | Team coordination is durable; Git records selected project milestones | — |
+| D059 | accepted | Session replacement is explicit and editing workers have separate worktrees | — |
+| D060 | accepted | Addressed follow-ups use a durable sequence watermark and bounded defaults | — |
+| D061 | accepted | A remote client presents a bearer key, and the relay stores only its hash | — |
+| D062 | accepted | Continuity comes from resuming a harness session, not from a resident process | — |
+| D063 | accepted | A key's grant bounds unattended work, and only a writable grant needs one human yes | — |
+| D064 | accepted | A prefilled feedback link must fit the measured URL ceiling of the issue page | — |
+| D065 | accepted | A Bearer value is refused by shape, not by length alone | — |
+| D066 | accepted | The 2026-11-09 branch audit is resolved, with one branch retained | — |
+| D067 | accepted | Skills over MCP starts as an opt-in local stdio pilot | — |
+| D068 | accepted | A known doorway admission refusal is not an unknown dispatch | — |
+| D069 | accepted | Exercise outbound doorway delivery before introducing a hosted boundary | — |
+| D070 | accepted | Keep cloud job requests on a separate scoped MCP listener | — |
+| D071 | accepted | Pin native workers for public requests | — |
+| D072 | accepted | Run public ingress without the state owner's identity | — |
+| D073 | accepted | Rotate connector identity and retain archived request IDs | — |
+| D074 | accepted | Screen properties of open-ended tasks with TypeSafe Jev | — |
+| D075 | accepted | Explicitly grant screened task text separately from fixed jobs | — |
+| D076 | accepted | Give agents a short test loop before full verification | — |
+| D077 | accepted | Local MCP clients can discover Relay skills by default | — |
+| D078 | accepted | Bind ordinary worker MCP access to its live parent task | — |
+| D079 | accepted | Expose one read-only Relay status snapshot | — |
+| D080 | accepted | Rust native task wait limits | `rust/relay/` |
+| D081 | accepted | Python workflow history in the native relay | `rust/relay/` |
+| D082 | accepted | Native release discovery uses a fixed metadata endpoint | — |
+| D083 | accepted | Resume interrupted native team edits at recorded checkpoints | `rust/relay/` |
+| D084 | accepted | A team request resolves once through a validated reply link | — |
+| D085 | accepted | Notify MCP clients through connection-local task resource subscriptions | — |
+| D086 | accepted | Persist delegated task outcomes for the authenticated recipient | — |
+| D087 | accepted | Outcome replay uses a recipient-bound cursor and per-event acknowledgement | — |
+| D088 | accepted | A bound harness session is identified by a live probe, never by history alone | — |
+| D089 | accepted | Let delegators filter task outcome alerts by notification mode | — |
+| D090 | accepted | Cancel delegated branches through their lineage, without claiming remote stops | — |
+| D091 | accepted | Batch routine alerts and deliver urgent alerts immediately | — |
+| D092 | accepted | Outcome streaming replays the same pending rows over SSE, inclusively | — |
+| D093 | accepted | Outcome delivery surfaces share notification filtering | — |
+| D094 | accepted | A consented idle harness session resumes once per finished outcome, never by replay | — |
+| D095 | accepted | Explicit opt-in steering applies one update to a busy session at most once | — |
+| D096 | accepted | Session dispatch is delegator-bound, ledger-fail-closed and gated against races | — |
+| D097 | accepted | Native manifest validation uses caller-supplied expectations | — |
+| D098 | accepted | Native release staging consumes shared consent | — |
+| D099 | accepted | Native drain rehearsal requires independent staged proof | — |
+| D100 | accepted | Native source activation remains an internal primitive | — |
+| D101 | accepted | Native service boundaries keep environment values private | — |
+
 ## The accepting Relay is the only writer of a remote task
 
 A delegating peer stores a submission ID and a read-only projection. The Relay that accepts execution owns status, records that submission when the task is accepted, and is the only cancel target. Cancel requires `tasks.cancel` and is accepted only from the peer that submitted the task. Retrying a pending request ID resends to that owner; retrying an accepted ID returns the existing submission. A timeout leaves the projection pending or stale and never starts a second execution or transfers ownership. An accepted completion stays completed if a cancel arrives later. There is no automatic failover.
@@ -18,7 +127,7 @@ Delegators already receive durable task outcomes, but observers had no scoped wa
 
 ## A team request resolves once through a validated reply link
 
-A thread alone cannot say which of several requests in it a reply answered, so native team messages gain two nullable event columns: `request_kind` (`question`, `blocker`, `review_request`, `request`, derived from `kind` when `requestKind` is omitted) and `reply_to`. A reply names the request event ID, must stay in that thread, must be addressed to the request author, and may come only from the addressed recipient or the lead; the first valid reply resolves that request and a second is refused with `409 request_resolved`, while cross-team targets, non-requests, mismatched threads/recipients, and unauthorized repliers are refused without inserting anything. `GET /v1/teams/{teamId}/requests` (and MCP `get_team_requests`, also available to read-only participants, whose scope this extends by that one read) returns only unresolved requests the caller may see, and automatic relay turns never carry a request kind. Consequence: the link is opt-in native behavior — opening an existing database on a native write backfills legacy participant `question`/`request` rows as requests, the Python server ignores the new fields and keeps no requests endpoint, and a Python-opened request resolves only through a native `replyTo` reply.
+A thread alone cannot say which of several requests in it a reply answered, so native team messages gain two nullable event columns: `request_kind` (`question`, `blocker`, `review_request`, `request`, derived from `kind` when `requestKind` is omitted) and `reply_to`. A reply names the request event ID, must stay in that thread, must be addressed to the request author, and may come only from the addressed recipient or the lead; the first valid reply resolves that request and a second is refused with `409 request_resolved`, while cross-team targets, non-requests, mismatched threads/recipients, and unauthorized repliers are refused without inserting anything. `GET /v1/teams/{teamId}/requests` (and MCP `get_team_requests`, also available to read-only participants, whose scope this extends by that one read) returns only unresolved requests the caller may see, and automatic relay turns never carry a request kind. Consequence: the link is opt-in native behavior — opening an existing database on a native write backfills legacy participant `question`/`request` rows as requests, the Python server keeps no request state, so it refuses `requestKind`, `replyTo` and the requests endpoint with `400 native_relay_required` instead of dropping them, and a Python-opened request resolves only through a native `replyTo` reply.
 
 ## Owner history federates read views without replaying work
 
@@ -732,3 +841,65 @@ and property-list environment values are validated but never added to the
 receipt or transaction journal. Unsupported definitions fail closed. The
 macOS property-list conversion uses the system `plutil` executable, and the
 service boundary remains internal until an owner workflow connects it.
+
+## Incompatible upgrades snapshot before activation and restore on rollback
+
+Context: a candidate build that cannot read the current data schema can
+destroy application data while migrating, and the prior executable alone
+cannot undo that. Decision: when `readsDataSchemas` lacks
+`CURRENT_DATA_SCHEMA`, preflight snapshots the application databases
+(SQLite backup API, integrity-checked), affected config, and artifacts
+under the transaction directory with a digest manifest, refusing first on
+insufficient disk space; rollback verifies that manifest and restores only
+that transaction's snapshot alongside the prior executable. Consequence:
+updater-owned state (intake queue, notices, consent, device, locks) is
+excluded so queued durable work survives rollback, and a durable
+`activated` is never rolled back over committed user work.
+
+## Update seams join by manifest digest, unsigned offers store nothing
+
+Context: lanes A/B/C/D landed in parallel with three different identity
+namespaces (Lane A signed-payload digest, Lane B notice/approval keyed by
+that digest, Lane C native binding `identityDigest` from the legacy #697
+release identity). Decision (integration E): the signed-metadata check
+(CLI and console share `run_signed_check`) downloads only the
+`agent-relay-release-metadata.json` asset, verifies it with Lane A, and
+stores host-platform candidates; unsigned listings store nothing. Lane C
+authorizes activation by joining its binding to the Lane B store on
+manifest digest + target commit and requiring
+`approval_for_activation`; the binding's legacy digest is never the
+approval key, and approved `dataSchema`/`readsDataSchemas` come from the
+joined signed candidate. With no notice store present the legacy #697
+consent path stays authoritative; once a store exists, approval is
+required and fails closed by named error. Consequence: one approval
+record governs notice, staging, and activation, and the temporary
+unsigned-offer and read-only adapter seams are removed.
+
+## 2026-12-24 — Controlled release feed/clock are test-only (E2)
+
+The controlled feed (`AGENT_RELAY_RELEASE_FEED_DIR`), clock
+(`AGENT_RELAY_RELEASE_NOW`) and delay hooks exist so real CLI/console
+processes can be acceptance-tested. They are honored only with an
+explicit fixture trust file and no worker/team/task environment;
+otherwise the feed refuses and production defaults (GitHub HTTPS,
+compiled trust, system clock) apply. Consequence: acceptance gains
+real-process evidence without weakening production verification, and a
+misconfigured environment fails closed instead of silently fetching.
+
+## 2026-12-24 — Snapshot unless read and write schemas match; required snapshots and committed transfers fail closed
+
+This supersedes the compatibility rule in "Incompatible upgrades snapshot
+before activation and restore on rollback". A snapshot is skipped only when
+the candidate's declared `dataSchema` equals the running build's
+`CURRENT_DATA_SCHEMA` and its `readsDataSchemas` contains that schema; a
+candidate that can read the old schema while writing a new one still needs
+the backup because the prior release cannot read the migrated format.
+Preflight records `snapshotRequired` in the transaction journal before
+creating the snapshot and may not later downgrade it; rollback verifies the
+manifest exists (refusing before executable or data changes when required
+and missing) and verifies it before the swap. Committed durable transfers
+recovered after a restart repeat the same cancellation, submitter/worker/team
+authorization and compatibility checks as queued entries; rejected committed
+transfers are recorded `failed` with their reason and retired from recovery
+instead of being adopted. Consequence: a failed migration or restart cannot
+silently skip a required backup or bypass revocation checks.

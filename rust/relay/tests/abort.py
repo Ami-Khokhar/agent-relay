@@ -31,6 +31,9 @@ class Abort(unittest.TestCase):
             refs = [{'path': str(state / name), 'digest': hashlib.sha256((state / name).read_bytes()).hexdigest()} for name in ('consent.json', 'receipt.json')]
             record = dict(schema=tx.TRANSACTION_SCHEMA, transactionId='txn-test', phase='prepared', revision='b' * 40, binding=tx.install_fingerprint(state), state=refs, evidence=[], drain=dict(revision='b' * 40, capability='c' * 64))
             tx._write_journal(state, record)
+            snapshot = state / 'update' / 'txn-test' / 'snapshot'
+            snapshot.mkdir(parents=True, mode=0o700)
+            (snapshot / 'executions.sqlite3').write_text('copy of every task')
             mode = ['busy']
             calls = []
             class Handler(BaseHTTPRequestHandler):
@@ -106,6 +109,7 @@ class Abort(unittest.TestCase):
                 self.assertNotEqual(run().returncode, 0)
                 self.assertEqual(calls, [('POST', '/v1/admin/update/state')])
                 self.assertEqual(tx.read_journal(state), record)
+                self.assertTrue(snapshot.exists())
                 calls.clear()
                 mode[0] = 'idle'
                 result = run()
@@ -115,6 +119,7 @@ class Abort(unittest.TestCase):
                 self.assertIn(('DELETE', '/v1/admin/update/drain'), calls)
                 self.assertIsNone(tx.read_journal(state))
                 self.assertFalse((state / 'update' / tx.BARRIER_NAME).exists())
+                self.assertFalse(snapshot.exists())
                 # A missing barrier is rebuilt before proofs, and a failed
                 # refresh must be retried even though the rebuilt file exists.
                 tx._write_journal(state, record)
