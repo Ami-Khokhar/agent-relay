@@ -21,3 +21,7 @@ uuid = { version = "1", features = ["v4"] }
 regex = "1"
 sha2 = "0.10"
 tiny_http = "0.12"
+
+[profile.dev]
+# Keep backtrace locations while limiting binary size for update tests.
+debug = "line-tables-only"
