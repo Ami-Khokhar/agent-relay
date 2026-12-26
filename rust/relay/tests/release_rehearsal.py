@@ -45,8 +45,12 @@ class ReleaseRehearsal(unittest.TestCase):
         key = self.fx.root / 'rehearsal.seed'
         key.write_text(seed)
         key.chmod(0o600)
-        out = self.fx.root / 'published'
-        out.mkdir(exist_ok=True)
+        out = self.fx.root / f'published-{version}-{sequence}'
+        if out.exists():
+            for child in out.iterdir():
+                child.unlink()
+        else:
+            out.mkdir()
         env = os.environ.copy()
         env['CARGO_TARGET_DIR'] = str(ROOT / 'rust/relay/target')
         result = subprocess.run(
