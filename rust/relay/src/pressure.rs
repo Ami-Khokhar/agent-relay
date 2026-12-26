@@ -416,6 +416,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(target_os = "linux")] // macOS has these probes, so this would read the real machine
     fn linux_snapshot_reports_absent_probes_as_ok() {
         let reading = snapshot();
         assert_eq!(reading["verdict"], "ok");
