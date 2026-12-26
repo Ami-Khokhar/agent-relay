@@ -129,6 +129,21 @@ pub(crate) fn controlled_artifact_bytes(name: &str) -> Result<Option<Vec<u8>>, S
     Ok(Some(bytes))
 }
 
+/// Debug builds only: the answers `prepare-native` resolves a release from,
+/// read from the controlled feed. They pass the same checks as GitHub's.
+#[cfg(debug_assertions)]
+pub(crate) fn controlled_lookup(url: &str) -> Result<Option<Vec<u8>>, String> {
+    let Some(dir) = controlled_feed_dir()? else { return Ok(None) };
+    let name = if url.contains("/releases/tags/") {
+        "release.json"
+    } else if url.contains("/git/ref/tags/") {
+        "ref.json"
+    } else {
+        "agent-relay-manifest.json"
+    };
+    feed_read(&dir, name, 512 * 1024).map(Some)
+}
+
 fn feed_log(dir: &Path, line: &str) {
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).mode(0o600)
         .custom_flags(libc::O_NOFOLLOW).open(dir.join("access.log")) {

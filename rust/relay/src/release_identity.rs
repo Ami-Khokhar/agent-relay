@@ -73,6 +73,14 @@ pub(crate) fn fetch(url: &str, asset: bool) -> Result<Vec<u8>, String> {
     }
     Ok(bytes)
 }
+/// `fetch`, answered from the controlled feed in debug builds.
+pub(crate) fn lookup(url: &str, asset: bool) -> Result<Vec<u8>, String> {
+    #[cfg(debug_assertions)]
+    if let Some(bytes) = crate::release_notices::controlled_lookup(url)? {
+        return Ok(bytes);
+    }
+    fetch(url, asset)
+}
 fn object(raw: &[u8]) -> Result<Value, String> {
     let crate::release_manifest::Strict(value) =
         serde_json::from_slice(raw).map_err(|e| format!("invalid release JSON: {e}"))?;

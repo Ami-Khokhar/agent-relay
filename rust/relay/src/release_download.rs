@@ -162,6 +162,20 @@ fn unpack(archive: &Path, prefix: &str, package: &Path) -> Result<(), String> {
     fs::rename(&partial, package).map_err(|e| format!("cannot keep unpacked package: {e}"))
 }
 
+/// Other releases' downloads are done with, unless an update in progress may
+/// still point at one.
+fn remove_older(state: &Path, keep: &Path) {
+    if ["transaction.json", "acquisition-intent.json"].iter().any(|f| state.join("update").join(f).exists()) {
+        return;
+    }
+    let others = keep.parent().and_then(|d| fs::read_dir(d).ok());
+    for entry in others.into_iter().flatten().flatten() {
+        if entry.path() != keep {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
@@ -211,6 +225,7 @@ pub(crate) fn download() -> Result<Value, String> {
     let prefix = name.strip_suffix(".tar.gz").ok_or("release package is not a .tar.gz archive")?;
     let package = folder.join(prefix);
     unpack(&archive, prefix, &package)?;
+    remove_older(&state, &folder);
 
     let binary = std::env::current_exe().map_err(|e| e.to_string())?;
     let package = package.to_str().ok_or("package path is not UTF-8")?;
@@ -229,12 +244,15 @@ pub(crate) fn download() -> Result<Value, String> {
 pub(crate) fn install(wait: Duration) -> Result<Value, String> {
     use crate::release_package_operations::{activate_native, prepare_native};
     let binary = std::env::current_exe().map_err(|e| e.to_string())?;
-    chain(
+    let downloads = notices::owner_state_dir()?.join("downloads");
+    let installed = chain(
         &format!("{} release", quote(&binary.to_string_lossy())),
         download,
         |tag, package| prepare_native(tag, Path::new(package), None, wait),
         |transaction| activate_native(transaction, wait),
-    )
+    )?;
+    let _ = fs::remove_dir_all(downloads);
+    Ok(installed)
 }
 
 /// Stop at the first refusal and say what was left behind and how to go on.
@@ -259,6 +277,12 @@ fn chain(
     })?;
     let id = field(&prepared, "transactionId")?;
     apply(&id).map_err(|e| {
+        if e == crate::release_package_operations::ROLLED_BACK {
+            return format!(
+                "{e}\nThe old version is running again. To try once more, approve the release again \
+                 (`{release} updates` shows how), then run `{release} install`."
+            );
+        }
         format!(
             "{e}\nTransaction {id} did not activate. Run `{release} status-native`: while it is prepared, \
              `{release} apply-native --transaction-id {id}` retries it; `{release} recover-native {id}` \
@@ -316,5 +340,16 @@ mod tests {
         assert!(error.starts_with("unhealthy\n"), "{error}");
         assert!(error.contains("`relay release apply-native --transaction-id update-1`"), "{error}");
         assert!(error.contains("`relay release recover-native update-1`"), "{error}");
+
+        let error = chain(
+            "relay release",
+            fetched,
+            |_, _| Ok(json!({"transactionId": "update-1"})),
+            |_| Err(crate::release_package_operations::ROLLED_BACK.into()),
+        )
+        .unwrap_err();
+        assert!(error.contains("The old version is running again"), "{error}");
+        assert!(error.contains("approve the release again"), "{error}");
+        assert!(!error.contains("recover-native"), "{error}");
     }
 }

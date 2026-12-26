@@ -128,14 +128,17 @@ for the relay owner only and neither pauses nor restarts the relay.
 
 It prints JSON with `version`, `tag`, `identityDigest`, `downloaded`,
 `artifact`, `package` and `next`, the `release prepare-native` command to run.
-Old download folders are not removed.
+A download removes other releases' download folders unless an update
+transaction is recorded.
 
 `agent-relay release install [--wait-seconds N]` runs `download`, then
 `prepare-native` and `apply-native` for the approved release, with their waits
 for an idle relay (1-600 seconds each, default 120), approval checks and
 rollback. Run it with the installed package's `agent-relay` and the same
 `AGENT_RELAY_URL` and token settings those two commands need. It stops at the
-first refusal and says what was left and which command continues.
+first refusal and says what was left and which command continues. A new
+version that fails its health proof is rolled back and reported. A successful
+install removes the downloads.
 
 ## Severity rules (exact)
 
@@ -214,6 +217,10 @@ local controlled feed. It changes nothing in production:
 - `AGENT_RELAY_RELEASE_FEED_DELAY_MS`: optional fetch delay so
   concurrent-launch tests can overlap claims. It also delays an artifact
   read, so a test can change the approval during a download.
+
+Debug builds also answer the release lookups of `prepare-native` from the
+feed's `release.json`, `ref.json` and `agent-relay-manifest.json`, under the
+same checks as GitHub's answers.
 
 Both hooks are honored only with an explicit fixture trust file
 (`AGENT_RELAY_RELEASE_TRUST_FILE`) and no worker/team/parent-task

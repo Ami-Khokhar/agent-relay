@@ -4,6 +4,8 @@ import hashlib
 import http.client
 import http.server
 import calendar
+import contextlib
+import io
 import json
 import os
 import pty
@@ -14,6 +16,7 @@ import socket
 import socketserver
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -1120,7 +1123,7 @@ class NativeUpdateRegressions(unittest.TestCase):
                 schema_path = fixture.service_state / 'app-schema.json'
                 self.assertEqual(json.loads(schema_path.read_text())['schema'], 1)
                 fixture.write_release('1.3.0')
-                self.approve_schema_candidate(fixture, '1.3.0')
+                self.approve_candidate(fixture, '1.3.0')
                 artifact = fixture.candidate_package.parent / fixture.artifact_name
                 write_private(artifact, fixture.artifact_bytes)
                 transaction = fixture.prepare('1.3.0')
@@ -1200,7 +1203,7 @@ class NativeUpdateRegressions(unittest.TestCase):
         fixture.install()
         fixture.wait_ready()
         fixture.write_release('1.3.0')
-        self.approve_schema_candidate(fixture, '1.3.0', schema=1)
+        self.approve_candidate(fixture, '1.3.0', schema=1)
         write_private(fixture.candidate_package.parent / fixture.artifact_name, fixture.artifact_bytes)
         return fixture
 
@@ -1212,7 +1215,7 @@ class NativeUpdateRegressions(unittest.TestCase):
         self.assertEqual(self.release_listing(fixture)['approved']['version'], '1.3.0')
         self.assertIsNone(self.release_listing(fixture)['lastUpdate'])
         transaction = fixture.prepare('1.3.0')
-        self.approve_schema_candidate(fixture, '1.4.0', schema=1, sequence=22, approve=False)
+        self.approve_candidate(fixture, '1.4.0', schema=1, sequence=22, approve=False)
         self.assertEqual(self.release_listing(fixture)['pending'][0]['state'], 'newer_available')
         store = fixture.update_dir.parent / 'release-notices.sqlite3'
         with sqlite3.connect(store) as db:
@@ -1230,7 +1233,7 @@ class NativeUpdateRegressions(unittest.TestCase):
         self.assertEqual(fixture.installed.read_bytes(), fixture.candidate_bytes)
         self.assert_recorded(fixture, '1.3.0', 'activated')
         self.assertEqual(self.release_listing(fixture)['pending'][0]['state'], 'noticed')
-        self.approve_schema_candidate(fixture, '1.4.0', schema=1, sequence=22)
+        self.approve_candidate(fixture, '1.4.0', schema=1, sequence=22)
         self.assertEqual(self.release_listing(fixture)['approved']['version'], '1.4.0')
 
     def test_recovered_interrupted_update_is_recorded_as_failed(self):
@@ -1255,12 +1258,13 @@ class NativeUpdateRegressions(unittest.TestCase):
         finally:
             os.close(master)
             os.close(slave)
-        self.approve_schema_candidate(fixture, '1.3.0', schema=1)
+        self.approve_candidate(fixture, '1.3.0', schema=1)
         transaction = prepare('1.3.0')
         fixture.cli('release', 'apply-native', '--transaction-id', transaction, '--wait-seconds', '5')
         self.assert_recorded(fixture, '1.3.0', 'activated')
 
-    def approve_schema_candidate(self, fixture, version, schema=2, sequence=21, approve=True):
+    def approve_candidate(self, fixture, version, schema=2, sequence=21, approve=True,
+                          artifact_bytes=b'schema-2 fixture artifact'):
         example = ROOT / 'rust/relay/target/debug/examples/release_metadata_fixture'
         if not example.exists():
             subprocess.run(['cargo', 'build', '--locked', '--manifest-path',
@@ -1272,7 +1276,7 @@ class NativeUpdateRegressions(unittest.TestCase):
         pack_arch = 'x86_64' if arch == 'x86_64' else 'arm64'
         os_name = 'linux' if sys.platform.startswith('linux') else 'macos'
         fixture.artifact_name = f'agent-relay-native-{os_name}-{pack_arch}.tar.gz'
-        fixture.artifact_bytes = b'schema-2 fixture artifact'
+        fixture.artifact_bytes = artifact_bytes
         manifest = (fixture.root / 'manifest.json').read_bytes()
         now = calendar.timegm((2026, 12, 24, 12, 0, 0, 0, 0, 0))
         payload = {
@@ -1289,7 +1293,7 @@ class NativeUpdateRegressions(unittest.TestCase):
             'manifest': {'name': 'agent-relay-manifest.json',
                          'sha256': hashlib.sha256(manifest).hexdigest()},
             'severity': 'routine', 'category': 'feature', 'affectedVersions': [],
-            'notes': 'schema rollback fixture',
+            'notes': 'fixture release',
             'dataSchema': schema, 'readsDataSchemas': [schema],
         }
         payload_path = fixture.root / 'payload.json'
@@ -1346,6 +1350,94 @@ class NativeUpdateRegressions(unittest.TestCase):
             os.close(master)
         self.assertEqual(proc.returncode, 0, out_buf.decode(errors='replace'))
         fixture.env.update(env)
+
+    @contextlib.contextmanager
+    def install_fixture(self):
+        """An installed service with the next release approved and on the feed."""
+        previous, target = os.environ.get('RELAY_PREVIOUS_NATIVE_BINARY'), os.environ.get('RELAY_NATIVE_BINARY')
+        old = Path(previous or DEFAULT_BINARY).read_bytes()
+        new = Path(target).read_bytes() if target else old + b'\n# native update test build\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            fixture = NativeFixture(self, root, old, new)
+            try:
+                write_private(fixture.agents, json.dumps({'agents': [
+                    {'id': 'echo', 'type': 'command', 'command': '/bin/echo'},
+                    {'id': 'sleep', 'type': 'command', 'command': '/bin/sleep'}]}))
+                fixture.install()
+                fixture.prior = fixture.wait_ready()
+                fixture.write_release('1.3.0')
+                stem = 'agent-relay-native-{}-{}'.format(fixture.platform, fixture.arch)
+                packed = io.BytesIO()
+                with tarfile.open(fileobj=packed, mode='w:gz', compresslevel=1) as archive:
+                    archive.add(fixture.candidate_package, arcname=stem)
+                self.approve_candidate(fixture, '1.3.0', schema=1, artifact_bytes=packed.getvalue())
+                # What `prepare-native` asks GitHub for, served by the same feed.
+                feed = root / 'feed'
+                write_private(feed / 'release.json', json.dumps({
+                    'tag_name': '1.3.0', 'draft': False, 'prerelease': False, 'id': 1, 'published_at': 'now',
+                    'html_url': 'https://github.com/Ami-Khokhar/agent-relay/releases/tag/1.3.0',
+                    'assets': [{'name': 'agent-relay-manifest.json', 'id': 3, 'updated_at': 'now'}]}))
+                write_private(feed / 'ref.json', json.dumps({'object': {'type': 'commit', 'sha': fixture.target_commit}}))
+                write_private(feed / 'agent-relay-manifest.json', (root / 'manifest.json').read_bytes())
+                fixture.downloads = fixture.service_state / 'xdg/agent-relay/downloads'
+                yield fixture
+            finally:
+                fixture.cleanup()
+
+    def test_install_waits_for_work_then_runs_the_new_version(self):
+        with self.install_fixture() as fixture:
+            daemon = fixture.active[0]
+            status, task = fixture.request('POST', '/v1/tasks', {'agentId': 'sleep', 'input': '8'})
+            self.assertIn(status, (200, 202), task)
+
+            def task_status():
+                return fixture.request('GET', '/v1/tasks/' + task['id'])[1]['status']
+
+            deferred = fixture.cli('release', 'install', '--wait-seconds', '1', check=None, timeout=120)
+            self.assertNotEqual(deferred.returncode, 0, deferred.stdout)
+            self.assertIn('no executable was swapped', deferred.stderr)
+            self.assertEqual(task_status(), 'running')
+            self.assertIsNone(daemon.poll())
+            self.assertIs(fixture.active[0], daemon)
+            self.assertEqual(fixture.installed.read_bytes(), fixture.installed_bytes)
+            self.assertIsNone(json.loads(fixture.cli('release', 'status-native').stdout)['transaction'])
+
+            done = fixture.cli('release', 'install', '--wait-seconds', '30', timeout=120)
+            self.assertEqual(json.loads(done.stdout)['phase'], 'activated')
+            # The restarted daemon does not list finished tasks; its database keeps them.
+            with sqlite3.connect(fixture.service_state / 'executions.sqlite3') as db:
+                row = db.execute('SELECT status, finishedAt FROM tasks WHERE id=?', (task['id'],)).fetchone()
+            self.assertEqual(row[0], 'completed')
+            self.assertEqual(fixture.installed.read_bytes(), fixture.candidate_bytes)
+            self.assertIsNot(fixture.active[0], daemon)
+            self.assertEqual(fixture.wait_ready(fixture.target_commit), fixture.target_commit)
+            fixture.submit('after install')
+            self.assertFalse(fixture.downloads.exists(), 'an installed release leaves no download')
+
+    def test_install_of_an_unhealthy_release_ends_on_the_old_version(self):
+        with self.install_fixture() as fixture:
+            started = []
+
+            def fail_new_version():
+                if fixture.installed.read_bytes() == fixture.candidate_bytes:
+                    started.append(True)
+                    fixture.stop_active()
+
+            fixture.on_restart = fail_new_version
+            # A download left by an earlier release goes once this one is here.
+            (fixture.downloads / ('0' * 64)).mkdir(parents=True, mode=0o700)
+            fixture.downloads.chmod(0o700)
+            failed = fixture.cli('release', 'install', '--wait-seconds', '5', check=None, timeout=120)
+            fixture.on_restart = None
+            self.assertNotEqual(failed.returncode, 0, failed.stdout)
+            self.assertTrue(started, 'the new version must have been started')
+            self.assertIn('The old version is running again', failed.stderr)
+            self.assertEqual(fixture.installed.read_bytes(), fixture.installed_bytes)
+            self.assertEqual(fixture.wait_ready(fixture.prior), fixture.prior)
+            fixture.submit('after rollback')
+            self.assertIsNone(json.loads(fixture.cli('release', 'status-native').stdout)['transaction'])
+            self.assertEqual(len(list(fixture.downloads.iterdir())), 1)
 
     def test_intent_limit_boundary_status_and_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:
