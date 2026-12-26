@@ -68,7 +68,10 @@ fn main() {
         panic!("signing key file must be a private regular file");
     }
     let seed_hex = fs::read_to_string(&key_file).expect("signing key").trim().to_string();
-    assert!(release_metadata::is_lower_hex(&seed_hex, 64), "signing key must be 64 lowercase hex characters");
+    if !release_metadata::is_lower_hex(&seed_hex, 64) {
+        eprintln!("signing key must be 64 lowercase hex characters");
+        std::process::exit(1);
+    }
     let seed: Vec<u8> = (0..32)
         .map(|i| u8::from_str_radix(&seed_hex[2 * i..2 * i + 2], 16).expect("hex seed"))
         .collect();
