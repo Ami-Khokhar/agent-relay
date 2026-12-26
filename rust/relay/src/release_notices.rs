@@ -644,6 +644,8 @@ fn host_platform() -> Option<String> {
 pub(crate) fn fetch_signed_candidates(
     state: &Path, installation: &str, installed_version: &str, now: i64,
 ) -> Result<Vec<Candidate>, String> {
+    let trust = crate::release_metadata::TrustStore::from_env()?;
+    if trust.is_empty() { return Err("release trust contains no keys".into()); }
     // Controlled local feed (tests/acceptance only): same signed
     // verification path, private directory instead of GitHub HTTPS.
     // Every lookup/read is appended to `<feed>/access.log` so tests can
@@ -653,7 +655,6 @@ pub(crate) fn fetch_signed_candidates(
         feed_log(&dir, "lookup releases.json");
         let raw_list = feed_read(&dir, "releases.json", 512 * 1024)?;
         let releases = crate::release_discovery::read_releases(std::io::Cursor::new(raw_list))?;
-        let trust = crate::release_metadata::TrustStore::from_env()?;
         let fresh = a_freshness(state, installation)?;
         let now_time = UNIX_EPOCH + std::time::Duration::from_secs(now.max(0) as u64);
         let host = host_platform();
@@ -674,7 +675,6 @@ pub(crate) fn fetch_signed_candidates(
         return Ok(out);
     }
     let releases = crate::release_discovery::fetch_releases()?;
-    let trust = crate::release_metadata::TrustStore::from_env()?;
     let fresh = a_freshness(state, installation)?;
     let now_time = UNIX_EPOCH + std::time::Duration::from_secs(now.max(0) as u64);
     let host = host_platform();
@@ -730,6 +730,22 @@ pub(crate) fn run_signed_check(
     }
 }
 
+/// Start one quiet background checker for the lifetime of the owner service.
+/// Claiming in the persistent store coordinates this worker with manual checks
+/// and with other service processes for the same installation.
+pub(crate) fn start_scheduled_checks() {
+    let _ = std::thread::Builder::new().name("release-checks".into()).spawn(|| loop {
+        if crate::release_metadata::TrustStore::from_env().is_ok_and(|trust| !trust.is_empty()) {
+            if let (Ok(state), Ok(installation)) = (
+                crate::release_consent::state_dir(), default_installation(),
+            ) {
+                let _ = run_signed_check(&state, &installation, env!("CARGO_PKG_VERSION"), "scheduled", release_now());
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    });
+}
+
 /// Human-facing summary for CLI/console. Pure read: creates nothing.
 pub(crate) fn list_notice(state: &Path, installation: &str, installed_version: &str, now: i64) -> Result<Value, String> {
     let base = json!({
@@ -774,20 +790,21 @@ pub(crate) fn list_notice(state: &Path, installation: &str, installed_version: &
     }))
 }
 
-/// Record first human display (sets `last_notified_at` once) and re-show an expired snooze.
-pub(crate) fn mark_notified(state: &Path, installation: &str, identity_digest: &str, now: i64) -> Result<(), String> {
+/// Atomically claim a human display. A snoozed notice becomes eligible again
+/// when its deadline passes; only one concurrent caller can claim each display.
+pub(crate) fn mark_notified(state: &Path, installation: &str, identity_digest: &str, now: i64) -> Result<bool, String> {
     let _lock = lock(state)?;
     let db = open_store(state)?;
-    db.execute("UPDATE notices SET last_notified_at=COALESCE(last_notified_at,?), state=CASE WHEN state='snoozed' AND snooze_until<=? THEN 'noticed' ELSE state END WHERE installation=? AND identity_digest=?",
-        params![now, now, installation, identity_digest]).map_err(|e| e.to_string())?;
-    Ok(())
+    let changed = db.execute("UPDATE notices SET last_notified_at=?, state=CASE WHEN state='snoozed' THEN 'noticed' ELSE state END WHERE installation=? AND identity_digest=? AND state IN ('noticed','held','snoozed') AND (state!='snoozed' OR snooze_until<=?) AND (state='snoozed' OR last_notified_at IS NULL) AND EXISTS (SELECT 1 FROM installations WHERE installation=? AND enabled=1)",
+        params![now, installation, identity_digest, now, installation]).map_err(|e| e.to_string())?;
+    Ok(changed == 1)
 }
 
 pub(crate) fn snooze(state: &Path, installation: &str, identity_digest: &str, now: i64, surface: Surface) -> Result<Value, String> {
     let _lock = lock(state)?;
     let mut db = open_store(state)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
-    let changed = tx.execute("UPDATE notices SET state='snoozed',snooze_until=?,decided_at=? WHERE installation=? AND identity_digest=? AND state IN ('noticed','snoozed','newer_available')",
+    let changed = tx.execute("UPDATE notices SET state='snoozed',snooze_until=?,decided_at=?,last_notified_at=NULL WHERE installation=? AND identity_digest=? AND state IN ('noticed','snoozed','newer_available')",
         params![now + DAY, now, installation, identity_digest]).map_err(|e| e.to_string())?;
     if changed != 1 { return Err("notice_not_snoozable".into()); }
     decision(&tx, installation, Some(identity_digest), "snooze", now, surface, &json!({"snoozeUntil": now + DAY}))?;
@@ -1274,6 +1291,11 @@ mod tests {
         // After expiry it shows again.
         let list = list_notice(&state, "/inst", "1.0.0", now + DAY).unwrap();
         assert_eq!(list["pending"][0]["visible"], true);
+        assert!(mark_notified(&state, "/inst", &c.identity_digest, now + DAY).unwrap());
+        assert!(!mark_notified(&state, "/inst", &c.identity_digest, now + DAY).unwrap());
+        snooze(&state, "/inst", &c.identity_digest, now + DAY, Surface::Cli).unwrap();
+        assert!(!mark_notified(&state, "/inst", &c.identity_digest, now + DAY + 1).unwrap());
+        assert!(mark_notified(&state, "/inst", &c.identity_digest, now + 2 * DAY).unwrap());
         skip_version(&state, "/inst", &c.identity_digest, now, Surface::Console).unwrap();
         // Skipped version never prompts again, even as a new identity.
         let mut c2 = cand("1.2.0", 6, "routine", "bugfix");
@@ -1287,6 +1309,27 @@ mod tests {
         let list = list_notice(&state, "/inst", "1.0.0", now).unwrap();
         assert_eq!(list["enabled"], false);
         assert_eq!(list["skippedVersions"], json!(["1.2.0"]));
+        std::fs::remove_dir_all(&state).ok();
+    }
+
+    #[test]
+    fn scheduled_checks_respect_due_time_and_disable_without_fetching() {
+        let state = state_dir("scheduled-disabled");
+        let now = 1_700_000_000;
+        let calls = std::cell::Cell::new(0);
+        let check = |at| run_check(&state, "/inst", "1.0.0", "scheduled", at, Some(600), || {
+            calls.set(calls.get() + 1);
+            Ok(vec![])
+        }).unwrap();
+        assert_eq!(check(now)["outcome"], "success");
+        assert_eq!(check(now + DAY + 599)["outcome"], "not_due");
+        assert_eq!(calls.get(), 1);
+        set_enabled(&state, "/inst", false, now + DAY + 600, None).unwrap();
+        assert_eq!(check(now + DAY + 600)["outcome"], "disabled");
+        assert_eq!(calls.get(), 1);
+        set_enabled(&state, "/inst", true, now + DAY + 601, None).unwrap();
+        assert_eq!(check(now + DAY + 601)["outcome"], "success");
+        assert_eq!(calls.get(), 2);
         std::fs::remove_dir_all(&state).ok();
     }
 

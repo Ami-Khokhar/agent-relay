@@ -12,6 +12,7 @@ before consent (feed access log), no unsolicited JSON/pipe output, TTY
 hint only, and console summary + CSRF/session actions.
 """
 import calendar
+import errno
 import hashlib
 import http.client
 import json
@@ -36,6 +37,18 @@ EXAMPLE = ROOT / 'rust/relay/target/debug/examples/release_metadata_fixture'
 SEED = '07' * 32
 T0 = calendar.timegm((2026, 12, 24, 12, 0, 0, 0, 0, 0))
 DAY = 86400
+
+
+def read_pty(master, timeout=0.2):
+    """Read one PTY chunk; return None on timeout and b'' on EOF/EIO."""
+    if not select.select([master], [], [], timeout)[0]:
+        return None
+    try:
+        return os.read(master, 4096)
+    except OSError as exc:
+        if exc.errno == errno.EIO:  # Linux PTY reports EIO after the slave closes.
+            return b''
+        raise
 
 
 def host_platform():
@@ -215,8 +228,13 @@ class ReleaseUpdates(unittest.TestCase):
         output = b''
         deadline = time.monotonic() + 15
         while b'One-time code:' not in output and time.monotonic() < deadline:
-            if select.select([master], [], [], .2)[0]:
-                output += os.read(master, 4096)
+            chunk = read_pty(master)
+            if chunk is None:
+                continue
+            if not chunk:
+                break
+            output += chunk
+        self.assertIn(b'One-time code:', output, output.decode(errors='replace'))
         code = re.search(rb'One-time code: ([A-Za-z0-9_-]+)', output).group(1).decode()
         self.console_origin = f'http://127.0.0.1:{port}'
         status, headers, body = self.console_request(
@@ -268,6 +286,30 @@ class ReleaseUpdates(unittest.TestCase):
         return json.loads(body)['release']
 
     # ---------- the flow ----------
+    def test_owner_service_schedules_signed_feed_check(self):
+        registry = self.root / 'agents.json'
+        registry.write_text(json.dumps({'agents': []}))
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
+        env = self.env(AGENT_RELAY_TOKEN='fixture-owner-token',
+                       AGENT_RELAY_PORT=str(port),
+                       AGENT_RELAY_STATE_DIR=str(self.root / 'service-state'),
+                       AGENT_RELAY_AGENTS_FILE=str(registry))
+        proc = subprocess.Popen([str(BINARY), 'serve'], env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and not self.access_log():
+                if proc.poll() is not None:
+                    self.fail(f'service exited: {proc.stderr.read().decode()}')
+                time.sleep(0.05)
+            self.assertIn('lookup releases.json', self.access_log())
+            self.assertNotIn('artifact ', self.access_log())
+        finally:
+            proc.terminate()
+            proc.communicate(timeout=10)
+
     def test_signed_discovery_notice_consent_lifecycle(self):
         # Concurrent manual checks: exactly one feed lookup, one notice.
         env = self.env(T0, AGENT_RELAY_RELEASE_FEED_DELAY_MS='1500')
@@ -442,28 +484,57 @@ class ReleaseUpdates(unittest.TestCase):
         self.assertIn('older', outcome.get('error', ''))
         self.assertEqual(self.pending(self.updates(now=T0 + DAY + 10), '1.9.0'), [])
 
-        # TTY hint only: piped stderr stays clean, PTY stderr gets the hint.
+        # The human hint always reads the binary's default installation. Give
+        # that installation a fresh, single-release fixture so earlier
+        # explicit-installation commands cannot consume or compete for it.
+        hint_at = T0 + DAY + 10
+        self.set_feed(version='1.10.0', sequence=1, severity='routine',
+                      category='feature', affected=[], now=hint_at)
+        checked = self.cli('release', 'updates', '--check', '--json',
+                           '--installed', '1.2.0', now=hint_at)
+        outcome = json.loads(checked.stdout)
+        self.assertEqual(outcome.get('outcome', outcome.get('checkOutcome')),
+                         'success', outcome)
+        default_listing = json.loads(self.cli(
+            'release', 'updates', '--json', '--installed', '1.2.0',
+            now=hint_at).stdout)
+        self.assertEqual([n['version'] for n in default_listing['pending']], ['1.10.0'])
+
+        # TTY hint only: pipes stay clean, the first eligible PTY claims it,
+        # and a repeated PTY command stays silent. Omit --installation so the
+        # command and maybe_hint() address the same default installation.
         piped = subprocess.run([str(BINARY), 'release', 'updates',
-                                '--installation', str(self.install)],
-                               env=self.env(T0 + DAY + 10), capture_output=True,
+                                '--installed', '1.2.0'],
+                               env=self.env(hint_at), capture_output=True,
                                text=True, timeout=60)
+        self.assertEqual(piped.returncode, 0, piped.stderr)
         self.assertNotIn('Update available:', piped.stderr)
-        master, slave = pty.openpty()
-        proc = subprocess.Popen([str(BINARY), 'release', 'updates',
-                                 '--installation', str(self.install)],
-                                env=self.env(T0 + DAY + 10), stdin=slave,
-                                stdout=slave, stderr=slave)
-        os.close(slave)
-        out = b''
-        try:
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline and proc.poll() is None:
-                if select.select([master], [], [], .2)[0]:
-                    out += os.read(master, 4096)
-        finally:
-            proc.wait(timeout=10)
-            os.close(master)
-        self.assertIn(b'Update available:', out)
+
+        def tty_updates():
+            master, slave = pty.openpty()
+            proc = subprocess.Popen([str(BINARY), 'release', 'updates',
+                                     '--installed', '1.2.0'],
+                                    env=self.env(hint_at), stdin=slave,
+                                    stdout=subprocess.DEVNULL, stderr=slave)
+            os.close(slave)
+            out = b''
+            try:
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    chunk = read_pty(master)
+                    if chunk is None:
+                        continue
+                    if not chunk:
+                        break
+                    out += chunk
+            finally:
+                proc.wait(timeout=10)
+                os.close(master)
+            self.assertEqual(proc.returncode, 0, out.decode(errors='replace'))
+            return out
+
+        self.assertIn(b'Update available: 1.10.0', tty_updates())
+        self.assertNotIn(b'Update available:', tty_updates())
 
     def approve_via_pty(self, digest, version, commit, now):
         master, slave = pty.openpty()
@@ -479,21 +550,20 @@ class ReleaseUpdates(unittest.TestCase):
             deadline = time.monotonic() + 30
             answered = 0
             while time.monotonic() < deadline:
-                if select.select([master], [], [], .2)[0]:
-                    chunk = os.read(master, 4096)
-                    if not chunk:
-                        break
-                    out += chunk
-                    while pattern.search(out):
-                        # count prompts seen; answer the next unanswered one
-                        seen = len(pattern.findall(out))
-                        if seen > answered:
-                            os.write(master, (next(answers) + '\n').encode())
-                            answered += 1
-                        else:
-                            break
-                if proc.poll() is not None:
+                chunk = read_pty(master)
+                if chunk is None:
+                    continue
+                if not chunk:
                     break
+                out += chunk
+                while pattern.search(out):
+                    # count prompts seen; answer the next unanswered one
+                    seen = len(pattern.findall(out))
+                    if seen > answered:
+                        os.write(master, (next(answers) + '\n').encode())
+                        answered += 1
+                    else:
+                        break
         finally:
             proc.wait(timeout=10)
             os.close(master)

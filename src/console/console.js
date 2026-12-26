@@ -164,8 +164,16 @@ function connect(){
 function releaseSection(){
   const r=snapshot.release;
   if(!r) return '<section aria-label="Relay updates"><h2>Updates</h2>'+line('Update status is not available in this Relay runtime.')+'</section>';
-  const items=r.pending.map(p=>row('Update '+p.version,p.state,'<p>'+esc(text(p.notes))+'</p>'+pairs([['Version',p.version],['Tag',p.tag],['Severity',p.severity],['Category',p.category],['Identity',p.identityDigest],['Next check',shownDate(r.nextCheckAt)]])+'<div class="actions">'+btn('Approve this release','release-approve','','data-digest="'+esc(p.identityDigest)+'" data-version="'+esc(p.version)+'"')+btn('Switch approval','release-switch','','data-digest="'+esc(p.identityDigest)+'" data-version="'+esc(p.version)+'"')+btn('Keep approved release','release-keep','','data-digest="'+esc(p.identityDigest)+'"')+btn('Remind tomorrow','release-snooze','','data-digest="'+esc(p.identityDigest)+'"')+btn('Skip this version','release-skip','','data-digest="'+esc(p.identityDigest)+'"')+btn('Cancel','release-cancel','danger','data-digest="'+esc(p.identityDigest)+'"')+'</div>',p.visible===true)).join('');
-  return '<section aria-label="Relay updates"><h2>Updates</h2>'+line('Current version '+esc(r.currentVersion)+'. '+(r.enabled?'Update checks are on.':'Update checks are off.')+' Last check '+shownDate(r.lastCheckAt)+', next check '+shownDate(r.nextCheckAt)+'.')+(items||line('This Relay is up to date.'))+'<div class="actions">'+btn('Check now','release-check')+'</div></section>';
+  const visible=r.pending.filter(p=>p.visible===true || (p.state==='newer_available' && r.approved));
+  const items=visible.map(p=>{
+    const attrs='data-digest="'+esc(p.identityDigest)+'" data-version="'+esc(p.version)+'"';
+    const eligible=['noticed','snoozed','newer_available'].includes(p.state);
+    const decisions=eligible?(r.approved?btn('Switch approval','release-switch','',attrs)+btn('Keep approved release','release-keep','',attrs):btn('Approve this release','release-approve','',attrs))+btn('Remind tomorrow','release-snooze','',attrs)+btn('Skip this version','release-skip','',attrs):'';
+    return row('Update '+p.version,p.state,'<p>'+esc(text(p.notes))+'</p>'+pairs([['Version',p.version],['Tag',p.tag],['Severity',p.severity],['Category',p.category],['Identity',p.identityDigest]])+'<div class="actions">'+decisions+btn('Cancel release','release-cancel','danger',attrs)+'</div>',true);
+  }).join('');
+  const approved=r.approved?row('Approved update '+r.approved.version,'approved',pairs([['Version',r.approved.version],['Identity',r.approved.identityDigest]])+'<div class="actions">'+btn('Cancel approval','release-cancel','danger','data-digest="'+esc(r.approved.identityDigest)+'"')+'</div>'):'';
+  const status=r.available===false?'Update status is unavailable.':r.failureCount>0?'The last update check failed.':!r.lastCheckAt?'No update check has completed yet.':r.pending.length?'Some update reminders are deferred.':r.approved?'An update is approved.':'No updates were found at the last check.';
+  return '<section aria-label="Relay updates"><h2>Updates</h2>'+line('Current version '+esc(r.currentVersion)+'. '+(r.enabled?'Update checks are on.':'Update checks are off.')+' Last check '+(r.lastCheckAt===null?'not recorded':shownDate(r.lastCheckAt))+', next check '+(r.nextCheckAt===null?'not scheduled':shownDate(r.nextCheckAt))+'.')+approved+items+(!items?line(status):'')+'<div class="actions">'+btn('Check now','release-check')+'</div></section>';
 }
 function board(){
   const available=snapshot.capabilities.teamBoard;
@@ -303,6 +311,14 @@ function showKey(key){
 async function commit(form){
   if(!action || !session || busy || loading || !snapshot) return;
   const generation=sessionGeneration;
+  if(action.op==='release-consent'){
+    const {endpoint,payload}=action;
+    busy=true;clearDialog();
+    try{await api('release/'+endpoint,'POST',payload);if(generation===sessionGeneration)publishNotice('Approval saved for version '+payload.version+'.');}
+    catch(e){if(generation===sessionGeneration){if(e.status===401){signedOut();connectionError='Session expired. Enter a new one-time launch code.';}else publishNotice('Approval not confirmed. Check current state before retrying.');}}
+    finally{if(generation===sessionGeneration){busy=false;await refresh({quiet:true});}}
+    return;
+  }
   const {op,key,job,profiles}=action, data=new FormData(form);
   const selected=data.getAll('profile').map(index=>profiles[Number(index)]);
   const fault=message=>{const node=dialog.querySelector('#action-error');if(node) node.textContent=message;};
@@ -363,8 +379,13 @@ document.addEventListener('click',async ev=>{
   if(act.startsWith('release-')&&snapshot){
     const ep=act.slice(8), payload=ep==='check'?{}:(ep==='approve'||ep==='switch')?{identityDigest:b.dataset.digest||'',version:b.dataset.version||'',confirm:true}:{identityDigest:b.dataset.digest||''};
     if(ep!=='check'&&!payload.identityDigest) return;
+    if(ep==='approve'||ep==='switch'){
+      if(!payload.version) return;
+      dialog.innerHTML='<h2 id="dialogtitle">Confirm update approval</h2><p>'+esc((ep==='switch'?'Replace the current approval and approve':'Approve')+' version '+payload.version+' for this installation? This approval applies to the exact release identity '+payload.identityDigest+'.')+'</p><form id="action-form"><div class="actions">'+btn('Cancel','close')+'<button class="btn primary" type="submit">Confirm approval</button></div></form>';
+      action={op:'release-consent',endpoint:ep,payload};dialog.showModal();return;
+    }
     busy=true;
-    try{await api('release/'+ep,'POST',payload);publishNotice('Update state saved.');}
+    try{const result=await api('release/'+ep,'POST',payload);publishNotice(ep==='check'&&result.checkOutcome!=='success'?'Update check did not complete. Check current state before retrying.':'Update state saved.');}
     catch(e){if(e.status===401){signedOut();connectionError='Session expired. Enter a new one-time launch code.';}else publishNotice('Change not confirmed. Check current state before retrying.');}
     finally{busy=false;await refresh({quiet:true});}
     return;
