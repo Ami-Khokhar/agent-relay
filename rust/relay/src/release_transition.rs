@@ -264,9 +264,25 @@ mod tests {
     #[test]
     fn rejects_wrong_transaction_phase_and_non_forward_transition() {
         let f = Fixture::new();
-        assert!(transition(&f.state, "other", "prepared", "draining", json!({})).is_err());
-        assert!(transition(&f.state, "tx", "draining", "quiescent", json!({})).is_err());
-        assert!(transition(&f.state, "tx", "prepared", "prepared", json!({})).is_err());
+        let barrier_path = f.state.join("update/admission-barrier.json");
+        let bytes = || {
+            [
+                fs::read(f.state.join("update/transaction.json")).unwrap(),
+                fs::read(&barrier_path).unwrap(),
+            ]
+        };
+        let refused = |transaction: &str, expected: &str, next: &str| {
+            let before = bytes();
+            assert!(transition(&f.state, transaction, expected, next, json!({})).is_err());
+            assert_eq!(bytes(), before);
+        };
+        refused("other", "prepared", "draining");
+        refused("tx", "draining", "quiescent");
+        refused("tx", "prepared", "prepared");
+        let mut foreign: Value = serde_json::from_slice(&bytes()[1]).unwrap();
+        foreign["transactionId"] = json!("other");
+        fs::write(&barrier_path, foreign.to_string()).unwrap();
+        refused("tx", "prepared", "draining");
     }
 
     #[test]
