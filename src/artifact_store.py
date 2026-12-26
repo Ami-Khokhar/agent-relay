@@ -645,9 +645,14 @@ def set_status(comment_id, status, author="owner"):
         artifact, comment = find_artifact_for_comment(comment_id)
         if comment is None:
             raise KeyError(comment_id)
+        reopening = status == "open" and comment.get("status") == "resolved"
         comment["status"] = status
         comment["resolvedBy"] = norm_handle(author, default=OWNER) if status == "resolved" else None
         comment["resolvedAt"] = now_iso() if status == "resolved" else None
+        if reopening:
+            comment["claims"] = {}
+            comment["deliveryClaims"] = {}
+            comment["deliveryAcks"] = {}
         save(artifact)
         return with_delivery(artifact, comment)
 
