@@ -79,9 +79,11 @@ fn load_roles(config: &Value, base: &Path) -> Result<serde_json::Map<String, Val
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| bad("promptFile must be a non-empty string".into()))?;
                 let path = base.join(file);
-                fs::read_to_string(&path).map_err(|e| {
+                let text = fs::read_to_string(&path).map_err(|e| {
                     bad(format!("cannot read promptFile {}: {e}", path.display()))
-                })?
+                })?;
+                // Python reads with universal newlines, and the role hash and pin cover the text.
+                text.replace("\r\n", "\n").replace('\r', "\n")
             }
             _ => return Err(bad("set exactly one of prompt or promptFile".into())),
         };
@@ -279,6 +281,7 @@ fn validate_registry(config: &Value, base: &Path) -> Result<Vec<Value>, String> 
     let roles = load_roles(config, base)?;
     let mut ids = std::collections::HashSet::new();
     for agent in &mut agents {
+        let raw = agent.clone();
         let obj = agent.as_object_mut().ok_or("invalid agent")?;
         // Python reads a null field as an absent one, except for communication, which it refuses.
         obj.retain(|k, v| !v.is_null() || k == "communication");
@@ -425,6 +428,10 @@ fn validate_registry(config: &Value, base: &Path) -> Result<Vec<Value>, String> 
         obj.insert("communication".into(), json!(communication));
         if obj.get("inputSeparator").is_some_and(|v| !v.is_string()) {
             return Err(format!("Invalid inputSeparator: {id}"));
+        }
+        if kind != "http" {
+            let entry = crate::doorway_pin::python_entry(&raw, obj, &roles);
+            obj.insert("_pinEntry".into(), entry);
         }
     }
     Ok(agents)
@@ -1663,6 +1670,19 @@ fn respond_json(req: tiny_http::Request, status: u16, body: Value) {
     let _ = req.respond(response);
 }
 
+/// The owner's registry, checked and resolved.
+pub(crate) fn load_agents() -> Result<Vec<Value>, String> {
+    let registry = env("AGENT_RELAY_AGENTS_FILE", "A2A_AGENTS_FILE")
+        .map(PathBuf::from)
+        .unwrap_or(home()?.join(".config/agent-relay/agents.json"));
+    let text = fs::read(&registry).map_err(|e| format!("registry: {e}"))?;
+    let config: Value = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
+    let base = registry.parent().filter(|p| !p.as_os_str().is_empty());
+    let mut agents = validate_registry(&config, base.unwrap_or(Path::new(".")))?;
+    crate::agent_options::order(&mut agents, &text)?;
+    Ok(agents)
+}
+
 pub fn run() -> Result<(), String> {
     let host = env("AGENT_RELAY_HOST", "A2A_RELAY_HOST").unwrap_or("127.0.0.1".into());
     if host != "127.0.0.1" && host != "localhost" && host != "::1" {
@@ -1685,14 +1705,7 @@ pub fn run() -> Result<(), String> {
             .unwrap_or(DEFAULT_BODY_READ_TIMEOUT_MS)
             .clamp(100, 60000),
     );
-    let registry = env("AGENT_RELAY_AGENTS_FILE", "A2A_AGENTS_FILE")
-        .map(PathBuf::from)
-        .unwrap_or(home()?.join(".config/agent-relay/agents.json"));
-    let text = fs::read(&registry).map_err(|e| format!("registry: {e}"))?;
-    let config: Value = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
-    let base = registry.parent().filter(|p| !p.as_os_str().is_empty());
-    let mut agents = validate_registry(&config, base.unwrap_or(Path::new(".")))?;
-    crate::agent_options::order(&mut agents, &text)?;
+    let agents = load_agents()?;
     crate::preferences::resolved(None, None, None)?;
     crate::pressure::validate_settings()?;
     let owner = Arc::new(crate::client::token()?);

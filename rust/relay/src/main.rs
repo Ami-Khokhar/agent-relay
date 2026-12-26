@@ -12,6 +12,7 @@ mod doorway_authority;
 mod doorway_dispatch;
 mod doorway_inbox;
 mod doorway_lifecycle;
+mod doorway_pin;
 mod doorway_read;
 mod doorway_server;
 mod doorway_sync;
@@ -125,6 +126,8 @@ enum Command {
         #[command(subcommand)]
         action: Release,
     },
+    /// Print the pin that binds a doorway profile to this worker and workspace
+    DoorwayPin { agent_id: String, cwd: String },
 }
 #[derive(Subcommand)]
 enum Release {
@@ -489,6 +492,15 @@ fn run_with(
     output: impl FnOnce(&Value, bool),
 ) -> Result<(), String> {
     let (value, pretty) = match c.command {
+        Command::DoorwayPin { agent_id, cwd } => {
+            let agents = service::load_agents()?;
+            let agent = agents
+                .iter()
+                .find(|a| a["id"] == agent_id.as_str())
+                .ok_or_else(|| format!("unknown agent: {agent_id}"))?;
+            println!("{}", doorway_pin::pin(agent, &cwd)?.0);
+            return Ok(());
+        }
         Command::Release {
             action: Release::Recover { transaction_id },
         } => {

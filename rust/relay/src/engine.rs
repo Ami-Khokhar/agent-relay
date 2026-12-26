@@ -755,6 +755,7 @@ impl Engine {
             let token = task.token.clone().unwrap_or_default();
             task.active = true;
             let data = task.data.clone();
+            let pin = task.request["doorwayPin"].as_str().map(str::to_owned);
             let cancel = task.cancel.clone();
             let delegator = task.delegator.clone();
             self.record_team(&data);
@@ -786,7 +787,10 @@ impl Engine {
             }
             let engine = self.clone();
             std::thread::spawn(move || {
-                let result = crate::adapter::run(&agent, &data, &token, &cancel);
+                let result = match pin {
+                    Some(pin) => crate::doorway_pin::run(agent, &data, &pin, &cancel),
+                    None => crate::adapter::run(&agent, &data, &token, &cancel),
+                };
                 let mut s = engine.state.lock().unwrap();
                 let mut finished: Option<String> = None;
                 if let Some(t) = s.tasks.get_mut(&id) {
@@ -1077,10 +1081,16 @@ impl Engine {
             let (durable, ambiguous) = self.durable_counts();
             return (200, json!({"active":s.active,"queued":s.queue.len(),"durableQueued":durable,"intakeAmbiguous":ambiguous}));
         }
-        if path == "/v1/tasks" && method == "POST" {
+        // A doorway job is a task submission with a pin, held to stricter rules.
+        let doorway = path == "/v1/doorway-tasks" && method == "POST";
+        if (path == "/v1/tasks" || doorway) && method == "POST" {
             let Some(obj) = body.as_object() else {
                 return (400, json!({"error":"invalid_request"}));
             };
+            let pinned = |k: &str| ["doorwayPin", "doorwayAuto", "doorwayState"].contains(&k);
+            if !doorway && obj.keys().any(|k| pinned(k)) {
+                return (400, json!({"error":"unknown_field","message":"doorway fields require /v1/doorway-tasks"}));
+            }
             for k in obj.keys() {
                 if ![
                         "agentId",
@@ -1097,6 +1107,7 @@ impl Engine {
                         "urgency",
                     ]
                     .contains(&k.as_str())
+                    && !pinned(k)
                 {
                     return (
                         400,
@@ -1131,6 +1142,12 @@ impl Engine {
             }
             if body["input"].as_str().filter(|s| !s.is_empty()).is_none() {
                 return (400, json!({"error":"input_required"}));
+            }
+            if doorway {
+                let entry = self.agents.iter().find(|a| a["id"] == agent).unwrap_or(&Value::Null);
+                if let Some(reason) = crate::doorway_pin::admission_refusal(entry, obj) {
+                    return (400, json!({"error":"doorway_policy_mismatch","message":reason}));
+                }
             }
             // A team prompt composes its participant's role itself, so no default applies to it.
             let role = self
@@ -1210,6 +1227,16 @@ impl Engine {
                 }
                 _ => None,
             };
+            if doorway {
+                let refusal = match crate::doorway_pin::pin(entry, cwd.as_deref().unwrap_or("")) {
+                    Ok((pin, _)) if body["doorwayPin"] == pin.as_str() => None,
+                    Ok(_) => Some("doorwayPin does not match the current registry and cwd".to_owned()),
+                    Err(reason) => Some(reason),
+                };
+                if let Some(message) = refusal {
+                    return (400, json!({"error":"doorway_policy_mismatch","message":message}));
+                }
+            }
             if read_only
                 && entry["type"] == "command"
                 && entry["readOnly"]["inputSeparator"].is_null()
@@ -1444,6 +1471,10 @@ impl Engine {
                 data["role"] = role["id"].clone();
                 let digest = Sha256::digest(role["instructions"].as_str().unwrap_or("").as_bytes());
                 data["rolePromptSha256"] = json!(format!("{digest:x}")[..12]);
+            }
+            // The pin is enforced from the stored request and, as in Python, not listed.
+            if let Some(data) = data.as_object_mut() {
+                data.retain(|k, _| !pinned(k));
             }
             // The request keeps the caller's spelling for replays; the task runs in the real path.
             if let Some(cwd) = cwd {

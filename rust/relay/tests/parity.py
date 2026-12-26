@@ -799,5 +799,102 @@ class OptionParity(unittest.TestCase):
                     self.assertIn(str(caught.exception), RegistryParity.refusal(self, path))
 
 
+class DoorwayPinParity(unittest.TestCase):
+    """The owner pins a worker once; both runtimes must compute and enforce the same pin."""
+    pair = RegistryParity.pair
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        (self.root / 'work').mkdir()
+        (self.root / 'link').symlink_to(self.root / 'work')
+        # A copy of the interpreter's launcher would not run, so the worker is a script of its own.
+        self.worker = self.root / 'worker'
+        self.worker.write_text(f'#!{PYTHON}\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n')
+        self.worker.chmod(0o755)
+        base = {'command': str(self.worker), 'cwd': str(self.root), 'allowedRoots': [str(self.root)],
+                'readOnly': {'args': ['--ro']}}
+        self.registry = {
+            'roles': {'reviewer': {'description': ' Reviews \u00e9 ', 'promptFile': 'role.md',
+                                   'inputHeader': ' Task: '}},
+            'agents': [{**base, 'id': 'pinned', 'role': 'reviewer', 'model': ' m ', 'tags': [' t '],
+                        'name': 'N\u00e9 \U0001f600 \x7f \x01', 'description': None,
+                        'env': {'B': '2', 'A': '1'}, 'options': {'z': {'on': []}, 'a': {'on': []}},
+                        'capabilities': {'custom': True}, 'timeoutMs': 20000},
+                       {**base, 'id': 'bare'},
+                       {**base, 'id': 'auto', 'readOnly': {'sandbox': True}},
+                       {'id': 'web', 'url': 'http://127.0.0.1:9'}]}
+        self.files = {'role.md': 'Review\r\nonly.\r\n'}
+        self.config = self.root / 'agents.json'
+        self.config.write_text(json.dumps(self.registry))
+        (self.root / 'role.md').write_bytes(self.files['role.md'].encode())
+
+    def pin(self, runtime, agent, cwd):
+        command = [PYTHON, str(ROOT / 'src/cli.py')] if runtime == 'python' else [str(BINARY)]
+        env = dict(os.environ, AGENT_RELAY_AGENTS_FILE=str(self.config), A2A_AGENTS_FILE=str(self.config))
+        return subprocess.run(command + ['doorway-pin', agent, str(cwd)], env=env, text=True,
+                              capture_output=True, timeout=15)
+
+    def test_doorway_pin_matches_python(self):
+        for agent, cwd in (('pinned', self.root / 'work'), ('pinned', self.root / 'link'), ('bare', self.root)):
+            with self.subTest(agent=agent, cwd=cwd):
+                expected, actual = self.pin('python', agent, cwd), self.pin('native', agent, cwd)
+                self.assertEqual((actual.returncode, actual.stdout), (0, expected.stdout), actual.stderr)
+        for agent, cwd in (('absent', self.root), ('web', self.root), ('bare', 'relative'),
+                           ('bare', self.root / 'missing'), ('bare', '/')):
+            with self.subTest(agent=agent, cwd=cwd):
+                expected, actual = self.pin('python', agent, cwd), self.pin('native', agent, cwd)
+                self.assertNotEqual(actual.returncode, 0)
+                self.assertIn(expected.stderr.strip().removeprefix('error: '), actual.stderr)
+
+    def test_a_python_pin_runs_a_doorway_task_like_python(self):
+        python, native = self.pair(self.registry, files=self.files)
+        work = str(self.root / 'work')
+        # Both daemons load their own copy of the registry; the role file is all that differs.
+        pin = self.pin('python', 'pinned', work).stdout.strip()
+        body = {'agentId': 'pinned', 'input': 'synthetic', 'cwd': work, 'readOnly': True,
+                'doorwayPin': pin, 'doorwayAuto': False, 'requestId': 'once'}
+        tasks = []
+        for relay in (python, native):
+            status, task = relay.request('POST', '/v1/doorway-tasks', body)
+            self.assertEqual(status, 202, task)
+            tasks.append(relay.wait_task(task['id']))
+            self.assertEqual(relay.request('POST', '/v1/doorway-tasks', body)[1]['id'], task['id'])
+        self.assertEqual(tasks[1]['output'], tasks[0]['output'])
+        self.assertNotIn('doorwayPin', tasks[1])
+        refused = ({'doorwayPin': 'f' * 64}, {'doorwayPin': 'short'}, {'readOnly': False}, {'cwd': 'x'},
+                   {'doorwayAuto': 'no'}, {'sessionId': 's'}, {'waitMs': 1},
+                   {'doorwayAuto': True, 'doorwayState': '/nowhere'}, {'agentId': 'bare'})
+        for case in refused:
+            with self.subTest(case=case):
+                expected, actual = [r.request('POST', '/v1/doorway-tasks', {**body, **case})
+                                    for r in (python, native)]
+                self.assertEqual(expected[0], 400, expected)
+                self.assertEqual(actual, expected)
+        self.assertEqual(native.submit(**body), python.submit(**body))
+        # The worker's bytes changed after the owner pinned them.
+        self.worker.write_text(self.worker.read_text() + '# changed\n')
+        later = {**body, 'requestId': 'later'}
+        expected, actual = [r.request('POST', '/v1/doorway-tasks', later) for r in (python, native)]
+        self.assertEqual(actual, expected)
+
+    def test_a_queued_doorway_task_refuses_a_changed_worker(self):
+        native = NativeRelay(self.registry, files=self.files, env={'AGENT_RELAY_MAX_ACTIVE': '1'})
+        self.addCleanup(native.close)
+        self.worker.write_text(f'#!{PYTHON}\nimport time\ntime.sleep(2)\n')
+        work = str(self.root / 'work')
+        first = native.submit(agentId='bare', input='hold', cwd=work)[1]
+        status, task = native.request('POST', '/v1/doorway-tasks', {
+            'agentId': 'pinned', 'input': 'synthetic', 'cwd': work, 'readOnly': True,
+            'doorwayPin': self.pin('python', 'pinned', work).stdout.strip(), 'doorwayAuto': False})
+        self.assertEqual(status, 202, task)
+        self.worker.write_text(self.worker.read_text() + '# changed\n')
+        self.assertEqual(native.wait_task(first['id'])['status'], 'completed')
+        task = native.wait_task(task['id'])
+        self.assertEqual((task['status'], task['error']),
+                         ('failed', 'doorway_policy_mismatch: registry changed while queued'), task)
+
+
 if __name__ == '__main__':
     unittest.main()
