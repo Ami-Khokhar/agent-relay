@@ -444,6 +444,22 @@ impl Operations for PackageOperations {
             true => {}
             false => return Err(DEFERRED.into()),
         }
+        // Incompatible candidate schemas snapshot before any phase or swap.
+        // Reads list comes from the signed-metadata binding when present;
+        // legacy bindings carry none and are treated as compatible.
+        let candidate_reads: Vec<u32> = self.binding["readsDataSchemas"].as_array()
+            .map(|values| values.iter().filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok())).collect())
+            .unwrap_or_else(|| vec![crate::release_schema::CURRENT_DATA_SCHEMA]);
+        let agents_json = self.state.join("agents.json");
+        crate::release_snapshot::create_snapshot(
+            &self.state,
+            id,
+            revision,
+            identity_digest,
+            &candidate_reads,
+            Some(&agents_json),
+            Some(&self.installed),
+        )?;
         self.confirm_barrier(id)?; Ok(receipt)
     }
     fn transition(&mut self, id: &str, from: &str, to: &str, evidence: Value) -> Result<(), String> {
