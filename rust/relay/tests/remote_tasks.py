@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Remote task lifecycle across two Relay processes."""
+from contextlib import closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from peers import Peer
@@ -19,19 +23,23 @@ class RemoteTaskTest(unittest.TestCase):
         hold = Path(self.tmp.name) / 'hold.sh'
         hold.write_text('#!/bin/sh\nsleep 30\n')
         hold.chmod(0o755)
+        slow = Path(self.tmp.name) / 'slow.sh'
+        slow.write_text('#!/bin/sh\nsleep 1\necho RESULT-FROM-B\n')
+        slow.chmod(0o755)
         agents = [{'id': 'echo', 'command': '/bin/echo'},
-                  {'id': 'hold', 'command': str(hold)}]
+                  {'id': 'hold', 'command': str(hold)},
+                  {'id': 'slow', 'command': str(slow)}]
         self.a = Peer(self.tmp.name, 'a', 'token-a', agents)
         self.b = Peer(self.tmp.name, 'b', 'token-b', agents)
         self.addCleanup(self.a.stop)
         self.addCleanup(self.b.stop)
         self.pair(self.a, self.b)
 
-    def pair(self, left, right, permissions=None):
+    def pair(self, left, right, permissions=None, right_url=None):
         status, offer = left.request('POST', '/v1/peers/offers', {})
         self.assertEqual(status, 200, offer)
         status, joined = right.request('POST', '/v1/peers/join', {
-            'peerUrl': left.url(), 'nonce': offer['nonce'], 'localUrl': right.url(),
+            'peerUrl': left.url(), 'nonce': offer['nonce'], 'localUrl': right_url or right.url(),
             'permissions': permissions or ['events.read', 'tasks.delegate', 'tasks.cancel'],
             'projects': ['alpha']})
         self.assertEqual(status, 200, joined)
@@ -62,6 +70,81 @@ class RemoteTaskTest(unittest.TestCase):
             'peerId': self.b.device(), 'agentId': 'echo', 'input': 'from-a',
             'requestId': 'req-1', 'projectId': 'alpha'})
         self.assertEqual(again[1]['requestId'], 'req-1')
+
+    def test_output_of_a_remote_task_reaches_the_asking_relay(self):
+        status, submitted = self.a.request('POST', '/v1/remote/tasks', {
+            'peerId': self.b.device(), 'agentId': 'slow', 'input': 'x',
+            'requestId': 'req-out', 'projectId': 'alpha'})
+        self.assertEqual(status, 200, submitted)
+        row = self.wait_status(self.a, 'req-out', 'completed')
+        self.assertIn('RESULT-FROM-B', json.dumps(row['projection']))
+
+    def test_a_completion_that_overtakes_the_answer_to_the_submission_counts(self):
+        a, c = self.a, Peer(self.tmp.name, 'c', 'token-c')
+        self.addCleanup(c.stop)
+        overtook = []
+
+        def completed(task_id):
+            with closing(sqlite3.connect(a.state / 'events.sqlite3')) as db:
+                return db.execute("SELECT 1 FROM events WHERE kind='task.completed' AND task_id=?",
+                                  (task_id,)).fetchone()
+
+        class HoldsAnswers(BaseHTTPRequestHandler):
+            """Passes calls on to C, but answers a submission only once A has the completion."""
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers['Content-Length']))
+                headers = {name: self.headers[name] for name in ('Authorization', 'Content-Type')}
+                with urlopen(Request(c.url() + self.path, body, headers), timeout=5) as reply:
+                    answer = reply.read()
+                if self.path == '/v1/peer/tasks':
+                    deadline = time.monotonic() + 2.5
+                    while not completed(json.loads(answer)['id']) and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    overtook.append(bool(completed(json.loads(answer)['id'])))
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(answer)))
+                self.end_headers()
+                self.wfile.write(answer)
+
+            def log_message(self, *args):
+                pass
+
+        proxy = ThreadingHTTPServer(('127.0.0.1', 0), HoldsAnswers)
+        self.addCleanup(proxy.server_close)
+        self.addCleanup(proxy.shutdown)
+        threading.Thread(target=proxy.serve_forever, daemon=True).start()
+        self.pair(a, c, right_url='http://127.0.0.1:%d' % proxy.server_port)
+        status, submitted = a.request('POST', '/v1/remote/tasks', {
+            'peerId': c.device(), 'agentId': 'echo', 'input': 'x',
+            'requestId': 'req-late', 'projectId': 'alpha'})
+        self.assertEqual((status, overtook), (200, [True]), submitted)
+        self.assertNotEqual(submitted['status'], 'completed')
+        self.wait_status(a, 'req-late', 'completed')
+
+    def test_project_limited_peer_gets_events_only_of_tasks_it_submitted(self):
+        status, own = self.b.request('POST', '/v1/tasks', {'agentId': 'echo', 'input': 'private'})
+        self.assertIn(status, (200, 202), own)
+        status, submitted = self.a.request('POST', '/v1/remote/tasks', {
+            'peerId': self.b.device(), 'agentId': 'echo', 'input': 'shared',
+            'requestId': 'req-scope', 'projectId': 'alpha'})
+        self.assertEqual(status, 200, submitted)
+        self.wait_status(self.a, 'req-scope', 'completed')
+        # task.queued is recorded before B stores who submitted the task.
+        wanted = {'task.queued', 'task.running', 'task.completed'}
+        deadline = time.monotonic() + 5
+        while True:
+            db = sqlite3.connect(self.a.state / 'events.sqlite3')
+            rows = db.execute('SELECT task_id, kind FROM events').fetchall()
+            db.close()
+            db = sqlite3.connect(self.b.state / 'peer-delivery.sqlite3')
+            unsent = db.execute('SELECT COUNT(*) FROM outbound WHERE acked_at IS NULL').fetchone()[0]
+            db.close()
+            kinds = {kind for task, kind in rows if task == submitted['id']}
+            if (wanted <= kinds and not unsent) or time.monotonic() > deadline:
+                break
+            time.sleep(0.05)
+        self.assertLessEqual(wanted, kinds)
+        self.assertNotIn(own['id'], [task for task, _ in rows])
 
     def test_reciprocal_delegation(self):
         status, submitted = self.b.request('POST', '/v1/remote/tasks', {
