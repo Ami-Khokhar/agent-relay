@@ -31,7 +31,7 @@ fn trusted(outcome: &Value, sid: &str) -> bool {
     }
     !delegator.is_empty()
         && outcome["parentTaskId"].as_str() == Some(delegator)
-        && outcome["parentSessionId"]
+        && outcome["ancestorSessionId"]
             .as_str()
             .is_some_and(|ps| !ps.is_empty() && ps == sid)
 }
@@ -635,14 +635,14 @@ mod tests {
         let sid = "sess-a";
         assert!(trusted(&json!({"delegator": "owner"}), sid));
         assert!(trusted(
-            &json!({"delegator": "parent-1", "parentTaskId": "parent-1", "parentSessionId": "sess-a"}),
+            &json!({"delegator": "parent-1", "parentTaskId": "parent-1", "ancestorSessionId": "sess-a"}),
             sid
         ));
         for outcome in [
-            json!({"delegator": "parent-1", "parentTaskId": "parent-1", "parentSessionId": "sess-b"}),
-            json!({"delegator": "parent-1", "parentTaskId": "parent-2", "parentSessionId": "sess-a"}),
-            json!({"delegator": "", "parentTaskId": "", "parentSessionId": "sess-a"}),
-            json!({"delegator": "parent-1", "parentTaskId": "parent-1", "parentSessionId": null}),
+            json!({"delegator": "parent-1", "parentTaskId": "parent-1", "ancestorSessionId": "sess-b"}),
+            json!({"delegator": "parent-1", "parentTaskId": "parent-2", "ancestorSessionId": "sess-a"}),
+            json!({"delegator": "", "parentTaskId": "", "ancestorSessionId": "sess-a"}),
+            json!({"delegator": "parent-1", "parentTaskId": "parent-1", "ancestorSessionId": null}),
             json!({}),
         ] {
             assert!(!trusted(&outcome, sid), "{outcome}");
