@@ -252,9 +252,14 @@ Signed metadata uses the existing `agent-relay.release-metadata/v1`
 envelope. `scripts/publish-signed-release.sh` hashes the final packaged
 archive and manifest, writes version, platform, schema compatibility and
 those digests into the payload, signs with a private key read from a
-0600 file outside this repository, then verifies the envelope with only
-the public trust file before any publish step. The signing key is never
-passed on argv, written into the envelope, or stored in the repository.
+0600 file outside this repository, then stages and verifies both output
+files privately before placing them in the required empty output directory.
+Pass `--trust-file PATH` to verify against an independently approved public
+trust store. Without it, verification uses the generated trust file and the
+script prints `SELF-CHECK ONLY`; that output must be independently verified
+with approved public trust before publishing. The generated public trust
+file is still included in the output in either case. The signing key is
+never passed on argv, written into the envelope, or stored in the repository.
 
 A protected release job is the only place that job may run. Pull-request
 jobs must not receive the private key. Production verification keys are
