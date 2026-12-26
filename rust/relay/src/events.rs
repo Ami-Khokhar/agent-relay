@@ -214,6 +214,8 @@ impl Store {
         db.execute("INSERT INTO events (id, origin, stream, stream_seq, kind, task_id, workflow_id, team_id, project_id, session_id, payload, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)", params![id, origin(), stream, seq, kind, task_id, workflow_id, team_id, project_id, session_id, encoded, stamp()]).map_err(|e| e.to_string())?;
         let event = json!({"eventId": id, "origin": origin(), "stream": stream, "streamSeq": seq, "kind": kind, "taskId": task_id, "workflowId": workflow_id, "teamId": team_id, "projectId": project_id, "sessionId": session_id, "payload": payload});
         Self::fanout(&db, &event)?;
+        drop(db);
+        crate::peer_delivery::enqueue_local(&event);
         Ok(event)
     }
     pub fn subscribe(

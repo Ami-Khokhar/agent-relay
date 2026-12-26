@@ -1,5 +1,9 @@
 # Decisions
 
+## Peer delivery stores outbound rows with local events and deduplicates before ack
+
+A paired peer can disappear after accepting a record, so each origin keeps an outbound row with a stable origin and event ID, a per-stream sequence, and bounded backoff up to 30 seconds. The receiver inserts a receipt before acknowledging, treats a replay as a duplicate, and records participant handling separately. Permissions are rechecked before send and receive, a hop list stops forwarding loops, acked outbound rows expire after 7 days, handled receipts after 30 days, and a full outbound queue returns `storage_full` rather than dropping silently. Direct peers must overlap online; there is no third-device forwarder in this milestone.
+
 ## Device trust uses owner-confirmed pairing and peer HMAC, not network location
 
 Two Relays that the owner controls need to recognize each other without treating reachability as identity. Each daemon keeps its existing stable `device-id`, offers a short-lived nonce, and stores a shared secret only after both owners confirm. Later peer calls authenticate with `Authorization: Peer device:hmac` over method, path and body. Permissions and project scopes are stored per peer, and revocation fails closed. Pairing accepts loopback and private addresses, including Tailscale CGNAT, and refuses public hosts. Consequence: a single machine still needs no setup, public Funnel stays out of this path, and a reachable stranger cannot speak as a paired device.

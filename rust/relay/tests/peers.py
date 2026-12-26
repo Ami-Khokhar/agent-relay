@@ -40,7 +40,11 @@ class Peer:
         for key in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN',
                     'AGENT_RELAY_PARENT_TASK_ID', 'AGENT_RELAY_URL'):
             env.pop(key, None)
-        self.proc = subprocess.Popen([str(BIN), 'serve'], env=env,
+        self.env = env
+        self.start()
+
+    def start(self):
+        self.proc = subprocess.Popen([str(BIN), 'serve'], env=self.env,
                                      stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
