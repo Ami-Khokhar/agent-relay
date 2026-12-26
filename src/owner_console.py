@@ -51,7 +51,7 @@ def team_reader(path):
         yield db
 
 
-def team_metadata(path):
+def team_metadata(path, show_text=False):
     try:
         with team_reader(path) as db:
             teams = [{"id": row["id"], "name": "Team " + row["id"][:8], "status": row["phase"]}
@@ -74,9 +74,16 @@ def team_metadata(path):
                            FROM events WHERE thread_id IS NOT NULL AND kind IN ({KINDS_SQL})
                            GROUP BY run_id,thread_id ORDER BY MAX(seq) DESC LIMIT 100""", KINDS)
                        if named(row["thread_id"]) and named(row["run_id"])]
+            questions = [{"id": row["id"], "teamId": row["run_id"],
+                          **({"question": row["question"]} if show_text else {})}
+                         for row in db.execute("""SELECT e.id,e.run_id,substr(e.body,1,2000) AS question
+                             FROM user_questions q JOIN events e ON e.id=q.event_id
+                             WHERE q.answer_event_id IS NULL AND e.kind='user_question'
+                             ORDER BY e.seq DESC LIMIT 100""")
+                         if named(row["id"]) and named(row["run_id"])]
     except (door.Refusal, OSError, sqlite3.Error, ValueError, TypeError):
-        return False, False, [], [], []
-    return True, True, teams, threads, tasks
+        return False, False, [], [], [], []
+    return True, True, teams, threads, tasks, questions
 
 
 def thread_messages(path, team, thread):
@@ -145,11 +152,11 @@ class ConsoleState:
             local = self.jobs(db, now, "local")
         local_ids = {j["id"] for j in local}
         jobs = local + [job for job in inbox if job["id"] not in local_ids]
-        board, conversations, teams, threads, tasks = team_metadata(self.team_db)
+        board, conversations, teams, threads, tasks, questions = team_metadata(self.team_db, self.show_text)
         return {"capabilities": {"teamBoard": board, "conversations": conversations, "keys": True,
                                  "doorway": True, "approval": False, "keysWrite": self.keys_write, "jobDeny": self.job_deny,
                                  "conversationText": conversations and self.show_text}, "teams": teams,
-                "conversations": threads, "tasks": tasks, "keys": keys, "jobs": jobs, "profiles": sorted(profiles)}
+                "conversations": threads, "tasks": tasks, "questions": questions, "keys": keys, "jobs": jobs, "profiles": sorted(profiles)}
 
     @staticmethod
     def jobs(db, now, source):
