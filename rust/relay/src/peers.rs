@@ -404,7 +404,7 @@ pub fn route_peer(method: &str, path: &str, body: &Value, auth_header: Option<&s
             } else if path == "/v1/peer/tasks" && method == "POST" {
                 crate::remote_tasks::accept_peer_task(engine, &peer, body)
             } else if path == "/v1/peer/cancel" && method == "POST" {
-                crate::remote_tasks::accept_cancel(engine, body)
+                crate::remote_tasks::accept_cancel(engine, &peer, body)
             } else if path == "/v1/peer/events" && method == "POST" {
                 let project = body.get("projectId").and_then(Value::as_str);
                 if !Store::allows(&peer, "events.read", project) {

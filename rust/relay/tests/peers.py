@@ -27,16 +27,16 @@ def free_port():
 
 
 class Peer:
-    def __init__(self, root, name, token):
+    def __init__(self, root, name, token, agents=None):
         self.root = Path(root) / name
         self.root.mkdir()
         self.state = self.root / 'state'
         self.token = token
         self.port = free_port()
-        agents = self.root / 'agents.json'
-        agents.write_text(json.dumps({'agents': [{'id': 'echo', 'command': '/bin/echo'}]}))
+        registry = self.root / 'agents.json'
+        registry.write_text(json.dumps({'agents': agents or [{'id': 'echo', 'command': '/bin/echo'}]}))
         env = dict(os.environ, AGENT_RELAY_STATE_DIR=str(self.state), AGENT_RELAY_TOKEN=token,
-                   AGENT_RELAY_PORT=str(self.port), AGENT_RELAY_AGENTS_FILE=str(agents),
+                   AGENT_RELAY_PORT=str(self.port), AGENT_RELAY_AGENTS_FILE=str(registry),
                    AGENT_RELAY_PREFERENCES_FILE=str(self.root / 'preferences.json'),
                    XDG_STATE_HOME=str(self.root / 'xdg-state'),
                    XDG_CONFIG_HOME=str(self.root / 'xdg-config'))
@@ -97,6 +97,14 @@ class Peer:
         row = db.execute('SELECT secret FROM peers WHERE device_id=?', (peer_id,)).fetchone()
         db.close()
         return row[0]
+
+    def peer_post(self, dest, path, body):
+        raw = json.dumps(body, separators=(',', ':'))
+        stamp = '%.3f' % time.time()
+        mac = hmac.new(self.secret(dest.device()).encode(),
+                       ('POST\n%s\n%s\n%s' % (path, raw, stamp)).encode(), hashlib.sha256).hexdigest()
+        return dest.request('POST', path, body, token=False,
+                            headers={'Authorization': 'Peer %s:%s:%s' % (self.device(), stamp, mac)})
 
 
 class DeviceTrustTest(unittest.TestCase):
