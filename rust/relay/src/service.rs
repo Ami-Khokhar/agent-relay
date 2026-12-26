@@ -1793,8 +1793,15 @@ pub fn run() -> Result<(), String> {
                     url::form_urlencoded::parse(raw_query.as_bytes())
                         .into_owned()
                         .collect();
-                let query: BTreeMap<String, String> = pairs.iter().cloned().collect();
-                let unique_query = pairs.len() == query.len();
+                let mut query: BTreeMap<String, String> = pairs.iter().cloned().collect();
+                // /v1/agents is the one route where a repeated name has a meaning.
+                let unique_query = pairs.len() == query.len()
+                    || (path == "/v1/agents" && pairs.iter().all(|p| p.0 == "tag"));
+                // Every ?tag= filters, and the map keeps only one value per name.
+                if let Some(tags) = query.get_mut("tag") {
+                    let all = pairs.iter().filter(|p| p.0 == "tag").map(|p| p.1.as_str());
+                    *tags = all.collect::<Vec<_>>().join("\n");
+                }
                 let method = req.method().as_str().to_owned();
                 if path == "/v1/outcomes/stream"
                     && unique_headers
