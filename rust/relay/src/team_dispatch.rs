@@ -74,6 +74,31 @@ pub(crate) fn persist_with_timeout(
         .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())
 }
+fn record_provenance(state: &Path, run: &str, assignment: &str, revision: i64, after_seq: i64) -> Result<(), String> {
+    let mut db = crate::team_db::open_write(state.join("teams.sqlite3")).map_err(|e| e.to_string())?;
+    let tx = db
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    let exists: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM dispatch_provenance WHERE run_id=? AND assignment_id=? AND assignment_revision=?)",
+            params![run, assignment, revision],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if !exists {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+        tx.execute(
+            "INSERT INTO dispatch_provenance(run_id,assignment_id,assignment_revision,after_seq,created) VALUES(?,?,?,?,?)",
+            params![run, assignment, revision, after_seq, now],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())
+}
 fn snapshot(state: &Path, run: &str) -> Result<Value, String> {
     let db = crate::team_db::open_read(state.join("teams.sqlite3")).map_err(|e| e.to_string())?;
     crate::teams::snapshot(&db, run, true)?.ok_or_else(|| "run not found".to_owned())
@@ -176,6 +201,14 @@ pub fn dispatch_inner(
         Some(Value::String(s)) => Some(s.as_str()),
         _ => return (400, json!({"error":"invalid_request"})),
     };
+    let after_seq = snapshot(state, run)
+        .ok()
+        .and_then(|view| {
+            view["events"]
+                .as_array()
+                .and_then(|events| events.iter().filter_map(|e| e["seq"].as_i64()).max())
+        })
+        .unwrap_or(0);
     let prepared = if resume.is_some() {
         crate::team_attempt::prepare_inner(
             state, run, assignment, request, registry, source, base, resume,
@@ -329,6 +362,9 @@ pub fn dispatch_inner(
         }
     }
     if let Err(e) = engine.flush_team(id) {
+        return (500, json!({"error":"team_persistence_error","message":e}));
+    }
+    if let Err(e) = record_provenance(state, run, assignment, attempt["assignment_revision"].as_i64().unwrap_or(1), after_seq) {
         return (500, json!({"error":"team_persistence_error","message":e}));
     }
     match snapshot(state, run) {

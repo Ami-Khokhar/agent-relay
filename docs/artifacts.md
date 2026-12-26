@@ -104,7 +104,7 @@ Each comment has an `id`, a monotonically increasing `seq`, the artifact
 preserved, and markdown markers are shown literally rather than rendered. `reply`
 appends an answer from an agent;
 `resolve` closes the thread and records `resolvedBy`/`resolvedAt`; `reopen`
-clears both.
+clears both and requeues delivery for every addressed handle.
 
 `open` launches the review URL (`--raw` opens just the artifact), and `rm`
 deletes the artifact and its comments.

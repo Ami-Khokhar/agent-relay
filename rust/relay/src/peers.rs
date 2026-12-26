@@ -58,6 +58,24 @@ fn pair_secret(nonce: &str, a: &str, b: &str) -> String {
     let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
     hex(&hmac_sha256(nonce.as_bytes(), format!("{lo}:{hi}").as_bytes()))
 }
+fn mac_eq(left: &str, right: &str) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    left.bytes()
+        .zip(right.bytes())
+        .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+        == 0
+}
+fn fresh_stamp(stamp: &str) -> bool {
+    stamp
+        .parse::<f64>()
+        .ok()
+        .is_some_and(|t| (now() - t).abs() <= 60.0)
+}
+fn stamp() -> String {
+    format!("{:.3}", now())
+}
 
 pub fn ensure_device(dir: &Path) -> Result<String, String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -80,6 +98,7 @@ pub fn device_id(dir: &Path) -> Result<String, String> {
 }
 
 pub struct Store {
+    dir: PathBuf,
     db: Mutex<Connection>,
 }
 impl Store {
@@ -88,27 +107,81 @@ impl Store {
         OpenOptions::new().create(true).truncate(false).custom_flags(libc::O_NOFOLLOW).write(true).mode(0o600).open(&path).map_err(|e| e.to_string())?;
         let db = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(|e| e.to_string())?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS offers (nonce TEXT PRIMARY KEY, expires_at REAL NOT NULL); CREATE TABLE IF NOT EXISTS peers (device_id TEXT PRIMARY KEY, url TEXT NOT NULL, secret TEXT NOT NULL, permissions TEXT NOT NULL, projects TEXT NOT NULL, confirmed INTEGER NOT NULL DEFAULT 0, remote_confirmed INTEGER NOT NULL DEFAULT 0, revoked_at REAL, paired_at REAL);").map_err(|e| e.to_string())?;
-        Ok(Self { db: Mutex::new(db) })
+        Ok(Self { dir: dir.to_path_buf(), db: Mutex::new(db) })
     }
     pub fn offer(&self) -> Result<Value, String> {
         let nonce = random_hex()?;
         let expires = now() + 300.0;
         self.db.lock().map_err(|e| e.to_string())?.execute("INSERT INTO offers (nonce, expires_at) VALUES (?1,?2)", params![nonce, expires]).map_err(|e| e.to_string())?;
-        Ok(json!({"deviceId": device_id(&state_dir())?, "nonce": nonce, "expiresAt": expires}))
+        Ok(json!({"deviceId": device_id(&self.dir)?, "nonce": nonce, "expiresAt": expires}))
     }
-    fn take_offer(&self, nonce: &str) -> Result<bool, String> {
-        let db = self.db.lock().map_err(|e| e.to_string())?;
-        let expires: Option<f64> = db.query_row("SELECT expires_at FROM offers WHERE nonce=?1", [nonce], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
-        Ok(expires.is_some_and(|t| t > now()))
+    fn consume_offer(db: &Connection, nonce: &str) -> Result<bool, String> {
+        let n = db
+            .execute(
+                "DELETE FROM offers WHERE nonce=?1 AND expires_at>?2",
+                params![nonce, now()],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n == 1)
     }
-    pub fn remember(&self, device: &str, url: &str, nonce: &str, permissions: &Value, projects: &Value, confirmed: bool) -> Result<(), String> {
-        if !valid_device(device) { return Err("invalid_device".into()); }
-        let secret = pair_secret(nonce, &device_id(&state_dir())?, device);
-        self.db.lock().map_err(|e| e.to_string())?.execute(
-            "INSERT INTO peers (device_id, url, secret, permissions, projects, confirmed, remote_confirmed, paired_at) VALUES (?1,?2,?3,?4,?5,?6,0,?7) ON CONFLICT(device_id) DO UPDATE SET url=excluded.url, secret=excluded.secret, permissions=excluded.permissions, projects=excluded.projects, confirmed=MAX(peers.confirmed, excluded.confirmed), revoked_at=NULL",
-            params![device, url, secret, permissions.to_string(), projects.to_string(), confirmed as i64, now()],
-        ).map_err(|e| e.to_string())?;
+    fn store_peer(
+        &self,
+        db: &Connection,
+        device: &str,
+        url: &str,
+        nonce: &str,
+        permissions: &Value,
+        projects: &Value,
+    ) -> Result<(), String> {
+        if !valid_device(device) {
+            return Err("invalid_device".into());
+        }
+        let existing: Option<(i64, Option<f64>)> = db
+            .query_row(
+                "SELECT confirmed, revoked_at FROM peers WHERE device_id=?1",
+                [device],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if existing.is_some_and(|(confirmed, revoked)| confirmed != 0 && revoked.is_none()) {
+            return Err("already_paired".into());
+        }
+        let secret = pair_secret(nonce, &device_id(&self.dir)?, device);
+        db.execute(
+            "INSERT INTO peers (device_id, url, secret, permissions, projects, confirmed, remote_confirmed, paired_at) VALUES (?1,?2,?3,?4,?5,0,0,?6) ON CONFLICT(device_id) DO UPDATE SET url=excluded.url, secret=excluded.secret, permissions=excluded.permissions, projects=excluded.projects, confirmed=0, remote_confirmed=0, revoked_at=NULL, paired_at=excluded.paired_at",
+            params![device, url, secret, permissions.to_string(), projects.to_string(), now()],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
+    }
+    pub fn accept_pair(
+        &self,
+        nonce: &str,
+        device: &str,
+        url: &str,
+        permissions: &Value,
+        projects: &Value,
+    ) -> Result<(), String> {
+        let mut db = self.db.lock().map_err(|e| e.to_string())?;
+        let tx = db.transaction().map_err(|e| e.to_string())?;
+        if !Self::consume_offer(&tx, nonce)? {
+            return Err("unauthorized".into());
+        }
+        self.store_peer(&tx, device, url, nonce, permissions, projects)?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+    pub fn remember(
+        &self,
+        device: &str,
+        url: &str,
+        nonce: &str,
+        permissions: &Value,
+        projects: &Value,
+        _confirmed: bool,
+    ) -> Result<(), String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        self.store_peer(&db, device, url, nonce, permissions, projects)
     }
     pub fn confirm(&self, device: &str) -> Result<Value, String> {
         let n = self.db.lock().map_err(|e| e.to_string())?.execute("UPDATE peers SET confirmed=1 WHERE device_id=?1 AND revoked_at IS NULL", [device]).map_err(|e| e.to_string())?;
@@ -135,13 +208,37 @@ impl Store {
         drop(db);
         ids.into_iter().map(|id| self.view(&id)).collect()
     }
-    pub fn authenticate(&self, device: &str, mac: &str, method: &str, path: &str, body: &str) -> Result<Value, String> {
+    pub fn secret(&self, device: &str) -> Result<String, String> {
+        self.db
+            .lock()
+            .map_err(|e| e.to_string())?
+            .query_row(
+                "SELECT secret FROM peers WHERE device_id=?1 AND revoked_at IS NULL",
+                [device],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
+    }
+    pub fn authenticate(
+        &self,
+        device: &str,
+        stamp: &str,
+        mac: &str,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> Result<Value, String> {
         let db = self.db.lock().map_err(|e| e.to_string())?;
         let row: Option<(String, String, String, i64, i64, Option<f64>)> = db.query_row("SELECT secret, permissions, projects, confirmed, remote_confirmed, revoked_at FROM peers WHERE device_id=?1", [device], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))).optional().map_err(|e| e.to_string())?;
         let Some((secret, permissions, projects, confirmed, remote, revoked)) = row else { return Err("unauthorized".into()); };
         if revoked.is_some() || confirmed == 0 || remote == 0 { return Err("unauthorized".into()); }
-        let expect = hex(&hmac_sha256(secret.as_bytes(), format!("{method}\n{path}\n{body}").as_bytes()));
-        if expect != mac { return Err("unauthorized".into()); }
+        if !fresh_stamp(stamp) {
+            return Err("unauthorized".into());
+        }
+        let expect = sign(&secret, method, path, body, stamp);
+        if !mac_eq(&expect, mac) {
+            return Err("unauthorized".into());
+        }
         Ok(json!({"deviceId": device, "permissions": serde_json::from_str::<Value>(&permissions).unwrap_or(json!([])), "projects": serde_json::from_str::<Value>(&projects).unwrap_or(json!([]))}))
     }
     pub fn allows(peer: &Value, permission: &str, project: Option<&str>) -> bool {
@@ -163,22 +260,46 @@ pub fn store() -> Result<std::sync::MutexGuard<'static, Option<Store>>, String> 
 
 fn peer_post(url: &str, path: &str, body: &Value) -> Result<Value, String> {
     let target = format!("{}{path}", url.trim_end_matches('/'));
-    ureq::post(&target).set("Content-Type", "application/json").send_string(&body.to_string()).map_err(|e| e.to_string()).and_then(|r| r.into_json().map_err(|e| e.to_string()))
+    ureq::post(&target)
+        .timeout(std::time::Duration::from_secs(5))
+        .set("Content-Type", "application/json")
+        .send_string(&body.to_string())
+        .map_err(|e| e.to_string())
+        .and_then(|r| r.into_json().map_err(|e| e.to_string()))
 }
 
-pub fn sign(secret: &str, method: &str, path: &str, body: &str) -> String {
-    hex(&hmac_sha256(secret.as_bytes(), format!("{method}\n{path}\n{body}").as_bytes()))
+pub fn sign(secret: &str, method: &str, path: &str, body: &str, stamp: &str) -> String {
+    hex(&hmac_sha256(
+        secret.as_bytes(),
+        format!("{method}\n{path}\n{body}\n{stamp}").as_bytes(),
+    ))
+}
+pub fn peer_header(device: &str, secret: &str, method: &str, path: &str, body: &str) -> String {
+    let stamp = stamp();
+    format!(
+        "Peer {device}:{stamp}:{}",
+        sign(secret, method, path, body, &stamp)
+    )
+}
+
+fn parse_peer_auth(header: Option<&str>) -> Option<(&str, &str, &str)> {
+    let rest = header?.strip_prefix("Peer ")?;
+    let mut parts = rest.splitn(3, ':');
+    Some((parts.next()?, parts.next()?, parts.next()?))
+}
+
+fn pair_error(err: &str) -> (u16, Value) {
+    match err {
+        "unauthorized" => (401, json!({"error":"unauthorized"})),
+        "already_paired" => (409, json!({"error":"already_paired"})),
+        "invalid_device" => (400, json!({"error":"invalid_device"})),
+        other => (500, json!({"error":"peers_unavailable","message": other})),
+    }
 }
 
 pub fn route_owner(method: &str, path: &str, body: &Value, is_owner: bool) -> (u16, Value) {
     if !is_owner { return (403, json!({"error":"forbidden"})); }
-    let Ok(guard) = store() else { return (500, json!({"error":"peers_unavailable"})); };
-    let Some(store) = guard.as_ref() else { return (500, json!({"error":"peers_unavailable"})); };
-    if path == "/v1/peers/offers" && method == "POST" {
-        match store.offer() { Ok(v) => (200, v), Err(e) => (500, json!({"error":"peers_unavailable","message":e})) }
-    } else if path == "/v1/peers" && method == "GET" {
-        match store.list() { Ok(peers) => (200, json!({"deviceId": device_id(&state_dir()).ok(), "peers": peers})), Err(e) => (500, json!({"error":"peers_unavailable","message":e})) }
-    } else if path == "/v1/peers/join" && method == "POST" {
+    if path == "/v1/peers/join" && method == "POST" {
         let peer_url = body.get("peerUrl").and_then(Value::as_str).unwrap_or("");
         let nonce = body.get("nonce").and_then(Value::as_str).unwrap_or("");
         if !private_url(peer_url) || nonce.len() != 32 { return (400, json!({"error":"invalid_request","message":"peerUrl must be a private or loopback address"})); }
@@ -186,31 +307,54 @@ pub fn route_owner(method: &str, path: &str, body: &Value, is_owner: bool) -> (u
         let projects = body.get("projects").cloned().unwrap_or(json!([]));
         let local = match device_id(&state_dir()) { Ok(id) => id, Err(e) => return (500, json!({"error":e})) };
         let local_url = body.get("localUrl").and_then(Value::as_str).unwrap_or("");
-        match peer_post(peer_url, "/v1/peer/pair", &json!({"nonce": nonce, "deviceId": local, "url": local_url, "permissions": permissions, "projects": projects})) {
+        return match peer_post(peer_url, "/v1/peer/pair", &json!({"nonce": nonce, "deviceId": local, "url": local_url, "permissions": permissions, "projects": projects})) {
             Ok(remote) => {
-                let remote_id = remote["deviceId"].as_str().unwrap_or("");
-                if let Err(e) = store.remember(remote_id, peer_url, nonce, &permissions, &projects, false) {
-                    return (400, json!({"error": e}));
+                let remote_id = remote["deviceId"].as_str().unwrap_or("").to_owned();
+                let Ok(guard) = store() else { return (500, json!({"error":"peers_unavailable"})); };
+                let Some(store) = guard.as_ref() else { return (500, json!({"error":"peers_unavailable"})); };
+                if let Err(e) = store.remember(&remote_id, peer_url, nonce, &permissions, &projects, false) {
+                    return pair_error(&e);
                 }
-                (200, json!({"peer": store.view(remote_id).ok(), "remote": remote}))
+                (200, json!({"peer": store.view(&remote_id).ok(), "remote": remote}))
             }
             Err(e) => (502, json!({"error":"peer_unreachable","message":e})),
-        }
-    } else if let Some(id) = path.strip_prefix("/v1/peers/").and_then(|p| p.strip_suffix("/confirm")) {
-        match store.confirm(id) {
-            Ok(view) => {
-                let url = view["url"].as_str().unwrap_or("");
-                let local = device_id(&state_dir()).unwrap_or_default();
-                let raw = json!({"deviceId": local}).to_string();
-                if let Ok(secret) = store.db.lock().map_err(|e| e.to_string()).and_then(|db| db.query_row("SELECT secret FROM peers WHERE device_id=?1", [id], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())) {
-                    let mac = sign(&secret, "POST", "/v1/peer/confirm", &raw);
-                    let _ = ureq::post(&format!("{}/v1/peer/confirm", url.trim_end_matches('/'))).set("Content-Type", "application/json").set("Authorization", &format!("Peer {local}:{mac}")).send_string(&raw);
+        };
+    }
+    if let Some(id) = path.strip_prefix("/v1/peers/").and_then(|p| p.strip_suffix("/confirm")) {
+        let prepared = {
+            let Ok(guard) = store() else { return (500, json!({"error":"peers_unavailable"})); };
+            let Some(store) = guard.as_ref() else { return (500, json!({"error":"peers_unavailable"})); };
+            match store.confirm(id) {
+                Ok(view) => {
+                    let url = view["url"].as_str().unwrap_or("").to_owned();
+                    let secret = store.secret(id).ok();
+                    Some((view, url, secret))
                 }
-                let _ = store.mark_remote(id);
-                (200, store.view(id).unwrap_or(view))
+                Err(_) => None,
             }
-            Err(_) => (404, json!({"error":"not_found"})),
+        };
+        let Some((view, url, secret)) = prepared else {
+            return (404, json!({"error":"not_found"}));
+        };
+        let local = device_id(&state_dir()).unwrap_or_default();
+        let raw = json!({"deviceId": local}).to_string();
+        if let Some(secret) = secret {
+            let _ = ureq::post(&format!("{}/v1/peer/confirm", url.trim_end_matches('/')))
+                .timeout(std::time::Duration::from_secs(5))
+                .set("Content-Type", "application/json")
+                .set("Authorization", &peer_header(&local, &secret, "POST", "/v1/peer/confirm", &raw))
+                .send_string(&raw);
         }
+        let Ok(guard) = store() else { return (200, view); };
+        let Some(store) = guard.as_ref() else { return (200, view); };
+        return (200, store.view(id).unwrap_or(view));
+    }
+    let Ok(guard) = store() else { return (500, json!({"error":"peers_unavailable"})); };
+    let Some(store) = guard.as_ref() else { return (500, json!({"error":"peers_unavailable"})); };
+    if path == "/v1/peers/offers" && method == "POST" {
+        match store.offer() { Ok(v) => (200, v), Err(e) => (500, json!({"error":"peers_unavailable","message":e})) }
+    } else if path == "/v1/peers" && method == "GET" {
+        match store.list() { Ok(peers) => (200, json!({"deviceId": device_id(&state_dir()).ok(), "peers": peers})), Err(e) => (500, json!({"error":"peers_unavailable","message":e})) }
     } else if let Some(id) = path.strip_prefix("/v1/peers/").and_then(|p| p.strip_suffix("/revoke")) {
         match store.revoke(id) {
             Ok(true) => (200, json!({"ok":true,"deviceId":id,"revoked":true})),
@@ -229,27 +373,27 @@ pub fn route_peer(method: &str, path: &str, body: &Value, auth_header: Option<&s
         let nonce = body.get("nonce").and_then(Value::as_str).unwrap_or("");
         let device = body.get("deviceId").and_then(Value::as_str).unwrap_or("");
         let url = body.get("url").and_then(Value::as_str).unwrap_or("");
-        if !store.take_offer(nonce).unwrap_or(false) { return (401, json!({"error":"unauthorized"})); }
         let permissions = body.get("permissions").cloned().unwrap_or(json!(["events.read"]));
         let projects = body.get("projects").cloned().unwrap_or(json!([]));
-        if store.remember(device, url, nonce, &permissions, &projects, false).is_err() {
-            return (400, json!({"error":"invalid_device"}));
-        }
-        return (200, json!({"deviceId": device_id(&state_dir()).ok()}));
+        return match store.accept_pair(nonce, device, url, &permissions, &projects) {
+            Ok(()) => (200, json!({"deviceId": device_id(&state_dir()).ok()})),
+            Err(e) => pair_error(&e),
+        };
     }
+    let Some((device, stamp, mac)) = parse_peer_auth(auth_header) else {
+        return (401, json!({"error":"unauthorized"}));
+    };
     if path == "/v1/peer/confirm" && method == "POST" {
-        let Some(header) = auth_header.and_then(|h| h.strip_prefix("Peer ")) else { return (401, json!({"error":"unauthorized"})); };
-        let Some((device, mac)) = header.split_once(':') else { return (401, json!({"error":"unauthorized"})); };
-        let secret: Result<String, _> = store.db.lock().map_err(|e| e.to_string()).and_then(|db| db.query_row("SELECT secret FROM peers WHERE device_id=?1 AND revoked_at IS NULL", [device], |r| r.get(0)).map_err(|e| e.to_string()));
-        if secret.ok().filter(|secret| sign(secret, method, path, raw) == mac).is_none() {
+        let Ok(secret) = store.secret(device) else {
+            return (401, json!({"error":"unauthorized"}));
+        };
+        if !fresh_stamp(stamp) || !mac_eq(&sign(&secret, method, path, raw, stamp), mac) {
             return (401, json!({"error":"unauthorized"}));
         }
         let _ = store.mark_remote(device);
         return (200, json!({"ok":true}));
     }
-    let Some(header) = auth_header.and_then(|h| h.strip_prefix("Peer ")) else { return (401, json!({"error":"unauthorized"})); };
-    let Some((device, mac)) = header.split_once(':') else { return (401, json!({"error":"unauthorized"})); };
-    let authenticated = store.authenticate(device, mac, method, path, raw);
+    let authenticated = store.authenticate(device, stamp, mac, method, path, raw);
     drop(guard);
     match authenticated {
         Ok(peer) => {
@@ -292,17 +436,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("relay-peers-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        std::env::set_var("AGENT_RELAY_STATE_DIR", &dir);
         ensure_device(&dir).unwrap();
         let store = Store::open(&dir).unwrap();
         let local = device_id(&dir).unwrap();
-        store.remember("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "http://127.0.0.1:9", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", &json!(["events.read"]), &json!(["alpha"]), true).unwrap();
+        store.remember("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "http://127.0.0.1:9", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", &json!(["events.read"]), &json!(["alpha"]), false).unwrap();
+        store.confirm("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
         store.mark_remote("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
         let secret = pair_secret("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", &local, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-        let mac = sign(&secret, "POST", "/v1/peer/ping", "{}");
-        assert!(store.authenticate("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", &mac, "POST", "/v1/peer/ping", "{}").is_ok());
+        let when = stamp();
+        let mac = sign(&secret, "POST", "/v1/peer/ping", "{}", &when);
+        assert!(store.authenticate("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", &when, &mac, "POST", "/v1/peer/ping", "{}").is_ok());
         store.revoke("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
-        assert!(store.authenticate("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", &mac, "POST", "/v1/peer/ping", "{}").is_err());
+        assert!(store.authenticate("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", &when, &mac, "POST", "/v1/peer/ping", "{}").is_err());
         let _ = fs::remove_dir_all(&dir);
     }
     #[test]
@@ -310,5 +455,50 @@ mod tests {
         let peer = json!({"permissions":["events.read"],"projects":["alpha"]});
         assert!(Store::allows(&peer, "events.read", Some("alpha")));
         assert!(!Store::allows(&peer, "events.read", Some("beta")));
+    }
+    #[test]
+    fn offer_is_consumed_and_confirmed_peer_cannot_be_replaced() {
+        let dir = std::env::temp_dir().join(format!("relay-peers-offer-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        ensure_device(&dir).unwrap();
+        let store = Store::open(&dir).unwrap();
+        let nonce = store.offer().unwrap()["nonce"].as_str().unwrap().to_owned();
+        store
+            .accept_pair(
+                &nonce,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "http://127.0.0.1:9",
+                &json!(["events.read"]),
+                &json!(["alpha"]),
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .accept_pair(
+                    &nonce,
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "http://127.0.0.1:9",
+                    &json!(["events.read", "tasks.delegate"]),
+                    &json!(["alpha"]),
+                )
+                .unwrap_err(),
+            "unauthorized"
+        );
+        store.confirm("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap();
+        let next = store.offer().unwrap()["nonce"].as_str().unwrap().to_owned();
+        assert_eq!(
+            store
+                .accept_pair(
+                    &next,
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "http://127.0.0.1:8",
+                    &json!(["events.read"]),
+                    &json!(["alpha"]),
+                )
+                .unwrap_err(),
+            "already_paired"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
