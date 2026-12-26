@@ -369,7 +369,9 @@ impl Engine {
         if crate::preferences::resolved(workspace.as_deref(), data["sessionId"].as_str(), data["parentTaskId"].as_str()).is_err() { return Some("invalid_policy".into()); }
         None
     }
-    fn adopt_entry(self: &Arc<Self>, entry: &crate::intake_queue::Entry) -> Result<(), String> {
+    /// Take over a transferred entry. `false` means nothing started: it was cancelled,
+    /// or the journal refused the write and the next drain retries it.
+    fn adopt_entry(self: &Arc<Self>, entry: &crate::intake_queue::Entry) -> Result<bool, String> {
         let mut data = entry.request();
         let Some(obj) = data.as_object_mut() else { return Err("invalid stored task".into()); };
         obj.insert("id".into(), json!(entry.task_id));
@@ -384,14 +386,19 @@ impl Engine {
         let workspace = if entry.workspace_id.is_empty() { request["cwd"].as_str().map(str::to_owned) } else { Some(entry.workspace_id.clone()) };
         let session_scope = request["sessionId"].as_str().map(str::to_owned);
         let policy = crate::preferences::resolved(workspace.as_deref(), session_scope.as_deref(), data["parentTaskId"].as_str()).ok().flatten();
-        if self.journal.record(&data, &delegator).is_err() { return Err("journal_error".into()); }
-        self.record_team(&data);
         let mut s = self.state.lock().unwrap();
-        if s.tasks.contains_key(&entry.task_id) { return Ok(()); }
+        if s.tasks.contains_key(&entry.task_id) { return Ok(true); }
+        // Cancellation holds the state lock too, so it finds either this entry or the task.
+        if !matches!(self.intake.get_entry(&entry.task_id), Ok(Some(e)) if e.status == "transferred") { return Ok(false); }
+        if let Err(e) = self.journal.record(&data, &delegator) {
+            eprintln!("relay: intake transfer {} not adopted, the next drain retries it: {e}", entry.task_id);
+            return Ok(false);
+        }
+        self.record_team(&data);
         s.tasks.insert(entry.task_id.clone(), Task { data: data.clone(), request, cancel: Arc::new(AtomicBool::new(false)), token: None, active: false, team_revoked: false, delegator, policy, workspace, session_scope });
         s.queue.push_back(entry.task_id.clone());
         self.drain(&mut s);
-        Ok(())
+        Ok(true)
     }
     /// Drain queued intake after the final active version is healthy.
     /// Returns the number adopted this pass. Never launches a cancelled,
@@ -420,7 +427,8 @@ impl Engine {
                             continue;
                         }
                         match self.adopt_entry(&entry) {
-                            Ok(()) => { let _ = self.intake.mark_dispatched(&task_id); adopted += 1; }
+                            Ok(true) => { let _ = self.intake.mark_dispatched(&task_id); adopted += 1; }
+                            Ok(false) => {}
                             Err(e) => { eprintln!("relay: intake transfer {task_id} ambiguous: {e}"); let _ = self.intake.mark_ambiguous(&task_id, &e); }
                         }
                     }
@@ -441,7 +449,8 @@ impl Engine {
                 continue;
             }
             match self.adopt_entry(&entry) {
-                Ok(()) => { let _ = self.intake.mark_dispatched(&entry.task_id); adopted += 1; }
+                Ok(true) => { let _ = self.intake.mark_dispatched(&entry.task_id); adopted += 1; }
+                Ok(false) => {}
                 Err(e) => { eprintln!("relay: intake adoption failed for {}: {}", entry.task_id, e); let _ = self.intake.mark_ambiguous(&entry.task_id, &e); }
             }
         }
@@ -1817,6 +1826,49 @@ mod tests {
         assert_eq!(engine.drain_intake(), 0);
         assert_eq!(engine.task_snapshot().iter().filter(|t| t["id"] == id).count(), 1);
         assert_eq!(engine.intake.list_transfers("dispatched").unwrap().len(), 1);
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn cancelling_a_transfer_the_engine_has_not_adopted_stops_it() {
+        let dir = std::env::temp_dir().join(format!("relay-cancel-transfer-{}", uuid::Uuid::new_v4()));
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true"})], journal, &dir).unwrap();
+        let request = json!({"agentId":"echo","input":"hi"});
+        let stored = json!({"data":request,"request":request}).to_string();
+        for id in ["before-drain", "during-drain"] {
+            engine.intake.enqueue("owner", "", id, &crate::intake_queue::fingerprint(&request), &stored, id, &now()).unwrap();
+            engine.intake.commit_transfer(id, "xfer", &now(), &stored).unwrap();
+        }
+        let in_hand = engine.intake.get_entry("during-drain").unwrap().unwrap();
+        for id in ["before-drain", "during-drain"] {
+            let (status, body) = engine.route("DELETE", &format!("/v1/tasks/{id}"), &BTreeMap::new(), json!({}), None);
+            assert_eq!((status, &body["status"]), (200, &json!("cancelled")), "{body}");
+        }
+        assert!(!engine.adopt_entry(&in_hand).unwrap(), "the drain already held this entry when it was cancelled");
+        assert_eq!(engine.drain_intake(), 0);
+        assert!(engine.task_snapshot().is_empty());
+        for id in ["before-drain", "during-drain"] {
+            assert_eq!(engine.route("GET", &format!("/v1/tasks/{id}"), &BTreeMap::new(), json!({}), None).1["status"], json!("cancelled"));
+        }
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn a_failed_journal_write_leaves_the_transfer_for_the_next_drain() {
+        let dir = std::env::temp_dir().join(format!("relay-adopt-journal-{}", uuid::Uuid::new_v4()));
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true"})], journal, &dir).unwrap();
+        let request = json!({"agentId":"echo","input":"hi"});
+        let stored = json!({"data":request,"request":request}).to_string();
+        engine.intake.enqueue("owner", "", "k", &crate::intake_queue::fingerprint(&request), &stored, "t1", &now()).unwrap();
+        let db = rusqlite::Connection::open(dir.join("executions.sqlite3")).unwrap();
+        db.execute_batch("CREATE TRIGGER refuse BEFORE INSERT ON tasks BEGIN SELECT RAISE(ABORT,'disk'); END;").unwrap();
+        assert_eq!(engine.drain_intake(), 0);
+        assert!(engine.task_snapshot().is_empty());
+        db.execute_batch("DROP TRIGGER refuse;").unwrap();
+        assert_eq!(engine.drain_intake(), 1);
+        assert!(engine.task_snapshot().iter().any(|t| t["id"] == "t1"));
         drop(engine);
         std::fs::remove_dir_all(dir).ok();
     }
