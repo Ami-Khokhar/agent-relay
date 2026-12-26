@@ -14,6 +14,11 @@ from relay_helpers import PYTHON, TOKEN, Relay, free_port
 
 from src import funnel_doorway as doorway
 
+try:
+    from test_doorway_edge import running
+except ModuleNotFoundError:
+    from test.test_doorway_edge import running
+
 
 PROFILES = {
     "toy": {"agentId": "reader", "cwd": "/tmp/toy", "input": "Read a fictional work item."},
@@ -357,6 +362,93 @@ class ConnectionBudgetTests(unittest.TestCase):
 
 
 class EndToEndTests(unittest.TestCase):
+    def test_split_ingress_broker_scoped_mcp_approval_and_status(self):
+        from src import doorway_edge as edge
+
+        with tempfile.TemporaryDirectory() as tmp, doorway.contextlib.closing(
+                doorway.connect(Path(tmp) / "doorway.sqlite3")) as db:
+            root = Path(tmp)
+            (root / "doorway.sqlite3").chmod(0o600)
+            profiles = {"toy": {"agentId": "reader", "cwd": tmp,
+                                "input": "Read a synthetic fixture."}}
+            (root / "profiles.json").write_text(json.dumps(profiles))
+            (root / "profiles.json").chmod(0o600)
+            worker = {"id": "reader", "command": PYTHON, "args": ["-c", "print('synthetic fixture')"],
+                      "readOnly": {"args": ["--read-only"]}, "cwd": tmp}
+            real = Relay(worker, env={"AGENT_RELAY_STATE_DIR": str(root / "relay-state")})
+            self.addCleanup(real.close)
+            relay_env = {**os.environ, "A2A_AGENTS_FILE": real.config, "AGENT_RELAY_TOKEN": TOKEN}
+            pin = subprocess.check_output([PYTHON, "src/cli.py", "doorway-pin", "reader", tmp],
+                                          env=relay_env, text=True).strip()
+            profiles["toy"]["doorwayPin"] = pin
+            (root / "profiles.json").write_text(json.dumps(profiles))
+            key = doorway.issue(db, "connector-a", ["toy"], profiles)
+            other = doorway.issue(db, "connector-b", ["toy"], profiles)
+            socket_path = root / "broker.sock"
+            with running(edge.Broker(str(socket_path), edge.Session)) as broker:
+                broker.root = root
+                socket_path.chmod(0o660)
+                with running(edge.PublicServer(("127.0.0.1", 0), edge.Public)) as server:
+                    server.hosts = {"relay.example.ts.net"}
+                    server.path = socket_path
+
+                    def call(tool, args, bearer=key):
+                        msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                               "params": {"name": tool, "arguments": args}}
+                        with doorway.contextlib.closing(HTTPConnection(*server.server_address,
+                                                                        timeout=3)) as conn:
+                            conn.request("POST", "/mcp", json.dumps(msg), {
+                                "Host": "relay.example.ts.net", "Authorization": "Bearer " + bearer,
+                                "Content-Type": "application/json"})
+                            response = conn.getresponse()
+                            return response.status, json.loads(response.read())
+
+                    def value(tool, args, bearer=key):
+                        status, reply = call(tool, args, bearer)
+                        self.assertEqual(status, 200)
+                        text = reply["result"]["content"][0]["text"]
+                        try:
+                            return json.loads(text)
+                        except json.JSONDecodeError:
+                            return text
+
+                    with doorway.contextlib.closing(HTTPConnection(*server.server_address, timeout=3)) as conn:
+                        init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                "params": {"protocolVersion": doorway.PROTOCOL}}
+                        conn.request("POST", "/mcp", json.dumps(init), {"Host": "relay.example.ts.net",
+                            "Authorization": "Bearer " + key, "Content-Type": "application/json"})
+                        self.assertEqual(json.loads(conn.getresponse().read())["result"]["protocolVersion"],
+                                         doorway.PROTOCOL)
+                    with doorway.contextlib.closing(HTTPConnection(*server.server_address, timeout=3)) as conn:
+                        listing = {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
+                        conn.request("POST", "/mcp", json.dumps(listing), {"Host": "relay.example.ts.net",
+                            "Authorization": "Bearer " + key, "Content-Type": "application/json"})
+                        tools = json.loads(conn.getresponse().read())["result"]["tools"]
+                        self.assertEqual([tool["name"] for tool in tools],
+                                         ["list_profiles", "submit_job", "submit_task", "job_status"])
+                    self.assertEqual(value("list_profiles", {}), {"profiles": ["toy"]})
+                    request = {"profile": "toy", "requestId": "split-proof"}
+                    pending = value("submit_job", request)
+                    self.assertEqual(pending["status"], "pending")
+                    job = pending["jobId"]
+                    self.assertEqual(value("submit_job", request), pending)
+                    self.assertEqual(value("job_status", {"jobId": job}), pending)
+                    self.assertEqual(value("job_status", {"jobId": job}, other), "unknown_job")
+
+                    current_profiles = doorway.profiles_at(root)
+                    _, (_, proof) = doorway.inspect_job(db, current_profiles, job, int(time.time()))
+                    self.assertEqual(real.request("GET", "/v1/tasks")[1]["tasks"], [])
+                    with mock.patch.dict(os.environ, relay_env):
+                        owner_relay = doorway.local_relay(real.port)
+                        doorway.approve(db, current_profiles, job, proof, owner_relay, int(time.time()))
+                        task_id = db.execute("SELECT relay_id FROM jobs WHERE id=?", (job,)).fetchone()[0]
+                        self.assertEqual(real.wait_task(task_id)["status"], "completed")
+                        doorway.refresh_status(db, job, owner_relay)
+                    final = value("job_status", {"jobId": job})
+                    self.assertEqual(final, {"jobId": job, "status": "completed"})
+                    self.assertNotIn(task_id, json.dumps(final))
+                    self.assertEqual(len(real.request("GET", "/v1/tasks")[1]["tasks"]), 1)
+
     def test_mcp_to_exact_owner_approval_to_one_real_task_and_status(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
