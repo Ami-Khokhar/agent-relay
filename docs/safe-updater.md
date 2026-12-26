@@ -284,7 +284,8 @@ the existing manual native package install. That package is the first
 binary that may carry a provisioned public key. Production key
 provisioning and the first live publish remain a separate maintainer
 action. `rust/relay/tests/release_rehearsal.py` exercises publishing and
-discovery with isolated test keys and a controlled feed. It does not
+discovery with isolated test keys and a controlled feed, then stages that
+publisher output for busy deferral, recovery, and upgrade. It does not
 install those keys into `PRODUCTION_PUBLIC_KEYS`.
 
 ## Relation to the legacy updater and to automatic checks
