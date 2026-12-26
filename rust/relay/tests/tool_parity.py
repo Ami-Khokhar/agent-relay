@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'test'))
 sys.path.insert(0, str(ROOT / 'src'))
-from relay_helpers import MCP_SERVER, PYTHON, Relay, SERVER, TOKEN  # noqa: E402
+from relay_helpers import MCP_SERVER, PYTHON, Relay, SERVER, TOKEN, free_port  # noqa: E402
 import mcp_server  # noqa: E402
 
 BINARY = Path(os.environ.get('AGENT_RELAY_NATIVE_BIN') or
@@ -552,3 +552,55 @@ class WorkflowStepFields(ToolParity):
         rust = flow('rust')
         self.assertIn("'--ro'", rust[-1][1][0][2])
         self.assertEqual(rust, flow('python'))
+
+
+class Limits(ToolParity):
+    """/healthz `limits`, and the owner's wait limit on every route that takes a wait."""
+
+    relay_env = {'A2A_RELAY_MAX_WAIT_MS': '1500', 'AGENT_RELAY_MAX_COMMAND_INPUT_BYTES': '2000',
+                 'AGENT_RELAY_MAX_TIMEOUT_MS': '1200000', 'AGENT_RELAY_MAX_ACTIVE': '3',
+                 'AGENT_RELAY_MAX_DELEGATION_DEPTH': '4'}
+
+    def test_healthz_reports_the_limits_like_python(self):
+        python, rust = (self.relays[r].request('GET', '/healthz')[1]['limits'] for r in RUNTIMES)
+        # Fixed in the native relay.
+        self.assertEqual(rust, dict(python, maxOutputBytes=1048576, maxWorkflows=100))
+
+    def test_waits_above_the_limit_are_refused_like_python(self):
+        def flow(runtime):
+            relay = self.relays[runtime]
+            task = relay.run_task(agentId='echo', input='x')['id']
+            run = relay.request('POST', '/v1/workflows', {'steps': [{'id': 'a', 'agentId': 'echo', 'input': 'x'}]})[1]['id']
+            seen = []
+            for wait in (1500, 1501):
+                seen += [relay.request('GET', '/v1/tasks/%s?waitMs=%d' % (task, wait))[0],
+                         relay.request('GET', '/v1/workflows/%s?waitMs=%d' % (run, wait))[0],
+                         relay.request('GET', '/v1/workflows/events?sessionId=s&waitMs=%d' % wait)[0],
+                         relay.request('POST', '/v1/tasks', {'agentId': 'echo', 'input': 'x', 'waitMs': wait})[0]]
+            seen.append(relay.request('GET', '/v1/workflows/%s?waitMs=1501' % run)[1])
+            return seen
+        rust = flow('rust')
+        self.assertEqual(rust[4:8], [400] * 4)
+        self.assertEqual(rust, flow('python'))
+
+    def test_a_longer_tool_wait_is_clamped_like_python(self):
+        def flow(runtime):
+            failed, run = self.call(runtime, 'run_workflow', {'waitMs': 9000, 'spec': {
+                'steps': [{'id': 'a', 'agentId': 'echo', 'input': 'x'}]}})
+            self.assertFalse(failed, run)
+            failed, seen = self.call(runtime, 'get_workflow', {'workflowId': run['id'], 'maxWaitMs': 9000})
+            return failed, seen['status'], seen.get('waitMs'), seen.get('waitClamped')
+        self.assertEqual(flow('rust'), (False, 'completed', 1500, True))
+
+    def test_an_invalid_wait_limit_stops_the_daemon_like_python(self):
+        for value in ('0', '-1', 'soon'):
+            for command in ([PYTHON, str(SERVER)], [str(BINARY), 'serve']):
+                with self.subTest(value=value, command=command[-1]):
+                    env = dict(os.environ, HOME=str(self.tmp), A2A_RELAY_MAX_WAIT_MS=value,
+                               AGENT_RELAY_TOKEN=TOKEN, A2A_AGENTS_FILE=self.relays['rust'].config,
+                               AGENT_RELAY_STATE_DIR=str(self.tmp / 'refused'),
+                               A2A_RELAY_PORT=str(free_port()))
+                    env.pop('AGENT_RELAY_MAX_WAIT_MS', None)
+                    done = subprocess.run(command, env=env, capture_output=True, text=True, timeout=15)
+                    self.assertNotEqual(done.returncode, 0, done.stderr)  # Python exits 1, the CLI 2
+                    self.assertIn('AGENT_RELAY_MAX_WAIT_MS must be a positive integer', done.stderr)

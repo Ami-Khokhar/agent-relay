@@ -129,7 +129,7 @@ fn wait_workflow_events(args: &Map<String, Value>) -> Result<Result<Value, Value
         let limit = relay("GET", "/healthz", None)
             .ok()
             .and_then(|health| health["limits"]["maxWaitMs"].as_u64())
-            // The native relay reports no limits; its own is fixed.
+            // An older native relay reports no limits; its limit was fixed.
             .unwrap_or(600_000);
         if limit == 0 || limit >= wait {
             return Err(refusal);

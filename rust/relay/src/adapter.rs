@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const LIMIT: usize = 1024 * 1024;
+pub(crate) const LIMIT: usize = 1024 * 1024;
 fn failed(s: &str) -> Value {
     json!({"status":"failed","output":"","error":s})
 }
