@@ -378,7 +378,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             self.proc.stderr.close()
             self.proc = None
 
-    def request(self, method, path, body=None, token=TOKEN):
+    def request(self, method, path, body=None, token=TOKEN, timeout=5):
         headers = {'Content-Type': 'application/json'}
         if token is not None:
             headers['Authorization'] = 'Bearer ' + token
@@ -386,7 +386,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                                      data=None if body is None else json.dumps(body).encode(),
                                      headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=5) as response:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
                 return response.status, json.load(response)
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
@@ -3990,6 +3990,35 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         invalid_limits = dict(body, limits={'max_messages': 0})
         self.assertEqual(self.request('POST', '/v1/teams', invalid_limits)[0], 400)
         self.assertEqual(len(store.list_runs()), count_before)
+
+    def test_read_only_team_database_serves_inbox_and_refuses_messages(self):
+        database = Path(self.tmp.name) / 'teams.sqlite3'
+        run = TeamStore(database).create_run('Read only', 'lead', [{'id': 'codex', 'agentId': 'echo'}])
+        path = '/v1/teams/' + run['id']
+        database.chmod(0o444)
+        self.addCleanup(database.chmod, 0o600)
+        status, inbox = self.request('GET', path + '/inbox')
+        self.assertEqual(status, 200, inbox)
+        status, refused = self.request('POST', path + '/messages', {'recipientId': 'codex', 'body': 'hello'})
+        self.assertEqual((status, refused['error']), (500, 'team_persistence_error'), refused)
+        self.assertIn('readonly', refused['message'])
+
+    def test_delivery_claim_waits_for_a_busy_team_database(self):
+        database = Path(self.tmp.name) / 'teams.sqlite3'
+        run = TeamStore(database).create_run('Busy', 'lead', [{'id': 'codex', 'agentId': 'echo'}])
+        status, sent = self.request('POST', '/v1/teams/%s/messages' % run['id'],
+                                    {'recipientId': 'codex', 'body': 'hello'})
+        self.assertEqual(status, 200, sent)
+        other = sqlite3.connect(database, check_same_thread=False)
+        self.addCleanup(other.close)
+        other.execute('BEGIN IMMEDIATE')
+        # Longer than the 5 s delivery used on its own, shorter than the shared 10 s.
+        release = threading.Timer(6.5, other.rollback)
+        release.start()
+        self.addCleanup(release.join)
+        status, claimed = self.request('POST', '/v1/inbox/claim', {'recipient': 'codex'}, timeout=15)
+        self.assertEqual(status, 200, claimed)
+        self.assertEqual([item['body'] for item in claimed['items']], ['hello'])
 
     def test_owner_team_message_inbox_ack_round_trip(self):
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
