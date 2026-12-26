@@ -4294,6 +4294,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         (orphan / 'ignored').unlink()
         self.assertEqual(self.request('POST', '/v1/tasks/' + occupying['id'] + '/cancel', {})[0], 200)
         self.wait(occupying)
+        self.team_token_file.unlink(missing_ok=True)  # left by the first attempt's worker
         status, resumed = self.request('POST', path + '/resume', {'assignmentId': assignment})
         self.assertEqual(status, 202, resumed)
         self.assertEqual(resumed['checkpoint'], checkpoint)
@@ -4302,6 +4303,12 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertNotEqual(resumed['attempt']['id'], prior)
         self.assertEqual(self.request('POST', path + '/resume', {'assignmentId': assignment})[1]['error'], 'resume_not_interrupted')
         self.assertEqual(len(store.list_attempts(run_id)), 2)
+        # The worker writes its token into self.tmp as it starts. Let it finish
+        # that before cleanup deletes the directory.
+        deadline = time.monotonic() + 5
+        while not self.team_token_file.exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertTrue(self.team_token_file.exists(), 'resumed worker did not start')
 
     def _auto_resume_fixture(self, objective):
         self.init_dispatch_repo()
