@@ -1033,6 +1033,20 @@ class ReleaseUpdates(unittest.TestCase):
         self.assertIn('not_approved', err)
         self.assertEqual(self.kept_files(), [])
 
+    def test_install_downloads_then_stops_where_prepare_native_refuses(self):
+        r = self.cli('release', 'install', expect=None)
+        self.assertIn('Nothing was installed', r.stderr)
+        self.approve_package()
+        # No native service is installed here, so prepare-native refuses.
+        r = self.cli('release', 'install', expect=None)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn('The release is downloaded and no executable was swapped', r.stderr)
+        self.assertIn(f"'{BINARY}' release prepare-native --tag 'v1.3.0'", r.stderr)
+        self.assertEqual((self.folder / self.artifact_name).read_bytes(), self.artifact_bytes)
+        self.assertFalse((self.state_home / 'agent-relay/update').exists())
+        r = self.cli('release', 'install', expect=None, AGENT_RELAY_WORKER_TOKEN='x')
+        self.assertIn('only to the relay owner', r.stderr)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

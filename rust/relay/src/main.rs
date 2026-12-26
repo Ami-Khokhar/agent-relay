@@ -158,6 +158,11 @@ enum Release {
     Status,
     /// Fetch the approved release package, ready for prepare-native
     Download,
+    /// Download, prepare and apply the approved release
+    Install {
+        #[arg(long, default_value_t = 120)]
+        wait_seconds: u64,
+    },
     PrepareNative {
         #[arg(long)]
         tag: String,
@@ -613,6 +618,12 @@ fn run_with(
         } => {
             owner()?;
             (release_download::download()?, false)
+        }
+        Command::Release {
+            action: Release::Install { wait_seconds },
+        } => {
+            owner()?;
+            (release_download::install(native_wait(wait_seconds)?)?, false)
         }
         Command::Release {
             action: Release::PrepareNative { tag, package, identity, manifest, wait_seconds },
