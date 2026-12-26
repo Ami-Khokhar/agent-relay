@@ -511,7 +511,7 @@ fn run_with(
             return Ok(());
         }
         Command::DoorwayPin { agent_id, cwd } => {
-            let agents = service::load_agents()?;
+            let (agents, _) = service::load_registry()?;
             let agent = agents
                 .iter()
                 .find(|a| a["id"] == agent_id.as_str())

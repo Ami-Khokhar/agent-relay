@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, RwLock,
     },
     time::{Duration, Instant},
 };
@@ -33,6 +33,8 @@ struct Task {
     cancel: Arc<AtomicBool>,
     token: Option<String>,
     active: bool,
+    /// Launched over HTTP. A reload can change the registry entry while the task runs.
+    http: bool,
     team_revoked: bool,
     delegator: String,
     policy: Option<Value>,
@@ -47,7 +49,8 @@ struct State {
 }
 pub struct Engine {
     pub(crate) update_gate: crate::update_gate::Gate,
-    agents: Vec<Value>,
+    /// Swapped whole by a reload; a caller keeps the snapshot it took.
+    agents: RwLock<Arc<Vec<Value>>>,
     journal: crate::journal::Journal,
     state: Mutex<State>,
     changed: Condvar,
@@ -253,6 +256,75 @@ fn read_only_refusal(agent: &Value) -> Option<String> {
         return Some(format!("agent {id} has no readOnly profile, so it cannot promise a read-only run (GET /v1/agents shows which agents support readOnly)"));
     }
     (agent["readOnly"]["sandbox"] == true).then(|| format!("agent {id} runs read-only tasks under sandbox-exec, which the native relay does not run"))
+}
+/// A role's instructions share a command agent's command line with the caller's input.
+fn input_overflow(agent: &Value, role: Option<&Value>, body: &Value) -> Option<(u16, Value)> {
+    let id = agent["id"].as_str().unwrap_or("");
+    if agent["type"] != "command" {
+        return None;
+    }
+    let max = limit(
+        "AGENT_RELAY_MAX_COMMAND_INPUT_BYTES",
+        "A2A_RELAY_MAX_COMMAND_INPUT_BYTES",
+        65536,
+    )
+    .max(1) as usize;
+    let input = body["input"].as_str()?;
+    if input.len() > max {
+        return Some((413, json!({"error":"command_input_too_large"})));
+    }
+    let role = role?;
+    let size = crate::adapter::composed_input(Some(role), input).len();
+    (size > max).then(|| {
+        let id_role = role["id"].as_str().unwrap_or("");
+        let prompt = size - input.len();
+        (413, json!({"error":"role_input_too_large","message":format!("agent {id} carries role {id_role} and takes its input on its command line: {prompt} bytes of instructions plus this input need {size} bytes, over AGENT_RELAY_MAX_COMMAND_INPUT_BYTES ({max})")}))
+    })
+}
+/// A read-only run's input must not be readable as an option that undoes its arguments.
+fn option_like_input(agent: &Value, role: Option<&Value>, input: &str) -> Option<(u16, Value)> {
+    let unsafe_input = agent["type"] == "command"
+        && agent["readOnly"]["inputSeparator"].is_null()
+        && crate::adapter::composed_input(role, input).starts_with('-');
+    let id = agent["id"].as_str().unwrap_or("");
+    unsafe_input.then(|| (400, json!({"error":"invalid_input","message":format!("agent {id} takes its input as a command-line argument, and an input that starts with \"-\" could be read as an option that overrides its read-only arguments: start the input with another character, or ask the owner to set inputSeparator (for example \"--\") in the agent's readOnly profile")})))
+}
+/// Why a task accepted under an earlier registry must not start under this entry, as (code, message).
+fn entry_refusal(agent: &Value, data: &Value) -> Option<(String, String)> {
+    let coded = |(_, v): (u16, Value)| {
+        let text = |key: &str| v[key].as_str().unwrap_or("").to_owned();
+        (text("error"), text("message"))
+    };
+    let team = data.get("teamId").is_some();
+    let role = agent.get("_role").filter(|_| !team);
+    let input = data["input"].as_str().unwrap_or("");
+    if let Err(refusal) = crate::agent_options::resolve(agent, &data["options"]) {
+        return Some(coded(refusal));
+    }
+    if let Some(name) = data["role"].as_str().filter(|_| !team && role.is_none()) {
+        let id = agent["id"].as_str().unwrap_or("");
+        return Some(("role_removed".into(), format!("agent {id} carried role {name} when this task was accepted and no longer does, so it would run without that role's instructions: restore the role and reload, or submit the task again")));
+    }
+    if let Some(refusal) = input_overflow(agent, role, data) {
+        return Some(coded(refusal));
+    }
+    if data["readOnly"] == true {
+        if let Some(message) = read_only_refusal(agent) {
+            return Some(("read_only_unsupported".into(), message));
+        }
+        if let Some(refusal) = option_like_input(agent, role, input) {
+            return Some(coded(refusal));
+        }
+    }
+    if !team && data["cwd"].is_string() {
+        return resolve_cwd(agent, &data["cwd"]).err().map(coded);
+    }
+    None
+}
+fn record_role(data: &mut Value, role: &Value) {
+    data["role"] = role["id"].clone();
+    let digest = Sha256::digest(role["instructions"].as_str().unwrap_or("").as_bytes());
+    data["rolePromptSha256"] = json!(format!("{digest:x}")[..12]);
 }
 /// `os.path.realpath`: symlinks resolve before `..` applies, and missing parts stay as written.
 fn realpath(path: &str) -> std::path::PathBuf {
@@ -506,20 +578,18 @@ impl Engine {
         }
         let data = entry.request();
         let agent_id = data["agentId"].as_str().unwrap_or("");
-        let Some(agent) = self.agents.iter().find(|a| a["id"] == agent_id) else { return Some("unknown_agent".into()); };
+        let agents = self.agents();
+        let Some(agent) = agents.iter().find(|a| a["id"] == agent_id) else { return Some("unknown_agent".into()); };
         if data["input"].as_str().filter(|s| !s.is_empty()).is_none() { return Some("input_required".into()); }
         if data.get("timeoutMs").is_some() && data["timeoutMs"].as_u64().filter(|n| *n > 0).is_none() { return Some("invalid_timeout".into()); }
         // The registry may have changed across the restart that left this entry queued.
-        if let Err((_, refusal)) = crate::agent_options::resolve(agent, &data["options"]) { return refusal["error"].as_str().map(str::to_owned); }
-        if data["readOnly"] == true && read_only_refusal(agent).is_some() { return Some("read_only_unsupported".into()); }
-        if data.get("teamId").is_none() && data["cwd"].as_str().is_some() {
-            if let Err((_, refusal)) = resolve_cwd(agent, &data["cwd"]) { return refusal["error"].as_str().map(str::to_owned); }
-        }
+        if let Some((code, _)) = entry_refusal(agent, &data) { return Some(code); }
         if let Some(parent) = entry.submitter_id.strip_prefix("worker:") {
             let s = self.state.lock().unwrap();
             let Some(p) = s.tasks.get(parent) else { return Some("unauthorized_parent".into()); };
             if p.data["status"] != "running" || cancelled_ancestor(&s.tasks, p.data["parentTaskId"].as_str()).is_some() { return Some("unauthorized_parent".into()); }
-            let parent_agent = self.agents.iter().find(|a| a["id"] == p.data["agentId"]);
+            let agents = self.agents();
+            let parent_agent = agents.iter().find(|a| a["id"] == p.data["agentId"]);
             if !parent_agent.and_then(|a| a["delegateTo"].as_array()).is_some_and(|a| a.iter().any(|v| v == agent_id || v == "*")) { return Some("delegation_not_allowed".into()); }
             if data["parentTaskId"].as_str() != Some(parent) { return Some("unauthorized_parent".into()); }
         } else if entry.submitter_id.starts_with("owner") {
@@ -559,7 +629,7 @@ impl Engine {
             return Ok(false);
         }
         self.record_team(&data);
-        s.tasks.insert(entry.task_id.clone(), Task { data: data.clone(), request, cancel: Arc::new(AtomicBool::new(false)), token: None, active: false, team_revoked: false, delegator, policy, workspace, session_scope });
+        s.tasks.insert(entry.task_id.clone(), Task { data: data.clone(), request, cancel: Arc::new(AtomicBool::new(false)), token: None, active: false, http: false, team_revoked: false, delegator, policy, workspace, session_scope });
         s.queue.push_back(entry.task_id.clone());
         self.drain(&mut s);
         Ok(true)
@@ -665,7 +735,7 @@ impl Engine {
             intake,
             intake_drain_lock: Mutex::new(()),
             update_gate: crate::update_gate::Gate::new(),
-            agents,
+            agents: RwLock::new(Arc::new(agents)),
             journal,
             state: Mutex::new(State {
                 tasks: HashMap::new(),
@@ -679,29 +749,11 @@ impl Engine {
             state_dir: state_dir.to_owned(),
         }))
     }
-    /// A role's instructions share a command agent's command line with the caller's input.
-    fn input_overflow(&self, id: &str, role: Option<&Value>, body: &Value) -> Option<(u16, Value)> {
-        let agent = self.agents.iter().find(|a| a["id"] == id)?;
-        if agent["type"] != "command" {
-            return None;
-        }
-        let max = limit(
-            "AGENT_RELAY_MAX_COMMAND_INPUT_BYTES",
-            "A2A_RELAY_MAX_COMMAND_INPUT_BYTES",
-            65536,
-        )
-        .max(1) as usize;
-        let input = body["input"].as_str()?;
-        if input.len() > max {
-            return Some((413, json!({"error":"command_input_too_large"})));
-        }
-        let role = role?;
-        let size = crate::adapter::composed_input(Some(role), input).len();
-        (size > max).then(|| {
-            let id_role = role["id"].as_str().unwrap_or("");
-            let prompt = size - input.len();
-            (413, json!({"error":"role_input_too_large","message":format!("agent {id} carries role {id_role} and takes its input on its command line: {prompt} bytes of instructions plus this input need {size} bytes, over AGENT_RELAY_MAX_COMMAND_INPUT_BYTES ({max})")}))
-        })
+    pub(crate) fn agents(&self) -> Arc<Vec<Value>> {
+        self.agents.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    pub(crate) fn set_agents(&self, agents: Vec<Value>) {
+        *self.agents.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(agents);
     }
     fn record_team(&self, task: &Value) {
         if task["attemptId"].is_string() {
@@ -784,6 +836,37 @@ impl Engine {
             if task.data["status"] != "queued" {
                 continue;
             }
+            let agents = self.agents();
+            let agent = agents.iter().find(|a| a["id"] == task.data["agentId"]);
+            let refusal = match agent {
+                None => Some("unknown_agent".to_owned()),
+                Some(a) => entry_refusal(a, &task.data).map(|(code, message)| match message.as_str() {
+                    "" => code,
+                    _ => format!("{code}: {message}"),
+                }),
+            };
+            if let Some(error) = refusal {
+                task.data["status"] = json!("failed");
+                task.data["finishedAt"] = json!(now());
+                task.data["error"] = json!(error);
+                self.record_team(&task.data);
+                if self.journal.record(&task.data, &task.delegator).is_err() {
+                    eprintln!("relay: failed to record task transition");
+                }
+                let _ = self.intake.update_task_status(&id, "failed");
+                self.changed.notify_all();
+                continue;
+            }
+            let agent = agent.cloned().unwrap_or(Value::Null);
+            // The record names what runs: a reload may have replaced the instructions.
+            let role = if task.data["attemptId"].is_string() {
+                agent["_roles"][task.data["role"].as_str().unwrap_or("")].clone()
+            } else {
+                agent["_role"].clone()
+            };
+            if role.is_object() {
+                record_role(&mut task.data, &role);
+            }
             task.data["status"] = json!("running");
             task.data["startedAt"] = json!(now());
             // As in src/server.py, a read-only task gets no worker capability, so it cannot
@@ -792,6 +875,7 @@ impl Engine {
                 .then(|| uuid::Uuid::new_v4().to_string());
             let token = task.token.clone().unwrap_or_default();
             task.active = true;
+            task.http = agent["type"] == "http";
             let data = task.data.clone();
             let pin = task.request["doorwayPin"].as_str().map(str::to_owned);
             let cancel = task.cancel.clone();
@@ -805,22 +889,16 @@ impl Engine {
             if self.journal.record(&data, &delegator).is_err() {
                 eprintln!("relay: failed to record task transition");
             }
-            let agent = self
-                .agents
-                .iter()
-                .find(|a| a["id"] == data["agentId"])
-                .cloned()
-                .unwrap_or(Value::Null);
             s.active += 1;
             // The prompt of a team attempt already holds its participant's instructions, so the
             // agent's default role must not apply: only adapter delivery still travels.
             let mut data = data;
-            // Submission, or re-admission after a restart, refused options this entry lacks.
+            // The check above refused options this entry lacks.
             if let Ok(args) = crate::agent_options::resolve(&agent, &data["options"]) {
                 data["_extra_args"] = json!(args);
             }
             if data["attemptId"].is_string() {
-                data["_team_role"] = agent["_roles"][data["role"].as_str().unwrap_or("")].clone();
+                data["_team_role"] = role;
                 data["_team_role_precomposed"] = json!(true);
             }
             let engine = self.clone();
@@ -850,12 +928,7 @@ impl Engine {
                         }
                         if let Some(st) = t.data["status"].as_str() { let _ = engine.intake.update_task_status(&id, st); }
                     } else if t.data["status"] == "cancelled" {
-                        let http = engine
-                            .agents
-                            .iter()
-                            .find(|a| a["id"] == t.data["agentId"])
-                            .is_some_and(|a| a["type"] == "http");
-                        if !http {
+                        if !t.http {
                             t.data["cancellationConfirmed"] = json!(true);
                         }
                         if result["status"] != "cancelled" {
@@ -941,7 +1014,7 @@ impl Engine {
     }
     #[rustfmt::skip]
     pub fn attempt_session_resume(self: &Arc<Self>, task_id: &str, agent: Option<&str>, manual: bool) -> (u16, Value) {
-        crate::session_resume::attempt(self, &self.state_dir, &self.agents, task_id, agent, manual, None)
+        crate::session_resume::attempt(self, &self.state_dir, &self.agents(), task_id, agent, manual, None)
     }
     pub fn delegator_for_token(&self, token: &str) -> Option<String> {
         let state = self.state.lock().unwrap();
@@ -1100,7 +1173,7 @@ impl Engine {
         if method == "GET" && path == "/v1/agents" {
             let tags: Vec<&str> = query.get("tag").map_or(Vec::new(), |t| t.split('\n').collect());
             let agents = self
-                .agents
+                .agents()
                 .iter()
                 .filter(|a| {
                     tags.iter().all(|tag| {
@@ -1175,24 +1248,22 @@ impl Engine {
             let Some(agent) = body["agentId"].as_str() else {
                 return (404, json!({"error":"unknown_agent"}));
             };
-            if !self.agents.iter().any(|a| a["id"] == agent) {
+            // One snapshot: a reload must not change the entry halfway through these checks.
+            let agents = self.agents();
+            let Some(entry) = agents.iter().find(|a| a["id"] == agent) else {
                 return (404, json!({"error":"unknown_agent"}));
-            }
+            };
             if body["input"].as_str().filter(|s| !s.is_empty()).is_none() {
                 return (400, json!({"error":"input_required"}));
             }
             if doorway {
-                let entry = self.agents.iter().find(|a| a["id"] == agent).unwrap_or(&Value::Null);
                 if let Some(reason) = crate::doorway_pin::admission_refusal(entry, obj) {
                     return (400, json!({"error":"doorway_policy_mismatch","message":reason}));
                 }
             }
             // A team prompt composes its participant's role itself, so no default applies to it.
-            let role = self
-                .agents
-                .iter()
-                .find(|a| a["id"] == agent)
-                .and_then(|a| a.get("_role"))
+            let role = entry
+                .get("_role")
                 .filter(|_| !matches!(context, RouteContext::Team(..)));
             if body.get("timeoutMs").is_some()
                 && body["timeoutMs"].as_u64().filter(|n| *n > 0).is_none()
@@ -1237,7 +1308,6 @@ impl Engine {
             {
                 return (400, json!({"error":"invalid_timeout"}));
             }
-            let entry = self.agents.iter().find(|a| a["id"] == agent).unwrap_or(&Value::Null);
             let options = body.get("options").unwrap_or(&Value::Null);
             if let Err(refusal) = crate::agent_options::resolve(entry, options) {
                 return refusal;
@@ -1275,18 +1345,11 @@ impl Engine {
                     return (400, json!({"error":"doorway_policy_mismatch","message":message}));
                 }
             }
-            if read_only
-                && entry["type"] == "command"
-                && entry["readOnly"]["inputSeparator"].is_null()
-                && crate::adapter::composed_input(role, body["input"].as_str().unwrap_or(""))
-                    .starts_with('-')
-            {
-                return (
-                    400,
-                    json!({"error":"invalid_input","message":format!("agent {agent} takes its input as a command-line argument, and an input that starts with \"-\" could be read as an option that overrides its read-only arguments: start the input with another character, or ask the owner to set inputSeparator (for example \"--\") in the agent's readOnly profile")}),
-                );
+            let input = body["input"].as_str().unwrap_or("");
+            if let Some(refusal) = read_only.then(|| option_like_input(entry, role, input)).flatten() {
+                return refusal;
             }
-            if let Some(refusal) = self.input_overflow(agent, role, &body) {
+            if let Some(refusal) = input_overflow(entry, role, &body) {
                 return refusal;
             }
             let mut request = body.clone();
@@ -1308,7 +1371,7 @@ impl Engine {
                         return (400, json!({"error":"invalid_cwd"}));
                     };
                     if self
-                        .agents
+                        .agents()
                         .iter()
                         .any(|a| a["id"] == agent && a["type"] == "http")
                     {
@@ -1368,7 +1431,8 @@ impl Engine {
                 {
                     return (401, json!({"error":"unauthorized"}));
                 }
-                let parent_agent = self.agents.iter().find(|a| a["id"] == p.data["agentId"]);
+                let agents = self.agents();
+                let parent_agent = agents.iter().find(|a| a["id"] == p.data["agentId"]);
                 if !parent_agent
                     .and_then(|a| a["delegateTo"].as_array())
                     .is_some_and(|a| a.iter().any(|v| v == agent || v == "*"))
@@ -1490,7 +1554,7 @@ impl Engine {
             let mut data = request.clone();
             if data.get("timeoutMs").is_none() {
                 data["timeoutMs"] = self
-                    .agents
+                    .agents()
                     .iter()
                     .find(|a| a["id"] == agent)
                     .and_then(|a| a.get("timeoutMs"))
@@ -1506,9 +1570,7 @@ impl Engine {
                 _ => role,
             };
             if let Some(role) = recorded {
-                data["role"] = role["id"].clone();
-                let digest = Sha256::digest(role["instructions"].as_str().unwrap_or("").as_bytes());
-                data["rolePromptSha256"] = json!(format!("{digest:x}")[..12]);
+                record_role(&mut data, role);
             }
             // The pin is enforced from the stored request and, as in Python, not listed.
             if let Some(data) = data.as_object_mut() {
@@ -1596,6 +1658,7 @@ impl Engine {
                     cancel: cancel.clone(),
                     token: None,
                     active: false,
+                    http: false,
                     team_revoked: false,
                     delegator,
                     policy,
@@ -1718,11 +1781,6 @@ impl Engine {
                         }
                     } else {
                         let was_running = t.data["status"] == "running";
-                        let http = self
-                            .agents
-                            .iter()
-                            .find(|a| a["id"] == t.data["agentId"])
-                            .is_some_and(|a| a["type"] == "http");
                         t.token = None;
                         if t.data.get("teamId").is_some() {
                             t.team_revoked = true;
@@ -1732,7 +1790,7 @@ impl Engine {
                         t.data["finishedAt"] = json!(finished.clone());
                         t.data["cancelledBy"] = json!(id);
                         if was_running {
-                            t.data["cancellation"] = json!(if http {
+                            t.data["cancellation"] = json!(if t.http {
                                 "request_only"
                             } else {
                                 "process_signal"
@@ -1809,12 +1867,34 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             token: None,
             active,
+            http: false,
             team_revoked: false,
             delegator: "owner".into(),
             policy: None,
             workspace: None,
             session_scope: None,
         }
+    }
+    // Public submissions refuse readOnly here, so only a team task can wait with it.
+    #[test]
+    fn a_queued_read_only_task_is_not_run_once_a_reload_drops_the_profile() {
+        let dir = std::env::temp_dir().join(format!("relay-reload-{}", uuid::Uuid::new_v4()));
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let guarded = json!({"id":"echo","type":"command","command":"/bin/echo","readOnly":{"args":["-n"]}});
+        let engine = Engine::new(vec![guarded], journal, &dir).unwrap();
+        // Over HTTP nothing could keep the promise.
+        engine.set_agents(vec![json!({"id":"echo","type":"http","url":"http://127.0.0.1:9/"})]);
+        let mut s = engine.state.lock().unwrap();
+        let mut queued = task("t", "t", "queued", false);
+        queued.data["agentId"] = json!("echo");
+        queued.data["readOnly"] = json!(true);
+        s.tasks.insert("t".into(), queued);
+        s.queue.push_back("t".into());
+        engine.drain(&mut s);
+        assert_eq!(s.tasks["t"].data["status"], "failed");
+        assert!(s.tasks["t"].data["error"].as_str().unwrap().starts_with("read_only_unsupported: "));
+        drop(s);
+        std::fs::remove_dir_all(dir).ok();
     }
     #[test]
     fn team_writer_isolates_attempt_failures_and_flushes_in_order() {
