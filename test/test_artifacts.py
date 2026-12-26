@@ -129,8 +129,6 @@ class ArtifactTests(unittest.TestCase):
             handle.write(text)
         return path
 
-    # ---------------------------------------------------------------- basics
-
     def test_publishes_serves_and_versions_one_artifact(self):
         first = self.publish(**{"as": "@pi-deepseek"})
         self.assertEqual(first["version"], 1)
@@ -210,7 +208,6 @@ class ArtifactTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("Quarterly review", followed)
 
-    # --------------------------------------------------------- origin and CSP
 
     def test_artifact_origin_is_a_different_port_and_allows_inline_styles(self):
         artifact = self.publish()
@@ -263,7 +260,6 @@ class ArtifactTests(unittest.TestCase):
         self.assertNotIn("https:", csp)
         self.assertNotIn("*", csp)
 
-    # --------------------------------------------------------------- overlay
 
     def test_overlay_script_is_served_on_the_content_origin(self):
         status, headers = self.service.headers("/_artifacts/overlay.js")
@@ -334,7 +330,6 @@ class ArtifactTests(unittest.TestCase):
             "GET", f"/v1/artifacts/{artifact['slug']}/comments")
         self.assertEqual(listing["count"], 0)
 
-    # --------------------------------------------------------------- sessions
 
     def test_publish_attaches_the_origin_session(self):
         artifact = self.publish(**{"as": "@pi-deepseek", "session": "s-origin"})
@@ -461,8 +456,6 @@ class ArtifactTests(unittest.TestCase):
             self.service.json("GET", "/v1/artifacts/missing/sessions")
         self.assertEqual(caught.exception.code, 404)
         caught.exception.close()
-
-    # ---------------------------------------------------------------- comments
 
     def comment(self, slug, body="Tighten this", **extra):
         status, comment = self.service.json(
@@ -658,7 +651,6 @@ class ArtifactTests(unittest.TestCase):
         self.assertEqual(self.service.json("DELETE", f"/v1/artifacts/{slug}"),
                          (200, {"deleted": slug}))
 
-    # ------------------------------------------------------------ pull delivery
 
     def test_an_addressed_comment_waits_for_an_absent_agent(self):
         artifact = self.publish(**{"as": "@pi-deepseek"})
@@ -766,7 +758,6 @@ class ArtifactTests(unittest.TestCase):
             "wait", slug, "--as", "@codex", "--timeout", "2", "--json"))
         self.assertEqual([item["id"] for item in arrived["comments"]], [second["id"]])
 
-    # -------------------------------------------------------------- validation
 
 
     def test_a_released_claim_is_delivered_again(self):
