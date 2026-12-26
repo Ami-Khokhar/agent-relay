@@ -406,7 +406,7 @@ impl Engine {
         if let Ok(transfers) = self.intake.list_transfers("committed") {
             for (task_id, _, _) in transfers {
                 let in_engine = self.state.lock().unwrap().tasks.contains_key(&task_id);
-                let in_journal = self.journal.has_task(&task_id).unwrap_or(false);
+                let in_journal = matches!(self.journal.task_status(&task_id), Ok(Some(_)));
                 if in_engine || in_journal { let _ = self.intake.mark_dispatched(&task_id); continue; }
                 match self.intake.get_entry(&task_id) {
                     Ok(Some(entry)) => {
@@ -468,6 +468,7 @@ impl Engine {
             .filter(|n| *n > 0)
             .unwrap_or(4);
         let intake = crate::intake_queue::IntakeQueue::open(state_dir)?;
+        intake.settle_after_restart(|id| journal.task_status(id))?;
         Ok(Arc::new(Self {
             intake,
             intake_drain_lock: Mutex::new(()),
@@ -1205,7 +1206,7 @@ impl Engine {
                 let stored = json!({"data":data,"request":request}).to_string();
                 return match self.intake.enqueue(&submitter, &workspace_id, &client_task_id, &fp, &stored, &id, &receipt_at) {
                     Ok(enq) => {
-                        let shape = self.intake.get_entry(&enq.task_id).ok().flatten().map(|e| e.visible()).or_else(|| self.intake.get_dedupe_by_task(&enq.task_id).ok().flatten().map(|e| e.visible())).unwrap_or_else(|| visible(&data, false));
+                        let shape = self.intake.current_entry(&enq.task_id).ok().flatten().map(|e| e.visible()).or_else(|| self.intake.get_dedupe_by_task(&enq.task_id).ok().flatten().map(|e| e.visible())).unwrap_or_else(|| visible(&data, false));
                         (if enq.replay { 200 } else { 202 }, shape)
                     }
                     Err(crate::intake_queue::EnqueueError::Conflict) => (409, json!({"error":"request_id_conflict"})),
@@ -1226,7 +1227,7 @@ impl Engine {
                     match self.intake.reserve_normal(&submitter, &workspace_id, &req_id, &fp, &id, &receipt_at, &data.to_string()) {
                         Ok(enq) if enq.replay => {
                             if let Some(existing) = s.tasks.get(&enq.task_id) { return (200, visible(&existing.data, false)); }
-                            if let Ok(Some(e)) = self.intake.get_entry(&enq.task_id) { return (200, e.visible()); }
+                            if let Ok(Some(e)) = self.intake.current_entry(&enq.task_id) { return (200, e.visible()); }
                             if let Ok(Some(e)) = self.intake.get_dedupe_by_task(&enq.task_id) { return (200, e.visible()); }
                             return (200, visible(&data, false));
                         }
@@ -1330,7 +1331,7 @@ impl Engine {
             let _dispatch = cancel_request.then(crate::session_resume::lock_dispatch);
             let mut s = self.state.lock().unwrap();
             if !s.tasks.contains_key(id) {
-                return match self.intake.get_entry(id) {
+                return match self.intake.current_entry(id) {
                     Ok(Some(entry)) => {
                         if worker_id.as_ref().is_some_and(|w| entry.request()["parentTaskId"] != *w) {
                             (403, json!({"error":"forbidden"}))
@@ -1693,6 +1694,44 @@ mod tests {
         let (status, conflict) = engine.route("POST", "/v1/tasks", &BTreeMap::new(), json!({"agentId":"echo","input":"changed","requestId":"cross-1"}), None);
         assert_eq!(status, 409);
         assert_eq!(conflict["error"], json!("request_id_conflict"));
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn a_crash_settles_reserved_keys_from_the_journal() {
+        let dir = std::env::temp_dir().join(format!("relay-dedupe-crash-{}", uuid::Uuid::new_v4()));
+        let agents = || vec![json!({"id":"echo","type":"command","command":"/bin/true"})];
+        let at = &now();
+        let request = |key: &str| json!({"agentId":"echo","input":"hi","requestId":key});
+        {
+            // The state a killed relay leaves: rows still open, tasks still running in the journal.
+            let journal = crate::journal::Journal::open(&dir).unwrap();
+            let intake = crate::intake_queue::IntakeQueue::open(&dir).unwrap();
+            let owner = crate::intake_queue::owner_submitter(&dir);
+            for key in ["ran", "never-started", "from-queue"] {
+                let task = json!({"id":format!("task-{key}"),"agentId":"echo","status":"running","createdAt":at,"startedAt":at});
+                let fp = crate::intake_queue::fingerprint(&request(key));
+                if key == "from-queue" {
+                    let stored = json!({"data":request(key),"request":request(key)}).to_string();
+                    intake.enqueue(&owner, "", key, &fp, &stored, "task-from-queue", at).unwrap();
+                    intake.commit_transfer("task-from-queue", "xfer", at, &stored).unwrap();
+                    intake.mark_dispatched("task-from-queue").unwrap();
+                } else {
+                    intake.reserve_normal(&owner, "", key, &fp, &format!("task-{key}"), at, &request(key).to_string()).unwrap();
+                }
+                if key != "never-started" { journal.record(&task, "owner").unwrap(); }
+            }
+        }
+        let engine = Engine::new(agents(), crate::journal::Journal::open(&dir).unwrap(), &dir).unwrap();
+        for key in ["ran", "from-queue"] {
+            let (status, replay) = engine.route("POST", "/v1/tasks", &BTreeMap::new(), request(key), None);
+            assert_eq!((status, &replay["id"], &replay["status"]), (200, &json!(format!("task-{key}")), &json!("interrupted")), "{replay}");
+            assert!(replay.get("durableQueued").is_none(), "{replay}");
+        }
+        assert_eq!(engine.route("GET", "/v1/tasks/task-from-queue", &BTreeMap::new(), json!({}), None).1["status"], json!("interrupted"));
+        let (status, fresh) = engine.route("POST", "/v1/tasks", &BTreeMap::new(), request("never-started"), None);
+        assert_eq!(status, 202, "{fresh}");
+        assert_ne!(fresh["id"], json!("task-never-started"), "nothing ran, so the retry must start the work");
         drop(engine);
         std::fs::remove_dir_all(dir).ok();
     }
