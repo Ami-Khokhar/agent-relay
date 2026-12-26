@@ -1075,7 +1075,7 @@ mod tests {
             manifest_digest: f.binding["identity"]["manifestDigest"].as_str().unwrap().into(),
             notes: "notes".into(), expires_at: now + 3600,
             affected_versions: vec![], data_schema: 2, reads_data_schemas: vec![1, 2],
-            artifact_name: "agent-relay-linux-x86_64.tar.gz".into(), artifact_size: 10,
+            artifact_name: "agent-relay-native-linux-x86_64.tar.gz".into(), artifact_size: 10,
         };
         store_candidate(&f.state, &installation, "1.2.0", &cand, now).unwrap();
         approve_verified(&f.state, &installation, &cand, Surface::Cli, now).unwrap();
@@ -1225,6 +1225,19 @@ mod tests {
         assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
     }
     #[test]
+    fn changed_candidate_before_switch_leaves_executable_untouched() {
+        let f = fixture(); let fake = new_fake();
+        let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
+        let candidate = f.candidate.join(crate::release_package_files::BIN);
+        // The third write is the last barrier confirmation before the switch.
+        fake.borrow_mut().on_post = Some(Box::new(move |n| if n == 3 { fs::write(&candidate, b"other binary").unwrap(); }));
+        let mut ops = open_ops(&f, fake.clone(), false).unwrap();
+        // The fake restart also proves the switch never happened: only a switch restarts.
+        ops.restart_fake = Some(Box::new(|_| panic!("restarted after the candidate changed")));
+        assert_eq!(crate::release_coordinator::activate(&mut ops, &tx).unwrap(), crate::release_coordinator::Outcome::RolledBack);
+        assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
+    }
+    #[test]
     fn idle_race_defers_without_journal_and_releases_hold() {
         let f = fixture(); let fake = new_fake(); fake.borrow_mut().idle_then_busy = true;
         let err = prep(&f, fake.clone()).err().unwrap();
@@ -1333,6 +1346,26 @@ mod tests {
         assert!(!ops.restore_source(&record).unwrap());
         let kept: i64 = task_db(&f, "").query_row("SELECT count(*) FROM w", [], |r| r.get(0)).unwrap();
         assert_eq!(kept, 1);
+    }
+    #[test]
+    fn an_interrupted_candidate_copy_recovers_without_the_candidate() {
+        let f = fixture(); let fake = new_fake();
+        let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
+        let install = f.binary.parent().unwrap();
+        let old = f.binding["priorExecutableSha256"].as_str().unwrap();
+        let new = f.binding["targetExecutableSha256"].as_str().unwrap();
+        crate::release_package_swap::Swap::open(install, old, new).unwrap().prepare(&f.candidate.join(crate::release_package_files::BIN)).unwrap();
+        // Leave the swap as a kill or a full disk during the candidate copy would.
+        let swap = install.join(crate::release_package_files::SWAP);
+        fs::rename(swap.join("new"), swap.join("new.partial")).unwrap();
+        fs::remove_dir_all(&f.candidate).unwrap();
+        set_phase(&f, "transaction.json", "activating");
+        set_phase(&f, "admission-barrier.json", "activating");
+        assert_eq!(recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap()["phase"], "rolled_back");
+        assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
+        assert!(!swap.exists());
+        assert!(!f.state.join("update/transaction.json").exists() && !f.state.join("update/admission-barrier.json").exists());
+        assert!(!fake.borrow().held);
     }
     #[test]
     fn a_failed_snapshot_can_be_recovered() {
