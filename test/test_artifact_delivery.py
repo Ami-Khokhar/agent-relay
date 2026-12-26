@@ -61,6 +61,20 @@ class ArtifactDeliveryTest(unittest.TestCase):
         self.assertIsNone(store.claim_delivery('link', self.cid, 'alice', 30))
         self.assertFalse(store.finish_delivery('link', self.cid, 'alice', 'x', 'ack'))
 
+    def test_reopen_requeues_acked_delivery(self):
+        receipt = store.claim_delivery('example', self.cid, 'alice', 30)
+        self.assertTrue(store.finish_delivery('example', self.cid, 'alice', receipt, 'ack'))
+        self.assertEqual(store.delivery_items('alice'), [])
+        store.set_status(self.cid, 'resolved', 'owner')
+        store.set_status(self.cid, 'open', 'owner')
+        items = store.delivery_items('alice')
+        self.assertEqual([(item['id'], item['state']) for item in items], [(self.cid, 'pending')])
+        self.assertEqual([comment['id'] for comment in store.inbox('example', 'alice')['comments']],
+                         [self.cid])
+        stored = store.load('example')['comments'][0]
+        self.assertFalse(stored.get('deliveryAcks'))
+        self.assertFalse(stored.get('deliveryClaims'))
+
     def test_release_and_unaddressed(self):
         receipt = store.claim_delivery('example', self.cid, 'alice', 30)
         self.assertTrue(store.finish_delivery('example', self.cid, 'alice', receipt, 'release'))
