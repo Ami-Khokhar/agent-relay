@@ -39,6 +39,8 @@ const FIELDS: [&str; 23] = [
 
 pub const ALERT_WINDOW_SECONDS: f64 = 60.0;
 
+const REPLAY_OUTCOMES_SQL: &str = "SELECT id, taskId, delegator, status, finishedAt, seq FROM task_outcomes WHERE delegator=?1 AND acknowledgedAt IS NULL AND stale=0 AND (?2 IS NULL OR seq>?2) AND ((status='completed' AND COALESCE(notify,'all') IN ('all','automatic','completion')) OR (status IN ('failed','timed_out','interrupted') AND COALESCE(notify,'all') IN ('all','automatic','failure','attention')) OR (status='cancelled' AND COALESCE(notify,'all') IN ('all','automatic','attention'))) ORDER BY seq LIMIT ?3";
+
 type TerminalTask = (
     String,
     Option<String>,
@@ -418,12 +420,7 @@ impl Journal {
         Ok(self
             .outcome_rows(delegator)?
             .into_iter()
-            .filter(|(row, _)| {
-                crate::preferences::alerts(
-                    row["notify"].as_str(),
-                    row["status"].as_str().unwrap_or(""),
-                )
-            })
+            .filter(|(row, _)| outcome_alerts(row))
             .map(|(row, _)| row)
             .collect())
     }
@@ -435,9 +432,7 @@ impl Journal {
     ) -> Result<(Vec<Value>, Option<String>), String> {
         let db = self.db.lock().map_err(|e| e.to_string())?;
         let mut stmt = db
-            .prepare(
-                "SELECT id, taskId, delegator, status, finishedAt, seq FROM task_outcomes WHERE delegator=?1 AND acknowledgedAt IS NULL AND stale=0 AND (?2 IS NULL OR seq>?2) AND ((status='completed' AND COALESCE(notify,'all') IN ('all','automatic','completion')) OR (status IN ('failed','timed_out','interrupted') AND COALESCE(notify,'all') IN ('all','automatic','failure','attention')) OR (status='cancelled' AND COALESCE(notify,'all') IN ('all','automatic','attention'))) ORDER BY seq LIMIT ?3",
-            )
+            .prepare(REPLAY_OUTCOMES_SQL)
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![delegator, after_seq, limit as i64 + 1], |r| {
@@ -474,9 +469,7 @@ impl Journal {
     ) -> Result<Vec<(i64, String, Value)>, String> {
         let db = self.db.lock().map_err(|e| e.to_string())?;
         let mut stmt = db
-            .prepare(
-                "SELECT id, taskId, delegator, status, finishedAt, seq FROM task_outcomes WHERE delegator=?1 AND acknowledgedAt IS NULL AND stale=0 AND (?2 IS NULL OR seq>?2) AND ((status='completed' AND COALESCE(notify,'all') IN ('all','automatic','completion')) OR (status IN ('failed','timed_out','interrupted') AND COALESCE(notify,'all') IN ('all','automatic','failure','attention')) OR (status='cancelled' AND COALESCE(notify,'all') IN ('all','automatic','attention'))) ORDER BY seq LIMIT ?3",
-            )
+            .prepare(REPLAY_OUTCOMES_SQL)
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params![delegator, after_seq, limit as i64], |r| {
@@ -540,12 +533,7 @@ impl Journal {
             .outcome_rows(delegator)?
             .into_iter()
             .filter(|(row, acked)| {
-                !*acked
-                    && row["stale"] != true
-                    && crate::preferences::alerts(
-                        row["notify"].as_str(),
-                        row["status"].as_str().unwrap_or(""),
-                    )
+                !*acked && row["stale"] != true && outcome_alerts(row)
             })
             .map(|(row, _)| row)
             .collect();
@@ -589,6 +577,11 @@ impl Journal {
             "windowSeconds": ALERT_WINDOW_SECONDS as u64
         }))
     }
+}
+fn outcome_alerts(row: &Value) -> bool {
+    let mode = row["notify"].as_str().unwrap_or("all");
+    crate::preferences::valid_notify_mode(mode)
+        && crate::preferences::alerts(Some(mode), row["status"].as_str().unwrap_or(""))
 }
 fn cursor_secret(db: &Connection) -> Result<String, String> {
     db.query_row(
@@ -969,6 +962,47 @@ mod tests {
         assert!(j.acknowledge_outcome("lead-1", "task-outcome:a").unwrap());
         assert!(j.acknowledge_outcome("lead-1", "task-outcome:b").unwrap());
         assert!(j.pending_outcomes("lead-1", 10, None).unwrap().0.is_empty());
+        drop(j);
+        fs::remove_dir_all(p).unwrap();
+    }
+    #[test]
+    fn outcome_readers_filter_stored_notification_modes_consistently() {
+        let p = dir();
+        let j = Journal::open(&p).unwrap();
+        for (id, status, mode) in [
+            ("legacy", "completed", None),
+            ("allowed", "failed", Some("failure")),
+            ("silent", "completed", Some("silent")),
+            ("wrong-status", "completed", Some("failure")),
+            ("unknown", "completed", Some("legacy-mode")),
+        ] {
+            j.record(
+                &json!({"id":id,"status":status,"notify":mode,"urgency":"urgent"}),
+                "lead-1",
+            )
+            .unwrap();
+        }
+        let expected = vec!["legacy", "allowed"];
+        let outcomes = j.outcomes("lead-1").unwrap();
+        assert_eq!(
+            outcomes.iter().map(|row| row["taskId"].as_str().unwrap()).collect::<Vec<_>>(),
+            expected
+        );
+        let pending = j.pending_outcomes("lead-1", 10, None).unwrap().0;
+        assert_eq!(
+            pending.iter().map(|row| row["taskId"].as_str().unwrap()).collect::<Vec<_>>(),
+            expected
+        );
+        let streamed = j.stream_outcomes("lead-1", 10, None).unwrap();
+        assert_eq!(
+            streamed.iter().map(|(_, _, row)| row["taskId"].as_str().unwrap()).collect::<Vec<_>>(),
+            expected
+        );
+        let alerts = j.alerts("lead-1", 100.0).unwrap();
+        assert_eq!(
+            alerts["urgent"].as_array().unwrap().iter().map(|row| row["taskId"].as_str().unwrap()).collect::<Vec<_>>(),
+            expected
+        );
         drop(j);
         fs::remove_dir_all(p).unwrap();
     }
