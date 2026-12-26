@@ -21,6 +21,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -522,6 +523,123 @@ DELEGATE = ['-c', 'import json, os, sys, urllib.request, urllib.error\n'
             'try:\n    reply = urllib.request.urlopen(req)\n'
             'except urllib.error.HTTPError as error:\n    reply = error\n'
             'print(json.dumps([reply.status, json.load(reply)]))']
+
+
+class FirstRunParity(unittest.TestCase):
+    """`serve` in an empty HOME, as src/server.py starts in one."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+
+    def checkout(self, registry=None):
+        """A source tree holding both programs, so that each finds its own config/agents.json."""
+        tree = Path(tempfile.mkdtemp(dir=self.root))
+        shutil.copytree(ROOT / 'src', tree / 'src')
+        (tree / 'rust/relay').mkdir(parents=True)
+        (tree / 'rust/relay/Cargo.toml').touch()
+        shutil.copy2(BINARY, tree / 'agent-relay')
+        (tree / 'config').mkdir()
+        if registry:
+            (tree / 'config/agents.json').write_text(json.dumps({'agents': [{'id': registry, 'command': 'x'}]}))
+        return {'python': [PYTHON, str(tree / 'src/server.py')], 'native': [str(tree / 'agent-relay'), 'serve']}
+
+    def home(self):
+        return Path(tempfile.mkdtemp(dir=self.root))
+
+    def start(self, command, home, **extra):
+        """The daemon's port once it answers, else None with the exit output in self.stderr."""
+        port = free_port()
+        env = {k: v for k, v in os.environ.items() if not k.startswith(('AGENT_', 'A2A_'))}
+        env.update(HOME=str(home), XDG_STATE_HOME=str(home / 'xdg'), AGENT_RELAY_PORT=str(port),
+                   AGENT_RELAY_STATE_DIR=str(home / 'state'), AGENT_RELAY_PRESSURE_GUARD='0', **extra)
+        log = home / f'{port}.log'
+        with log.open('w') as handle:
+            proc = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=handle, stderr=handle)
+        self.addCleanup(lambda: (proc.kill(), proc.wait()))
+        self.proc = proc
+        deadline = time.time() + 15
+        while time.time() < deadline and proc.poll() is None:
+            try:
+                with urllib.request.urlopen(f'http://127.0.0.1:{port}/healthz', timeout=1):
+                    self.log = log
+                    return port
+            except OSError:
+                time.sleep(0.02)
+        self.assertIsNotNone(proc.poll(), 'daemon neither answered nor exited')
+        self.stderr = log.read_text()
+        return None
+
+    def agents(self, port, token):
+        request = urllib.request.Request(f'http://127.0.0.1:{port}/v1/agents',
+                                         headers={'Authorization': 'Bearer ' + token})
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return [agent['id'] for agent in json.load(response)['agents']]
+
+    def test_the_token_file_is_created_once_and_privately(self):
+        for name, command in self.checkout(registry='checkout').items():
+            with self.subTest(daemon=name):
+                home = self.home()
+                port = self.start(command, home)
+                self.assertIsNotNone(port, getattr(self, 'stderr', ''))
+                path = home / '.config/agent-relay/token'
+                text = path.read_text()
+                self.assertRegex(text, r'\A[A-Za-z0-9_-]{43}\n\Z')
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+                self.assertNotIn(text.strip(), self.log.read_text())
+                self.assertEqual(self.agents(port, text.strip()), ['checkout'])
+                self.proc.kill()
+                self.proc.wait()
+                self.assertIsNotNone(self.start(command, home))
+                self.assertEqual(path.read_text(), text)
+
+    def test_an_unsafe_token_file_is_refused_and_left_alone(self):
+        def shared(path):
+            path.write_text('synthetic\n')
+            path.chmod(0o644)
+
+        def link(path):
+            path.symlink_to(path.with_name('elsewhere'))
+
+        def empty(path):
+            path.touch(mode=0o600)
+
+        commands = self.checkout(registry='checkout')
+        for make in (shared, link, empty):
+            for name, command in commands.items():
+                with self.subTest(case=make.__name__, daemon=name):
+                    home = self.home()
+                    path = home / '.config/agent-relay/token'
+                    path.parent.mkdir(parents=True)
+                    make(path)
+                    before = path.lstat()
+                    self.assertIsNone(self.start(command, home))
+                    self.assertIn('token', self.stderr)
+                    self.assertEqual(path.lstat(), before)
+                    self.assertFalse(path.with_name('elsewhere').exists())
+
+    def test_the_user_registry_wins_over_the_checkout_one(self):
+        for name, command in self.checkout(registry='checkout').items():
+            with self.subTest(daemon=name):
+                home = self.home()
+                user = home / '.config/agent-relay/agents.json'
+                user.parent.mkdir(parents=True)
+                user.write_text(json.dumps({'agents': [{'id': 'user', 'command': 'x'}]}))
+                port = self.start(command, home, AGENT_RELAY_TOKEN=TOKEN)
+                self.assertEqual(self.agents(port, TOKEN), ['user'])
+                self.assertFalse(user.with_name('token').exists())
+
+    def test_no_registry_names_the_file_to_create(self):
+        for name, command in self.checkout().items():
+            with self.subTest(daemon=name):
+                home = self.home()
+                self.assertIsNone(self.start(command, home))
+                self.assertIn('agents.json', self.stderr)
+                if name == 'native':
+                    self.assertIn(f'create {home}/.config/agent-relay/agents.json', self.stderr)
+                self.assertFalse((home / '.config/agent-relay/token').exists())
 
 
 class TaskFieldParity(unittest.TestCase):

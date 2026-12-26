@@ -1694,11 +1694,43 @@ fn respond_json(req: tiny_http::Request, status: u16, body: Value) {
     let _ = req.respond(response);
 }
 
+/// The named registry, else the user's, else the one in the checkout, as src/server.py picks.
+fn registry_path() -> Result<PathBuf, String> {
+    if let Some(named) =
+        crate::client::env_first(&["AGENT_RELAY_AGENTS_FILE", "A2A_AGENTS_FILE"])
+    {
+        return Ok(named.into());
+    }
+    let user = home()?.join(".config/agent-relay/agents.json");
+    if user.exists() {
+        return Ok(user);
+    }
+    let executable = std::env::current_exe()
+        .and_then(fs::canonicalize)
+        .map_err(|e| format!("registry: {e}"))?;
+    let repo = crate::client::checkout(&executable)
+        .map(|dir| dir.join("config/agents.json"))
+        .filter(|path| path.exists())
+        .ok_or_else(|| {
+            format!(
+                "registry not found: create {} with an \"agents\" list (see config/agents.example.json), or set AGENT_RELAY_AGENTS_FILE",
+                user.display()
+            )
+        })?;
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        eprintln!(
+            "warning: user registry not found at {}; falling back to {}",
+            user.display(),
+            repo.display()
+        )
+    });
+    Ok(repo)
+}
+
 /// The owner's registry, checked and resolved, and the file it came from.
 pub(crate) fn load_registry() -> Result<(Vec<Value>, PathBuf), String> {
-    let registry = env("AGENT_RELAY_AGENTS_FILE", "A2A_AGENTS_FILE")
-        .map(PathBuf::from)
-        .unwrap_or(home()?.join(".config/agent-relay/agents.json"));
+    let registry = registry_path()?;
     let text = fs::read(&registry).map_err(|e| format!("registry: {e}"))?;
     let config: Value = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
     let base = registry.parent().filter(|p| !p.as_os_str().is_empty());
@@ -1751,6 +1783,7 @@ pub fn run() -> Result<(), String> {
     crate::preferences::resolved(None, None, None)?;
     crate::pressure::validate_settings()?;
     crate::engine::max_wait_setting()?;
+    crate::client::create_token_file()?;
     let owner = Arc::new(crate::client::token()?);
     let state = env("AGENT_RELAY_STATE_DIR", "A2A_RELAY_STATE_DIR")
         .map(PathBuf::from)
