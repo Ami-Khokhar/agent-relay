@@ -797,11 +797,9 @@ systemctl --user list-timers agent-relay-update.timer
 ```
 
 The configured command should end with `src/release_discovery.py --cache-offer`,
-not `scripts/update.sh`. No notice is expected unless a newer release is
-discovered. When an eligible offer is cached, the next MCP initialization can
-report “Cached release notice: agent-relay version … is available at …” for the
-client to mention at a convenient checkpoint. This is not an immediate push or
-permission to install. An already-open MCP session may need to reconnect.
+not `scripts/update.sh`. The job only caches release metadata: nothing reports it
+on its own, and MCP `initialize` never mentions a release. Use `check_updates` or
+`python3 src/release_discovery.py` to ask.
 
 Normal install still installs the Relay/artifact services and the checker.
 `--no-update-timer` installs the services and removes a timer left by an earlier

@@ -545,13 +545,14 @@ A request reusing an id that is already in flight receives JSON-RPC `-32600`
 the underlying Relay task.
 
 - `initialize` → `{ protocolVersion: "2025-06-18", capabilities, serverInfo, instructions }`.
-  `instructions` carries the usage guidance, an optional cached release notice, and — when the
+  `instructions` carries the usage guidance and — when the
   install changed on disk after this process started — a notice that says so in words, naming
   the checkout's current commit and the commit this server loaded, and asking the client to
   restart the MCP server (a new session or an MCP reconnect). The notice is raised only for a
   source file this process actually imported, so a change elsewhere in the install never raises
   it, and the server never restarts itself: the client owns that process, and the relay picks
-  up its own code on its next restart. Without such a change `instructions` has no notice.
+  up its own code on its next restart. Without such a change `instructions` has no notice. It never
+  mentions releases; `check_updates` is the explicit way to ask.
 - `tools/list` → the available tools below
 - `ping`
 - `tools/call`
