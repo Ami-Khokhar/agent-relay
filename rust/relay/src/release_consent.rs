@@ -51,6 +51,9 @@ pub(crate) fn state_dir() -> Result<PathBuf, String> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/state")))
         .ok_or("cannot determine state directory")?;
+    if !base.is_absolute() {
+        return Err("state directory must be an absolute owner path".into());
+    }
     Ok(base.join("agent-relay"))
 }
 pub(crate) fn prepare_state(path: &Path) -> Result<(), String> {

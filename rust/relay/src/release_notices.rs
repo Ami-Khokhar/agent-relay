@@ -283,6 +283,57 @@ pub(crate) fn store_path(state: &Path) -> PathBuf {
     state.join("release-notices.sqlite3")
 }
 
+/// Owner-specific persistent notice/consent root. Native installs use the
+/// service definition under HOME so a shell with another working directory
+/// or XDG_STATE_HOME still opens the store the owner service writes.
+/// Without a native definition, the absolute XDG/HOME consent root is used.
+pub(crate) fn owner_state_dir() -> Result<PathBuf, String> {
+    let resolved = resolve_owner_state_dir()?;
+    retain_legacy_notice_store(&resolved)?;
+    Ok(resolved)
+}
+
+fn resolve_owner_state_dir() -> Result<PathBuf, String> {
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        if home.is_absolute() {
+            if let Some(state) = crate::release_native_service::configured_notice_state(&home)? {
+                return Ok(state);
+            }
+        } else if !home.as_os_str().is_empty() {
+            return Err("HOME must be an absolute owner path".into());
+        }
+    }
+    crate::release_consent::state_dir()
+}
+
+fn retain_legacy_notice_store(resolved: &Path) -> Result<(), String> {
+    let Ok(legacy) = crate::release_consent::state_dir() else { return Ok(()); };
+    if legacy == resolved {
+        return Ok(());
+    }
+    let dest = store_path(resolved);
+    if dest.exists() {
+        return Ok(());
+    }
+    let source = store_path(&legacy);
+    if !source.exists() {
+        return Ok(());
+    }
+    crate::release_consent::prepare_state(resolved)?;
+    std::fs::copy(&source, &dest).map_err(|e| format!("cannot retain existing notice store: {e}"))?;
+    std::fs::set_permissions(&dest, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+        .map_err(|e| e.to_string())?;
+    let device = legacy.join("device-id");
+    let dest_device = resolved.join("device-id");
+    if device.exists() && !dest_device.exists() {
+        std::fs::copy(&device, &dest_device).map_err(|e| format!("cannot retain device id: {e}"))?;
+        std::fs::set_permissions(&dest_device, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// Canonical install identity for an installation path.
 pub(crate) fn installation_id(path: &Path) -> Result<String, String> {
     let canon = std::fs::canonicalize(path).map_err(|e| format!("cannot resolve installation: {e}"))?;
@@ -737,7 +788,7 @@ pub(crate) fn start_scheduled_checks() {
     let _ = std::thread::Builder::new().name("release-checks".into()).spawn(|| loop {
         if crate::release_metadata::TrustStore::from_env().is_ok_and(|trust| !trust.is_empty()) {
             if let (Ok(state), Ok(installation)) = (
-                crate::release_consent::state_dir(), default_installation(),
+                owner_state_dir(), default_installation(),
             ) {
                 let _ = run_signed_check(&state, &installation, env!("CARGO_PKG_VERSION"), "scheduled", release_now());
             }
