@@ -77,8 +77,12 @@ moves without this document changing with it.
   tries the binary first, copies the SQLite files to
   `~/.local/state/agent-relay-switch`, turns off the Python service and release
   check timer, and goes back by itself if the native relay does not answer.
+  `switch-back` stops on running work too, unless the native relay is silent.
+  Quit the clients of the Python MCP server first: when nothing answers on the
+  port, it starts `server.py`. A task submitted during the switch is cut off.
   While switched, do not run `update.sh` or `install-service.sh`; the native
-  `release` commands and section 1 gaps still apply.
+  `release` commands and section 1 gaps still apply. Only fake service managers
+  have run the switch so far.
 
 ## 3. scripts/update.sh (and the safe updater)
 
