@@ -11,6 +11,7 @@
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fs,
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -98,7 +99,7 @@ struct Planned {
     source: PathBuf,
 }
 
-fn plan(data: &Path, agents_json: Option<&Path>, prior_executable: Option<&Path>) -> Result<Vec<Planned>, String> {
+fn plan(journal: &Path, data: &Path, agents_json: Option<&Path>, prior_executable: Option<&Path>) -> Result<Vec<Planned>, String> {
     if !data.join(DB_NAMES[0]).exists() {
         return Err(format!("{} not found in {}; refusing activation without a database backup", DB_NAMES[0], data.display()));
     }
@@ -118,7 +119,8 @@ fn plan(data: &Path, agents_json: Option<&Path>, prior_executable: Option<&Path>
     if schema_path.exists() {
         planned.push(Planned { entry_path: "app-schema.json".into(), kind: "config", source: schema_path });
     }
-    let artifacts = data.join("artifacts");
+    // The daemon keeps artifacts in its XDG state root, beside the updater's files.
+    let artifacts = journal.join("artifacts");
     if artifacts.exists() {
         collect_artifacts(&artifacts, &artifacts, &mut planned)?;
     }
@@ -239,10 +241,9 @@ pub(crate) fn create_snapshot_with_space<F: Fn(&Path) -> Result<u64, String>>(
     }
     let dir = snapshot_dir(state, transaction_id);
     let manifest_path = dir.join(MANIFEST_NAME);
-    if manifest_path.exists() {
-        return verify_snapshot(state, transaction_id);
-    }
-    let planned = plan(data, agents_json, prior_executable)?;
+    // Nothing has changed yet, and the relay may have written since an earlier attempt.
+    remove_snapshot(state, transaction_id)?;
+    let planned = plan(state, data, agents_json, prior_executable)?;
     let mut required: u64 = 0;
     for item in &planned {
         let meta = fs::metadata(&item.source).map_err(|_| "cannot inspect snapshot source".to_string())?;
@@ -263,6 +264,7 @@ pub(crate) fn create_snapshot_with_space<F: Fn(&Path) -> Result<u64, String>>(
     crate::release_checkout::private_dir(&parent)?;
     let dir = crate::release_checkout::private_dir(&dir)?;
     let mut entries = Vec::new();
+    let mut dirs = BTreeSet::from([state.join("update"), parent]);
     for item in &planned {
         let dest = dir.join(&item.entry_path);
         if let Some(parent) = dest.parent() {
@@ -280,9 +282,12 @@ pub(crate) fn create_snapshot_with_space<F: Fn(&Path) -> Result<u64, String>>(
             fs::set_permissions(&dest, fs::Permissions::from_mode(mode & 0o777))
                 .map_err(|_| "cannot preserve snapshot file permissions".to_string())?;
         }
+        sync(&dest)?;
+        dirs.extend(dest.ancestors().skip(1).take_while(|d| d.starts_with(&dir)).map(PathBuf::from));
         let (sha256, size, mode) = sha256_file(&dest)?;
         entries.push(json!({"path": item.entry_path, "kind": item.kind, "sha256": sha256, "size": size, "mode": mode}));
     }
+    for dir in &dirs { sync(dir)?; }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| "invalid clock".to_string())?.as_secs_f64();
     let manifest = json!({
         "schema": SNAPSHOT_SCHEMA,
@@ -344,13 +349,17 @@ pub(crate) fn restore_snapshot(state: &Path, transaction_id: &str, agents_json: 
     restore_snapshot_at(state, state, transaction_id, agents_json)
 }
 
-/// Delete a finished transaction's snapshot, which holds a copy of every database.
+fn sync(path: &Path) -> Result<(), String> {
+    fs::File::open(path).and_then(|f| f.sync_all()).map_err(|_| format!("cannot flush {} to disk", path.display()))
+}
+
+/// Delete a transaction's snapshot, which holds a copy of every database.
 pub(crate) fn remove_snapshot(journal: &Path, transaction_id: &str) -> Result<(), String> {
     if !valid_transaction(transaction_id) {
         return Err("invalid transaction ID for snapshot".into());
     }
     match fs::remove_dir_all(journal.join("update").join(transaction_id)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err("cannot delete the finished update's snapshot".into()),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err("cannot delete the update's snapshot".into()),
         _ => Ok(()),
     }
 }
@@ -361,6 +370,8 @@ pub(crate) fn remove_snapshot(journal: &Path, transaction_id: &str) -> Result<()
 pub(crate) fn restore_snapshot_at(journal: &Path, data: &Path, transaction_id: &str, agents_json: Option<&Path>) -> Result<Value, String> {
     let manifest = verify_snapshot(journal, transaction_id)?;
     let dir = snapshot_dir(journal, transaction_id);
+    // The swap that follows ends any retry, so everything must be on disk by then.
+    let mut dirs = BTreeSet::from([data.to_path_buf()]);
     for name in DB_NAMES {
         // A killed build's logs would be replayed onto the restored file, and a
         // database the snapshot lacks was created by the candidate.
@@ -387,19 +398,22 @@ pub(crate) fn restore_snapshot_at(journal: &Path, data: &Path, transaction_id: &
                 Some(p) => p.to_path_buf(),
                 None => continue,
             }
+        } else if rel.starts_with("artifacts/") {
+            journal.join(rel)
         } else {
             data.join(rel)
         };
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(|_| "cannot create restore directory".to_string())?;
-        }
+        let parent = dest.parent().ok_or("invalid restore path")?;
+        fs::create_dir_all(parent).map_err(|_| "cannot create restore directory".to_string())?;
         let tmp = dest.with_extension("restore-tmp");
+        let _ = fs::remove_file(&tmp); // an interrupted restore may have left it read-only
         fs::copy(dir.join(rel), &tmp).map_err(|_| "cannot copy snapshot file back".to_string())?;
+        sync(&tmp)?;
         fs::rename(&tmp, &dest).map_err(|_| "cannot install restored snapshot file".to_string())?;
-        if let Some(mode) = entry["mode"].as_u64() {
-            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(mode as u32 & 0o777));
-        }
+        dirs.insert(parent.to_path_buf());
+        dirs.extend(parent.ancestors().take_while(|d| d.starts_with(journal)).map(PathBuf::from));
     }
+    for dir in &dirs { sync(dir)?; }
     Ok(json!({"restored": true, "transactionId": transaction_id, "entries": manifest["entries"].as_array().unwrap().len()}))
 }
 
@@ -476,8 +490,33 @@ mod tests {
         assert_eq!(manifest["transactionId"], "tx-1");
         assert_eq!(manifest["revision"], "a".repeat(40));
         assert!(verify_snapshot(&f.state, "tx-1").is_ok());
-        // A second create is idempotent and returns the verified manifest.
-        assert_eq!(f.create(2, &[2]).unwrap()["schema"], SNAPSHOT_SCHEMA);
+    }
+
+    #[test]
+    fn a_later_attempt_snapshots_what_the_relay_wrote_since() {
+        let f = Fixture::new();
+        f.create(2, &[2]).unwrap();
+        let db = rusqlite::Connection::open(f.state.join("executions.sqlite3")).unwrap();
+        db.execute("UPDATE t SET v='written after the first attempt' WHERE id='id-1'", []).unwrap();
+        f.create(2, &[2]).unwrap();
+        db.execute("UPDATE t SET v='migrated' WHERE id='id-1'", []).unwrap();
+        drop(db);
+        restore_snapshot(&f.state, "tx-1", None).unwrap();
+        let db = rusqlite::Connection::open(f.state.join("executions.sqlite3")).unwrap();
+        assert_eq!(db.query_row("SELECT v FROM t WHERE id='id-1'", [], |r| r.get::<_, String>(0)).unwrap(), "written after the first attempt");
+    }
+
+    #[test]
+    fn restore_succeeds_over_a_read_only_leftover_of_an_interrupted_one() {
+        let f = Fixture::new();
+        f.create(2, &[2]).unwrap();
+        let saved = fs::read(&f.agents).unwrap();
+        fs::write(&f.agents, b"changed by the candidate").unwrap();
+        let leftover = f.agents.with_extension("restore-tmp");
+        fs::write(&leftover, b"half").unwrap();
+        fs::set_permissions(&leftover, fs::Permissions::from_mode(0o400)).unwrap();
+        restore_snapshot(&f.state, "tx-1", Some(&f.agents)).unwrap();
+        assert_eq!(fs::read(&f.agents).unwrap(), saved);
     }
 
     #[test]
@@ -646,6 +685,10 @@ mod tests {
         let paths: Vec<&str> = manifest["entries"].as_array().unwrap().iter().map(|e| e["path"].as_str().unwrap()).collect();
         assert!(paths.contains(&"executions.sqlite3"));
         assert!(!paths.iter().any(|p| p.contains("intake-queue")));
+        // The installed relay's artifacts are beside the updater's files, not its databases.
+        let artifact = f.state.join("artifacts/a.txt");
+        let saved = fs::read(&artifact).unwrap();
+        fs::write(&artifact, b"rewritten by the candidate").unwrap();
         {
             let db = rusqlite::Connection::open(runtime.join("executions.sqlite3")).unwrap();
             db.execute("UPDATE t SET v='migrated' WHERE id='id-1'", []).unwrap();
@@ -655,5 +698,6 @@ mod tests {
         assert_eq!(db.query_row("SELECT v FROM t WHERE id='id-1'", [], |r| r.get::<_, String>(0)).unwrap(), "before");
         assert_eq!(fs::read(runtime.join("intake-queue.sqlite3")).unwrap(), b"queued");
         assert!(!f.state.join("executions.sqlite3").exists());
+        assert_eq!(fs::read(&artifact).unwrap(), saved);
     }
 }
