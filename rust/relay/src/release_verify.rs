@@ -12,6 +12,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_CLOCK_SKEW_SECS: i64 = 300;
 const MAX_VALIDITY_SECS: i64 = 30 * 24 * 60 * 60;
+const EXPIRED: &str = "release metadata has expired";
+pub(crate) const NOT_NEWER: &str = "release version is not newer than installed version";
+const STALE_SEQUENCE: &str = "stale release sequence";
+const OLDER_THAN_KNOWN: &str = "release version older than highest known version";
+
+/// Rejections, all made after the signature check, that only mean an authentic
+/// release is no longer on offer. A feed keeps old releases, so one of these
+/// must not fail the check for the others.
+pub(crate) fn no_longer_offered(error: &str) -> bool {
+    [EXPIRED, STALE_SEQUENCE, OLDER_THAN_KNOWN].contains(&error)
+}
 
 /// Anti-rollback state persisted by B in the notice store.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -89,7 +100,7 @@ pub(crate) fn verify_envelope(
         return Err("release metadata issued in the future".into());
     }
     if expires <= now_secs {
-        return Err("release metadata has expired".into());
+        return Err(EXPIRED.into());
     }
     if expires <= issued || expires > issued + MAX_VALIDITY_SECS {
         return Err("release metadata validity window exceeds 30 days".into());
@@ -97,11 +108,11 @@ pub(crate) fn verify_envelope(
     // Semver ordering is release_discovery's, so 1.10.0 > 1.9.0 by construction.
     match crate::release_discovery::compare_versions(&payload.version, installed_version)? {
         Ordering::Greater => {}
-        _ => return Err("release version is not newer than installed version".into()),
+        _ => return Err(NOT_NEWER.into()),
     }
     if let Some(highest) = freshness.highest_sequence {
         if payload.sequence < highest {
-            return Err("stale release sequence".into());
+            return Err(STALE_SEQUENCE.into());
         }
         if payload.sequence == highest {
             if let Some(seen) = &freshness.highest_metadata_digest {
@@ -115,7 +126,7 @@ pub(crate) fn verify_envelope(
         if crate::release_discovery::compare_versions(&payload.version, highest_version)?
             == Ordering::Less
         {
-            return Err("release version older than highest known version".into());
+            return Err(OLDER_THAN_KNOWN.into());
         }
     }
     Ok(VerifiedRelease {
