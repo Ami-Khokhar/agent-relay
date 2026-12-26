@@ -187,8 +187,7 @@ moves without this document changing with it.
 - **Missing behavior:** `artifactd` is not packaged or installed as a service;
   `package-native.sh` ships only `agent-relay`.
 - **Smoke command:** `cargo test --locked --manifest-path rust/Cargo.toml`; on a
-  real install, `curl -sS http://127.0.0.1:43126/healthz`. Do not use
-  `artifactd serve --help` as a probe: it starts the server.
+  real install, `curl -sS http://127.0.0.1:43126/healthz`.
 
 ## 9. Doorway (and owner console)
 

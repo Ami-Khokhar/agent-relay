@@ -130,11 +130,14 @@ fn get(path: &str) -> Value {
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    if argv.is_empty() || argv[0] == "--help" || argv[0] == "-h" {
+    if argv.is_empty() || argv.iter().take(2).any(|arg| arg == "--help" || arg == "-h") {
         println!("{}", usage());
         return;
     }
     if argv[0] == "serve" {
+        if let Some(extra) = argv.get(1) {
+            fatal(format!("serve takes no arguments, got {:?}; set AGENT_ARTIFACTS_* variables", extra));
+        }
         if let Err(error) = http::serve() {
             eprintln!("artifactd: {}", error);
             std::process::exit(1);
