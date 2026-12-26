@@ -18,10 +18,26 @@ class NativeDefaultTests(unittest.TestCase):
         for folder in ('scripts', 'src', 'config'):
             (self.checkout / folder).mkdir(parents=True)
         (self.checkout / 'src/server.py').touch()
+        (self.checkout / 'src/release_discovery.py').write_text('pass\n')
         (self.checkout / 'config/agents.example.json').write_text('{"agents": []}\n')
         self.bin = self.root / 'bin'
         self.bin.mkdir()
-        self.executable(self.bin / 'systemctl', '#!/bin/sh\nexit 0\n')
+        self.executable(self.bin / 'systemctl', """#!/bin/sh
+if [ "$2" = show ]; then
+  property=$3
+  name=$5
+  case "$property" in
+    -p) property=$4; name=$6 ;;
+  esac
+  case "$property" in
+    LoadState|--property=LoadState) if [ -f "$HOME/.config/systemd/user/$name" ]; then echo loaded; else echo not-found; fi ;;
+    FragmentPath) echo "$HOME/.config/systemd/user/$name" ;;
+    DropInPaths) echo ;;
+    ActiveState) echo inactive ;;
+  esac
+fi
+exit 0
+""")
         self.executable(self.checkout / 'scripts/package-native.sh', '''#!/bin/bash
 set -eu
 out=$2
@@ -32,6 +48,10 @@ printf '#!/bin/sh\\nexit 0\\n' > "$p/artifactd"
 cat > "$p/install-native-service.sh" <<'INSTALL'
 #!/bin/sh
 printf '%s\\n' "$@" > "$HOME/install-args"
+if [ "$1" = uninstall ]; then
+  rm -f "$HOME/.config/systemd/user/agent-relay-native.service"
+  exit 0
+fi
 mkdir -p "$HOME/.config/systemd/user"
 printf '# installed by agent-relay native service installer v1\\n' > "$HOME/.config/systemd/user/agent-relay-native.service"
 INSTALL
@@ -66,6 +86,41 @@ rm -rf "$p"
         again = self.run_install('--no-update-timer')
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertEqual(token.read_text(), original)
+
+    def test_default_install_creates_and_uninstall_removes_owned_timer(self):
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('alongside the native services', result.stdout)
+        self.assertNotIn('services were not restarted', result.stdout)
+        units = self.home / '.config/systemd/user'
+        timer = units / 'agent-relay-update.timer'
+        job = units / 'agent-relay-update.service'
+        self.assertIn('installed by agent-relay native default timer v1', timer.read_text())
+        self.assertIn('release_discovery.py', job.read_text())
+        again = self.run_install()
+        self.assertEqual(again.returncode, 0, again.stderr)
+        result = self.run_install('--uninstall')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(timer.exists())
+        self.assertFalse(job.exists())
+
+    def test_uninstall_preserves_foreign_timer(self):
+        result = self.run_install('--no-update-timer')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        timer = self.home / '.config/systemd/user/agent-relay-update.timer'
+        timer.write_text('foreign timer\n')
+        result = self.run_install('--uninstall')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(timer.read_text(), 'foreign timer\n')
+
+    def test_checkout_registry_is_used_when_user_registry_is_absent(self):
+        registry = self.checkout / 'config/agents.json'
+        registry.write_text('{"agents": []}\n')
+        result = self.run_install('--no-update-timer')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = (self.home / 'install-args').read_text().splitlines()
+        self.assertEqual(args[args.index('--agents-file') + 1], str(registry))
+        self.assertFalse((self.home / '.config/agent-relay/agents.json').exists())
 
     def test_worker_context_refuses_before_changes(self):
         env = dict(self.env, AGENT_RELAY_WORKER_TOKEN='worker')

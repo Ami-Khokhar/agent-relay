@@ -21,7 +21,55 @@ if [ "$action" = uninstall ]; then
   [ -x "$installer" ] || { echo "error: native package missing at $package; cannot safely uninstall" >&2; exit 1; }
   "$installer" uninstall
   if [ ! -L "$command" ] && [ -f "$command" ] && [ "$(sed -n '2p' "$command")" = "$marker" ]; then rm "$command"; fi
-  echo "Release timer left unchanged; inspect it before removing it."
+  timer_marker='installed by agent-relay native default timer v1'
+  case "$(uname -s)" in
+    Linux)
+      timer_dir="$HOME/.config/systemd/user"
+      timer="$timer_dir/agent-relay-update.timer"
+      job="$timer_dir/agent-relay-update.service"
+      if [ -f "$timer" ] && [ ! -L "$timer" ] && [ -f "$job" ] && [ ! -L "$job" ] &&
+         grep -q "$timer_marker" "$timer" && grep -q "$timer_marker" "$job"; then
+        safe=1
+        for name in agent-relay-update.timer agent-relay-update.service; do
+          load=$(systemctl --user show -p LoadState --value "$name") || safe=0
+          fragment=$(systemctl --user show -p FragmentPath --value "$name") || safe=0
+          dropins=$(systemctl --user show -p DropInPaths --value "$name") || safe=0
+          [ "$load" = loaded ] && [ "$fragment" = "$timer_dir/$name" ] && [ -z "$dropins" ] || safe=0
+        done
+        state=$(systemctl --user show -p ActiveState --value agent-relay-update.service) || safe=0
+        case "$state" in inactive|failed) ;; *) safe=0 ;; esac
+        if [ "$safe" = 1 ]; then
+          systemctl --user disable --now agent-relay-update.timer
+          rm -f "$timer" "$job"
+          systemctl --user daemon-reload
+          echo "removed native release timer"
+        else echo "release timer left unchanged: could not verify its manager state"; fi
+      elif [ -e "$timer" ] || [ -L "$timer" ] || [ -e "$job" ] || [ -L "$job" ]; then
+        echo "release timer left unchanged: definitions are not owned by this installer"
+      fi ;;
+    Darwin)
+      timer="$HOME/Library/LaunchAgents/com.agent-relay.update.plist"
+      if [ -f "$timer" ] && [ ! -L "$timer" ] && grep -q "$timer_marker" "$timer"; then
+        domain="gui/$(id -u)"
+        timer_id="$domain/com.agent-relay.update"
+        if details=$(launchctl print "$timer_id" 2>/dev/null); then
+          if printf '%s\n' "$details" | awk -F= '
+            /^[[:space:]]*active count[[:space:]]*=/ && $2 ~ /^[[:space:]]*[0-9]+[[:space:]]*$/ { count = $2 + 0; seen = 1 }
+            /^[[:space:]]*pid[[:space:]]*=/ { pid = $2 + 0 }
+            /^[[:space:]]*state[[:space:]]*=/ && $2 ~ /running/ && $2 !~ /not running/ { running = 1 }
+            END { exit !(seen && count == 0 && !pid && !running) }
+          ' && printf '%s\n' "$details" | grep -Fq "$timer" && launchctl bootout "$timer_id"; then
+            rm -f "$timer"
+            echo "removed native release timer"
+          else echo "release timer left unchanged: could not verify its manager state"; fi
+        elif launchctl print "$domain" >/dev/null 2>&1; then
+          rm -f "$timer"
+          echo "removed native release timer"
+        else echo "release timer left unchanged: could not access launchd"; fi
+      elif [ -e "$timer" ] || [ -L "$timer" ]; then
+        echo "release timer left unchanged: definition is not owned by this installer"
+      fi ;;
+  esac
   echo "Native package and configuration retained at $package"
   exit 0
 fi
