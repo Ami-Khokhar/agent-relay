@@ -143,7 +143,8 @@ class SwitchFromPython(unittest.TestCase):
             sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
         self.assertNotEqual(port, 43124)
         env = {'HOME': str(home), 'PATH': f'{fake}:/usr/bin:/bin', 'A2A_RELAY_PORT': str(port),
-               'AGENT_RELAY_DIR': str(ROOT), 'AGENT_RELAY_PYTHON': sys.executable}
+               'AGENT_RELAY_DIR': str(ROOT), 'AGENT_RELAY_RUNTIME': 'python',
+               'AGENT_RELAY_PYTHON': sys.executable}
         def run(*args):
             return subprocess.run([str(installer), *args], env=env, capture_output=True, text=True, timeout=90)
 

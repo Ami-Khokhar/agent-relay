@@ -42,6 +42,7 @@ def _installer_env(tmp, checkout):
             handle.write(f"#!/bin/sh\n{body}")
         os.chmod(stub, 0o755)
     return {**os.environ, "HOME": tmp, "AGENT_RELAY_DIR": checkout,
+            "AGENT_RELAY_RUNTIME": "python",
             "AGENT_RELAY_PYTHON": PYTHON,
             "PATH": f"{stubs}:{os.environ['PATH']}"}
 
@@ -57,6 +58,7 @@ def _linux_installer_env(tmp, checkout):
             handle.write(f"#!/bin/sh\n{body}")
         os.chmod(stub, 0o755)
     return {**os.environ, "HOME": tmp, "AGENT_RELAY_DIR": checkout,
+            "AGENT_RELAY_RUNTIME": "python",
             "AGENT_RELAY_PYTHON": PYTHON,
             "PATH": f"{stubs}:{os.environ['PATH']}"}
 
@@ -296,6 +298,7 @@ class SetupPrintsArtifactsTests(unittest.TestCase):
             checkout = os.path.join(os.path.realpath(tmp), "checkout")
             _fake_checkout(checkout)
             env = {**os.environ, "HOME": tmp, "AGENT_RELAY_SOURCE": checkout,
+                   "AGENT_RELAY_RUNTIME": "python",
                    # This fake checkout has no test/, so the suite self-test would fail
                    # fast here; the flag makes the skip explicit rather than relying on
                    # discovery failing. A caller pointed at a real checkout waits about
@@ -315,6 +318,32 @@ class SetupPrintsArtifactsTests(unittest.TestCase):
             self.assertIn("http://127.0.0.1:43127", result.stdout)
             self.assertIn(os.path.join(checkout, "src", "artifact_server.py"),
                           result.stdout)
+
+    def test_setup_selects_native_or_python_registration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = os.path.join(os.path.realpath(tmp), "checkout")
+            _fake_checkout(checkout)
+            env = {**os.environ, "HOME": tmp, "AGENT_RELAY_SOURCE": checkout,
+                   "AGENT_RELAY_SKIP_SELF_TEST": "1"}
+            env.pop("AGENT_RELAY_RUNTIME", None)
+            setup = os.path.join(ROOT, "skills", "agent-relay", "scripts", "setup.sh")
+            def run(*args):
+                return subprocess.run(["bash", setup, *args], env=env, cwd=tmp,
+                                      capture_output=True, text=True, timeout=60)
+            native = run()
+            self.assertEqual(native.returncode, 0, native.stderr)
+            self.assertIn(f'command = "{tmp}/.local/bin/agent-relay"', native.stdout)
+            self.assertIn('args = ["mcp"]', native.stdout)
+            python = run("--python")
+            self.assertEqual(python.returncode, 0, python.stderr)
+            self.assertIn(f'args = ["{checkout}/src/mcp_server.py"]', python.stdout)
+            unit = os.path.join(tmp, ".config/systemd/user/agent-relay.service")
+            os.makedirs(os.path.dirname(unit))
+            open(unit, "w").close()
+            legacy = run()
+            self.assertIn(f'args = ["{checkout}/src/mcp_server.py"]', legacy.stdout)
+            env["AGENT_RELAY_RUNTIME"] = "native"
+            self.assertIn('args = ["mcp"]', run().stdout)
 
     def test_setup_runs_the_self_test_when_the_variable_is_unset(self):
         with tempfile.TemporaryDirectory() as tmp:

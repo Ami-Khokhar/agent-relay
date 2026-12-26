@@ -263,7 +263,7 @@ enum Release {
     },
     Check {
         #[arg(long)]
-        installed: String,
+        installed: Option<String>,
         #[arg(long)]
         include_prereleases: bool,
     },
@@ -539,6 +539,9 @@ fn check_release(
     let releases = fetch()?;
     release_discovery::discover(installed, include_prereleases, &releases)
 }
+fn release_check_installed(installed: Option<String>) -> Result<String, String> {
+    installed.map_or_else(|| owner_tools::installed_version().map(str::to_owned), Ok)
+}
 fn run_with(
     c: Cli,
     fetch: impl FnOnce() -> Result<Value, String>,
@@ -783,6 +786,7 @@ fn run_with(
                 },
         } => {
             owner()?;
+            let installed = release_check_installed(installed)?;
             (
                 check_release(&installed, include_prereleases, fetch)?,
                 false,
@@ -1148,8 +1152,17 @@ mod release_command_tests {
             panic!("not a release check");
         };
         let releases = json!([{ "tag_name": "v1.1.0-rc.1", "draft": false, "prerelease": true, "html_url": "https://github.com/Ami-Khokhar/agent-relay/releases/tag/v1.1.0-rc.1" }]);
-        let offer = check_release(&installed, include_prereleases, || Ok(releases)).unwrap();
+        let offer = check_release(installed.as_deref().unwrap(), include_prereleases, || Ok(releases)).unwrap();
         assert_eq!(offer["version"], "v1.1.0-rc.1");
+    }
+
+    #[test]
+    fn check_defaults_to_embedded_installed_version() {
+        let cli = Cli::try_parse_from(["agent-relay", "release", "check"]).unwrap();
+        let Command::Release { action: Release::Check { installed, .. } } = cli.command else {
+            panic!("not a release check");
+        };
+        assert_eq!(release_check_installed(installed).unwrap(), owner_tools::installed_version().unwrap());
     }
 
     #[test]

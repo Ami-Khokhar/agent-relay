@@ -164,6 +164,7 @@ class InstallServicePin(unittest.TestCase):
             home = Path(tmp) / "home"
             home.mkdir()
             env = base_env(home)
+            env["AGENT_RELAY_RUNTIME"] = "python"
             env["AGENT_RELAY_DIR"] = str(home / "missing-checkout")
             result = run(["bash", ROOT / "scripts/install-service.sh",
                           "--bogus-typo", "--doctor"], env)
@@ -205,8 +206,7 @@ class InstallServicePin(unittest.TestCase):
         self.assertIn("21600", text)
         self.assertIn("43124", text)
         self.assertIn("43126", text)
-        self.assertNotIn("com.agent-relay.native", text)
-        self.assertNotIn("install-native-service", text)
+        self.assertIn('RUNTIME="${AGENT_RELAY_RUNTIME:-auto}"', text)
 
 
 class UpdateScriptPin(unittest.TestCase):
@@ -313,6 +313,7 @@ class OnboardingPin(unittest.TestCase):
             config.write_text("{}", encoding="utf-8")
             env = base_env(home)
             env["AGENT_RELAY_SOURCE"] = str(ROOT)
+            env["AGENT_RELAY_RUNTIME"] = "python"
             env["AGENT_RELAY_SKIP_SELF_TEST"] = "1"
             result = run(["bash", ROOT / "skills/agent-relay/scripts/setup.sh",
                           "--bogus-typo"], env)
@@ -324,13 +325,10 @@ class OnboardingPin(unittest.TestCase):
             self.assertFalse((home / ".config/systemd").exists())
 
 
-class NativeNotDefaultPin(unittest.TestCase):
-    def test_default_installer_installs_python_runtime_not_native(self):
-        # Finding 6 (#717): exercise the default launch path, not file
-        # absence. The no-flag install runs in a temp HOME with fake
-        # launchctl/systemctl shims first on PATH, so no real service
-        # manager is touched. The optional native installer/binary may
-        # exist in the checkout; the default must still select Python.
+class PythonRuntimePin(unittest.TestCase):
+    def test_python_installer_installs_python_runtime(self):
+        # Explicitly exercise the legacy path in a temp HOME with fake
+        # service managers, so no real service manager is touched.
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
             home.mkdir()
@@ -347,7 +345,7 @@ class NativeNotDefaultPin(unittest.TestCase):
             env["AGENT_RELAY_DIR"] = str(ROOT)
             env["FAKE_MANAGER_LOG"] = str(manager_log)
             env["PATH"] = f"{fakebin}{os.pathsep}{env.get('PATH', '')}"
-            result = run(["bash", ROOT / "scripts/install-service.sh"], env)
+            result = run(["bash", ROOT / "scripts/install-service.sh", "--python"], env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             definitions = {}
             for folder in (home / "Library/LaunchAgents",
@@ -362,7 +360,6 @@ class NativeNotDefaultPin(unittest.TestCase):
             self.assertIn(str(ROOT / "src/server.py"), joined)
             self.assertIn("release_discovery.py", joined)
             self.assertNotIn("agent-relay-native", joined)
-            self.assertNotIn("install-native-service", joined)
             wrapper = home / ".local/bin/agent-relay"
             self.assertTrue(wrapper.is_file(),
                             "default install wrote no agent-relay command")

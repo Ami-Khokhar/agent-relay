@@ -474,6 +474,7 @@ exit 0
             os.chmod(stub, 0o755)
         return {**os.environ, "HOME": tmp, "AGENT_RELAY_DIR": checkout,
                 "PATH": f"{stubs}:{os.environ['PATH']}",
+                "AGENT_RELAY_RUNTIME": "python",
                 "AGENT_RELAY_PYTHON": PYTHON}
 
     @staticmethod
