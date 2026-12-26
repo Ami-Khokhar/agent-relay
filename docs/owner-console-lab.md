@@ -58,3 +58,5 @@ browser never turns cached cloud authority into a local approval.
 Hosted authentication, stable runner pairing/fencing, hosted revocation semantics, isolation and vendor acceptance are release decisions,
 not lab claims. No sending, rerunning, export, team mutations, or provider
 credit use is implemented by the console.
+
+The authenticated summary and Team Board show IDs for unanswered questions explicitly routed to the user by a team lead. With `--show-conversation-text`, they also show up to 2,000 characters of each question. Ask the lead about a question and answer through the existing team workflow; the console does not answer or approve it.

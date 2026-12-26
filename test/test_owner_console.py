@@ -91,6 +91,26 @@ class ConsoleTests(unittest.TestCase):
         self.assertFalse(console.team_metadata(missing)[0])
         self.assertFalse(missing.exists())
 
+    def test_summary_shows_only_unanswered_user_questions(self):
+        import sqlite3
+        with sqlite3.connect(self.teams) as db:
+            db.execute("INSERT INTO events(id,run_id,kind,actor,body,created) VALUES(?,?,?,?,?,?)",
+                       ("q1", self.team, "user_question", "lead", "Choose a date", 1))
+            db.execute("INSERT INTO events(id,run_id,kind,actor,body,created) VALUES(?,?,?,?,?,?)",
+                       ("q2", self.team, "user_question", "lead", "Already answered", 2))
+            db.executemany("INSERT INTO user_questions(event_id,answer_event_id) VALUES(?,?)",
+                           [("q1", None), ("q2", "answer")])
+        self.sign_in()
+        status, body, _ = self.call("GET", "/summary")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["questions"], [{"id": "q1", "teamId": self.team}])
+        self.assertNotIn("Choose a date", str(body))
+        self.state.show_text = True
+        status, body, _ = self.call("GET", "/summary")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["questions"], [{"id": "q1", "teamId": self.team, "question": "Choose a date"}])
+        self.assertNotIn("fictional private content", str(body))
+
     def test_summary_exposes_read_only_trace_metadata(self):
         first = self.store.assign(self.team, "lead", "worker", "private assignment")
         self.sign_in()
