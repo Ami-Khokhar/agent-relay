@@ -441,8 +441,13 @@ class RegistryParity(unittest.TestCase):
                 {'id': 'web', 'url': 'http://127.0.0.1:9', 'cwd': tmp.name},
             ]}
 
-    def test_full_registry_runs_like_python(self):
+    def test_full_registry_lists_and_runs_like_python(self):
         python, native = self.pair(self.registry(), files={'planner.md': 'Plan first.\n'})
+        for query in ('', '?tag=fast', '?tag=fast&tag=review', '?tag=none'):
+            with self.subTest(query=query):
+                expected = python.request('GET', '/v1/agents' + query)[1]['agents']
+                self.assertEqual(native.request('GET', '/v1/agents' + query)[1]['agents'], expected)
+        self.assertNotIn('synthetic-secret', json.dumps(native.request('GET', '/v1/agents')[1]))
         for agent in ('reviewer~1', 'planner', 'slow'):
             with self.subTest(agent=agent):
                 expected, actual = [r.run_task(agentId=agent, input='synthetic') for r in (python, native)]

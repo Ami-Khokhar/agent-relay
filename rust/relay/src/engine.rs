@@ -234,6 +234,79 @@ fn make_room(s: &mut State, capacity: usize) -> bool {
 fn default_timeout() -> u64 {
     limit("AGENT_RELAY_TIMEOUT_MS", "A2A_RELAY_TIMEOUT_MS", 900000).max(1)
 }
+/// Why a command or stdio worker cannot start, judged as `_worker_launchability` in src/server.py.
+fn launchability(agent: &Value) -> Value {
+    use std::os::unix::fs::PermissionsExt;
+    let blocked = |reason: &str, message: &str| json!({"status":"blocked","reason":reason,"message":message});
+    if agent["type"] == "http" {
+        return json!({"status":"unverified","reason":"http_not_probed"});
+    }
+    let path_like = |s: &str| !s.is_empty() && !s.contains('\0');
+    let command = agent["command"].as_str().unwrap_or("");
+    if !path_like(command) {
+        return blocked("invalid_worker_command", "Worker command is empty or malformed; check the registry.");
+    }
+    let cwd = agent["cwd"].as_str();
+    if cwd.is_some_and(|c| !path_like(c)) {
+        return blocked("invalid_worker_cwd", "Worker directory setting is empty or malformed; check the registry.");
+    }
+    let executable = |path: &std::path::Path| {
+        std::fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    };
+    let dir = std::env::current_dir().unwrap_or_default().join(cwd.unwrap_or(""));
+    if !dir.is_dir() || !executable(&dir) {
+        return blocked("worker_cwd_unavailable", "Worker directory is missing or inaccessible.");
+    }
+    let path = agent["env"]["PATH"]
+        .as_str()
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_default();
+    let found = |candidate: std::path::PathBuf| candidate.is_file() && executable(&candidate);
+    if if command.contains('/') {
+        found(dir.join(command))
+    } else {
+        std::env::split_paths(&path).any(|entry| found(dir.join(entry).join(command)))
+    } {
+        json!({"status":"launchable"})
+    } else {
+        blocked("worker_command_unavailable", "Worker command is not executable in its effective cwd and PATH.")
+    }
+}
+/// The public view of a registry entry, field for field what `_agent_listing` in src/server.py
+/// reports. Never add `command`, `args`, `env` or `url`: they can carry secrets.
+fn listing(agent: &Value) -> Value {
+    let mut entry = json!({
+        "id": agent["id"],
+        "name": agent["name"].as_str().filter(|s| !s.is_empty()).map_or(agent["id"].clone(), |s| json!(s)),
+        "adapter": agent["type"],
+        "communication": agent["communication"],
+        "launchability": launchability(agent),
+        "timeoutMs": agent.get("timeoutMs").cloned().unwrap_or_else(|| json!(default_timeout())),
+        "capabilities": agent["capabilities"],
+    });
+    entry["capabilities"]["cancellation"] =
+        json!(if agent["type"] == "http" { "request_only" } else { "process_signal" });
+    for key in ["description", "model", "tags", "cwd", "allowedRoots", "delegateTo"] {
+        if let Some(value) = agent.get(key) {
+            entry[key] = value.clone();
+        }
+    }
+    if let Some(role) = agent.get("_role") {
+        entry["roles"] = agent["roles"].clone();
+        entry["role"] = role["id"].clone();
+        entry["roleDescription"] = role["description"].clone();
+    }
+    // The native relay runs no sandbox, so a sandboxed profile is one it cannot honor.
+    let sandboxed = agent["readOnly"]["sandbox"] == true;
+    if agent["readOnly"].is_object() && !sandboxed {
+        entry["readOnly"] = json!("supported");
+        entry["readOnlySandboxed"] = json!(false);
+    } else {
+        entry["readOnly"] = json!("unsupported");
+    }
+    entry
+}
 fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
@@ -897,9 +970,20 @@ impl Engine {
             );
         }
         if method == "GET" && path == "/v1/agents" {
+            let tags: Vec<&str> = query.get("tag").map_or(Vec::new(), |t| t.split('\n').collect());
+            let agents = self
+                .agents
+                .iter()
+                .filter(|a| {
+                    tags.iter().all(|tag| {
+                        a["tags"].as_array().is_some_and(|t| t.iter().any(|v| v == tag))
+                    })
+                })
+                .map(listing)
+                .collect::<Vec<_>>();
             return (
                 200,
-                json!({"agents":self.agents.iter().map(|a|json!({"id":a["id"],"type":a["type"]})).collect::<Vec<_>>(),"revision":{"commit":crate::revision::commit()}}),
+                json!({"agents":agents,"revision":{"commit":crate::revision::commit()}}),
             );
         }
         if method == "GET" && path == "/v1/status" {
