@@ -21,3 +21,11 @@ uuid = { version = "1", features = ["v4"] }
 regex = "1"
 sha2 = "0.10"
 tiny_http = "0.12"
+
+[profile.dev]
+# Keep backtrace locations while limiting binary size for update tests.
+debug = "line-tables-only"
+
+# The updater hashes whole executables. Unoptimized, that takes minutes in debug tests.
+[profile.dev.package.sha2]
+opt-level = 3
