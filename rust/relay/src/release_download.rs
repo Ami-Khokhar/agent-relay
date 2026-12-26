@@ -1,5 +1,6 @@
 //! Fetch the approved release package into the owner's state directory, ready
-//! for `release prepare-native`. Nothing is installed, paused or restarted.
+//! for `release prepare-native`, and chain it into the native update for
+//! `release install`. Downloading neither pauses nor restarts the relay.
 use crate::release_notices as notices;
 use crate::release_package_files::ARTIFACTD;
 use serde_json::{json, Value};
@@ -221,4 +222,99 @@ pub(crate) fn download() -> Result<Value, String> {
             quote(&binary.to_string_lossy()), quote(&release.tag), quote(package)
         ),
     }))
+}
+
+/// Download, then `prepare-native` and `apply-native` with their own waits,
+/// approval checks and rollback.
+pub(crate) fn install(wait: Duration) -> Result<Value, String> {
+    use crate::release_package_operations::{activate_native, prepare_native};
+    let binary = std::env::current_exe().map_err(|e| e.to_string())?;
+    chain(
+        &format!("{} release", quote(&binary.to_string_lossy())),
+        download,
+        |tag, package| prepare_native(tag, Path::new(package), None, wait),
+        |transaction| activate_native(transaction, wait),
+    )
+}
+
+/// Stop at the first refusal and say what was left behind and how to go on.
+fn chain(
+    release: &str,
+    download: impl FnOnce() -> Result<Value, String>,
+    prepare: impl FnOnce(&str, &str) -> Result<Value, String>,
+    apply: impl FnOnce(&str) -> Result<Value, String>,
+) -> Result<Value, String> {
+    let fetched = download().map_err(|e| {
+        format!("{e}\nNothing was installed. Fix this, then run `{release} install` again.")
+    })?;
+    let field = |value: &Value, key: &str| {
+        value[key].as_str().map(str::to_owned).ok_or_else(|| format!("{key} is missing"))
+    };
+    let next = field(&fetched, "next")?;
+    let prepared = prepare(&field(&fetched, "tag")?, &field(&fetched, "package")?).map_err(|e| {
+        format!(
+            "{e}\nThe release is downloaded and no executable was swapped. Run `{release} status-native`: \
+             finish a transaction it reports with `{release} recover-native ID`, then continue with `{next}`."
+        )
+    })?;
+    let id = field(&prepared, "transactionId")?;
+    apply(&id).map_err(|e| {
+        format!(
+            "{e}\nTransaction {id} did not activate. Run `{release} status-native`: while it is prepared, \
+             `{release} apply-native --transaction-id {id}` retries it; `{release} recover-native {id}` \
+             finishes or rolls it back."
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fetched() -> Result<Value, String> {
+        Ok(json!({"tag": "v1.3.0", "package": "/p", "next": "NEXT"}))
+    }
+
+    #[test]
+    fn install_prepares_the_downloaded_package_and_applies_that_transaction() {
+        let done = chain(
+            "relay release",
+            fetched,
+            |tag, package| {
+                assert_eq!((tag, package), ("v1.3.0", "/p"));
+                Ok(json!({"transactionId": "update-1"}))
+            },
+            |id| Ok(json!({"transactionId": id, "phase": "activated"})),
+        );
+        assert_eq!(done.unwrap(), json!({"transactionId": "update-1", "phase": "activated"}));
+    }
+
+    #[test]
+    fn install_stops_at_the_first_refusal_and_says_how_to_continue() {
+        let error = chain(
+            "relay release",
+            || Err("not_approved".into()),
+            |_, _| panic!("prepared without a download"),
+            |_| panic!("applied without a download"),
+        )
+        .unwrap_err();
+        assert!(error.starts_with("not_approved\nNothing was installed."), "{error}");
+
+        let error = chain("relay release", fetched, |_, _| Err("busy".into()), |_| {
+            panic!("applied without a transaction")
+        })
+        .unwrap_err();
+        assert!(error.starts_with("busy\n") && error.contains("`NEXT`"), "{error}");
+
+        let error = chain(
+            "relay release",
+            fetched,
+            |_, _| Ok(json!({"transactionId": "update-1"})),
+            |_| Err("unhealthy".into()),
+        )
+        .unwrap_err();
+        assert!(error.starts_with("unhealthy\n"), "{error}");
+        assert!(error.contains("`relay release apply-native --transaction-id update-1`"), "{error}");
+        assert!(error.contains("`relay release recover-native update-1`"), "{error}");
+    }
 }

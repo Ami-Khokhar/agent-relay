@@ -130,6 +130,13 @@ It prints JSON with `version`, `tag`, `identityDigest`, `downloaded`,
 `artifact`, `package` and `next`, the `release prepare-native` command to run.
 Old download folders are not removed.
 
+`agent-relay release install [--wait-seconds N]` runs `download`, then
+`prepare-native` and `apply-native` for the approved release, with their waits
+for an idle relay (1-600 seconds each, default 120), approval checks and
+rollback. Run it with the installed package's `agent-relay` and the same
+`AGENT_RELAY_URL` and token settings those two commands need. It stops at the
+first refusal and says what was left and which command continues.
+
 ## Severity rules (exact)
 
 1. Critical security: candidate `severity=critical`, `category=security`,

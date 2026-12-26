@@ -394,7 +394,8 @@ definition) with the native service's loopback URL and token:
 ```sh
 export AGENT_RELAY_URL=http://127.0.0.1:43131
 export AGENT_RELAY_TOKEN_FILE=/absolute/path/to/token
-agent-relay release download   # the approved signed release; prints the next command
+agent-relay release install    # download, prepare and apply the approved signed release
+agent-relay release download   # or only fetch it; prints the next command
 agent-relay release prepare-native --tag 1.2.3 --package /absolute/extracted-package
 agent-relay release apply-native --transaction-id update-...
 agent-relay release status-native
