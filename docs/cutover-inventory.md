@@ -141,9 +141,11 @@ moves without this document changing with it.
   `~/.local/state/agent-relay-native/relay.log` (Rust).
 - **Missing behavior:** it starts `agent-relay serve` as Python starts
   `server.py`, but only when there is a registry; without one it says which file
-  to create. It has the same 58 tools. It handles one request at a time, so an
-  `artifact_inbox` long poll delays the next call, and its artifact calls ignore
-  `AGENT_RELAY_HTTP_TIMEOUT_MS` and proxy variables.
+  to create. It has the same 58 tools and answers tool calls in parallel, at
+  most 32 at a time. When stdin ends it gives running calls 10 seconds, while
+  Python waits for all of them. It refuses a line over 1 MiB, which Python
+  reads. Its artifact calls ignore `AGENT_RELAY_HTTP_TIMEOUT_MS` and proxy
+  variables.
 - **Smoke command:** `printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | A2A_RELAY_AUTOSTART=0 python3 src/mcp_server.py`,
   and the same piped into `agent-relay mcp`.
 

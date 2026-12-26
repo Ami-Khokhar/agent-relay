@@ -30,8 +30,7 @@ pub(crate) fn checkout(executable: &std::path::Path) -> Option<std::path::PathBu
 /// Write a new token file where `token` will read it, as src/server.py does on first run.
 /// An existing file is never touched: `token` decides whether it is safe to use.
 pub(crate) fn create_token_file() -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::fs::DirBuilderExt;
     if token_from_environment().is_some() {
         return Ok(());
     }
@@ -47,19 +46,26 @@ pub(crate) fn create_token_file() -> Result<(), String> {
         .map_err(failed)?;
     let value = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(crate::doorway_lifecycle::random::<32>()?);
-    match std::fs::OpenOptions::new()
+    write_new(&path, &format!("{value}\n")).map_err(failed)
+}
+
+/// Creates a private file with all of its text, or leaves the one that is there. A reader, such as
+/// another MCP call during the first start, never sees it empty.
+fn write_new(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let partial = path.with_file_name(format!(".token-{}", uuid::Uuid::new_v4()));
+    let linked = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&path)
-    {
-        // A part-written file would be taken for the token by every later start.
-        Ok(mut file) => file.write_all(format!("{value}\n").as_bytes()).map_err(|e| {
-            let _ = std::fs::remove_file(&path);
-            failed(e)
-        }),
+        .open(&partial)
+        .and_then(|mut file| file.write_all(text.as_bytes()))
+        .and_then(|()| std::fs::hard_link(&partial, path));
+    let _ = std::fs::remove_file(&partial);
+    match linked {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(failed(e)),
+        linked => linked,
     }
 }
 
@@ -486,7 +492,28 @@ fn send_request(
 
 #[cfg(test)]
 mod tests {
-    use super::{private_token, validate_base_url};
+    use super::{private_token, validate_base_url, write_new};
+
+    #[test]
+    fn a_new_token_file_is_never_seen_empty() {
+        let folder = std::env::temp_dir().join(format!("relay-token-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&folder).unwrap();
+        for i in 0..200 {
+            let path = folder.join(i.to_string());
+            let watched = path.clone();
+            let reader = std::thread::spawn(move || loop {
+                if let Ok(text) = std::fs::read_to_string(&watched) {
+                    return text;
+                }
+            });
+            write_new(&path, "first").unwrap();
+            assert_eq!(reader.join().unwrap(), "first");
+            write_new(&path, "second").unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
+        }
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 200);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn a_token_file_owned_by_another_user_is_refused() {

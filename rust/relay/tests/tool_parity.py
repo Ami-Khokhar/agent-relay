@@ -1,6 +1,7 @@
 """#698: each ported MCP tool, called the same way on the Python and Rust runtimes."""
 import json
 import os
+import queue
 import re
 import select
 import signal
@@ -18,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'test'))
 sys.path.insert(0, str(ROOT / 'src'))
 from relay_helpers import (MCP_SERVER, PYTHON, Relay, SERVER, TOKEN, free_port,  # noqa: E402
-                           start_http_server, stop_http_server)
+                           send_json, start_http_server, stop_http_server)
 from test_artifacts import Artifacts  # noqa: E402
 import mcp_server  # noqa: E402
 
@@ -591,6 +592,19 @@ class Autostart(unittest.TestCase):
             time.sleep(.05)
         self.assertEqual(len(self.daemons()), 1)
 
+    def test_calls_refused_at_the_same_moment_start_one_relay(self):
+        proc = self.client('list_sessions')
+        for ident in range(2, 9):
+            request = {'jsonrpc': '2.0', 'id': ident, 'method': 'tools/call',
+                       'params': {'name': 'list_sessions', 'arguments': {}}}
+            proc.stdin.write(json.dumps(request) + '\n')
+        out, err = proc.communicate(timeout=30)
+        replies = [json.loads(line)['result'] for line in out.splitlines()]
+        self.assertEqual([bool(r.get('isError')) for r in replies], [False] * 8, out)
+        # A second daemon would have failed to bind and said so in the shared log.
+        self.assertNotIn('in use', self.log.read_text().lower())
+        self.assertEqual(len(self.daemons()), 1)
+
     def assert_nothing_started(self, name, env=None):
         failed, text = self.finish(self.client(name, env))
         self.assertTrue(failed, text)
@@ -639,6 +653,158 @@ class Autostart(unittest.TestCase):
         for name in ('list_sessions', 'list_agents'):
             self.assertIn('was not started: registry not found', self.assert_nothing_started(name))
         self.assertEqual(list(self.config.iterdir()), [])
+
+
+class McpParallel(unittest.TestCase):
+    """Tool calls run side by side, against a relay that holds each read of task `held*`."""
+
+    META = {'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+            'io.modelcontextprotocol/clientCapabilities': {}}
+
+    def setUp(self):
+        self.release = threading.Event()
+        self.held = threading.Semaphore(0)
+        self.seen = []
+
+        def relay(request):
+            task = request.path.split('?')[0].rsplit('/', 1)[-1]
+            self.seen.append(task)
+            if task.startswith('held'):
+                self.held.release()
+                self.release.wait(30)
+            send_json(request, 200, {'id': task, 'status': 'completed',
+                                     'output': 'x' * (200_000 if task.startswith('big') else 1)})
+
+        server, port = start_http_server(relay)
+        server.socket.listen(128)  # the default backlog of 5 refuses calls that arrive together
+        server.handle_error = lambda *_: None  # a client that exits drops its held calls
+        self.addCleanup(stop_http_server, server)
+        self.addCleanup(self.release.set)
+        self.url = 'http://127.0.0.1:%d' % port
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = tmp.name
+
+    def start(self, runtime='rust'):
+        env = {k: v for k, v in os.environ.items() if not k.startswith(('AGENT_RELAY_', 'A2A_'))}
+        env.update(HOME=self.home, AGENT_RELAY_URL=self.url, AGENT_RELAY_TOKEN=TOKEN,
+                   AGENT_RELAY_AUTOSTART='0')
+        command = [PYTHON, MCP_SERVER] if runtime == 'python' else [str(BINARY), 'mcp']
+        proc = subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True)
+        lines = queue.Queue()
+        reader = threading.Thread(target=lambda: [lines.put(line) for line in proc.stdout], daemon=True)
+        reader.start()
+
+        def stop():
+            proc.kill()
+            proc.wait()
+            reader.join(5)
+            proc.stdin.close()
+            proc.stdout.close()
+
+        self.addCleanup(stop)
+        return proc, lines, reader
+
+    def send(self, proc, ident, method='tools/call', task=None, **params):
+        if task:
+            params.update(name='wait_task', arguments={'taskId': task, 'maxWaitMs': 60000})
+        message = {'jsonrpc': '2.0', 'method': method, 'params': params}
+        if ident is not None:
+            message['id'] = ident
+        proc.stdin.write(json.dumps(message) + '\n')
+        proc.stdin.flush()
+
+    def reply(self, lines):
+        try:
+            return json.loads(lines.get(timeout=10))
+        except queue.Empty:
+            self.fail('no reply within 10 s')
+
+    def rest(self, proc, lines, reader):
+        """Ends stdin and returns every reply still to come."""
+        proc.stdin.close()
+        self.release.set()
+        self.assertEqual(proc.wait(timeout=30), 0)
+        reader.join(5)
+        return [json.loads(lines.get()) for _ in range(lines.qsize())]
+
+    def test_a_quick_call_is_answered_while_another_waits(self):
+        for runtime in RUNTIMES:
+            with self.subTest(runtime=runtime):
+                self.release.clear()
+                proc, lines, reader = self.start(runtime)
+                self.send(proc, 1, task='held')
+                self.send(proc, 2, task='quick')
+                self.assertEqual(self.reply(lines)['id'], 2)
+                # The running call is answered even though stdin ends first.
+                self.assertEqual([r['id'] for r in self.rest(proc, lines, reader)], [1])
+
+    def test_a_cancelled_modern_call_is_not_answered_like_python(self):
+        for runtime in RUNTIMES:
+            with self.subTest(runtime=runtime):
+                self.release.clear()
+                proc, lines, reader = self.start(runtime)
+                self.send(proc, 'modern', task='held', _meta=self.META)
+                self.send(proc, 'legacy', task='held')
+                for _ in range(2):
+                    self.assertTrue(self.held.acquire(timeout=10))
+                self.send(proc, 'modern', task='quick', _meta=self.META)
+                self.assertEqual(self.reply(lines)['error'],
+                                 {'code': -32600, 'message': 'Duplicate in-flight request ID'})
+                for ident in ('modern', 'legacy'):
+                    self.send(proc, None, 'notifications/cancelled', requestId=ident)
+                self.send(proc, 'after', 'ping')
+                self.assertEqual(self.reply(lines)['id'], 'after')
+                self.assertEqual([r['id'] for r in self.rest(proc, lines, reader)], ['legacy'])
+
+    def test_calls_over_the_limit_wait_their_turn_and_can_be_cancelled(self):
+        proc, lines, reader = self.start()
+        for ident in range(32):
+            self.send(proc, ident, task='held')
+        for _ in range(32):
+            self.assertTrue(self.held.acquire(timeout=10))
+        self.send(proc, 32, task='held-late')
+        self.send(proc, 33, task='held-dropped', _meta=self.META)
+        self.send(proc, None, 'notifications/cancelled', requestId=33)
+        self.send(proc, 'after', 'ping')
+        self.assertEqual(self.reply(lines)['id'], 'after')
+        self.assertFalse(self.held.acquire(timeout=.5), 'a 33rd call ran beside 32 others')
+        replies = self.rest(proc, lines, reader)
+        self.assertEqual(sorted(r['id'] for r in replies), list(range(33)))
+        self.assertNotIn('held-dropped', self.seen)
+
+    def test_replies_written_together_stay_whole_lines(self):
+        proc, lines, reader = self.start()
+        for ident in range(100):
+            self.send(proc, ident, task='big%d' % ident)
+        replies = self.rest(proc, lines, reader)
+        self.assertEqual(sorted(r['id'] for r in replies), list(range(100)))
+        self.assertEqual({len(r['result']['structuredContent']['output']) for r in replies}, {200_000})
+
+    def test_end_of_input_does_not_wait_out_a_long_call(self):
+        proc, lines, _ = self.start()
+        self.send(proc, 1, task='held')
+        self.assertTrue(self.held.acquire(timeout=10))
+        proc.stdin.close()
+        self.assertEqual(proc.wait(timeout=20), 0)  # the relay still holds the call
+        self.assertTrue(lines.empty())
+
+    def test_initialize_is_answered_before_what_follows_it(self):
+        proc, lines, reader = self.start()
+        for ident in range(0, 40, 2):
+            self.send(proc, ident, 'initialize')
+            self.send(proc, ident + 1, 'ping')
+        self.assertEqual([r['id'] for r in self.rest(proc, lines, reader)], list(range(40)))
+
+    def test_a_line_over_the_limit_is_refused_and_the_session_goes_on(self):
+        proc, lines, reader = self.start()
+        for size in (1 << 20, 3 << 20):
+            self.send(proc, 1, 'ping', padding='x' * size)
+        self.send(proc, 2, 'ping')
+        replies = self.rest(proc, lines, reader)
+        self.assertEqual([(r['id'], r.get('error', {}).get('message')) for r in replies],
+                         [(None, 'MCP input line too large')] * 2 + [(2, None)])
 
 
 class AdminReload(ToolParity):
