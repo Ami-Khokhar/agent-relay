@@ -26,13 +26,10 @@ Pass says `Model checking completed. No error has been found.` and
 second).
 
 A failure says `Error: Invariant NoLost is violated.` followed by the shortest
-behavior; TLC exits 12 and `scripts/tlc.sh` passes that code through. Read every TLC result with the pstack `/statechart` skill: it names the
-start state and the shortest path to the broken rule in plain words, and draws a
-chart when the model passes. Use `/statechart` by name; its commands, options and
-paths change between releases, so do not copy them here. If it cannot install its
-own toolchain on this Mac (there is no `mise` here), use the paths printed by
-`scripts/install-tools.sh` and follow `/statechart`'s own instructions for pointing
-it at a local TLC and Java.
+behavior; TLC exits 12 and `scripts/tlc.sh` passes that code through. Read the
+trace top to bottom: the first state is the start, and each later state is one
+model action (`Read`, `Ack`, `Advance`, `Finish`). If Java or `tla2tools.jar` is
+missing, run `scripts/install-tools.sh` or set `JAVA_HOME` and `TLA2TOOLS_JAR`.
 
 Why TLA+: the question is about order and timing (a claim taken, the holder going
 away, the lease expiring, a read racing an ack), so a model checker over every
@@ -51,11 +48,11 @@ SHA-256 checksums are pinned in `scripts/install-tools.sh`, which downloads them
 
 | Model | Code it stands for |
 |---|---|
-| `Init` with `RecordDelivery` | `TeamStore._event` inserts the `deliveries` row with the event (`src/teams.py:162-169`). Without the row the event exists but no inbox join returns it: `missing`. |
-| `Read(h)` | `artifact_store.inbox` claims a pending comment with `until = now + seconds` (`src/artifact_store.py:674-733`); `TeamStore.list_inbox` returns unacknowledged delivery rows (`src/teams.py:619-629`). |
-| `Ack(h)` | `TeamStore.acknowledge_delivery` on a live delivery (`src/teams.py:631-639`). `artifact_store` has no per-recipient ack; its copy stays `claimed` while the lease is live, then expires back to `pending`. |
-| `Advance` with `Expiry` | `claim_live` and the prune loop in `inbox` (`src/artifact_store.py:557-561, 704-707`), and the live-claim filter in `with_delivery` (`568-569`). An expired claim is treated as dead, so the next read redelivers. |
-| `Finish(m)` | `set_status(..., "resolved")` (`src/artifact_store.py:632-643`) and `close_run` (`src/teams.py:584-596`). A closed message owes no delivery. |
+| `Init` with `RecordDelivery` | `TeamStore._event` inserts the `deliveries` row with the event (`src/teams.py:178-185`). Without the row the event exists but no inbox join returns it: `missing`. |
+| `Read(h)` | `artifact_store.inbox` claims a pending comment with `until = now + seconds` (`src/artifact_store.py:688-750`); `TeamStore.list_inbox` returns unacknowledged delivery rows (`src/teams.py:851-861`). |
+| `Ack(h)` | `TeamStore.acknowledge_delivery` on a live delivery (`src/teams.py:863-871`). `artifact_store` has no per-recipient ack; its copy stays `claimed` while the lease is live, then expires back to `pending`. |
+| `Advance` with `Expiry` | `claim_live` and the prune loop in `inbox` (`src/artifact_store.py:560-564, 719-721`), and the live-claim filter in `with_delivery` (`567-596`). An expired claim is treated as dead, so the next read redelivers. |
+| `Finish(m)` | `set_status(..., "resolved")` (`src/artifact_store.py:641-657`) and `close_run` (`src/teams.py:816-828`). A closed message owes no delivery. |
 
 `NoLost` fails in exactly two ways: a copy is `missing` (no delivery record), or it
 is `claimed` past its `until` while still blocking a read (a stale lease that never
@@ -64,20 +61,20 @@ expires).
 ## Coverage record
 
 Last confirmed against `origin/main` at commit
-`3086208073e08b28f58079c52cb142c220ab03b3` (short `3086208`, 2026-12-13).
+`933cd0d56bdc6864860da56100c4f1de4a722916` (short `933cd0d`, 2026-12-26).
 
 ```sh
-git diff 3086208073e08b28f58079c52cb142c220ab03b3 -- src/artifact_store.py src/teams.py
+git diff 933cd0d56bdc6864860da56100c4f1de4a722916 -- src/artifact_store.py src/teams.py
 ```
 
 Covered functions:
 
-- `src/artifact_store.py`: `lease_seconds` and `heartbeat` (463-479), `claim_live`
-  (557-561), `with_delivery` (564-591), `reply` (609-629), `set_status` (632-643),
-  `release` (646-659), `inbox` (674-733).
-- `src/teams.py`: `_event` (162-169), `post_message` (523-551), `list_inbox`
-  (619-629), `acknowledge_delivery` (631-639), `conclude` (553-565), `close_run`
-  (584-596).
+- `src/artifact_store.py`: `lease_seconds` and `heartbeat` (466-482), `claim_live`
+  (560-564), `with_delivery` (567-596), `reply` (614-638), `set_status` (641-657),
+  `release` (660-673), `inbox` (688-750).
+- `src/teams.py`: `_event` (178-185), `post_message` (755-783), `list_inbox`
+  (851-861), `acknowledge_delivery` (863-871), `conclude` (785-797), `close_run`
+  (816-828).
 
 If the diff is empty, the model still describes the code. If it is not, read each
 changed function against the table above. Move the sync commit forward only after
@@ -85,8 +82,8 @@ you confirm the model still describes the new code.
 
 ## Tell a real bug from a modeling error
 
-Read the failing behavior with `/statechart`, then translate each step to a call in
-the table. A real finding replays in the code; a modeling error does not.
+Read the TLC trace, then translate each step to a call in the table. A real
+finding replays in the code; a modeling error does not.
 
 - **Violation in the initial state.** Check the constants first. `RecordDelivery =
   FALSE` or `Expiry = FALSE` is a broken variant, not the current code. This is
@@ -141,5 +138,5 @@ repair the model before trusting a pass.
    `NoLost` as it is.
 3. Run the pass, then both broken variants; they must still fail.
 4. Move the sync commit in this file to the commit you verified.
-5. If the model and the code disagree and you cannot tell which changed, use
-   `/maintain-formal-verification-skill`.
+5. If the model and the code disagree and you cannot tell which changed, stop
+   and report both the model action and the current function body.

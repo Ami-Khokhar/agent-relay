@@ -14,12 +14,17 @@ requested outcome and product quality before delivery.
 python3 scripts/verify.py fast
 python3 scripts/verify.py test/test_native_worker.py -k queued_registry
 python3 scripts/verify.py src/funnel_doorway.py
+python3 scripts/verify.py native
 ```
 
-The first command checks Python syntax against the minimum grammar and runs
-small tests of policy and pinning. The second selects a case by substring.
-The third runs the whole doorway group. Combine groups and paths in one call.
-For manual approval changes, run the [bounded claim check](../.agents/skills/verify-doorway-claims/SKILL.md). It also runs in the doorway group.
+The first command checks Python syntax against the minimum grammar, confirms
+agent docs and skills still name live paths and symbols, checks the native team
+schema snapshot, and runs small tests of policy and pinning. The second selects
+a case by substring.
+The third runs the whole doorway group. `native` needs a checkout-local debug
+binary and runs a short parity/service smoke; `-k` selects one native case.
+Combine Python groups and paths in one call. For manual approval changes, run
+the [bounded claim check](../.agents/skills/verify-doorway-claims/SKILL.md).
 Unknown targets, an empty selection and a fully skipped selection fail. Choose
 a test file directly for shared helpers and cross-cutting changes.
 
@@ -27,16 +32,19 @@ a test file directly for shared helpers and cross-cutting changes.
 
 | Group | Implementation | Useful tests |
 |---|---|---|
-| core | src/server.py, cli.py, pressure.py, relay_status.py | test_relay, test_queued_reload, test_readonly, test_worker_lineage, test_relay_status, test_security, test_preference_admission |
-| mcp | src/mcp_server.py, mcp_skills.py, feedback.py | test_mcp, test_mcp_skills, test_e2e, test_preferences_mcp |
-| preferences | src/delegation_preferences.py, preferences_cli.py | test_delegation_preferences, test_preference_admission, test_preferences_cli, test_preferences_mcp |
-| doorway | src/funnel_doorway.py, doorway_edge.py, doorway_jev.py, native_worker.py | test_screened_intake, test_doorway_edge, test_native_worker |
-| teams | src/teams.py, team_execution.py, team_worktrees.py | test_teams, test_team_execution_api |
-| delivery | src/delivery.py, inbox_cli.py, mcp_server.py | test_delivery_api, test_inbox_clients, test_artifact_delivery, test_team_delivery |
-| workflows | src/workflows.py | test_workflows |
-| history | src/execution_history.py, conversation_history.py, history_cli.py | test_execution_history, test_conversation_history, history_api, history_clients |
-| updates | src/safe_update.py, update_staging.py, release_identity.py | test_update_staging, test_update_transaction |
-| artifacts | src/artifact_server.py, artifact_store.py | test_artifacts, test_artifact_core |
+| core | `src/server.py`, `cli.py`, `pressure.py`, `relay_status.py`, `named_sessions.py` | `test_relay`, `test_queued_reload`, `test_readonly`, `test_worker_lineage`, `test_relay_status`, `test_security`, `test_preference_admission`, `test_named_sessions` |
+| mcp | `src/mcp_server.py`, `mcp_skills.py`, `feedback.py` | `test_mcp`, `test_mcp_skills`, `test_e2e`, `test_preferences_mcp`, `test_skill` |
+| preferences | `src/delegation_preferences.py`, `preferences_cli.py` | `test_delegation_preferences`, `test_preference_admission`, `test_preferences_cli`, `test_preferences_mcp` |
+| doorway | `src/funnel_doorway.py`, `doorway_edge.py`, `doorway_jev.py`, `doorway_poll.py`, `cloud_doorway.py`, `native_worker.py`, `owner_console.py` | `test_screened_intake`, `test_doorway_edge`, `test_doorway_poll`, `test_doorway_claims`, `test_cloud_doorway`, `test_native_worker`, `test_owner_console`, `test_funnel_mcp_probe` |
+| console | `src/console/console.js`, `src/owner_console.py` | `test_owner_console`; overlay JS is `node test/overlay.test.cjs` |
+| teams | `src/teams.py`, `team_execution.py`, `team_worktrees.py`, `team_wake.py`, `team_history.py` | `test_teams`, `test_team_api`, `test_team_execution_api`, `test_team_worktrees`, `test_team_wake`, `test_team_mcp` |
+| delivery | `src/delivery.py`, `inbox_cli.py`, `mcp_server.py` | `test_delivery_api`, `test_inbox_clients`, `test_artifact_delivery`, `test_team_delivery` |
+| workflows | `src/workflows.py` | `test_workflows` |
+| history | `src/execution_history.py`, `conversation_history.py`, `history_cli.py` | `test_execution_history`, `test_conversation_history`, `test_history_api`, `test_history_clients` |
+| updates | `src/safe_update.py`, `update_staging.py`, `update_transaction.py`, `release_identity.py`, `release_discovery.py` | `test_update_staging`, `test_update_transaction`, `test_update_activation`, `test_safe_update`, `test_release_discovery` |
+| artifacts | `src/artifact_server.py`, `artifact_store.py`, `artifact_cli.py` | `test_artifacts`, `test_artifact_core`, `test_artifact_cli`, `test_artifact_web` |
+| artifactd | `rust/` | `cargo test --locked --manifest-path rust/Cargo.toml` |
+| native relay | `rust/relay/` | `cargo test --locked --manifest-path rust/relay/Cargo.toml`, `python3 rust/relay/tests/parity.py`, `python3 rust/relay/tests/service.py`, `python3 scripts/verify.py native` |
 
 The map names starting points. When a change spans a contract, test both sides.
 For example, run `python3 scripts/verify.py core mcp` for a new task field, or `python3 scripts/verify.py delivery` for the unified owner inbox.
@@ -48,32 +56,43 @@ and [artifacts](artifacts.md) for the corresponding operational contracts.
 ```sh
 git diff --check
 git diff --cached --check
-python3 -m unittest discover -s test -p 'test_*.py'
+python3 scripts/generate_team_schemas.py --check
+python3 scripts/ci_tests.py
 ```
 
-Run `python3 scripts/ci_tests.py` for Gatekeeper’s parallel full suite. It uses
-four subprocess slots by default. Use `--jobs 2` on constrained machines.
+`python3 scripts/ci_tests.py` is the parallel full Python suite. It uses four
+subprocess slots by default. Use `--jobs 2` on constrained machines.
+`python3 -m unittest discover -s test -p 'test_*.py'` is the serial equivalent.
 Run `node test/overlay.test.cjs` with Node 20+ for the overlay tests.
 On Python 3.12+ append to the serial command `--durations 15`
 to investigate slow cases. Report failures and skips separately. For native
 worker changes, `python3 scripts/verify.py mac` requires a Mac with sandbox-exec.
-The synthetic worker must read its workspace, fail to write it and fail to
+Linux skips those MacDoorwayTests; a fully skipped selection fails. The
+synthetic worker must read its workspace, fail to write it and fail to
 read private state. This checks selected paths only. It does not demonstrate
 network isolation or readiness for unattended production work.
 
-PR checks run the quick tests and targeted lint on Python 3.9 without provider
-credentials. To reproduce lint locally, install Ruff 0.12.12 in an optional
-development environment and run `ruff check src scripts test`. The rules catch
-undefined names, unused imports and accidental redefinitions. There is no
-automatic formatting step.
+PR checks run Ruff, `verify.py fast`, overlay tests, schema `--check`, and the
+full Python suite. To reproduce lint locally, install Ruff 0.12.12 and run
+`ruff check src scripts test`. The rules catch undefined names, unused imports
+and accidental redefinitions. There is no automatic formatting step.
 
-The separate Rust artifact daemon lives under `rust/`. Its tests run in CI on
-Rust changes. With Cargo installed, use `cargo test --locked --manifest-path rust/Cargo.toml`.
-Cargo may download locked dependencies on first use. Python development does
-not require Rust. After changing Python team MCP tool definitions, run
-`python3 scripts/generate_team_schemas.py` and commit the native snapshot. The
-team MCP tests check the complete snapshot, including native-specific overrides;
-Rust builds and runs without Python.
+Build the native relay into the checkout target the Python tests read:
+
+```sh
+export CARGO_TARGET_DIR="$PWD/rust/relay/target"
+cargo test --locked --manifest-path rust/relay/Cargo.toml
+python3 scripts/verify.py native
+python3 rust/relay/tests/parity.py
+python3 rust/relay/tests/service.py
+```
+
+The separate Rust artifact daemon lives under `rust/`. With Cargo installed,
+use `cargo test --locked --manifest-path rust/Cargo.toml`. Cargo may download
+locked dependencies on first use. After changing Python team MCP tool
+definitions, run `python3 scripts/generate_team_schemas.py` and commit the
+native snapshot. `--check` fails when the snapshot is stale. Rust builds and
+runs without Python.
 
 ## Track first-round review results
 
