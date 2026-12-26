@@ -87,7 +87,9 @@ class ReleaseUpdates(unittest.TestCase):
         for p in (self.home, self.state_home, self.tmpdir, self.install, self.feed):
             p.mkdir(mode=0o700)
         self.platform = host_platform()
-        self.artifact_name = f'agent-relay-{self.platform}.tar.gz'
+        os_name, arch = self.platform.split('-', 1)
+        pack_arch = 'arm64' if arch == 'aarch64' else arch
+        self.artifact_name = f'agent-relay-native-{os_name}-{pack_arch}.tar.gz'
         self.artifact_bytes = b'fixture artifact bytes (never fetched pre-consent)'
         (self.feed / self.artifact_name).write_bytes(self.artifact_bytes)
         (self.feed / self.artifact_name).chmod(0o600)
