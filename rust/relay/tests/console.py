@@ -37,12 +37,12 @@ class ConsoleTests(unittest.TestCase):
             team_db = team_dir / 'teams.sqlite3'
             with sqlite3.connect(team_db) as db:
                 db.executescript("""
-                    CREATE TABLE runs(id TEXT, phase TEXT, updated INTEGER);
+                    CREATE TABLE runs(id TEXT, phase TEXT, updated INTEGER, closed INTEGER);
                     CREATE TABLE events(seq INTEGER, id TEXT, run_id TEXT, thread_id TEXT, kind TEXT, actor TEXT, body TEXT);
                     CREATE TABLE user_questions(event_id TEXT, answer_event_id TEXT);
                     CREATE TABLE assignments(id TEXT,run_id TEXT,participant_id TEXT,updated REAL,dependencies TEXT,revision INTEGER);
                     CREATE TABLE attempts(id TEXT,assignment_id TEXT,assignment_revision INTEGER,updated REAL,status TEXT);
-                    INSERT INTO runs VALUES('team1','build',1);
+                    INSERT INTO runs VALUES('team1','build',1,0);
                     INSERT INTO events VALUES(1,'q1','team1',NULL,'user_question','lead','Choose a release date');
                     INSERT INTO events VALUES(2,'q2','team1',NULL,'user_question','lead','Already answered');
                     INSERT INTO events VALUES(3,'peer','team1','thread1','question','worker','private peer text');
