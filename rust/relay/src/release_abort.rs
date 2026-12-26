@@ -131,6 +131,8 @@ pub(crate) fn abort(transaction: &str) -> Result<Value, String> {
     evidence.push(json!({"phase":"rolled_back", "at":now, "reason":"operator recover-abort"}));
     record["phase"] = json!("rolled_back");
     record["updatedAt"] = json!(now);
+    // The candidate was never installed, so nothing needs the snapshot.
+    crate::release_snapshot::remove_snapshot(&state, transaction)?;
     // The live journal alone closes admission while the barrier is removed.
     remove(&barrier_path)?;
     crate::release_consent::atomic_write(&journal_path, record.to_string().as_bytes())?;

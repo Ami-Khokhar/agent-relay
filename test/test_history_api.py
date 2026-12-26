@@ -24,6 +24,8 @@ class HistoryAPI(unittest.TestCase):
                 self.assertEqual(result["tasks"][0]["id"], submitted["id"])
                 self.assertNotIn("private", repr(result))
                 self.assertEqual(second.request("GET", "/v1/history/usage")[1]["byAgent"][0]["taskCount"], 1)
+                self.assertEqual(second.request("GET", "/v1/history/tasks")[0], 200)
+                self.assertEqual(second.request("GET", "/v1/history/conversations")[0], 200)
                 for path in ("tasks", "usage", "conversations"):
                     self.assertEqual(second.request("GET", "/v1/history/" + path, token="wrong")[0], 401)
             finally:
