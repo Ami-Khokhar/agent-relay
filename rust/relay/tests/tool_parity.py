@@ -1,0 +1,349 @@
+"""#698: each ported MCP tool, called the same way on the Python and Rust runtimes."""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / 'test'))
+sys.path.insert(0, str(ROOT / 'src'))
+from relay_helpers import MCP_SERVER, PYTHON, Relay, SERVER, TOKEN  # noqa: E402
+import mcp_server  # noqa: E402
+
+BINARY = Path(os.environ.get('AGENT_RELAY_NATIVE_BIN') or
+              Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'rust/relay/target')) / 'debug/agent-relay')
+RUNTIMES = ('python', 'rust')
+
+
+class NativeRelay(Relay):
+    def _wait_ready(self):
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and self.proc.poll() is None:
+            try:
+                if self.request('GET', '/healthz')[0] == 200:
+                    return
+            except OSError:
+                time.sleep(.02)
+        raise RuntimeError('native relay did not start')
+
+
+class ToolParity(unittest.TestCase):
+    """One disposable daemon per runtime, each driven by that runtime's own MCP server."""
+
+    agent = {'id': 'echo', 'command': PYTHON, 'args': ['-c', "print('done')"]}
+    relay_env = {}
+    python_mcp = MCP_SERVER
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        native = self.tmp / 'native_server.py'
+        native.write_text('import os\nos.execv(%r, [%r, "serve"])\n' % (str(BINARY), str(BINARY)))
+        self.relays = {}
+        for runtime, kind, server in zip(RUNTIMES, (Relay, NativeRelay), (SERVER, str(native))):
+            self.relays[runtime] = kind(self.agent, server=server, env=dict(self.relay_env, HOME=tmp.name))
+            self.addCleanup(self.relays[runtime].close)
+
+    def rpc(self, runtime, method, params=None, env=None):
+        base = {k: v for k, v in os.environ.items() if not k.startswith(('AGENT_RELAY_', 'A2A_'))}
+        base.update(HOME=str(self.tmp), AGENT_RELAY_URL=self.relays[runtime].base,
+                    AGENT_RELAY_TOKEN=TOKEN, AGENT_RELAY_AUTOSTART='0', **(env or {}))
+        command = [PYTHON, self.python_mcp] if runtime == 'python' else [str(BINARY), 'mcp']
+        request = {'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params or {}}
+        done = subprocess.run(command, input=json.dumps(request) + '\n', env=base,
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout.splitlines()[0])
+
+    def call(self, runtime, name, args=None, env=None):
+        """(rpc error code, None) or (isError, structuredContent)."""
+        reply = self.rpc(runtime, 'tools/call', {'name': name, 'arguments': args or {}}, env)
+        if 'error' in reply:
+            return reply['error']['code'], None
+        result = reply['result']
+        value = result.get('structuredContent')
+        if value is not None:
+            self.assertEqual(json.loads(result['content'][0]['text']), value)
+        return bool(result.get('isError')), value
+
+    def listed(self, runtime, env=None):
+        return {tool['name']: tool for tool in self.rpc(runtime, 'tools/list', env=env)['result']['tools']}
+
+    def assert_same_definitions(self, names):
+        expected = {tool['name']: tool for tool in mcp_server.TOOLS}
+        actual = self.listed('rust')
+        for name in names:
+            with self.subTest(tool=name):
+                self.assertEqual(actual.get(name), expected[name])
+
+    def assert_refused_to_credentials(self, name, args):
+        worker = {'AGENT_RELAY_WORKER_TOKEN': 'synthetic', 'AGENT_RELAY_PARENT_TASK_ID': 'synthetic'}
+        team = {'AGENT_RELAY_TEAM_TOKEN': 'synthetic'}
+        for runtime in RUNTIMES:
+            for env in (worker, team):
+                with self.subTest(tool=name, runtime=runtime, env=sorted(env)):
+                    self.assertNotIn(name, self.listed(runtime, env))
+            self.assertEqual(self.call(runtime, name, args, worker), (-32602, None), runtime)
+
+
+def stable(value):
+    """Replace the ids and clocks that two daemons cannot share."""
+    text = json.dumps(value, sort_keys=True)
+    text = re.sub(r'[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}', 'ID', text)
+    return json.loads(re.sub(r'\d{4}-\d\d-\d\dT[0-9:.]+Z', 'TIME', text))
+
+
+class SessionPressureTools(ToolParity):
+    NAMES = ('create_session', 'list_sessions', 'rename_session', 'get_pressure')
+
+    def test_definitions_match_python(self):
+        self.assert_same_definitions(self.NAMES)
+
+    def test_session_tools_answer_like_python(self):
+        def flow(runtime):
+            seen = [self.call(runtime, 'create_session', {'name': ' First '})]
+            first = seen[0][1]['sessionId']
+            # Several sessions, so an order other than creation order shows.
+            for name in ('second', 'third', 'fourth'):
+                time.sleep(.01)  # distinct createdAt stamps
+                seen.append(self.call(runtime, 'create_session', {'name': name}))
+            seen += [self.call(runtime, *case) for case in (
+                ('list_sessions', {}),
+                ('list_sessions', {'name': 'FIRST'}),
+                ('rename_session', {'sessionId': first, 'name': 'renamed'}),
+                ('list_sessions', {'name': 'renamed'}),
+                ('create_session', {'name': 'x' * 101}),
+                ('create_session', {'name': '  '}),
+                ('create_session', {}),
+                ('create_session', {'name': 'a', 'extra': 1}),
+                ('list_sessions', {'name': ''}),
+                ('rename_session', {'sessionId': 'unknown', 'name': 'x'}),
+                ('rename_session', {'sessionId': 'a/b', 'name': 'x'}),
+                ('rename_session', {'sessionId': '..', 'name': 'x'}),
+                ('rename_session', {'sessionId': 'x' * 129, 'name': 'x'}),
+                ('rename_session', {'sessionId': first}),
+            )]
+            return stable(seen)
+        self.assertEqual(flow('rust'), flow('python'))
+
+    def test_pressure_answers_like_python(self):
+        python, rust = (self.call(runtime, 'get_pressure') for runtime in RUNTIMES)
+        self.assertEqual(stable(rust), stable(python))
+        self.assertEqual(rust[1]['verdict'], 'ok')
+        for runtime in RUNTIMES:
+            self.assertEqual(self.call(runtime, 'get_pressure', {'extra': 1}), (-32602, None))
+
+    def test_credentials_are_refused(self):
+        for name in self.NAMES:
+            self.assert_refused_to_credentials(name, {})
+        # A team credential: Rust refuses the call itself, Python lets the daemon refuse it.
+        team = {'AGENT_RELAY_TEAM_TOKEN': 'synthetic'}
+        self.assertEqual(self.call('rust', 'get_pressure', env=team), (-32602, None))
+        failed, payload = self.call('python', 'get_pressure', env=team)
+        self.assertEqual((failed, payload['status']), (True, 401))
+
+
+class WorkflowEventTools(ToolParity):
+    """The change feed: same events, order, parameters and refusals on both runtimes."""
+
+    agent = [ToolParity.agent,
+             {'id': 'fail', 'command': PYTHON, 'args': ['-c', 'raise SystemExit(1)']},
+             {'id': 'slow', 'command': PYTHON, 'args': ['-c', 'import time; time.sleep(30)']}]
+
+    def run_workflow(self, runtime, session, *steps, wait=True):
+        steps = [{'id': step[0], 'agentId': step[1], 'input': 'x', **(step[2] if step[2:] else {})}
+                 for step in steps]
+        args = {'spec': {'sessionId': session, 'steps': steps}}
+        if wait:
+            args['waitMs'] = 20000
+        failed, value = self.call(runtime, 'run_workflow', args)
+        self.assertFalse(failed, value)
+        return value['id']
+
+    def feed(self, runtime, session, **args):
+        failed, value = self.call(runtime, 'wait_workflow_events', dict(args, sessionId=session))
+        self.assertFalse(failed, value)
+        return value
+
+    def feed_until_run_ends(self, runtime, session):
+        """The whole feed, once it holds the end of every step it started."""
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            events = self.feed(runtime, session)['events']
+            latest = {event['stepId']: event['newStatus'] for event in events}
+            if None in latest and not {'pending', 'running'} & set(latest.values()):
+                return events
+            time.sleep(.05)
+        self.fail('the run never ended')
+
+    def changes(self, events):
+        self.assertEqual([event['seq'] for event in events], sorted({event['seq'] for event in events}))
+        return [{key: value for key, value in event.items() if key not in ('seq', 'workflowId')}
+                for event in events]
+
+    def test_definitions_match_python(self):
+        self.assert_same_definitions(['wait_workflow_events'])
+
+    def test_feed_lists_changes_like_python(self):
+        def flow(runtime):
+            run = self.run_workflow(runtime, 'chain', ('a', 'echo'), ('b', 'echo', {'needs': ['a']}))
+            events = self.feed(runtime, 'chain')['events']
+            self.assertEqual({event['workflowId'] for event in events}, {run})
+            after = self.feed(runtime, 'chain', after=events[1]['seq'])['events']
+            self.assertEqual(after, events[2:])
+            self.assertEqual(self.feed(runtime, 'chain', after=2 ** 63), {'events': []})
+            self.run_workflow(runtime, 'broken', ('a', 'fail', {'retries': 1}),
+                              ('b', 'echo', {'needs': ['a']}))
+            return self.changes(events), self.changes(self.feed(runtime, 'broken')['events'])
+        self.assertEqual(flow('rust'), flow('python'))
+
+    def test_feed_reports_a_cancelled_run_like_python(self):
+        def flow(runtime):
+            run = self.run_workflow(runtime, 'stop', ('a', 'slow'), ('b', 'echo', {'needs': ['a']}),
+                                    wait=False)
+            first = self.feed(runtime, 'stop', maxWaitMs=10000)['events']
+            deadline = time.monotonic() + 10
+            while len(self.feed(runtime, 'stop')['events']) < 2 and time.monotonic() < deadline:
+                time.sleep(.05)
+            self.assertFalse(self.call(runtime, 'cancel_workflow', {'workflowId': run})[0])
+            self.assertTrue(first)
+            return self.changes(self.feed_until_run_ends(runtime, 'stop'))
+        self.assertEqual(flow('rust'), flow('python'))
+
+    def test_wait_blocks_for_the_next_change_and_clamps_like_python(self):
+        for runtime in RUNTIMES:
+            with self.subTest(runtime=runtime):
+                started = time.monotonic()
+                self.assertEqual(self.feed(runtime, 'late', maxWaitMs=600), {'events': []})
+                self.assertGreaterEqual(time.monotonic() - started, .6)
+                seen = {}
+                waiter = threading.Thread(
+                    target=lambda: seen.update(self.feed(runtime, 'late', maxWaitMs=20000)))
+                started = time.monotonic()
+                waiter.start()
+                time.sleep(.5)
+                self.assertTrue(waiter.is_alive())
+                self.run_workflow(runtime, 'late', ('a', 'echo'))
+                waiter.join(30)
+                self.assertTrue(seen['events'])
+                self.assertLess(time.monotonic() - started, 18)
+                clamped = self.feed(runtime, 'late', maxWaitMs=900000)
+                self.assertEqual((clamped['waitMs'], clamped['waitClamped']), (600000, True))
+
+    def test_route_and_tool_refusals_match_python(self):
+        paths = ['', '?sessionId=', '?sessionId=' + 'x' * 129, '?sessionId=s&after=-1',
+                 '?sessionId=s&after=x', '?sessionId=s&after=', '?sessionId=s&waitMs=0',
+                 '?sessionId=s&waitMs=abc', '?sessionId=s&waitMs=600001', '?sessionId=s']
+        seen = {}
+        for runtime in RUNTIMES:
+            relay = self.relays[runtime]
+            seen[runtime] = [relay.request('GET', '/v1/workflows/events' + path) for path in paths]
+            seen[runtime].append(relay.request('POST', '/v1/workflows/events', {}))
+            seen[runtime] += [self.call(runtime, 'wait_workflow_events', args) for args in (
+                {}, {'sessionId': 'x' * 129}, {'sessionId': 's', 'after': -1},
+                {'sessionId': 's', 'after': True}, {'sessionId': 's', 'maxWaitMs': 0},
+                {'sessionId': 's', 'extra': 1})]
+        self.assertEqual(seen['rust'], seen['python'])
+
+    def test_credentials_are_refused(self):
+        self.assert_refused_to_credentials('wait_workflow_events', {'sessionId': 's'})
+
+
+RELEASE_TAG = 'https://github.com/Ami-Khokhar/agent-relay/releases/tag/'
+# Stands in for GitHub in the Python runtime: the same file the Rust one reads as its release feed.
+PYTHON_FEED = '''import json, os, runpy, sys
+sys.path.insert(0, %r)
+import release_discovery
+def fetch():
+    try:
+        return json.load(open(os.environ['AGENT_RELAY_RELEASE_FEED_DIR'] + '/releases.json'))
+    except ValueError:
+        raise release_discovery.DiscoveryError('release service returned invalid JSON')
+release_discovery.fetch_releases = fetch
+runpy.run_path(%r, run_name='__main__')
+'''
+
+
+class UpdateFeedbackTools(ToolParity):
+    DRAFT = {'category': 'crash', 'operation': 'delegate', 'system': 'macOS', 'version': '1.2.3',
+             'blockedAction': 'Relay dropped the call ~ * + & = # \u00e9 \U0001f600',
+             'workaround': 'Ran it again'}
+
+    def setUp(self):
+        super().setUp()
+        self.feed_dir = self.tmp.resolve() / 'feed'
+        self.feed_dir.mkdir(mode=0o700)
+        wrapper = self.tmp / 'mcp_with_feed.py'
+        wrapper.write_text(PYTHON_FEED % (str(ROOT / 'src'), MCP_SERVER))
+        self.python_mcp = str(wrapper)
+        self.feed_env = {'AGENT_RELAY_RELEASE_FEED_DIR': str(self.feed_dir),
+                         'AGENT_RELAY_RELEASE_TRUST_FILE': str(self.tmp / 'unused-trust')}
+
+    def release(self, tag, prerelease=False, body='notes'):
+        return {'tag_name': tag, 'draft': False, 'prerelease': prerelease,
+                'html_url': RELEASE_TAG + tag, 'body': body}
+
+    def test_definitions_match_python(self):
+        self.assert_same_definitions(['check_updates', 'prepare_feedback'])
+
+    def test_check_updates_answers_like_python(self):
+        for releases in ([], [self.release('v0.0.1')],
+                         [self.release('v99.0.0', body='a\u200b\x1b\n' + 'x' * 2100),
+                          self.release('v100.0.0-rc.1', True)],
+                         {'not': 'a list'}, 'broken'):
+            text = 'broken{' if releases == 'broken' else json.dumps(releases)
+            (self.feed_dir / 'releases.json').write_text(text)
+            if isinstance(releases, dict):
+                continue  # the list check belongs to the HTTP fetch, which the feed replaces
+            for args in ({}, {'includePrereleases': True}, {'includePrereleases': 'yes'},
+                         {'extra': 1}):
+                with self.subTest(releases=text[:40], args=args):
+                    python, rust = (self.call(runtime, 'check_updates', args, self.feed_env)
+                                    for runtime in RUNTIMES)
+                    self.assertEqual(rust, python)
+
+    def test_prepare_feedback_answers_like_python(self):
+        cases = [{}, {'extra': 1}, {'category': 'nope'}, {'operation': 'nope'},
+                 {'system': 'BeOS'}, {'blockedAction': None}, {'workaround': '   '},
+                 {'blockedAction': '  padded  '}, {'blockedAction': 'x' * 250},
+                 {'blockedAction': '\U0001f600' * 250}, {'blockedAction': 'x' * 251},
+                 {'workaround': 'tab\there'}, {'workaround': 'bidi\u202eflip'}, {'category': 7},
+                 {'category': 'incorrect_behavior'}]
+        cases += [{'version': v} for v in ('unknown', 'abcdef1', 'v1.0.0-rc.1+build.5', '01.0.0',
+                                           'latest', '', 'a' * 81, 'sk-' + 'a' * 20)]
+        cases += [{'blockedAction': text} for text in (
+            'AKIA' + 'A' * 16, '-----BEGIN ' + 'RSA ' + 'PRIVATE KEY-----',
+            'https://user:password@example.invalid/path', 'AWS_SECRET_ACCESS_KEY=synthetic',
+            'secret_key: synthetic', 'access_token_v2=synthetic', 'ghp_' + 'a' * 24,
+            'github_pat_' + 'a' * 24, 'xoxb-' + '1' * 12, 'Bearer ' + 'a' * 16,
+            'Bearer abc123', 'Bearer Bearer abc123', 'Bearer auth failed', 'the token expired')]
+        for change in cases:
+            args = dict(self.DRAFT, **change)
+            with self.subTest(change=change):
+                python, rust = (self.call(runtime, 'prepare_feedback', args) for runtime in RUNTIMES)
+                self.assertEqual(rust, python)
+                if str(change.get('blockedAction')).startswith(('AKIA', 'Bearer abc')):
+                    self.assertEqual(rust, (-32602, None))
+        # The messages name what was refused without repeating it.
+        for change in ({'version': 'latest'}, {'blockedAction': 'Bearer abc123'}, {'category': 'no'}):
+            params = {'name': 'prepare_feedback', 'arguments': dict(self.DRAFT, **change)}
+            python, rust = (self.rpc(runtime, 'tools/call', params)['error'] for runtime in RUNTIMES)
+            self.assertEqual(rust, python)
+
+    def test_workers_are_refused(self):
+        worker = {'AGENT_RELAY_WORKER_TOKEN': 'synthetic', 'AGENT_RELAY_PARENT_TASK_ID': 'synthetic'}
+        for name, args in (('check_updates', {}), ('prepare_feedback', self.DRAFT)):
+            self.assert_refused_to_credentials(name, args)
+            # Python lets a team participant call both; Rust keeps participants to team tools.
+            team = {'AGENT_RELAY_TEAM_TOKEN': 'synthetic'}
+            self.assertEqual(self.call('rust', name, args, dict(team, **self.feed_env)),
+                             (-32602, None))
+            self.assertEqual(self.call('rust', name, args, dict(worker, **self.feed_env)),
+                             (-32602, None))

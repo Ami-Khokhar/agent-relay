@@ -145,6 +145,7 @@ mod tests {
             code: None,
             transport,
             message: "test".into(),
+            reply: None,
         }
     }
     fn run(

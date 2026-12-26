@@ -239,13 +239,15 @@ pub fn prepare_inner(
             )
         })?;
     if let Some(resume) = resume {
-        let point =
-            crate::team_checkpoint::checkpoint(resume.provenance, entry).map_err(|(_, v)| {
-                (
+        let point = crate::team_checkpoint::checkpoint(resume.provenance, entry).map_err(
+            |(status, v)| match status {
+                503 => (503, v),
+                _ => (
                     409,
                     json!({"error":"resume_no_checkpoint","message":v["message"]}),
-                )
-            })?;
+                ),
+            },
+        )?;
         if point["commit"] != resume.checkpoint {
             return Err(err(
                 "resume_stale",
@@ -295,6 +297,8 @@ pub fn prepare_inner(
             "Participant cannot take editing work with communication none",
         ));
     }
+    let role = crate::team_create::role_for(entry, p["role"].as_str().unwrap_or(""), true)
+        .map_err(|(code, message)| err(code, &message))?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(internal)?
@@ -356,7 +360,7 @@ pub fn prepare_inner(
             "Team run active attempt limit has been reached",
         ));
     }
-    let prompt = crate::team_prompt::build(&view, a, p, communication).map_err(internal)?;
+    let prompt = crate::team_prompt::build(&view, a, p, communication, role).map_err(internal)?;
     if ["prototype", "implementation"].contains(&purpose) {
         let revision = a["revision"].as_i64().unwrap_or(1);
         let after_seq = view["events"]
@@ -409,7 +413,7 @@ pub fn prepare_inner(
         }
     }
     let id = uuid::Uuid::new_v4().to_string();
-    tx.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,communication,degraded,role_unresolved,created,updated) VALUES(?,?,?,?,?,?,?,'preparing',?,?,0,?,?)", params![id,run,assignment,a["revision"].as_i64().unwrap_or(1),request,prompt,purpose,communication,communication == "none",now,now]).map_err(internal)?;
+    tx.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,communication,degraded,role_unresolved,created,updated) VALUES(?,?,?,?,?,?,?,'preparing',?,?,?,?,?)", params![id,run,assignment,a["revision"].as_i64().unwrap_or(1),request,prompt,purpose,communication,communication == "none",role.is_none(),now,now]).map_err(internal)?;
     tx.execute(
         "CREATE TABLE IF NOT EXISTS native_attempt_owners (attempt_id TEXT PRIMARY KEY)",
         [],

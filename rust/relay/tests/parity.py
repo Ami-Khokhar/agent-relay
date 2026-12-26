@@ -14,6 +14,8 @@ import hashlib
 import http.server
 import threading
 import os
+import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -26,6 +28,7 @@ sys.path.insert(0, str(ROOT / 'test'))
 from relay_helpers import Relay, TOKEN, PYTHON, free_port  # noqa: E402
 from drain import Rehearsal  # noqa: E402,F401
 from transaction_status import Status  # noqa: E402,F401
+from tool_parity import SessionPressureTools, WorkflowEventTools, UpdateFeedbackTools  # noqa: E402,F401
 
 def _native_binary():
     override = os.environ.get('AGENT_RELAY_NATIVE_BIN')
@@ -630,6 +633,305 @@ class TaskFieldParity(unittest.TestCase):
         body = json.dumps({'agentId': 'plain', 'input': 'child', 'cwd': cwd})
         parent = native.run_task(agentId='parent', input=body)
         self.assertEqual(json.loads(parent['output'])[1].get('notify'), 'all', parent)
+
+
+class TeamRoleParity(unittest.TestCase):
+    """A team uses agents that declare roles, composed once, as src/team_execution.py does it."""
+    pair = RegistryParity.pair
+
+    def registry(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = {'command': PYTHON, 'cwd': tmp.name, 'readOnly': {'args': ['--ro']}}
+        role = {'description': 'd'}
+        return {'roles': {'reviewer': {**role, 'prompt': 'REVIEW ONLY', 'inputHeader': 'Task:'},
+                          'planner': {**role, 'prompt': 'PLAN FIRST', 'delivery': 'adapter'},
+                          'worker': {**role, 'prompt': 'DEFAULT WORKER'}},
+                'agents': [{**base, 'id': 'reviewer', 'args': ARGV, 'role': 'reviewer'},
+                           {**base, 'id': 'both', 'type': 'stdio', 'args': ADAPTER,
+                            'roles': ['planner', 'reviewer']},
+                           {**base, 'id': 'plain', 'args': ARGV},
+                           {**base, 'id': 'two', 'args': ARGV, 'roles': ['reviewer', 'worker']}]}
+
+    def team(self, relay, participants):
+        status, body = relay.request('POST', '/v1/teams', {'objective': 'goal', 'participants': participants})
+        if status != 201:
+            return status, body
+        roles = {p['id']: p['role'] for p in body['team']['participants']}
+        return body['team']['id'], roles
+
+    def dispatch(self, relay, run, participant):
+        """Assign research, dispatch it and return the task with the prompt up to the run's records."""
+        base = f'/v1/teams/{run}'
+        status, body = relay.request('POST', base + '/assignments',
+                                     {'participantId': participant, 'assignment': 'look', 'purpose': 'research'})
+        self.assertIn(status, (200, 201), body)
+        assignments = relay.request('GET', base)[1]['team']['assignments']
+        aid = next(a['id'] for a in assignments if a['participant_id'] == participant)
+        status, body = relay.request('POST', base + '/dispatch', {'assignmentId': aid, 'requestId': participant})
+        if status not in (200, 202):
+            return status, body
+        return self.outcome(relay, body['attempt']['task_id'])
+
+    def outcome(self, relay, task_id):
+        task = relay.wait_task(task_id)
+        self.assertEqual(task['status'], 'completed', task)
+        output = json.loads(task['output'])
+        if isinstance(output, list):
+            prompt, sent = output[1][-1], None
+        else:
+            prompt, sent = output['task']['input'], output.get('role')
+        return (task.get('role'), task.get('rolePromptSha256'), sent,
+                prompt.split('Relevant recorded context')[0])
+
+    def view(self, relay, run):
+        participants = relay.request('GET', f'/v1/teams/{run}')[1]['team']['participants']
+        return [{k: p.get(k) for k in ('id', 'role', 'communication', 'roles', 'roleUnresolved')}
+                for p in participants]
+
+    def test_team_roles_are_chosen_refused_and_composed_like_python(self):
+        python, native = self.pair(self.registry())
+        for item in ({'id': 'reviewer', 'role': 'planner'}, {'id': 'plain', 'role': 'absent'},
+                     {'id': 'plain', 'role': 'planner'}, {'id': 'plain', 'role': ' '},
+                     {'id': 'plain', 'role': 'lead'}, {'id': 'two', 'role': 'planner'}):
+            with self.subTest(refused=item):
+                expected, actual = [self.team(r, [item]) for r in (python, native)]
+                self.assertEqual(expected[0], 400, expected)
+                self.assertEqual(actual, expected)
+        roster = [{'id': 'reviewer'}, {'id': 'both'}, {'id': 'second', 'agentId': 'both', 'role': 'reviewer'},
+                  {'id': 'plain'}, {'id': 'two', 'role': 'worker'}]
+        teams = [self.team(r, roster) for r in (python, native)]
+        self.assertEqual(teams[1][1], teams[0][1], teams)
+        runs = [team[0] for team in teams]
+        self.assertEqual(self.view(native, runs[1]), self.view(python, runs[0]))
+        for item in roster:
+            with self.subTest(participant=item['id']):
+                expected, actual = [self.dispatch(r, run, item['id'])
+                                    for r, run in zip((python, native), runs)]
+                self.assertEqual(actual, expected)
+                self.assertEqual(actual[3].count('REVIEW ONLY') + actual[3].count('DEFAULT WORKER'),
+                                 0 if item['id'] == 'both' else 1, actual[3])
+
+    def test_a_message_wakes_the_worker_with_its_role_once(self):
+        python, native = self.pair(self.registry())
+        woken = []
+        for relay in (python, native):
+            run = self.team(relay, [{'id': 'reviewer'}])[0]
+            self.dispatch(relay, run, 'reviewer')
+            self.view(relay, run)  # reading the run records the finished attempt
+            status, body = relay.request('POST', f'/v1/teams/{run}/messages',
+                                         {'recipientId': 'reviewer', 'body': 'again'})
+            self.assertEqual(body['wake'][0]['status'], 'dispatched', body['wake'])
+            woken.append(self.outcome(relay, body['wake'][0]['attempt']['task_id']))
+        self.assertEqual(woken[1], woken[0])
+        self.assertEqual(woken[1][3].count('REVIEW ONLY'), 1)
+
+    def test_a_role_that_left_the_registry_is_reported_like_python(self):
+        python, native = self.pair(self.registry())
+        replies = []
+        for relay in (python, native):
+            run = self.team(relay, [{'id': 'plain'}, {'id': 'reviewer'}])[0]
+            db = sqlite3.connect(os.path.join(relay.dir, 'state', 'teams.sqlite3'))
+            with db:
+                db.execute("UPDATE participants SET role='gone' WHERE id IN ('plain','reviewer')")
+            db.close()
+            replies.append((self.view(relay, run), self.dispatch(relay, run, 'plain'),
+                            self.dispatch(relay, run, 'reviewer')))
+        self.assertEqual(replies[1], replies[0])
+        self.assertIn('roleUnresolved.\n', replies[1][1][3])
+        self.assertEqual((replies[1][2][0], replies[1][2][1]['error']), (409, 'role_not_supported'))
+
+
+class OptionParity(unittest.TestCase):
+    pair = RegistryParity.pair
+
+    def agents(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        # Names and values are declared out of alphabetical order: the registry's order is the one
+        # that reaches the command line and the listing.
+        options = {'zeta': {'z2': ['--zeta', 'two words'], 'z1': ['--zeta=1']},
+                   'alpha': {'on': ['--alpha', '$(id);--x'], 'off': []}}
+        base = {'command': PYTHON, 'cwd': tmp.name, 'options': options}
+        return [{**base, 'id': 'command', 'args': ARGV + ['--base'], 'readOnly': {'args': ['--ro'],
+                 'inputSeparator': '--'}},
+                {**base, 'id': 'stdio', 'type': 'stdio', 'args': ['-c', 'import json, sys; sys.stdin.read(); '
+                 'print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", '
+                 '"output": json.dumps(sys.argv[1:])}))']},
+                {'id': 'none', 'command': PYTHON, 'args': ARGV, 'options': {}}]
+
+    def test_options_are_validated_listed_and_placed_like_python(self):
+        python, native = self.pair(self.agents())
+        expected, actual = [r.request('GET', '/v1/agents')[1]['agents'] for r in (python, native)]
+        self.assertEqual(actual, expected)
+        both = {'alpha': 'on', 'zeta': 'z2'}
+        cases = [{'options': both}, {'options': {'zeta': 'z1'}, 'readOnly': True},
+                 {'options': {'alpha': 'off'}}, {'options': {}}, {'options': None},
+                 {'options': both, 'agentId': 'stdio'}, {'options': []}, {'options': 'on'},
+                 {'options': {'alpha': 1}}, {'options': {'': 'on'}}, {'options': {'nope': 'on'}},
+                 {'options': {'alpha': '--yolo'}}, {'options': {'--yolo': 'on'}},
+                 {'options': {'alpha': 'on'}, 'agentId': 'none'}]
+        for case in cases:
+            with self.subTest(case=case):
+                body = {'agentId': 'command', 'input': 'synthetic', **case}
+                (code, expected), (status, actual) = [r.submit(**body) for r in (python, native)]
+                self.assertEqual(status, code, (expected, actual))
+                if code != 202:
+                    self.assertEqual(actual, expected)
+                    continue
+                expected, actual = python.wait_task(expected['id']), native.wait_task(actual['id'])
+                for key in ('status', 'output', 'options'):
+                    self.assertEqual(actual.get(key), expected.get(key), key)
+        replay = {'agentId': 'command', 'input': 'once', 'requestId': 'replay', 'options': {}}
+        first = native.submit(**replay)[1]['id']
+        del replay['options']
+        self.assertEqual(native.submit(**replay)[1].get('id'), first)
+        self.assertEqual(native.submit(**replay, options={'alpha': 'on'})[0], 409)
+
+    def test_invalid_options_are_refused_like_python(self):
+        sys.path.insert(0, str(ROOT / 'src'))
+        self.addCleanup(sys.path.remove, str(ROOT / 'src'))
+        import server
+        cases = [[], {'': {'a': []}}, {'a': []}, {'a': {}}, {'a': {'': []}}, {'a': {'v': 'x'}},
+                 {'a': {'v': [1]}}]
+        documents = [{'agents': [{'id': 'a', 'command': 'x', 'options': case}]} for case in cases]
+        documents.append({'agents': [{'id': 'a', 'url': 'http://127.0.0.1:9', 'options': {}}]})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'agents.json'
+            for document in documents:
+                with self.subTest(document=document):
+                    path.write_text(json.dumps(document))
+                    with self.assertRaises(ValueError) as caught:
+                        server.load_registry(str(path))
+                    self.assertIn(str(caught.exception), RegistryParity.refusal(self, path))
+
+
+class DoorwayPinParity(unittest.TestCase):
+    """The owner pins a worker once; both runtimes must compute and enforce the same pin."""
+    pair = RegistryParity.pair
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        (self.root / 'work').mkdir()
+        (self.root / 'link').symlink_to(self.root / 'work')
+        # A copy of the interpreter's launcher would not run, so the worker is a script of its own.
+        self.worker = self.root / 'worker'
+        self.worker.write_text(f'#!{PYTHON}\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n')
+        self.worker.chmod(0o755)
+        base = {'command': str(self.worker), 'cwd': str(self.root), 'allowedRoots': [str(self.root)],
+                'readOnly': {'args': ['--ro']}}
+        self.registry = {
+            'roles': {'reviewer': {'description': ' Reviews \u00e9 ', 'promptFile': 'role.md',
+                                   'inputHeader': ' Task: '}},
+            'agents': [{**base, 'id': 'pinned', 'role': 'reviewer', 'model': ' m ', 'tags': [' t '],
+                        'name': 'N\u00e9 \U0001f600 \x7f \x01', 'description': None,
+                        'env': {'B': '2', 'A': '1'}, 'options': {'z': {'on': []}, 'a': {'on': []}},
+                        'capabilities': {'custom': True}, 'timeoutMs': 20000},
+                       {**base, 'id': 'bare'},
+                       {**base, 'id': 'auto', 'readOnly': {'sandbox': True}},
+                       {'id': 'web', 'url': 'http://127.0.0.1:9'}]}
+        self.files = {'role.md': 'Review\r\nonly.\r\n'}
+        self.config = self.root / 'agents.json'
+        self.config.write_text(json.dumps(self.registry))
+        (self.root / 'role.md').write_bytes(self.files['role.md'].encode())
+
+    def pin(self, runtime, agent, cwd):
+        command = [PYTHON, str(ROOT / 'src/cli.py')] if runtime == 'python' else [str(BINARY)]
+        env = dict(os.environ, AGENT_RELAY_AGENTS_FILE=str(self.config), A2A_AGENTS_FILE=str(self.config))
+        return subprocess.run(command + ['doorway-pin', agent, str(cwd)], env=env, text=True,
+                              capture_output=True, timeout=15)
+
+    def test_doorway_pin_matches_python(self):
+        for agent, cwd in (('pinned', self.root / 'work'), ('pinned', self.root / 'link'), ('bare', self.root)):
+            with self.subTest(agent=agent, cwd=cwd):
+                expected, actual = self.pin('python', agent, cwd), self.pin('native', agent, cwd)
+                self.assertEqual((actual.returncode, actual.stdout), (0, expected.stdout), actual.stderr)
+        for agent, cwd in (('absent', self.root), ('web', self.root), ('bare', 'relative'),
+                           ('bare', self.root / 'missing'), ('bare', '/')):
+            with self.subTest(agent=agent, cwd=cwd):
+                expected, actual = self.pin('python', agent, cwd), self.pin('native', agent, cwd)
+                self.assertNotEqual(actual.returncode, 0)
+                self.assertIn(expected.stderr.strip().removeprefix('error: '), actual.stderr)
+
+    def test_a_python_pin_runs_a_doorway_task_like_python(self):
+        python, native = self.pair(self.registry, files=self.files)
+        work = str(self.root / 'work')
+        # Both daemons load their own copy of the registry; the role file is all that differs.
+        pin = self.pin('python', 'pinned', work).stdout.strip()
+        body = {'agentId': 'pinned', 'input': 'synthetic', 'cwd': work, 'readOnly': True,
+                'doorwayPin': pin, 'doorwayAuto': False, 'requestId': 'once'}
+        tasks = []
+        for relay in (python, native):
+            status, task = relay.request('POST', '/v1/doorway-tasks', body)
+            self.assertEqual(status, 202, task)
+            tasks.append(relay.wait_task(task['id']))
+            self.assertEqual(relay.request('POST', '/v1/doorway-tasks', body)[1]['id'], task['id'])
+        self.assertEqual(tasks[1]['output'], tasks[0]['output'])
+        self.assertNotIn('doorwayPin', tasks[1])
+        refused = ({'doorwayPin': 'f' * 64}, {'doorwayPin': 'short'}, {'readOnly': False}, {'cwd': 'x'},
+                   {'doorwayAuto': 'no'}, {'sessionId': 's'}, {'waitMs': 1},
+                   {'doorwayAuto': True, 'doorwayState': '/nowhere'}, {'agentId': 'bare'})
+        for case in refused:
+            with self.subTest(case=case):
+                expected, actual = [r.request('POST', '/v1/doorway-tasks', {**body, **case})
+                                    for r in (python, native)]
+                self.assertEqual(expected[0], 400, expected)
+                self.assertEqual(actual, expected)
+        self.assertEqual(native.submit(**body), python.submit(**body))
+        # The worker's bytes changed after the owner pinned them.
+        self.worker.write_text(self.worker.read_text() + '# changed\n')
+        later = {**body, 'requestId': 'later'}
+        expected, actual = [r.request('POST', '/v1/doorway-tasks', later) for r in (python, native)]
+        self.assertEqual(actual, expected)
+
+    def test_a_queued_doorway_task_refuses_a_changed_worker(self):
+        native = NativeRelay(self.registry, files=self.files, env={'AGENT_RELAY_MAX_ACTIVE': '1'})
+        self.addCleanup(native.close)
+        self.worker.write_text(f'#!{PYTHON}\nimport time\ntime.sleep(2)\n')
+        work = str(self.root / 'work')
+        first = native.submit(agentId='bare', input='hold', cwd=work)[1]
+        status, task = native.request('POST', '/v1/doorway-tasks', {
+            'agentId': 'pinned', 'input': 'synthetic', 'cwd': work, 'readOnly': True,
+            'doorwayPin': self.pin('python', 'pinned', work).stdout.strip(), 'doorwayAuto': False})
+        self.assertEqual(status, 202, task)
+        self.worker.write_text(self.worker.read_text() + '# changed\n')
+        self.assertEqual(native.wait_task(first['id'])['status'], 'completed')
+        task = native.wait_task(task['id'])
+        self.assertEqual((task['status'], task['error']),
+                         ('failed', 'doorway_policy_mismatch: registry changed while queued'), task)
+
+
+class InfoParity(unittest.TestCase):
+    def info(self, command, env):
+        p = subprocess.run([*command, 'info'], env=env, text=True, capture_output=True, timeout=15)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return dict(line.split(': ', 1) for line in p.stdout.splitlines())
+
+    def test_info_answers_like_python(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            # A build inside a checkout, and the same binary installed on its own.
+            built = root / 'checkout/rust/relay/target/debug/agent-relay'
+            installed = root / 'bin/agent-relay'
+            for copy in (built, installed):
+                copy.parent.mkdir(parents=True)
+                shutil.copy(BINARY, copy)
+            (root / 'checkout/rust/relay/Cargo.toml').write_text('')
+            base = {k: v for k, v in os.environ.items() if not k.startswith(('AGENT_RELAY_', 'A2A_'))}
+            base['HOME'] = str(root)
+            for extra in ({}, {'AGENT_RELAY_PORT': '5555', 'AGENT_RELAY_HOST': '0.0.0.0'},
+                          {'AGENT_RELAY_URL': 'http://127.0.0.1:6/', 'A2A_RELAY_PORT': '7'},
+                          {'AGENT_RELAY_TOKEN_FILE': str(root / 'secret')}):
+                with self.subTest(env=extra):
+                    env = dict(base, **extra)
+                    expected = self.info([PYTHON, str(ROOT / 'src/cli.py')], env)
+                    actual = self.info([str(built)], env)
+                    self.assertEqual(actual, dict(expected, checkout=str(root / 'checkout')))
+                    self.assertEqual(self.info([str(installed)], env)['checkout'],
+                                     f'none (this binary is {installed})')
+            self.assertFalse((root / '.config').exists(), 'info must not create a token')
 
 
 if __name__ == '__main__':

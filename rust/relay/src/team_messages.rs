@@ -67,11 +67,12 @@ pub fn route_as(
     }
     let path = state.join("teams.sqlite3");
     let db = match if action == "inbox" {
-        crate::team_db::open_read(path)
+        crate::team_db::open_read(&path)
     } else {
-        crate::team_db::open_write(path)
+        crate::team_db::open_write(&path)
     } {
         Ok(d) => d,
+        Err(e) if path.exists() => return err(500, "team_persistence_error", &e.to_string()),
         Err(_) => return err(404, "run_not_found", "Team run was not found"),
     };
     let result = (|| -> Result<(u16, Value), Box<dyn std::error::Error>> {
