@@ -786,6 +786,8 @@ class TaskFieldParity(unittest.TestCase):
                  {'readOnly': True, 'input': '--write'},
                  {'readOnly': True, 'input': '--write', 'agentId': 'separated'},
                  {'readOnly': True, 'agentId': 'plain'},
+                 {'readOnly': True, 'agentId': 'sandboxed', 'input': '--write'},
+                 {'readOnly': True, 'agentId': 'sandboxed', 'cwd': str(allowed / 'inner')},
                  # An empty cwd must not turn the relay's own directory into an allowed root.
                  {'agentId': 'rootless', 'cwd': os.getcwd()}]
         for case in cases:
@@ -799,9 +801,6 @@ class TaskFieldParity(unittest.TestCase):
                 expected, actual = python.wait_task(expected['id']), native.wait_task(actual['id'])
                 for key in ('status', 'output', 'cwd', 'readOnly'):
                     self.assertEqual(actual.get(key), expected.get(key), key)
-        # The native relay runs no sandbox, so it must refuse what it cannot promise.
-        status, body = native.submit(agentId='sandboxed', input='synthetic', readOnly=True)
-        self.assertEqual((status, body.get('error')), (400, 'read_only_unsupported'), body)
         replay = {'agentId': 'guarded', 'input': 'once', 'requestId': 'replay', 'readOnly': False}
         first = native.submit(**replay)[1]['id']
         del replay['readOnly']
@@ -1161,6 +1160,92 @@ class DoorwayPinParity(unittest.TestCase):
         task = native.wait_task(task['id'])
         self.assertEqual((task['status'], task['error']),
                          ('failed', 'doorway_policy_mismatch: registry changed while queued'), task)
+
+
+SANDBOX = sys.platform == 'darwin' and os.access('/usr/bin/sandbox-exec', os.X_OK)
+# Tries each thing a read-only task must not do, and reports what the sandbox let through.
+PROBE = r'''
+import json, os, socket, subprocess, sys
+job = json.loads(sys.argv[-1])
+def tried(action):
+    try:
+        action()
+        return 'allowed'
+    except OSError:
+        return 'denied'
+def write(path):
+    return tried(lambda: open(path, 'a').close())
+git = subprocess.run(['/usr/bin/git', 'rev-parse', '--absolute-git-dir', '--git-common-dir'],
+                     capture_output=True, text=True, check=True).stdout.split()
+print(json.dumps({
+    'cwd': write('new'), 'git': [write(os.path.join(path, 'probe')) for path in git],
+    'token': tried(lambda: open(job['token']).read()), 'private': tried(lambda: open(job['private']).read()),
+    'port': tried(lambda: socket.create_connection(('127.0.0.1', job['port']), timeout=5).close()),
+    'outside': write(job['outside']),
+    'env': sorted(name for name in ('AGENT_RELAY_TOKEN', 'A2A_RELAY_TOKEN', 'AGENT_RELAY_WORKER_TOKEN')
+                  if name in os.environ)}))
+'''
+
+
+@unittest.skipUnless(SANDBOX, 'needs macOS sandbox-exec')
+class SandboxParity(unittest.TestCase):
+    pair = RegistryParity.pair
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        for name in ('home/.ssh', 'state'):
+            (self.root / name).mkdir(parents=True)
+        self.token, self.private = self.root / 'home/token', self.root / 'home/.ssh/key'
+        self.token.write_text(TOKEN)
+        self.token.chmod(0o600)
+        self.private.write_text('synthetic')
+        git = ['/usr/bin/git', '-c', 'user.name=t', '-c', 'user.email=t@t']
+        main = self.root / 'main'
+        for args, cwd in ((['init', '-q', str(main)], self.root),
+                          (['commit', '-q', '--allow-empty', '-m', 'c'], main),
+                          (['worktree', 'add', '-q', str(self.root / 'linked')], main)):
+            subprocess.run(git + args, cwd=cwd, check=True, capture_output=True)
+        self.env = {'HOME': str(self.root / 'home'), 'AGENT_RELAY_TOKEN': None,
+                    'AGENT_RELAY_TOKEN_FILE': str(self.token)}
+        base = {'command': PYTHON, 'args': ['-c', PROBE], 'cwd': str(main),
+                'allowedRoots': [str(self.root / 'linked')]}
+        self.agents = [{**base, 'id': 'sandboxed', 'readOnly': {'sandbox': True}},
+                       {**base, 'id': 'guarded', 'readOnly': {'args': ['--ro']}}]
+
+    def job(self, relay):
+        return json.dumps({'token': str(self.token), 'private': str(self.private), 'port': relay.port,
+                           'outside': str(self.root / 'state/outside')})
+
+    def probe(self, relay, task):
+        self.assertEqual(task['status'], 'completed', task)
+        return json.loads(task['output'])
+
+    def test_a_read_only_task_is_confined_like_python(self):
+        python, native = self.pair(self.agents, env=self.env)
+        confined = {'cwd': 'denied', 'git': ['denied', 'denied'], 'token': 'denied', 'private': 'allowed',
+                    'port': 'denied', 'outside': 'allowed', 'env': []}
+        for cwd in ('main', 'linked'):
+            for agent, read_only in (('sandboxed', True), ('guarded', True), ('sandboxed', False)):
+                with self.subTest(cwd=cwd, agent=agent, read_only=read_only):
+                    expected, actual = [self.probe(r, r.run_task(
+                        agentId=agent, input=self.job(r), cwd=str(self.root / cwd), readOnly=read_only))
+                        for r in (python, native)]
+                    if agent == 'sandboxed' and read_only:
+                        self.assertEqual(actual, confined)
+                    else:
+                        self.assertEqual(actual['git'] + [actual['cwd'], actual['token']], ['allowed'] * 4)
+                    self.assertEqual(actual, expected)
+        native = NativeRelay({'agents': [{**self.agents[0], 'inheritEnv': ['AGENT_RELAY_TOKEN']}]},
+                             env={**self.env, 'AGENT_RELAY_TOKEN': TOKEN})
+        self.addCleanup(native.close)
+        self.assertEqual(self.probe(native, native.run_task(
+            agentId='sandboxed', input=self.job(native), readOnly=True))['env'], [])
+        listed = [next(a for a in r.request('GET', '/v1/agents')[1]['agents'] if a['id'] == 'sandboxed')
+                  for r in (python, native)]
+        self.assertEqual((listed[1]['readOnly'], listed[1]['readOnlySandboxed']), ('supported', True))
+        self.assertEqual(listed[0]['readOnlySandboxed'], True)
 
 
 class InfoParity(unittest.TestCase):
