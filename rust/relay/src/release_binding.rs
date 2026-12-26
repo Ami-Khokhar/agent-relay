@@ -276,7 +276,7 @@ pub(crate) fn bind_validated(
 #[allow(dead_code)]
 pub(crate) fn bind(tag: &str, host: &Host, revision: Option<&str>, prior_executable: &Path,
     prior_sha256: &str, package: &Path, service: &Value) -> Result<Value, String> {
-    bind_with(tag, crate::release_identity::fetch, host, revision, prior_executable, prior_sha256, package, service)
+    bind_with(tag, crate::release_identity::lookup, host, revision, prior_executable, prior_sha256, package, service)
 }
 
 #[cfg(test)]

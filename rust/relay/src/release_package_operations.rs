@@ -928,11 +928,12 @@ pub(crate) fn status_native() -> Result<Value, String> {
 }
 pub(crate) fn prepare(binding: &Value, deadline: Duration) -> Result<Value, String> { prepare_with(Context::from_env(deadline)?, binding) }
 pub(crate) fn open(binding: &Value, deadline: Duration) -> Result<PackageOperations, String> { PackageOperations::open_with(Context::from_env(deadline)?, binding.clone(), false) }
+pub(crate) const ROLLED_BACK: &str = "activation failed; the prior executable was restored";
 pub(crate) fn activate(transaction: &str, binding: &Value, deadline: Duration) -> Result<Value, String> {
     let mut ops = open(binding, deadline)?;
     match crate::release_coordinator::activate(&mut ops, transaction)? {
         crate::release_coordinator::Outcome::Activated => Ok(json!({"transactionId": transaction, "phase": "activated"})),
-        crate::release_coordinator::Outcome::RolledBack => Err("activation failed; the prior executable was restored".into()),
+        crate::release_coordinator::Outcome::RolledBack => Err(ROLLED_BACK.into()),
     }
 }
 fn remove_own_terminal_barrier(ops: &PackageOperations, record: &Value, id: &str) -> Result<(), String> {
