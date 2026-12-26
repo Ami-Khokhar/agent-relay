@@ -16,13 +16,14 @@ import threading
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'test'))
-from relay_helpers import Relay, TOKEN, PYTHON  # noqa: E402
+from relay_helpers import Relay, TOKEN, PYTHON, free_port  # noqa: E402
 from drain import Rehearsal  # noqa: E402,F401
 from transaction_status import Status  # noqa: E402,F401
 
@@ -381,6 +382,122 @@ class ReleaseManifestParity(unittest.TestCase):
                 self.assertIn(b'owner', proc.stderr)
         finally:
             sys.path.remove(str(ROOT / 'src'))
+
+
+ARGV = ['-c', 'import json, os, sys; print(json.dumps([os.getcwd(), sys.argv[1:]]))']
+ADAPTER = ['-c', 'import json, sys; request = json.load(sys.stdin); request["task"].pop("id"); '
+           'request["task"].pop("sessionId"); print(json.dumps({"protocolVersion": "relay.adapter/v1", '
+           '"status": "completed", "output": json.dumps(request, sort_keys=True)}))']
+
+
+class NativeRelay(Relay):
+    """The same registry, environment and requests as Relay, served by the native daemon."""
+
+    def __init__(self, document, **kwargs):
+        # The update barrier is read from XDG_STATE_HOME: never the developer's.
+        with tempfile.TemporaryDirectory() as tmp:
+            kwargs['env'] = {'XDG_STATE_HOME': str(Path(tmp).resolve()), **(kwargs.get('env') or {})}
+            shim = Path(tmp) / 'serve.py'
+            shim.write_text(f'import os\nos.execv({str(BINARY)!r}, [{str(BINARY)!r}, "serve"])\n')
+            super().__init__(document, server=str(shim), **kwargs)
+
+    def _wait_ready(self):
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError(f'relay exited: {self.proc.communicate()[1].decode()}')
+            try:
+                if self.request('GET', '/v1/status')[0] == 200:
+                    return
+            except OSError:
+                time.sleep(0.02)
+        raise RuntimeError('relay did not start')
+
+
+class RegistryParity(unittest.TestCase):
+    def pair(self, document, **kwargs):
+        relays = [Relay(document, **kwargs), NativeRelay(document, **kwargs)]
+        for relay in relays:
+            self.addCleanup(relay.close)
+        return relays
+
+    def registry(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = {'command': PYTHON, 'cwd': tmp.name, 'env': {'PRIVATE': 'synthetic-secret'}}
+        return {
+            'roles': {'reviewer': {'description': ' Reviews ', 'prompt': ' Review only. ',
+                                   'inputHeader': 'Task:'},
+                      'planner': {'description': 'Plans', 'promptFile': 'planner.md', 'delivery': 'adapter'}},
+            'agents': [
+                {**base, 'id': 'reviewer~1', 'name': 'Reviewer', 'description': 'reads', 'args': ARGV,
+                 'role': 'reviewer', 'model': ' small ', 'tags': [' review ', 'fast'], 'delegateTo': ['planner'],
+                 'allowedRoots': [tmp.name], 'timeoutMs': 20000, 'readOnly': {'args': ['--ro']},
+                 'capabilities': {'custom': True}},
+                {**base, 'id': 'planner', 'type': 'stdio', 'args': ADAPTER, 'roles': ['planner', 'reviewer'],
+                 'tags': ['fast'], 'model': None},
+                {**base, 'id': 'slow', 'args': ['-c', 'import time; time.sleep(30)'], 'timeoutMs': 200},
+                {**base, 'id': 'missing', 'command': 'no-such-relay-worker'},
+                {'id': 'web', 'url': 'http://127.0.0.1:9', 'cwd': tmp.name},
+            ]}
+
+    def test_full_registry_runs_like_python(self):
+        python, native = self.pair(self.registry(), files={'planner.md': 'Plan first.\n'})
+        for agent in ('reviewer~1', 'planner', 'slow'):
+            with self.subTest(agent=agent):
+                expected, actual = [r.run_task(agentId=agent, input='synthetic') for r in (python, native)]
+                for key in ('status', 'output', 'role', 'rolePromptSha256', 'timeoutMs'):
+                    if key != 'output' or agent != 'slow':
+                        self.assertEqual(actual.get(key), expected.get(key), key)
+        oversized = {'agentId': 'reviewer~1', 'input': 'x' * 65530}
+        self.assertEqual(native.submit(**oversized), python.submit(**oversized))
+
+    def test_invalid_registries_are_refused_like_python(self):
+        sys.path.insert(0, str(ROOT / 'src'))
+        self.addCleanup(sys.path.remove, str(ROOT / 'src'))
+        import server
+        role = {'description': 'd', 'prompt': 'p'}
+        cases = [{'model': ' '}, {'tags': 'a'}, {'tags': ['a', 1]}, {'role': 1}, {'role': 'absent'},
+                 {'roles': []}, {'role': 'r', 'roles': ['r']}, {'roles': ['r', 'r']},
+                 {'capabilities': {'a': 1}}, {'capabilities': {'streaming': True}}, {'timeoutMs': 0},
+                 {'timeoutMs': True}, {'timeoutMs': '1'}, {'inheritEnv': ['not-a-name']},
+                 {'allowedRoots': ['']}, {'cwd': 1}, {'env': {'A': 1}}, {'args': 'x'}, {'delegateTo': [1]},
+                 {'command': 1}, {'id': 'bad id'}, {'url': 'ftp://127.0.0.1', 'command': None},
+                 {'url': 'http://example.invalid', 'command': None}]
+        documents = [{'roles': {'r': role}, 'agents': [{'id': 'a', 'command': 'x', **case}]} for case in cases]
+        documents += [{'roles': spec, 'agents': []} for spec in (
+            [], {'r': 1}, {'bad id': role}, {'r': {**role, 'extra': 1}}, {'r': {'prompt': 'p'}},
+            {'r': {'description': 'd'}}, {'r': {**role, 'prompt': ' '}}, {'r': {**role, 'delivery': 'x'}},
+            {'r': {**role, 'inputHeader': ''}}, {'r': {**role, 'delivery': 'adapter', 'inputHeader': 'h'}},
+            {'r': {**role, 'prompt': 'p' * 40000}})]
+        documents.append({'roles': {'r': {**role, 'delivery': 'adapter'}},
+                          'agents': [{'id': 'a', 'command': 'x', 'role': 'r'}]})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'agents.json'
+            for document in documents:
+                with self.subTest(document=str(document)[:200]):
+                    path.write_text(json.dumps(document))
+                    with self.assertRaises(ValueError) as caught:
+                        server.load_registry(str(path))
+                    self.assertIn(str(caught.exception), self.refusal(path))
+
+    def refusal(self, path):
+        env = dict(os.environ, A2A_AGENTS_FILE=str(path), AGENT_RELAY_AGENTS_FILE=str(path),
+                   AGENT_RELAY_TOKEN=TOKEN, AGENT_RELAY_PORT=str(free_port()),
+                   AGENT_RELAY_STATE_DIR=str(path.parent / 'state'))
+        try:
+            proc = subprocess.run([str(BINARY), 'serve'], env=env, capture_output=True, text=True, timeout=10)
+        except subprocess.TimeoutExpired:
+            self.fail(f'daemon started with {path.read_text()[:200]}')
+        self.assertNotEqual(proc.returncode, 0)
+        return proc.stderr
+
+    def test_fields_the_native_relay_cannot_honor_are_named(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'agents.json'
+            for field, value in (('allowInsecureHttp', True), ('surprise', 1)):
+                path.write_text(json.dumps({'agents': [{'id': 'a', 'command': 'x', field: value}]}))
+                self.assertIn(field, self.refusal(path))
 
 
 if __name__ == '__main__':

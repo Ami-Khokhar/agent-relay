@@ -23,22 +23,249 @@ fn home() -> Result<PathBuf, String> {
         .map(PathBuf::from)
         .ok_or("HOME is required".into())
 }
-fn validate_registry(config: &Value) -> Result<Vec<Value>, String> {
+fn positive_env(name: &str, legacy: &str, default: u64) -> u64 {
+    env(name, legacy)
+        .and_then(|v| v.parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(default)
+}
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-.~".contains(&c))
+}
+fn non_blank(value: &Value) -> Option<&str> {
+    value.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+/// The registry's `roles`, checked and resolved as `_load_roles` in src/server.py does it.
+fn load_roles(config: &Value, base: &Path) -> Result<serde_json::Map<String, Value>, String> {
+    let mut roles = serde_json::Map::new();
+    let raw = match config.get("roles") {
+        None | Some(Value::Null) => return Ok(roles),
+        Some(Value::Object(raw)) => raw,
+        _ => return Err("Invalid roles: config.roles must be an object".into()),
+    };
+    let max = positive_env(
+        "AGENT_RELAY_MAX_ROLE_PROMPT_BYTES",
+        "A2A_RELAY_MAX_ROLE_PROMPT_BYTES",
+        32768,
+    );
+    for (id, spec) in raw {
+        if !valid_id(id) {
+            return Err(format!("Invalid role id: '{id}'"));
+        }
+        let bad = |problem: String| format!("Invalid role {id}: {problem}");
+        let spec = spec.as_object().ok_or_else(|| bad("must be an object".into()))?;
+        let allowed = ["delivery", "description", "inputHeader", "prompt", "promptFile"];
+        if let Some(key) = spec.keys().find(|k| !allowed.contains(&k.as_str())) {
+            return Err(bad(format!(
+                "unknown field {key} (allowed: {})",
+                allowed.join(", ")
+            )));
+        }
+        let field = |key: &str| spec.get(key).filter(|v| !v.is_null());
+        let description = field("description")
+            .and_then(non_blank)
+            .ok_or_else(|| bad("description must be a non-empty string".into()))?;
+        let instructions = match (field("prompt"), field("promptFile")) {
+            (Some(prompt), None) => prompt
+                .as_str()
+                .ok_or_else(|| bad("prompt must be a string".into()))?
+                .to_owned(),
+            (None, Some(file)) => {
+                let file = file
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| bad("promptFile must be a non-empty string".into()))?;
+                let path = base.join(file);
+                fs::read_to_string(&path).map_err(|e| {
+                    bad(format!("cannot read promptFile {}: {e}", path.display()))
+                })?
+            }
+            _ => return Err(bad("set exactly one of prompt or promptFile".into())),
+        };
+        let instructions = instructions.trim();
+        if instructions.is_empty() {
+            return Err(bad("the instructions are empty".into()));
+        }
+        if instructions.len() as u64 > max {
+            return Err(bad(format!(
+                "the instructions are {} bytes, over AGENT_RELAY_MAX_ROLE_PROMPT_BYTES ({max})",
+                instructions.len()
+            )));
+        }
+        let delivery = match spec.get("delivery") {
+            None => "prepend",
+            Some(v) => v
+                .as_str()
+                .filter(|v| ["prepend", "adapter"].contains(v))
+                .ok_or_else(|| bad("delivery must be prepend or adapter".into()))?,
+        };
+        let header = match field("inputHeader") {
+            None => None,
+            Some(v) => Some(
+                non_blank(v)
+                    .ok_or_else(|| bad("inputHeader must be a non-empty string".into()))?,
+            ),
+        };
+        if header.is_some() && delivery == "adapter" {
+            return Err(bad("inputHeader needs \"delivery\": \"prepend\", because adapter delivery sends the instructions without touching the input".into()));
+        }
+        roles.insert(id.clone(), json!({"id":id,"description":description,"instructions":instructions,"delivery":delivery,"inputHeader":header}));
+    }
+    Ok(roles)
+}
+/// The fields src/server.py validates beyond how to start a worker. Normalizes them in place.
+fn validate_agent_metadata(
+    obj: &mut serde_json::Map<String, Value>,
+    id: &str,
+    kind: &str,
+    roles: &serde_json::Map<String, Value>,
+) -> Result<(), String> {
+    if let Some(timeout) = obj.get("timeoutMs") {
+        let timeout = timeout
+            .as_u64()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| format!("Invalid agent timeout: {id}"))?;
+        let cap = positive_env("AGENT_RELAY_MAX_TIMEOUT_MS", "A2A_RELAY_MAX_TIMEOUT_MS", 0);
+        if cap > 0 && timeout > cap {
+            return Err(format!(
+                "agent {id} timeoutMs exceeds A2A_RELAY_MAX_TIMEOUT_MS ({cap})"
+            ));
+        }
+    }
+    let env_name = |v: &Value| {
+        v.as_str().is_some_and(|s| {
+            s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                && s.bytes().next().is_some_and(|c| !c.is_ascii_digit())
+        })
+    };
+    if obj
+        .get("inheritEnv")
+        .is_some_and(|v| !v.as_array().is_some_and(|a| a.iter().all(env_name)))
+    {
+        return Err(format!("Invalid inherited environment: {id}"));
+    }
+    if kind == "http" {
+        let url = obj
+            .get("url")
+            .and_then(Value::as_str)
+            .and_then(|u| url::Url::parse(u).ok())
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .ok_or_else(|| format!("Invalid HTTP agent: {id}"))?;
+        let host = url.host_str().unwrap_or("").trim_matches(&['[', ']'][..]);
+        let loopback = host == "localhost"
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.to_canonical().is_loopback());
+        if url.scheme() == "http" && !loopback {
+            return Err(format!(
+                "HTTP agent {id} would send prompts in cleartext to a non-loopback host; use https or set \"allowInsecureHttp\": true"
+            ));
+        }
+    }
+    if obj.get("allowInsecureHttp") == Some(&json!(true)) {
+        return Err(format!(
+            "agent {id}: allowInsecureHttp is not supported by the native relay, which calls only loopback HTTP adapters"
+        ));
+    }
+    if let Some(model) = obj.get("model") {
+        let model = non_blank(model)
+            .ok_or_else(|| format!("Invalid model: agent {id}: model must be a non-blank string"))?
+            .to_owned();
+        obj.insert("model".into(), json!(model));
+    }
+    if let Some(tags) = obj.get("tags") {
+        let tags = tags.as_array().ok_or_else(|| {
+            format!("Invalid tags: agent {id}: tags must be an array of non-blank strings")
+        })?;
+        let tags = tags
+            .iter()
+            .enumerate()
+            .map(|(i, tag)| {
+                non_blank(tag).map(str::to_owned).ok_or_else(|| {
+                    format!("Invalid tags: agent {id}: tags[{i}] must be a non-blank string")
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        obj.insert("tags".into(), json!(tags));
+    }
+    let bad = |problem: String| format!("Invalid roles: agent {id}: {problem}");
+    let role = obj.remove("role");
+    if role.is_some() && obj.contains_key("roles") {
+        return Err(bad("set roles or role, not both".into()));
+    }
+    let declared = match (role, obj.remove("roles")) {
+        (Some(Value::String(role)), _) => vec![role],
+        (Some(_), _) => return Err(bad("role must be a string".into())),
+        (None, None) => Vec::new(),
+        (None, Some(list)) => serde_json::from_value::<Vec<String>>(list)
+            .ok()
+            .filter(|l| !l.is_empty())
+            .ok_or_else(|| bad("roles must be a non-empty array of role ids".into()))?,
+    };
+    for (i, role) in declared.iter().enumerate() {
+        if declared[..i].contains(role) {
+            return Err(bad(format!("duplicate role {role}")));
+        }
+        let Some(spec) = roles.get(role) else {
+            let defined: Vec<&str> = roles.keys().map(String::as_str).collect();
+            let defined = if defined.is_empty() {
+                "none".to_owned()
+            } else {
+                defined.join(", ")
+            };
+            return Err(bad(format!(
+                "the registry defines no role {role} (defined: {defined})"
+            )));
+        };
+        if spec["delivery"] == "adapter" && kind == "command" {
+            return Err(bad(format!("role {role} asks for \"delivery\": \"adapter\", and a command agent receives its input on the command line")));
+        }
+    }
+    if let Some(first) = declared.first() {
+        obj.insert("_role".into(), roles[first].clone());
+        obj.insert("roles".into(), json!(declared));
+    }
+    let mut merged = json!({"newTasks":true,"nativeSessions":false,"streaming":false});
+    if let Some(caps) = obj.get("capabilities") {
+        let caps = caps
+            .as_object()
+            .filter(|c| c.values().all(Value::is_boolean))
+            .ok_or_else(|| format!("Invalid agent capabilities: {id}"))?;
+        for (key, value) in caps {
+            merged[key] = value.clone();
+        }
+        if merged["newTasks"] == false
+            || merged["nativeSessions"] == true
+            || merged["streaming"] == true
+        {
+            return Err(format!("Unsupported agent capabilities: {id}"));
+        }
+    }
+    obj.insert("capabilities".into(), merged);
+    Ok(())
+}
+fn validate_registry(config: &Value, base: &Path) -> Result<Vec<Value>, String> {
     let mut agents = config
         .get("agents")
         .and_then(Value::as_array)
         .ok_or("config.agents must be an array")?
         .clone();
-    if config
+    if let Some(key) = config
         .as_object()
-        .is_none_or(|o| o.keys().any(|k| k != "agents"))
+        .and_then(|o| o.keys().find(|k| !["agents", "roles"].contains(&k.as_str())))
     {
-        return Err("unsupported registry field".into());
+        return Err(format!("unsupported registry field: {key}"));
     }
+    let roles = load_roles(config, base)?;
     let mut ids = std::collections::HashSet::new();
     for agent in &mut agents {
         let obj = agent.as_object_mut().ok_or("invalid agent")?;
-        if obj.keys().any(|k| {
+        // Python reads a null field as an absent one, except for communication, which it refuses.
+        obj.retain(|k, v| !v.is_null() || k == "communication");
+        if let Some(key) = obj.keys().find(|k| {
             ![
                 "id",
                 "type",
@@ -54,23 +281,30 @@ fn validate_registry(config: &Value) -> Result<Vec<Value>, String> {
                 "readOnly",
                 "sessionResume",
                 "communication",
+                "name",
+                "description",
+                "model",
+                "tags",
+                "role",
+                "roles",
+                "capabilities",
+                "timeoutMs",
+                "allowInsecureHttp",
             ]
             .contains(&k.as_str())
         }) {
-            return Err("unsupported agent field".into());
+            return Err(format!("unsupported agent field: {key}"));
         }
         let id = obj
             .get("id")
             .and_then(Value::as_str)
-            .filter(|s| {
-                !s.is_empty()
-                    && s.bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
-            })
-            .ok_or("invalid agent id")?;
-        if !ids.insert(id.to_owned()) {
-            return Err("duplicate agent id".into());
-        }
+            .filter(|s| valid_id(s))
+            .filter(|id| ids.insert((*id).to_owned()))
+            .ok_or_else(|| {
+                let id = obj.get("id").and_then(Value::as_str).unwrap_or("None");
+                format!("Invalid or duplicate agent: {id}")
+            })?
+            .to_owned();
         let kind =
             obj.get("type")
                 .and_then(Value::as_str)
@@ -90,20 +324,19 @@ fn validate_registry(config: &Value) -> Result<Vec<Value>, String> {
             .filter(|s| !s.is_empty())
             .is_none()
         {
-            return Err("invalid agent target".into());
-        }
-        if kind == "http" && obj.contains_key("cwd") {
-            return Err("http agent cannot have cwd".into());
+            return Err(match kind.as_str() {
+                "http" => format!("Invalid HTTP agent: {id}"),
+                _ => format!("Invalid {kind} agent: {id}"),
+            });
         }
         if obj.get("allowedRoots").is_some_and(|v| {
             !v.as_array().is_some_and(|a| {
                 a.iter().all(|v| {
-                    v.as_str()
-                        .is_some_and(|s| std::path::Path::new(s).is_absolute())
+                    v.as_str().is_some_and(|s| !s.is_empty())
                 })
             })
         }) {
-            return Err("invalid allowedRoots".into());
+            return Err(format!("Invalid allowedRoots: {id}"));
         }
         if let Some(profile) = obj.get("readOnly") {
             let valid = profile.as_object().is_some_and(|p| {
@@ -139,6 +372,27 @@ fn validate_registry(config: &Value) -> Result<Vec<Value>, String> {
                 return Err("invalid sessionResume profile".into());
             }
         }
+        for (key, error) in [
+            ("args", format!("Invalid {kind} agent: {id}")),
+            ("delegateTo", format!("Invalid delegateTo: {id}")),
+        ] {
+            if obj
+                .get(key)
+                .is_some_and(|v| !v.as_array().is_some_and(|a| a.iter().all(Value::is_string)))
+            {
+                return Err(error);
+            }
+        }
+        if obj.get("cwd").is_some_and(|v| !v.is_string()) {
+            return Err(format!("Invalid agent cwd: {id}"));
+        }
+        if obj.get("env").is_some_and(|v| {
+            !v.as_object()
+                .is_some_and(|o| o.values().all(Value::is_string))
+        }) {
+            return Err(format!("Invalid agent env: {id}"));
+        }
+        validate_agent_metadata(obj, &id, &kind, &roles)?;
         obj.insert("type".into(), json!(kind.clone()));
         let communication = match obj.get("communication") {
             None => if kind == "http" { "none" } else { "poll" }.to_string(),
@@ -151,22 +405,8 @@ fn validate_registry(config: &Value) -> Result<Vec<Value>, String> {
             return Err("http agent communication must be none".into());
         }
         obj.insert("communication".into(), json!(communication));
-        for key in ["args", "inheritEnv", "delegateTo"] {
-            if obj
-                .get(key)
-                .is_some_and(|v| !v.as_array().is_some_and(|a| a.iter().all(Value::is_string)))
-            {
-                return Err("invalid agent list".into());
-            }
-        }
-        if obj.get("inputSeparator").is_some_and(|v| !v.is_string())
-            || obj.get("cwd").is_some_and(|v| !v.is_string())
-            || obj.get("env").is_some_and(|v| {
-                !v.as_object()
-                    .is_some_and(|o| o.values().all(Value::is_string))
-            })
-        {
-            return Err("invalid agent settings".into());
+        if obj.get("inputSeparator").is_some_and(|v| !v.is_string()) {
+            return Err(format!("Invalid inputSeparator: {id}"));
         }
     }
     Ok(agents)
@@ -1427,7 +1667,8 @@ pub fn run() -> Result<(), String> {
     let config: Value =
         serde_json::from_slice(&fs::read(&registry).map_err(|e| format!("registry: {e}"))?)
             .map_err(|e| e.to_string())?;
-    let agents = validate_registry(&config)?;
+    let base = registry.parent().filter(|p| !p.as_os_str().is_empty());
+    let agents = validate_registry(&config, base.unwrap_or(Path::new(".")))?;
     crate::preferences::resolved(None, None, None)?;
     crate::pressure::validate_settings()?;
     let owner = Arc::new(crate::client::token()?);
@@ -1827,14 +2068,18 @@ mod tests {
         assert!(stream_socket_dup(&bogus).is_none());
     }
 
+    fn check(config: &Value) -> Result<Vec<Value>, String> {
+        validate_registry(config, Path::new("/"))
+    }
+
     #[test]
     fn registry_validation_and_type_defaults() {
         assert_eq!(
-            validate_registry(&json!({"agents":[{"id":"web","url":"http://localhost"}]})).unwrap()
+            check(&json!({"agents":[{"id":"web","url":"http://localhost"}]})).unwrap()
                 [0]["type"],
             "http"
         );
-        assert!(validate_registry(
+        assert!(check(
             &json!({"agents":[{"id":"a","command":"x","readOnly":{"args":["--read-only"]}}]})
         )
         .is_ok());
@@ -1844,28 +2089,28 @@ mod tests {
             json!({"args":["x"],"unknown":true}),
             json!({"sandbox":"yes"}),
         ] {
-            assert!(validate_registry(
+            assert!(check(
                 &json!({"agents":[{"id":"a","command":"x","readOnly":profile}]})
             )
             .is_err());
         }
-        assert!(validate_registry(&json!({"agents":[{"id":"a","type":"stdio","command":"x","sessionResume":{"enabled":true}}]})).is_ok());
+        assert!(check(&json!({"agents":[{"id":"a","type":"stdio","command":"x","sessionResume":{"enabled":true}}]})).is_ok());
         for profile in [
             json!({"enabled":"yes"}),
             json!({"canSteer":true}),
             json!({"enabled":false,"canSteer":true}),
         ] {
-            assert!(validate_registry(
+            assert!(check(
                 &json!({"agents":[{"id":"a","type":"stdio","command":"x","sessionResume":profile}]})
             )
             .is_err());
         }
-        assert!(validate_registry(&json!({"agents":[],"unknown":true})).is_err());
+        assert!(check(&json!({"agents":[],"unknown":true})).is_err());
         assert!(
-            validate_registry(&json!({"agents":[{"id":"a","command":"x","unknown":1}]})).is_err()
+            check(&json!({"agents":[{"id":"a","command":"x","unknown":1}]})).is_err()
         );
         assert!(
-            validate_registry(&json!({"agents":[{"id":"a","command":"x","delegateTo":[1]}]}))
+            check(&json!({"agents":[{"id":"a","command":"x","delegateTo":[1]}]}))
                 .is_err()
         );
     }
