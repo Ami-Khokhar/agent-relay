@@ -58,6 +58,18 @@ class NativeServiceInstall(unittest.TestCase):
                 python_unit.parent.mkdir(parents=True)
                 python_unit.write_text('unrelated Python service')
                 args = ('install', '--token-file', str(token), '--agents-file', str(agents))
+                if platform == 'Linux':
+                    dollar_package = root / 'package $name'
+                    dollar_package.mkdir()
+                    dollar_script = dollar_package / script.name
+                    shutil.copy2(script, dollar_script)
+                    shutil.copy2(binary, dollar_package / binary.name)
+                    result = subprocess.run([str(dollar_script), *args], env=env, text=True,
+                                            capture_output=True, timeout=10)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('cannot contain $', result.stderr)
+                    self.assertFalse(log.exists())
+                    self.assertFalse(unit.exists())
                 worker = run(*args, context=dict(env, AGENT_RELAY_WORKER_TOKEN='worker'))
                 self.assertNotEqual(worker.returncode, 0)
                 self.assertFalse(log.exists())

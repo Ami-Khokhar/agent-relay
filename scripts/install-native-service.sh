@@ -51,6 +51,10 @@ port=$((10#$port))
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 binary="$script_dir/agent-relay"
 state="$HOME/.local/state/agent-relay-native-service"
+if [ "$platform" = linux ] && [[ "$binary" = *'$'* ]]; then
+  printf 'Package binary path cannot contain $ on Linux\n' >&2
+  exit 1
+fi
 for path in "$HOME" "$token_file" "$agents_file" "$binary" "$state"; do
   [[ "$path" = /* ]] && [[ "$path" != *$'\n'* ]] && [[ "$path" != *$'\r'* ]] || { printf 'Paths must be absolute and single-line\n' >&2; exit 1; }
 done
