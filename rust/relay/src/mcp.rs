@@ -122,7 +122,7 @@ fn handle_context(r: &Value, owner: bool, participant: bool) -> Result<Value, (i
     let invalid = |s: &str| (-32602, s.to_string());
     match r["method"].as_str().unwrap_or("") {
         "initialize" => Ok(
-            json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false},"resources":{"subscribe":true,"listChanged":false}},"serverInfo":{"name":"agent-relay","version":env!("CARGO_PKG_VERSION")}}),
+            json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false},"resources":{"subscribe":true,"listChanged":false}},"serverInfo":crate::skills::server_info()}),
         ),
         "ping" => Ok(json!({})),
         "tools/list" => {
@@ -525,7 +525,7 @@ pub fn run(owner: bool, participant: bool) -> Result<(), String> {
                             None => handle_context(&r, owner, participant).map(|mut value| {
                                 if modern_enabled && crate::skills::modern(&r) {
                                     value["resultType"] = json!("complete");
-                                    value["_meta"] = json!({"io.modelcontextprotocol/serverInfo":{"name":"agent-relay","version":env!("CARGO_PKG_VERSION")}});
+                                    value["_meta"] = json!({"io.modelcontextprotocol/serverInfo":crate::skills::server_info()});
                                 }
                                 value
                             }),
@@ -539,7 +539,7 @@ pub fn run(owner: bool, participant: bool) -> Result<(), String> {
                             value["ttlMs"] = json!(0);
                             value["cacheScope"] = json!("private");
                             value["resultType"] = json!("complete");
-                            value["_meta"] = json!({"io.modelcontextprotocol/serverInfo":{"name":"agent-relay","version":env!("CARGO_PKG_VERSION")}});
+                            value["_meta"] = json!({"io.modelcontextprotocol/serverInfo":crate::skills::server_info()});
                         }
                         value
                     });
