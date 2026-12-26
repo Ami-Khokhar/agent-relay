@@ -53,7 +53,11 @@ pub(crate) fn create_token_file() -> Result<(), String> {
         .mode(0o600)
         .open(&path)
     {
-        Ok(mut file) => file.write_all(format!("{value}\n").as_bytes()).map_err(failed),
+        // A part-written file would be taken for the token by every later start.
+        Ok(mut file) => file.write_all(format!("{value}\n").as_bytes()).map_err(|e| {
+            let _ = std::fs::remove_file(&path);
+            failed(e)
+        }),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(failed(e)),
     }
@@ -126,7 +130,10 @@ pub(crate) fn token() -> Result<String, String> {
         .map_err(|_| "relay token unavailable")?;
     let s = s.trim();
     if s.is_empty() {
-        return Err("relay token unavailable".into());
+        return Err(format!(
+            "token file {} is empty; delete it to generate a new token, or set AGENT_RELAY_TOKEN",
+            path.display()
+        ));
     }
     Ok(s.to_owned())
 }
@@ -272,6 +279,19 @@ impl std::fmt::Display for RequestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)
     }
+}
+
+/// What `/healthz` reports. It needs no credential, so none is sent and a worker may read it.
+pub(crate) fn health(base: &Url, timeout: Duration) -> Option<serde_json::Value> {
+    let reply = ureq::AgentBuilder::new()
+        .redirects(0)
+        .try_proxy_from_env(false)
+        .timeout(timeout)
+        .build()
+        .get(base.join("healthz").ok()?.as_str())
+        .call()
+        .ok()?;
+    (reply.status() < 300).then(|| reply.into_json().ok())?
 }
 
 pub fn task_request(

@@ -15,7 +15,9 @@ import http.client
 import http.server
 import threading
 import os
+import resource
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -147,9 +149,8 @@ class Parity(unittest.TestCase):
         self.mcp_tool('get_delegation_policy')
         task = self.mcp_tool('delegate', {'agentId': 'echo', 'input': 'owner'})
         task_id = task['id']
-        rejected = self.mcp('tools/call', {'name': 'wait_task', 'arguments': {'taskId': task_id, 'maxWaitMs': 900000}})
-        self.assertTrue(rejected['result']['isError'], rejected)
-        self.assertIn('invalid_wait', rejected['result']['content'][0]['text'])
+        clamped = self.mcp_tool('wait_task', {'taskId': task_id, 'maxWaitMs': 900000})
+        self.assertEqual((clamped['waitMs'], clamped['waitClamped']), (600000, True))
         args = {'agentId': 'echo', 'input': 'replay', 'requestId': 'parity-replay'}
         first = self.mcp_tool('delegate', args)
         second = self.mcp_tool('delegate', args)
@@ -178,7 +179,7 @@ class Parity(unittest.TestCase):
                 self.respond(202, {'id': 'task-1', 'status': 'queued'})
 
             def do_GET(self):
-                requests.append('GET')
+                requests.append('healthz' if self.path == '/healthz' else 'GET')
                 self.respond(400, {'error': 'invalid_wait', 'message': 'secret\nunsafe'})
 
             def respond(self, status, value):
@@ -197,7 +198,7 @@ class Parity(unittest.TestCase):
         try:
             env = dict(self.env, AGENT_RELAY_URL='http://127.0.0.1:%d' % server.server_port)
             result = self.mcp_tool('delegate', {'agentId': 'echo', 'input': 'test', 'waitMs': 10}, env)
-            self.assertEqual(requests, ['POST', 'GET'])
+            self.assertEqual(requests, ['POST', 'GET', 'healthz'])  # is the wait above its limit?
             self.assertEqual(result['id'], 'task-1')
             self.assertTrue(result['waitFailed'])
             self.assertEqual(result['waitError']['error'], 'invalid_wait')
@@ -686,6 +687,33 @@ class FirstRunParity(unittest.TestCase):
                                          headers={'Authorization': 'Bearer ' + token})
         with urllib.request.urlopen(request, timeout=5) as response:
             return [agent['id'] for agent in json.load(response)['agents']]
+
+    def test_a_token_that_cannot_be_written_leaves_no_file(self):
+        home = self.home()
+        path = home / '.config/agent-relay/token'
+        env = {k: v for k, v in os.environ.items() if not k.startswith(('AGENT_', 'A2A_'))}
+        command = self.checkout(registry='checkout')['native']
+        env.update(HOME=str(home), AGENT_RELAY_PORT=str(free_port()), AGENT_RELAY_STATE_DIR=str(home / 'state'))
+
+        def no_file_space():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)  # so the write fails instead of the process
+            resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+        done = subprocess.run(command, env=env, capture_output=True, text=True, timeout=15,
+                              preexec_fn=no_file_space)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn('cannot create the token file', done.stderr)
+        self.assertFalse(path.exists())
+
+    def test_an_empty_token_file_is_named_with_what_to_do_like_python(self):
+        for name, command in self.checkout(registry='checkout').items():
+            with self.subTest(daemon=name):
+                home = self.home()
+                path = home / '.config/agent-relay/token'
+                path.parent.mkdir(parents=True)
+                path.touch(mode=0o600)
+                self.assertIsNone(self.start(command, home))
+                self.assertIn(f'token file {path} is empty; delete it to generate a new token, '
+                              'or set AGENT_RELAY_TOKEN', self.stderr)
 
     def test_the_token_file_is_created_once_and_privately(self):
         for name, command in self.checkout(registry='checkout').items():

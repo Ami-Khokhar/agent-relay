@@ -60,7 +60,8 @@ class ToolParity(unittest.TestCase):
     def rpc(self, runtime, method, params=None, env=None):
         base = {k: v for k, v in os.environ.items() if not k.startswith(('AGENT_RELAY_', 'A2A_'))}
         base.update(HOME=str(self.tmp), AGENT_RELAY_URL=self.relays[runtime].base,
-                    AGENT_RELAY_TOKEN=TOKEN, AGENT_RELAY_AUTOSTART='0', **(env or {}))
+                    AGENT_RELAY_TOKEN=TOKEN, AGENT_RELAY_AUTOSTART='0')
+        base.update(env or {})
         command = [PYTHON, self.python_mcp] if runtime == 'python' else [str(BINARY), 'mcp']
         request = {'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params or {}}
         done = subprocess.run(command, input=json.dumps(request) + '\n', env=base,
@@ -575,7 +576,10 @@ class Autostart(unittest.TestCase):
         team = self.client('get_team', {'AGENT_RELAY_TEAM_TOKEN': 'synthetic',
                                         'AGENT_RELAY_PARENT_TASK_ID': 'synthetic'},
                            {'teamId': 'synthetic'})
-        team.communicate(timeout=30)
+        # The relay it started answered, and refused the made-up credential.
+        failed, text = self.finish(team)
+        self.assertTrue(failed, text)
+        self.assertIn('HTTP 403', text)
         self.assertEqual(len(self.daemons()), 1)
 
     def test_two_clients_start_one_relay(self):
@@ -607,6 +611,19 @@ class Autostart(unittest.TestCase):
         done = subprocess.run([str(self.binary), 'status'], env=env, capture_output=True, timeout=30)
         self.assertNotEqual(done.returncode, 0)
         self.assertEqual(self.daemons(), [])
+
+    def test_the_child_listens_at_the_url_whatever_host_is_set(self):
+        failed, text = self.finish(self.client('list_agents', {'AGENT_RELAY_HOST': '0.0.0.0'}))
+        self.assertFalse(failed, text)
+
+    def test_a_daemon_that_exits_is_not_waited_for_and_its_log_is_named(self):
+        started = time.monotonic()
+        for name in ('list_sessions', 'list_agents'):
+            failed, text = self.finish(self.client(name, {'AGENT_RELAY_MAX_BODY_BYTES': '0'}))
+            self.assertTrue(failed, text)
+            self.assertIn(str(self.log), text)
+        self.assertLess(time.monotonic() - started, 12)  # two full waits are 16 s
+        self.assertIn('invalid server limit', self.log.read_text())
 
     def test_a_first_run_creates_the_token(self):
         (self.config / 'token').unlink()
@@ -831,6 +848,22 @@ class WorkflowStepFields(ToolParity):
             return seen
         self.assertEqual(flow('rust'), flow('python'))
 
+    def test_a_null_cwd_or_options_replays_as_an_absent_one_like_python(self):
+        def flow(runtime):
+            relay = self.relays[runtime]
+            seen = []
+            for number, field in enumerate(('cwd', 'options')):
+                for first, second in (({field: None}, {}), ({}, {field: None})):
+                    request = '%s-%d' % (field, len(seen))
+                    runs = [relay.request('POST', '/v1/workflows',
+                                          {'requestId': request, 'steps': [self.step(**extra)]})
+                            for extra in (first, second)]
+                    seen.append((runs[1][0], runs[1][1].get('id') == runs[0][1]['id']))
+            return seen
+        rust = flow('rust')
+        self.assertEqual(rust, [(200, True)] * 4)
+        self.assertEqual(rust, flow('python'))
+
     def test_replay_and_resume_keep_the_step_fields_like_python(self):
         def flow(runtime):
             relay = self.relays[runtime]
@@ -859,6 +892,47 @@ class Limits(ToolParity):
     relay_env = {'A2A_RELAY_MAX_WAIT_MS': '1500', 'AGENT_RELAY_MAX_COMMAND_INPUT_BYTES': '2000',
                  'AGENT_RELAY_MAX_TIMEOUT_MS': '1200000', 'AGENT_RELAY_MAX_ACTIVE': '3',
                  'AGENT_RELAY_MAX_DELEGATION_DEPTH': '4'}
+
+    agent = [ToolParity.agent,
+             {'id': 'slow', 'command': PYTHON, 'args': ['-c', 'import time; time.sleep(4)']},
+             {'id': 'worker', 'command': PYTHON, 'delegateTo': ['echo', 'slow'], 'args': [
+                 '-c', 'import json,os,sys,time\np=sys.argv[-1]\nopen(p+".tmp","w").write(json.dumps('
+                 '{k:os.environ[k] for k in ("AGENT_RELAY_WORKER_TOKEN","AGENT_RELAY_PARENT_TASK_ID")}))\n'
+                 'os.rename(p+".tmp",p)\ntime.sleep(30)', '--']}]
+
+    def test_a_longer_task_wait_is_clamped_like_python(self):
+        def flow(runtime, env=None):
+            def call(name, args):
+                failed, value = self.call(runtime, name, args, env)
+                self.assertFalse(failed, value)
+                return value
+            seen = []
+            for agent in ('echo', 'slow'):
+                request = {'agentId': agent, 'input': 'x', 'requestId': '%s-%s-%d' % (runtime, agent, len(env or {}))}
+                task = call('delegate', dict(request, waitMs=9000))
+                # A replay is not checked again, so its wait is refused only by the follow-up read.
+                for value in (task, call('delegate', dict(request, waitMs=9000)),
+                              call('wait_task', {'taskId': task['id'], 'maxWaitMs': 9000})):
+                    seen.append((value['status'], value.get('waitMs'), value.get('waitClamped')))
+            return seen
+
+        def worker(runtime):
+            out = self.tmp / ('worker-' + runtime)
+            task = self.relays[runtime].submit(agentId='worker', input=str(out))[1]
+            self.addCleanup(self.relays[runtime].request, 'DELETE', '/v1/tasks/' + task['id'])
+            deadline = time.monotonic() + 10
+            while not out.exists() and time.monotonic() < deadline:
+                time.sleep(.02)
+            return flow(runtime, json.loads(out.read_text()))
+
+        python = flow('python')
+        # The native client on the Python relay, which checks no wait on a replayed submission.
+        url = self.relays['python'].base
+        self.assertEqual(flow('rust', {'AGENT_RELAY_URL': url}), python)
+        native = flow('rust')
+        self.assertEqual(native[:1] + native[2:], python[:1] + python[2:])
+        self.assertEqual(native[1], ('completed', 1500, True))  # the native relay does check it
+        self.assertEqual(worker('rust'), native)
 
     def test_healthz_reports_the_limits_like_python(self):
         python, rust = (self.relays[r].request('GET', '/healthz')[1]['limits'] for r in RUNTIMES)
