@@ -77,6 +77,9 @@ TASK_FIELDS = {"agentId", "input", "sessionId", "requestId", "timeoutMs", "cwd",
 ROLE_FIELDS = {"description", "prompt", "promptFile", "delivery", "inputHeader"}
 ROLE_DELIVERIES = ("prepend", "adapter")
 STATUSES = {"queued", "running", "completed", "failed", "timed_out", "cancelled"}
+NATIVE_REQUESTS_ONLY = {"error": "native_relay_required",
+                        "message": "This Python relay does not track requests. Post the message without "
+                                   "requestKind or replyTo and read answers with get_team_inbox."}
 # On POSIX each adapter runs in its own process group so cancellation reaches descendants.
 PROCESS_GROUPS = os.name == "posix"
 # Seconds to wait for adapter pipes to drain after the adapter process has exited.
@@ -3846,6 +3849,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._team_error(error)
         if not owner and (principal is None or principal[0] != run_id):
             return self._json(403, {"error": "forbidden"})
+        if action == "requests":
+            return self._json(400, NATIVE_REQUESTS_ONLY)
         scope = principal[2] if principal is not None and len(principal) > 2 else "participant"
         # The dispatch prompt tells a clipped participant to re-read its assignment through
         # get_team, which is a plain GET on this route; _team_view already narrows that view to
@@ -3980,6 +3985,8 @@ class Handler(BaseHTTPRequestHandler):
                 except TeamHistoryError as exc:
                     return self._json(500, {"error": "history_export_failed", "message": str(exc)})
             elif action == "messages":
+                if body.get("requestKind") is not None or body.get("replyTo") is not None:
+                    return self._json(400, NATIVE_REQUESTS_ONLY)
                 optional_text = (body.get("threadId"), body.get("assignmentId"))
                 if (not isinstance(body.get("recipientId"), str) or not isinstance(body.get("body"), str)
                         or any(value is not None and not isinstance(value, str) for value in optional_text)):

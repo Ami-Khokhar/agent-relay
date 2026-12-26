@@ -110,7 +110,7 @@ Read the matching prose section below before changing the named paths.
 | D101 | accepted | Native service boundaries keep environment values private | — |
 ## A team request resolves once through a validated reply link
 
-A thread alone cannot say which of several requests in it a reply answered, so native team messages gain two nullable event columns: `request_kind` (`question`, `blocker`, `review_request`, `request`, derived from `kind` when `requestKind` is omitted) and `reply_to`. A reply names the request event ID, must stay in that thread, must be addressed to the request author, and may come only from the addressed recipient or the lead; the first valid reply resolves that request and a second is refused with `409 request_resolved`, while cross-team targets, non-requests, mismatched threads/recipients, and unauthorized repliers are refused without inserting anything. `GET /v1/teams/{teamId}/requests` (and MCP `get_team_requests`, also available to read-only participants, whose scope this extends by that one read) returns only unresolved requests the caller may see, and automatic relay turns never carry a request kind. Consequence: the link is opt-in native behavior — opening an existing database on a native write backfills legacy participant `question`/`request` rows as requests, the Python server ignores the new fields and keeps no requests endpoint, and a Python-opened request resolves only through a native `replyTo` reply.
+A thread alone cannot say which of several requests in it a reply answered, so native team messages gain two nullable event columns: `request_kind` (`question`, `blocker`, `review_request`, `request`, derived from `kind` when `requestKind` is omitted) and `reply_to`. A reply names the request event ID, must stay in that thread, must be addressed to the request author, and may come only from the addressed recipient or the lead; the first valid reply resolves that request and a second is refused with `409 request_resolved`, while cross-team targets, non-requests, mismatched threads/recipients, and unauthorized repliers are refused without inserting anything. `GET /v1/teams/{teamId}/requests` (and MCP `get_team_requests`, also available to read-only participants, whose scope this extends by that one read) returns only unresolved requests the caller may see, and automatic relay turns never carry a request kind. Consequence: the link is opt-in native behavior — opening an existing database on a native write backfills legacy participant `question`/`request` rows as requests, the Python server keeps no request state, so it refuses `requestKind`, `replyTo` and the requests endpoint with `400 native_relay_required` instead of dropping them, and a Python-opened request resolves only through a native `replyTo` reply.
 
 ## Owner history federates read views without replaying work
 
@@ -824,3 +824,65 @@ and property-list environment values are validated but never added to the
 receipt or transaction journal. Unsupported definitions fail closed. The
 macOS property-list conversion uses the system `plutil` executable, and the
 service boundary remains internal until an owner workflow connects it.
+
+## Incompatible upgrades snapshot before activation and restore on rollback
+
+Context: a candidate build that cannot read the current data schema can
+destroy application data while migrating, and the prior executable alone
+cannot undo that. Decision: when `readsDataSchemas` lacks
+`CURRENT_DATA_SCHEMA`, preflight snapshots the application databases
+(SQLite backup API, integrity-checked), affected config, and artifacts
+under the transaction directory with a digest manifest, refusing first on
+insufficient disk space; rollback verifies that manifest and restores only
+that transaction's snapshot alongside the prior executable. Consequence:
+updater-owned state (intake queue, notices, consent, device, locks) is
+excluded so queued durable work survives rollback, and a durable
+`activated` is never rolled back over committed user work.
+
+## Update seams join by manifest digest, unsigned offers store nothing
+
+Context: lanes A/B/C/D landed in parallel with three different identity
+namespaces (Lane A signed-payload digest, Lane B notice/approval keyed by
+that digest, Lane C native binding `identityDigest` from the legacy #697
+release identity). Decision (integration E): the signed-metadata check
+(CLI and console share `run_signed_check`) downloads only the
+`agent-relay-release-metadata.json` asset, verifies it with Lane A, and
+stores host-platform candidates; unsigned listings store nothing. Lane C
+authorizes activation by joining its binding to the Lane B store on
+manifest digest + target commit and requiring
+`approval_for_activation`; the binding's legacy digest is never the
+approval key, and approved `dataSchema`/`readsDataSchemas` come from the
+joined signed candidate. With no notice store present the legacy #697
+consent path stays authoritative; once a store exists, approval is
+required and fails closed by named error. Consequence: one approval
+record governs notice, staging, and activation, and the temporary
+unsigned-offer and read-only adapter seams are removed.
+
+## 2026-12-24 — Controlled release feed/clock are test-only (E2)
+
+The controlled feed (`AGENT_RELAY_RELEASE_FEED_DIR`), clock
+(`AGENT_RELAY_RELEASE_NOW`) and delay hooks exist so real CLI/console
+processes can be acceptance-tested. They are honored only with an
+explicit fixture trust file and no worker/team/task environment;
+otherwise the feed refuses and production defaults (GitHub HTTPS,
+compiled trust, system clock) apply. Consequence: acceptance gains
+real-process evidence without weakening production verification, and a
+misconfigured environment fails closed instead of silently fetching.
+
+## 2026-12-24 — Snapshot unless read and write schemas match; required snapshots and committed transfers fail closed
+
+This supersedes the compatibility rule in "Incompatible upgrades snapshot
+before activation and restore on rollback". A snapshot is skipped only when
+the candidate's declared `dataSchema` equals the running build's
+`CURRENT_DATA_SCHEMA` and its `readsDataSchemas` contains that schema; a
+candidate that can read the old schema while writing a new one still needs
+the backup because the prior release cannot read the migrated format.
+Preflight records `snapshotRequired` in the transaction journal before
+creating the snapshot and may not later downgrade it; rollback verifies the
+manifest exists (refusing before executable or data changes when required
+and missing) and verifies it before the swap. Committed durable transfers
+recovered after a restart repeat the same cancellation, submitter/worker/team
+authorization and compatibility checks as queued entries; rejected committed
+transfers are recorded `failed` with their reason and retired from recovery
+instead of being adopted. Consequence: a failed migration or restart cannot
+silently skip a required backup or bypass revocation checks.

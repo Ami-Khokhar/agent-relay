@@ -201,7 +201,13 @@ fn status_at(state: &Path, native: bool) -> Result<Value, String> {
     } else {
         "recover"
     };
-    Ok(
-        json!({"transaction": {"transactionId": id, "phase": phase, "revision": journal["revision"], "next": format!("agent-relay release {command} -- '{id}'")}}),
-    )
+    let snapshot = update.join(id).join("snapshot/manifest.json");
+    let mut transaction = json!({"transactionId": id, "phase": phase, "revision": journal["revision"], "next": format!("agent-relay release {command} -- '{id}'")});
+    if snapshot.exists() {
+        transaction["snapshot"] = json!(snapshot);
+        if phase == "recovery_required" {
+            transaction["next"] = json!(format!("agent-relay release {command} -- '{id}'; neither version is proven healthy: recovery verifies and restores this transaction's snapshot and prior executable, then re-verifies revision and schema"));
+        }
+    }
+    Ok(json!({"transaction": transaction}))
 }

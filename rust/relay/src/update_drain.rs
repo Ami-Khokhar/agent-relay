@@ -202,6 +202,21 @@ impl Drain {
     }
 }
 
+/// Read-only idle view for `GET /v1/admin/update/idle`. Computing it never
+/// acquires a hold, so admission stays open while an updater polls it.
+/// `durable_queued` counts durable intake entries (lane D); they are not
+/// running work and do not by themselves block activation.
+pub(crate) fn idle_view(
+    revision: Option<&str>,
+    active: usize,
+    queued: usize,
+    workflows: usize,
+    durable_queued: usize,
+    held: bool,
+) -> Value {
+    json!({"idle": active == 0 && queued == 0 && workflows == 0, "revision": {"commit": revision}, "active": active, "queued": queued, "workflows": workflows, "durableQueued": durable_queued, "held": held})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,6 +258,20 @@ mod tests {
             d.route("GET", &query, &Value::Null, Some(&rev), 0, 0, 0).1["error"],
             "drain_not_held"
         );
+    }
+    #[test]
+    fn idle_view_reports_counts_without_holding() {
+        let rev = "a".repeat(40);
+        let idle = idle_view(Some(&rev), 0, 0, 0, 3, false);
+        assert_eq!(idle["idle"], true);
+        assert_eq!(idle["durableQueued"], 3);
+        assert_eq!(idle["held"], false);
+        assert_eq!(idle["revision"]["commit"], rev.as_str());
+        for (a, q, w) in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
+            assert_eq!(idle_view(Some(&rev), a, q, w, 0, false)["idle"], false);
+        }
+        assert_eq!(idle_view(Some(&rev), 0, 0, 0, 9, true)["held"], true);
+        assert_eq!(idle_view(None, 0, 0, 0, 0, false)["revision"]["commit"], Value::Null);
     }
     #[test]
     fn invalid_and_foreign_requests_never_release_hold() {
