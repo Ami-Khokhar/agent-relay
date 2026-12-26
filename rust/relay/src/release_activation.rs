@@ -431,7 +431,7 @@ mod approval_adapter_tests {
             artifact_sha256: "b".repeat(64), manifest_digest: "c".repeat(64),
             notes: "notes".into(), expires_at: 4_000_000_000,
             affected_versions: vec![], data_schema: 2, reads_data_schemas: vec![2],
-            artifact_name: "agent-relay-linux-x86_64.tar.gz".into(), artifact_size: 10,
+            artifact_name: "agent-relay-native-linux-x86_64.tar.gz".into(), artifact_size: 10,
         }
     }
     fn state_dir(tag: &str) -> PathBuf {
