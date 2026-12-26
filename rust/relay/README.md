@@ -166,14 +166,11 @@ Prototype and implementation dispatch requires `sourceRepo` and a full `baseComm
 
 ## Client capabilities and fallbacks
 
-The rows below describe this branch. Each feature landed here through an open
-pull request — nothing in this section is merged to `main` yet: MCP task
-subscriptions in PR #625 (#606), durable task outcomes in PR #644 (#626),
-pending replay/ack in PR #646 (#627), team request replies in PR #648 (#628),
-notification preferences in PR #645 (#629), batched alerts in PR #649 (#630),
-the HTTP outcome stream in PR #650 (#631), session capability reporting in
-PR #651 (#632), cascading cancellation in PR #647 (#633), resume-once in
-PR #652 (#634), and opt-in steering in PR #653 (#635). The synthetic
+Each feature below has its own issue: MCP task subscriptions (#606), durable
+task outcomes (#626), pending replay and acknowledgement (#627), team request
+replies (#628), notification preferences (#629), batched alerts (#630), the HTTP
+outcome stream (#631), session capability reporting (#632), cascading
+cancellation (#633), resume-once (#634), and opt-in steering (#635). The synthetic
 end-to-end scenario `test_async_coordination_end_to_end` in `tests/service.py`
 exercises the owner, tools-only, team, HTTP, resume, steering, restart-replay
 and ack paths together against the native daemon.
