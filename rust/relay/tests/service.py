@@ -1411,6 +1411,138 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(len(self._entries(self.resume_log, taskId=task_u['id'])), 1)
         self.assertEqual(len(self._entries(self.steer_log, eventId=event)), 1)
 
+    def test_655_every_ancestor_must_share_the_session_to_resume(self):
+        # #655: a child planted in another session by a worker must not make
+        # its own children trusted there, also after a restart.
+        script = Path(self.tmp.name) / '655-chain.py'
+        script.write_text('''import json, os, sys, urllib.request
+json.load(sys.stdin)
+body = {"agentId": os.environ["NEXT_AGENT"], "input": "hop"}
+if os.environ.get("TARGET_FILE") and os.path.exists(os.environ["TARGET_FILE"]):
+    body["sessionId"] = open(os.environ["TARGET_FILE"]).read()
+req = urllib.request.Request(os.environ["AGENT_RELAY_URL"] + "/v1/tasks", data=json.dumps(body).encode(),
+    headers={"Authorization": "Bearer " + os.environ["AGENT_RELAY_WORKER_TOKEN"], "Content-Type": "application/json"})
+with urllib.request.urlopen(req) as response:
+    child = json.load(response)
+print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", "output": child["id"]}))
+''')
+        target = Path(self.tmp.name) / '655-chain-target'
+        agents_path = Path(self.env['AGENT_RELAY_AGENTS_FILE'])
+        agents = json.loads(agents_path.read_text())
+        for ident, nxt, extra in (('hop-first', 'hop-second', {'TARGET_FILE': str(target)}),
+                                  ('hop-second', 'echo', {})):
+            agents['agents'].append({'id': ident, 'type': 'stdio', 'command': sys.executable,
+                                     'args': [str(script)], 'delegateTo': [nxt],
+                                     'env': dict(NEXT_AGENT=nxt, **extra)})
+        agents_path.write_text(json.dumps(agents))
+        self.stop()
+        self.start()
+
+        def chain(sid):
+            first = self.wait(self.submit('hop-first', 'go', sessionId=sid))
+            second = self.wait({'id': first['output'].strip()})
+            last = self.wait({'id': second['output'].strip()})
+            self.assertEqual(last['status'], 'completed', last)
+            return last
+
+        def resume(sid, task):
+            return self.request('POST', '/v1/sessions/%s/resume-once' % sid,
+                                {'agentId': 'probe-stdio', 'taskId': task['id']})
+
+        def consented(sid, ref):
+            self._bind_session(sid, ref)
+            status, body = self.request('POST', '/v1/sessions/%s/resume-consent' % sid,
+                                        {'agentId': 'probe-stdio', 'enabled': True})
+            self.assertEqual(status, 200, body)
+
+        own = self._named_session('655 own chain')
+        legit = chain(own)
+        self.assertEqual(legit['sessionId'], own)
+        victim = self._named_session('655 chain victim')
+        target.write_text(victim)
+        planted = chain(self._named_session('655 chain attacker'))
+        self.assertEqual(planted['sessionId'], victim)
+        self.stop()
+        self.start()
+        consented(victim, 'chain-victim-ref')
+        self.assertEqual(resume(victim, planted), (403, {'error': 'untrusted_session'}))
+        self.assertEqual(self._entries(self.adapter_log, sessionId=victim), [])
+        self.assertIsNone(self._outcome_row(planted['id'])[2])
+        consented(own, 'chain-own-ref')
+        status, view = resume(own, legit)
+        self.assertEqual((status, view['state']), (200, 'accepted'), view)
+
+    def test_655_task_admitted_during_resume_waits_for_it(self):
+        sid = self._named_session('655 admission race')
+        task = self.submit('probe-stdio', 'work', sessionId=sid)
+        self.assertEqual(self.wait(task)['status'], 'completed')
+        ref = 'gatedresume-admission'
+        self._bind_session(sid, ref)
+        status, body = self.request('POST', '/v1/sessions/%s/resume-consent' % sid,
+                                    {'agentId': 'probe-stdio', 'enabled': True})
+        self.assertEqual(status, 200, body)
+        box = {}
+        thread = threading.Thread(target=lambda: box.update(result=self.request(
+            'POST', '/v1/sessions/%s/resume-once' % sid, {'agentId': 'probe-stdio', 'taskId': task['id']})))
+        thread.start()
+        try:
+            self._wait_for(lambda: (self.probe_gate_dir / (ref + '.launch-started')).exists(),
+                           'gated resume launch', timeout=5)
+            late = self.submit('echo', 'late', sessionId=sid)
+            # Admission itself and other sessions are not held up.
+            self.assertEqual(self.wait(self.submit('echo', 'elsewhere'))['status'], 'completed')
+            self.assertEqual(self.request('GET', '/v1/tasks/' + late['id'])[1]['status'], 'queued')
+        finally:
+            (self.probe_gate_dir / (ref + '.launch-release')).write_text('go')
+            thread.join(timeout=8)
+        self.assertEqual(box['result'][1]['state'], 'accepted', box)
+        self.assertEqual(self.wait(late)['status'], 'completed')
+
+    def test_655_unreadable_binding_store_fails_closed(self):
+        sid = self._named_session('655 binding store')
+        other = self._named_session('655 binding neighbour')
+        task = self.submit('probe-stdio', 'work', sessionId=sid)
+        self.assertEqual(self.wait(task)['status'], 'completed')
+        ref = 'gate-binding-store'
+        self._set_probe(ref, 'gate-idle')
+        self._bind_session(sid, ref)
+        self._bind_session(other, 'neighbour-ref')
+        consent = ('POST', '/v1/sessions/%s/resume-consent' % sid, {'agentId': 'probe-stdio', 'enabled': True})
+        resume = ('POST', '/v1/sessions/%s/resume-once' % sid, {'agentId': 'probe-stdio', 'taskId': task['id']})
+        self.assertEqual(self.request(*consent)[0], 200)
+        store = Path(self.tmp.name) / 'harness_sessions.json'
+        good = store.read_bytes()
+
+        # Corrupted between the claim and the dispatch: the claim is given back.
+        box = {}
+        thread = threading.Thread(target=lambda: box.update(result=self.request(*resume)))
+        thread.start()
+        self._wait_for(lambda: (self.probe_gate_dir / (ref + '.started')).exists(),
+                       'gated resume probe start', timeout=5)
+        store.write_bytes(b'{oops')
+        (self.probe_gate_dir / (ref + '.release')).write_text('go')
+        thread.join(timeout=8)
+        self.assertEqual(box['result'][0], 500, box)
+
+        half = json.dumps({'%s\x1fprobe-stdio' % sid: {'revision': 7}}).encode()
+        for bad in (b'{oops', half):
+            store.write_bytes(bad)
+            calls = (
+                ('POST', '/v1/sessions/%s/harness-bindings' % sid,
+                 {'agentId': 'probe-stdio', 'harnessRef': ref, 'workspace': str(Path(self.tmp.name).resolve())}),
+                ('POST', '/v1/sessions/%s/harness-bindings/probe-stdio/revoke' % sid, {}),
+                ('GET', '/v1/sessions/%s/capability?agentId=probe-stdio' % sid, None),
+                consent, resume)
+            for call in calls:
+                self.assertEqual(self.request(*call)[0], 500, (bad, call))
+                self.assertEqual(store.read_bytes(), bad, call)
+        self.assertEqual(self._entries(self.resume_log, taskId=task['id']), [])
+
+        store.write_bytes(good)
+        status, view = self.request(*resume)
+        self.assertEqual((status, view['state']), (200, 'accepted'), view)
+        self.assertEqual(self._capability(other)['revision'], 1)
+
     def test_655_stale_outcome_absent_from_pending_and_sse_replay(self):
         # #655 check 4: a completed child cancelled with its parent branch
         # is stale in the journal. Pending and SSE replay must omit it
@@ -4098,7 +4230,8 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertFalse(reopened['closed'])
 
     def test_team_research_and_review_require_and_apply_readonly_profile(self):
-        self.assertEqual(self.request('POST', '/v1/tasks', {'agentId': 'readonly', 'input': 'x', 'readOnly': True})[0], 400)
+        status, body = self.request('POST', '/v1/tasks', {'agentId': 'sandboxed', 'input': 'x', 'readOnly': True})
+        self.assertEqual((status, body['error']), (400, 'read_only_unsupported'))
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
         for purpose in ('research', 'review'):
             for agent in ('echo', 'http', 'sandboxed', 'readonly', 'readonly-command'):
