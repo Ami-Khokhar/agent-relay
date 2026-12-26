@@ -166,6 +166,26 @@ rm -rf "$p"
         job = self.home / '.config/systemd/user/agent-relay-update.service'
         self.assertIn(str(checkout / 'src/release_discovery.py'), job.read_text())
 
+    def test_macos_no_timer_does_not_call_launchctl(self):
+        env = dict(self.env, TEST_PLATFORM='Darwin')
+        result = self.run_install('--no-update-timer', env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('no release-check timer installed', result.stdout)
+        self.assertFalse((self.home / 'launchctl-calls').exists())
+
+    def test_uninstall_refuses_unowned_package(self):
+        unit = self.home / '.config/systemd/user/agent-relay-native.service'
+        unit.parent.mkdir(parents=True)
+        unit.write_text('# installed by agent-relay native service installer v1\n')
+        package = self.home / '.local/share/agent-relay-native'
+        package.mkdir(parents=True)
+        self.executable(package / 'install-native-service.sh',
+                        '#!/bin/sh\ntouch "$HOME/executed"\n')
+        result = self.run_install('--uninstall')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.home / 'executed').exists())
+        self.assertTrue(unit.exists())
+
     def test_worker_context_refuses_before_changes(self):
         env = dict(self.env, AGENT_RELAY_WORKER_TOKEN='worker')
         result = self.run_install('--no-update-timer', env=env)

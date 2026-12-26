@@ -18,7 +18,7 @@ if [ "$action" = doctor ]; then
   exit 0
 fi
 if [ "$action" = uninstall ]; then
-  [ -x "$installer" ] || { echo "error: native package missing at $package; cannot safely uninstall" >&2; exit 1; }
+  [ -d "$package" ] && [ ! -L "$package" ] && [ -f "$package/.default-install" ] && [ ! -L "$package/.default-install" ] && [ -f "$installer" ] && [ ! -L "$installer" ] && [ -x "$installer" ] || { echo "error: owned native package missing at $package; cannot safely uninstall" >&2; exit 1; }
   "$installer" uninstall
   if [ ! -L "$command" ] && [ -f "$command" ] && [ "$(sed -n '2p' "$command")" = "$marker" ]; then rm "$command"; fi
   timer_marker='installed by agent-relay native default timer v1'

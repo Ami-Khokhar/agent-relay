@@ -139,7 +139,12 @@ if [ "$UPDATE_TIMER_ONLY" = 0 ]; then
     "$(dirname "${BASH_SOURCE[0]}")/install-default-native.sh" "$action" "$TARGET_DIR" "$PORT"
     [ "$action" = install ] || exit 0
     NATIVE_HANDLED=1
-    if [ "$WITH_UPDATE_TIMER" = 1 ]; then UPDATE_TIMER_ONLY=1; fi
+    if [ "$WITH_UPDATE_TIMER" = 1 ]; then
+      UPDATE_TIMER_ONLY=1
+    else
+      echo "no release-check timer installed (--no-update-timer)"
+      exit 0
+    fi
   fi
 fi
 
