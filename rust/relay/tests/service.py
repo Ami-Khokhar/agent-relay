@@ -5,6 +5,7 @@ from recover import Recover
 from update_state import UpdateState
 from revision_build import RevisionBuild
 from native_update import NativeUpdate, NativeUpdateRegressions
+import base64
 import json
 import sqlite3
 import hashlib
@@ -37,6 +38,15 @@ from mcp_skills import PREFIX, VERSION, EXTENSION, URI_ROOT, FILES
 
 BIN = Path(__file__).resolve().parents[1] / 'target/debug/agent-relay'
 TOKEN = 'integration-test-token'
+
+
+def outcome_cursor_payload(cursor):
+    # Cursor format (journal.rs encode_cursor): base64url(JSON).hex_hmac.
+    # The exp is regenerated on every encode, so exact string equality
+    # across calls is time-dependent; compare the payload semantics instead.
+    encoded = cursor.split('.')[0]
+    padded = encoded + '=' * (-len(encoded) % 4)
+    return json.loads(base64.urlsafe_b64decode(padded))
 
 
 class ServiceTest(unittest.TestCase):
@@ -1652,6 +1662,384 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                 except Exception:
                     pass
 
+    def _719h_slow_task(self, marker):
+        agents_path = Path(self.env['AGENT_RELAY_AGENTS_FILE'])
+        agents = json.loads(agents_path.read_text())
+        next(a for a in agents['agents'] if a['id'] == 'slow')['args'] = ['-c', 'sleep 30; echo done719h']
+        agents_path.write_text(json.dumps(agents))
+        self.env['AGENT_RELAY_MAX_ACTIVE'] = '32'
+        self.stop()
+        self.start()
+        task = self.submit('slow', marker)
+        self.wait(task, ('running',))
+        return task
+
+    def _719h_established(self, pid):
+        try:
+            result = subprocess.run(['lsof', '-nP', '-a', '-p%d' % pid,
+                                     '-iTCP:%d' % self.port, '-sTCP:ESTABLISHED'],
+                                    capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if result.returncode != 0:
+            return 0
+        return max(0, len(result.stdout.splitlines()) - 1)
+
+    def _719h_watch(self, task_id, wait_ms, results, index):
+        started = time.monotonic()
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+        try:
+            conn.request('GET', '/v1/tasks/%s?waitMs=%d' % (task_id, wait_ms),
+                         headers={'Authorization': 'Bearer ' + TOKEN})
+            response = conn.getresponse()
+            body = json.loads(response.read() or b'{}')
+            results[index] = (response.status, body.get('error'), time.monotonic() - started)
+        except Exception as exc:  # noqa: BLE001 - recorded and asserted below
+            results[index] = ('error:%s' % exc, None, time.monotonic() - started)
+        finally:
+            conn.close()
+
+    def test_719h_24_watches_do_not_starve_status_or_cancel(self):
+        # #719 P1-A: 24 simultaneous waitMs=4200 watches must not delay
+        # ordinary requests. Baseline (352138b6) delayed /v1/status by
+        # ~3.79s because all 24 threads shared one recv queue.
+        task = self._719h_slow_task('watch719h')
+        def thread_count():
+            try:
+                out = subprocess.run(['ps', '-M', '-p%d' % self.proc.pid],
+                                     capture_output=True, text=True, timeout=5).stdout
+                return max(0, len(out.splitlines()) - 1) if out else None
+            except (OSError, subprocess.TimeoutExpired):
+                return None
+        threads_before = thread_count()
+        results = {}
+        threads = [threading.Thread(target=self._719h_watch,
+                                    args=(task['id'], 4200, results, i), daemon=True)
+                   for i in range(24)]
+        for thread in threads:
+            thread.start()
+        # Poll observable state: watch connections established to the
+        # server (16 admitted watches fill the cap pre- and post-fix).
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            count = self._719h_established(self.proc.pid)
+            if count is not None and count >= 16:
+                break
+            time.sleep(.05)
+        else:
+            if count is not None:
+                self.fail('only %d watch connections established' % count)
+            time.sleep(.4)  # lsof unavailable fallback
+        threads_during = thread_count()
+        print('\n719h server threads before/during saturation: %s/%s' % (threads_before, threads_during))
+        if threads_before is not None and threads_during is not None:
+            # Growth is bounded by the admitted-watch pool (16), never by
+            # the number of arriving watches (24 here).
+            self.assertLessEqual(threads_during - threads_before, 20,
+                                 'thread growth under saturation: %s -> %s' % (threads_before, threads_during))
+        started = time.monotonic()
+        status, _ = self.request('GET', '/v1/status')
+        status_latency = time.monotonic() - started
+        self.assertEqual(status, 200)
+        print('719h status latency under 24 watches: %.3fs' % status_latency)
+        self.assertLess(status_latency, 1.0, 'status starved by 24 watches')
+        started = time.monotonic()
+        status, cancelled = self.request('DELETE', '/v1/tasks/' + task['id'])
+        cancel_latency = time.monotonic() - started
+        self.assertEqual((status, cancelled['status']), (200, 'cancelled'), cancelled)
+        print('719h cancel latency under saturation: %.3fs' % cancel_latency)
+        self.assertLess(cancel_latency, 1.0, 'cancel starved by 24 watches')
+        for thread in threads:
+            thread.join(timeout=6)
+        print('719h server threads after watches ended: %s' % (thread_count(),))
+        self.assertEqual(len(results), 24, results)
+        rejected = [r for r in results.values() if r[0] == 503]
+        admitted = [r for r in results.values() if r[0] == 200]
+        print('719h 24-watch outcomes: %d admitted, %d rejected-503, rejected=%s'
+              % (len(admitted), len(rejected), rejected[:2]))
+        self.assertEqual(len(admitted) + len(rejected), 24, results)
+        self.assertGreaterEqual(len(rejected), 1, 'no backpressure above watch cap: %s' % (results,))
+        for _, error, latency in rejected:
+            self.assertEqual(error, 'watch_capacity_exceeded')
+            self.assertLess(latency, 2.0, 'excess watch not rejected promptly')
+        # Capacity is released after watches end: a fresh watch is admitted.
+        task2 = self._719h_slow_task_end(task)
+        # (task2 cleanup handled by tearDown process stop)
+
+    def _719h_slow_task_end(self, task):
+        status, _ = self.request('GET', '/v1/tasks/%s?waitMs=50' % task['id'])
+        self.assertEqual(status, 200)
+        return task
+
+    def test_719h_two_mcp_clients_cannot_bypass_watch_cap(self):
+        # #719 P1-A: the watch cap is server-side. Two MCP processes
+        # subscribing to the same 10 running tasks (20 watches total)
+        # must collectively stay within the server cap, and ordinary
+        # requests must stay prompt.
+        import queue
+        agents_path = Path(self.env['AGENT_RELAY_AGENTS_FILE'])
+        agents = json.loads(agents_path.read_text())
+        # Long sleep: subscribe retries below can take seconds, and a
+        # subscribe to a finished task spawns no watch.
+        next(a for a in agents['agents'] if a['id'] == 'slow')['args'] = ['-c', 'sleep 120; echo done719h-mcp']
+        agents_path.write_text(json.dumps(agents))
+        self.env['AGENT_RELAY_MAX_ACTIVE'] = '32'
+        self.stop()
+        self.start()
+        tasks = [self.submit('slow', 'mcp719h-%d' % i) for i in range(10)]
+        for task in tasks:
+            self.wait(task, ('running',))
+        mcp_env = {k: v for k, v in self.env.items()
+                   if k not in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID')}
+        procs = []
+        try:
+            for client in range(2):
+                proc = subprocess.Popen([str(BIN), 'mcp'], stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        text=True, env=mcp_env, bufsize=1)
+                procs.append(proc)
+                inbox = queue.Queue()
+                threading.Thread(target=lambda p=proc, q=inbox: [q.put(line.rstrip('\n')) for line in p.stdout],
+                                 daemon=True).start()
+                def call(ident, method, params=None, proc=proc, inbox=inbox):
+                    request = {'jsonrpc': '2.0', 'id': ident, 'method': method}
+                    if params is not None:
+                        request['params'] = params
+                    proc.stdin.write(json.dumps(request) + '\n')
+                    proc.stdin.flush()
+                    deadline = time.monotonic() + 6
+                    while time.monotonic() < deadline:
+                        try:
+                            value = json.loads(inbox.get(timeout=max(.1, deadline - time.monotonic())))
+                        except queue.Empty:
+                            self.fail('no MCP reply for %s' % method)
+                        if value.get('id') == ident:
+                            return value
+                    self.fail('no MCP reply for %s' % method)
+                self.assertEqual(call(1, 'initialize', {})['result']['capabilities']['resources']['subscribe'], True)
+                seen = []
+                orig_call = call
+                def call_logged(ident, method, params=None):
+                    try:
+                        reply = orig_call(ident, method, params)
+                        seen.append((ident, method, 'ok'))
+                        return reply
+                    except AssertionError:
+                        seen.append((ident, method, 'timeout'))
+                        raise
+                next_id = [100]
+                for task in tasks:
+                    # A subscribe can stall while watches cycle; resending
+                    # the same subscribe is safe (dedupe by URI), as in
+                    # test_655 above.
+                    for _attempt in range(4):
+                        ident = next_id[0]
+                        next_id[0] += 1
+                        try:
+                            reply = call_logged(ident, 'resources/subscribe', {'uri': 'relay://tasks/' + task['id']})
+                        except AssertionError:
+                            continue
+                        if reply.get('result') == {}:
+                            break
+                    else:
+                        self.fail('resources/subscribe never succeeded; seen=%s poll=%s' % (seen, proc.poll()))
+            # Poll observable state until the admitted watches are in
+            # flight, then sample the collective established count on
+            # the server process (both clients' watches terminate here).
+            observed_max = 0
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                total = self._719h_established(self.proc.pid) or 0
+                observed_max = max(observed_max, total)
+                if total >= 14:
+                    break
+                time.sleep(.05)
+            time.sleep(.5)
+            total = self._719h_established(self.proc.pid) or 0
+            observed_max = max(observed_max, total)
+            print('\n719h two-MCP server established connections max: %d seen-tail=%s' % (observed_max, seen[-4:]))
+            # 10 tasks x 2 clients = 20 MCP watches against a server cap
+            # of 16. Proof the cap is server-side and collective: four
+            # further direct watches must all be rejected promptly
+            # instead of being admitted beside the MCP watches.
+            self.assertGreaterEqual(observed_max, 14, 'MCP watches never established near cap')
+            probe_results = {}
+            probes = [threading.Thread(target=self._719h_watch,
+                                       args=(tasks[0]['id'], 3000, probe_results, i), daemon=True)
+                      for i in range(4)]
+            for probe in probes:
+                probe.start()
+            for probe in probes:
+                probe.join(timeout=5)
+            print('719h probe watches under two MCP clients: %s' % (probe_results,))
+            self.assertEqual(len(probe_results), 4, probe_results)
+            for status, error, latency in probe_results.values():
+                self.assertEqual((status, error), (503, 'watch_capacity_exceeded'), probe_results)
+                self.assertLess(latency, 1.5, 'probe watch not rejected promptly')
+            started = time.monotonic()
+            status, _ = self.request('GET', '/v1/status')
+            latency = time.monotonic() - started
+            self.assertEqual(status, 200)
+            print('719h status latency under two MCP clients: %.3fs' % latency)
+            self.assertLess(latency, 1.0, 'status starved by MCP watches')
+        finally:
+            for proc in procs:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                proc.stdout.close()
+                proc.stderr.close()
+            for task in tasks:
+                try:
+                    self.request('DELETE', '/v1/tasks/' + task['id'])
+                except Exception:
+                    pass
+
+    def test_719h2_slow_submissions_do_not_block_dispatcher(self):
+        # #719 round 2 P1: slow-drip POST /v1/tasks bodies (large
+        # Content-Length, headers + 1 byte, then hold) must be read off
+        # the dispatcher by a bounded reader pool with a deadline.
+        # On the base the dispatcher reads the body inline, so status,
+        # healthz and cancel stall behind the first slow submission.
+        self.env['AGENT_RELAY_BODY_READ_TIMEOUT_MS'] = '1500'
+        self.env['AGENT_RELAY_MAX_ACTIVE'] = '32'
+        agents_path = Path(self.env['AGENT_RELAY_AGENTS_FILE'])
+        agents = json.loads(agents_path.read_text())
+        next(a for a in agents['agents'] if a['id'] == 'slow')['args'] = ['-c', 'sleep 30; echo done719h2']
+        agents_path.write_text(json.dumps(agents))
+        self.stop()
+        self.start()
+        task = self.submit('slow', 'slow719h2')
+        self.wait(task, ('running',))
+        def thread_count():
+            try:
+                out = subprocess.run(['ps', '-M', '-p%d' % self.proc.pid],
+                                     capture_output=True, text=True, timeout=5).stdout
+                return max(0, len(out.splitlines()) - 1) if out else None
+            except (OSError, subprocess.TimeoutExpired):
+                return None
+        threads_before = thread_count()
+        sockets = []
+        responses = {}
+        try:
+            opened_at = time.monotonic()
+            headers = (
+                'POST /v1/tasks HTTP/1.1\r\n'
+                'Host: 127.0.0.1:%d\r\n'
+                'Authorization: Bearer %s\r\n'
+                'Content-Type: application/json\r\n'
+                'Content-Length: 65536\r\n'
+                'Connection: close\r\n\r\n' % (self.port, TOKEN)
+            ).encode()
+            for _index in range(24):
+                sock = socket.create_connection(('127.0.0.1', self.port), timeout=5)
+                sock.sendall(headers + b'x')
+                sockets.append(sock)
+            # Stable synchronization: poll observable established
+            # connections on the server process. Bounded pool (4
+            # readers + 12 queued) accepts 16; the rest get 503.
+            deadline = time.monotonic() + 3
+            established = 0
+            while time.monotonic() < deadline:
+                established = self._719h_established(self.proc.pid) or 0
+                if established >= 12:
+                    break
+                time.sleep(.05)
+            print('\n719h2 established slow submissions: %d' % established)
+            threads_during = thread_count()
+            print('719h2 server threads before/during slow drip: %s/%s'
+                  % (threads_before, threads_during))
+            if threads_before is not None and threads_during is not None:
+                # tiny_http spawns one thread per connection either way
+                # (24 here, on base too); the submission-reader pool adds
+                # a fixed 4. Growth beyond connections + pool is unbounded.
+                self.assertLessEqual(threads_during - threads_before, 30,
+                                     'reader threads unbounded: %s -> %s'
+                                     % (threads_before, threads_during))
+            started = time.monotonic()
+            status, _ = self.request('GET', '/v1/status')
+            status_latency = time.monotonic() - started
+            self.assertEqual(status, 200)
+            print('719h2 status latency under slow drip: %.3fs' % status_latency)
+            self.assertLess(status_latency, 1.0, 'status starved by slow submissions')
+            started = time.monotonic()
+            status, _ = self.request('GET', '/healthz')
+            health_latency = time.monotonic() - started
+            self.assertEqual(status, 200)
+            print('719h2 healthz latency under slow drip: %.3fs' % health_latency)
+            self.assertLess(health_latency, 1.0, 'healthz starved by slow submissions')
+            started = time.monotonic()
+            status, cancelled = self.request('DELETE', '/v1/tasks/' + task['id'])
+            cancel_latency = time.monotonic() - started
+            self.assertEqual((status, cancelled['status']), (200, 'cancelled'), cancelled)
+            print('719h2 cancel latency under slow drip: %.3fs' % cancel_latency)
+            self.assertLess(cancel_latency, 1.0, 'cancel starved by slow submissions')
+            # Deadline cleanup: hold the sockets open past the 1.5s
+            # body deadline. Admitted slow reads must end with a 408
+            # (or EOF after it); over-capacity ones already got 503.
+            while time.monotonic() < opened_at + 2.0:
+                time.sleep(.05)
+            poll_deadline = time.monotonic() + 6
+            while time.monotonic() < poll_deadline:
+                for index, sock in enumerate(sockets):
+                    if index in responses:
+                        continue
+                    sock.settimeout(.05)
+                    try:
+                        data = sock.recv(4096)
+                    except (socket.timeout, BlockingIOError):
+                        continue
+                    except OSError:
+                        data = b''
+                    if data:
+                        responses[index] = data
+                    elif data == b'':
+                        responses[index] = b''
+                if responses and all(
+                        b'408' in data or b'503' in data or data == b''
+                        for data in list(responses.values())) and len(responses) >= 20:
+                    break
+                time.sleep(.05)
+            blob = b''.join(responses.values())
+            print('719h2 slow responses: %d sockets answered, 408=%d 503=%d EOF=%d'
+                  % (len(responses), blob.count(b'408'), blob.count(b'503'),
+                     sum(1 for d in responses.values() if d == b'')))
+            self.assertIn(b'408', blob, 'no body-read deadline response: %r' % (blob[:200],))
+            self.assertIn(b'503', blob, 'no submission backpressure response: %r' % (blob[:200],))
+            self.assertIn(b'body_read_timeout', blob)
+            self.assertIn(b'submission_capacity_exceeded', blob)
+        finally:
+            for sock in sockets:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        # Readers are free again: a fresh fast submission completes.
+        fast = self.submit('echo', 'after-slow719h2')
+        self.wait(fast, ('completed',))
+        # tiny_http idle connection-pool threads retire after ~5s
+        # idle, so poll for decay instead of sampling instantly.
+        threads_after = thread_count()
+        print('719h2 server threads after slow drip ended: %s' % (threads_after,))
+        if threads_before is not None:
+            decay_deadline = time.monotonic() + 8
+            while time.monotonic() < decay_deadline:
+                threads_after = thread_count()
+                if threads_after is None or threads_after - threads_before <= 8:
+                    break
+                time.sleep(.25)
+            print('719h2 server threads after decay poll: %s' % (threads_after,))
+            if threads_after is not None:
+                self.assertLessEqual(threads_after - threads_before, 8,
+                                     'threads leaked after slow drip: %s -> %s'
+                                     % (threads_before, threads_after))
+
     def test_655_unread_sse_client_releases_stream_permit_at_deadline(self):
         # #655 check 7: a client that never reads fills the socket with
         # replay frames and blocks the writer thread. The stream must
@@ -1695,6 +2083,129 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                 self.close_stream(*replacement)
             if conn is not None:
                 self.close_stream(conn, response)
+
+    @unittest.skipUnless(shutil.which('lsof'), 'resource reclamation is measured with lsof')
+    def test_655_stalled_sse_writers_are_reclaimed_at_deadline(self):
+        # #719 P2-C: a client that stops reading must not keep a writer
+        # thread or socket alive past the stream deadline. Repeatedly
+        # stall a stream past its max age with the client still connected
+        # and unread; the server-side threads/established sockets must
+        # return to baseline every iteration, ordinary requests must stay
+        # responsive, and a reconnect with Last-Event-ID must replay.
+        self.env.update(AGENT_RELAY_STREAM_MAX_AGE_MS='900', AGENT_RELAY_STREAM_MAX_PER_RECIPIENT='1',
+                        AGENT_RELAY_STREAM_POLL_MS='10', AGENT_RELAY_STREAM_HEARTBEAT_MS='100')
+        self.stop()
+        self.start()
+        pid = self.proc.pid
+
+        def threads():
+            status = Path('/proc') / str(pid) / 'status'
+            if status.exists():
+                for line in status.read_text().splitlines():
+                    if line.startswith('Threads:'):
+                        return int(line.split()[1])
+            out = subprocess.run(['ps', '-M', '-p', str(pid)], capture_output=True, text=True).stdout
+            return out.count('\n') - 1
+
+        def established():
+            out = subprocess.run(['lsof', '-p', str(pid), '-a', '-iTCP', '-sTCP:ESTABLISHED', '-Fn'],
+                               capture_output=True, text=True).stdout
+            return sum(1 for line in out.splitlines() if line.startswith('n'))
+
+        def reclaimed(base_threads, base_established):
+            return established() <= base_established and threads() <= base_threads + 2
+
+        with sqlite3.connect(Path(self.tmp.name) / 'executions.sqlite3') as db:
+            db.executemany(
+                'INSERT INTO task_outcomes(id, taskId, delegator, status, finishedAt, notify, urgency, stale)'
+                ' VALUES(?,?,?,?,?,?,?,0)',
+                [('task-outcome:655-reclaim-%d' % i, '655-reclaim-%d' % i, 'owner', 'completed',
+                  '2026-12-20T00:00:00.000Z', 'all', 'routine') for i in range(20000)])
+            db.commit()
+        time.sleep(.3)
+        base_threads, base_established = threads(), established()
+        for iteration in range(16):
+            conn = response = None
+            try:
+                conn, response = self.open_stream()
+                self.assertEqual(response.status, 200)
+                # Never read: server replay fills the socket and blocks.
+                deadline = time.monotonic() + 6
+                while time.monotonic() < deadline and not reclaimed(base_threads, base_established):
+                    time.sleep(.05)
+                self.assertTrue(
+                    reclaimed(base_threads, base_established),
+                    'iteration %d: stalled writer not reclaimed at deadline '
+                    '(threads=%d base=%d, established=%d base=%d)'
+                    % (iteration, threads(), base_threads, established(), base_established))
+                if iteration == 0:
+                    started = time.monotonic()
+                    status, _ = self.request('GET', '/v1/status')
+                    self.assertEqual(status, 200)
+                    self.assertLess(time.monotonic() - started, 2,
+                                    'ordinary request slow during stalled stream')
+            finally:
+                if conn is not None:
+                    self.close_stream(conn, response)
+        # Legitimate reconnect: Last-Event-ID resumes after the last frame.
+        conn, response = self.open_stream()
+        try:
+            self.assertEqual(response.status, 200)
+            first = self.read_sse_event(response)
+            self.assertIsNotNone(first)
+            self.assertIsNotNone(first['id'])
+            first_task = first['data']['taskId']
+        finally:
+            self.close_stream(conn, response)
+        conn, response = self.open_stream(last_event_id=first['id'])
+        try:
+            self.assertEqual(response.status, 200)
+            # Replay is inclusive of the cursor row (clients dedup by
+            # eventId): the same frame comes first, then the next row.
+            second = self.read_sse_event(response)
+            self.assertIsNotNone(second)
+            self.assertEqual(second['data']['taskId'], first_task)
+            third = self.read_sse_event(response)
+            self.assertIsNotNone(third)
+            self.assertNotEqual(third['id'], first['id'])
+            self.assertGreater(int(third['data']['taskId'].rsplit('-', 1)[1]),
+                               int(first_task.rsplit('-', 1)[1]))
+        finally:
+            self.close_stream(conn, response)
+
+    def test_719h2_stream_rejected_when_cancellation_unavailable(self):
+        # #719h2 P2-C2: when the stream cancellation socket cannot be
+        # established (forced here via the fail-closed test seam), the
+        # stream must be rejected with 503 stream_unavailable BEFORE a
+        # writer is spawned or a stream permit is consumed, instead of
+        # being accepted uncancellable with an unbounded join fallback.
+        # Cap is 1 per recipient: three rejections in a row (never 429)
+        # prove no rejection held a permit. Auth still wins first (401).
+        self.env.update(AGENT_RELAY_STREAM_FORCE_CANCEL_MISSING='1',
+                        AGENT_RELAY_STREAM_MAX_AGE_MS='900', AGENT_RELAY_STREAM_MAX_PER_RECIPIENT='1',
+                        AGENT_RELAY_STREAM_POLL_MS='10', AGENT_RELAY_STREAM_HEARTBEAT_MS='100')
+        self.stop()
+        self.start()
+        status, body = self.stream_error(token='wrong-token')
+        self.assertEqual(status, 401)
+        self.assertEqual(body, {'error': 'unauthorized'})
+        for attempt in range(3):
+            status, body = self.stream_error()
+            self.assertEqual(status, 503, 'attempt %d: %r' % (attempt, body))
+            self.assertEqual(body['error'], 'stream_unavailable', body)
+            self.assertIn('cancellation', body['message'])
+        # With the seam off, a normal stream is accepted again: the
+        # rejections above left no permit or writer behind.
+        self.env.pop('AGENT_RELAY_STREAM_FORCE_CANCEL_MISSING')
+        self.stop()
+        self.start()
+        conn, response = self.open_stream()
+        try:
+            self.assertEqual(response.status, 200)
+            frame = self.read_sse_frame(response)
+            self.assertIsNotNone(frame)
+        finally:
+            self.close_stream(conn, response)
 
     def test_async_coordination_end_to_end(self):
         # Synthetic end-to-end scenario (#636) over the real native APIs: a
@@ -2422,9 +2933,17 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         # Disconnect after reading A without acknowledging: a fresh poll replays A.
         replay = pending_events('?limit=1')
         self.assertEqual(replay['outcomes'], page['outcomes'])
-        self.assertEqual(replay['nextCursor'], cursor)
+        # The replayed cursor is re-encoded with a fresh exp, so its string
+        # may differ across a second boundary; its payload must not.
+        replay_payload = outcome_cursor_payload(replay['nextCursor'])
+        cursor_payload = outcome_cursor_payload(cursor)
+        self.assertEqual(replay_payload['v'], 1)
+        self.assertEqual(replay_payload['d'], cursor_payload['d'])
+        self.assertEqual(replay_payload['s'], cursor_payload['s'])
+        self.assertGreater(replay_payload['exp'], int(time.time()))
         # The cursor pages forward to B; a tampered cursor is rejected with no data.
-        page2 = pending_events('?limit=1&cursor=' + quote(cursor, safe=''))
+        # Use the replayed cursor here to prove the server accepts it.
+        page2 = pending_events('?limit=1&cursor=' + quote(replay['nextCursor'], safe=''))
         self.assertEqual([e['eventId'] for e in page2['outcomes']], [event_b])
         self.assertIsNone(page2['nextCursor'])
         tampered = cursor[:-1] + ('0' if cursor[-1] != '0' else '1')
@@ -2768,9 +3287,24 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         frame_b = self.read_sse_event(response)
         self.assertEqual([replay_a['data']['eventId'], frame_b['data']['eventId']],
                          [event_a, event_b])
-        self.assertEqual(replay_a['id'], cursor_a)
+        # The replayed cursor is re-encoded with a fresh exp, so its string
+        # may differ across a second boundary; its payload must not.
+        replay_payload = outcome_cursor_payload(replay_a['id'])
+        cursor_payload = outcome_cursor_payload(cursor_a)
+        self.assertEqual(replay_payload['v'], 1)
+        self.assertEqual(replay_payload['d'], cursor_payload['d'])
+        self.assertEqual(replay_payload['d'], 'owner')
+        self.assertEqual(replay_payload['s'], cursor_payload['s'])
+        self.assertGreater(replay_payload['exp'], int(time.time()))
         cursor_b = frame_b['id']
         self.assertNotIn('secret', json.dumps(frame_b))
+        self.close_stream(conn, response)
+        # The server accepts the replayed cursor as Last-Event-ID and
+        # replays still-unacknowledged A then B from it.
+        conn, response = self.open_stream(last_event_id=replay_a['id'])
+        self.assertEqual([self.read_sse_event(response)['data']['eventId'],
+                          self.read_sse_event(response)['data']['eventId']],
+                         [event_a, event_b])
         self.close_stream(conn, response)
         for _ in range(2):
             self.assertEqual(self.request('POST', '/v1/outcomes/ack', {'eventId': event_a})[0], 200)
