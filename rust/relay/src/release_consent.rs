@@ -51,6 +51,9 @@ pub(crate) fn state_dir() -> Result<PathBuf, String> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/state")))
         .ok_or("cannot determine state directory")?;
+    if !base.is_absolute() {
+        return Err("state directory must be an absolute owner path".into());
+    }
     Ok(base.join("agent-relay"))
 }
 pub(crate) fn prepare_state(path: &Path) -> Result<(), String> {
@@ -92,7 +95,7 @@ fn open_private(path: &Path, create: bool) -> Result<File, String> {
     private_file(&f)?;
     Ok(f)
 }
-fn device(state: &Path) -> Result<String, String> {
+pub(crate) fn device(state: &Path) -> Result<String, String> {
     let path = state.join("device-id");
     match OpenOptions::new()
         .write(true)
@@ -356,6 +359,76 @@ pub fn approve(tag: &str, installation: &Path) -> Result<(), String> {
     Ok(())
 }
 
+
+/// Pure worker-context gate for verified approval: any worker, team or
+/// parent-task environment refuses. Pure so tests need no env mutation.
+pub(crate) fn approval_context_allowed(has_worker: bool, has_team: bool, has_parent: bool) -> bool {
+    !has_worker && !has_team && !has_parent
+}
+
+fn worker_context_present() -> bool {
+    !approval_context_allowed(
+        std::env::var_os("AGENT_RELAY_WORKER_TOKEN").is_some(),
+        std::env::var_os("AGENT_RELAY_TEAM_TOKEN").is_some(),
+        std::env::var_os("AGENT_RELAY_PARENT_TASK_ID").is_some(),
+    )
+}
+
+/// Typed-answer core for verified-release approval (CLI surface). Reuses
+/// the strict `check_answers` semantics: exact version, exact 40-hex
+/// commit, exact `approve`; no extra whitespace is trimmed.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn approve_verified_typed(
+    state: &Path,
+    installation: &str,
+    cand: &crate::release_notices::Candidate,
+    typed_version: &str,
+    typed_commit: &str,
+    typed_confirm: &str,
+    now: i64,
+) -> Result<crate::release_notices::Approval, String> {
+    if worker_context_present() {
+        return Err("approval is available only to the relay owner".into());
+    }
+    check_answers(&cand.version, &cand.commit, typed_version, typed_commit, typed_confirm)?;
+    crate::release_notices::approve_verified(
+        state, installation, cand, crate::release_notices::Surface::Cli, now,
+    )
+}
+
+/// Human CLI wrapper: interactive TTY only, prints the exact release
+/// identity, reads the three typed answers, records consent. Nothing is
+/// downloaded or installed here.
+pub(crate) fn approve_release(state: &Path, installation: &str, cand: &crate::release_notices::Candidate, now: i64) -> Result<crate::release_notices::Approval, String> {
+    if worker_context_present() {
+        return Err("approval is available only to the relay owner".into());
+    }
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err("approval needs an interactive terminal; refusing a non-interactive path".into());
+    }
+    println!("Release identity (does not install anything):");
+    for (key, value) in [
+        ("version", cand.version.clone()),
+        ("tag", cand.tag.clone()),
+        ("commit", cand.commit.clone()),
+        ("platform", cand.platform.clone()),
+        ("severity", cand.severity.clone()),
+        ("artifactDigest", cand.artifact_sha256.clone()),
+        ("manifestDigest", cand.manifest_digest.clone()),
+        ("identityDigest", cand.identity_digest.clone()),
+    ] {
+        println!("  {key}: {value}");
+    }
+    if !cand.notes.is_empty() {
+        println!("  notes: {}", cand.notes);
+    }
+    let typed_version = prompt("Type the exact release version to approve: ")?;
+    let typed_commit = prompt("Type the exact 40-character commit to approve: ")?;
+    let typed_confirm = prompt("Type the word approve (this records consent only; nothing is installed): ")?;
+    check_answers(&cand.version, &cand.commit, &typed_version, &typed_commit, &typed_confirm)?;
+    crate::release_notices::approve_verified(state, installation, cand, crate::release_notices::Surface::Cli, now)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,6 +484,38 @@ mod tests {
         }
         assert_eq!(ascii_json(&json!("\u{7f}")), "\"\\u007f\"");
     }
+
+    #[test]
+    fn typed_approval_requires_exact_answers_and_owner_context() {
+        use crate::release_notices::{store_candidate, Candidate};
+        assert!(approval_context_allowed(false, false, false));
+        assert!(!approval_context_allowed(true, false, false));
+        assert!(!approval_context_allowed(false, true, false));
+        assert!(!approval_context_allowed(false, false, true));
+        let state = std::env::temp_dir().join(format!("relay-notices-consent-{}", random_hex().unwrap()));
+        let state = fs::canonicalize(state.parent().unwrap()).unwrap().join(state.file_name().unwrap());
+        let cand = Candidate {
+            repository: "Ami-Khokhar/agent-relay".into(), version: "1.2.0".into(),
+            tag: "v1.2.0".into(), commit: "a".repeat(40), platform: "linux-x86_64".into(),
+            severity: "routine".into(), category: "feature".into(), sequence: 61,
+            metadata_digest: "d".repeat(64), identity_digest: "id-typed".into(),
+            artifact_sha256: "b".repeat(64), manifest_digest: "c".repeat(64),
+            notes: String::new(), expires_at: 4_000_000_000, affected_versions: vec![],
+            data_schema: 1, reads_data_schemas: vec![1],
+            artifact_name: "agent-relay-linux-x86_64.tar.gz".into(), artifact_size: 10,
+        };
+        let now = 1_700_001_000;
+        store_candidate(&state, "/inst", "1.0.0", &cand, now).unwrap();
+        // Each wrong answer is refused and records nothing.
+        for (v, cm, a) in [("1.2.1", "a".repeat(40).as_str(), "approve"), ("1.2.0", "b".repeat(40).as_str(), "approve"), ("1.2.0", "a".repeat(40).as_str(), "yes"), (" 1.2.0", "a".repeat(40).as_str(), "approve")] {
+            assert!(approve_verified_typed(&state, "/inst", &cand, v, cm, a, now).is_err(), "{v} {cm} {a}");
+        }
+        assert_eq!(crate::release_notices::approval_for_activation(&state, "/inst", &cand.identity_digest, now).unwrap_err(), "not_approved");
+        let approval = approve_verified_typed(&state, "/inst", &cand, "1.2.0", &"a".repeat(40), "approve", now).unwrap();
+        assert_eq!(approval.surface, "cli");
+        fs::remove_dir_all(&state).ok();
+    }
+
     #[test]
     fn rejects_unsafe_device_and_state_symlink() {
         use std::os::unix::fs::symlink;
