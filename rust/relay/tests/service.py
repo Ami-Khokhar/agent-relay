@@ -4834,6 +4834,167 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             self.assertEqual(content['text'].encode(), raw)
             self.assertEqual(item['digest'], 'sha256:' + hashlib.sha256(raw).hexdigest())
 
+    def test_pressure_reading_refuses_new_workflows_and_kill_is_owner_only(self):
+        status, reading = self.request('GET', '/v1/pressure')
+        self.assertEqual(status, 200)
+        self.assertEqual(reading['verdict'], 'ok')
+        self.assertEqual(reading['admitBelow'], 'critical')
+        self.assertEqual(reading['guard']['stopsAt'], 'critical')
+        self.assertEqual(self.request('GET', '/v1/pressure', token=None)[0], 401)
+        self.assertEqual(self.request('GET', '/v1/pressure', token='wrong')[0], 403)
+        spec = {'steps': [{'id': 'one', 'agentId': 'echo', 'input': 'ok'}]}
+        self.stop()
+        self.env['AGENT_RELAY_ADMIT_BELOW'] = 'ok'
+        self.start()
+        status, refused = self.request('POST', '/v1/workflows', spec)
+        self.assertEqual(status, 503)
+        self.assertEqual(refused['error'], 'device_pressure')
+        self.assertEqual(refused['pressure']['admitBelow'], 'ok')
+        status, killed = self.request('POST', '/v1/pressure/kill', {})
+        self.assertEqual(status, 200)
+        self.assertEqual(killed['killed'], [])
+        self.assertIn('device_pressure: stopped on request', killed['reason'])
+
+    def test_communication_registry_and_team_wake(self):
+        agents = Path(self.env['AGENT_RELAY_AGENTS_FILE'])
+        config = json.loads(agents.read_text())
+        config['agents'].append({'id': 'silent', 'command': '/bin/echo', 'communication': 'none',
+                                 'readOnly': {'args': ['--read-only']}})
+        config['agents'].append({'id': 'bad-http', 'type': 'http', 'url': 'http://127.0.0.1:9/',
+                                 'communication': 'poll'})
+        agents.write_text(json.dumps(config))
+        self.stop()
+        self.proc = subprocess.Popen([str(BIN), 'serve'], env=self.env,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.proc.wait(timeout=5)
+        self.assertNotEqual(self.proc.returncode, 0)
+        self.proc.stderr.close()
+        self.proc = None
+        config['agents'] = [agent for agent in config['agents'] if agent['id'] != 'bad-http']
+        agents.write_text(json.dumps(config))
+        self.start()
+
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        run = store.create_run('Wake', 'lead', [{'id': 'codex', 'agentId': 'readonly-command'}])
+        run_id = run['id']
+        store.set_phase(run_id, 'lead', 'specification', 'Approved', approved=True)
+        assignment = store.assign(run_id, 'lead', 'codex', 'inspect', purpose='research')
+        status, dispatched = self.request('POST', '/v1/teams/' + run_id + '/dispatch', {
+            'assignmentId': assignment, 'requestId': 'wake-initial'})
+        self.assertIn(status, (200, 202), dispatched)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            attempts = store.list_attempts(run_id)
+            if attempts and attempts[0]['status'] in ('completed', 'failed', 'cancelled', 'timed_out'):
+                break
+            time.sleep(.05)
+        self.assertEqual(attempts[0]['status'], 'completed', attempts)
+        provenance = store.get_dispatch_provenance(run_id, assignment, 1)
+        self.assertIsNotNone(provenance)
+        self.assertGreater(provenance['after_seq'], 0)
+
+        status, sent = self.request('POST', '/v1/teams/' + run_id + '/messages', {
+            'recipientId': 'codex', 'body': 'Please look again', 'kind': 'question'})
+        self.assertEqual(status, 200, sent)
+        self.assertEqual(sent['wake'][0]['status'], 'dispatched', sent)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            attempts = store.list_attempts(run_id)
+            if len(attempts) == 2 and all(a['status'] in ('completed', 'failed', 'cancelled', 'timed_out') for a in attempts):
+                break
+            time.sleep(.05)
+        self.assertEqual(len(attempts), 2)
+        self.assertTrue(all(a['status'] == 'completed' for a in attempts), attempts)
+
+        revision = self.request('GET', '/healthz', token=None)[1]['revision']['commit']
+        drain = {'transactionId': 'wake-drain', 'revision': revision, 'requestId': 'hold'}
+        status, hold = self.request('POST', '/v1/admin/update/drain', drain)
+        self.assertEqual(status, 200, hold)
+        status, sent = self.request('POST', '/v1/teams/' + run_id + '/messages', {
+            'recipientId': 'codex', 'body': 'Review after the drain', 'kind': 'question'})
+        self.assertEqual(status, 200, sent)
+        self.assertEqual(sent['wake'][0]['reason'], 'drain_active', sent)
+        time.sleep(2.5)  # Allow the periodic reconciler to run while admission is closed.
+        self.assertEqual(len(store.list_attempts(run_id)), 2)
+        release = {'transactionId': 'wake-drain', 'revision': revision,
+                   'capability': hold['capability']}
+        self.assertEqual(self.request('DELETE', '/v1/admin/update/drain', release)[0], 200)
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline and len(store.list_attempts(run_id)) < 3:
+            time.sleep(.1)
+        self.assertEqual(len(store.list_attempts(run_id)), 3)
+
+        silent = store.create_run('Silent wake', 'lead', [{'id': 'codex', 'agentId': 'silent'}])
+        silent_id = silent['id']
+        store.set_phase(silent_id, 'lead', 'specification', 'Approved', approved=True)
+        silent_assignment = store.assign(silent_id, 'lead', 'codex', 'inspect', purpose='research')
+        status, dispatched = self.request('POST', '/v1/teams/' + silent_id + '/dispatch', {
+            'assignmentId': silent_assignment, 'requestId': 'silent-initial'})
+        self.assertIn(status, (200, 202), dispatched)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            attempts = store.list_attempts(silent_id)
+            if attempts and attempts[0]['status'] in ('completed', 'failed', 'cancelled', 'timed_out'):
+                break
+            time.sleep(.05)
+        status, sent = self.request('POST', '/v1/teams/' + silent_id + '/messages', {
+            'recipientId': 'codex', 'body': 'Need a person', 'kind': 'question'})
+        self.assertEqual(status, 200, sent)
+        self.assertEqual(sent['wake'][0]['reason'], 'communication_none', sent)
+        self.assertEqual(len(store.list_attempts(silent_id)), 1)
+        blocked = [event for event in store.get_run(silent_id)['events'] if event['kind'] == 'wake_blocked']
+        self.assertEqual(len(blocked), 1)
+
+        store.post_message(run_id, 'lead', 'codex', 'Reconcile this follow-up', kind='question')
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline and len(store.list_attempts(run_id)) < 4:
+            time.sleep(.1)
+        self.assertEqual(len(store.list_attempts(run_id)), 4)
+
+    def test_pressure_guard_stops_a_running_workflow_after_the_hold(self):
+        stubs = Path(self.tmp.name) / 'pressure'
+        stubs.mkdir()
+        (stubs / 'level').write_text('0')
+        (stubs / 'free').write_text('60')
+        (stubs / 'swap').write_text('total = 2048.00M  used = 100.00M  free = 1948.00M')
+        sysctl = stubs / 'sysctl'
+        sysctl.write_text(
+            '#!/bin/sh\n'
+            'case "$2" in\n'
+            '  vm.memory_pressure) cat "' + str(stubs / 'level') + '" ;;\n'
+            '  kern.memorystatus_level) cat "' + str(stubs / 'free') + '" ;;\n'
+            '  vm.swapusage) cat "' + str(stubs / 'swap') + '" ;;\n'
+            '  *) exit 1 ;;\n'
+            'esac\n')
+        sysctl.chmod(0o755)
+        self.stop()
+        self.env.update({
+            'AGENT_RELAY_SYSCTL': str(sysctl),
+            'AGENT_RELAY_PRESSURE_INTERVAL_MS': '100',
+            'AGENT_RELAY_PRESSURE_HOLD_MS': '400',
+        })
+        self.start()
+        status, submitted = self.request('POST', '/v1/workflows', {
+            'steps': [{'id': 'wait', 'agentId': 'slow', 'input': 'long job'}]})
+        self.assertIn(status, (200, 202), submitted)
+        workflow_id = submitted['id']
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            _, view = self.request('GET', '/v1/workflows/' + workflow_id)
+            if view.get('status') == 'running':
+                break
+            time.sleep(.05)
+        (stubs / 'level').write_text('2')
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            _, stopped = self.request('GET', '/v1/workflows/' + workflow_id)
+            if stopped.get('status') == 'cancelled':
+                break
+            time.sleep(.05)
+        self.assertEqual(stopped['status'], 'cancelled', stopped)
+        self.assertTrue(stopped['error'].startswith('device_pressure: '), stopped)
+        self.assertIn('the kernel reports critical memory pressure', stopped['error'])
+
     def test_mcp_delegate(self):
         request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
                    'params': {'name': 'delegate', 'arguments': {'agentId': 'echo', 'input': 'mcp echo', 'waitMs': 5000}}}
