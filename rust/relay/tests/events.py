@@ -22,7 +22,23 @@ class EventServiceTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
         agents = root / 'agents.json'
-        agents.write_text(json.dumps({'agents': [{'id': 'echo', 'command': '/bin/echo'}]}))
+        self.token_file = root / 'worker.token'
+        worker = root / 'hold.py'
+        worker.write_text(
+            'import json, os, sys, time\n'
+            'json.load(sys.stdin)\n'
+            'open(os.environ["TOKEN_FILE"], "w").write('
+            'os.environ["AGENT_RELAY_WORKER_TOKEN"] + "\\n" + '
+            'os.environ["AGENT_RELAY_PARENT_TASK_ID"])\n'
+            'time.sleep(20)\n'
+            'print(json.dumps({"protocolVersion":"relay.adapter/v1",'
+            '"status":"completed","output":"done"}))\n'
+        )
+        agents.write_text(json.dumps({'agents': [
+            {'id': 'echo', 'command': '/bin/echo'},
+            {'id': 'hold', 'type': 'stdio', 'command': sys.executable,
+             'args': [str(worker)], 'env': {'TOKEN_FILE': str(self.token_file)}},
+        ]}))
         sock = socket.socket()
         sock.bind(('127.0.0.1', 0))
         self.port = sock.getsockname()[1]
@@ -34,6 +50,7 @@ class EventServiceTest(unittest.TestCase):
         for key in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN',
                     'AGENT_RELAY_PARENT_TASK_ID', 'AGENT_RELAY_URL'):
             env.pop(key, None)
+        self.env = env
         self.proc = subprocess.Popen([str(BIN), 'serve'], env=env,
                                      stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         self.addCleanup(self.stop)
@@ -118,6 +135,89 @@ class EventServiceTest(unittest.TestCase):
         self.assertEqual(expired, (410, {'error': 'subscription_expired'}))
         denied = self.request('GET', '/v1/events?subscriptionId=' + sub['subscriptionId'], token='wrong')
         self.assertEqual(denied[0], 401)
+
+    def wait_worker(self, task_id):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if self.token_file.exists():
+                lines = self.token_file.read_text().splitlines()
+                if len(lines) >= 2 and lines[1] == task_id:
+                    return lines[0]
+            time.sleep(0.05)
+        self.fail('worker token was not published')
+
+    def wait_status(self, task_id, wanted):
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            status, task = self.request('GET', '/v1/tasks/' + task_id)
+            if status == 200 and task.get('status') == wanted:
+                return task
+            time.sleep(0.05)
+        self.fail('task %s did not reach %s' % (task_id, wanted))
+
+    def test_worker_cannot_reserve_runtime_event_id_or_foreign_inbox(self):
+        status, victim = self.request('POST', '/v1/tasks', {
+            'agentId': 'hold', 'input': 'victim', 'sessionId': 'victim-sess'})
+        self.assertEqual(status, 202, victim)
+        token = self.wait_worker(victim['id'])
+        reserved = self.request('POST', '/v1/events', {
+            'kind': 'custom.x', 'eventId': 'task.completed:' + victim['id'],
+            'payload': {'n': 1}}, token=token)
+        self.assertEqual(reserved[0], 400, reserved)
+        self.assertEqual(reserved[1]['error'], 'reserved_event')
+        status, other = self.request('POST', '/v1/tasks', {
+            'agentId': 'hold', 'input': 'other', 'sessionId': 'other-sess'})
+        self.assertEqual(status, 202, other)
+        other_token = self.wait_worker(other['id'])
+        forged = self.request('POST', '/v1/events', {
+            'kind': 'custom.forged', 'payload': {'x': 1},
+            'taskId': victim['id']}, token=other_token)
+        self.assertEqual(forged[0], 403, forged)
+        inbox = self.request('GET', '/v1/events?subscriptionId=auto:' + victim['id'])
+        self.assertEqual(inbox[0], 200, inbox)
+        self.assertFalse(any(event['kind'] == 'custom.forged' for event in inbox[1]['events']))
+        self.request('DELETE', '/v1/tasks/' + victim['id'])
+        self.request('DELETE', '/v1/tasks/' + other['id'])
+        self.wait_status(victim['id'], 'cancelled')
+        done = self.request('GET', '/v1/events?subscriptionId=auto:' + victim['id'])
+        self.assertIn('task.cancelled', [event['kind'] for event in done[1]['events']])
+
+    def test_restart_records_interrupted_task_event(self):
+        status, task = self.request('POST', '/v1/tasks', {
+            'agentId': 'hold', 'input': 'restart', 'sessionId': 'restart-sess'})
+        self.assertEqual(status, 202, task)
+        self.wait_worker(task['id'])
+        self.stop()
+        self.proc = subprocess.Popen([str(BIN), 'serve'], env=self.env,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                self.request('GET', '/v1/status')
+                break
+            except (OSError, urllib.error.URLError, json.JSONDecodeError):
+                time.sleep(0.05)
+        else:
+            self.fail('daemon did not restart')
+        inbox = self.request('GET', '/v1/events?subscriptionId=auto:' + task['id'])
+        self.assertEqual(inbox[0], 200, inbox)
+        self.assertIn('task.interrupted', [event['kind'] for event in inbox[1]['events']])
+
+    def test_terminal_ack_keeps_unread_events_and_workflow_scope(self):
+        status, task = self.request('POST', '/v1/tasks', {
+            'agentId': 'echo', 'input': 'hello', 'sessionId': 'ack-sess', 'waitMs': 4000})
+        self.assertEqual(status, 200, task)
+        sub = 'auto:' + task['id']
+        inbox = self.request('GET', '/v1/events?subscriptionId=' + sub)
+        kinds = [event['kind'] for event in inbox[1]['events']]
+        self.assertIn('task.queued', kinds)
+        self.assertIn('task.completed', kinds)
+        ack = self.request('POST', '/v1/events/ack', {
+            'subscriptionId': sub, 'eventId': 'task.completed:' + task['id']})
+        self.assertEqual(ack[0], 200, ack)
+        again = self.request('GET', '/v1/events?subscriptionId=' + sub)
+        self.assertEqual(again[0], 200, again)
+        self.assertIn('task.queued', [event['kind'] for event in again[1]['events']])
 
 
 if __name__ == '__main__':

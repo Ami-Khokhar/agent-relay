@@ -381,7 +381,7 @@ fn read_all() -> Result<(), String> {
     }
     Ok(())
 }
-fn active_count() -> usize {
+pub fn active_count() -> usize {
     runs()
         .lock()
         .unwrap()
@@ -470,6 +470,9 @@ pub fn route(
                     }
                 }
             }
+        }
+        if let Some(refusal) = crate::pressure::should_refuse(&crate::pressure::snapshot()) {
+            return (503, refusal);
         }
         if active_count() >= 100 {
             return (503, json!({"error":"workflow_capacity_reached"}));
@@ -684,6 +687,28 @@ pub fn route(
         );
     }
     (404, err("not_found", "Workflow not found"))
+}
+
+pub fn kill_all(reason: &str) -> Vec<Value> {
+    let mut killed = Vec::new();
+    let snapshot: Vec<(String, Run)> = runs()
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(id, run)| (id.clone(), run.clone()))
+        .collect();
+    for (id, run) in snapshot {
+        let mut v = run.lock().unwrap();
+        if ["completed", "failed", "cancelled"].contains(&v["status"].as_str().unwrap_or("")) {
+            continue;
+        }
+        v["_cancel"] = json!(true);
+        v["status"] = json!("cancelled");
+        v["error"] = json!(reason);
+        let _ = persist(&v);
+        killed.push(json!(id));
+    }
+    killed
 }
 
 #[cfg(test)]
