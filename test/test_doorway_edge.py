@@ -38,7 +38,8 @@ class EdgeTests(unittest.TestCase):
             path = root / "broker"
             toy = {"agentId": "local", "cwd": tmp, "input": "private"}
             (root / "profiles.json").write_text(json.dumps({
-                "toy": toy, "safe": dict(toy, doorwayPin="a"*64)}))
+                "toy": toy, "safe": dict(toy, doorwayPin="a"*64),
+                "private": dict(toy, doorwayPin="c"*64)}))
             (root / "profiles.json").chmod(0o600)
             db = stack.enter_context(contextlib.closing(d.connect(root / "doorway.sqlite3")))
             (root / "doorway.sqlite3").chmod(0o600)
@@ -52,9 +53,12 @@ class EdgeTests(unittest.TestCase):
             slow.sendall(b"POST ")
             def call(name, bearer=key, host="relay.example.ts.net", args=None, path="/mcp"):
                 with contextlib.closing(HTTPConnection(*server.server_address, timeout=2)) as client:
+                    headers = {"Host": host, "Content-Type": "application/json"}
+                    if bearer is not None:
+                        headers["Authorization"] = "Bearer " + bearer
                     client.request("POST", path, json.dumps({
                         "jsonrpc": "2.0", "method": "tools/call", "id": 1, "params": {"name": name, "arguments": args or {}}
-                    }), {"Host": host, "Authorization": "Bearer "+bearer, "Content-Type": "application/json"})
+                    }), headers)
                     response = client.getresponse()
                     return response.status, response.read()
             self.assertEqual(call("list_profiles", host="localhost")[0], 403)
@@ -65,15 +69,15 @@ class EdgeTests(unittest.TestCase):
                              {"profiles": ["safe"]})
             self.assertIn(b"tool_not_allowed", call("approve")[1])
             # An expired credential and a missing credential cannot reach the broker.
-            expired = d.issue(db, "expired", ["safe"], d.profiles_at(root), now=1, ttl=1)
+            expired = d.issue(db, "expired", ["safe"], d.profiles_at(root), now=1, ttl=60)
             self.assertEqual(call("list_profiles", expired)[0], 401)
-            self.assertEqual(call("list_profiles", "")[0], 401)
+            self.assertEqual(call("list_profiles", None)[0], 401)
             # A valid scoped key cannot submit an unscoped profile.
             scoped = d.issue(db, "scoped", ["safe"], d.profiles_at(root))
             self.assertIn(b"profile_not_allowed", call("submit_job", scoped,
-                          args={"profile": "toy", "requestId": "r1"})[1])
+                          args={"profile": "private", "requestId": "r1"})[1])
             for path in ("/v1/tasks", "/board", "/artifacts"):
-                self.assertNotEqual(call("list_profiles", path=path)[0], 200)
+                self.assertEqual(call("list_profiles", path=path)[0], 404)
             self.assertEqual(db.execute("SELECT count(*) FROM jobs").fetchone()[0], 0)
             d.revoke(db, "client")
             self.assertEqual(call("list_profiles")[0], 401)

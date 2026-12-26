@@ -75,14 +75,6 @@ There are three tools:
 - `job_status(jobId)`: only the requesting connector's job and enumerated
   status. Doesn't return task IDs from Relay, input/output, logs or artifacts.
 
-The loopback integration test exercises these calls over `/mcp`: two keys see
-only their own profile scopes, one key submits a pending job and receives the
-same job on an idempotent replay, and the other key cannot read its status.
-After an operator approves the exact displayed request, the test records one
-synthetic local dispatch and checks that `job_status` reports the refreshed
-terminal state without exposing the synthetic Relay task ID. It uses no
-external service or tunnel.
-
 A key gets 30 authenticated calls/minute (fixed windows), three active jobs,
 and 4096 total retained request IDs. Pending approvals expire after 15 minutes.
 A replay returns the same job for the same connector/request ID/profile
