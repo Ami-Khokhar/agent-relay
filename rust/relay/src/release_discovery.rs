@@ -7,15 +7,17 @@ const API_URL: &str = "https://api.github.com/repos/Ami-Khokhar/agent-relay/rele
 pub const RELEASES_PAGE_URL: &str = "https://github.com/Ami-Khokhar/agent-relay/releases";
 const RELEASE_URL: &str = "https://github.com/Ami-Khokhar/agent-relay/releases/tag/";
 
-fn regex(pattern: &'static str) -> &'static Regex {
-    static VERSION: OnceLock<Regex> = OnceLock::new();
-    static DECIMAL: OnceLock<Regex> = OnceLock::new();
-    static CONTROL: OnceLock<Regex> = OnceLock::new();
-    match pattern {
-        "version" => VERSION.get_or_init(|| Regex::new(r"^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$").unwrap()),
-        "decimal" => DECIMAL.get_or_init(|| Regex::new(r"^\p{Nd}$").unwrap()),
-        _ => CONTROL.get_or_init(|| Regex::new(r"[\p{Cc}\p{Cf}--[\n\t]]").unwrap()),
-    }
+fn version_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$").unwrap())
+}
+fn decimal_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\p{Nd}$").unwrap())
+}
+fn control_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[\p{Cc}\p{Cf}--[\n\t]]").unwrap())
 }
 
 fn decimal(c: char) -> u32 {
@@ -24,7 +26,7 @@ fn decimal(c: char) -> u32 {
     }
     let mut start = c as u32;
     while start > 0
-        && char::from_u32(start - 1).is_some_and(|p| regex("decimal").is_match(&p.to_string()))
+        && char::from_u32(start - 1).is_some_and(|p| decimal_re().is_match(&p.to_string()))
     {
         start -= 1;
     }
@@ -51,7 +53,7 @@ struct Version {
 }
 impl Version {
     fn parse(value: &str) -> Result<Self, String> {
-        let caps = regex("version")
+        let caps = version_re()
             .captures(value)
             .ok_or("release version is not semantic versioning")?;
         let pre: Vec<String> = caps.get(4).map_or_else(Vec::new, |m| {
@@ -241,7 +243,7 @@ pub fn discover(
             continue;
         }
         let body = release.get("body").and_then(Value::as_str).unwrap_or("");
-        let notes = regex("control").replace_all(body, "");
+        let notes = control_re().replace_all(body, "");
         let truncated = notes.chars().count() > 2000;
         let notes: String = notes.chars().take(2000).collect();
         best = Some((
@@ -358,7 +360,6 @@ mod tests {
         let offer = discover("1.0.0", false, &json!([invalid, release("1.1.0", &notes)])).unwrap();
         assert_eq!(offer["version"], "1.1.0");
         assert_eq!(offer["notes"], format!("a\n\t{}", "x".repeat(1997)));
-        assert_eq!(offer["notes"].as_str().unwrap().chars().count(), 2000);
         assert_eq!(offer["notesTruncated"], false);
         let over = format!("{notes}x");
         let offer = discover("1.0.0", false, &json!([release("1.1.0", &over)])).unwrap();
