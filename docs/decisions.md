@@ -1,5 +1,113 @@
 # Decisions
 
+## Index
+
+Stable IDs for agents. Status is `accepted` unless a later decision supersedes it.
+Read the matching prose section below before changing the named paths.
+
+| ID | Status | Decision | Paths |
+|---|---|---|---|
+| D001 | accepted | Owner history federates read views without replaying work | — |
+| D002 | accepted | Automatic resume is opt-in and the state folder has one writer | — |
+| D003 | accepted | A stopped team edit resumes from its branch tip on a new revision | — |
+| D004 | accepted | Communication capability is declared, recorded, and refused rather than silently degraded | — |
+| D005 | accepted | Ordered roles supersede the single-role worker contract | — |
+| D006 | accepted | A worker's MCP channel is a per-task file, and a read-only team token reaches only the message surface | — |
+| D007 | accepted | Team delivery is a watcher and a non-blocking read, not a resident adapter | — |
+| D008 | accepted | Delegation preferences guide planning and leave approval with the owner | — |
+| D009 | accepted | Named sessions persist grouping labels, not worker conversations (#468) | — |
+| D010 | accepted | Feedback drafts have one length bound: the published field caps | — |
+| D011 | accepted | `?tag=` is a repeatable all-match filter, and `model`/`tags` stay listing-only metadata | — |
+| D012 | accepted | Worker launchability uses an unlocked admission check | — |
+| D013 | accepted | The release-check timer can migrate independently of Relay services | — |
+| D014 | accepted | A failed foreach step keeps its JSON array output | — |
+| D015 | accepted | A resume continues the change feed instead of replaying it | — |
+| D016 | accepted | prepare-activation proves the checkout against the stage receipt's source commit | `scripts/update.sh`, `test/test_safe_update_acceptance.py` |
+| D017 | accepted | Temperature configuration errors stay visible and tests isolate owner probes | — |
+| D018 | accepted | The example network option declares only its enabling value | — |
+| D019 | accepted | Quota labels require task-error diagnostics and contextual HTTP status codes | — |
+| D020 | accepted | Workflow causes prioritize failed steps and diagnostic limit reports | — |
+| D021 | accepted | Pressure admission aliases share validation and cause-neutral refusal advice | — |
+| D022 | accepted | Release discovery is metadata-only | — |
+| D023 | accepted | Scheduled checks only offer release metadata | — |
+| D024 | accepted | The release notice cache serializes whole transactions behind a private sibling lock | — |
+| D025 | accepted | Non-POSIX notice caches retain atomic writes without transaction serialization | — |
+| D026 | accepted | Truncated release notes say so instead of ending mid-sentence | — |
+| D027 | accepted | A foreach step matches fail patterns per item | — |
+| D028 | accepted | Tests never read or consume the device notice cache | `src/mcp_server.py` |
+| D029 | accepted | The release-check timer's units carry no relay environment | `src/release_discovery.py` |
+| D030 | accepted | A state directory that cannot be made private refuses the update | — |
+| D031 | accepted | Release identity is resolved from canonical tag refs and consent is a private device-local record | — |
+| D032 | accepted | The update drain is a server-held shared lock with an opaque, transaction-bound capability | `src/safe_update.py` |
+| D033 | accepted | The holder's acquire may be repeated, and only its creator releases the drain | `src/safe_update.py` |
+| D034 | accepted | The activation transaction is a durable journal and a restart-surviving admission barrier | `src/update_transaction.py` |
+| D035 | accepted | Failed activation rolls back to the exact journaled revision, automatically, with the barrier until it is proven | `src/safe_update.py` |
+| D036 | superseded | A worker carries a role, and the role carries its instructions | — |
+| D037 | accepted | Terminal rollback recovery proves the live drain is gone | — |
+| D038 | accepted | Workflow summary previews stay bounded and selectors are checked before waiting | — |
+| D039 | accepted | Service inspection validates the executable the manager launches | — |
+| D040 | accepted | No MCP call waits unless the caller asks for a wait | — |
+| D041 | accepted | The update check runs when the session loads, and the last attempt is a record, not a log line | `scripts/update.sh`, `scripts/install-service.sh` |
+| D042 | accepted | A running MCP server says when the install changed under it, and never restarts itself | `src/server.py` |
+| D043 | accepted | Systemd environment inspection preserves logical directives | — |
+| D044 | accepted | Fresh instructions keep their original bound and invalid commit metadata stays unknown | — |
+| D045 | accepted | The local commit reader supports full SHA-256 IDs too | — |
+| D046 | accepted | needsPolicy changes admission, not the run outcome | — |
+| D047 | accepted | The installer writes one command into the per-user bin directory | `src/cli.py` |
+| D048 | accepted | The installed command reports the port it was installed with, and install never replaces a foreign file | — |
+| D049 | accepted | Malformed task and workflow text is refused before a codec can turn it into a 500 | — |
+| D050 | accepted | Every write to a live task dict holds LOCK | — |
+| D051 | accepted | A resume takes the same stored-run slot as a submission | — |
+| D052 | accepted | The trusted git allowlist names each platform's own installation | — |
+| D053 | accepted | A timed-out task's error carries both captured streams | — |
+| D054 | accepted | A timed-out wait is reported, never re-issued | — |
+| D055 | accepted | An evicted workflow run keeps its requestId so a replay never repeats its work | — |
+| D056 | accepted | The terminal journal write is ordered by what held admission closed | — |
+| D057 | accepted | Team collaboration separates lead authority from peer discussion | — |
+| D058 | accepted | Team coordination is durable; Git records selected project milestones | — |
+| D059 | accepted | Session replacement is explicit and editing workers have separate worktrees | — |
+| D060 | accepted | Addressed follow-ups use a durable sequence watermark and bounded defaults | — |
+| D061 | accepted | A remote client presents a bearer key, and the relay stores only its hash | — |
+| D062 | accepted | Continuity comes from resuming a harness session, not from a resident process | — |
+| D063 | accepted | A key's grant bounds unattended work, and only a writable grant needs one human yes | — |
+| D064 | accepted | A prefilled feedback link must fit the measured URL ceiling of the issue page | — |
+| D065 | accepted | A Bearer value is refused by shape, not by length alone | — |
+| D066 | accepted | The 2026-11-09 branch audit is resolved, with one branch retained | — |
+| D067 | accepted | Skills over MCP starts as an opt-in local stdio pilot | — |
+| D068 | accepted | A known doorway admission refusal is not an unknown dispatch | — |
+| D069 | accepted | Exercise outbound doorway delivery before introducing a hosted boundary | — |
+| D070 | accepted | Keep cloud job requests on a separate scoped MCP listener | — |
+| D071 | accepted | Pin native workers for public requests | — |
+| D072 | accepted | Run public ingress without the state owner's identity | — |
+| D073 | accepted | Rotate connector identity and retain archived request IDs | — |
+| D074 | accepted | Screen properties of open-ended tasks with TypeSafe Jev | — |
+| D075 | accepted | Explicitly grant screened task text separately from fixed jobs | — |
+| D076 | accepted | Give agents a short test loop before full verification | — |
+| D077 | accepted | Local MCP clients can discover Relay skills by default | — |
+| D078 | accepted | Bind ordinary worker MCP access to its live parent task | — |
+| D079 | accepted | Expose one read-only Relay status snapshot | — |
+| D080 | accepted | Rust native task wait limits | `rust/relay/` |
+| D081 | accepted | Python workflow history in the native relay | `rust/relay/` |
+| D082 | accepted | Native release discovery uses a fixed metadata endpoint | — |
+| D083 | accepted | Resume interrupted native team edits at recorded checkpoints | `rust/relay/` |
+| D084 | accepted | A team request resolves once through a validated reply link | — |
+| D085 | accepted | Notify MCP clients through connection-local task resource subscriptions | — |
+| D086 | accepted | Persist delegated task outcomes for the authenticated recipient | — |
+| D087 | accepted | Outcome replay uses a recipient-bound cursor and per-event acknowledgement | — |
+| D088 | accepted | A bound harness session is identified by a live probe, never by history alone | — |
+| D089 | accepted | Let delegators filter task outcome alerts by notification mode | — |
+| D090 | accepted | Cancel delegated branches through their lineage, without claiming remote stops | — |
+| D091 | accepted | Batch routine alerts and deliver urgent alerts immediately | — |
+| D092 | accepted | Outcome streaming replays the same pending rows over SSE, inclusively | — |
+| D093 | accepted | Outcome delivery surfaces share notification filtering | — |
+| D094 | accepted | A consented idle harness session resumes once per finished outcome, never by replay | — |
+| D095 | accepted | Explicit opt-in steering applies one update to a busy session at most once | — |
+| D096 | accepted | Session dispatch is delegator-bound, ledger-fail-closed and gated against races | — |
+| D097 | accepted | Native manifest validation uses caller-supplied expectations | — |
+| D098 | accepted | Native release staging consumes shared consent | — |
+| D099 | accepted | Native drain rehearsal requires independent staged proof | — |
+| D100 | accepted | Native source activation remains an internal primitive | — |
+| D101 | accepted | Native service boundaries keep environment values private | — |
 ## A team request resolves once through a validated reply link
 
 A thread alone cannot say which of several requests in it a reply answered, so native team messages gain two nullable event columns: `request_kind` (`question`, `blocker`, `review_request`, `request`, derived from `kind` when `requestKind` is omitted) and `reply_to`. A reply names the request event ID, must stay in that thread, must be addressed to the request author, and may come only from the addressed recipient or the lead; the first valid reply resolves that request and a second is refused with `409 request_resolved`, while cross-team targets, non-requests, mismatched threads/recipients, and unauthorized repliers are refused without inserting anything. `GET /v1/teams/{teamId}/requests` (and MCP `get_team_requests`, also available to read-only participants, whose scope this extends by that one read) returns only unresolved requests the caller may see, and automatic relay turns never carry a request kind. Consequence: the link is opt-in native behavior — opening an existing database on a native write backfills legacy participant `question`/`request` rows as requests, the Python server ignores the new fields and keeps no requests endpoint, and a Python-opened request resolves only through a native `replyTo` reply.
