@@ -15,6 +15,7 @@ import http.server
 import threading
 import os
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -26,7 +27,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'test'))
-from relay_helpers import Relay, TOKEN, PYTHON, free_port  # noqa: E402
+from relay_helpers import (Relay, TOKEN, PYTHON, free_port, send_json, start_http_server,  # noqa: E402
+                           stop_http_server)
 from drain import Rehearsal  # noqa: E402,F401
 from transaction_status import Status  # noqa: E402,F401
 from tool_parity import SessionPressureTools, WorkflowEventTools, UpdateFeedbackTools, AdminReload, WorkflowStepFields, Limits, ServerVersion  # noqa: E402,F401
@@ -273,6 +275,70 @@ class Parity(unittest.TestCase):
         self.assertTrue(replies[1]['result']['tools'])
         self.assertEqual(replies[2]['result']['structuredContent'], self.relay.request('GET', '/v1/history/usage')[1])
         self.assertEqual(replies[3]['result']['structuredContent'], self.relay.request('POST', '/v1/inbox/peek', {'recipient': 'owner'})[1])
+
+
+class LocalhostParity(unittest.TestCase):
+    """`localhost` relay URLs, which src/cli.py and src/mcp_server.py accept."""
+
+    def env(self, url, **extra):
+        env = {k: v for k, v in os.environ.items() if not k.startswith(('AGENT_', 'A2A_'))}
+        return dict(env, AGENT_RELAY_URL=url, AGENT_RELAY_TOKEN=TOKEN, A2A_RELAY_AUTOSTART='0', **extra)
+
+    def sessions(self, command, env):
+        p = subprocess.run([*command, 'sessions', 'list'], env=env, capture_output=True, text=True, timeout=15)
+        return p.returncode, p.stdout
+
+    def test_both_clients_reach_a_relay_named_localhost_without_the_proxy(self):
+        relay = Relay({'id': 'echo', 'command': 'x'})
+        self.addCleanup(relay.close)
+        proxied = []
+        proxy, proxy_port = start_http_server(lambda request: (proxied.append(1), send_json(request, 200, {})))
+        self.addCleanup(stop_http_server, proxy)
+        through = f'http://127.0.0.1:{proxy_port}'
+        for spelling in ('localhost', 'LOCALHOST', '[::ffff:127.0.0.1]'):
+            env = self.env(f'http://{spelling}:{relay.port}', http_proxy=through, HTTP_PROXY=through,
+                           ALL_PROXY=through, no_proxy='', NO_PROXY='')
+            with self.subTest(spelling=spelling):
+                # The Python CLI honours proxy settings for owner requests; the native one never does.
+                python = self.sessions([PYTHON, str(ROOT / 'src/cli.py')], self.env(f'http://{spelling}:{relay.port}'))
+                native = self.sessions([str(BINARY)], env)
+                self.assertEqual(native[0], 0)
+                self.assertEqual(python[0], 0)
+                self.assertEqual(json.loads(native[1]), json.loads(python[1]))
+        p = subprocess.run([str(BINARY), 'mcp'], env=self.env(f'http://localhost:{relay.port}', HTTP_PROXY=through),
+                           input=json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                                             'params': {'name': 'list_sessions', 'arguments': {}}}) + '\n',
+                           capture_output=True, text=True, timeout=15)
+        self.assertFalse(json.loads(p.stdout.splitlines()[0])['result'].get('isError'), p.stdout)
+        self.assertEqual(proxied, [])
+
+    def test_localhost_never_sends_the_token_to_another_listener(self):
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.headers.get('authorization'))
+                send_json(self, 200, {'sessions': []})
+
+            def log_message(self, *args):
+                pass
+
+        class V6(http.server.HTTPServer):
+            address_family = socket.AF_INET6
+
+        # A listener on ::1, where `localhost` often resolves first, with no relay on 127.0.0.1.
+        server = V6(('::1', 0), Handler)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True).start()
+        self.addCleanup(server.shutdown)
+        status, _ = self.sessions([str(BINARY)], self.env(f'http://localhost:{server.server_port}'))
+        self.assertNotEqual(status, 0)
+        self.assertEqual(seen, [])
+
+    def test_a_native_relay_listening_on_localhost_is_reached_by_that_name(self):
+        relay = NativeRelay({'id': 'echo', 'command': 'x'}, env={'AGENT_RELAY_HOST': 'localhost'})
+        self.addCleanup(relay.close)
+        self.assertEqual(self.sessions([str(BINARY)], self.env(f'http://localhost:{relay.port}'))[0], 0)
 
 
 class ReleaseDiscoveryParity(unittest.TestCase):

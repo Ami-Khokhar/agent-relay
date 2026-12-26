@@ -1791,7 +1791,9 @@ pub fn run() -> Result<(), String> {
     if env("AGENT_RELAY_STATE_DIR", "A2A_RELAY_STATE_DIR").is_none() {
         std::env::set_var("AGENT_RELAY_STATE_DIR", &state);
     }
-    let server = Arc::new(Server::http((host.as_str(), port)).map_err(|e| e.to_string())?);
+    // Clients take `localhost` as 127.0.0.1, as src/server.py binds it.
+    let address = if host == "localhost" { "127.0.0.1" } else { &host };
+    let server = Arc::new(Server::http((address, port)).map_err(|e| e.to_string())?);
     fs::create_dir_all(&state).map_err(|e| e.to_string())?;
     let team_state = Arc::new(state.clone());
     let team_auth = Arc::new(std::sync::Mutex::new(crate::team_auth::TeamAuth::default()));

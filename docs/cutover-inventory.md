@@ -109,8 +109,8 @@ moves without this document changing with it.
   `AGENT_RELAY_TOKEN_FILE`); ledger
   `~/.local/state/agent-relay/executions.sqlite3`.
 - **Missing behavior:** nothing installs the binary as `agent-relay` in
-  `~/.local/bin`. The Rust client refuses `localhost` and any non-loopback relay
-  URL; it needs a numeric loopback address. `info` prints
+  `~/.local/bin`. The Rust client refuses any non-loopback relay URL,
+  and connects to 127.0.0.1 for `localhost` without resolving it. `info` prints
   `checkout: none` with the binary path. Output was not compared flag by flag
   for this inventory.
 - **Smoke command:** `HOME=$(mktemp -d) AGENT_RELAY_PORT=43199 python3 src/cli.py info`
@@ -232,7 +232,7 @@ The list is in the order the work should be done.
 1. `agent-relay serve`: finish the read-only sandbox, the workflow step fields, the `/healthz` limits and `SIGHUP` reload (in progress on #698).
 2. `agent-relay serve`: decide how it serves the `/board/` page and picks up the Python state directory (#698).
 3. `agent-relay mcp`: add relay autostart and the six artifact tools (#698).
-4. `agent-relay` command: install the binary as the wrapper and handle configs that use `localhost` (#698).
+4. `agent-relay` command: install the binary as the wrapper (#698).
 5. `artifactd`: check the `Host` header before anything runs it by default (#776).
 6. `artifactd`: package it and install it as a service (#698).
 7. `install-native-service.sh`: add an upgrade path from the Python service that keeps state, installs the wrapper, offers a health check and does not take the Funnel Doorway's port (#698).
