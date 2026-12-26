@@ -32,6 +32,7 @@ mod team_prompt;
 mod team_recovery;
 mod team_resume;
 mod team_tools;
+mod team_wake;
 mod team_worktree;
 mod teams;
 mod workflow_run;

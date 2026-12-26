@@ -1411,6 +1411,77 @@ print(json.dumps({"protocolVersion":"relay.adapter/v1","status":"completed","out
         self.assertEqual(killed['killed'], [])
         self.assertIn('device_pressure: stopped on request', killed['reason'])
 
+    def test_communication_registry_and_team_wake(self):
+        agents = Path(self.env['AGENT_RELAY_AGENTS_FILE'])
+        config = json.loads(agents.read_text())
+        config['agents'].append({'id': 'silent', 'command': '/bin/echo', 'communication': 'none',
+                                 'readOnly': {'args': ['--read-only']}})
+        config['agents'].append({'id': 'bad-http', 'type': 'http', 'url': 'http://127.0.0.1:9/',
+                                 'communication': 'poll'})
+        agents.write_text(json.dumps(config))
+        self.stop()
+        self.proc = subprocess.Popen([str(BIN), 'serve'], env=self.env,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.proc.wait(timeout=5)
+        self.assertNotEqual(self.proc.returncode, 0)
+        self.proc.stderr.close()
+        self.proc = None
+        config['agents'] = [agent for agent in config['agents'] if agent['id'] != 'bad-http']
+        agents.write_text(json.dumps(config))
+        self.start()
+
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        run = store.create_run('Wake', 'lead', [{'id': 'codex', 'agentId': 'readonly-command'}])
+        run_id = run['id']
+        store.set_phase(run_id, 'lead', 'specification', 'Approved', approved=True)
+        assignment = store.assign(run_id, 'lead', 'codex', 'inspect', purpose='research')
+        status, dispatched = self.request('POST', '/v1/teams/' + run_id + '/dispatch', {
+            'assignmentId': assignment, 'requestId': 'wake-initial'})
+        self.assertIn(status, (200, 202), dispatched)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            attempts = store.list_attempts(run_id)
+            if attempts and attempts[0]['status'] in ('completed', 'failed', 'cancelled', 'timed_out'):
+                break
+            time.sleep(.05)
+        self.assertEqual(attempts[0]['status'], 'completed', attempts)
+        provenance = store.get_dispatch_provenance(run_id, assignment, 1)
+        self.assertIsNotNone(provenance)
+        self.assertGreater(provenance['after_seq'], 0)
+
+        status, sent = self.request('POST', '/v1/teams/' + run_id + '/messages', {
+            'recipientId': 'codex', 'body': 'Please look again', 'kind': 'question'})
+        self.assertEqual(status, 200, sent)
+        self.assertEqual(sent['wake'][0]['status'], 'dispatched', sent)
+        self.assertEqual(len(store.list_attempts(run_id)), 2)
+
+        silent = store.create_run('Silent wake', 'lead', [{'id': 'codex', 'agentId': 'silent'}])
+        silent_id = silent['id']
+        store.set_phase(silent_id, 'lead', 'specification', 'Approved', approved=True)
+        silent_assignment = store.assign(silent_id, 'lead', 'codex', 'inspect', purpose='research')
+        status, dispatched = self.request('POST', '/v1/teams/' + silent_id + '/dispatch', {
+            'assignmentId': silent_assignment, 'requestId': 'silent-initial'})
+        self.assertIn(status, (200, 202), dispatched)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            attempts = store.list_attempts(silent_id)
+            if attempts and attempts[0]['status'] in ('completed', 'failed', 'cancelled', 'timed_out'):
+                break
+            time.sleep(.05)
+        status, sent = self.request('POST', '/v1/teams/' + silent_id + '/messages', {
+            'recipientId': 'codex', 'body': 'Need a person', 'kind': 'question'})
+        self.assertEqual(status, 200, sent)
+        self.assertEqual(sent['wake'][0]['reason'], 'communication_none', sent)
+        self.assertEqual(len(store.list_attempts(silent_id)), 1)
+        blocked = [event for event in store.get_run(silent_id)['events'] if event['kind'] == 'wake_blocked']
+        self.assertEqual(len(blocked), 1)
+
+        store.post_message(run_id, 'lead', 'codex', 'Reconcile this follow-up', kind='question')
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline and len(store.list_attempts(run_id)) < 3:
+            time.sleep(.1)
+        self.assertEqual(len(store.list_attempts(run_id)), 3)
+
     def test_mcp_delegate(self):
         request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
                    'params': {'name': 'delegate', 'arguments': {'agentId': 'echo', 'input': 'mcp echo', 'waitMs': 5000}}}
