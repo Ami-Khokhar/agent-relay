@@ -45,6 +45,20 @@ accepting the request does not prove the daemon started or authenticated; check
 its user service status. Run `./install-native-service.sh uninstall` to remove
 the service definition while retaining credentials and state.
 
+Add `--artifacts` to the install command to also run `artifactd serve` as its
+own user service (`com.agent-relay.native.artifacts` or
+`agent-relay-native-artifacts.service`), on loopback ports 43126 and 43127. It
+uses artifactd's default state folder and lock, which are the Python artifact
+service's, so published artifacts are there without a migration. The installer
+refuses while either port is in use: stop the Python artifact service first
+(`launchctl bootout gui/$(id -u)/com.agent-relay.artifacts`, or `systemctl
+--user disable --now agent-relay-artifacts.service`; on macOS it returns at the
+next login until its plist is removed). `artifactd` does not yet check the
+`Host` header (#776), which the Python server does. The native relay service
+keeps its own `XDG_STATE_HOME`, so it does not read this store. To add the
+service to an existing install, run `uninstall` and install again. `uninstall`
+removes both services.
+
 For a manual switch, retain the old extracted package, token file, registry,
 port, and native state; back up the state before changing binaries. Stop and
 uninstall the native service with the old package's installer, then run the new

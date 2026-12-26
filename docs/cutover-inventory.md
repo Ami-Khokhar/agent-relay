@@ -48,18 +48,21 @@ moves without this document changing with it.
   this script (pinned by
   `test_default_installer_installs_python_runtime_not_native`).
 - **Rust replacement:** this is the replacement for section 1:
-  `./install-native-service.sh install --token-file PATH --agents-file PATH [--port PORT]`
+  `./install-native-service.sh install --token-file PATH --agents-file PATH [--port PORT] [--artifacts]`
   and `... uninstall`, run from the archive that `scripts/package-native.sh`
   builds (`agent-relay` and `artifactd`). The default port is 43125.
 - **State location:** launchd `~/Library/LaunchAgents/com.agent-relay.native.plist`
   or systemd `~/.config/systemd/user/agent-relay-native.service`; daemon state
   `~/.local/state/agent-relay-native-service`, with its `xdg` subdirectory set
   as `XDG_STATE_HOME`; token and registry are the files named on the command
-  line.
+  line. With `--artifacts`, also
+  `~/Library/LaunchAgents/com.agent-relay.native.artifacts.plist` or
+  `~/.config/systemd/user/agent-relay-native-artifacts.service`, running
+  `artifactd serve` on its default ports and state folder (section 8).
 - **Missing behavior:** it refuses to replace an existing definition, so
   reinstall is uninstall then install. It has no doctor or health check and
-  says that authenticated startup was not verified. It installs no CLI wrapper,
-  no artifact service and no timer. It does not carry over Python state. Its
+  says that authenticated startup was not verified. It installs no CLI wrapper
+  and no timer, and the artifact service only when `--artifacts` is given. It does not carry over Python state. Its
   default port 43125 is also the default port of the Funnel Doorway
   (section 9). The published release 0.3.1 carries no native archive, so the
   owner has to build one.
@@ -183,9 +186,15 @@ moves without this document changing with it.
   relay daemon also reads that store for inbox and history.
 - **State location:** `${AGENT_ARTIFACTS_DIR:-${XDG_STATE_HOME:-~/.local/state}/agent-relay/artifacts}`.
   The native service sets its own `XDG_STATE_HOME` (section 2), so it reads a
-  different store unless `AGENT_ARTIFACTS_DIR` points at this one.
-- **Missing behavior:** `artifactd` is not installed as a service;
-  `package-native.sh` only ships it beside `agent-relay`.
+  different store unless `AGENT_ARTIFACTS_DIR` points at this one. The
+  `artifactd` service of section 2 sets neither variable, so it uses the Python
+  service's store: the same `<slug>/artifact.json` and
+  `<slug>/versions/N.html` files and the same `flock` on `.lock`
+  (`rust/src/store.rs`, `src/artifact_store.py`). Nothing is migrated. The
+  installer refuses while either port answers, so stop the Python artifact
+  service first.
+- **Missing behavior:** `artifactd` is installed as a service only with
+  `--artifacts`.
 - **Smoke command:** `cargo test --locked --manifest-path rust/Cargo.toml`; on a
   real install, `curl -sS http://127.0.0.1:43126/healthz`.
 
@@ -225,9 +234,8 @@ The list is in the order the work should be done.
 
 1. `agent-relay serve`: decide how it picks up the Python state directory (#698).
 2. `agent-relay` command: install the binary as the wrapper (#698).
-3. `artifactd`: install it as a service (#698).
-4. `install-native-service.sh`: add an upgrade path from the Python service that keeps state, installs the wrapper, offers a health check and does not take the Funnel Doorway's port (#698).
-5. `scripts/package-native.sh` and releases: provision the production signing key and publish a signed release that carries native archives (#751).
-6. `scripts/update.sh` and the update timer: replace pull and restart with the release flow, and remove the old timer during the switch (#698, #751).
-7. `setup.sh`: provide setup without Python, with registrations that start `agent-relay mcp` (#698).
-8. `funnel_doorway` and `doorway_edge`: port them or decide that they stay in Python (#698, #544).
+3. `install-native-service.sh`: add an upgrade path from the Python service that keeps state, installs the wrapper, offers a health check and does not take the Funnel Doorway's port (#698).
+4. `scripts/package-native.sh` and releases: provision the production signing key and publish a signed release that carries native archives (#751).
+5. `scripts/update.sh` and the update timer: replace pull and restart with the release flow, and remove the old timer during the switch (#698, #751).
+6. `setup.sh`: provide setup without Python, with registrations that start `agent-relay mcp` (#698).
+7. `funnel_doorway` and `doorway_edge`: port them or decide that they stay in Python (#698, #544).
