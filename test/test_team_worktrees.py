@@ -204,6 +204,19 @@ class TeamWorktreeTests(unittest.TestCase):
         self.assertEqual(point["commit"], merge)
         self.assertIn(".env", point["unsafe"])
 
+    def test_checkpoint_for_sees_a_secret_under_a_path_git_would_quote(self):
+        first = self.provision("worker")
+        for folder in ("caf\u00e9", 'a"b'):
+            with self.subTest(folder=folder):
+                Path(first["cwd"], folder).mkdir()
+                Path(first["cwd"], folder, ".env").write_text("SECRET=1\n")
+                self.git_run(first["cwd"], "add", folder)
+                self.commit(first["cwd"], "checkpoint")
+                point = checkpoint_for(
+                    {"source_repo": str(self.source), "base_commit": self.base,
+                     "branch": first["branch"], "worktree": first["cwd"]}, self.git)
+                self.assertIn(folder + "/.env", point["unsafe"])
+
     def test_prune_keeps_an_unrelated_missing_worktree_when_the_owned_one_is_healthy(self):
         first = self.provision("worker")
         other = self.root / "other"
