@@ -1735,7 +1735,7 @@ fn respond_json(req: tiny_http::Request, status: u16, body: Value) {
 }
 
 /// The named registry, else the user's, else the one in the checkout, as src/server.py picks.
-fn registry_path() -> Result<PathBuf, String> {
+pub(crate) fn registry_path() -> Result<PathBuf, String> {
     if let Some(named) =
         crate::client::env_first(&["AGENT_RELAY_AGENTS_FILE", "A2A_AGENTS_FILE"])
     {

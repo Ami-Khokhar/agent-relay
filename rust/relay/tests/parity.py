@@ -15,7 +15,9 @@ import http.client
 import http.server
 import threading
 import os
+import re
 import resource
+import shlex
 import shutil
 import signal
 import socket
@@ -1318,6 +1320,142 @@ class SandboxParity(unittest.TestCase):
             results.append(self.probe(relay, relay.wait_task(body['attempt']['task_id'])))
         self.assertEqual([results[1][key] for key in ('cwd', 'token', 'port')], ['denied', 'denied', 'allowed'])
         self.assertEqual(results[1], results[0])
+
+
+class SetupParity(unittest.TestCase):
+    """`agent-relay setup` for someone who has only the binary, in a HOME with a space in it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve() / 'a b'
+        self.home = self.root / 'home'
+        self.home.mkdir(parents=True)
+        self.binary = self.root / "it's here" / 'agent-relay'
+        self.binary.parent.mkdir()
+        shutil.copy2(BINARY, self.binary)
+        self.registry = self.home / '.config/agent-relay/agents.json'
+        self.command = self.home / '.local/bin/agent-relay'
+
+    def env(self, **extra):
+        base = {k: v for k, v in os.environ.items() if not k.startswith(('AGENT_', 'A2A_'))}
+        return dict(base, HOME=str(self.home), PATH='/usr/bin:/bin', **extra)
+
+    def setup_(self, *args, env=None):
+        done = subprocess.run([str(self.binary), 'setup', *args], env=env or self.env(),
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout
+
+    def tree(self):
+        return {str(path): (path.lstat().st_mtime_ns, path.lstat().st_mode)
+                for path in self.home.rglob('*')}
+
+    def test_a_first_run_makes_a_private_registry_the_daemon_serves_and_a_second_changes_nothing(self):
+        out = self.setup_()
+        self.assertEqual(self.registry.read_bytes(), (ROOT / 'config/agents.example.json').read_bytes())
+        self.assertEqual(self.registry.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.registry.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(os.readlink(self.command), str(self.binary))
+        self.assertIn(f'export PATH="{self.command.parent}:$PATH"', out)
+        self.assertNotIn('nothing changed', out)
+        before = self.tree()
+        self.assertIn('nothing changed', self.setup_())
+        self.assertEqual(self.tree(), before)
+        on_path = self.setup_(env=dict(self.env(), PATH=f'{self.command.parent}:/usr/bin'))
+        self.assertNotIn('not on your PATH', on_path)
+        port = free_port()
+        daemon = subprocess.Popen([str(self.command), 'serve'], stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, env=self.env(
+                                      AGENT_RELAY_PORT=str(port), AGENT_RELAY_TOKEN=TOKEN,
+                                      AGENT_RELAY_STATE_DIR=str(self.root / 'state')))
+        self.addCleanup(lambda: (daemon.kill(), daemon.wait()))
+        request = urllib.request.Request(f'http://127.0.0.1:{port}/v1/agents',
+                                         headers={'Authorization': 'Bearer ' + TOKEN})
+        deadline = time.time() + 15
+        while True:
+            try:
+                with urllib.request.urlopen(request, timeout=2) as response:
+                    break
+            except OSError:
+                self.assertLess(time.time(), deadline, 'the daemon never served the example')
+                time.sleep(.05)
+
+    def test_what_is_already_there_is_never_touched(self):
+        self.registry.parent.mkdir(parents=True)
+        self.registry.write_text('mine')
+        self.command.parent.mkdir(parents=True)
+        wrapper = '#!/bin/sh\n# installed by agent-relay scripts/install-service.sh\nexec true\n'
+        for text, said in ((wrapper, "it is the Python relay's command"),
+                           ('#!/bin/sh\necho foreign\n', "it is not this binary's link"),
+                           (None, "it is not this binary's link")):
+            with self.subTest(command=text):
+                if text is None:
+                    self.command.symlink_to(self.root / 'gone')
+                else:
+                    self.command.write_text(text)
+                before = self.tree()
+                out = self.setup_()
+                self.assertIn(f'left {self.command}: {said}. To switch, remove it', out)
+                self.assertIn(f'registry present: {self.registry}', out)
+                self.assertEqual(self.tree(), before)
+                self.command.unlink()
+        self.registry.unlink()
+        self.registry.symlink_to(self.root / 'absent')
+        self.assertIn(f'left {self.registry}', self.setup_())
+        self.assertFalse((self.root / 'absent').exists())
+        self.registry.unlink()
+        named = self.root / 'named.json'
+        out = self.setup_(env=self.env(AGENT_RELAY_AGENTS_FILE=str(named)))
+        self.assertIn(f'registry named by the environment: {named}', out)
+        self.assertFalse(self.registry.exists())
+
+    def test_every_printed_registration_starts_a_server_that_answers(self):
+        out = self.setup_()
+        claude = shlex.split(re.search(r'^ +(claude mcp add .*)$', out, re.M).group(1))
+        generic = [json.loads(line)['mcpServers']['agent-relay']
+                   for line in out.splitlines() if line.strip().startswith('{ "mcpServers"')]
+        codex = re.search(r'command = (.*)\n +args = (.*)\n', out)
+        opencode = re.search(r'"command": (\[.*\]),\n', out)
+        commands = [claude[claude.index('--') + 1:], json.loads(opencode.group(1)),
+                    [json.loads(codex.group(1)), *json.loads(codex.group(2))],
+                    *([entry['command'], *entry['args']] for entry in generic)]
+        self.assertEqual(len(commands), 5)
+        self.assertEqual(commands, [[str(self.binary), 'mcp']] * 5)
+        request = {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {}}
+        done = subprocess.run(commands[0], input=json.dumps(request) + '\n', env=self.env(),
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(json.loads(done.stdout)['result']['serverInfo']['name'], 'agent-relay', done.stderr)
+
+    def test_no_secret_is_printed_and_only_the_owner_may_run_it(self):
+        for name in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID'):
+            done = subprocess.run([str(self.binary), 'setup'], env=self.env(**{name: 'x'}),
+                                  capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(done.returncode, 0, name)
+            self.assertIn('only to the relay owner', done.stderr)
+        self.assertEqual(self.tree(), {})
+        self.registry.parent.mkdir(parents=True)
+        (self.registry.parent / 'token').write_text('file-secret')
+        out = self.setup_(env=self.env(AGENT_RELAY_TOKEN='env-secret'))
+        self.assertNotIn('secret', out)
+
+    def test_install_skill_copies_the_embedded_skill_and_keeps_edits(self):
+        roots = [self.home / name / 'skills/agent-relay' for name in ('.claude', '.codex', '.agents')]
+        roots[1].parent.mkdir(parents=True)
+        roots[1].symlink_to(self.root / 'elsewhere')
+        self.setup_()
+        self.assertFalse(roots[0].exists())
+        self.setup_('--install-skill')
+        source = ROOT / 'skills/agent-relay'
+        for root in (roots[0], roots[2]):
+            for name in ('SKILL.md', 'references/adapters.md', 'references/api.md', 'references/use-cases.md'):
+                self.assertEqual((root / name).read_bytes(), (source / name).read_bytes())
+        self.assertFalse((self.root / 'elsewhere').exists())
+        (roots[0] / 'SKILL.md').write_text('edited')
+        out = self.setup_('--install-skill')
+        self.assertIn(f"left {roots[0] / 'SKILL.md'}: it differs", out)
+        self.assertEqual((roots[0] / 'SKILL.md').read_text(), 'edited')
+        self.assertIn('nothing changed', out)
 
 
 class InfoParity(unittest.TestCase):

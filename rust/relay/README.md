@@ -14,6 +14,16 @@ python3 tests/parity.py
 
 The parity test expects the relay test helpers in the repository (`test/relay_helpers.py`), Python, and a working Cargo build at `target/debug/agent-relay`. It exercises selected live API calls, offline inspection, worker-context refusal, MCP tool listing, task delegation, and bound-worker MCP.
 
+## Set up from the native package
+
+Run `./agent-relay setup` from the directory where the package will stay. It:
+
+- creates `~/.config/agent-relay/agents.json` (owner-only) from the example registry built into the binary, when there is no registry; an existing one is never touched;
+- links `~/.local/bin/agent-relay` to this binary, so an update that replaces the binary in place is picked up, and warns when that folder is not on `PATH`. An existing file or link there, the Python relay's command included, is left alone: remove it and run `setup` again to switch;
+- prints the MCP registration for Claude Code, Codex, OpenCode, Pi and omp, with this binary's absolute path and `mcp`.
+
+`setup --install-skill` also copies the built-in agent-relay skill into `~/.claude/skills`, `~/.codex/skills` and `~/.agents/skills`, leaving any file that differs. `setup` asks nothing, starts nothing, contacts nothing and prints no token; a second run says `nothing changed`. Like other owner commands it is refused in worker and team contexts.
+
 ## Portable native archive
 
 From the repository root, run `scripts/package-native.sh --output-dir DIR` to

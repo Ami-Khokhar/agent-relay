@@ -78,6 +78,7 @@ mod service;
 mod session_capability;
 mod session_resume;
 mod sessions;
+mod setup;
 mod skills;
 mod task_resources;
 mod tasks;
@@ -134,6 +135,12 @@ enum Command {
     },
     Inspect(Inspect),
     Mcp,
+    /// Create the registry and the `agent-relay` command, and print the MCP registrations
+    Setup {
+        /// Also copy the agent-relay skill into each client's skill folder
+        #[arg(long)]
+        install_skill: bool,
+    },
     Preferences(preferences_cli::Preferences),
     Release {
         #[command(subcommand)]
@@ -1054,6 +1061,11 @@ fn run_with(
         }
         Command::Preferences(p) => {
             preferences_cli::run(p)?;
+            return Ok(());
+        }
+        Command::Setup { install_skill } => {
+            owner()?;
+            setup::run(install_skill)?;
             return Ok(());
         }
         Command::Mcp => {
