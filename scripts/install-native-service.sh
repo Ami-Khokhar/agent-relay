@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Opt-in per-user native service. Does not modify Python services or state.
 set -euo pipefail
-usage() { printf 'Usage: %s install --token-file PATH --agents-file PATH [--port PORT] [--artifacts] | uninstall\n' "${0##*/}"; }
+usage() { printf 'Usage: %s install --token-file PATH --agents-file PATH [--port PORT] [--artifacts] | uninstall\nExit 3: installed, but a service does not answer /healthz.\n' "${0##*/}"; }
 for key in AGENT_RELAY_WORKER_TOKEN AGENT_RELAY_TEAM_TOKEN AGENT_RELAY_PARENT_TASK_ID; do
   if [ "${!key+x}" ]; then printf 'Owner context required\n' >&2; exit 1; fi
 done
@@ -55,7 +55,7 @@ if [ "$operation" = uninstall ]; then
   printf 'Native service removed; state and credentials were retained.\n'
   exit 0
 fi
-token_file= agents_file= artifacts= port=43125
+token_file= agents_file= artifacts= port=43131
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --token-file) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; token_file=$2; shift 2 ;;
@@ -104,11 +104,14 @@ check_free() {
     if launchctl print "gui/$uid/$id" >/dev/null 2>&1; then printf 'Native service identity already loaded\n' >&2; exit 1; fi
   fi
 }
+command -v curl >/dev/null 2>&1 || { printf 'curl is required to check the services\n' >&2; exit 1; }
+answers() { curl --noproxy '*' --silent --fail --output /dev/null --max-time 1 "http://127.0.0.1:$1/healthz"; }
 check_free "$unit"
+# Otherwise the health check below could be answered by another process.
+! answers "$port" || { printf 'Something already answers on port %s; stop it or choose --port.\n' "$port" >&2; exit 1; }
 if [ -n "$artifacts" ]; then
   check_free "$artifacts_unit"
   [ "$port" != "$artifact_port" ] && [ "$port" != "$content_port" ] || { printf 'Port %s belongs to the artifact service\n' "$port" >&2; exit 1; }
-  command -v curl >/dev/null 2>&1 || { printf 'curl is required to check the artifact ports\n' >&2; exit 1; }
   for used in "$artifact_port" "$content_port"; do
     status=0
     curl --noproxy '*' --silent --output /dev/null --max-time 2 "http://127.0.0.1:$used/" || status=$?
@@ -245,4 +248,18 @@ if [ -n "$artifacts" ] && ! activate "$artifacts_tmp" "$artifacts_unit"; then
   exit 1
 fi
 printf 'Service manager accepted the request; keep the package binary at %s\n' "$binary"
-printf 'Authenticated startup was not verified; check the user service status.\n'
+# Waits about ten seconds for a new service. Nothing is removed when it is silent.
+check_health() {
+  local attempt
+  for ((attempt = 0; attempt < 20; attempt++)); do
+    if answers "$2"; then printf '%s answers /healthz on port %s.\n' "$1" "$2"; return 0; fi
+    sleep 0.5
+  done
+  printf '%s does not answer /healthz on port %s; it stays installed. Check the user service status.\n' "$1" "$2" >&2
+  return 1
+}
+status=0
+check_health 'Relay service' "$port" || status=3
+[ -z "$artifacts" ] || check_health 'Artifact service' "$artifact_port" || status=3
+printf 'Authenticated startup was not verified; /healthz needs no token.\n'
+exit "$status"

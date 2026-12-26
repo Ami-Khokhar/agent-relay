@@ -39,10 +39,13 @@ After extracting the archive, a non-root owner can opt in to a separate user
 service with `./install-native-service.sh install --token-file /absolute/token
 --agents-file /absolute/agents.json`. Provide an owner-only token file and a
 native agent registry before running it. The package must remain at the same
-path. The service uses loopback port 43125 by default (`--port` overrides it),
-a separate native state directory, and a separate service identity. The manager
-accepting the request does not prove the daemon started or authenticated; check
-its user service status. Run `./install-native-service.sh uninstall` to remove
+path. The service uses loopback port 43131 by default (`--port` overrides it),
+a separate native state directory, and a separate service identity. `agent-relay
+serve` run by hand is different: it still defaults to 43124, the Python relay's
+port. The installer needs `curl`, refuses a port that already answers, and then
+waits about ten seconds for `GET /healthz`. If a service stays silent it says
+so and exits 3, leaving it installed; check its user service status. An answer
+does not prove that the daemon authenticates requests. Run `./install-native-service.sh uninstall` to remove
 the service definition while retaining credentials and state.
 
 Add `--artifacts` to the install command to also run `artifactd serve` as its
@@ -105,14 +108,14 @@ chmod 700 "$RELAY_DIR"
 RELAY_TOKEN=$(openssl rand -hex 32)
 printf '%s\n' '{"agents":[{"id":"echo","command":"/bin/echo"}]}' > "$RELAY_DIR/agents.json"
 export AGENT_RELAY_HOST=127.0.0.1
-export AGENT_RELAY_PORT=43125
+export AGENT_RELAY_PORT=43199
 export AGENT_RELAY_TOKEN="$RELAY_TOKEN"
 export AGENT_RELAY_AGENTS_FILE="$RELAY_DIR/agents.json"
 export AGENT_RELAY_STATE_DIR="$RELAY_DIR/state"
 target/debug/agent-relay serve
 ```
 
-In a second shell, set `AGENT_RELAY_URL=http://127.0.0.1:43125` and `AGENT_RELAY_TOKEN` to the generated token to use this daemon.
+In a second shell, set `AGENT_RELAY_URL=http://127.0.0.1:43199` and `AGENT_RELAY_TOKEN` to the generated token to use this daemon.
 
 The daemon also accepts `AGENT_RELAY_MAX_BODY_BYTES` (default 1048576). `A2A_RELAY_*` aliases are supported for server settings. `GET /healthz` is unauthenticated and reports the `limits` in force, under the names src/server.py uses. The team board page under `/board/` is unauthenticated too: it is built into the binary and asks for the token itself. `AGENT_RELAY_MAX_WAIT_MS` (default 600000) bounds one wait; the daemon refuses to start unless it is a positive integer. Some limits are fixed here and differ from the Python defaults (`maxOutputBytes` 1048576, `maxWorkflows` 100 unfinished runs, `maxSteps` 64, `maxForEach` 32, `taskRetentionMs` null). `/v1/` endpoints require the configured token. Keep tasks and lifecycle state separate from the Python relay; inbox stores are shared when the daemon points at the Python relay's state directory: they do not coordinate tasks or share lifecycle. It has no autostart or cutover mechanism.
 
@@ -389,7 +392,7 @@ Run the installed package's `agent-relay` (the executable named by the service
 definition) with the native service's loopback URL and token:
 
 ```sh
-export AGENT_RELAY_URL=http://127.0.0.1:43125
+export AGENT_RELAY_URL=http://127.0.0.1:43131
 export AGENT_RELAY_TOKEN_FILE=/absolute/path/to/token
 agent-relay release prepare-native --tag 1.2.3 --package /absolute/extracted-package
 agent-relay release apply-native --transaction-id update-...

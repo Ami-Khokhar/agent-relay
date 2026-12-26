@@ -2799,6 +2799,10 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         manager.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$FAKE_MANAGER_LOG"\n'
                            'case "$*" in *" show "*) echo not-found;; esac\nexit 0\n')
         manager.chmod(0o755)
+        # This manager starts nothing. The port answers once the definition is written.
+        curl = fake / 'curl'
+        curl.write_text('#!/bin/sh\n[ -e "$HOME/.config/systemd/user/agent-relay-native.service" ] || exit 7\n')
+        curl.chmod(0o755)
         env = dict(self.env, HOME=str(home), PATH=str(fake) + os.pathsep + os.environ['PATH'],
                    FAKE_MANAGER_LOG=str(log))
         for key in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID'):

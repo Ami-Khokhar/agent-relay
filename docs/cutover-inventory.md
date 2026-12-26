@@ -50,7 +50,10 @@ moves without this document changing with it.
 - **Rust replacement:** this is the replacement for section 1:
   `./install-native-service.sh install --token-file PATH --agents-file PATH [--port PORT] [--artifacts]`
   and `... uninstall`, run from the archive that `scripts/package-native.sh`
-  builds (`agent-relay` and `artifactd`). The default port is 43125.
+  builds (`agent-relay` and `artifactd`). The default port is 43131. The
+  installer waits about ten seconds for `GET /healthz` of each service it
+  installed, says whether it answers and exits 3 if one does not. It needs
+  `curl`, and refuses a port that already answers.
 - **State location:** launchd `~/Library/LaunchAgents/com.agent-relay.native.plist`
   or systemd `~/.config/systemd/user/agent-relay-native.service`; daemon state
   `~/.local/state/agent-relay-native-service`, with its `xdg` subdirectory set
@@ -60,11 +63,10 @@ moves without this document changing with it.
   `~/.config/systemd/user/agent-relay-native-artifacts.service`, running
   `artifactd serve` on its default ports and state folder (section 8).
 - **Missing behavior:** it refuses to replace an existing definition, so
-  reinstall is uninstall then install. It has no doctor or health check and
-  says that authenticated startup was not verified. It installs no CLI wrapper
-  and no timer, and the artifact service only when `--artifacts` is given. It does not carry over Python state. Its
-  default port 43125 is also the default port of the Funnel Doorway
-  (section 9). The published release 0.3.1 carries no native archive, so the
+  reinstall is uninstall then install. It has no doctor, and its health check
+  does not authenticate. It installs no CLI wrapper
+  and no timer, and the artifact service only when `--artifacts` is given. It does not carry over Python state. The
+  published release 0.3.1 carries no native archive, so the
   owner has to build one.
 - **Smoke command:** `python3 rust/relay/tests/service_install.py` (temporary
   `HOME` and a fake service manager).
@@ -234,7 +236,7 @@ The list is in the order the work should be done.
 
 1. `agent-relay serve`: decide how it picks up the Python state directory (#698).
 2. `agent-relay` command: install the binary as the wrapper (#698).
-3. `install-native-service.sh`: add an upgrade path from the Python service that keeps state, installs the wrapper, offers a health check and does not take the Funnel Doorway's port (#698).
+3. `install-native-service.sh`: add an upgrade path from the Python service that keeps state and installs the wrapper (#698).
 4. `scripts/package-native.sh` and releases: provision the production signing key and publish a signed release that carries native archives (#751).
 5. `scripts/update.sh` and the update timer: replace pull and restart with the release flow, and remove the old timer during the switch (#698, #751).
 6. `setup.sh`: provide setup without Python, with registrations that start `agent-relay mcp` (#698).

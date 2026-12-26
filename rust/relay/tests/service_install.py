@@ -40,8 +40,13 @@ class NativeServiceInstall(unittest.TestCase):
                     file.write_text('#!/bin/sh\n' + body + '\n')
                     file.chmod(0o755)
                 command('uname', 'echo ' + platform)
-                # Stands in for the port probe: 7 is curl's "connection refused".
-                command('curl', 'for last; do :; done\ncase "$last" in *":${BUSY_PORT:-none}/"*) exit 0;; esac\nexit 7')
+                # Stands in for the port probes: a service answers once its definition
+                # exists. 7 is curl's "connection refused".
+                command('curl', 'for last; do :; done\n'
+                        'case "$last" in *":${BUSY_PORT:-none}/"*) exit 0;; *":${DEAD_PORT:-none}/"*) exit 7;; esac\n'
+                        'for file in "$HOME"/.config/systemd/user/agent-relay-native* "$HOME"/Library/LaunchAgents/com.agent-relay.native*; do\n'
+                        '  [ ! -e "$file" ] || exit 0\ndone\nexit 7')
+                command('sleep', 'exit 0')
                 command('systemctl', 'printf "%s\\n" "$*" >> "$FAKE_MANAGER_LOG"\ncase "$*" in *" show "*) echo not-found;; *" enable --now "*"-artifacts.service") [ "${FAIL_ARTIFACTS:-0}" != 1 ] || exit 1;; *" enable --now "*) [ "${FAIL_INSTALL:-0}" != 1 ] || exit 1;; *" disable --now "*) [ "${FAIL_CLEAN:-0}" != 1 ] || exit 1;; esac')
                 command('launchctl', 'printf "%s\\n" "$*" >> "$FAKE_MANAGER_LOG"\ncase "$*" in *"/com.agent-relay.native"|*"/com.agent-relay.native.artifacts") exit 1;; bootstrap*artifacts.plist) [ "${FAIL_ARTIFACTS:-0}" != 1 ] || exit 1;; bootstrap*) [ "${FAIL_INSTALL:-0}" != 1 ] || exit 1;; esac\nexit 0')
                 if platform == 'Darwin' and os.uname().sysname != 'Darwin':
@@ -90,8 +95,17 @@ class NativeServiceInstall(unittest.TestCase):
                     self.assertTrue(unit.exists())
                     self.assertIn('definition retained', failed.stderr)
                     self.assertEqual(run('uninstall').returncode, 0)
+                taken = run(*args, context=dict(env, BUSY_PORT='43131'))
+                self.assertIn('Something already answers on port 43131', taken.stderr)
+                self.assertFalse(unit.exists())
+                silent = run(*args, context=dict(env, DEAD_PORT='43131'))
+                self.assertEqual(silent.returncode, 3, silent.stderr)
+                self.assertIn('Relay service does not answer /healthz on port 43131', silent.stderr)
+                self.assertTrue(unit.exists(), 'a silent service is reported, not removed')
+                self.assertEqual(run('uninstall').returncode, 0)
                 result = run(*args)
                 self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('Relay service answers /healthz on port 43131', result.stdout)
                 self.assertIn('Authenticated startup was not verified', result.stdout)
                 contents = unit.read_text()
                 self.assertNotIn('fixture-secret-should-not-appear', contents)
@@ -106,7 +120,7 @@ class NativeServiceInstall(unittest.TestCase):
                     self.assertEqual(config['ProgramArguments'], [str(binary.resolve()), 'serve'])
                 else:
                     self.assertIn('UnsetEnvironment=AGENT_RELAY_TOKEN A2A_RELAY_TOKEN', contents)
-                    self.assertIn('AGENT_RELAY_PORT=43125', contents)
+                    self.assertIn('AGENT_RELAY_PORT=43131', contents)
                     self.assertIn('percent%%', contents)
                     analyzer = shutil.which('systemd-analyze')
                     if analyzer and os.uname().sysname == 'Linux':
@@ -151,6 +165,7 @@ class NativeServiceInstall(unittest.TestCase):
         result = run(*args, context=dict(env, AGENT_ARTIFACTS_ALLOW_REMOTE='1',
                                          AGENT_ARTIFACTS_HOST='0.0.0.0', AGENT_ARTIFACTS_DIR='/elsewhere'))
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('Artifact service answers /healthz on port 43126', result.stdout)
         contents = other.read_text()
         self.assertNotIn('AGENT_ARTIFACTS_DIR', contents)
         self.assertNotIn('0.0.0.0', contents)
@@ -169,6 +184,13 @@ class NativeServiceInstall(unittest.TestCase):
             self.assertNotIn('ALLOW_REMOTE=', contents)
         self.assertEqual(run('uninstall').returncode, 0)
         self.assertFalse(unit.exists() or other.exists())
+        # The fake probe treats 43126 as dead only after the port check has passed.
+        silent = run(*args, context=dict(env, DEAD_PORT='43126'))
+        self.assertEqual(silent.returncode, 3, silent.stderr)
+        self.assertIn('Artifact service does not answer /healthz on port 43126', silent.stderr)
+        self.assertIn('Relay service answers', silent.stdout)
+        self.assertTrue(unit.exists() and other.exists())
+        self.assertEqual(run('uninstall').returncode, 0)
 
         # An unrelated file or a symlink under the artifact name is left alone,
         # and so is everything else.
