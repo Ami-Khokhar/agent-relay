@@ -8,6 +8,7 @@ from native_update import NativeUpdate, NativeUpdateRegressions
 from release_rehearsal import ReleaseRehearsal
 from release_updates import ReleaseUpdates
 from signed_publish import SignedPublish
+from update_flow import UpdateFlow
 import base64
 import json
 import sqlite3
