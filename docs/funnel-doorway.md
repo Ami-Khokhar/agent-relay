@@ -140,6 +140,22 @@ The broker checks credentials, scopes and profile isolation. It has no approval,
 dispatch or owner API operation. Stop the local toy listener before using this
 port. Never map Funnel to the toy or owner port.
 
+`test/test_funnel_doorway.py` includes a provider-free integration proof using
+separate broker and ingress servers, a temporary Unix socket, loopback MCP and
+a disposable synthetic Relay worker. The servers run as test threads under one
+test account, so this proves the interface flow and socket exchange, not the
+separate-account permission boundary. It checks initialization and tool
+discovery, scoped listing, pending submission, idempotent replay, cross-key
+status refusal, approval of the exact inspected request, one local dispatch,
+and terminal status through refresh. It uses no Funnel mapping or external
+service.
+
+Run the focused proof with:
+
+```sh
+python3 scripts/verify.py test/test_funnel_doorway.py -k split_ingress_broker_scoped_mcp_approval_and_status
+```
+
 Both services cap active exchanges at eight with eight queued connections.
 The HTTP deadline is three seconds and broker sessions have a four second cap
 on socket I/O. Monitor process exits and a local authenticated MCP ping using a

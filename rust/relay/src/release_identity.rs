@@ -142,6 +142,15 @@ fn resolve<F: FnMut(&str, bool) -> Result<Vec<u8>, String>>(
         raw,
     ))
 }
+/// Download one release asset by its GitHub asset id (used for the signed
+/// release-metadata envelope asset; never a package artifact).
+pub(crate) fn fetch_asset(id: u64) -> Result<Vec<u8>, String> {
+    if id == 0 {
+        return Err("invalid release asset id".into());
+    }
+    fetch(&format!("{BASE}/releases/assets/{id}"), true)
+}
+
 pub fn inspect(tag: &str) -> Result<Value, String> {
     Ok(resolve(tag, fetch)?.0)
 }

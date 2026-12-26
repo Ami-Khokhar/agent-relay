@@ -20,6 +20,7 @@ from urllib.request import Request, urlopen
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
 import server
+import teams
 from teams import TeamStore
 
 
@@ -665,14 +666,15 @@ class TeamExecutionAPI(unittest.TestCase):
         self.assertEqual(server.TEAM_STORE.get_run(run_id)["assignments"][0]["revision"], 1)
 
     def test_auto_resume_records_one_time_limit_block(self):
-        run_id, _, _ = self.interrupted_edit(True, commit=True,
-                                             limits={"max_elapsed_seconds": 1})
-        time.sleep(1.1)
-        view = server.TEAM_STORE.get_run(run_id)
-        self.assertEqual(server._auto_resume(server.TEAM_STORE, view), [])
-        self.assertEqual(server._auto_resume(server.TEAM_STORE, view), [])
-        events = [event for event in server.TEAM_STORE.get_run(run_id)["events"]
-                  if event["kind"] == "resume_blocked"]
+        run_id, _, _ = self.interrupted_edit(True, commit=True)
+        # Setup must finish before the limit; expire the window only for resume.
+        expired = time.time() + 3601
+        with mock.patch.object(teams, "_now", return_value=expired):
+            view = server.TEAM_STORE.get_run(run_id)
+            self.assertEqual(server._auto_resume(server.TEAM_STORE, view), [])
+            self.assertEqual(server._auto_resume(server.TEAM_STORE, view), [])
+            events = [event for event in server.TEAM_STORE.get_run(run_id)["events"]
+                      if event["kind"] == "resume_blocked"]
         self.assertEqual(len(events), 1)
         self.assertEqual(json.loads(events[0]["body"])["reason"], "time_limit")
 

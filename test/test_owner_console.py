@@ -91,6 +91,45 @@ class ConsoleTests(unittest.TestCase):
         self.assertFalse(console.team_metadata(missing)[0])
         self.assertFalse(missing.exists())
 
+    def test_summary_shows_only_unanswered_user_questions(self):
+        import sqlite3
+        with sqlite3.connect(self.teams) as db:
+            db.execute("INSERT INTO events(id,run_id,kind,actor,body,created) VALUES(?,?,?,?,?,?)",
+                       ("q1", self.team, "user_question", "lead", "Choose a date", 1))
+            db.execute("INSERT INTO events(id,run_id,kind,actor,body,created) VALUES(?,?,?,?,?,?)",
+                       ("q2", self.team, "user_question", "lead", "Already answered", 2))
+            db.executemany("INSERT INTO user_questions(event_id,answer_event_id) VALUES(?,?)",
+                           [("q1", None), ("q2", "answer")])
+        self.sign_in()
+        status, body, _ = self.call("GET", "/summary")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["questions"], [{"id": "q1", "teamId": self.team}])
+        self.assertNotIn("Choose a date", str(body))
+        self.state.show_text = True
+        status, body, _ = self.call("GET", "/summary")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["questions"], [{"id": "q1", "teamId": self.team, "question": "Choose a date"}])
+        self.assertNotIn("fictional private content", str(body))
+
+    def test_closing_a_team_takes_its_questions_off_the_waiting_list(self):
+        self.store.ask_user_question(self.team, "lead", "Ship on Friday?")
+        self.sign_in()
+        self.assertEqual(len(self.call("GET", "/summary")[1]["questions"]), 1)
+        self.store.close_run(self.team, "lead", "Done")
+        self.assertEqual(self.call("GET", "/summary")[1]["questions"], [])
+
+    def test_summary_exposes_read_only_trace_metadata(self):
+        first = self.store.assign(self.team, "lead", "worker", "private assignment")
+        self.sign_in()
+        status, body, _ = self.call("GET", "/summary")
+        self.assertEqual(status, 200)
+        task = body["tasks"][0]
+        self.assertEqual((task["id"], task["teamId"], task["participant"], task["status"]),
+                         (first, self.team, "worker", "not_started"))
+        self.assertEqual(task["dependencies"], [])
+        self.assertIsInstance(task["updatedAt"], (int, float))
+        self.assertNotIn("private assignment", str(body))
+
     def test_permission_expiry_replacement_and_one_time_reveal(self):
         self.sign_in()
         request = {"name": "demo", "profiles": ["toy"], "ttlSeconds": 300}

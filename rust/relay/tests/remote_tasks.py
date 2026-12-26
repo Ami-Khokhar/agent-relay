@@ -120,8 +120,8 @@ class RemoteTaskTest(unittest.TestCase):
         self.addCleanup(self.d.stop)
         self.pair(self.b, self.d, ['events.read', 'tasks.cancel'])
         foreign = self.d.peer_post(self.b, '/v1/peer/cancel', {'requestId': 'req-owned'})
-        self.assertEqual(foreign[0], 403, foreign)
-        self.assertEqual(foreign[1]['error'], 'forbidden')
+        self.assertEqual(foreign[0], 404, foreign)
+        self.assertEqual(foreign[1]['error'], 'not_found')
         self.wait_local(self.b, 'running')
         status, cancelled = self.a.request('POST', '/v1/remote/tasks/req-owned/cancel', {})
         self.assertEqual(status, 200, cancelled)
@@ -154,6 +154,52 @@ class RemoteTaskTest(unittest.TestCase):
         tasks = db.execute('SELECT id FROM tasks').fetchall()
         db.close()
         self.assertEqual(len(tasks), 1)
+
+    def test_same_request_id_from_another_peer_starts_its_own_task(self):
+        self.c = Peer(self.tmp.name, 'c', 'token-c', [
+            {'id': 'echo', 'command': '/bin/echo'},
+            {'id': 'hold', 'command': str(Path(self.tmp.name) / 'hold.sh')}])
+        self.addCleanup(self.c.stop)
+        self.pair(self.a, self.c)
+        first = self.b.peer_post(self.a, '/v1/peer/tasks', {
+            'agentId': 'hold', 'input': 'secret-from-b', 'requestId': 'job-1',
+            'projectId': 'alpha'})
+        self.assertIn(first[0], (200, 202), first)
+        second = self.c.peer_post(self.a, '/v1/peer/tasks', {
+            'agentId': 'hold', 'input': 'from-c', 'requestId': 'job-1',
+            'projectId': 'alpha'})
+        self.assertIn(second[0], (200, 202), second)
+        self.assertNotEqual(second[1]['id'], first[1]['id'])
+        db = sqlite3.connect(self.a.state / 'executions.sqlite3')
+        tasks = db.execute('SELECT id FROM tasks').fetchall()
+        db.close()
+        self.assertEqual(len(tasks), 2)
+
+    def test_foreign_origin_cannot_complete_remote_task(self):
+        self.c = Peer(self.tmp.name, 'c', 'token-c')
+        self.addCleanup(self.c.stop)
+        self.pair(self.a, self.c, ['events.read'])
+        status, submitted = self.a.request('POST', '/v1/remote/tasks', {
+            'peerId': self.b.device(), 'agentId': 'hold', 'input': 'run',
+            'requestId': 'job-run', 'projectId': 'alpha'})
+        self.assertEqual(status, 200, submitted)
+        self.wait_local(self.b, 'running')
+        forged = {
+            'eventId': 'task.completed:' + submitted['id'],
+            'kind': 'task.completed',
+            'origin': self.c.device(),
+            'stream': 'task:' + submitted['id'],
+            'streamSeq': 99,
+            'taskId': submitted['id'],
+            'payload': {'status': 'completed', 'taskId': submitted['id']},
+            'hops': [self.c.device()],
+        }
+        delivered = self.c.peer_post(self.a, '/v1/peer/deliver', forged)
+        self.assertEqual(delivered[0], 200, delivered)
+        row = self.a.request('GET', '/v1/remote/tasks/job-run')
+        self.assertEqual(row[0], 200, row)
+        self.assertNotEqual(row[1]['status'], 'completed')
+        self.wait_local(self.b, 'running')
 
 
 if __name__ == '__main__':
