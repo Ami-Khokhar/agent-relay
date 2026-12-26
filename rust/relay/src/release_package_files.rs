@@ -12,6 +12,8 @@ pub(crate) const SWAP: &str = ".agent-relay-native-swap";
 pub(crate) const LOCK: &str = ".agent-relay-native-swap.lock";
 pub(crate) const DONE: &str = ".agent-relay-native-swap.done";
 pub(crate) const BIN: &str = "agent-relay";
+// The artifact service. Packages built before #698 do not carry it.
+pub(crate) const ARTIFACTD: &str = "artifactd";
 pub(crate) const SUMS: &str = "SHA256SUMS";
 pub(crate) const LIMIT: u64 = 512 * 1024 * 1024;
 
@@ -154,7 +156,8 @@ fn parse_checksums(text: &str) -> Result<Vec<(String, String)>, String> {
             return Err("package checksum inventory is incomplete".into());
         }
     }
-    if entries.len() != REQUIRED_SUMS.len() {
+    let optional = entries.iter().filter(|(n, _)| n.as_str() == ARTIFACTD).count();
+    if entries.len() != REQUIRED_SUMS.len() + optional {
         return Err("package checksum inventory lists unexpected files".into());
     }
     Ok(entries)

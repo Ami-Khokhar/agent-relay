@@ -3,7 +3,7 @@
 //! `release_identity` under `native/<platform>-<arch>/`; checksum files beside
 //! or inside an archive are cross-checked, never trusted on their own.
 #![allow(dead_code)]
-use crate::release_package_files::{digest_ok, hash, open_file, BIN};
+use crate::release_package_files::{digest_ok, hash, open_file, ARTIFACTD, BIN};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -14,8 +14,10 @@ use std::{
 };
 
 pub(crate) const SCHEMA: &str = "agent-relay.native-binding/v1";
-const PACKAGE_FILES: [(&str, &str); 5] = [
-    ("agent-relay", "100755"), ("LICENSE", "100644"), ("README.txt", "100644"),
+// Every entry is required except `ARTIFACTD`: an older release stays a valid
+// target, but a release that lists it must ship it, and the reverse.
+const PACKAGE_FILES: [(&str, &str); 6] = [
+    ("agent-relay", "100755"), (ARTIFACTD, "100755"), ("LICENSE", "100644"), ("README.txt", "100644"),
     ("install-native-service.sh", "100755"), ("SHA256SUMS", "100644"),
 ];
 const KEYS: [&str; 12] = [
@@ -65,10 +67,12 @@ fn package_hashes(package: &Path) -> Result<BTreeMap<String, String>, String> {
         let entry = entry.map_err(|e| format!("cannot read package entry: {e}"))?;
         names.insert(entry.file_name().into_string().map_err(|_| "package entry name is not UTF-8")?);
     }
-    let expected: BTreeSet<String> = PACKAGE_FILES.iter().map(|(n, _)| (*n).to_owned()).collect();
+    let files: Vec<(&str, &str)> = PACKAGE_FILES.into_iter()
+        .filter(|(n, _)| *n != ARTIFACTD || names.contains(*n)).collect();
+    let expected: BTreeSet<String> = files.iter().map(|(n, _)| (*n).to_owned()).collect();
     if names != expected { return Err("package contains unexpected or missing files".into()); }
     let mut hashes = BTreeMap::new();
-    for (name, mode) in PACKAGE_FILES {
+    for &(name, mode) in &files {
         let path = root.join(name);
         let before = fs::symlink_metadata(&path).map_err(|_| "cannot inspect package file")?;
         if !before.is_file() || before.file_type().is_symlink()
@@ -95,12 +99,12 @@ fn package_hashes(package: &Path) -> Result<BTreeMap<String, String>, String> {
             || sums.insert(n.to_owned(), d.to_owned()).is_some()
         { return Err("invalid or duplicate SHA256SUMS entry".into()); }
     }
-    for (name, _) in PACKAGE_FILES {
+    for &(name, _) in &files {
         if name != "SHA256SUMS" && sums.get(name) != Some(&hashes[name]) {
             return Err(format!("SHA256SUMS does not match packaged {name}"));
         }
     }
-    if sums.len() != PACKAGE_FILES.len() - 1 { return Err("SHA256SUMS lists unexpected files".into()); }
+    if sums.len() != files.len() - 1 { return Err("SHA256SUMS lists unexpected files".into()); }
     Ok(hashes)
 }
 fn verify_package(manifest: &Value, host: &Host, package: &Path) -> Result<String, String> {
@@ -117,13 +121,14 @@ fn verify_package(manifest: &Value, host: &Host, package: &Path) -> Result<Strin
     }
     let hashes = package_hashes(package)?;
     for (name, mode) in PACKAGE_FILES {
+        if name == ARTIFACTD && !hashes.contains_key(name) && !expected.contains_key(name) { continue; }
         let (m, d) = expected.get(name).ok_or_else(|| format!(
             "trusted release metadata has no native package entry for {name} on {}-{}", host.platform, host.architecture
         ))?;
         if m != mode { return Err(format!("trusted native package mode mismatch for {name}")); }
-        if &hashes[name] != d { return Err(format!("package {name} content does not match trusted release")); }
+        if hashes.get(name) != Some(d) { return Err(format!("package {name} content does not match trusted release")); }
     }
-    if expected.len() != PACKAGE_FILES.len() { return Err("trusted native package inventory is incomplete".into()); }
+    if expected.len() != hashes.len() { return Err("trusted native package inventory is incomplete".into()); }
     Ok(hashes[BIN].clone())
 }
 pub(crate) fn validate_service(s: &Value) -> Result<(), String> {
@@ -290,16 +295,20 @@ mod tests {
     fn sums(entries: &[(&str, &[u8])]) -> Vec<u8> {
         entries.iter().map(|(n, b)| format!("{:x}  {n}\n", Sha256::digest(b))).collect::<String>().into_bytes()
     }
-    fn new_package(root: &Path, binary: &[u8]) {
+    fn new_package(root: &Path, binary: &[u8], artifactd: bool) {
         fs::create_dir(root).unwrap();
         fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
         write(&root.join("agent-relay"), binary, 0o755);
         write(&root.join("LICENSE"), b"license\n", 0o644);
         write(&root.join("README.txt"), b"readme\n", 0o644);
         write(&root.join("install-native-service.sh"), b"#!/bin/sh\n", 0o755);
-        let s = sums(&[("agent-relay", binary), ("LICENSE", b"license\n"), ("README.txt", b"readme\n"),
-            ("install-native-service.sh", b"#!/bin/sh\n")]);
-        write(&root.join("SHA256SUMS"), &s, 0o644);
+        let mut entries: Vec<(&str, &[u8])> = vec![("agent-relay", binary), ("LICENSE", b"license\n"),
+            ("README.txt", b"readme\n"), ("install-native-service.sh", b"#!/bin/sh\n")];
+        if artifactd {
+            write(&root.join("artifactd"), b"artifact service", 0o755);
+            entries.push(("artifactd", b"artifact service"));
+        }
+        write(&root.join("SHA256SUMS"), &sums(&entries), 0o644);
     }
     fn fetcher(manifest: String) -> impl FnMut(&str, bool) -> Result<Vec<u8>, String> {
         move |path, _| {
@@ -314,7 +323,8 @@ mod tests {
             Ok(v.to_string().into_bytes())
         }
     }
-    fn new_fixture() -> Fixture {
+    fn new_fixture() -> Fixture { fixture_with(true) }
+    fn fixture_with(artifactd: bool) -> Fixture {
         let base = std::env::temp_dir().canonicalize().unwrap()
             .join(format!("native-binding-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&base).unwrap();
@@ -323,9 +333,9 @@ mod tests {
         fs::create_dir(&prior).unwrap();
         write(&prior.join("agent-relay"), b"prior binary", 0o755);
         let package = base.join("candidate");
-        new_package(&package, b"target binary");
+        new_package(&package, b"target binary", artifactd);
         let h = host().unwrap();
-        let files: Vec<Value> = PACKAGE_FILES.iter().map(|(name, mode)| {
+        let files: Vec<Value> = PACKAGE_FILES.iter().filter(|(n, _)| artifactd || *n != ARTIFACTD).map(|(name, mode)| {
             let b = fs::read(package.join(name)).unwrap();
             json!({"path":format!("native/{}-{}/{}", h.platform, h.architecture, name),
                 "mode":mode,"sha256":format!("{:x}", Sha256::digest(&b))})
@@ -373,6 +383,24 @@ mod tests {
         for e in manifest["files"].as_array_mut().unwrap() { e["path"] = json!("other/file"); }
         assert!(bind_with(TAG, fetcher(manifest.to_string()), &host().unwrap(), Some(PRIOR),
             &g.prior, &g.prior_sha(), &g.package, &g.service).is_err());
+    }
+    #[test]
+    fn accepts_both_layouts_and_never_a_partial_one() {
+        for artifactd in [true, false] {
+            let f = fixture_with(artifactd);
+            let b = f.ok();
+            verify_candidate(&b, &f.package).unwrap();
+        }
+        // Shipped but not listed by the trusted release.
+        let mut f = fixture_with(true);
+        f.manifest = fixture_with(false).manifest.clone();
+        let err = f.bind(TAG, Some(PRIOR), &f.prior_sha()).unwrap_err();
+        assert!(err.contains("no native package entry for artifactd"), "{err}");
+        // Listed by the trusted release but not shipped.
+        let mut f = fixture_with(false);
+        f.manifest = fixture_with(true).manifest.clone();
+        let err = f.bind(TAG, Some(PRIOR), &f.prior_sha()).unwrap_err();
+        assert!(err.contains("artifactd content does not match"), "{err}");
     }
     #[test]
     fn refuses_wrong_platform_architecture_and_binding_mismatch() {
