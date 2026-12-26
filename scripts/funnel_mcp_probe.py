@@ -11,7 +11,7 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-VERSIONS = ("2025-06-18",)
+VERSION = "2025-06-18"
 MAX_BODY = 4096
 TOOL = {
     "name": "reachability_probe",
@@ -92,17 +92,7 @@ class ProbeHandler(BaseHTTPRequestHandler):
 
     def _method_not_allowed(self):
         if self.allowed():
-            self.reply(405, headers=(("Allow", "GET, POST"),))
-
-    def do_GET(self):
-        if self.allowed():
             self.reply(405, headers=(("Allow", "POST"),))
-
-    do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_TRACE = _method_not_allowed
-
-    def do_HEAD(self):
-        if self.allowed():
-            self.reply(405, body=None, headers=(("Allow", "GET, POST"),))
 
     def do_POST(self):
         if not self.allowed():
@@ -122,7 +112,7 @@ class ProbeHandler(BaseHTTPRequestHandler):
             self.reply(415)
             return
         versions = self.headers.get_all("MCP-Protocol-Version", [])
-        if len(versions) > 1 or (versions and versions[0] not in VERSIONS):
+        if len(versions) > 1 or (versions and versions[0] != VERSION):
             self.reply(400)
             return
         try:
@@ -146,9 +136,8 @@ class ProbeHandler(BaseHTTPRequestHandler):
         if not isinstance(params, dict):
             result["error"] = {"code": -32602, "message": "Invalid params"}
         elif method == "initialize" and isinstance(params.get("protocolVersion"), str):
-            requested = params["protocolVersion"]
             result["result"] = {
-                "protocolVersion": requested if requested in VERSIONS else VERSIONS[0],
+                "protocolVersion": VERSION,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "relay-funnel-probe", "version": "1"},
             }

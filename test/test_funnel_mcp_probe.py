@@ -44,7 +44,7 @@ class FunnelProbeTests(unittest.TestCase):
         try:
             conn.request(verb, "/mcp", headers=headers or {})
             response = conn.getresponse()
-            return response.status, response.getheader("Server")
+            return response.status, response.getheader("Server"), response.getheader("Allow")
         finally:
             conn.close()
 
@@ -100,10 +100,9 @@ class FunnelProbeTests(unittest.TestCase):
                              403, verb)
             self.assertEqual(self.request(verb, headers={**key, "Host": "other.example.ts.net"})[0],
                              400, verb)
-        for verb in ("GET", "PUT"):
-            status, server = self.request_with_headers(verb, headers=key)
-            self.assertEqual(status, 405, verb)
-            self.assertEqual(server, "relay-funnel-probe", verb)
+        for verb in ("GET", "HEAD", "PUT"):
+            self.assertEqual(self.request_with_headers(verb, headers=key),
+                             (405, "relay-funnel-probe", "POST"), verb)
 
     def test_initialize_answers_the_revision_relay_uses(self):
         for requested in ("2025-11-25", "2025-03-26"):
