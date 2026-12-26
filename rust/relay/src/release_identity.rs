@@ -244,7 +244,7 @@ mod tests {
     }
     #[test]
     fn transport_refuses_redirects_and_oversized_bodies() {
-        use std::io::{Read, Write};
+        use std::io::Write;
         for (asset, response) in [
             (false, "HTTP/1.1 302 Found\r\nLocation: https://objects.githubusercontent.com/x\r\nContent-Length: 0\r\n\r\n".to_string()),
             (true, "HTTP/1.1 302 Found\r\nLocation: https://evil.example/x\r\nContent-Length: 0\r\n\r\n".to_string()),
@@ -254,8 +254,7 @@ mod tests {
             let url = format!("http://{}", listener.local_addr().unwrap());
             let thread = std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
-                let mut request = [0; 4096];
-                assert!(stream.read(&mut request).unwrap() > 0);
+                crate::release_discovery::read_request(&mut stream);
                 let _ = stream.write_all(response.as_bytes());
             });
             assert!(fetch(&url, asset).is_err());

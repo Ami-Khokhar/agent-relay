@@ -360,6 +360,9 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         for key in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID', 'AGENT_RELAY_URL'):
             self.env.pop(key, None)
         self.proc = None
+        # Cleanups run last first: stop the daemon, then wait out its probe adapters, then
+        # remove the folder they write into.
+        self.addCleanup(self._wait_for_probe_workers)
         self.addCleanup(self.stop)
         daemon_port_sock.close()
         self.start()
@@ -377,6 +380,15 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             except (OSError, urllib.error.URLError, json.JSONDecodeError):
                 time.sleep(.05)
         self.fail('daemon did not start')
+
+    def _wait_for_probe_workers(self):
+        # Adapters run in process groups of their own, so they outlive the daemon: an automatic
+        # resume can still be writing its logs and gate files after the test's last assertion.
+        worker = str(Path(self.tmp.name) / 'probe-worker.py')
+        deadline = time.monotonic() + 15
+        while subprocess.run(['pgrep', '-f', worker], stdout=subprocess.DEVNULL).returncode == 0:
+            self.assertLess(time.monotonic(), deadline, 'a probe adapter outlived the daemon')
+            time.sleep(.05)
 
     def stop(self):
         if self.proc:

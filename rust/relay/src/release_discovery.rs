@@ -254,6 +254,20 @@ pub fn discover(
     Ok(best.map_or(Value::Null, |(_, offer)| offer))
 }
 
+/// For test servers: take the whole request before replying, because closing a connection
+/// with unread data resets it under the reply.
+#[cfg(test)]
+pub(crate) fn read_request(stream: &mut impl std::io::Read) -> String {
+    let mut request = [0; 4096];
+    let mut n = 0;
+    while !request[..n].ends_with(b"\r\n\r\n") {
+        let read = stream.read(&mut request[n..]).unwrap();
+        assert!(read > 0, "request ended before its headers did");
+        n += read;
+    }
+    String::from_utf8_lossy(&request[..n]).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,7 +275,7 @@ mod tests {
         json!({"tag_name": tag, "draft": false, "prerelease": false, "html_url": format!("{RELEASE_URL}{tag}"), "body": notes})
     }
     fn serve(response: Vec<u8>) -> (String, std::thread::JoinHandle<String>) {
-        use std::io::{Read, Write};
+        use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!(
             "http://{}/releases?per_page=20",
@@ -269,10 +283,9 @@ mod tests {
         );
         let handle = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0; 4096];
-            let n = stream.read(&mut request).unwrap();
+            let request = read_request(&mut stream);
             stream.write_all(&response).unwrap();
-            String::from_utf8_lossy(&request[..n]).into_owned()
+            request
         });
         (url, handle)
     }
@@ -317,12 +330,9 @@ mod tests {
     }
     #[test]
     fn transport_failure_names_its_cause_without_the_url() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let error = fetch_from(&format!("http://owner:hunter2@127.0.0.1:{port}/releases")).unwrap_err();
+        // Port 1 has no listener. A port picked and freed here can go to a test running beside
+        // this one, which then answers and resets the connection.
+        let error = fetch_from("http://owner:hunter2@127.0.0.1:1/releases").unwrap_err();
         assert!(error.contains("Connection refused"), "{error}");
         assert!(!error.contains("hunter2") && !error.contains("/releases"), "{error}");
     }
