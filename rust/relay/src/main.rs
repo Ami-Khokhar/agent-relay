@@ -2,6 +2,7 @@ mod adapter;
 mod agent_options;
 mod artifact_delivery;
 mod artifact_tools;
+mod autostart;
 mod client;
 mod console_data;
 mod console_mutation;
@@ -1025,6 +1026,7 @@ fn run_with(
             } else {
                 !client::worker_context()?
             };
+            autostart::enable();
             mcp::run(owner, participant)?;
             return Ok(());
         }
