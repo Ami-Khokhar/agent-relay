@@ -46,6 +46,11 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 pub fn persist(run: &Value) -> Result<(), String> {
+    write_snapshot(run)?;
+    crate::workflow_events::record(run);
+    Ok(())
+}
+fn write_snapshot(run: &Value) -> Result<(), String> {
     use std::io::Write;
     let id = run["id"]
         .as_str()
@@ -563,6 +568,14 @@ pub fn route(
             200,
             json!({"workflows":list.iter().map(|v| public(v,false,false)).collect::<Vec<_>>() }),
         );
+    }
+    // Ahead of the id routes, which would read "events" as a run id.
+    if path == "/v1/workflows/events" {
+        return if method == "GET" {
+            crate::workflow_events::route(query)
+        } else {
+            (405, json!({"error":"method_not_allowed"}))
+        };
     }
     let Some(id) = path.strip_prefix("/v1/workflows/") else {
         return (404, err("not_found", "Workflow not found"));

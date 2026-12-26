@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -146,3 +147,109 @@ class SessionPressureTools(ToolParity):
         self.assertEqual(self.call('rust', 'get_pressure', env=team), (-32602, None))
         failed, payload = self.call('python', 'get_pressure', env=team)
         self.assertEqual((failed, payload['status']), (True, 401))
+
+
+class WorkflowEventTools(ToolParity):
+    """The change feed: same events, order, parameters and refusals on both runtimes."""
+
+    agent = [ToolParity.agent,
+             {'id': 'fail', 'command': PYTHON, 'args': ['-c', 'raise SystemExit(1)']},
+             {'id': 'slow', 'command': PYTHON, 'args': ['-c', 'import time; time.sleep(30)']}]
+
+    def run_workflow(self, runtime, session, *steps, wait=True):
+        steps = [{'id': step[0], 'agentId': step[1], 'input': 'x', **(step[2] if step[2:] else {})}
+                 for step in steps]
+        args = {'spec': {'sessionId': session, 'steps': steps}}
+        if wait:
+            args['waitMs'] = 20000
+        failed, value = self.call(runtime, 'run_workflow', args)
+        self.assertFalse(failed, value)
+        return value['id']
+
+    def feed(self, runtime, session, **args):
+        failed, value = self.call(runtime, 'wait_workflow_events', dict(args, sessionId=session))
+        self.assertFalse(failed, value)
+        return value
+
+    def feed_until_run_ends(self, runtime, session):
+        """The whole feed, once it holds the end of every step it started."""
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            events = self.feed(runtime, session)['events']
+            latest = {event['stepId']: event['newStatus'] for event in events}
+            if None in latest and not {'pending', 'running'} & set(latest.values()):
+                return events
+            time.sleep(.05)
+        self.fail('the run never ended')
+
+    def changes(self, events):
+        self.assertEqual([event['seq'] for event in events], sorted({event['seq'] for event in events}))
+        return [{key: value for key, value in event.items() if key not in ('seq', 'workflowId')}
+                for event in events]
+
+    def test_definitions_match_python(self):
+        self.assert_same_definitions(['wait_workflow_events'])
+
+    def test_feed_lists_changes_like_python(self):
+        def flow(runtime):
+            run = self.run_workflow(runtime, 'chain', ('a', 'echo'), ('b', 'echo', {'needs': ['a']}))
+            events = self.feed(runtime, 'chain')['events']
+            self.assertEqual({event['workflowId'] for event in events}, {run})
+            after = self.feed(runtime, 'chain', after=events[1]['seq'])['events']
+            self.assertEqual(after, events[2:])
+            self.assertEqual(self.feed(runtime, 'chain', after=2 ** 63), {'events': []})
+            self.run_workflow(runtime, 'broken', ('a', 'fail', {'retries': 1}),
+                              ('b', 'echo', {'needs': ['a']}))
+            return self.changes(events), self.changes(self.feed(runtime, 'broken')['events'])
+        self.assertEqual(flow('rust'), flow('python'))
+
+    def test_feed_reports_a_cancelled_run_like_python(self):
+        def flow(runtime):
+            run = self.run_workflow(runtime, 'stop', ('a', 'slow'), ('b', 'echo', {'needs': ['a']}),
+                                    wait=False)
+            first = self.feed(runtime, 'stop', maxWaitMs=10000)['events']
+            deadline = time.monotonic() + 10
+            while len(self.feed(runtime, 'stop')['events']) < 2 and time.monotonic() < deadline:
+                time.sleep(.05)
+            self.assertFalse(self.call(runtime, 'cancel_workflow', {'workflowId': run})[0])
+            self.assertTrue(first)
+            return self.changes(self.feed_until_run_ends(runtime, 'stop'))
+        self.assertEqual(flow('rust'), flow('python'))
+
+    def test_wait_blocks_for_the_next_change_and_clamps_like_python(self):
+        for runtime in RUNTIMES:
+            with self.subTest(runtime=runtime):
+                started = time.monotonic()
+                self.assertEqual(self.feed(runtime, 'late', maxWaitMs=600), {'events': []})
+                self.assertGreaterEqual(time.monotonic() - started, .6)
+                seen = {}
+                waiter = threading.Thread(
+                    target=lambda: seen.update(self.feed(runtime, 'late', maxWaitMs=20000)))
+                started = time.monotonic()
+                waiter.start()
+                time.sleep(.5)
+                self.assertTrue(waiter.is_alive())
+                self.run_workflow(runtime, 'late', ('a', 'echo'))
+                waiter.join(30)
+                self.assertTrue(seen['events'])
+                self.assertLess(time.monotonic() - started, 18)
+                clamped = self.feed(runtime, 'late', maxWaitMs=900000)
+                self.assertEqual((clamped['waitMs'], clamped['waitClamped']), (600000, True))
+
+    def test_route_and_tool_refusals_match_python(self):
+        paths = ['', '?sessionId=', '?sessionId=' + 'x' * 129, '?sessionId=s&after=-1',
+                 '?sessionId=s&after=x', '?sessionId=s&after=', '?sessionId=s&waitMs=0',
+                 '?sessionId=s&waitMs=abc', '?sessionId=s&waitMs=600001', '?sessionId=s']
+        seen = {}
+        for runtime in RUNTIMES:
+            relay = self.relays[runtime]
+            seen[runtime] = [relay.request('GET', '/v1/workflows/events' + path) for path in paths]
+            seen[runtime].append(relay.request('POST', '/v1/workflows/events', {}))
+            seen[runtime] += [self.call(runtime, 'wait_workflow_events', args) for args in (
+                {}, {'sessionId': 'x' * 129}, {'sessionId': 's', 'after': -1},
+                {'sessionId': 's', 'after': True}, {'sessionId': 's', 'maxWaitMs': 0},
+                {'sessionId': 's', 'extra': 1})]
+        self.assertEqual(seen['rust'], seen['python'])
+
+    def test_credentials_are_refused(self):
+        self.assert_refused_to_credentials('wait_workflow_events', {'sessionId': 's'})
