@@ -239,13 +239,15 @@ pub fn prepare_inner(
             )
         })?;
     if let Some(resume) = resume {
-        let point =
-            crate::team_checkpoint::checkpoint(resume.provenance, entry).map_err(|(_, v)| {
-                (
+        let point = crate::team_checkpoint::checkpoint(resume.provenance, entry).map_err(
+            |(status, v)| match status {
+                503 => (503, v),
+                _ => (
                     409,
                     json!({"error":"resume_no_checkpoint","message":v["message"]}),
-                )
-            })?;
+                ),
+            },
+        )?;
         if point["commit"] != resume.checkpoint {
             return Err(err(
                 "resume_stale",
