@@ -3497,7 +3497,9 @@ class Handler(BaseHTTPRequestHandler):
                 if method != "GET":
                     return self._json(405, {"error": "method_not_allowed"})
                 try:
-                    params = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
+                    # Python 3.9 parse_qs(..., strict_parsing=True) rejects an empty query.
+                    params = (parse_qs(parsed.query, keep_blank_values=True, strict_parsing=True)
+                              if parsed.query else {})
                 except ValueError:
                     return self._json(400, {"error": "invalid_request"})
                 if any(len(values) != 1 for values in params.values()):
