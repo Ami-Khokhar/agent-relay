@@ -1,11 +1,11 @@
 //! Prepare a Python-compatible transaction without activating it.
+use crate::file_lock::FileLock;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, OpenOptions},
     os::unix::{
         fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-        io::AsRawFd,
     },
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
@@ -74,9 +74,7 @@ fn persist(
     }
     lock.set_permissions(fs::Permissions::from_mode(0o600))
         .map_err(|_| "cannot secure transaction lock")?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err("another updater owns the transaction lock".into());
-    }
+    let _lock = FileLock::try_new(lock).map_err(|_| "another updater owns the transaction lock")?;
     for name in ["transaction.json", "admission-barrier.json"] {
         match fs::symlink_metadata(update.join(name)) {
             Ok(_) => {

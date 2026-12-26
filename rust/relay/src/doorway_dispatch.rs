@@ -1,15 +1,15 @@
 //! Claim a locally originated doorway job before a single owner Relay request.
+use crate::file_lock::FileLock;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::de::{MapAccess, Visitor};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
     fmt,
-    fs::{File, OpenOptions},
+    fs::OpenOptions,
     io::Read,
     os::unix::{
         fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawFd,
     },
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -21,7 +21,7 @@ fn now() -> Result<i64, String> {
         .map_err(|_| "invalid clock")?
         .as_secs() as i64)
 }
-pub(crate) fn lock(root: &Path) -> Result<File, String> {
+pub(crate) fn lock(root: &Path) -> Result<FileLock, String> {
     let f = OpenOptions::new()
         .read(true)
         .write(true)
@@ -36,10 +36,7 @@ pub(crate) fn lock(root: &Path) -> Result<File, String> {
     if !m.is_file() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
         return Err("owner dispatch lock must be a private user-owned file".into());
     }
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err("owner dispatch is active; try again after it finishes".into());
-    }
-    Ok(f)
+    FileLock::try_new(f).map_err(|_| "owner dispatch is active; try again after it finishes".into())
 }
 fn origin(db: &Connection, job: &str, principal: &str) -> Result<bool, String> {
     let digest: Option<Option<String>> = db

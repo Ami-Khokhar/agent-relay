@@ -1,3 +1,4 @@
+use crate::file_lock::FileLock;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use rusqlite::{
     params, params_from_iter, types::Value as SqlValue, Connection, OpenFlags, OptionalExtension,
@@ -5,8 +6,8 @@ use rusqlite::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File, OpenOptions},
-    os::unix::{fs::OpenOptionsExt, io::AsRawFd},
+    fs::{self, OpenOptions},
+    os::unix::fs::OpenOptionsExt,
     path::Path,
     sync::Mutex,
 };
@@ -58,7 +59,7 @@ type StoredTask = (
 );
 
 pub struct Journal {
-    _lock: File,
+    _lock: FileLock,
     db: Mutex<Connection>,
 }
 impl Journal {
@@ -73,9 +74,7 @@ impl Journal {
             .mode(0o600)
             .open(dir.join("executions.lock"))
             .map_err(|e| e.to_string())?;
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(std::io::Error::last_os_error().to_string());
-        }
+        let lock = FileLock::try_new(lock).map_err(|e| e.to_string())?;
         let path = dir.join("executions.sqlite3");
         OpenOptions::new()
             .create(true)
@@ -706,18 +705,6 @@ fn count(v: Option<&Value>) -> SqlValue {
         .unwrap_or(SqlValue::Null)
 }
 
-/// Open again after a close. A child that another test is starting shares the lock until it execs.
-#[cfg(test)]
-pub(crate) fn reopen(dir: &Path) -> Journal {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        match Journal::open(dir) {
-            Ok(journal) => return journal,
-            Err(e) if std::time::Instant::now() > deadline => panic!("{e}"),
-            Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
-        }
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -741,7 +728,7 @@ mod tests {
         j.record(&json!({"id":"a", "status":"running"}), "owner")
             .unwrap();
         drop(j);
-        let j = reopen(&p);
+        let j = Journal::open(&p).unwrap();
         let db = j.db.lock().unwrap();
         let (status, finished): (String, Option<String>) = db
             .query_row(
@@ -796,7 +783,7 @@ mod tests {
         assert_eq!(rows[0]["status"], "completed");
         assert!(j.outcomes("other").unwrap().is_empty());
         drop(j);
-        let j = reopen(&p);
+        let j = Journal::open(&p).unwrap();
         assert_eq!(j.outcomes("lead-1").unwrap(), rows);
         drop(j);
         fs::remove_dir_all(p).unwrap();
@@ -914,7 +901,7 @@ mod tests {
                 .unwrap();
             assert!(j.outcomes("lead-2").unwrap().is_empty());
         }
-        let j = reopen(&p);
+        let j = Journal::open(&p).unwrap();
         let rows = j.outcomes("lead-2").unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["eventId"], "task-outcome:job-1");
@@ -924,7 +911,7 @@ mod tests {
             .as_str()
             .is_some_and(|s| s.ends_with('Z')));
         drop(j);
-        let j = reopen(&p);
+        let j = Journal::open(&p).unwrap();
         assert_eq!(j.outcomes("lead-2").unwrap(), rows);
         drop(j);
         fs::remove_dir_all(p).unwrap();
@@ -985,7 +972,7 @@ mod tests {
         );
         assert_eq!(j.outcomes("lead-1").unwrap().len(), 2);
         drop(j);
-        let j = reopen(&p);
+        let j = Journal::open(&p).unwrap();
         assert_eq!(j.decode_outcome_cursor("lead-1", &cursor).unwrap(), after);
         let (page, _) = j.pending_outcomes("lead-1", 10, None).unwrap();
         assert_eq!(page[0]["eventId"], "task-outcome:b");

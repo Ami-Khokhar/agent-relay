@@ -21,6 +21,7 @@ mod doorway_sync;
 mod doorway_tools;
 mod engine;
 mod feedback;
+mod file_lock;
 mod history_git;
 mod http_adapter;
 mod intake_queue;
