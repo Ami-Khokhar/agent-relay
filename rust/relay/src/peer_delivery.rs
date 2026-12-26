@@ -55,6 +55,17 @@ impl Store {
         self.db.lock().map_err(|e| e.to_string())?.execute("UPDATE outbound SET acked_at=?1 WHERE peer_id=?2 AND origin=?3 AND event_id=?4", params![now(), peer_id, origin, event_id]).map_err(|e| e.to_string())?;
         Ok(())
     }
+    pub fn seen(&self, origin: &str, event_id: &str) -> Result<bool, String> {
+        let db = self.db.lock().map_err(|e| e.to_string())?;
+        let count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM receipts WHERE origin=?1 AND event_id=?2",
+                params![origin, event_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(count > 0)
+    }
     pub fn receive(&self, event: &Value) -> Result<bool, String> {
         let origin = event["origin"].as_str().unwrap_or("");
         let event_id = event["eventId"].as_str().unwrap_or("");
@@ -110,11 +121,13 @@ fn send_one(peer_id: &str, body: &str) -> Result<(), String> {
     };
     let secret = crate::peers::peer_secret(peer_id)?;
     let local = crate::peers::device_id(&state_dir())?;
-    let mac = crate::peers::sign(&secret, "POST", "/v1/peer/deliver", body);
     ureq::post(&format!("{}/v1/peer/deliver", url.trim_end_matches('/')))
         .timeout(std::time::Duration::from_secs(2))
         .set("Content-Type", "application/json")
-        .set("Authorization", &format!("Peer {local}:{mac}"))
+        .set(
+            "Authorization",
+            &crate::peers::peer_header(&local, &secret, "POST", "/v1/peer/deliver", body),
+        )
         .send_string(body)
         .map_err(|e| e.to_string())?;
     Ok(())
@@ -162,35 +175,57 @@ pub fn deliver(peer: &Value, event: &Value) -> (u16, Value) {
     if event["origin"].as_str() == Some(local.as_str()) {
         return (409, json!({"error":"forwarding_loop"}));
     }
+    let peer_id = peer["deviceId"].as_str().unwrap_or("");
+    if event["origin"].as_str() != Some(peer_id) {
+        return (403, json!({"error":"forbidden"}));
+    }
     if !crate::peers::Store::allows(peer, "events.read", event["projectId"].as_str()) {
         return (403, json!({"error":"forbidden"}));
     }
+    let origin = event["origin"].as_str().unwrap_or("");
+    let event_id = event["eventId"].as_str().unwrap_or("");
     let Ok(guard) = store() else { return (500, json!({"error":"delivery_unavailable"})); };
-    let Some(store) = guard.as_ref() else { return (500, json!({"error":"delivery_unavailable"})); };
-    let received = store.receive(event);
-    drop(guard);
-    match received {
-        Ok(fresh) => {
-            if fresh {
-                if let Ok(events) = crate::events::store() {
-                    if let Some(events) = events.as_ref() {
-                        let _ = events.append(
-                            event["eventId"].as_str().unwrap_or(""),
-                            event["kind"].as_str().unwrap_or("custom.remote"),
-                            event["stream"].as_str().unwrap_or("remote"),
-                            &event["payload"],
-                            event["taskId"].as_str(),
-                            event["workflowId"].as_str(),
-                            event["teamId"].as_str(),
-                            event["projectId"].as_str(),
-                            event["sessionId"].as_str(),
-                            event["kind"].as_str().unwrap_or("").starts_with("task."),
-                        );
-                    }
-                }
-            }
-            (200, json!({"ok":true,"duplicate": !fresh, "origin": event["origin"], "eventId": event["eventId"]}))
+    let Some(delivery) = guard.as_ref() else { return (500, json!({"error":"delivery_unavailable"})); };
+    match delivery.seen(origin, event_id) {
+        Ok(true) => {
+            return (200, json!({"ok":true,"duplicate": true, "origin": event["origin"], "eventId": event["eventId"]}));
         }
+        Ok(false) => {}
+        Err(e) => return (400, json!({"error": e})),
+    }
+    drop(guard);
+    let Ok(event_guard) = crate::events::store() else {
+        return (500, json!({"error":"events_unavailable"}));
+    };
+    let Some(events) = event_guard.as_ref() else {
+        return (500, json!({"error":"events_unavailable"}));
+    };
+    if let Err(e) = events.append(
+        event_id,
+        event["kind"].as_str().unwrap_or("custom.remote"),
+        event["stream"].as_str().unwrap_or("remote"),
+        &event["payload"],
+        event["taskId"].as_str(),
+        event["workflowId"].as_str(),
+        event["teamId"].as_str(),
+        event["projectId"].as_str(),
+        event["sessionId"].as_str(),
+        event["kind"].as_str().unwrap_or("").starts_with("task."),
+        Some(origin),
+    ) {
+        return if e == "storage_full" {
+            (507, json!({"error":"storage_full"}))
+        } else if e == "event_id_conflict" {
+            (409, json!({"error":"event_id_conflict"}))
+        } else {
+            (500, json!({"error":"events_unavailable","message": e}))
+        };
+    }
+    drop(event_guard);
+    let Ok(guard) = store() else { return (500, json!({"error":"delivery_unavailable"})); };
+    let Some(delivery) = guard.as_ref() else { return (500, json!({"error":"delivery_unavailable"})); };
+    match delivery.receive(event) {
+        Ok(fresh) => (200, json!({"ok":true,"duplicate": !fresh, "origin": event["origin"], "eventId": event["eventId"]})),
         Err(e) => (400, json!({"error": e})),
     }
 }
