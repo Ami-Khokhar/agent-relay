@@ -157,6 +157,11 @@ fn pending(state: &Path, e: Value, expected: Option<&str>, reason: &str) -> (u16
         Err(_) => ledger_unavailable(),
     }
 }
+// A claim left behind would hold the session lease until a restart.
+fn release_claim(state: &Path, claimed: Value) -> (u16, Value) {
+    let _ = apply(state, &claimed, Some("claimed"), "pending", "state_unavailable");
+    ledger_unavailable()
+}
 fn synthetic(trigger: &str, task_id: &str, sid: &str, reason: &str) -> (u16, Value) {
     (200, entry(trigger, sid, "", task_id, "pending", reason))
 }
@@ -166,7 +171,7 @@ enum Block {
 }
 #[rustfmt::skip]
 fn consent_blocker(state: &Path, sid: &str, aid: &str, prefix: &str) -> Result<Value, Block> {
-    let binding = crate::session_capability::binding(state, sid, aid).ok_or(Block::Reason("unbound"))?;
+    let binding = crate::session_capability::binding(state, sid, aid).map_err(|_| Block::Unavailable)?.ok_or(Block::Reason("unbound"))?;
     if binding["revoked"] == true {
         return Err(Block::Reason("revoked"));
     }
@@ -278,7 +283,7 @@ pub fn attempt(engine: &Arc<crate::engine::Engine>, state: &Path, agents: &[Valu
     let _dispatch = lock_dispatch();
     let binding = match consent_blocker(state, &sid, &aid, "consent") {
         Ok(b) => b,
-        Err(Block::Unavailable) => return ledger_unavailable(),
+        Err(Block::Unavailable) => return release_claim(state, claimed),
         Err(Block::Reason(reason)) => return pending(state, claimed, Some("claimed"), reason),
     };
     match engine.outcome_for_task(task_id) {
@@ -460,7 +465,7 @@ pub fn steer_attempt(engine: &crate::engine::Engine, state: &Path, agents: &[Val
     let _dispatch = lock_dispatch();
     let binding = match consent_blocker(state, sid, aid, "steer-consent") {
         Ok(b) => b,
-        Err(Block::Unavailable) => return ledger_unavailable(),
+        Err(Block::Unavailable) => return release_claim(state, claimed),
         Err(Block::Reason(reason)) => return steer_finish(state, claimed, "pending", reason),
     };
     if let Some(reason) = steer_suppress(engine, event).0 {
@@ -513,7 +518,10 @@ pub fn route(engine: &Arc<crate::engine::Engine>, method: &str, path: &str, quer
             return err(409, "unsupported_agent");
         }
         let _dispatch = lock_dispatch();
-        let binding = crate::session_capability::binding(state, sid, aid);
+        let binding = match crate::session_capability::binding(state, sid, aid) {
+            Ok(b) => b,
+            Err(e) => return e,
+        };
         if enabled && binding.as_ref().is_none_or(|b| b["revoked"] == true) {
             return (409, json!({"error": if binding.is_none() { "unbound_binding" } else { "binding_revoked" }}));
         }
@@ -566,7 +574,10 @@ pub fn route(engine: &Arc<crate::engine::Engine>, method: &str, path: &str, quer
             return err(409, "policy_disabled");
         }
         let _dispatch = lock_dispatch();
-        let binding = crate::session_capability::binding(state, sid, aid);
+        let binding = match crate::session_capability::binding(state, sid, aid) {
+            Ok(b) => b,
+            Err(e) => return e,
+        };
         if enabled && binding.as_ref().is_none_or(|b| b["revoked"] == true) {
             return (409, json!({"error": if binding.is_none() { "unbound_binding" } else { "binding_revoked" }}));
         }
