@@ -356,10 +356,14 @@ fn record_role(data: &mut Value, role: &Value) {
     data["rolePromptSha256"] = json!(format!("{digest:x}")[..12]);
 }
 /// `os.path.realpath`: symlinks resolve before `..` applies, and missing parts stay as written.
-fn realpath(path: &str) -> std::path::PathBuf {
+fn realpath(path: &std::path::Path) -> std::path::PathBuf {
+    follow(std::env::current_dir().unwrap_or_default(), path, &mut 40)
+}
+/// A link whose target does not exist still names it: a sandbox must protect the target.
+/// `links` counts down over the whole path, or links that name each other would never end.
+fn follow(mut real: std::path::PathBuf, path: &std::path::Path, links: &mut u8) -> std::path::PathBuf {
     use std::path::Component;
-    let mut real = std::env::current_dir().unwrap_or_default();
-    for part in std::path::Path::new(path).components() {
+    for part in path.components() {
         match part {
             Component::CurDir => {}
             Component::ParentDir => {
@@ -369,6 +373,10 @@ fn realpath(path: &str) -> std::path::PathBuf {
                 real.push(part);
                 if let Ok(resolved) = std::fs::canonicalize(&real) {
                     real = resolved;
+                } else if let Some(target) = std::fs::read_link(&real).ok().filter(|_| *links > 0) {
+                    *links -= 1;
+                    real.pop();
+                    real = follow(real, &target, links);
                 }
             }
         }
@@ -388,11 +396,11 @@ pub(crate) fn resolve_cwd(agent: &Value, requested: &Value) -> Result<String, (u
     if path.contains('\0') {
         return refuse("invalid_cwd", "cwd must be a UTF-8 path without NUL bytes or unpaired surrogates".into());
     }
-    let real = realpath(path);
+    let real = realpath(path.as_ref());
     let roots = agent["allowedRoots"].as_array().into_iter().flatten().chain(agent.get("cwd"));
     // An empty cwd is no root: it would resolve to the directory the relay started in.
     let mut roots = roots.filter_map(Value::as_str).filter(|root| !root.is_empty());
-    if !roots.any(|root| real.starts_with(realpath(root))) {
+    if !roots.any(|root| real.starts_with(realpath(root.as_ref()))) {
         let id = agent["id"].as_str().unwrap_or("");
         return refuse("cwd_not_allowed", format!("cwd is not inside an allowed root for agent {id}"));
     }
@@ -2419,5 +2427,20 @@ mod tests {
         s.tasks.get_mut("b").unwrap().active = false;
         assert!(make_room(&mut s, 2));
         assert!(s.tasks.is_empty());
+    }
+    #[test]
+    fn a_link_without_a_target_resolves_to_the_name_it_gives() {
+        let dir = std::env::temp_dir().join(format!("relay-links-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let dir = std::fs::canonicalize(dir).unwrap();
+        let [dangling, looping] = [("dangling", "nowhere"), ("a", "a/../a")].map(|(name, target)| {
+            std::os::unix::fs::symlink(target, dir.join(name)).unwrap();
+            dir.join(name)
+        });
+        assert_eq!(realpath(&dangling), dir.join("nowhere"));
+        let (sender, resolved) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sender.send(realpath(&looping)));
+        assert!(resolved.recv_timeout(Duration::from_secs(5)).is_ok(), "a loop must end");
+        std::fs::remove_dir_all(dir).ok();
     }
 }
