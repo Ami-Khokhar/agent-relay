@@ -1,4 +1,5 @@
 mod adapter;
+mod agent_options;
 mod artifact_delivery;
 mod client;
 mod console_data;

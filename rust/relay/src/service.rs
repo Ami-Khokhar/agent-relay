@@ -165,6 +165,14 @@ fn validate_agent_metadata(
             ));
         }
     }
+    if let Some(options) = obj.get("options") {
+        if kind == "http" {
+            return Err(format!(
+                "Invalid options: agent {id}: options need a command or stdio agent"
+            ));
+        }
+        crate::agent_options::check(id, options)?;
+    }
     if obj.get("allowInsecureHttp") == Some(&json!(true)) {
         return Err(format!(
             "agent {id}: allowInsecureHttp is not supported by the native relay, which calls only loopback HTTP adapters"
@@ -299,6 +307,7 @@ fn validate_registry(config: &Value, base: &Path) -> Result<Vec<Value>, String> 
                 "capabilities",
                 "timeoutMs",
                 "allowInsecureHttp",
+                "options",
             ]
             .contains(&k.as_str())
         }) {
@@ -1679,11 +1688,11 @@ pub fn run() -> Result<(), String> {
     let registry = env("AGENT_RELAY_AGENTS_FILE", "A2A_AGENTS_FILE")
         .map(PathBuf::from)
         .unwrap_or(home()?.join(".config/agent-relay/agents.json"));
-    let config: Value =
-        serde_json::from_slice(&fs::read(&registry).map_err(|e| format!("registry: {e}"))?)
-            .map_err(|e| e.to_string())?;
+    let text = fs::read(&registry).map_err(|e| format!("registry: {e}"))?;
+    let config: Value = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
     let base = registry.parent().filter(|p| !p.as_os_str().is_empty());
-    let agents = validate_registry(&config, base.unwrap_or(Path::new(".")))?;
+    let mut agents = validate_registry(&config, base.unwrap_or(Path::new(".")))?;
+    crate::agent_options::order(&mut agents, &text)?;
     crate::preferences::resolved(None, None, None)?;
     crate::pressure::validate_settings()?;
     let owner = Arc::new(crate::client::token()?);

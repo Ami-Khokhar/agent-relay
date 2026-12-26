@@ -735,5 +735,69 @@ class TeamRoleParity(unittest.TestCase):
         self.assertEqual((replies[1][2][0], replies[1][2][1]['error']), (409, 'role_not_supported'))
 
 
+class OptionParity(unittest.TestCase):
+    pair = RegistryParity.pair
+
+    def agents(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        # Names and values are declared out of alphabetical order: the registry's order is the one
+        # that reaches the command line and the listing.
+        options = {'zeta': {'z2': ['--zeta', 'two words'], 'z1': ['--zeta=1']},
+                   'alpha': {'on': ['--alpha', '$(id);--x'], 'off': []}}
+        base = {'command': PYTHON, 'cwd': tmp.name, 'options': options}
+        return [{**base, 'id': 'command', 'args': ARGV + ['--base'], 'readOnly': {'args': ['--ro'],
+                 'inputSeparator': '--'}},
+                {**base, 'id': 'stdio', 'type': 'stdio', 'args': ['-c', 'import json, sys; sys.stdin.read(); '
+                 'print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", '
+                 '"output": json.dumps(sys.argv[1:])}))']},
+                {'id': 'none', 'command': PYTHON, 'args': ARGV, 'options': {}}]
+
+    def test_options_are_validated_listed_and_placed_like_python(self):
+        python, native = self.pair(self.agents())
+        expected, actual = [r.request('GET', '/v1/agents')[1]['agents'] for r in (python, native)]
+        self.assertEqual(actual, expected)
+        both = {'alpha': 'on', 'zeta': 'z2'}
+        cases = [{'options': both}, {'options': {'zeta': 'z1'}, 'readOnly': True},
+                 {'options': {'alpha': 'off'}}, {'options': {}}, {'options': None},
+                 {'options': both, 'agentId': 'stdio'}, {'options': []}, {'options': 'on'},
+                 {'options': {'alpha': 1}}, {'options': {'': 'on'}}, {'options': {'nope': 'on'}},
+                 {'options': {'alpha': '--yolo'}}, {'options': {'--yolo': 'on'}},
+                 {'options': {'alpha': 'on'}, 'agentId': 'none'}]
+        for case in cases:
+            with self.subTest(case=case):
+                body = {'agentId': 'command', 'input': 'synthetic', **case}
+                (code, expected), (status, actual) = [r.submit(**body) for r in (python, native)]
+                self.assertEqual(status, code, (expected, actual))
+                if code != 202:
+                    self.assertEqual(actual, expected)
+                    continue
+                expected, actual = python.wait_task(expected['id']), native.wait_task(actual['id'])
+                for key in ('status', 'output', 'options'):
+                    self.assertEqual(actual.get(key), expected.get(key), key)
+        replay = {'agentId': 'command', 'input': 'once', 'requestId': 'replay', 'options': {}}
+        first = native.submit(**replay)[1]['id']
+        del replay['options']
+        self.assertEqual(native.submit(**replay)[1].get('id'), first)
+        self.assertEqual(native.submit(**replay, options={'alpha': 'on'})[0], 409)
+
+    def test_invalid_options_are_refused_like_python(self):
+        sys.path.insert(0, str(ROOT / 'src'))
+        self.addCleanup(sys.path.remove, str(ROOT / 'src'))
+        import server
+        cases = [[], {'': {'a': []}}, {'a': []}, {'a': {}}, {'a': {'': []}}, {'a': {'v': 'x'}},
+                 {'a': {'v': [1]}}]
+        documents = [{'agents': [{'id': 'a', 'command': 'x', 'options': case}]} for case in cases]
+        documents.append({'agents': [{'id': 'a', 'url': 'http://127.0.0.1:9', 'options': {}}]})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'agents.json'
+            for document in documents:
+                with self.subTest(document=document):
+                    path.write_text(json.dumps(document))
+                    with self.assertRaises(ValueError) as caught:
+                        server.load_registry(str(path))
+                    self.assertIn(str(caught.exception), RegistryParity.refusal(self, path))
+
+
 if __name__ == '__main__':
     unittest.main()
