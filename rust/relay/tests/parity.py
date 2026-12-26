@@ -110,9 +110,11 @@ class Parity(unittest.TestCase):
     def test_worker_refusal(self):
         for variable in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID'):
             env = dict(self.env, **{variable: 'synthetic'})
-            for args in (('inbox', 'peek', '--as', 'owner'), ('inspect', 'tasks'), ('inspect', 'usage')):
+            for args in (('inbox', 'peek', '--as', 'owner'), ('inspect', 'tasks'), ('inspect', 'usage'),
+                         ('release', 'discover', '--installed', '1.0.0')):
                 with self.subTest(variable=variable, args=args):
-                    p = subprocess.run([str(BINARY), *args], env=env, capture_output=True, text=True)
+                    p = subprocess.run([str(BINARY), *args], env=env, stdin=subprocess.DEVNULL,
+                                       capture_output=True, text=True, timeout=15)
                     self.assertNotEqual(p.returncode, 0)
                     self.assertIn('owner', p.stderr)
 
@@ -269,12 +271,14 @@ class Parity(unittest.TestCase):
 
 
 class ReleaseDiscoveryParity(unittest.TestCase):
+    KEYS = ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID')
+
+    def setUp(self):
+        self.env = {k: v for k, v in os.environ.items() if k not in self.KEYS}
+
     def test_check_refuses_worker_and_invalid_version(self):
-        env = os.environ.copy()
-        keys = ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID')
-        for key in keys:
-            env.pop(key, None)
-        for key in keys:
+        env = self.env
+        for key in self.KEYS:
             proc = subprocess.run([str(BINARY), 'release', 'check', '--installed', '1.0.0'],
                                   env={**env, key: 'test'}, capture_output=True, text=True, timeout=15)
             self.assertNotEqual(proc.returncode, 0)
@@ -304,7 +308,7 @@ class ReleaseDiscoveryParity(unittest.TestCase):
                 args = ['release', 'discover', '--installed', '1.0.0']
                 if include:
                     args.append('--include-prereleases')
-                proc = subprocess.run([str(BINARY), *args], input=json.dumps(releases),
+                proc = subprocess.run([str(BINARY), *args], input=json.dumps(releases), env=self.env,
                                       capture_output=True, text=True, timeout=15)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual(json.loads(proc.stdout),
@@ -312,7 +316,8 @@ class ReleaseDiscoveryParity(unittest.TestCase):
             no_update = [{'tag_name': 'v1.0.0', 'draft': False, 'prerelease': False,
                           'html_url': 'https://github.com/Ami-Khokhar/agent-relay/releases/tag/v1.0.0'}]
             proc = subprocess.run([str(BINARY), 'release', 'discover', '--installed', '1.0.0'],
-                                  input=json.dumps(no_update), capture_output=True, text=True, timeout=15)
+                                  input=json.dumps(no_update), env=self.env, capture_output=True, text=True,
+                                  timeout=15)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(json.loads(proc.stdout), release_discovery.discover('1.0.0', False, no_update))
         finally:

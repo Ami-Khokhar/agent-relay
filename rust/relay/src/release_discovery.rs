@@ -13,7 +13,7 @@ fn regex(pattern: &'static str) -> &'static Regex {
     match pattern {
         "version" => VERSION.get_or_init(|| Regex::new(r"^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$").unwrap()),
         "decimal" => DECIMAL.get_or_init(|| Regex::new(r"^\p{Nd}$").unwrap()),
-        _ => CONTROL.get_or_init(|| Regex::new(r"^[\p{Cc}\p{Cf}]$").unwrap()),
+        _ => CONTROL.get_or_init(|| Regex::new(r"[\p{Cc}\p{Cf}--[\n\t]]").unwrap()),
     }
 }
 
@@ -234,13 +234,8 @@ pub fn discover(
         {
             continue;
         }
-        let notes: String = release
-            .get("body")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .chars()
-            .filter(|c| *c == '\n' || *c == '\t' || !regex("control").is_match(&c.to_string()))
-            .collect();
+        let body = release.get("body").and_then(Value::as_str).unwrap_or("");
+        let notes = regex("control").replace_all(body, "");
         let truncated = notes.chars().count() > 2000;
         let notes: String = notes.chars().take(2000).collect();
         best = Some((
