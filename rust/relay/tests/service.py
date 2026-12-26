@@ -1498,6 +1498,51 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(box['result'][1]['state'], 'accepted', box)
         self.assertEqual(self.wait(late)['status'], 'completed')
 
+    def test_655_unreadable_binding_store_fails_closed(self):
+        sid = self._named_session('655 binding store')
+        other = self._named_session('655 binding neighbour')
+        task = self.submit('probe-stdio', 'work', sessionId=sid)
+        self.assertEqual(self.wait(task)['status'], 'completed')
+        ref = 'gate-binding-store'
+        self._set_probe(ref, 'gate-idle')
+        self._bind_session(sid, ref)
+        self._bind_session(other, 'neighbour-ref')
+        consent = ('POST', '/v1/sessions/%s/resume-consent' % sid, {'agentId': 'probe-stdio', 'enabled': True})
+        resume = ('POST', '/v1/sessions/%s/resume-once' % sid, {'agentId': 'probe-stdio', 'taskId': task['id']})
+        self.assertEqual(self.request(*consent)[0], 200)
+        store = Path(self.tmp.name) / 'harness_sessions.json'
+        good = store.read_bytes()
+
+        # Corrupted between the claim and the dispatch: the claim is given back.
+        box = {}
+        thread = threading.Thread(target=lambda: box.update(result=self.request(*resume)))
+        thread.start()
+        self._wait_for(lambda: (self.probe_gate_dir / (ref + '.started')).exists(),
+                       'gated resume probe start', timeout=5)
+        store.write_bytes(b'{oops')
+        (self.probe_gate_dir / (ref + '.release')).write_text('go')
+        thread.join(timeout=8)
+        self.assertEqual(box['result'][0], 500, box)
+
+        half = json.dumps({'%s\x1fprobe-stdio' % sid: {'revision': 7}}).encode()
+        for bad in (b'{oops', half):
+            store.write_bytes(bad)
+            calls = (
+                ('POST', '/v1/sessions/%s/harness-bindings' % sid,
+                 {'agentId': 'probe-stdio', 'harnessRef': ref, 'workspace': str(Path(self.tmp.name).resolve())}),
+                ('POST', '/v1/sessions/%s/harness-bindings/probe-stdio/revoke' % sid, {}),
+                ('GET', '/v1/sessions/%s/capability?agentId=probe-stdio' % sid, None),
+                consent, resume)
+            for call in calls:
+                self.assertEqual(self.request(*call)[0], 500, (bad, call))
+                self.assertEqual(store.read_bytes(), bad, call)
+        self.assertEqual(self._entries(self.resume_log, taskId=task['id']), [])
+
+        store.write_bytes(good)
+        status, view = self.request(*resume)
+        self.assertEqual((status, view['state']), (200, 'accepted'), view)
+        self.assertEqual(self._capability(other)['revision'], 1)
+
     def test_655_stale_outcome_absent_from_pending_and_sse_replay(self):
         # #655 check 4: a completed child cancelled with its parent branch
         # is stale in the journal. Pending and SSE replay must omit it

@@ -30,8 +30,8 @@ pub fn probe_fn(agent: &Value, sid: &str, href: &str, ws: &str) -> Option<Value>
         crate::adapter::probe_session(agent, sid, href, ws)
     }
 }
-pub fn binding(state: &Path, sid: &str, aid: &str) -> Option<Value> {
-    existing(&load_all(state), sid, aid).filter(|b| b["owner"] == OWNER)
+pub fn binding(state: &Path, sid: &str, aid: &str) -> Result<Option<Value>, (u16, Value)> {
+    Ok(existing(&load_all(state)?, sid, aid).filter(|b| b["owner"] == OWNER))
 }
 pub fn stdio_supported(agent: &Value) -> bool {
     agent["type"] == "stdio" && flags(agent).0
@@ -57,11 +57,22 @@ fn probe_can_steer(b: &Value, p: &Value, reg_steer_stdio: bool) -> bool {
         && p["status"] == "busy"
         && p["canSteer"] == true
 }
-fn load_all(state: &Path) -> BTreeMap<String, Value> {
-    std::fs::read(state.join("harness_sessions.json"))
-        .ok()
-        .and_then(|s| serde_json::from_slice(&s).ok())
-        .unwrap_or_default()
+/// Only a missing file is an empty store. Anything unreadable fails closed: treating it as
+/// empty restarts revisions, which revives old consent, and the next save drops every binding.
+fn load_all(state: &Path) -> Result<BTreeMap<String, Value>, (u16, Value)> {
+    let read = match std::fs::read(state.join("harness_sessions.json")) {
+        Ok(s) => serde_json::from_slice::<BTreeMap<String, Value>>(&s).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(e.to_string()),
+    };
+    read.and_then(|map| match map.iter().find(|(_, v)| !valid_binding(v)) {
+        Some((key, _)) => Err(format!("invalid binding {key:?}")),
+        None => Ok(map),
+    })
+    .map_err(|e| {
+        eprintln!("relay: harness_sessions.json unusable, repair or remove it: {e}");
+        (500, json!({"error": "internal_error"}))
+    })
 }
 fn save(state: &Path, map: &BTreeMap<String, Value>) -> Result<(), String> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -80,14 +91,15 @@ fn save(state: &Path, map: &BTreeMap<String, Value>) -> Result<(), String> {
     let _ = std::fs::remove_file(&tmp);
     result
 }
-fn existing(map: &BTreeMap<String, Value>, sid: &str, aid: &str) -> Option<Value> {
-    let v = map.get(&format!("{sid}\u{1f}{aid}"))?.clone();
-    let valid = v["harnessRef"].as_str().is_some_and(|s| !s.is_empty())
+fn valid_binding(v: &Value) -> bool {
+    v["harnessRef"].as_str().is_some_and(|s| !s.is_empty())
         && v["workspace"].as_str().is_some_and(|s| !s.is_empty())
         && v["owner"].as_str().is_some_and(|s| !s.is_empty())
         && v["revision"].as_i64().is_some()
-        && v["revoked"].is_boolean();
-    valid.then_some(v)
+        && v["revoked"].is_boolean()
+}
+fn existing(map: &BTreeMap<String, Value>, sid: &str, aid: &str) -> Option<Value> {
+    map.get(&format!("{sid}\u{1f}{aid}")).cloned()
 }
 fn workspace_ok(agent: &Value, ws: &Path) -> bool {
     if let Some(roots) = agent.get("allowedRoots").and_then(Value::as_array) {
@@ -110,7 +122,7 @@ pub fn bind(
 ) -> Result<(u16, Value), (u16, Value)> {
     let _dispatch = crate::session_resume::lock_dispatch();
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut map = load_all(state);
+    let mut map = load_all(state)?;
     let current = existing(&map, sid, aid);
     if let Some(b) = &current {
         if b["revoked"] != true {
@@ -141,7 +153,7 @@ pub fn bind(
 pub fn revoke(state: &Path, sid: &str, aid: &str) -> Result<Value, (u16, Value)> {
     let _dispatch = crate::session_resume::lock_dispatch();
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut map = load_all(state);
+    let mut map = load_all(state)?;
     let Some(mut b) = existing(&map, sid, aid) else {
         return Err((404, json!({"error": "unknown_binding"})));
     };
@@ -201,7 +213,10 @@ pub fn route(
                     && matches!(t["status"].as_str(), Some("queued" | "running"))
             })
             .count();
-        let bound = existing(&load_all(state), sid, aid).filter(|b| b["owner"] == OWNER);
+        let bound = match binding(state, sid, aid) {
+            Ok(b) => b,
+            Err(e) => return e,
+        };
         let mut probed = false;
         let mut probe = None;
         let href = bound
