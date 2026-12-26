@@ -3,7 +3,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs,
     io::{Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc, Arc, Mutex,
@@ -53,6 +53,7 @@ fn validate_registry(config: &Value) -> Result<Vec<Value>, String> {
                 "inputSeparator",
                 "readOnly",
                 "sessionResume",
+                "communication",
             ]
             .contains(&k.as_str())
         }) {
@@ -138,7 +139,18 @@ fn validate_registry(config: &Value) -> Result<Vec<Value>, String> {
                 return Err("invalid sessionResume profile".into());
             }
         }
-        obj.insert("type".into(), json!(kind));
+        obj.insert("type".into(), json!(kind.clone()));
+        let communication = match obj.get("communication") {
+            None => if kind == "http" { "none" } else { "poll" }.to_string(),
+            Some(Value::String(value)) if ["push", "poll", "none"].contains(&value.as_str()) => {
+                value.clone()
+            }
+            _ => return Err("invalid communication".into()),
+        };
+        if kind == "http" && communication != "none" {
+            return Err("http agent communication must be none".into());
+        }
+        obj.insert("communication".into(), json!(communication));
         for key in ["args", "inheritEnv", "delegateTo"] {
             if obj
                 .get(key)
@@ -955,6 +967,38 @@ fn route_api(
         } else {
             crate::sessions::route(method, path, query, &body, &engine.task_snapshot())
         }
+    } else if path == "/v1/pressure" || path == "/v1/pressure/kill" {
+        if !is_owner {
+            (403, json!({"error":"forbidden"}))
+        } else if path == "/v1/pressure" {
+            if method == "GET" {
+                (200, crate::pressure::snapshot())
+            } else {
+                (405, json!({"error":"method_not_allowed"}))
+            }
+        } else if method == "POST" {
+            let reading = crate::pressure::snapshot();
+            let detail = reading["reasons"]
+                .as_array()
+                .map(|reasons| {
+                    reasons
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                })
+                .filter(|text| !text.is_empty())
+                .map(|text| format!(" ({text})"))
+                .unwrap_or_default();
+            let reason = format!(
+                "device_pressure: stopped on request while the verdict was {}{detail}",
+                reading["verdict"].as_str().unwrap_or("ok")
+            );
+            let killed = crate::workflows::kill_all(&reason);
+            (200, json!({"killed": killed, "reason": reason, "pressure": reading}))
+        } else {
+            (405, json!({"error":"method_not_allowed"}))
+        }
     } else if path == "/v1/workflows" || path.starts_with("/v1/workflows/") {
         if !is_owner {
             (403, json!({"error":"forbidden"}))
@@ -1050,8 +1094,49 @@ fn route_teams(
         }
         result
     } else {
-        crate::teams::owner_route(method, path, query, body, team_registry, team_state)
+        let result = crate::teams::owner_route(method, path, query, body, team_registry, team_state);
+        if method == "POST" && path.ends_with("/messages") && result.0 == 200 {
+            let run = path
+                .trim_start_matches("/v1/teams/")
+                .split('/')
+                .next()
+                .unwrap_or("");
+            attach_wake(
+                engine,
+                team_state,
+                team_registry,
+                run,
+                body.get("recipientId").and_then(Value::as_str),
+                true,
+                result,
+            )
+        } else {
+            result
+        }
     }
+}
+
+fn attach_wake(
+    engine: &Arc<crate::engine::Engine>,
+    state: &Path,
+    registry: &[Value],
+    run: &str,
+    recipient: Option<&str>,
+    owner: bool,
+    mut result: RouteResult,
+) -> RouteResult {
+    let mut wake = crate::team_wake::wake(engine, state, registry, run, recipient);
+    if !owner {
+        for item in &mut wake {
+            if let Some(map) = item.as_object_mut() {
+                map.remove("attempt");
+            }
+        }
+    }
+    if let Some(map) = result.1.as_object_mut() {
+        map.insert("wake".into(), json!(wake));
+    }
+    result
 }
 
 fn route_team_participant(
@@ -1085,7 +1170,21 @@ fn route_team_participant(
                     && (path == format!("/v1/teams/{run}/messages")
                         || path == format!("/v1/teams/{run}/ack"))) =>
         {
-            crate::team_messages::route_as(method, path, query, body, team_state, &participant)
+            let result =
+                crate::team_messages::route_as(method, path, query, body, team_state, &participant);
+            if method == "POST" && path.ends_with("/messages") && result.0 == 200 {
+                attach_wake(
+                    engine,
+                    team_state,
+                    context.team_registry,
+                    &run,
+                    body.get("recipientId").and_then(Value::as_str),
+                    false,
+                    result,
+                )
+            } else {
+                result
+            }
         }
         _ => (403, json!({"error":"forbidden"})),
     }
@@ -1301,6 +1400,7 @@ pub fn run() -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     let agents = validate_registry(&config)?;
     crate::preferences::resolved(None, None, None)?;
+    crate::pressure::validate_settings()?;
     let owner = Arc::new(crate::client::token()?);
     let state = env("AGENT_RELAY_STATE_DIR", "A2A_RELAY_STATE_DIR")
         .map(PathBuf::from)
@@ -1357,6 +1457,8 @@ pub fn run() -> Result<(), String> {
     }
     let stream_counts: StreamCounts = Arc::new(Mutex::new(HashMap::new()));
     let stream_cfg = stream_config();
+    crate::team_wake::reconcile(engine.clone(), team_state.clone(), team_registry.clone());
+    crate::pressure::start_guard();
     let mut workers = Vec::new();
     // One dispatcher thread owns recv() and classification, so a blocking
     // request can never occupy an ordinary worker: ordinary requests go

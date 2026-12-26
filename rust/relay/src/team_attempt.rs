@@ -359,6 +359,10 @@ pub fn prepare_inner(
     let prompt = crate::team_prompt::build(&view, a, p, communication).map_err(internal)?;
     if ["prototype", "implementation"].contains(&purpose) {
         let revision = a["revision"].as_i64().unwrap_or(1);
+        let after_seq = view["events"]
+            .as_array()
+            .and_then(|events| events.iter().filter_map(|e| e["seq"].as_i64()).max())
+            .unwrap_or(0);
         let existing = view["provenance"].as_array().and_then(|entries| {
             entries
                 .iter()
@@ -401,7 +405,7 @@ pub fn prepare_inner(
                 ));
             }
         } else {
-            tx.execute("INSERT INTO dispatch_provenance(run_id,assignment_id,assignment_revision,source_repo,base_commit,branch,worktree,created) VALUES(?,?,?,?,?,?,?,?)", params![run,assignment,revision,repo,commit,branch,tree.to_string_lossy(),now]).map_err(internal)?;
+            tx.execute("INSERT INTO dispatch_provenance(run_id,assignment_id,assignment_revision,source_repo,base_commit,branch,worktree,after_seq,created) VALUES(?,?,?,?,?,?,?,?,?)", params![run,assignment,revision,repo,commit,branch,tree.to_string_lossy(),after_seq,now]).map_err(internal)?;
         }
     }
     let id = uuid::Uuid::new_v4().to_string();
