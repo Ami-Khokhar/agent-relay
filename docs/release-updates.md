@@ -210,9 +210,12 @@ admission and again immediately before activation.
 - Integrated (E): Lane C activation authorization joins the native
   binding to this store by manifest digest + target commit and requires
   `approval_for_activation`. The binding's legacy `identityDigest` is a
-  different namespace and is never the approval key. With no notice
-  store present, the legacy #697 consent path remains the authority
-  (documented fallback); once a store exists, approval is required.
+  different namespace and is never the approval key. Approval is always
+  required: with no notice store or no matching approval,
+  `prepare-native` and `apply-native` refuse with `not_approved` before
+  anything is looked up, staged, paused or restarted. `status-native` and
+  `recover-native` need no approval, so a transaction an older version
+  prepared without one can be cancelled, not activated.
 
 ## Controlled feed and clock (test/acceptance only)
 
@@ -246,12 +249,11 @@ acceptance test is `rust/relay/tests/release_updates.py`.
 
 ## Signed staging verification
 
-When a notice store governs `prepare-native`, the staged manifest and
+On `prepare-native`, the staged manifest and
 artifact bytes are verified against the approved signed candidate
 before any transaction is created: manifest sha256 must equal the
 signed manifest digest (and pass manifest validation), and the artifact
 file must match the signed sha256 and size. Artifact bytes are read
 from the controlled feed when one is configured, otherwise from
 `<package-parent>/<artifact_name>` beside the unpacked package
-directory. Missing bytes on the signed path refuse staging. With no
-notice store, the legacy #697 binding checks remain authoritative.
+directory. Missing bytes refuse staging.

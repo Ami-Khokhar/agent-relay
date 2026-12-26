@@ -20,6 +20,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import types
 import unittest
 import urllib.error
 import urllib.request
@@ -304,6 +305,9 @@ class NativeUpdate(unittest.TestCase):
                                 'manifestDigest': hashlib.sha256(raw_manifest).hexdigest(),
                                 'publishedAt': '2026-01-01T00:00:00Z', 'assetUpdatedAt': '2026-01-01T00:00:00Z'}
                     write_private(root / 'identity.json', json.dumps(identity))
+                    owner = types.SimpleNamespace(root=root, env=env, installed=old_package / 'agent-relay',
+                                                  target_commit=target_commit)
+                    NativeUpdateRegressions.approve_candidate(self, owner, '1.2.3', schema=1)
                     first_task = submit('before update')
                     if scenario == 'success':
                         recover_tx = prepare()
@@ -715,6 +719,7 @@ class NativeUpdateRegressions(unittest.TestCase):
                 fixture.install()
                 fixture.wait_ready()
                 fixture.write_release()
+                self.approve_candidate(fixture, '1.2.3', schema=1)
                 transaction = fixture.interrupt_apply()
                 fixture.stop_active()
                 fixture.start_active()
@@ -745,6 +750,7 @@ class NativeUpdateRegressions(unittest.TestCase):
                 fixture.install()
                 fixture.wait_ready()
                 fixture.write_release()
+                self.approve_candidate(fixture, '1.2.3', schema=1)
                 transaction = fixture.interrupt_apply()
                 prior_commit = probe_revision(fixture.old_package / 'agent-relay')
                 fixture.stop_active()
@@ -765,6 +771,7 @@ class NativeUpdateRegressions(unittest.TestCase):
                 fixture.install()
                 fixture.wait_ready()
                 fixture.write_release()
+                self.approve_candidate(fixture, '1.2.3', schema=1)
                 transaction = fixture.interrupt_apply()
                 fixture.stop_active()
                 fixture.start_active()
@@ -795,6 +802,7 @@ class NativeUpdateRegressions(unittest.TestCase):
                 fixture.install()
                 fixture.wait_ready()
                 fixture.write_release()
+                self.approve_candidate(fixture, '1.2.3', schema=1)
                 transaction = fixture.interrupt_apply()
                 prior_commit = probe_revision(fixture.old_package / 'agent-relay')
                 fixture.stop_active()
@@ -865,6 +873,7 @@ class NativeUpdateRegressions(unittest.TestCase):
                     fixture.install()
                     prior_commit = fixture.wait_ready()
                     fixture.write_release()
+                    self.approve_candidate(fixture, '1.2.3', schema=1)
                     intent = self.crash_prepare(fixture, mode)
                     transaction, revision = intent['transactionId'], intent['revision']
                     self.assertEqual(revision, prior_commit)
@@ -903,6 +912,7 @@ class NativeUpdateRegressions(unittest.TestCase):
                 fixture.install()
                 revision = fixture.wait_ready()
                 fixture.write_release()
+                self.approve_candidate(fixture, '1.2.3', schema=1)
                 status, foreign = fixture.request('POST', '/v1/admin/update/drain', {
                     'transactionId': 'foreign-tx', 'revision': revision, 'requestId': 'foreign-req'})
                 self.assertEqual(status, 200, foreign)
@@ -967,6 +977,7 @@ class NativeUpdateRegressions(unittest.TestCase):
                 fixture.install()
                 prior_commit = fixture.wait_ready()
                 fixture.write_release()
+                self.approve_candidate(fixture, '1.2.3', schema=1)
                 intent = self.crash_prepare(fixture, 'withhold_after')
                 intent_file = fixture.update_dir / 'acquisition-intent.json'
                 raw = intent_file.read_bytes()
@@ -1000,6 +1011,7 @@ class NativeUpdateRegressions(unittest.TestCase):
                 fixture.install()
                 revision = fixture.wait_ready()
                 fixture.write_release()
+                self.approve_candidate(fixture, '1.2.3', schema=1)
                 base = self.crash_prepare(fixture, 'hold_before')
                 native = base['nativeBinding']
                 self.assertEqual(self._intent_digest(native['identity']), native['identityDigest'])
@@ -1055,6 +1067,7 @@ class NativeUpdateRegressions(unittest.TestCase):
                 fixture.install()
                 fixture.wait_ready()
                 fixture.write_release()
+                self.approve_candidate(fixture, '1.2.3', schema=1)
                 identity_path = fixture.root / 'identity.json'
                 normal_identity = identity_path.read_bytes()
                 identity = json.loads(normal_identity)
@@ -1183,6 +1196,49 @@ class NativeUpdateRegressions(unittest.TestCase):
             finally:
                 fixture.cleanup()
 
+    def test_no_update_without_an_approval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = self.approved_fixture(approve=False)
+            store = fixture.update_dir.parent / 'release-notices.sqlite3'
+            feed = Path(tmp).resolve()
+            lookups = dict(fixture.env, AGENT_RELAY_RELEASE_TRUST_FILE=str(feed / 'trust.json'),
+                           AGENT_RELAY_RELEASE_FEED_DIR=str(feed))
+
+            def assert_refused(*args, env=fixture.env):
+                restarts = len(fixture.manager_log)
+                refused = subprocess.run([str(fixture.installed), *args], env=env,
+                                         capture_output=True, text=True, timeout=45)
+                self.assertNotEqual(refused.returncode, 0, refused.stdout)
+                self.assertIn('not_approved: ', refused.stderr)
+                self.assertIn('release approve-release', refused.stderr)
+                self.assertEqual(fixture.installed.read_bytes(), fixture.installed_bytes)
+                self.assertFalse(fixture.swap.exists())
+                self.assertNotIn(['--user', 'restart'], [a[:2] for a in fixture.manager_log[restarts:]])
+                self.assertNotIn(['kickstart'], [a[:1] for a in fixture.manager_log[restarts:]])
+                return refused.stderr
+
+            # No store, then a discovered release nobody approved.
+            for _ in ('no store', 'noticed'):
+                assert_refused(*fixture.prepare_args('1.3.0'))
+                # The network route refuses before it looks the release up.
+                assert_refused(*fixture.prepare_args('1.3.0')[:-4], env=lookups)
+                self.assertFalse((feed / 'access.log').exists())
+                self.assertFalse(fixture.update_dir.exists())
+                self.approve_candidate(fixture, '1.3.0', schema=1, approve=False)
+            # A transaction left by a version that did not ask: cancel only.
+            self.approve_candidate(fixture, '1.3.0', schema=1)
+            write_private(fixture.candidate_package.parent / fixture.artifact_name, fixture.artifact_bytes)
+            transaction = fixture.prepare('1.3.0')
+            store.unlink()
+            stderr = assert_refused('release', 'apply-native', '--transaction-id', transaction)
+            self.assertIn(f'release recover-native {transaction}', stderr)
+            status = json.loads(fixture.cli('release', 'status-native').stdout)['transaction']
+            self.assertEqual(status['phase'], 'prepared')
+            recovered = fixture.cli('release', 'recover-native', transaction, '--wait-seconds', '5')
+            self.assertEqual(json.loads(recovered.stdout)['phase'], 'rolled_back')
+            self.assertIsNone(json.loads(fixture.cli('release', 'status-native').stdout)['transaction'])
+            fixture.submit('after cancelling the unapproved update')
+
     def release_listing(self, fixture):
         return json.loads(fixture.cli('release', 'updates', '--json').stdout)
 
@@ -1193,7 +1249,7 @@ class NativeUpdateRegressions(unittest.TestCase):
         self.assertEqual((last['version'], last['state']), (version, state), listing)
         self.assertIn(f'Last update: "{version}" "{state}"', fixture.cli('release', 'updates').stdout)
 
-    def approved_fixture(self):
+    def approved_fixture(self, approve=True):
         """An installed relay with one approved, signed, not yet prepared release."""
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -1203,8 +1259,9 @@ class NativeUpdateRegressions(unittest.TestCase):
         fixture.install()
         fixture.wait_ready()
         fixture.write_release('1.3.0')
-        self.approve_candidate(fixture, '1.3.0', schema=1)
-        write_private(fixture.candidate_package.parent / fixture.artifact_name, fixture.artifact_bytes)
+        if approve:
+            self.approve_candidate(fixture, '1.3.0', schema=1)
+            write_private(fixture.candidate_package.parent / fixture.artifact_name, fixture.artifact_bytes)
         return fixture
 
     def test_applied_update_is_recorded_and_frees_the_next_release(self):
@@ -1318,6 +1375,7 @@ class NativeUpdateRegressions(unittest.TestCase):
                                 '--installed', '1.2.0'], env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(check.returncode, 0, check.stderr)
         listing = json.loads(check.stdout)
+        fixture.env.update(env)
         if not approve:
             return
         digest = (listing['pending'] or [listing['lastUpdate']])[0]['identityDigest']
@@ -1349,7 +1407,6 @@ class NativeUpdateRegressions(unittest.TestCase):
             proc.wait(timeout=10)
             os.close(master)
         self.assertEqual(proc.returncode, 0, out_buf.decode(errors='replace'))
-        fixture.env.update(env)
 
     @contextlib.contextmanager
     def install_fixture(self, through_symlink=False):
@@ -1460,6 +1517,7 @@ class NativeUpdateRegressions(unittest.TestCase):
                 fixture.install()
                 revision = fixture.wait_ready()
                 fixture.write_release()
+                self.approve_candidate(fixture, '1.2.3', schema=1)
                 base = self.crash_prepare(fixture, 'hold_before')
                 self.assertEqual(base['revision'], revision)
                 exact_tx, exact_req = base['transactionId'], base['requestId']

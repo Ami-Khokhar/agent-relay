@@ -122,7 +122,7 @@ Read the matching prose section below before changing the named paths.
 | D113 | accepted | Peer delivery stores outbound rows with local events and deduplicates before ack | — |
 | D114 | accepted | The accepting Relay is the only writer of a remote task | — |
 | D115 | accepted | Workspace reads stay on demand and fall back to the durable inbox | — |
-
+| D116 | accepted | A native update always needs an approval of the exact release | `rust/relay/src/release_activation.rs` |
 ## A team request resolves once through a validated reply link
 
 A thread alone cannot say which of several requests in it a reply answered, so native team messages gain two nullable event columns: `request_kind` (`question`, `blocker`, `review_request`, `request`, derived from `kind` when `requestKind` is omitted) and `reply_to`. A reply names the request event ID, must stay in that thread, must be addressed to the request author, and may come only from the addressed recipient or the lead; the first valid reply resolves that request and a second is refused with `409 request_resolved`, while cross-team targets, non-requests, mismatched threads/recipients, and unauthorized repliers are refused without inserting anything. `GET /v1/teams/{teamId}/requests` (and MCP `get_team_requests`, also available to read-only participants, whose scope this extends by that one read) returns only unresolved requests the caller may see, and automatic relay turns never carry a request kind. Consequence: the link is opt-in native behavior — opening an existing database on a native write backfills legacy participant `question`/`request` rows as requests, the Python server keeps no request state, so it refuses `requestKind`, `replyTo` and the requests endpoint with `400 native_relay_required` instead of dropping them, and a Python-opened request resolves only through a native `replyTo` reply.
@@ -957,3 +957,11 @@ A delegating peer stores a submission ID and a read-only projection. The Relay t
 ## Workspace reads stay on demand and fall back to the durable inbox
 
 A returning owner needs connected devices, pending counts, and stale remote work without a background model turn. `GET /v1/workspace` reports those counts on demand. Missed updates are grouped by task or stream, each item keeps its event ID, and notification preferences can hide a group without deleting the record. If the harness has no push support, the durable inbox is the delivery path and the harness decides resumption.
+
+## A native update always needs an approval of the exact release
+
+**Context:** "Update seams join by manifest digest, unsigned offers store nothing" kept a fallback: without a notice store, `prepare-native` and `apply-native` went ahead. Nothing on that path asked the owner anything, so a package could be installed with no consent at all. #721 requires that with no approval nothing is downloaded, paused, installed or restarted, and #722 that only direct local owner approval authorizes download and staging.
+
+**Decision:** `prepare-native` and `apply-native` refuse with `not_approved` unless the notice store holds an approval of this exact release for this installation. This supersedes the sentence "With no notice store present the legacy #697 consent path stays authoritative". No option skips the approval. `status-native` and `recover-native` need none, so a transaction prepared by an older version can be cancelled but not activated, and an interrupted update can always be finished.
+
+**Consequence:** A native update needs signed release metadata, a hand-installed package included. While the compiled trust store has no key, no release can be approved and so none can be installed with these commands.
