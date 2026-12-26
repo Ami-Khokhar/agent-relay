@@ -24,6 +24,18 @@ pub(crate) const PLATFORMS: [&str; 4] = [
     "macos-x86_64",
     "macos-aarch64",
 ];
+
+/// Release archive name written by `scripts/package-native.sh`.
+/// Platform ids use `aarch64`; the packager spells that architecture `arm64`.
+pub(crate) fn artifact_name_for_platform(platform: &str) -> Option<&'static str> {
+    match platform {
+        "linux-x86_64" => Some("agent-relay-native-linux-x86_64.tar.gz"),
+        "linux-aarch64" => Some("agent-relay-native-linux-arm64.tar.gz"),
+        "macos-x86_64" => Some("agent-relay-native-macos-x86_64.tar.gz"),
+        "macos-aarch64" => Some("agent-relay-native-macos-arm64.tar.gz"),
+        _ => None,
+    }
+}
 /// Production trust anchors, compiled in. Empty until the offline production
 /// signing key is provisioned (see docs/release-metadata.md): with no keys
 /// every envelope is rejected, which fails closed rather than trusting a
@@ -178,7 +190,7 @@ pub(crate) fn parse_payload(value: &Value) -> Result<ReleasePayload, String> {
         sha256: req_str(art, "sha256")?.to_string(),
         size: req_u64(art, "size")?,
     };
-    if artifact.name != format!("agent-relay-{platform}.tar.gz") {
+    if artifact_name_for_platform(&platform) != Some(artifact.name.as_str()) {
         return Err("artifact name does not match platform".into());
     }
     if !is_lower_hex(&artifact.sha256, 64) {
@@ -447,7 +459,7 @@ mod tests {
             "issuedAt": "2026-12-24T00:00:00Z", "expiresAt": "2026-12-31T00:00:00Z",
             "version": "1.3.0", "tag": "v1.3.0", "commit": "a".repeat(40),
             "platform": "macos-aarch64",
-            "artifact": {"name": "agent-relay-macos-aarch64.tar.gz", "sha256": "b".repeat(64), "size": 12345},
+            "artifact": {"name": "agent-relay-native-macos-arm64.tar.gz", "sha256": "b".repeat(64), "size": 12345},
             "manifest": {"name": "agent-relay-manifest.json", "sha256": "c".repeat(64)},
             "severity": "routine", "category": "feature", "affectedVersions": ["1.2.0"],
             "notes": "héllo", "dataSchema": 2, "readsDataSchemas": [1, 2],
@@ -488,6 +500,13 @@ mod tests {
         bad = fixture_payload();
         bad["artifact"]["name"] = json!("../evil.tar.gz");
         assert!(parse_payload(&bad).is_err());
+        bad = fixture_payload();
+        bad["artifact"]["name"] = json!("agent-relay-macos-aarch64.tar.gz");
+        assert!(parse_payload(&bad).is_err(), "signed name must be the packager archive");
+        assert_eq!(
+            artifact_name_for_platform("linux-aarch64"),
+            Some("agent-relay-native-linux-arm64.tar.gz")
+        );
     }
     #[test]
     fn envelope_rejects_duplicates_unknown_fields_and_oversize() {

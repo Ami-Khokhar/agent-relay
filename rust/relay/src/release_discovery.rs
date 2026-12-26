@@ -13,7 +13,7 @@ fn regex(pattern: &'static str) -> &'static Regex {
     match pattern {
         "version" => VERSION.get_or_init(|| Regex::new(r"^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$").unwrap()),
         "decimal" => DECIMAL.get_or_init(|| Regex::new(r"^\p{Nd}$").unwrap()),
-        _ => CONTROL.get_or_init(|| Regex::new(r"^[\p{Cc}\p{Cf}]$").unwrap()),
+        _ => CONTROL.get_or_init(|| Regex::new(r"[\p{Cc}\p{Cf}--[\n\t]]").unwrap()),
     }
 }
 
@@ -180,8 +180,13 @@ fn fetch_from(url: &str) -> Result<Value, String> {
                 "release service unavailable (HTTP {code}); try again later"
             ));
         }
-        Err(_) => {
-            return Err("release service unavailable; check connectivity and try again".into())
+        Err(ureq::Error::Transport(e)) => {
+            // Not `e` itself: its text starts with the URL, which may hold credentials.
+            let cause = std::error::Error::source(&e).map_or_else(String::new, |s| format!(": {s}"));
+            return Err(format!(
+                "release service unavailable ({}{cause}); check connectivity and try again",
+                e.kind()
+            ));
         }
     };
     if (300..400).contains(&response.status()) {
@@ -234,13 +239,8 @@ pub fn discover(
         {
             continue;
         }
-        let notes: String = release
-            .get("body")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .chars()
-            .filter(|c| *c == '\n' || *c == '\t' || !regex("control").is_match(&c.to_string()))
-            .collect();
+        let body = release.get("body").and_then(Value::as_str).unwrap_or("");
+        let notes = regex("control").replace_all(body, "");
         let truncated = notes.chars().count() > 2000;
         let notes: String = notes.chars().take(2000).collect();
         best = Some((
@@ -311,6 +311,17 @@ mod tests {
             assert!(fetch_from(&url).unwrap_err().contains(error));
             server.join().unwrap();
         }
+    }
+    #[test]
+    fn transport_failure_names_its_cause_without_the_url() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let error = fetch_from(&format!("http://owner:hunter2@127.0.0.1:{port}/releases")).unwrap_err();
+        assert!(error.contains("Connection refused"), "{error}");
+        assert!(!error.contains("hunter2") && !error.contains("/releases"), "{error}");
     }
     #[test]
     fn ordering_and_opt_in() {
