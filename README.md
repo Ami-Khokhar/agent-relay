@@ -2,7 +2,19 @@
 
 One agent can submit a task to another agent through a small local HTTP service. The relay owns task IDs, status, cancellation, timeouts, and a registry of adapters. An MCP stdio entry point exposes the same service as tools to orchestrating agents.
 
-An opt-in Rust CLI is available; see [rust/relay setup, checks, and limitations](rust/relay/README.md).
+## Install on macOS or Linux
+
+Fresh installs use the Rust relay, MCP server and artifact service. From a checkout, run these commands as your regular user with stable Rust (Cargo), a C compiler, Python 3.9+ for setup, and curl available.
+
+```bash
+bash scripts/install-service.sh
+~/.local/bin/agent-relay info
+~/.local/bin/agent-relay release check
+```
+
+The first install builds the binaries locally. Configure your coding client to run the absolute path to `~/.local/bin/agent-relay` with the argument `mcp`. For onboarding and registration examples, run `bash skills/agent-relay/scripts/setup.sh`.
+
+**Existing Python installs** keep their runtime. To migrate, finish active work, close MCP clients and follow the [switch and switch-back instructions](docs/cutover-inventory.md#2-scriptsinstall-native-servicesh-native-service-installer). For a new Python installation use `bash scripts/install-service.sh --python`. See [native setup and limitations](rust/relay/README.md) before switching a machine that uses Cloud Doorway.
 
 For longer projects, [agent teams](docs/team-board.md) add a lead-managed roster,
 durable assignments and addressed discussions, separate editing worktrees, and a
@@ -70,21 +82,17 @@ before multi-step delegation. Use [agent teams](docs/team-board.md) for lead-man
 assignments, discussions, and review outcomes. Publish supporting files through the
 [artifact service](docs/artifacts.md) so review evidence stays linked to the work.
 
-Python 3.9 or newer is required. There are no package dependencies.
-
-```bash
-python3 src/server.py
-```
+To run the Rust service manually without a service manager, build it with `cargo build --locked --manifest-path rust/relay/Cargo.toml`, configure your registry and run `rust/relay/target/debug/agent-relay serve`. For the Python runtime, use `python3 src/server.py` and `python3 src/mcp_server.py`.
 
 If the service is installed and the installer's bin directory (`~/.local/bin`) is on your `PATH`, `agent-relay info` reports what a person needs to know without touching the source tree: the relay URL, the artifact release page, the token path and the checkout in use.
 
 The HTTP API listens on `http://127.0.0.1:43124` by default. Every `/v1/` request needs the API token (see [Local security model](#local-security-model)); the relay creates it on first start at `~/.config/agent-relay/token`, and the MCP interface and `scripts/smoke.sh` read it from there. Start the MCP interface in a second process when the orchestrating client supports MCP:
 
 ```bash
-python3 src/mcp_server.py
+~/.local/bin/agent-relay mcp
 ```
 
-Configure that command as a local stdio MCP server in the client. It provides `check_updates`, `prepare_feedback`, `list_agents`, `delegate`, `wait_task`, `get_task`, `list_tasks`, `cancel_task`, `run_workflow`, `get_workflow`, `wait_workflow_events`, `list_workflows`, `cancel_workflow`, `resume_workflow`, and `get_pressure`. Initialization may show one cached release version and canonical link, and — when a source file this process imported has changed on disk since it started — a short notice asking the client to restart the MCP server; it reads only local metadata. `check_updates` fetches bounded release metadata only when explicitly called and returns notes as data, with `releaseNotesTruncated` when the notes were cut at the bound. Neither path installs or restarts anything. `A2A_RELAY_URL` overrides the HTTP address it calls. When the relay is unreachable and the URL is loopback, the MCP process starts the HTTP service detached on first use and logs it to `~/.local/state/agent-relay/relay.log`; disable that with `A2A_RELAY_AUTOSTART=0`.
+Use the `check_updates` tool to check for a newer stable release without downloading or installing it. The native MCP server can start the loopback relay on first use when a registry is present. Set `A2A_RELAY_AUTOSTART=0` to disable this behavior.
 
 Register the MCP server once with copy-paste commands (use absolute paths; `bash skills/agent-relay/scripts/setup.sh` prints these for your checkout):
 
@@ -92,22 +100,22 @@ Register the MCP server once with copy-paste commands (use absolute paths; `bash
 # Claude Code
 claude mcp add --scope user agent-relay \
   -e A2A_RELAY_URL=http://127.0.0.1:43124 \
-  -- python3 /abs/path/to/agent-relay/src/mcp_server.py
+  -- "$HOME/.local/bin/agent-relay" mcp
 ```
 
 ```toml
 # Codex: ~/.codex/config.toml
 [mcp_servers.agent-relay]
-command = "python3"
-args = ["/abs/path/to/agent-relay/src/mcp_server.py"]
+command = "/absolute/home/.local/bin/agent-relay"
+args = ["mcp"]
 env = { A2A_RELAY_URL = "http://127.0.0.1:43124" }
 ```
 
 ```json
 // omp: ~/.omp/agent/mcp.json
 { "mcpServers": { "agent-relay": {
-  "command": "python3",
-  "args": ["/abs/path/to/agent-relay/src/mcp_server.py"],
+  "command": "/absolute/home/.local/bin/agent-relay",
+  "args": ["mcp"],
   "env": { "A2A_RELAY_URL": "http://127.0.0.1:43124" }
 } } }
 ```
@@ -115,7 +123,7 @@ env = { A2A_RELAY_URL = "http://127.0.0.1:43124" }
 ```json
 // OpenCode: opencode.json
 { "mcp": { "agent-relay": { "type": "local",
-  "command": ["python3", "/abs/path/to/agent-relay/src/mcp_server.py"],
+  "command": ["/absolute/home/.local/bin/agent-relay", "mcp"],
   "environment": { "A2A_RELAY_URL": "http://127.0.0.1:43124" }, "enabled": true } } }
 ```
 
@@ -131,7 +139,7 @@ bash scripts/install-service.sh --doctor  # report whether the artifact ports (4
 bash scripts/install-service.sh --uninstall
 ```
 
-The installer supervises the relay and, when the checkout contains `src/artifact_server.py`, the artifact service beside it (API on 43126, artifact content on 43127). A checkout without the artifact service prints where artifacts live and how to start them instead of omitting them. The installer writes an `agent-relay` command into `~/.local/bin`. If that directory is not on your `PATH` (the macOS default), it prints the `export PATH="$HOME/.local/bin:$PATH"` line to add. In one call, `agent-relay info` prints the relay URL the service was installed with, the artifact release page, the token path and the checkout the relay runs from. `--uninstall` removes the wrapper and services it installed and leaves a file it did not write. The command does not start the MCP server, so the registration blocks above keep their absolute `src/mcp_server.py` paths.
+The Python installer supervises the relay and, when the checkout contains `src/artifact_server.py`, the artifact service beside it (API on 43126, artifact content on 43127). A checkout without the artifact service prints where artifacts live and how to start them instead of omitting them. The installer writes an `agent-relay` command into `~/.local/bin`. If that directory is not on your `PATH` (the macOS default), it prints the `export PATH="$HOME/.local/bin:$PATH"` line to add. In one call, `agent-relay info` prints the relay URL the service was installed with, the artifact release page, the token path and the checkout the relay runs from. `--uninstall` removes the wrapper and services it installed and leaves a file it did not write. The command does not start the MCP server, so the registration blocks above keep their absolute `src/mcp_server.py` paths.
 
 ### Choose delegation preferences
 
@@ -165,6 +173,8 @@ selects that checkout rather than cloning the missing target.
 A service does not inherit your login shell `PATH`. The installer writes a `PATH` that includes `~/.local/bin`, `~/bin`, `/opt/homebrew/bin`, and `/usr/local/bin` so agent CLIs resolve; override with `AGENT_RELAY_PATH`.
 
 ## Check for a release
+
+Run `agent-relay release check` with the native CLI or ask your MCP client to call `check_updates`. Both read public release information. A version listed on GitHub may not yet have a trusted native package. Checking does not install anything.
 
 Run `python3 src/release_discovery.py` to compare the installed version with published stable GitHub releases. Add `--include-prereleases` to include prereleases, or `--notify` to print each offered version once using a private device-local cache. On POSIX, the cache uses restrictive directory and file permissions and serializes whole notice transactions across processes; elsewhere it relies on operating-system user-cache defaults and atomic file replacement, without cross-process deduplication. The check reads only canonical GitHub release metadata over HTTPS; it does not download release content or restart the relay. With `--notify`, it writes the private notice cache under `~/.cache/agent-relay` (or the absolute `XDG_CACHE_HOME` directory). It prints bounded release notes and the canonical release page. An empty release list is a normal no-update result. Package-managed installs should use their package manager's documented commands; this release check does not claim package-manager update support. The native CLI also offers `agent-relay release check --installed VERSION` (add `--include-prereleases` to include prereleases); it prints a JSON offer or `null`, fetches only release metadata from the fixed GitHub API endpoint, and does not use a GitHub token. `agent-relay release discover --installed VERSION` remains available for JSON metadata supplied on standard input. `agent-relay release validate-manifest --tag TAG --commit SHA` validates a manifest from standard input against caller-supplied expectations and reports its raw digest; it does not establish authenticity.
 

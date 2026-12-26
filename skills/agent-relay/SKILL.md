@@ -85,7 +85,9 @@ bash skills/agent-relay/scripts/setup.sh --install-skill   # also link the skill
 
 It verifies Python 3.9+, locates an existing checkout or clones the repo to a stable
 per-user path, scaffolds the registry, runs a self-test, and prints copy-paste MCP
-registration for each client. `--install-skill` symlinks `skills/agent-relay` into
+registration for each client. Fresh installations use the native runtime; existing Python
+services retain Python instructions. Use `--python` or `AGENT_RELAY_RUNTIME=python`
+to select Python explicitly. `--install-skill` symlinks `skills/agent-relay` into
 `~/.claude/skills/`, `~/.codex/skills/`, and `~/.agents/skills/`.
 
 Override with env vars: `AGENT_RELAY_SOURCE` (use an existing checkout),
@@ -191,21 +193,17 @@ Use trusted local workers or isolate them under another OS user or container.
 
 ## 3. Start the relay
 
+Install and start the per-user service:
+
 ```bash
-python3 src/server.py     # HTTP API on http://127.0.0.1:43124
-python3 src/mcp_server.py # MCP stdio server, in a second process
+bash scripts/install-service.sh
 ```
 
-The HTTP service is the core; MCP is a thin client over it. You do not have to start HTTP
-yourself: when the MCP process cannot reach a loopback relay it starts `server.py`
-detached (log: `~/.local/state/agent-relay/relay.log`). To keep it up across reboots, run
-`bash scripts/install-service.sh`; that installer also writes an `agent-relay` command
-into `~/.local/bin` and prints the `export PATH="$HOME/.local/bin:$PATH"` line to add
-when that directory is not on your `PATH`. `agent-relay info` prints the relay URL the
-service was installed with, the artifact release page, the token path and the checkout in
-use; it does not start the MCP server, so MCP registration still names the absolute
-`src/mcp_server.py` path. `SIGTERM` or `SIGINT` cancels running tasks and waits
-briefly for adapters to stop.
+On a fresh supported host this installs the native runtime and `~/.local/bin/agent-relay`.
+Existing Python services keep their runtime; use `--python` or
+`AGENT_RELAY_RUNTIME=python` to select Python explicitly. The HTTP service is the core;
+`~/.local/bin/agent-relay mcp` starts it on demand when needed. `agent-relay info`
+prints the relay URL, artifact release page, token path and checkout in use.
 
 To update a source checkout, run `bash
 ~/.local/share/agent-relay/scripts/update.sh` (or `scripts/update.sh` from the checkout):
@@ -238,19 +236,19 @@ commands to verify the job.
 `--no-update-timer` still removes the timer during a normal service install
 (`--with-update-timer` remains accepted).
 
-Register the MCP server in the orchestrating client (point `args` at the absolute path).
+Register the MCP server in the orchestrating client after installing the service.
 The setup script prints these for your checkout:
 
 ```bash
 claude mcp add --scope user agent-relay \
   -e A2A_RELAY_URL=http://127.0.0.1:43124 \
-  -- python3 /abs/path/to/agent-relay/src/mcp_server.py
+  -- "$HOME/.local/bin/agent-relay" mcp
 ```
 
 ```json
 { "mcpServers": { "agent-relay": {
-  "command": "python3",
-  "args": ["/abs/path/to/agent-relay/src/mcp_server.py"],
+  "command": "/absolute/path/to/.local/bin/agent-relay",
+  "args": ["mcp"],
   "env": { "A2A_RELAY_URL": "http://127.0.0.1:43124" }
 } } }
 ```

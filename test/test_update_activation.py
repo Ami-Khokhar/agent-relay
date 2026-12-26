@@ -349,6 +349,7 @@ class ServiceInspectionTest(_Case):
         for configured in (str(self.fixture.home / "custom-config"), "relative-config"):
             with self.subTest(configured=configured), patch.dict(os.environ, {
                     "XDG_CONFIG_HOME": configured, "AGENT_RELAY_DIR": str(installer_root.resolve()),
+                    "AGENT_RELAY_RUNTIME": "python",
                     "AGENT_RELAY_PYTHON": sys.executable,
                     "PATH": str(stubs) + ":/usr/bin:/bin"}):
                 installed = subprocess.run(["bash", str(script), "--no-update-timer"],

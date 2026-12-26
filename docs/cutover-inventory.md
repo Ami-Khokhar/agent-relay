@@ -1,22 +1,17 @@
 # Launch-path cutover inventory (#705, part of #698/#564)
 
-Inventory only. This document changes no default, launcher, timer, or
-workflow selection. It records, for each launch path in this tree, the current
-command, the Rust replacement, the state location, what is still missing, and a
-smoke command.
+New service installs on Linux and macOS use Rust. Existing Python services stay on Python until an owner explicitly switches them. The sections below describe the Python compatibility paths alongside their native equivalents.
 
-The Python relay is the default everywhere. The Rust code is in this tree and
-is opt-in. It builds two programs: `agent-relay` (`rust/relay`) and `artifactd`
-(`rust`). Both run on macOS and Linux only.
+Run `bash scripts/install-service.sh` from the checkout. The installer builds `agent-relay` and `artifactd`, keeps the package in `~/.local/share/agent-relay-native`, and installs a CLI wrapper in `~/.local/bin`. The default service port is 43124. The MCP command is `agent-relay mcp`. Choose `--python` for a fresh compatibility installation.
 
 "Missing" means: not found in `rust/` and the native scripts, or not listed by
 the built program's `--help`. `test/test_cutover_inventory.py` pins behaviour in
 a temporary `HOME` and some facts read from source, so that it fails if a path
 moves without this document changing with it.
 
-## 1. scripts/install-service.sh (Python relay service)
+## 1. scripts/install-service.sh (Python compatibility mode)
 
-- **Current command:** `bash scripts/install-service.sh [--no-update-timer | --with-update-timer | --update-timer-only | --doctor | --uninstall]`.
+- **Current command:** `bash scripts/install-service.sh --python [--no-update-timer | --with-update-timer | --update-timer-only | --doctor | --uninstall]`.
   Defaults: update timer on (every 21600s), relay port 43124, artifact ports
   43126 and 43127. It installs launchd `com.agent-relay` (running
   `src/server.py`) and `com.agent-relay.artifacts` when the checkout has the
@@ -44,10 +39,8 @@ moves without this document changing with it.
 
 ## 2. scripts/install-native-service.sh (native service installer)
 
-- **Current command:** none by default. The installer in section 1 does not call
-  this script (pinned by
-  `test_default_installer_installs_python_runtime_not_native`).
-- **Rust replacement:** this is the replacement for section 1:
+- **Current command:** the default installer calls the packaged service installer with `--artifacts --port 43124` on fresh installs.
+- **Rust replacement:** direct installation from the unpacked package uses
   `./install-native-service.sh install --token-file PATH --agents-file PATH [--port PORT] [--artifacts]`
   and `... uninstall`, run from the archive that `scripts/package-native.sh`
   builds (`agent-relay` and `artifactd`). The default port is 43131. The
@@ -113,7 +106,7 @@ moves without this document changing with it.
 
 ## 4. CLI (`agent-relay` command)
 
-- **Current command:** `~/.local/bin/agent-relay` runs `src/cli.py` with `info`,
+- **Current command:** in compatibility mode `~/.local/bin/agent-relay` runs `src/cli.py` with `info`,
   `doorway-pin`, `sessions`, `preferences`, `status`, `history`, `usage`,
   `inbox`.
 - **Rust replacement:** the `agent-relay` binary has all eight, plus `serve`,
@@ -132,7 +125,7 @@ moves without this document changing with it.
 
 ## 5. MCP startup
 
-- **Current command:** `python3 src/mcp_server.py` over stdio, registered per
+- **Current command:** in compatibility mode `python3 src/mcp_server.py` over stdio, registered per
   client with the snippets `setup.sh` prints. It exposes 58 tools to the owner.
   For a loopback relay URL it starts `src/server.py` on first use unless
   `A2A_RELAY_AUTOSTART=0`. It warns when its own sources changed since it
@@ -169,9 +162,7 @@ moves without this document changing with it.
   `~/.claude/skills`, `~/.codex/skills`, `~/.agents/skills`.
 - **Missing behavior:** it does not offer the preferences wizard on first
   install, only names `preferences configure`. The skill is copied, not linked:
-  a file that differs is left, so an update needs it removed first. The skill
-  text still describes `setup.sh` and the Python commands. `setup.sh` itself
-  still registers `src/mcp_server.py`.
+  a file that differs is left, so an update needs it removed first. The checkout setup script prints native MCP registration for fresh installs and Python registration for compatibility installs.
 - **Smoke command:** with a temporary `agents.json`,
   `AGENT_RELAY_SOURCE=$PWD AGENT_RELAY_SKIP_SELF_TEST=1 bash skills/agent-relay/scripts/setup.sh`
   prints the MCP registration and installs no service (pinned).
@@ -251,7 +242,7 @@ moves without this document changing with it.
   with `python3 -m src.cloud_doorway --state <temp>` or
   `agent-relay doorway --state <temp>`.
 
-## What is left before Rust can be the default
+## Remaining work for existing installations
 
 The list is in the order the work should be done.
 
