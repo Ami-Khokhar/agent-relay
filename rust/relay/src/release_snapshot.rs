@@ -98,10 +98,10 @@ struct Planned {
     source: PathBuf,
 }
 
-fn plan(state: &Path, agents_json: Option<&Path>, prior_executable: Option<&Path>) -> Result<Vec<Planned>, String> {
+fn plan(data: &Path, agents_json: Option<&Path>, prior_executable: Option<&Path>) -> Result<Vec<Planned>, String> {
     let mut planned = Vec::new();
     for name in DB_NAMES {
-        let source = state.join(name);
+        let source = data.join(name);
         if source.exists() {
             planned.push(Planned { entry_path: name.into(), kind: "sqlite", source });
         }
@@ -111,11 +111,11 @@ fn plan(state: &Path, agents_json: Option<&Path>, prior_executable: Option<&Path
             planned.push(Planned { entry_path: "agents.json".into(), kind: "config", source: agents.to_path_buf() });
         }
     }
-    let schema_path = state.join("app-schema.json");
+    let schema_path = data.join("app-schema.json");
     if schema_path.exists() {
         planned.push(Planned { entry_path: "app-schema.json".into(), kind: "config", source: schema_path });
     }
-    let artifacts = state.join("artifacts");
+    let artifacts = data.join("artifacts");
     if artifacts.exists() {
         collect_artifacts(&artifacts, &artifacts, &mut planned)?;
     }
@@ -198,11 +198,26 @@ pub(crate) fn create_snapshot(
     agents_json: Option<&Path>,
     prior_executable: Option<&Path>,
 ) -> Result<Value, String> {
-    create_snapshot_with_space(state, transaction_id, revision, identity_digest, candidate_data_schema, candidate_reads, agents_json, prior_executable, |p| free_space(p))
+    create_snapshot_at(state, state, transaction_id, revision, identity_digest, candidate_data_schema, candidate_reads, agents_json, prior_executable)
+}
+
+pub(crate) fn create_snapshot_at(
+    journal: &Path,
+    data: &Path,
+    transaction_id: &str,
+    revision: &str,
+    identity_digest: &str,
+    candidate_data_schema: u32,
+    candidate_reads: &[u32],
+    agents_json: Option<&Path>,
+    prior_executable: Option<&Path>,
+) -> Result<Value, String> {
+    create_snapshot_with_space(journal, data, transaction_id, revision, identity_digest, candidate_data_schema, candidate_reads, agents_json, prior_executable, |p| free_space(p))
 }
 
 pub(crate) fn create_snapshot_with_space<F: Fn(&Path) -> Result<u64, String>>(
     state: &Path,
+    data: &Path,
     transaction_id: &str,
     revision: &str,
     identity_digest: &str,
@@ -227,7 +242,7 @@ pub(crate) fn create_snapshot_with_space<F: Fn(&Path) -> Result<u64, String>>(
     if manifest_path.exists() {
         return verify_snapshot(state, transaction_id);
     }
-    let planned = plan(state, agents_json, prior_executable)?;
+    let planned = plan(data, agents_json, prior_executable)?;
     let mut required: u64 = 0;
     for item in &planned {
         let meta = fs::metadata(&item.source).map_err(|_| "cannot inspect snapshot source".to_string())?;
@@ -326,12 +341,22 @@ pub(crate) fn verify_snapshot(state: &Path, transaction_id: &str) -> Result<Valu
 /// is restored by the existing package swap, not here; its snapshot copy is
 /// verified above but left in place. Excluded updater state is untouched.
 pub(crate) fn restore_snapshot(state: &Path, transaction_id: &str, agents_json: Option<&Path>) -> Result<Value, String> {
-    let manifest = verify_snapshot(state, transaction_id)?;
-    let dir = snapshot_dir(state, transaction_id);
+    restore_snapshot_at(state, state, transaction_id, agents_json)
+}
+
+/// Restore verified snapshot data into the live runtime root. Snapshot
+/// manifests stay under the updater journal; `intake-queue.sqlite3*` is
+/// never copied back.
+pub(crate) fn restore_snapshot_at(journal: &Path, data: &Path, transaction_id: &str, agents_json: Option<&Path>) -> Result<Value, String> {
+    let manifest = verify_snapshot(journal, transaction_id)?;
+    let dir = snapshot_dir(journal, transaction_id);
     for entry in manifest["entries"].as_array().unwrap() {
         let rel = entry["path"].as_str().unwrap();
         let kind = entry["kind"].as_str().unwrap_or("");
         if kind == "prior-executable" {
+            continue;
+        }
+        if rel.starts_with("intake-queue.sqlite3") {
             continue;
         }
         let dest = if rel == "agents.json" {
@@ -340,7 +365,7 @@ pub(crate) fn restore_snapshot(state: &Path, transaction_id: &str, agents_json: 
                 None => continue,
             }
         } else {
-            state.join(rel)
+            data.join(rel)
         };
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|_| "cannot create restore directory".to_string())?;
@@ -392,7 +417,7 @@ mod tests {
             Self { root, state, agents }
         }
         fn create(&self, candidate_schema: u32, reads: &[u32]) -> Result<Value, String> {
-            create_snapshot_with_space(&self.state, "tx-1", &"a".repeat(40), "digest-1", candidate_schema, reads, Some(&self.agents), None, |_| Ok(u64::MAX))
+            create_snapshot_with_space(&self.state, &self.state, "tx-1", &"a".repeat(40), "digest-1", candidate_schema, reads, Some(&self.agents), None, |_| Ok(u64::MAX))
         }
     }
     impl Drop for Fixture {
@@ -457,7 +482,7 @@ mod tests {
     #[test]
     fn insufficient_space_refuses_before_writing() {
         let f = Fixture::new();
-        let err = create_snapshot_with_space(&f.state, "tx-1", &"a".repeat(40), "digest-1", 2, &[2], Some(&f.agents), None, |_| Ok(0)).unwrap_err();
+        let err = create_snapshot_with_space(&f.state, &f.state, "tx-1", &"a".repeat(40), "digest-1", 2, &[2], Some(&f.agents), None, |_| Ok(0)).unwrap_err();
         assert!(err.contains("insufficient_space_for_snapshot"), "{err}");
         assert!(!snapshot_dir(&f.state, "tx-1").join("manifest.json").exists());
     }
@@ -539,5 +564,30 @@ mod tests {
     fn free_space_reports_positive_on_real_state() {
         let f = Fixture::new();
         assert!(free_space(&f.state).unwrap() > 0);
+    }
+
+    #[test]
+    fn snapshot_reads_runtime_root_and_restores_there() {
+        let f = Fixture::new();
+        let runtime = f.root.join("runtime");
+        fs::create_dir(&runtime).unwrap();
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::rename(f.state.join("executions.sqlite3"), runtime.join("executions.sqlite3")).unwrap();
+        fs::write(runtime.join("app-schema.json"), b"{\"schema\":1}\n").unwrap();
+        fs::write(runtime.join("intake-queue.sqlite3"), b"queued").unwrap();
+        create_snapshot_at(&f.state, &runtime, "tx-runtime", &"a".repeat(40), "digest-1", 2, &[2], Some(&f.agents), None).unwrap();
+        let manifest = verify_snapshot(&f.state, "tx-runtime").unwrap();
+        let paths: Vec<&str> = manifest["entries"].as_array().unwrap().iter().map(|e| e["path"].as_str().unwrap()).collect();
+        assert!(paths.contains(&"executions.sqlite3"));
+        assert!(!paths.iter().any(|p| p.contains("intake-queue")));
+        {
+            let db = rusqlite::Connection::open(runtime.join("executions.sqlite3")).unwrap();
+            db.execute("UPDATE t SET v='migrated' WHERE id='id-1'", []).unwrap();
+        }
+        restore_snapshot_at(&f.state, &runtime, "tx-runtime", Some(&f.agents)).unwrap();
+        let db = rusqlite::Connection::open(runtime.join("executions.sqlite3")).unwrap();
+        assert_eq!(db.query_row("SELECT v FROM t WHERE id='id-1'", [], |r| r.get::<_, String>(0)).unwrap(), "before");
+        assert_eq!(fs::read(runtime.join("intake-queue.sqlite3")).unwrap(), b"queued");
+        assert!(!f.state.join("executions.sqlite3").exists());
     }
 }

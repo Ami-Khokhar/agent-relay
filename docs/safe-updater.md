@@ -204,9 +204,12 @@ model treats a live `prepared` record as admission-closed by itself.
 When the candidate's signed metadata does not both read and write the running
 build's `CURRENT_DATA_SCHEMA` (`dataSchema == CURRENT_DATA_SCHEMA` and
 `readsDataSchemas` contains it), preflight takes a snapshot before any phase
-transition or executable swap: SQLite backup-API copies of
-`executions.sqlite3`/`teams.sqlite3` (integrity-checked) plus `agents.json`,
-`app-schema.json`, and `artifacts/` (modes preserved, symlinks refused) under
+transition or executable swap. Application databases and `app-schema.json`
+are read from the installed native service `AGENT_RELAY_STATE_DIR`, not from
+the updater journal root. SQLite backup-API copies of
+`executions.sqlite3`/`teams.sqlite3` (integrity-checked) plus the service
+`agents.json`, `app-schema.json`, and `artifacts/` (modes preserved, symlinks
+refused) are stored under the updater journal
 `$STATE/update/<transactionId>/snapshot/` with an
 `agent-relay.release-snapshot/v1` manifest recording digests, sizes, modes,
 transaction, revision, and identity digest. Free space is checked with
@@ -276,10 +279,11 @@ RELAY_NATIVE_BINARY=/tmp/agent-relay-schema2 \
 python3 rust/relay/tests/native_update.py
 ```
 
-Remaining gap (explicit, not claimed passed): the `native_update.py`
-fixture does not yet carry signed `dataSchema`/`readsDataSchemas` into
-the native binding, so its two-build runs exercise swap/rollback with a
-schema-compatible candidate and never trigger the incompatible-schema
-snapshot path end-to-end. Closing it needs the fixture to approve a
-signed candidate (notice store) whose reads list excludes schema 1, or
-binding-carried reads fields, plus a forced post-migration failure.
+`native_update.py` now includes
+`test_schema_rollback_restores_runtime_data_and_admits_queued_work_once`.
+That case uses two debug builds (`AGENT_RELAY_DATA_SCHEMA=1` and `=2`),
+approves a signed candidate that writes schema 2, snapshots the live
+runtime database root, lets the schema 2 build start, then forces the
+health proof to fail. Rollback restores the prior executable, schema 1
+marker and seeded task row. Work queued during the hold is admitted once.
+A missing required snapshot refuses activation and rollback.
