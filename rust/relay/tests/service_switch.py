@@ -15,6 +15,8 @@ import unittest
 import urllib.error
 import urllib.request
 
+from service_switch_from_python import SwitchFromPython  # noqa: F401 (CI runs this file)
+
 ROOT = Path(__file__).resolve().parents[3]
 BINARY = Path(os.environ.get('RELAY_NATIVE_BINARY', ROOT / 'rust/relay/target/debug/agent-relay'))
 INSTALLER = ROOT / 'scripts/install-native-service.sh'

@@ -65,11 +65,20 @@ moves without this document changing with it.
 - **Missing behavior:** it refuses to replace an existing definition, so
   reinstall is uninstall then install. It has no doctor, and its health check
   does not authenticate. It installs no CLI wrapper
-  and no timer, and the artifact service only when `--artifacts` is given. It does not carry over Python state. The
-  published release 0.3.1 carries no native archive, so the
-  owner has to build one.
+  and no timer, and the artifact service only when `--artifacts` is given.
+  `install` does not carry over Python state; `switch` keeps it. The published
+  release 0.3.1 carries no native archive, so the owner has to build one.
 - **Smoke command:** `python3 rust/relay/tests/service_install.py` (temporary
   `HOME` and a fake service manager).
+- **Switch from section 1:** `./install-native-service.sh switch` serves the same
+  port, token, registry and state folder (made 0700) with the native relay, under
+  `com.agent-relay.native.switched`, and `switch-back` restores Python. It stops
+  on running tasks, team worktrees, `team-history` or an admission barrier. It
+  tries the binary first, copies the SQLite files to
+  `~/.local/state/agent-relay-switch`, turns off the Python service and release
+  check timer, and goes back by itself if the native relay does not answer.
+  While switched, do not run `update.sh` or `install-service.sh`; the native
+  `release` commands and section 1 gaps still apply.
 
 ## 3. scripts/update.sh (and the safe updater)
 
@@ -178,8 +187,8 @@ moves without this document changing with it.
   `${XDG_CACHE_HOME:-~/.cache}/agent-relay/release-notices.json`. The Rust
   check writes `release-notices.sqlite3` (section 3).
 - **Missing behavior:** with the compiled keys empty, a normal Rust install
-  never checks for updates. Nothing removes or moves the Python timer when the
-  service changes. The native check also stops when the daemon is stopped.
+  never checks for updates. Only `switch` (section 2) turns the Python timer
+  off. The native check also stops when the daemon is stopped.
 - **Smoke command:** `HOME=$(mktemp -d) agent-relay release updates` for the
   Rust notice view. The Python timer defaults are pinned by
   `test_python_installer_defaults_are_unchanged`.
@@ -240,8 +249,7 @@ moves without this document changing with it.
 
 The list is in the order the work should be done.
 
-1. `agent-relay serve`: decide how it picks up the Python state directory (#698).
-2. `install-native-service.sh`: add an upgrade path from the Python service that keeps state and switches the `agent-relay` command (#698).
-3. `scripts/package-native.sh` and releases: provision the production signing key and publish a signed release that carries native archives (#751).
-4. `scripts/update.sh` and the update timer: replace pull and restart with the release flow, and remove the old timer during the switch (#698, #751).
-5. `funnel_doorway` and `doorway_edge`: port them or decide that they stay in Python (#698, #544).
+1. `install-native-service.sh switch`: prove that both relays can use team worktrees and `team-history`, so it need not refuse them; replace the `agent-relay` command too; let the native `release` commands update a switched service (#698).
+2. `scripts/package-native.sh` and releases: provision the production signing key and publish a signed release that carries native archives (#751).
+3. `scripts/update.sh` and the update timer: replace pull and restart with the release flow (#698, #751).
+4. `funnel_doorway` and `doorway_edge`: port them or decide that they stay in Python (#698, #544).
