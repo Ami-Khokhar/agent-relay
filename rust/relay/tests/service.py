@@ -4098,7 +4098,8 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertFalse(reopened['closed'])
 
     def test_team_research_and_review_require_and_apply_readonly_profile(self):
-        self.assertEqual(self.request('POST', '/v1/tasks', {'agentId': 'readonly', 'input': 'x', 'readOnly': True})[0], 400)
+        status, body = self.request('POST', '/v1/tasks', {'agentId': 'sandboxed', 'input': 'x', 'readOnly': True})
+        self.assertEqual((status, body['error']), (400, 'read_only_unsupported'))
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
         for purpose in ('research', 'review'):
             for agent in ('echo', 'http', 'sandboxed', 'readonly', 'readonly-command'):

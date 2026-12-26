@@ -231,6 +231,57 @@ fn make_room(s: &mut State, capacity: usize) -> bool {
     }
     true
 }
+fn read_only_refusal(agent: &Value) -> Option<String> {
+    let id = agent["id"].as_str().unwrap_or("");
+    if !agent["readOnly"].is_object() {
+        return Some(format!("agent {id} has no readOnly profile, so it cannot promise a read-only run (GET /v1/agents shows which agents support readOnly)"));
+    }
+    (agent["readOnly"]["sandbox"] == true).then(|| format!("agent {id} runs read-only tasks under sandbox-exec, which the native relay does not run"))
+}
+/// `os.path.realpath`: symlinks resolve before `..` applies, and missing parts stay as written.
+fn realpath(path: &str) -> std::path::PathBuf {
+    use std::path::Component;
+    let mut real = std::env::current_dir().unwrap_or_default();
+    for part in std::path::Path::new(path).components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                real.pop();
+            }
+            part => {
+                real.push(part);
+                if let Ok(resolved) = std::fs::canonicalize(&real) {
+                    real = resolved;
+                }
+            }
+        }
+    }
+    real
+}
+/// A requested cwd, as the real directory inside the agent's cwd or allowedRoots it names.
+fn resolve_cwd(agent: &Value, requested: &Value) -> Result<String, (u16, Value)> {
+    let refuse = |error: &str, message: String| Err((400, json!({"error":error,"message":message})));
+    let not_directory = || {
+        let text = requested.as_str().map_or_else(|| requested.to_string(), str::to_owned);
+        refuse("invalid_cwd", format!("cwd is not a directory: {text}"))
+    };
+    let Some(path) = requested.as_str().filter(|s| !s.is_empty()) else {
+        return not_directory();
+    };
+    if path.contains('\0') {
+        return refuse("invalid_cwd", "cwd must be a UTF-8 path without NUL bytes or unpaired surrogates".into());
+    }
+    let real = realpath(path);
+    let roots = agent["allowedRoots"].as_array().into_iter().flatten().chain(agent.get("cwd"));
+    if !roots.filter_map(Value::as_str).any(|root| real.starts_with(realpath(root))) {
+        let id = agent["id"].as_str().unwrap_or("");
+        return refuse("cwd_not_allowed", format!("cwd is not inside an allowed root for agent {id}"));
+    }
+    match real.to_str().filter(|_| real.is_dir()) {
+        Some(real) => Ok(real.to_owned()),
+        None => not_directory(),
+    }
+}
 fn default_timeout() -> u64 {
     limit("AGENT_RELAY_TIMEOUT_MS", "A2A_RELAY_TIMEOUT_MS", 900000).max(1)
 }
@@ -427,7 +478,11 @@ impl Engine {
         let Some(agent) = self.agents.iter().find(|a| a["id"] == agent_id) else { return Some("unknown_agent".into()); };
         if data["input"].as_str().filter(|s| !s.is_empty()).is_none() { return Some("input_required".into()); }
         if data.get("timeoutMs").is_some() && data["timeoutMs"].as_u64().filter(|n| *n > 0).is_none() { return Some("invalid_timeout".into()); }
-        if data["readOnly"].as_bool() == Some(true) && agent["type"] == "http" { return Some("readOnly_unsupported_for_http_agent".into()); }
+        // The registry may have changed across the restart that left this entry queued.
+        if data["readOnly"] == true && read_only_refusal(agent).is_some() { return Some("read_only_unsupported".into()); }
+        if data.get("teamId").is_none() && data["cwd"].as_str().is_some() {
+            if let Err((_, refusal)) = resolve_cwd(agent, &data["cwd"]) { return refusal["error"].as_str().map(str::to_owned); }
+        }
         if let Some(parent) = entry.submitter_id.strip_prefix("worker:") {
             let s = self.state.lock().unwrap();
             let Some(p) = s.tasks.get(parent) else { return Some("unauthorized_parent".into()); };
@@ -676,8 +731,11 @@ impl Engine {
             }
             task.data["status"] = json!("running");
             task.data["startedAt"] = json!(now());
-            let token = uuid::Uuid::new_v4().to_string();
-            task.token = Some(token.clone());
+            // As in src/server.py, a read-only task gets no worker capability, so it cannot
+            // delegate work that is not read-only. A team's token is its scoped message channel.
+            task.token = (task.data["readOnly"] != true || task.data.get("teamId").is_some())
+                .then(|| uuid::Uuid::new_v4().to_string());
+            let token = task.token.clone().unwrap_or_default();
             task.active = true;
             let data = task.data.clone();
             let cancel = task.cancel.clone();
@@ -996,8 +1054,7 @@ impl Engine {
                 return (400, json!({"error":"invalid_request"}));
             };
             for k in obj.keys() {
-                if !(k == "readOnly" && matches!(context, RouteContext::Team(..)))
-                    && ![
+                if ![
                         "agentId",
                         "input",
                         "sessionId",
@@ -1005,6 +1062,8 @@ impl Engine {
                         "timeoutMs",
                         "waitMs",
                         "parentTaskId",
+                        "cwd",
+                        "readOnly",
                         "notify",
                         "urgency",
                     ]
@@ -1049,9 +1108,6 @@ impl Engine {
                 .iter()
                 .find(|a| a["id"] == agent)
                 .and_then(|a| a.get("_role"));
-            if let Some(refusal) = self.input_overflow(agent, role, &body) {
-                return refusal;
-            }
             if body.get("timeoutMs").is_some()
                 && body["timeoutMs"].as_u64().filter(|n| *n > 0).is_none()
             {
@@ -1095,7 +1151,49 @@ impl Engine {
             {
                 return (400, json!({"error":"invalid_timeout"}));
             }
+            let entry = self.agents.iter().find(|a| a["id"] == agent).unwrap_or(&Value::Null);
+            let read_only = match body.get("readOnly") {
+                None => false,
+                Some(Value::Bool(value)) => *value,
+                Some(_) => {
+                    return (
+                        400,
+                        json!({"error":"invalid_read_only","message":"readOnly must be true or false"}),
+                    )
+                }
+            };
+            if let Some(message) = read_only.then(|| read_only_refusal(entry)).flatten() {
+                return (400, json!({"error":"read_only_unsupported","message":message}));
+            }
+            // A team's cwd is the worktree the relay made itself, outside the agent's roots.
+            let cwd = match body.get("cwd").filter(|v| !v.is_null()) {
+                Some(requested) if !matches!(context, RouteContext::Team(..)) => {
+                    match resolve_cwd(entry, requested) {
+                        Ok(cwd) => Some(cwd),
+                        Err(refusal) => return refusal,
+                    }
+                }
+                _ => None,
+            };
+            if read_only
+                && entry["type"] == "command"
+                && entry["readOnly"]["inputSeparator"].is_null()
+                && crate::adapter::composed_input(role, body["input"].as_str().unwrap_or(""))
+                    .starts_with('-')
+            {
+                return (
+                    400,
+                    json!({"error":"invalid_input","message":format!("agent {agent} takes its input as a command-line argument, and an input that starts with \"-\" could be read as an option that overrides its read-only arguments: start the input with another character, or ask the owner to set inputSeparator (for example \"--\") in the agent's readOnly profile")}),
+                );
+            }
+            if let Some(refusal) = self.input_overflow(agent, role, &body) {
+                return refusal;
+            }
             let mut request = body.clone();
+            // Absent and false are the same request when a requestId is replayed.
+            if !read_only {
+                request.as_object_mut().unwrap().remove("readOnly");
+            }
             if let RouteContext::Team(team) = context {
                 request["teamId"] = json!(team.run);
                 request["participantId"] = json!(team.participant);
@@ -1139,20 +1237,14 @@ impl Engine {
                     .map(str::to_owned),
                 _ => None,
             };
-            let workspace = team_workspace
-                .or_else(|| request["cwd"].as_str().map(str::to_owned))
-                .or_else(|| parent_scope.and_then(|t| t.workspace.clone()))
-                .or_else(|| {
-                    if worker_id.is_none() {
-                        self.agents
-                            .iter()
-                            .find(|a| a["id"] == agent)
-                            .and_then(|a| a["cwd"].as_str())
-                            .map(str::to_owned)
-                    } else {
-                        None
-                    }
-                });
+            // A child keeps its parent's policy scope whatever cwd it asks for.
+            let workspace = match parent_scope {
+                Some(parent) => parent.workspace.clone(),
+                None => team_workspace
+                    .or_else(|| cwd.clone())
+                    .or_else(|| request["cwd"].as_str().map(str::to_owned))
+                    .or_else(|| entry["cwd"].as_str().map(str::to_owned)),
+            };
             let session_scope = parent_scope
                 .and_then(|t| t.session_scope.clone())
                 .or_else(|| {
@@ -1310,6 +1402,10 @@ impl Engine {
                 data["role"] = role["id"].clone();
                 let digest = Sha256::digest(role["instructions"].as_str().unwrap_or("").as_bytes());
                 data["rolePromptSha256"] = json!(format!("{digest:x}")[..12]);
+            }
+            // The request keeps the caller's spelling for replays; the task runs in the real path.
+            if let Some(cwd) = cwd {
+                data["cwd"] = json!(cwd);
             }
             data["id"] = json!(id);
             if data.get("rootTaskId").is_none() {

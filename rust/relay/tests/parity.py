@@ -505,5 +505,93 @@ class RegistryParity(unittest.TestCase):
                 self.assertIn(field, self.refusal(path))
 
 
+# A command agent whose input is the body of a child task it submits, printing the answer.
+DELEGATE = ['-c', 'import json, os, sys, urllib.request, urllib.error\n'
+            'if not os.environ.get("AGENT_RELAY_WORKER_TOKEN"):\n'
+            '    sys.exit(print(json.dumps([0, {"error": os.environ.get("AGENT_RELAY_PARENT_TASK_ID") and "no_token"}])))\n'
+            'req = urllib.request.Request(os.environ["AGENT_RELAY_URL"] + "/v1/tasks", sys.argv[-1].encode(), '
+            '{"Authorization": "Bearer " + os.environ["AGENT_RELAY_WORKER_TOKEN"], "Content-Type": "application/json"})\n'
+            'try:\n    reply = urllib.request.urlopen(req)\n'
+            'except urllib.error.HTTPError as error:\n    reply = error\n'
+            'print(json.dumps([reply.status, json.load(reply)]))']
+
+
+class TaskFieldParity(unittest.TestCase):
+    pair = RegistryParity.pair
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        for name in ('home', 'allowed/inner', 'outside'):
+            (self.root / name).mkdir(parents=True)
+        (self.root / 'allowed/escape').symlink_to(self.root / 'outside')
+        (self.root / 'allowed/file').write_text('')
+        base = {'command': PYTHON, 'args': ARGV, 'cwd': str(self.root / 'home'),
+                'allowedRoots': [str(self.root / 'allowed')]}
+        self.agents = [
+            {**base, 'id': 'guarded', 'readOnly': {'args': ['--ro']}},
+            {**base, 'id': 'separated', 'readOnly': {'args': ['--ro'], 'inputSeparator': '--'}},
+            {**base, 'id': 'sandboxed', 'readOnly': {'sandbox': True}},
+            {**base, 'id': 'plain'},
+            {**base, 'id': 'parent', 'args': DELEGATE, 'delegateTo': ['plain'],
+             'readOnly': {'args': ['--ro']}},
+        ]
+
+    def test_cwd_and_read_only_are_enforced_like_python(self):
+        python, native = self.pair(self.agents)
+        allowed = self.root / 'allowed'
+        cases = [{'cwd': str(allowed / 'inner')}, {'cwd': str(allowed / 'inner/..')}, {'cwd': None},
+                 {'cwd': str(self.root / 'outside')}, {'cwd': str(allowed / 'escape')},
+                 {'cwd': str(allowed / '../outside')}, {'cwd': str(allowed / 'missing')},
+                 {'cwd': str(allowed / 'file')}, {'cwd': ''}, {'cwd': 1}, {'cwd': 'a\0b'},
+                 {'readOnly': True}, {'readOnly': False}, {'readOnly': None}, {'readOnly': 'true'},
+                 {'readOnly': True, 'input': '--write'},
+                 {'readOnly': True, 'input': '--write', 'agentId': 'separated'},
+                 {'readOnly': True, 'agentId': 'plain'}]
+        for case in cases:
+            with self.subTest(case=case):
+                body = {'agentId': 'guarded', 'input': 'synthetic', **case}
+                (code, expected), (status, actual) = [r.submit(**body) for r in (python, native)]
+                self.assertEqual(status, code, (expected, actual))
+                if code != 202:
+                    self.assertEqual(actual, expected)
+                    continue
+                expected, actual = python.wait_task(expected['id']), native.wait_task(actual['id'])
+                for key in ('status', 'output', 'cwd', 'readOnly'):
+                    self.assertEqual(actual.get(key), expected.get(key), key)
+        # The native relay runs no sandbox, so it must refuse what it cannot promise.
+        status, body = native.submit(agentId='sandboxed', input='synthetic', readOnly=True)
+        self.assertEqual((status, body.get('error')), (400, 'read_only_unsupported'), body)
+        replay = {'agentId': 'guarded', 'input': 'once', 'requestId': 'replay', 'readOnly': False}
+        first = native.submit(**replay)[1]['id']
+        del replay['readOnly']
+        self.assertEqual(native.submit(**replay)[1].get('id'), first)
+        self.assertEqual(native.submit(**dict(replay, cwd=str(allowed)))[0], 409)
+
+    def test_read_only_and_restricted_parents_get_what_python_gives(self):
+        python, native = self.pair(self.agents)
+        for read_only, child in ((True, {}), (False, {}), (False, {'readOnly': True}),
+                                 (False, {'cwd': str(self.root / 'outside')}),
+                                 (False, {'cwd': str(self.root / 'allowed/escape')})):
+            with self.subTest(read_only=read_only, child=child):
+                body = {'agentId': 'parent', 'readOnly': read_only,
+                        'input': json.dumps({'agentId': 'plain', 'input': 'child', **child})}
+                replies = [json.loads(r.run_task(**body)['output']) for r in (python, native)]
+                self.assertEqual(replies[1][0], replies[0][0], replies)
+                self.assertEqual(replies[1][1].get('error'), replies[0][1].get('error'), replies)
+
+    def test_child_cwd_does_not_move_it_out_of_the_parents_policy_scope(self):
+        silent = {'version': 1, 'proposals': [], 'policies': {
+            f"workspace:{self.root / 'allowed'}": {'changes': {'notificationMode': 'silent'}}}}
+        native = NativeRelay(self.agents, files={'preferences.native.json': json.dumps(silent)})
+        self.addCleanup(native.close)
+        cwd = str(self.root / 'allowed')
+        self.assertEqual(native.submit(agentId='plain', input='owner', cwd=cwd)[1]['notify'], 'silent')
+        body = json.dumps({'agentId': 'plain', 'input': 'child', 'cwd': cwd})
+        parent = native.run_task(agentId='parent', input=body)
+        self.assertEqual(json.loads(parent['output'])[1].get('notify'), 'all', parent)
+
+
 if __name__ == '__main__':
     unittest.main()
