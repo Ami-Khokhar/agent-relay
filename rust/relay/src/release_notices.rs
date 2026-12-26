@@ -289,6 +289,16 @@ pub(crate) fn installation_id(path: &Path) -> Result<String, String> {
     canon.to_str().map(str::to_owned).ok_or_else(|| "installation path is not UTF-8".to_string())
 }
 
+/// This installation's notice store. The installed service's checker and native
+/// activation use the service's state directory, so an owner command from the same
+/// binary must too, whatever `XDG_STATE_HOME` its shell has.
+pub(crate) fn store_dir() -> Result<PathBuf, String> {
+    match crate::release_package_operations::inspect_service() {
+        Ok((_, _, _, config)) => Ok(config.xdg.join("agent-relay")),
+        Err(_) => crate::release_consent::state_dir(),
+    }
+}
+
 /// Default installation: the directory containing the running binary.
 pub(crate) fn default_installation() -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -737,7 +747,7 @@ pub(crate) fn start_scheduled_checks() {
     let _ = std::thread::Builder::new().name("release-checks".into()).spawn(|| loop {
         if crate::release_metadata::TrustStore::from_env().is_ok_and(|trust| !trust.is_empty()) {
             if let (Ok(state), Ok(installation)) = (
-                crate::release_consent::state_dir(), default_installation(),
+                store_dir(), default_installation(),
             ) {
                 let _ = run_signed_check(&state, &installation, env!("CARGO_PKG_VERSION"), "scheduled", release_now());
             }
