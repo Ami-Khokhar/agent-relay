@@ -1,5 +1,9 @@
 # Decisions
 
+## The accepting Relay is the only writer of a remote task
+
+A delegating peer stores a submission ID and a read-only projection. The Relay that accepts execution owns status, and cancel is a request to that owner. Retrying the same request ID returns the existing submission. A timeout leaves the projection pending or stale and never starts a second execution or transfers ownership. An accepted completion stays completed if a cancel arrives later. There is no automatic failover.
+
 ## Peer delivery stores outbound rows with local events and deduplicates before ack
 
 A paired peer can disappear after accepting a record, so each origin keeps an outbound row with a stable origin and event ID, a per-stream sequence, and bounded backoff up to 30 seconds. The receiver inserts a receipt before acknowledging, treats a replay as a duplicate, and records participant handling separately. Permissions are rechecked before send and receive, a hop list stops forwarding loops, acked outbound rows expire after 7 days, handled receipts after 30 days, and a full outbound queue returns `storage_full` rather than dropping silently. Direct peers must overlap online; there is no third-device forwarder in this milestone.

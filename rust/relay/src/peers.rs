@@ -222,7 +222,7 @@ pub fn route_owner(method: &str, path: &str, body: &Value, is_owner: bool) -> (u
     }
 }
 
-pub fn route_peer(method: &str, path: &str, body: &Value, auth_header: Option<&str>, raw: &str) -> (u16, Value) {
+pub fn route_peer(method: &str, path: &str, body: &Value, auth_header: Option<&str>, raw: &str, engine: &std::sync::Arc<crate::engine::Engine>) -> (u16, Value) {
     let Ok(guard) = store() else { return (500, json!({"error":"peers_unavailable"})); };
     let Some(store) = guard.as_ref() else { return (500, json!({"error":"peers_unavailable"})); };
     if path == "/v1/peer/pair" && method == "POST" {
@@ -257,6 +257,10 @@ pub fn route_peer(method: &str, path: &str, body: &Value, auth_header: Option<&s
                 (200, json!({"ok":true,"deviceId": device_id(&state_dir()).ok(), "peer": peer["deviceId"]}))
             } else if path == "/v1/peer/deliver" && method == "POST" {
                 crate::peer_delivery::deliver(&peer, body)
+            } else if path == "/v1/peer/tasks" && method == "POST" {
+                crate::remote_tasks::accept_peer_task(engine, &peer, body)
+            } else if path == "/v1/peer/cancel" && method == "POST" {
+                crate::remote_tasks::accept_cancel(engine, body)
             } else if path == "/v1/peer/events" && method == "POST" {
                 let project = body.get("projectId").and_then(Value::as_str);
                 if !Store::allows(&peer, "events.read", project) {
