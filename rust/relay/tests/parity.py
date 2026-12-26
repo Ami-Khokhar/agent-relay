@@ -744,6 +744,13 @@ class FirstRunParity(unittest.TestCase):
         def empty(path):
             path.touch(mode=0o600)
 
+        def left(path):
+            # Not the access time: a daemon that only reads the file moves it.
+            info = path.lstat()
+            content = os.readlink(path) if path.is_symlink() else path.read_bytes()
+            return (content, info.st_mode, info.st_uid, info.st_gid, info.st_size,
+                    info.st_ino, info.st_mtime_ns)
+
         commands = self.checkout(registry='checkout')
         for make in (shared, link, empty):
             for name, command in commands.items():
@@ -752,10 +759,10 @@ class FirstRunParity(unittest.TestCase):
                     path = home / '.config/agent-relay/token'
                     path.parent.mkdir(parents=True)
                     make(path)
-                    before = path.lstat()
+                    before = left(path)
                     self.assertIsNone(self.start(command, home))
                     self.assertIn('token', self.stderr)
-                    self.assertEqual(path.lstat(), before)
+                    self.assertEqual(left(path), before)
                     self.assertFalse(path.with_name('elsewhere').exists())
 
     def test_the_user_registry_wins_over_the_checkout_one(self):
