@@ -359,9 +359,12 @@ pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool)
         });
     }
     let budget = Arc::new(Mutex::new((0usize, false)));
+    // Readers append to a shared buffer: a descendant outside the group can hold a
+    // pipe open past the grace below, and what was already read must still be returned.
     let pump = |mut pipe: Box<dyn Read + Send>, budget: Arc<Mutex<(usize, bool)>>| {
-        thread::spawn(move || {
-            let mut out = Vec::new();
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let sink = out.clone();
+        let reader = thread::spawn(move || {
             let mut buf = [0u8; 8192];
             while let Ok(n) = pipe.read(&mut buf) {
                 if n == 0 {
@@ -369,15 +372,15 @@ pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool)
                 }
                 let mut used = budget.lock().unwrap();
                 let take = n.min(LIMIT.saturating_sub(used.0));
-                out.extend_from_slice(&buf[..take]);
+                sink.lock().unwrap().extend_from_slice(&buf[..take]);
                 used.0 += take;
                 used.1 |= take < n;
             }
-            out
-        })
+        });
+        (reader, out)
     };
-    let out = pump(Box::new(child.stdout.take().unwrap()), budget.clone());
-    let err = pump(Box::new(child.stderr.take().unwrap()), budget.clone());
+    let (out_reader, out) = pump(Box::new(child.stdout.take().unwrap()), budget.clone());
+    let (err_reader, err) = pump(Box::new(child.stderr.take().unwrap()), budget.clone());
     let deadline = Instant::now()
         .checked_add(Duration::from_millis(
             task["timeoutMs"].as_u64().unwrap_or(900000),
@@ -400,23 +403,15 @@ pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool)
         libc::kill(-(child.id() as i32), libc::SIGKILL);
     }
     let wait_until = Instant::now() + Duration::from_millis(250);
-    while (!out.is_finished() || !err.is_finished()) && Instant::now() < wait_until {
+    while (!out_reader.is_finished() || !err_reader.is_finished()) && Instant::now() < wait_until {
         thread::sleep(Duration::from_millis(5));
     }
-    let stdout = String::from_utf8_lossy(&if out.is_finished() {
-        out.join().unwrap_or_default()
-    } else {
-        Vec::new()
-    })
-    .trim()
-    .to_string();
-    let stderr = String::from_utf8_lossy(&if err.is_finished() {
-        err.join().unwrap_or_default()
-    } else {
-        Vec::new()
-    })
-    .trim()
-    .to_string();
+    let stdout = String::from_utf8_lossy(&out.lock().unwrap())
+        .trim()
+        .to_string();
+    let stderr = String::from_utf8_lossy(&err.lock().unwrap())
+        .trim()
+        .to_string();
     let truncated = budget.lock().unwrap().1;
     let Some(status) = status else {
         return json!({"status":if cancel.load(Ordering::SeqCst) {"cancelled"} else {"timed_out"},"output":stdout,"error":"Adapter stopped"});
@@ -461,6 +456,28 @@ mod tests {
             &AtomicBool::new(false),
         );
         assert_eq!(result["status"], "timed_out");
+    }
+    #[test]
+    fn output_survives_a_descendant_that_keeps_the_pipes_open() {
+        // setsid takes the child out of the group the adapter kills; the pipe read
+        // makes the parent exit only after that has happened.
+        let script = r#"use POSIX; pipe(R, W);
+if (fork) { close W; <R>; print "answer"; print STDERR "why"; exit $ARGV[0] }
+POSIX::setsid(); close W; sleep 2"#;
+        for (code, status, error) in [
+            ("0", "completed", Value::Null),
+            ("1", "failed", json!("why")),
+        ] {
+            let result = run(
+                &json!({"type":"command","command":"/usr/bin/perl","args":["-e",script]}),
+                &json!({"input":code, "timeoutMs":10000}),
+                "",
+                &AtomicBool::new(false),
+            );
+            assert_eq!(result["status"], status);
+            assert_eq!(result["output"], "answer");
+            assert_eq!(result["error"], error);
+        }
     }
     #[test]
     fn read_only_fails_closed() {
