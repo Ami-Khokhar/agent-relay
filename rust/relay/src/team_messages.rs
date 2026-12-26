@@ -429,13 +429,6 @@ pub fn route_as(
                 ));
             }
         }
-        if limits["auto_resume"].as_bool() == Some(true) {
-            return Ok(err(
-                503,
-                "executor_unavailable",
-                "Team wake executor is unavailable",
-            ));
-        }
         let eid = uuid::Uuid::new_v4().simple().to_string();
         let time = now();
         db.execute("INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created,request_kind,reply_to) VALUES(?,?,?,?,?,?,?,?,?,?,?)",params![eid,id,kind,actor,recipient,effective_thread.as_deref().unwrap_or(&eid),effective_assignment.as_deref(),text.trim(),time,request_kind,reply_to])?;

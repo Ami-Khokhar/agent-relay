@@ -255,6 +255,34 @@ impl Journal {
                 )?;
             }
         }
+        let interrupted: Vec<(Value, String)> = {
+            let mut stmt = db
+                .prepare("SELECT id, sessionId, workflowId, teamId, delegator FROM tasks WHERE status='interrupted'")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let id: String = r.get(0)?;
+                    let delegator: Option<String> = r.get(4)?;
+                    Ok((
+                        json!({
+                            "id": id,
+                            "status": "interrupted",
+                            "sessionId": r.get::<_, Option<String>>(1)?,
+                            "workflowId": r.get::<_, Option<String>>(2)?,
+                            "teamId": r.get::<_, Option<String>>(3)?,
+                        }),
+                        delegator.unwrap_or_default(),
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        for (task, delegator) in interrupted {
+            if !delegator.trim().is_empty() {
+                crate::events::on_task(&task, &delegator);
+            }
+        }
         Ok(Self {
             _lock: lock,
             db: Mutex::new(db),

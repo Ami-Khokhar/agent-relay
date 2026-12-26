@@ -41,12 +41,6 @@ fn origin() -> String {
         .filter(|s| s.len() == 32 && s.bytes().all(|c| c.is_ascii_hexdigit()))
         .unwrap_or_else(|| "local".into())
 }
-fn terminal(status: &str) -> bool {
-    matches!(
-        status,
-        "completed" | "failed" | "timed_out" | "cancelled" | "interrupted"
-    )
-}
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
@@ -112,7 +106,7 @@ impl Store {
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(|e| e.to_string())?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, origin TEXT NOT NULL, stream TEXT NOT NULL, stream_seq INTEGER NOT NULL, kind TEXT NOT NULL, task_id TEXT, workflow_id TEXT, team_id TEXT, project_id TEXT, session_id TEXT, payload TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(stream, stream_seq)); CREATE TABLE IF NOT EXISTS subscriptions (id TEXT PRIMARY KEY, subscriber TEXT NOT NULL, scope_kind TEXT NOT NULL, scope_id TEXT NOT NULL, lifetime TEXT NOT NULL, lease_until REAL, created_at TEXT NOT NULL, closed_at TEXT, final_delivered INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS inbox (event_id TEXT NOT NULL, subscription_id TEXT NOT NULL, acknowledged_at TEXT, handled_at TEXT, PRIMARY KEY(event_id, subscription_id));").map_err(|e| e.to_string())?;
+        db.execute_batch("CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, origin TEXT NOT NULL, stream TEXT NOT NULL, stream_seq INTEGER NOT NULL, kind TEXT NOT NULL, task_id TEXT, workflow_id TEXT, team_id TEXT, project_id TEXT, session_id TEXT, payload TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(stream, stream_seq)); CREATE TABLE IF NOT EXISTS subscriptions (id TEXT PRIMARY KEY, subscriber TEXT NOT NULL, scope_kind TEXT NOT NULL, scope_id TEXT NOT NULL, lifetime TEXT NOT NULL, lease_until REAL, created_at TEXT NOT NULL, closed_at TEXT, final_delivered INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS inbox (event_id TEXT NOT NULL, subscription_id TEXT NOT NULL, acknowledged_at TEXT, handled_at TEXT, PRIMARY KEY(event_id, subscription_id)); CREATE INDEX IF NOT EXISTS subscriptions_scope ON subscriptions (scope_kind, scope_id);").map_err(|e| e.to_string())?;
         Ok(Self {
             _lock: lock,
             db: Mutex::new(db),
@@ -125,33 +119,32 @@ impl Store {
         db.query_row("SELECT subscriber, lifetime, lease_until, final_delivered FROM subscriptions WHERE id=?1 AND closed_at IS NULL", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional().map_err(|e| e.to_string())
     }
     fn fanout(db: &Connection, event: &Value) -> Result<(), String> {
-        let mut stmt = db.prepare("SELECT id, scope_kind, scope_id, lifetime, lease_until, final_delivered FROM subscriptions WHERE closed_at IS NULL").map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Option<f64>>(4)?,
-                    r.get::<_, i64>(5)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?;
-        for row in rows {
-            let (id, kind, scope, lifetime, lease, done) = row.map_err(|e| e.to_string())?;
-            if expired(&lifetime, lease, done) {
+        for (kind, field) in [
+            ("task", "taskId"),
+            ("workflow", "workflowId"),
+            ("team", "teamId"),
+            ("project", "projectId"),
+            ("session", "sessionId"),
+        ] {
+            let Some(scope) = event[field].as_str() else {
                 continue;
-            }
-            let field = match kind.as_str() {
-                "task" => "taskId",
-                "workflow" => "workflowId",
-                "team" => "teamId",
-                "project" => "projectId",
-                "session" => "sessionId",
-                _ => continue,
             };
-            if event[field].as_str() == Some(scope.as_str()) {
+            let mut stmt = db.prepare("SELECT id, lifetime, lease_until, final_delivered FROM subscriptions WHERE closed_at IS NULL AND scope_kind=?1 AND scope_id=?2").map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![kind, scope], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<f64>>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (id, lifetime, lease, done) = row.map_err(|e| e.to_string())?;
+                if expired(&lifetime, lease, done) {
+                    continue;
+                }
                 db.execute(
                     "INSERT OR IGNORE INTO inbox (event_id, subscription_id) VALUES (?1, ?2)",
                     params![event["eventId"].as_str().unwrap_or(""), id],
@@ -179,41 +172,55 @@ impl Store {
         if encoded.len() > MAX_PAYLOAD {
             return Err("payload_too_large".into());
         }
-        let db = self.db.lock().map_err(|e| e.to_string())?;
-        if let Some(existing) = db
-            .query_row("SELECT id, kind FROM events WHERE id=?1", [id], |r| {
-                Ok(json!({"eventId": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?}))
-            })
+        let mut db = self.db.lock().map_err(|e| e.to_string())?;
+        let tx = db.transaction().map_err(|e| e.to_string())?;
+        if let Some((existing_id, existing_kind, existing_stream)) = tx
+            .query_row(
+                "SELECT id, kind, stream FROM events WHERE id=?1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
             .optional()
             .map_err(|e| e.to_string())?
         {
-            return Ok(existing);
+            if existing_stream != stream || existing_kind != kind {
+                return Err("event_id_conflict".into());
+            }
+            return Ok(json!({"eventId": existing_id, "kind": existing_kind}));
         }
-        let count: i64 = db
+        let count: i64 = tx
             .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
             .map_err(|e| e.to_string())?;
         if count >= MAX_EVENTS {
             if !runtime {
                 return Err("storage_full".into());
             }
-            db.execute("DELETE FROM events WHERE seq IN (SELECT seq FROM events WHERE kind LIKE 'custom.%' ORDER BY seq LIMIT 32)", []).map_err(|e| e.to_string())?;
-            let count: i64 = db
+            tx.execute("DELETE FROM inbox WHERE event_id IN (SELECT id FROM events ORDER BY seq LIMIT 32)", []).map_err(|e| e.to_string())?;
+            tx.execute("DELETE FROM events WHERE seq IN (SELECT seq FROM events ORDER BY seq LIMIT 32)", []).map_err(|e| e.to_string())?;
+            let count: i64 = tx
                 .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
                 .map_err(|e| e.to_string())?;
             if count >= MAX_EVENTS {
                 return Err("storage_full".into());
             }
         }
-        let seq: i64 = db
+        let seq: i64 = tx
             .query_row(
                 "SELECT COALESCE(MAX(stream_seq),0)+1 FROM events WHERE stream=?1",
                 [stream],
                 |r| r.get(0),
             )
             .map_err(|e| e.to_string())?;
-        db.execute("INSERT INTO events (id, origin, stream, stream_seq, kind, task_id, workflow_id, team_id, project_id, session_id, payload, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)", params![id, origin(), stream, seq, kind, task_id, workflow_id, team_id, project_id, session_id, encoded, stamp()]).map_err(|e| e.to_string())?;
+        tx.execute("INSERT INTO events (id, origin, stream, stream_seq, kind, task_id, workflow_id, team_id, project_id, session_id, payload, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)", params![id, origin(), stream, seq, kind, task_id, workflow_id, team_id, project_id, session_id, encoded, stamp()]).map_err(|e| e.to_string())?;
         let event = json!({"eventId": id, "origin": origin(), "stream": stream, "streamSeq": seq, "kind": kind, "taskId": task_id, "workflowId": workflow_id, "teamId": team_id, "projectId": project_id, "sessionId": session_id, "payload": payload});
-        Self::fanout(&db, &event)?;
+        Self::fanout(&tx, &event)?;
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(event)
     }
     pub fn subscribe(
@@ -308,23 +315,38 @@ impl Store {
         if db.execute("UPDATE inbox SET acknowledged_at=COALESCE(acknowledged_at, ?1) WHERE subscription_id=?2 AND event_id=?3", params![stamp(), subscription_id, event_id]).map_err(|e| e.to_string())? == 0 {
             return Ok(false);
         }
-        let kind: Option<String> = db
-            .query_row("SELECT kind FROM events WHERE id=?1", [event_id], |r| {
-                r.get(0)
-            })
-            .optional()
-            .map_err(|e| e.to_string())?;
-        if lifetime == "task"
-            && kind
-                .as_deref()
-                .and_then(|k| k.strip_prefix("task."))
-                .is_some_and(terminal)
-        {
-            db.execute(
-                "UPDATE subscriptions SET final_delivered=1 WHERE id=?1",
-                [subscription_id],
-            )
-            .map_err(|e| e.to_string())?;
+        if lifetime == "task" {
+            let scope: Option<(String, String)> = db
+                .query_row(
+                    "SELECT scope_kind, scope_id FROM subscriptions WHERE id=?1",
+                    [subscription_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some((scope_kind, scope_id)) = scope {
+                let unread: i64 = db
+                    .query_row(
+                        "SELECT COUNT(*) FROM inbox WHERE subscription_id=?1 AND acknowledged_at IS NULL",
+                        [subscription_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                let terminal_acked: bool = db
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM inbox i JOIN events e ON e.id=i.event_id WHERE i.subscription_id=?1 AND i.acknowledged_at IS NOT NULL AND e.task_id=?2 AND e.kind IN ('task.completed','task.failed','task.timed_out','task.cancelled','task.interrupted'))",
+                        params![subscription_id, scope_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                if scope_kind == "task" && terminal_acked && unread == 0 {
+                    db.execute(
+                        "UPDATE subscriptions SET final_delivered=1 WHERE id=?1",
+                        [subscription_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+            }
         }
         Ok(true)
     }
@@ -442,23 +464,83 @@ pub fn route(
             })
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{kind}:{}", uuid::Uuid::new_v4()));
+        if id.starts_with("task.") {
+            return (
+                400,
+                json!({"error":"reserved_event","message":"runtime events are reserved for Relay; publish custom.* only"}),
+            );
+        }
+        let snapshot = engine.task_snapshot();
+        let worker_task = (!is_owner)
+            .then(|| {
+                snapshot
+                    .iter()
+                    .find(|task| task["id"].as_str() == Some(who.as_str()))
+            })
+            .flatten();
+        if !is_owner && worker_task.is_none() {
+            return (403, json!({"error":"forbidden"}));
+        }
+        if let Some(task) = worker_task {
+            if body
+                .get("taskId")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id != who)
+                || body.get("workflowId").is_some()
+                || body.get("teamId").is_some()
+                || body.get("projectId").is_some()
+                || body
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| Some(id) != task["sessionId"].as_str())
+            {
+                return (403, json!({"error":"forbidden"}));
+            }
+        }
+        let task_id = if is_owner {
+            body.get("taskId").and_then(Value::as_str)
+        } else {
+            Some(who.as_str())
+        };
+        let workflow_id = if is_owner {
+            body.get("workflowId").and_then(Value::as_str)
+        } else {
+            worker_task.and_then(|task| task["workflowId"].as_str())
+        };
+        let team_id = if is_owner {
+            body.get("teamId").and_then(Value::as_str)
+        } else {
+            worker_task.and_then(|task| task["teamId"].as_str())
+        };
+        let project_id = if is_owner {
+            body.get("projectId").and_then(Value::as_str)
+        } else {
+            None
+        };
+        let session_owned = if is_owner {
+            body.get("sessionId")
+                .and_then(Value::as_str)
+                .or(Some(who.as_str()))
+                .map(str::to_owned)
+        } else {
+            worker_task.and_then(|task| task["sessionId"].as_str().map(str::to_owned))
+        };
         match store.append(
             &id,
             kind,
             &format!("custom:{who}"),
             &payload,
-            body.get("taskId").and_then(Value::as_str),
-            body.get("workflowId").and_then(Value::as_str),
-            body.get("teamId").and_then(Value::as_str),
-            body.get("projectId").and_then(Value::as_str),
-            body.get("sessionId")
-                .and_then(Value::as_str)
-                .or(Some(who.as_str())),
+            task_id,
+            workflow_id,
+            team_id,
+            project_id,
+            session_owned.as_deref(),
             false,
         ) {
             Ok(event) => (200, event),
             Err(e) if e == "storage_full" => (507, json!({"error":"storage_full"})),
             Err(e) if e == "payload_too_large" => (400, json!({"error":"payload_too_large"})),
+            Err(e) if e == "event_id_conflict" => (409, json!({"error":"event_id_conflict"})),
             Err(e) => (500, json!({"error":"events_unavailable","message":e})),
         }
     } else if path == "/v1/events" && method == "GET" {
@@ -616,6 +698,8 @@ mod tests {
             vec!["task.queued", "task.completed"]
         );
         assert!(store.ack("auto:t1", "task.completed:t1").unwrap());
+        assert_eq!(store.read("auto:t1", 10).unwrap().len(), 1);
+        assert!(store.ack("auto:t1", "task.queued:t1").unwrap());
         assert_eq!(
             store.read("auto:t1", 10).unwrap_err(),
             "subscription_expired"
@@ -693,6 +777,124 @@ mod tests {
             .unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["projectId"], "alpha");
+        drop(store);
+        fs::remove_dir_all(p).unwrap();
+    }
+    #[test]
+    fn runtime_events_are_pruned_when_the_store_is_full() {
+        let p = dir();
+        let store = Store::open(&p).unwrap();
+        {
+            let db = store.db.lock().unwrap();
+            for i in 0..MAX_EVENTS {
+                db.execute(
+                    "INSERT INTO events (id, origin, stream, stream_seq, kind, payload, created_at) VALUES (?1,'local',?2,1,'task.running','{}','t')",
+                    params![format!("task.running:{i}"), format!("task:{i}")],
+                )
+                .unwrap();
+            }
+        }
+        store
+            .append(
+                "task.completed:new",
+                "task.completed",
+                "task:new",
+                &json!({"status":"completed","taskId":"new"}),
+                Some("new"),
+                None,
+                None,
+                None,
+                None,
+                true,
+            )
+            .unwrap();
+        let count: i64 = store
+            .db
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert!(count < MAX_EVENTS);
+        drop(store);
+        fs::remove_dir_all(p).unwrap();
+    }
+    #[test]
+    fn workflow_task_lifetime_survives_a_foreign_terminal_ack() {
+        let p = dir();
+        let store = Store::open(&p).unwrap();
+        let sub = store
+            .subscribe("owner", "workflow", "wf-1", "task", None)
+            .unwrap();
+        let id = sub["subscriptionId"].as_str().unwrap().to_owned();
+        store
+            .append(
+                "task.completed:t9",
+                "task.completed",
+                "task:t9",
+                &json!({"status":"completed","taskId":"t9"}),
+                Some("t9"),
+                Some("wf-1"),
+                None,
+                None,
+                None,
+                true,
+            )
+            .unwrap();
+        assert!(store.ack(&id, "task.completed:t9").unwrap());
+        assert!(store.read(&id, 10).is_ok());
+        drop(store);
+        fs::remove_dir_all(p).unwrap();
+    }
+    #[test]
+    fn duplicate_event_id_stays_with_its_publisher() {
+        let p = dir();
+        let store = Store::open(&p).unwrap();
+        store
+            .append(
+                "custom.note:shared",
+                "custom.note",
+                "custom:owner",
+                &json!({"n":1}),
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        let again = store
+            .append(
+                "custom.note:shared",
+                "custom.note",
+                "custom:owner",
+                &json!({"n":1}),
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(again["eventId"], "custom.note:shared");
+        assert_eq!(
+            store
+                .append(
+                    "custom.note:shared",
+                    "custom.note",
+                    "custom:worker-2",
+                    &json!({"n":2}),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                )
+                .unwrap_err(),
+            "event_id_conflict"
+        );
         drop(store);
         fs::remove_dir_all(p).unwrap();
     }
