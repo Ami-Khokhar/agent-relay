@@ -108,6 +108,13 @@ Read the matching prose section below before changing the named paths.
 | D099 | accepted | Native drain rehearsal requires independent staged proof | — |
 | D100 | accepted | Native source activation remains an internal primitive | — |
 | D101 | accepted | Native service boundaries keep environment values private | — |
+| D102 | accepted | Incompatible upgrades snapshot before activation and restore on rollback | — |
+| D103 | accepted | Update seams join by manifest digest, unsigned offers store nothing | — |
+| D104 | accepted | 2026-12-24 — Controlled release feed/clock are test-only (E2) | — |
+| D105 | accepted | 2026-12-24 — Snapshot unless read and write schemas match; required snapshots and committed transfers fail closed | — |
+| D106 | accepted | Session authority follows the whole delegation chain and reserves the session | — |
+| D107 | accepted | One old release does not fail an update check, and a bad signature always does | — |
+| D108 | accepted | Team messages and artifact reviews keep two stores behind one inbox | — |
 ## A team request resolves once through a validated reply link
 
 A thread alone cannot say which of several requests in it a reply answered, so native team messages gain two nullable event columns: `request_kind` (`question`, `blocker`, `review_request`, `request`, derived from `kind` when `requestKind` is omitted) and `reply_to`. A reply names the request event ID, must stay in that thread, must be addressed to the request author, and may come only from the addressed recipient or the lead; the first valid reply resolves that request and a second is refused with `409 request_resolved`, while cross-team targets, non-requests, mismatched threads/recipients, and unauthorized repliers are refused without inserting anything. `GET /v1/teams/{teamId}/requests` (and MCP `get_team_requests`, also available to read-only participants, whose scope this extends by that one read) returns only unresolved requests the caller may see, and automatic relay turns never carry a request kind. Consequence: the link is opt-in native behavior — opening an existing database on a native write backfills legacy participant `question`/`request` rows as requests, the Python server keeps no request state, so it refuses `requestKind`, `replyTo` and the requests endpoint with `400 native_relay_required` instead of dropping them, and a Python-opened request resolves only through a native `replyTo` reply.
@@ -902,3 +909,11 @@ silently skip a required backup or bypass revocation checks.
 **Decision:** Rejections made after the signature check that only mean "no longer on offer" skip that release and report the reason. A signed, unexpired release that is not newer means the install is up to date. A bad signature, an unknown key, malformed metadata or a reused sequence still fails the whole check, and so does a feed with nothing but skipped releases.
 
 **Consequence:** Tampering and a frozen feed stay visible. A retired signing key must stay trusted until its releases leave the feed.
+
+## Team messages and artifact reviews keep two stores behind one inbox
+
+**Context:** #531 proposed moving artifact comments into the relay's message table and turning the artifact page into a proxy. The parts readers needed have landed since: `/v1/inbox/*` and the `get_inbox`, `claim_inbox`, `ack_delivery` and `release_delivery` tools return deliveries from both surfaces, each naming its surface and source, and a reply in an artifact thread reaches the addressed agent once.
+
+**Decision:** Keep the team database and the artifact files as separate stores, and merge them only in the inbox. The proxy, the dual write and the store cut-over are dropped.
+
+**Consequence:** An artifact can be reviewed while the relay is down, and the artifact page never needs relay access. The Python and Rust artifact stores both stay, so a change to delivery rules must be made in both and in the team store.
