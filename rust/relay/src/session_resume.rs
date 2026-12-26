@@ -2,7 +2,7 @@ use chrono::{SecondsFormat, Utc};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 static LOCK: Mutex<()> = Mutex::new(());
 static DISPATCH_GATE: Mutex<()> = Mutex::new(());
@@ -197,7 +197,7 @@ fn cancelled_lineage(engine: &crate::engine::Engine, task_id: &str) -> bool {
 // Manual calls return 4xx for validation/no-consent; every persisted attempt returns 200 with its ledger state.
 // The outcome is acked only when the adapter accepts the resumeSession operation.
 #[rustfmt::skip]
-pub fn attempt(engine: &crate::engine::Engine, state: &Path, agents: &[Value], task_id: &str, hint: Option<&str>, manual: bool, expected_sid: Option<&str>) -> (u16, Value) {
+pub fn attempt(engine: &Arc<crate::engine::Engine>, state: &Path, agents: &[Value], task_id: &str, hint: Option<&str>, manual: bool, expected_sid: Option<&str>) -> (u16, Value) {
     let outcome = match engine.outcome_for_task(task_id) {
         Ok(Some(o)) => o,
         Ok(None) => return if manual { err(404, "unknown_task") } else { synthetic("", task_id, "", "unknown_task") },
@@ -296,7 +296,7 @@ pub fn attempt(engine: &crate::engine::Engine, state: &Path, agents: &[Value], t
         }
         _ => return pending(state, claimed, Some("claimed"), "outcome_unavailable"),
     }
-    if relay_busy(engine, &sid) { return pending(state, claimed, Some("claimed"), "relay_busy"); }
+    let Some(_idle) = engine.reserve_idle_session(&sid) else { return pending(state, claimed, Some("claimed"), "relay_busy"); };
     let dispatching = match set_state(state, &claimed, Some("claimed"), "dispatching", "dispatching") {
         Ok(Some(v)) => v,
         Ok(None) => return match current(state, &trigger) {
@@ -483,7 +483,7 @@ pub fn steer_attempt(engine: &crate::engine::Engine, state: &Path, agents: &[Val
     }
 }
 #[rustfmt::skip]
-pub fn route(engine: &crate::engine::Engine, method: &str, path: &str, query: &BTreeMap<String, String>, body: &Value, agents: &[Value], state: &Path) -> (u16, Value) {
+pub fn route(engine: &Arc<crate::engine::Engine>, method: &str, path: &str, query: &BTreeMap<String, String>, body: &Value, agents: &[Value], state: &Path) -> (u16, Value) {
     let parts: Vec<&str> = path.split('/').collect();
     if parts.len() < 5 || parts[1] != "v1" || parts[2] != "sessions" {
         return err(404, "not_found");

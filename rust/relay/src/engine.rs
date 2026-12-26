@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Condvar, Mutex,
@@ -41,6 +41,7 @@ struct State {
     tasks: HashMap<String, Task>,
     queue: VecDeque<String>,
     active: usize,
+    reserved: HashSet<String>,
 }
 pub struct Engine {
     pub(crate) update_gate: crate::update_gate::Gate,
@@ -53,6 +54,20 @@ pub struct Engine {
     state_dir: std::path::PathBuf,
     intake: crate::intake_queue::IntakeQueue,
     intake_drain_lock: Mutex<()>,
+}
+/// Keeps a session idle while a resume is dispatched into it. Its tasks are admitted
+/// but stay queued, so no lock is held across the adapter call and other sessions run.
+pub(crate) struct SessionReservation {
+    engine: Arc<Engine>,
+    session: String,
+}
+impl Drop for SessionReservation {
+    fn drop(&mut self) {
+        let mut s = self.engine.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.reserved.remove(&self.session);
+        self.engine.drain(&mut s);
+        self.engine.changed.notify_all();
+    }
 }
 enum TeamWrite {
     Transition(Value),
@@ -456,6 +471,25 @@ impl Engine {
         }
         adopted
     }
+    /// `None` when the session has a queued or running task. Checked and reserved under
+    /// one state lock, so no task can start in between.
+    pub(crate) fn reserve_idle_session(
+        self: &Arc<Self>,
+        session: &str,
+    ) -> Option<SessionReservation> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let busy = s
+            .tasks
+            .values()
+            .any(|t| t.data["sessionId"].as_str() == Some(session) && !terminal(&t.data));
+        if busy || !s.reserved.insert(session.to_owned()) {
+            return None;
+        }
+        Some(SessionReservation {
+            engine: self.clone(),
+            session: session.to_owned(),
+        })
+    }
     pub fn task_snapshot(&self) -> Vec<Value> {
         self.state
             .lock()
@@ -488,6 +522,7 @@ impl Engine {
                 tasks: HashMap::new(),
                 queue: VecDeque::new(),
                 active: 0,
+                reserved: HashSet::new(),
             }),
             changed: Condvar::new(),
             max_active,
@@ -533,8 +568,11 @@ impl Engine {
         while s.active < self.max_active {
             let Some(pos) = s.queue.iter().position(|id| {
                 s.tasks.get(id).is_some_and(|t| {
-                    s.active
-                        < t.policy
+                    !t.data["sessionId"]
+                        .as_str()
+                        .is_some_and(|session| s.reserved.contains(session))
+                        && s.active
+                            < t.policy
                             .as_ref()
                             .and_then(|p| p["concurrency"].as_u64())
                             .unwrap_or(self.max_active as u64) as usize
@@ -711,7 +749,7 @@ impl Engine {
         self.journal.outcome_for_task(task_id)
     }
     #[rustfmt::skip]
-    pub fn attempt_session_resume(&self, task_id: &str, agent: Option<&str>, manual: bool) -> (u16, Value) {
+    pub fn attempt_session_resume(self: &Arc<Self>, task_id: &str, agent: Option<&str>, manual: bool) -> (u16, Value) {
         crate::session_resume::attempt(self, &self.state_dir, &self.agents, task_id, agent, manual, None)
     }
     pub fn delegator_for_token(&self, token: &str) -> Option<String> {
@@ -1918,6 +1956,7 @@ mod tests {
             tasks: HashMap::new(),
             queue: VecDeque::new(),
             active: 0,
+            reserved: HashSet::new(),
         };
         s.tasks
             .insert("a".into(), task("a", "a", "completed", false));

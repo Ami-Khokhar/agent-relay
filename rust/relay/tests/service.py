@@ -1472,6 +1472,32 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         status, view = resume(own, legit)
         self.assertEqual((status, view['state']), (200, 'accepted'), view)
 
+    def test_655_task_admitted_during_resume_waits_for_it(self):
+        sid = self._named_session('655 admission race')
+        task = self.submit('probe-stdio', 'work', sessionId=sid)
+        self.assertEqual(self.wait(task)['status'], 'completed')
+        ref = 'gatedresume-admission'
+        self._bind_session(sid, ref)
+        status, body = self.request('POST', '/v1/sessions/%s/resume-consent' % sid,
+                                    {'agentId': 'probe-stdio', 'enabled': True})
+        self.assertEqual(status, 200, body)
+        box = {}
+        thread = threading.Thread(target=lambda: box.update(result=self.request(
+            'POST', '/v1/sessions/%s/resume-once' % sid, {'agentId': 'probe-stdio', 'taskId': task['id']})))
+        thread.start()
+        try:
+            self._wait_for(lambda: (self.probe_gate_dir / (ref + '.launch-started')).exists(),
+                           'gated resume launch', timeout=5)
+            late = self.submit('echo', 'late', sessionId=sid)
+            # Admission itself and other sessions are not held up.
+            self.assertEqual(self.wait(self.submit('echo', 'elsewhere'))['status'], 'completed')
+            self.assertEqual(self.request('GET', '/v1/tasks/' + late['id'])[1]['status'], 'queued')
+        finally:
+            (self.probe_gate_dir / (ref + '.launch-release')).write_text('go')
+            thread.join(timeout=8)
+        self.assertEqual(box['result'][1]['state'], 'accepted', box)
+        self.assertEqual(self.wait(late)['status'], 'completed')
+
     def test_655_stale_outcome_absent_from_pending_and_sse_replay(self):
         # #655 check 4: a completed child cancelled with its parent branch
         # is stale in the journal. Pending and SSE replay must omit it
