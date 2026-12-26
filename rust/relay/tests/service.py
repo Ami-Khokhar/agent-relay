@@ -1986,9 +1986,10 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             while time.monotonic() < opened_at + 2.0:
                 time.sleep(.05)
             poll_deadline = time.monotonic() + 6
+            closed = set()
             while time.monotonic() < poll_deadline:
                 for index, sock in enumerate(sockets):
-                    if index in responses:
+                    if index in closed:
                         continue
                     sock.settimeout(.05)
                     try:
@@ -1998,12 +1999,12 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                     except OSError:
                         data = b''
                     if data:
-                        responses[index] = data
-                    elif data == b'':
-                        responses[index] = b''
-                if responses and all(
-                        b'408' in data or b'503' in data or data == b''
-                        for data in list(responses.values())) and len(responses) >= 20:
+                        responses[index] = (responses.get(index) or b'') + data
+                    else:
+                        responses.setdefault(index, b'')
+                        closed.add(index)
+                blob = b''.join(responses.values())
+                if b'body_read_timeout' in blob and b'submission_capacity_exceeded' in blob:
                     break
                 time.sleep(.05)
             blob = b''.join(responses.values())
