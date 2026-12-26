@@ -144,12 +144,17 @@ class RustReplacementPin(unittest.TestCase):
         self.assertIn("port=43125\n", read("scripts/install-native-service.sh"))
         self.assertIn('serve.add_argument("--port", default=43125',
                       read("src/funnel_doorway.py"))
-        self.assertIn("default_value_t = 43127",
-                      read("rust/relay/src/console_server.rs"))
-        self.assertIn('PORT + 1, "AGENT_ARTIFACTS_CONTENT_PORT"',
-                      read("src/artifact_store.py"))
         self.assertIn("default port 43125 is also the default port", doc_text())
-        self.assertIn("console defaults to 43127", doc_text())
+
+    def test_nothing_else_uses_the_consoles_default_port(self):
+        consoles = {"rust/relay/src/console_server.rs", "src/owner_console.py"}
+        port = re.search(r"default_value_t = (\d+)",
+                         read("rust/relay/src/console_server.rs")).group(1)
+        users = {str(path.relative_to(ROOT))
+                 for folder in ("src", "rust/src", "rust/relay/src", "scripts", "skills")
+                 for path in (ROOT / folder).rglob("*")
+                 if path.is_file() and port.encode() in path.read_bytes()}
+        self.assertEqual(users, consoles)
 
 
 class InstallServicePin(unittest.TestCase):
