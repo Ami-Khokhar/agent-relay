@@ -2094,6 +2094,9 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             for _index in range(64):
                 sock = socket.create_connection(('127.0.0.1', self.port), timeout=5)
                 sockets.append(sock)
+                # tiny_http can queue connections that arrive together behind one
+                # another (#808), which hid the 503s on a busy runner.
+                time.sleep(.005)
             # Establish every connection before starting the body deadlines.
             for sock in sockets:
                 sock.sendall(headers + b'x')
