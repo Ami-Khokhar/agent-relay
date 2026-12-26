@@ -437,6 +437,10 @@ fn print_updates(list: &Value) {
         if list["enabled"].as_bool().unwrap_or(true) { "on" } else { "off" },
         epoch(&list["lastCheckAt"]), epoch(&list["nextCheckAt"])
     );
+    let last = &list["lastUpdate"];
+    if last.is_object() {
+        println!("Last update: {} {}", last["version"], last["state"]);
+    }
     let pending = list["pending"].as_array().cloned().unwrap_or_default();
     if pending.is_empty() {
         println!("{}", updates_empty_message(list));
@@ -465,7 +469,8 @@ fn maybe_hint() {
         return;
     }
     let (Ok(state), Ok(installation)) = (release_notices::owner_state_dir(), release_notices::default_installation()) else { return };
-    let Ok(list) = release_notices::list_notice(&state, &installation, env!("CARGO_PKG_VERSION"), release_now()) else { return };
+    let Ok(installed) = owner_tools::installed_version() else { return };
+    let Ok(list) = release_notices::list_notice(&state, &installation, installed, release_now()) else { return };
     let pending = list["pending"].as_array().cloned().unwrap_or_default();
     let first = pending.iter().find(|n| {
         hint_notice_eligible(
@@ -748,7 +753,10 @@ fn run_with(
         } => {
             owner()?;
             let installation = resolve_installation(&installation)?;
-            let installed = installed.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+            let installed = match installed {
+                Some(version) => version,
+                None => owner_tools::installed_version()?.to_string(),
+            };
             let state = release_notices::owner_state_dir()?;
             let now = release_now();
             if check {
@@ -825,12 +833,13 @@ fn run_with(
             let digest = match identity_digest {
                 Some(d) => d,
                 None => {
-                    let list = release_notices::list_notice(&state, &installation, env!("CARGO_PKG_VERSION"), now)?;
+                    let list = release_notices::list_notice(&state, &installation, owner_tools::installed_version()?, now)?;
                     let first = list["pending"].as_array().and_then(|p| p.first())
                         .and_then(|n| n["identityDigest"].as_str().map(str::to_owned));
                     first.ok_or("no pending release to approve; run `release updates` first")?
                 }
             };
+            release_notices::require_newer(&state, &installation, &digest, owner_tools::installed_version()?)?;
             let cand = release_notices::pending_candidate(&state, &installation, &digest)?;
             let approval = release_consent::approve_release(&state, &installation, &cand, now)?;
             println!("Consent recorded for {} ({}). Nothing was installed.", approval.version, approval.identity_digest);

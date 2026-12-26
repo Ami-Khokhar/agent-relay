@@ -38,6 +38,8 @@ EXAMPLE = ROOT / 'rust/relay/target/debug/examples/release_metadata_fixture'
 SEED = '07' * 32
 T0 = calendar.timegm((2026, 12, 24, 12, 0, 0, 0, 0, 0))
 DAY = 86400
+# What Python, the console and MCP report; the crate version differs.
+INSTALLED = re.search(r'^version = "([^"]+)"', (ROOT / 'pyproject.toml').read_text(), re.M).group(1)
 
 
 def read_pty(master, timeout=0.2):
@@ -205,7 +207,7 @@ class ReleaseUpdates(unittest.TestCase):
         return rows
 
     # ---------- console helpers ----------
-    def start_console(self, now=T0):
+    def start_console(self, now=T0, installed='1.2.0'):
         inbox, local = self.root / 'inbox', self.root / 'local'
         for state in (inbox, local):
             state.mkdir(mode=0o700, exist_ok=True)
@@ -222,7 +224,7 @@ class ReleaseUpdates(unittest.TestCase):
         command = [str(BINARY), 'console', '--inbox-state', str(inbox),
                    '--local-state', str(local), '--port', str(port),
                    '--release-installation', str(self.install),
-                   '--release-installed', '1.2.0']
+                   '--release-installed', installed]
         master, slave = pty.openpty()
         self.console_master = master
         self.console_proc = subprocess.Popen(command, env=self.env(now),
@@ -490,6 +492,81 @@ class ReleaseUpdates(unittest.TestCase):
         finally:
             proc.terminate()
             proc.communicate(timeout=10)
+
+    def release(self, version, sequence, installed=None, severity='routine'):
+        """Publish one signed release and check for it from the default or given version."""
+        self.set_feed(version=version, sequence=sequence, severity=severity,
+                      category='feature', affected=[], now=T0)
+        extra = ['--installed', installed] if installed else []
+        self.cli('release', 'updates', '--check', '--json', *extra,
+                 '--installation', str(self.install))
+
+    def listing(self, *args):
+        return json.loads(self.cli('release', 'updates', '--json',
+                                   '--installation', str(self.install), *args).stdout)
+
+    def test_release_not_newer_than_installed_is_neither_offered_nor_approvable(self):
+        self.release('0.2.0', 12, installed='0.1.0')
+        digest = self.pending(self.listing('--installed', '0.1.0'))[0]['identityDigest']
+        listing = self.listing()
+        self.assertEqual(listing['installedVersion'], INSTALLED)
+        self.assertEqual(listing['pending'], [])
+        refused = self.cli('release', 'approve-release', '--identity-digest', digest,
+                           '--installation', str(self.install), expect=None)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('not newer than the installed version', refused.stderr)
+        self.start_console(installed='0.2.0')
+        self.assertEqual(self.console_summary_release()['pending'], [])
+        status, body = self.console_release(
+            'approve', {'identityDigest': digest, 'version': '0.2.0', 'confirm': True})
+        self.assertEqual(status, 400, body)
+
+    def test_approval_of_a_release_installed_another_way_does_not_block_the_next(self):
+        self.release('1.3.0', 12, installed='1.2.0')
+        row = self.pending(self.listing('--installed', '1.2.0'))[0]
+        self.approve_via_pty(row['identityDigest'], '1.3.0', row['commit'], now=T0)
+        self.release('1.4.0', 13, installed='1.3.0')
+        listing = self.listing('--installed', '1.3.0')
+        self.assertIsNone(listing['approved'])
+        newest = self.pending(listing, '1.4.0')[0]
+        self.assertEqual(newest['state'], 'noticed')
+        self.approve_via_pty(newest['identityDigest'], '1.4.0', newest['commit'], now=T0)
+
+    def test_owner_service_checks_from_the_installed_version(self):
+        self.set_feed(version='0.2.0', sequence=12, severity='routine',
+                      category='feature', affected=[], now=T0)
+        registry = self.root / 'agents.json'
+        registry.write_text(json.dumps({'agents': []}))
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
+        env = self.env(AGENT_RELAY_TOKEN='fixture-owner-token',
+                       AGENT_RELAY_PORT=str(port),
+                       AGENT_RELAY_STATE_DIR=str(self.root / 'service-state'),
+                       AGENT_RELAY_AGENTS_FILE=str(registry))
+        proc = subprocess.Popen([str(BINARY), 'serve'], env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        store = self.state_home / 'agent-relay/release-notices.sqlite3'
+        outcome = None
+        try:
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and outcome != 'success':
+                if proc.poll() is not None:
+                    self.fail(f'service exited: {proc.stderr.read().decode()}')
+                if store.exists():
+                    try:
+                        with sqlite3.connect(store) as db:
+                            row = db.execute('SELECT outcome FROM checks').fetchone()
+                            outcome = row and row[0]
+                    except sqlite3.OperationalError:
+                        pass
+                time.sleep(0.05)
+        finally:
+            proc.terminate()
+            proc.communicate(timeout=10)
+        self.assertEqual(outcome, 'success')
+        with sqlite3.connect(store) as db:
+            self.assertEqual(db.execute('SELECT version FROM notices').fetchall(), [])
 
     def test_signed_discovery_notice_consent_lifecycle(self):
         # Concurrent manual checks: exactly one feed lookup, one notice.

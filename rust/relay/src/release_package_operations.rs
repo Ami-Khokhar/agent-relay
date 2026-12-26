@@ -672,6 +672,7 @@ impl Operations for PackageOperations {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return Err("cannot inspect barrier; refusing to clear".into()),
         }
+        let attempted = record["evidence"].as_array().is_some_and(|e| e.iter().any(|entry| entry["phase"] == "draining"));
         if phase == "activated" {
             let tx = self.installation.join(crate::release_package_files::SWAP); let done = self.installation.join(crate::release_package_files::DONE);
             if crate::release_package_files::exists(&tx)? || crate::release_package_files::exists(&done)? {
@@ -681,6 +682,20 @@ impl Operations for PackageOperations {
             }
         }
         crate::release_snapshot::remove_snapshot(&self.state, id)?;
+        // A prepared transaction that was only cancelled keeps its approval.
+        // The journal stays until the outcome is stored, so recovery retries it.
+        if attempted {
+            let outcome = if phase == "activated" { "activated" } else { "failed" };
+            crate::release_notices::record_outcome(
+                &self.state,
+                &crate::release_notices::installation_id(&self.installation)?,
+                self.binding["identity"]["manifestDigest"].as_str().unwrap_or(""),
+                self.binding["targetCommit"].as_str().unwrap_or(""),
+                outcome,
+                crate::release_notices::release_now(),
+            )
+            .map_err(|e| format!("update is {phase}, but its outcome could not be recorded: {e}; fix the release notice store and run `release recover-native {id}`"))?;
+        }
         fs::remove_file(update.join("transaction.json")).map_err(|_| "cannot clear terminal journal")?;
         File::open(update).and_then(|f| f.sync_all()).map_err(|_| "cannot sync update directory".into())
     }
