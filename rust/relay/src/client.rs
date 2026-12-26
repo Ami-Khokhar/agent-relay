@@ -185,6 +185,8 @@ pub struct RequestError {
     pub code: Option<String>,
     pub transport: bool,
     pub message: String,
+    /// The relay's refusal in the shape Python's MCP server returns to its caller.
+    pub reply: Option<serde_json::Value>,
 }
 impl From<&str> for RequestError {
     fn from(message: &str) -> Self {
@@ -192,6 +194,7 @@ impl From<&str> for RequestError {
             code: None,
             transport: false,
             message: message.into(),
+            reply: None,
         }
     }
 }
@@ -201,6 +204,7 @@ impl From<String> for RequestError {
             code: None,
             transport: false,
             message,
+            reply: None,
         }
     }
 }
@@ -323,18 +327,39 @@ fn send_request(
                 Some(c) => format!("relay returned HTTP {code}: {c}"),
                 None => format!("relay returned HTTP {code}"),
             };
+            let text = |key: &str| {
+                payload
+                    .as_ref()
+                    .and_then(|v| v.get(key))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty() && !s.contains(&credential))
+            };
+            let error = text("error").unwrap_or("relay_request_failed");
+            let reply = serde_json::json!({
+                "error": error,
+                "message": text("message").unwrap_or(error),
+                "status": code,
+            });
             return Err(RequestError {
                 code: relay_code,
                 transport: false,
                 message,
+                reply: Some(reply),
             });
         }
-        Err(_) => {
+        Err(e) => {
+            let error = match e.kind() {
+                ureq::ErrorKind::ConnectionFailed => "relay_unreachable",
+                _ => "relay_request_failed",
+            };
             return Err(RequestError {
                 code: None,
                 transport: true,
                 message: "relay request failed".into(),
-            })
+                reply: Some(
+                    serde_json::json!({"error": error, "message": "relay request failed"}),
+                ),
+            });
         }
     };
     let mut data = Vec::new();
