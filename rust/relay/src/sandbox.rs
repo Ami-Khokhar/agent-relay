@@ -34,6 +34,12 @@ pub(crate) fn available() -> bool {
     cfg!(target_os = "macos") && unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0
 }
 
+pub(crate) fn owner_token_in_environment() -> bool {
+    ["AGENT_RELAY_TOKEN", "A2A_RELAY_TOKEN"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|v| !v.to_string_lossy().trim().is_empty()))
+}
+
 fn looks_like_git_dir(path: &Path) -> bool {
     let head = path.join("HEAD");
     (head.is_file() || head.is_symlink())
@@ -165,13 +171,15 @@ fn above(path: &Path) -> impl Iterator<Item = PathBuf> + '_ {
         .map(Path::to_owned)
 }
 
-/// What goes between `sandbox-exec` and the command. Paths and the port are -D parameters,
-/// never profile text.
+/// What goes between `sandbox-exec` and the command. `private` is what a doorway auto run may
+/// not even read. Paths and the port are -D parameters, never profile text.
 fn arguments(
     cwd: &str,
     roots: &[&str],
     token: &Path,
     port: &str,
+    team_channel: bool,
+    private: &[PathBuf],
     deadline: Instant,
 ) -> Result<Vec<OsString>, String> {
     let cwd = real(cwd.as_ref());
@@ -180,7 +188,7 @@ fn arguments(
         .chain(git_metadata(&cwd, deadline)?);
     let protected = unique(trees);
     let token = realpath(token);
-    let parents = unique(
+    let mut parents = unique(
         std::iter::once(&token)
             .chain(&protected)
             .flat_map(|path| above(path)),
@@ -198,9 +206,27 @@ fn arguments(
         params.push((format!("A{index}"), path.into()));
     }
     let mut profile = format!(
-        "(version 1)(allow default)(deny file-write* {})(deny file-read* file-write* (literal (param \"TOKEN\")))(deny network-outbound (remote tcp (string-append \"*:\" (param \"RELAY_PORT\"))))",
+        "(version 1)(allow default)(deny file-write* {})(deny file-read* file-write* (literal (param \"TOKEN\")))",
         trees.join(" ")
     );
+    if !team_channel {
+        profile.push_str(
+            "(deny network-outbound (remote tcp (string-append \"*:\" (param \"RELAY_PORT\"))))",
+        );
+    }
+    for (index, directory) in private.iter().enumerate() {
+        let path = realpath(directory);
+        params.push((format!("D{index}"), path.clone().into()));
+        profile.push_str(&format!(
+            "(deny file-read* file-write* (subpath (param \"D{index}\")))"
+        ));
+        for parent in above(&path) {
+            if !parents.contains(&parent) {
+                params.push((format!("A{}", parents.len()), parent.clone().into()));
+                parents.push(parent);
+            }
+        }
+    }
     if !parents.is_empty() {
         // a filter-less deny would block every unlink and rename
         let literals: Vec<String> = (0..parents.len())
@@ -224,6 +250,7 @@ pub(crate) fn wrap(
     command: &Command,
     agent: &Value,
     task: &Value,
+    team_token: &str,
     deadline: Instant,
 ) -> Result<Command, String> {
     let cwd = task["cwd"]
@@ -239,7 +266,18 @@ pub(crate) fn wrap(
         .collect();
     let token = crate::client::token_path().ok_or("relay token unavailable")?;
     let port = crate::client::relay_port();
-    let arguments = arguments(cwd, &roots, &token, &port, deadline)
+    let team_channel = task["teamId"].is_string()
+        && !team_token.is_empty()
+        && agent["communication"] != "none"
+        && !owner_token_in_environment();
+    let private = match task["_doorway_state"].as_str() {
+        Some(state) => {
+            let home = PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?);
+            vec![state.into(), home.join(".ssh"), home.join(".aws")]
+        }
+        None => Vec::new(),
+    };
+    let arguments = arguments(cwd, &roots, &token, &port, team_channel, &private, deadline)
         .map_err(|e| {
             format!("read_only_git_unknown: cannot protect the git metadata of {cwd}, so the task did not start: {e}. Fix git for this directory (the relay ignores the global git configuration, so safe.directory there does not apply), or submit without readOnly")
         })?;
@@ -265,7 +303,7 @@ mod tests {
 
     /// Every shape of repository, and names a profile must not read as its own text.
     const FIXTURE: &str = r#"
-        mkdir -p home outside/sub "$1"
+        mkdir -p home outside/sub state "$1"
         git init -q main && git -C main commit -qm c --allow-empty
         git -C main worktree add -q ../linked
         git -C main -c protocol.file.allow=always submodule add -q ../main module
@@ -303,22 +341,29 @@ mod tests {
         ];
         let mut cases: Vec<Value> = cwds
             .iter()
-            .map(|cwd| json!({"cwd": at(cwd), "roots": []}))
+            .map(|cwd| json!({"cwd": at(cwd), "roots": [], "team": false, "doorway": false}))
             .collect();
         let roots = json!([at(odd), at("dangling"), at("alias/../missing"), at("main")]);
-        cases.push(json!({"cwd": at("linked"), "roots": roots}));
+        cases.push(json!({"cwd": at("linked"), "roots": roots, "team": true, "doorway": false}));
+        cases.push(json!({"cwd": at("main"), "roots": [], "team": false, "doorway": true}));
 
-        let (token, home) = (base.join("home/conf/token"), base.join("home"));
+        let (token, state, home) = (
+            base.join("home/conf/token"),
+            base.join("state"),
+            base.join("home"),
+        );
         let script = "import json,sys\nsys.path.insert(0,sys.argv[1])\nimport server\n\
             for c in json.load(sys.stdin):\n\
-            \x20argv=server._sandboxed({'allowedRoots':c['roots']},{'cwd':c['cwd']},[])\n\
-            \x20print(json.dumps(argv[1:]))\n";
+            \x20task={'cwd':c['cwd'],'_doorway_auto':c['doorway'],'_doorway_state':sys.argv[2]}\n\
+            \x20task.update({'_team_token':'t'} if c['team'] else {})\n\
+            \x20print(json.dumps(server._sandboxed({'allowedRoots':c['roots']},task,[])[1:]))\n";
         let mut python = Command::new("python3")
             .args([
                 "-c",
                 script,
                 concat!(env!("CARGO_MANIFEST_DIR"), "/../../src"),
             ])
+            .arg(&state)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap())
             .env("HOME", &home)
@@ -350,12 +395,19 @@ mod tests {
                 .iter()
                 .filter_map(Value::as_str)
                 .collect();
+            let private = if case["doorway"] == true {
+                vec![state.clone(), home.join(".ssh"), home.join(".aws")]
+            } else {
+                Vec::new()
+            };
             let deadline = Instant::now() + Duration::from_secs(30);
             let actual = arguments(
                 case["cwd"].as_str().unwrap(),
                 &roots,
                 &token,
                 "4545",
+                case["team"] == true,
+                &private,
                 deadline,
             )
             .unwrap();
@@ -373,7 +425,7 @@ mod tests {
         let soon = Instant::now() + Duration::from_secs(30);
         for (deadline, why) in [(soon, "exited 128"), (Instant::now(), "time ran out")] {
             let command = Command::new("/usr/bin/true");
-            let error = wrap(&command, &json!({}), &task, deadline).unwrap_err();
+            let error = wrap(&command, &json!({}), &task, "", deadline).unwrap_err();
             assert!(
                 error.starts_with("read_only_git_unknown: cannot protect the git metadata of "),
                 "{error}"

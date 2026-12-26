@@ -248,7 +248,7 @@ pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool)
         .checked_add(Duration::from_millis(timeout_ms))
         .unwrap_or_else(Instant::now);
     if sandboxed {
-        let wrapped = crate::sandbox::wrap(&cmd, agent, task, deadline);
+        let wrapped = crate::sandbox::wrap(&cmd, agent, task, worker_token, deadline);
         // Finding the git metadata may have used the task's time up, or outlived a cancel.
         if cancel.load(Ordering::SeqCst) {
             return json!({"status":"cancelled","output":""});

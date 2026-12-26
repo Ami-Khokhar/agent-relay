@@ -269,16 +269,26 @@ pub fn prepare_inner(
                 && p.get("sandbox").is_none_or(Value::is_boolean)
                 && p.get("inputSeparator")
                     .is_none_or(|v| kind == "command" && v.as_str().is_some_and(|s| !s.is_empty()))
-                && p.get("args")
+                && (p.get("args")
                     .and_then(Value::as_array)
                     .is_some_and(|a| !a.is_empty())
-                && !p.get("sandbox").and_then(Value::as_bool).unwrap_or(false)
+                    || p.get("sandbox") == Some(&json!(true)))
         });
         if !matches!(kind, "command" | "stdio") || !valid {
             return Err((
                 400,
-                json!({"error":"read_only_unsupported","message":"Research and review require a valid readOnly argument profile; native sandbox execution is unsupported"}),
+                json!({"error":"read_only_unsupported","message":"Research and review require a valid readOnly profile"}),
             ));
+        }
+        let refusal = |status, error: &str, message| Err((status, json!({"error":error,"message":message})));
+        if let Some(message) = crate::engine::read_only_refusal(entry) {
+            return refusal(400, "read_only_unsupported", message);
+        }
+        if let Some(message) = crate::engine::cwd_required(entry, None) {
+            return refusal(400, "cwd_required", message);
+        }
+        if let Some(message) = crate::engine::team_token_refusal(entry) {
+            return refusal(409, "team_owner_token_exposed", message);
         }
     }
     let communication = entry["communication"].as_str().unwrap_or(
