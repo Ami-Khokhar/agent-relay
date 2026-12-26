@@ -71,3 +71,10 @@ $ cargo run --manifest-path rust/relay/Cargo.toml --example release_metadata_fix
 
 Prints the signed envelope, then `---TRUST---`, then the trust JSON.
 Save each part to a file for tests. Never use fixture keys in production.
+
+Release publishing hashes the final archive and manifest with
+`scripts/publish-signed-release.sh`. That script reads the signing seed
+from a private file outside the repository and verifies the envelope
+with `release_metadata_verify` before writing publishable output. See
+`docs/safe-updater.md` for rotation, revocation, and the first trusted
+build.

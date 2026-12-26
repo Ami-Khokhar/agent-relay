@@ -246,6 +246,34 @@ snapshot and the recovery command to run. Snapshot and transaction
 artifacts are cleaned up only after a durable terminal outcome
 (`activated`/`rolled_back`), by the existing clear step.
 
+## Signed publishing, key rotation, and the first trusted build
+
+Signed metadata uses the existing `agent-relay.release-metadata/v1`
+envelope. `scripts/publish-signed-release.sh` hashes the final packaged
+archive and manifest, writes version, platform, schema compatibility and
+those digests into the payload, signs with a private key read from a
+0600 file outside this repository, then verifies the envelope with only
+the public trust file before any publish step. The signing key is never
+passed on argv, written into the envelope, or stored in the repository.
+
+A protected release job is the only place that job may run. Pull-request
+jobs must not receive the private key. Production verification keys are
+compiled into `PRODUCTION_PUBLIC_KEYS`. That list stays empty until a
+maintainer provisions an approved public key; empty trust rejects every
+envelope and leaves automatic updates disabled.
+
+Rotation: ship a binary that trusts the old and new `keyId`s, then sign
+later releases with the new key. Revocation: ship a binary whose
+compiled store drops the compromised `keyId`. There is no remote
+revocation list.
+
+An existing installation cannot discover a signed release while compiled
+trust is empty. The first trusted build is installed by the owner through
+the existing manual native package install. That package is the first
+binary that may carry a provisioned public key. Production key
+provisioning and the first live publish remain a separate maintainer
+action.
+
 ## Relation to the legacy updater and to automatic checks
 
 `scripts/update.sh` is the legacy manual flow: it fast-forwards the source
