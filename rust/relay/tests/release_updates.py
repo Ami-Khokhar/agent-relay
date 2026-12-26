@@ -521,6 +521,58 @@ class ReleaseUpdates(unittest.TestCase):
             'approve', {'identityDigest': digest, 'version': '0.2.0', 'confirm': True})
         self.assertEqual(status, 400, body)
 
+    def end_approval(self, digest, state):
+        """Store the state the native updater (or a skip) would leave behind."""
+        with sqlite3.connect(self.state_home / 'agent-relay/release-notices.sqlite3') as db:
+            db.execute('UPDATE approvals SET state=? WHERE identity_digest=?', (state, digest))
+            db.execute('UPDATE notices SET state=?, decided_at=? WHERE identity_digest=?',
+                       (state, T0, digest))
+
+    def test_failed_release_can_be_approved_again_only_explicitly(self):
+        self.release('1.3.0', 12, installed='1.2.0')
+        row = self.pending(self.listing('--installed', '1.2.0'))[0]
+        digest = row['identityDigest']
+        approve = {'identityDigest': digest, 'version': '1.3.0', 'confirm': True}
+        self.approve_via_pty(digest, '1.3.0', row['commit'], now=T0)
+        self.end_approval(digest, 'failed')
+        self.release('1.3.0', 12, installed='1.2.0')
+        listing = self.listing('--installed', '1.2.0')
+        self.assertEqual((listing['pending'], listing['approved']), ([], None))
+        self.assertTrue(listing['lastUpdate']['retryable'], listing)
+        text = self.cli('release', 'updates', '--installed', '1.2.0',
+                        '--installation', str(self.install)).stdout
+        self.assertIn(f'approve-release --identity-digest {digest}', text)
+        self.assertIn('The last update failed.', text)
+        expired = json.loads(self.cli('release', 'updates', '--json', '--installed', '1.2.0',
+                                      '--installation', str(self.install), now=T0 + 8 * DAY).stdout)
+        self.assertFalse(expired['lastUpdate']['retryable'])
+        self.start_console()
+        self.assertTrue(self.console_summary_release()['lastUpdate']['retryable'])
+        status, body = self.console_release('approve', approve)
+        self.assertEqual(status, 200, body)
+        with sqlite3.connect(self.state_home / 'agent-relay/release-notices.sqlite3') as db:
+            first, second = [json.loads(r[0]) for r in db.execute(
+                "SELECT detail_json FROM decisions WHERE action='approve' ORDER BY id")]
+        self.assertIsNone(first)
+        self.assertEqual(second['previousApproval']['state'], 'failed')
+        self.assertNotEqual(second['previousApproval']['nonce'], body['nonce'])
+
+        # A newer release replaces the failed one; switching back stays explicit.
+        self.end_approval(digest, 'failed')
+        self.release('1.4.0', 13, installed='1.2.0')
+        listing = self.listing('--installed', '1.2.0')
+        self.assertFalse(listing['lastUpdate']['retryable'])
+        newer = self.pending(listing, '1.4.0')[0]
+        self.approve_via_pty(newer['identityDigest'], '1.4.0', newer['commit'], now=T0)
+        status, body = self.console_release('switch', approve)
+        self.assertEqual(status, 200, body)
+
+        for state in ('activated', 'skipped', 'superseded'):
+            self.end_approval(digest, state)
+            for action in ('approve', 'switch'):
+                status, body = self.console_release(action, approve)
+                self.assertNotEqual(status, 200, (state, action, body))
+
     def test_approval_of_a_release_installed_another_way_does_not_block_the_next(self):
         self.release('1.3.0', 12, installed='1.2.0')
         row = self.pending(self.listing('--installed', '1.2.0'))[0]

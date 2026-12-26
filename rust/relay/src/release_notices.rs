@@ -916,7 +916,14 @@ pub(crate) fn list_notice(state: &Path, installation: &str, installed_version: &
         "SELECT {NOTICE_COLS} FROM notices WHERE installation=? AND state IN ('activated','failed') ORDER BY decided_at DESC LIMIT 1"),
         [installation], notice_json).optional().map_err(|e| e.to_string())?;
     // A failure stops mattering once that version is installed anyway.
-    let last_update = last_update.filter(|v| v["state"] == "activated" || is_newer(v["version"].as_str().unwrap_or(""), installed_version));
+    let mut last_update = last_update.filter(|v| v["state"] == "activated" || is_newer(v["version"].as_str().unwrap_or(""), installed_version));
+    if let Some(last) = last_update.as_mut().filter(|v| v["state"] == "failed") {
+        // Offered again while its metadata is valid and nothing newer replaces it.
+        let version = last["version"].as_str().unwrap_or("");
+        let replaced = pending.iter().chain(&approved).any(|n| is_newer(n["version"].as_str().unwrap_or(""), version));
+        let expires = pending_candidate(state, installation, last["identityDigest"].as_str().unwrap_or(""))?.expires_at;
+        last["retryable"] = json!(!replaced && expires > now);
+    }
     let mut stmt = db.prepare("SELECT version FROM skipped_versions WHERE installation=? ORDER BY version").map_err(|e| e.to_string())?;
     let skipped: Vec<String> = stmt.query_map([installation], |r| r.get(0)).map_err(|e| e.to_string())?
         .collect::<Result<_, _>>().map_err(|e| e.to_string())?;
@@ -1119,13 +1126,21 @@ fn approve_inner(tx: &Connection, state: &Path, installation: &str, cand: &Candi
     let device: String = tx.query_row("SELECT device FROM installations WHERE installation=?",
         [installation], |r| r.get(0)).map_err(|e| e.to_string())?;
     let nonce = crate::release_consent::random_hex()?;
+    // One approval row per release: a failed one moves into the audit history.
+    let mut detail = detail.clone();
+    if let Some(failed) = tx.query_row(&format!("SELECT {APPROVAL_COLS} FROM approvals WHERE installation=? AND identity_digest=? AND state='failed'"),
+        params![installation, cand.identity_digest], approval_from_row).optional().map_err(|e| e.to_string())? {
+        detail["previousApproval"] = failed.to_json();
+        tx.execute("DELETE FROM approvals WHERE installation=? AND identity_digest=?",
+            params![installation, cand.identity_digest]).map_err(|e| e.to_string())?;
+    }
     tx.execute("INSERT INTO approvals VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         params![installation, cand.identity_digest, cand.version, cand.tag, cand.commit, cand.platform,
             cand.artifact_sha256, cand.manifest_digest, cand.metadata_digest, device.clone(), nonce.clone(),
             now, surface.as_str(), "approved", detail.to_string()]).map_err(|e| e.to_string())?;
     tx.execute("UPDATE notices SET state='approved',hold_reason=NULL,snooze_until=NULL,decided_at=? WHERE installation=? AND identity_digest=?",
         params![now, installation, cand.identity_digest]).map_err(|e| e.to_string())?;
-    decision(tx, installation, Some(&cand.identity_digest), "approve", now, surface, detail)?;
+    decision(tx, installation, Some(&cand.identity_digest), "approve", now, surface, &detail)?;
     let _ = state;
     Ok(Approval {
         installation: installation.to_string(), identity_digest: cand.identity_digest.clone(),
@@ -1156,7 +1171,8 @@ pub(crate) fn approve_verified(state: &Path, installation: &str, cand: &Candidat
     check_identity(&stored, cand)?;
     match notice_state.as_str() {
         "cancelled" => return Err("cancelled".into()),
-        "skipped" | "superseded" | "activated" | "failed" => return Err("not_approved".into()),
+        // A rolled-back release may be approved again, by the same confirmation.
+        "skipped" | "superseded" | "activated" => return Err("not_approved".into()),
         _ => {}
     }
     if let Some((existing, existing_state, existing_hold)) = active_approval(&tx, installation)? {
@@ -1191,7 +1207,7 @@ pub(crate) fn switch_approval(state: &Path, installation: &str, cand: &Candidate
     ensure_installation(&tx, state, installation, now, None)?;
     let (notice_state, _, stored) = notice_row(&tx, installation, &cand.identity_digest)?;
     check_identity(&stored, cand)?;
-    if matches!(notice_state.as_str(), "cancelled" | "skipped" | "superseded" | "activated" | "failed") {
+    if matches!(notice_state.as_str(), "cancelled" | "skipped" | "superseded" | "activated") {
         return Err("not_approved".into());
     }
     if let Some((existing, _, _)) = active_approval(&tx, installation)? {

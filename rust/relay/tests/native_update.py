@@ -1241,6 +1241,24 @@ class NativeUpdateRegressions(unittest.TestCase):
         fixture.cli('release', 'recover-native', transaction, '--wait-seconds', '5')
         self.assertEqual(fixture.installed.read_bytes(), fixture.installed_bytes)
         self.assert_recorded(fixture, '1.3.0', 'failed')
+        # Nothing retries or announces it; the owner can still approve it again.
+        refused = fixture.cli(*fixture.prepare_args('1.3.0'), check=None)
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertIn('not_approved', refused.stderr)
+        self.assertEqual(self.release_listing(fixture)['pending'], [])
+        master, slave = pty.openpty()
+        try:
+            hinted = subprocess.run([str(fixture.installed), 'release', 'status-native'], env=fixture.env,
+                                    stdin=slave, stderr=slave, stdout=subprocess.DEVNULL, timeout=30)
+            self.assertEqual(hinted.returncode, 0)
+            self.assertEqual(__import__('select').select([master], [], [], 0.2)[0], [])
+        finally:
+            os.close(master)
+            os.close(slave)
+        self.approve_schema_candidate(fixture, '1.3.0', schema=1)
+        transaction = prepare('1.3.0')
+        fixture.cli('release', 'apply-native', '--transaction-id', transaction, '--wait-seconds', '5')
+        self.assert_recorded(fixture, '1.3.0', 'activated')
 
     def approve_schema_candidate(self, fixture, version, schema=2, sequence=21, approve=True):
         example = ROOT / 'rust/relay/target/debug/examples/release_metadata_fixture'
@@ -1298,7 +1316,7 @@ class NativeUpdateRegressions(unittest.TestCase):
         listing = json.loads(check.stdout)
         if not approve:
             return
-        digest = listing['pending'][0]['identityDigest']
+        digest = (listing['pending'] or [listing['lastUpdate']])[0]['identityDigest']
         master, slave = pty.openpty()
         proc = subprocess.Popen(
             [str(fixture.installed), 'release', 'approve-release', '--identity-digest', digest],

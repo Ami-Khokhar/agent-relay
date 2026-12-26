@@ -420,6 +420,8 @@ fn updates_empty_message(list: &Value) -> &'static str {
         "Update checks are disabled; status is unknown."
     } else if list["approved"].is_object() {
         "No pending update notice. An update has already been approved."
+    } else if list["lastUpdate"]["state"] == "failed" {
+        "No update is pending. The last update failed."
     } else if list["checkOutcome"].as_str() == Some("success") {
         "No update is pending. This installation is up to date."
     } else {
@@ -440,6 +442,12 @@ fn print_updates(list: &Value) {
     let last = &list["lastUpdate"];
     if last.is_object() {
         println!("Last update: {} {}", last["version"], last["state"]);
+        if last["retryable"] == true {
+            println!(
+                "  It was rolled back and can be approved again: release approve-release --identity-digest {}",
+                last["identityDigest"].as_str().unwrap_or("")
+            );
+        }
     }
     let pending = list["pending"].as_array().cloned().unwrap_or_default();
     if pending.is_empty() {

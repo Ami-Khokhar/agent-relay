@@ -49,4 +49,8 @@ test('the panel says whether the approved update worked', () => {
   assert.match(ended('activated'), /Update 1\.3\.0 is installed\./);
   assert.match(ended('failed'), /Update 1\.3\.0 failed\. The previous version was restored\./);
   assert.doesNotMatch(consoleFixture(base).html(), /is installed|failed\. The previous/);
+  assert.doesNotMatch(ended('failed'), /release-approve|approve it again/);
+  const retry={...base, lastUpdate:{...candidate('failed'), retryable:true}};
+  assert.match(consoleFixture(retry).html(), /approve it again[\s\S]*data-act="release-approve" data-digest="abc"/);
+  assert.match(consoleFixture({...retry, approved:candidate('approved')}).html(), /data-act="release-switch" data-digest="abc"/);
 });
