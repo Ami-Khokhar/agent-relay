@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -22,6 +23,14 @@ class NativeDefaultTests(unittest.TestCase):
         (self.checkout / 'config/agents.example.json').write_text('{"agents": []}\n')
         self.bin = self.root / 'bin'
         self.bin.mkdir()
+        self.executable(self.bin / 'uname', '#!/bin/sh\ncase "$1" in -s) echo "$TEST_PLATFORM" ;; -m) echo x86_64 ;; *) exit 1 ;; esac\n')
+        self.executable(self.bin / 'launchctl', """#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/launchctl-calls"
+if [ "$1" = print ]; then
+  case "$2" in gui/*/*) exit 1 ;; *) exit 0 ;; esac
+fi
+exit 0
+""")
         self.executable(self.bin / 'systemctl', """#!/bin/sh
 if [ "$2" = show ]; then
   property=$3
@@ -48,19 +57,25 @@ printf '#!/bin/sh\\nexit 0\\n' > "$p/artifactd"
 cat > "$p/install-native-service.sh" <<'INSTALL'
 #!/bin/sh
 printf '%s\\n' "$@" > "$HOME/install-args"
+if [ "$(uname -s)" = Darwin ]; then
+  unit="$HOME/Library/LaunchAgents/com.agent-relay.native.plist"
+else
+  unit="$HOME/.config/systemd/user/agent-relay-native.service"
+fi
 if [ "$1" = uninstall ]; then
-  rm -f "$HOME/.config/systemd/user/agent-relay-native.service"
+  rm -f "$unit"
   exit 0
 fi
-mkdir -p "$HOME/.config/systemd/user"
-printf '# installed by agent-relay native service installer v1\\n' > "$HOME/.config/systemd/user/agent-relay-native.service"
+mkdir -p "$(dirname "$unit")"
+printf '# installed by agent-relay native service installer v1\\n' > "$unit"
 INSTALL
 chmod +x "$p/agent-relay" "$p/artifactd" "$p/install-native-service.sh"
 tar -czf "$out/package.tar.gz" -C "$out" agent-relay-native-linux-x86_64
 rm -rf "$p"
 ''')
-        self.env = dict(os.environ, HOME=str(self.home), AGENT_RELAY_DIR=str(self.checkout),
-                        PATH=str(self.bin) + os.pathsep + os.environ['PATH'])
+        self.env = {'HOME': str(self.home), 'AGENT_RELAY_DIR': str(self.checkout),
+                    'TEST_PLATFORM': 'Linux',
+                    'PATH': os.pathsep.join((str(self.bin), str(Path(sys.executable).parent), os.defpath))}
 
     def executable(self, path, contents):
         path.write_text(contents)
@@ -81,7 +96,7 @@ rm -rf "$p"
         self.assertEqual(token.stat().st_mode & 0o777, 0o600)
         self.assertTrue((self.home / '.config/agent-relay/agents.json').is_file())
         command = self.home / '.local/bin/agent-relay'
-        self.assertEqual(subprocess.check_output([str(command), 'mcp'], text=True), 'mcp\n')
+        self.assertEqual(subprocess.check_output([str(command), 'mcp'], text=True, env=self.env), 'mcp\n')
         original = token.read_text()
         again = self.run_install('--no-update-timer')
         self.assertEqual(again.returncode, 0, again.stderr)
@@ -121,6 +136,35 @@ rm -rf "$p"
         args = (self.home / 'install-args').read_text().splitlines()
         self.assertEqual(args[args.index('--agents-file') + 1], str(registry))
         self.assertFalse((self.home / '.config/agent-relay/agents.json').exists())
+
+    def test_macos_default_install_uses_fake_launchd(self):
+        env = dict(self.env, TEST_PLATFORM='Darwin')
+        result = self.run_install(env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        units = self.home / 'Library/LaunchAgents'
+        self.assertTrue((units / 'com.agent-relay.native.plist').is_file())
+        timer = units / 'com.agent-relay.update.plist'
+        self.assertIn('installed by agent-relay native default timer v1', timer.read_text())
+        self.assertIn('bootstrap', (self.home / 'launchctl-calls').read_text())
+        result = self.run_install('--uninstall', env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(timer.exists())
+
+    def test_python_and_timer_only_use_legacy_default_checkout(self):
+        checkout = self.home / '.local/share/agent-relay'
+        (checkout / 'src').mkdir(parents=True)
+        (checkout / 'src/server.py').touch()
+        (checkout / 'src/release_discovery.py').write_text('pass\n')
+        env = dict(self.env)
+        del env['AGENT_RELAY_DIR']
+        result = self.run_install('--python', '--no-update-timer', env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        unit = self.home / '.config/systemd/user/agent-relay.service'
+        self.assertIn('WorkingDirectory=' + str(checkout), unit.read_text())
+        result = self.run_install('--update-timer-only', env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        job = self.home / '.config/systemd/user/agent-relay-update.service'
+        self.assertIn(str(checkout / 'src/release_discovery.py'), job.read_text())
 
     def test_worker_context_refuses_before_changes(self):
         env = dict(self.env, AGENT_RELAY_WORKER_TOKEN='worker')

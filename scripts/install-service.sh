@@ -42,7 +42,7 @@
 #   AGENT_RELAY_UPDATE_INTERVAL_SECS  release-check timer period (default 21600 = 6 h)
 set -euo pipefail
 
-TARGET_DIR="${AGENT_RELAY_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)}"
+TARGET_DIR="${AGENT_RELAY_DIR:-$HOME/.local/share/agent-relay}"
 UPDATE_LABEL="com.agent-relay.update"
 ARTIFACTS_LABEL="com.agent-relay.artifacts"
 UPDATE_INTERVAL="${AGENT_RELAY_UPDATE_INTERVAL_SECS:-21600}"
@@ -118,6 +118,9 @@ if [ "$UPDATE_TIMER_ONLY" = 0 ]; then
     fi
   fi
   if [ "$RUNTIME" = native ]; then
+    if [ -z "${AGENT_RELAY_DIR:-}" ]; then
+      TARGET_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+    fi
     if [ -n "$legacy_unit" ] && { [ -e "$legacy_unit" ] || [ -L "$legacy_unit" ]; }; then
       echo "error: an existing Python service must be switched explicitly; no service was changed" >&2; exit 1
     fi
