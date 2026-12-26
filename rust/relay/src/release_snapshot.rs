@@ -99,6 +99,9 @@ struct Planned {
 }
 
 fn plan(data: &Path, agents_json: Option<&Path>, prior_executable: Option<&Path>) -> Result<Vec<Planned>, String> {
+    if !data.join(DB_NAMES[0]).exists() {
+        return Err(format!("{} not found in {}; refusing activation without a database backup", DB_NAMES[0], data.display()));
+    }
     let mut planned = Vec::new();
     for name in DB_NAMES {
         let source = data.join(name);
@@ -123,9 +126,6 @@ fn plan(data: &Path, agents_json: Option<&Path>, prior_executable: Option<&Path>
         if prior.exists() {
             planned.push(Planned { entry_path: "prior-executable".into(), kind: "prior-executable", source: prior.to_path_buf() });
         }
-    }
-    if planned.is_empty() {
-        return Err("no application data found to snapshot; refusing activation".into());
     }
     planned.sort_by(|a, b| a.entry_path.cmp(&b.entry_path));
     Ok(planned)
@@ -344,12 +344,36 @@ pub(crate) fn restore_snapshot(state: &Path, transaction_id: &str, agents_json: 
     restore_snapshot_at(state, state, transaction_id, agents_json)
 }
 
-/// Restore verified snapshot data into the live runtime root. Snapshot
+/// Delete a finished transaction's snapshot, which holds a copy of every database.
+pub(crate) fn remove_snapshot(journal: &Path, transaction_id: &str) -> Result<(), String> {
+    if !valid_transaction(transaction_id) {
+        return Err("invalid transaction ID for snapshot".into());
+    }
+    match fs::remove_dir_all(journal.join("update").join(transaction_id)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err("cannot delete the finished update's snapshot".into()),
+        _ => Ok(()),
+    }
+}
+
+/// Restore verified snapshot data into the live runtime root. No process may
+/// have the databases open. Snapshot
 /// manifests stay under the updater journal; `intake-queue.sqlite3*` is
 /// never copied back.
 pub(crate) fn restore_snapshot_at(journal: &Path, data: &Path, transaction_id: &str, agents_json: Option<&Path>) -> Result<Value, String> {
     let manifest = verify_snapshot(journal, transaction_id)?;
     let dir = snapshot_dir(journal, transaction_id);
+    for name in DB_NAMES {
+        // A killed build's logs would be replayed onto the restored file, and a
+        // database the snapshot lacks was created by the candidate.
+        let saved = manifest["entries"].as_array().unwrap().iter().any(|e| e["path"] == name);
+        for suffix in ["-journal", "-wal", "-shm", ""] {
+            if saved && suffix.is_empty() { continue; }
+            match fs::remove_file(data.join(format!("{name}{suffix}"))) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("cannot remove {name}{suffix}; refusing restore")),
+                _ => {}
+            }
+        }
+    }
     for entry in manifest["entries"].as_array().unwrap() {
         let rel = entry["path"].as_str().unwrap();
         let kind = entry["kind"].as_str().unwrap_or("");
@@ -477,6 +501,49 @@ mod tests {
         fs::write(snapshot_dir(&f.state, "tx-1").join("artifacts/a.txt"), b"evil\n").unwrap();
         let err = restore_snapshot(&f.state, "tx-1", Some(&f.agents)).unwrap_err();
         assert!(err.contains("digest mismatch"), "{err}");
+    }
+
+    #[test]
+    fn restore_discards_what_a_killed_build_left_beside_the_database() {
+        // Each script leaves an unfinished transaction whose log SQLite replays on the next open.
+        for (log, script) in [
+            ("-journal", "CREATE TABLE big(v); INSERT INTO big SELECT zeroblob(2000) FROM (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<200) SELECT i FROM n); PRAGMA cache_size=1; BEGIN; UPDATE big SET v=randomblob(2000);"),
+            ("-wal", "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; UPDATE t SET v='migrated';"),
+        ] {
+            let f = Fixture::new();
+            f.create(2, &[2]).unwrap();
+            let (path, log) = (f.state.join("executions.sqlite3"), f.state.join(format!("executions.sqlite3{log}")));
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute_batch(script).unwrap();
+            let killed = (fs::read(&path).unwrap(), fs::read(&log).unwrap());
+            drop(db);
+            fs::write(&path, killed.0).unwrap();
+            fs::write(&log, killed.1).unwrap();
+            restore_snapshot(&f.state, "tx-1", None).unwrap();
+            let db = rusqlite::Connection::open(&path).unwrap();
+            assert_eq!(db.query_row("SELECT v FROM t WHERE id='id-1'", [], |r| r.get::<_, String>(0)).unwrap(), "before");
+            drop(db);
+            assert!(fs::read(&path).unwrap() == fs::read(snapshot_dir(&f.state, "tx-1").join("executions.sqlite3")).unwrap(), "{log:?} was replayed");
+        }
+    }
+
+    #[test]
+    fn restore_removes_a_database_the_prior_release_never_had() {
+        let f = Fixture::new();
+        f.create(2, &[2]).unwrap();
+        fs::write(f.state.join("teams.sqlite3"), b"written by the candidate").unwrap();
+        restore_snapshot(&f.state, "tx-1", None).unwrap();
+        assert!(!f.state.join("teams.sqlite3").exists());
+        assert!(f.state.join("intake-queue.sqlite3").exists(), "queued work is not the candidate's");
+    }
+
+    #[test]
+    fn a_required_snapshot_without_the_task_database_is_refused() {
+        let f = Fixture::new();
+        fs::remove_file(f.state.join("executions.sqlite3")).unwrap();
+        let err = f.create(2, &[2]).unwrap_err();
+        assert!(err.contains("executions.sqlite3"), "{err}");
+        assert!(!snapshot_dir(&f.state, "tx-1").exists());
     }
 
     #[test]
