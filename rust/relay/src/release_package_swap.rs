@@ -1,8 +1,8 @@
 //! Internal executable-only swap. The caller authenticates both expected hashes.
 //! This does not update SHA256SUMS, other archive files, services, or admission.
 //! All operations require a private package directory and the held swap lock.
-//! If an interrupted candidate copy is incomplete, resume prepare with the same
-//! candidate before rollback; a durable commit decision can only be finalized.
+//! An interrupted candidate copy can be resumed by prepare or discarded by
+//! rollback; a durable commit decision can only be finalized.
 use crate::release_package_files::{
     checked, digest_ok, exists, hash, open_file, remove_private, rename_no_replace, sync_checksums,
     sync_dir, validate_checksums, verify_installed_checksums, BIN, DONE, LIMIT, LOCK, SWAP,
@@ -163,25 +163,30 @@ impl Swap {
             if m.nlink() != 1 {
                 return Err("swap partial changed".into());
             }
-            let source = source.ok_or("resume preparation with the candidate before rollback")?;
-            let mut original = checked(source, expected)?;
-            original
-                .seek(SeekFrom::Start(0))
-                .map_err(|_| "cannot inspect swap partial")?;
-            let mut remaining = m.len();
-            let mut a = [0u8; 65536];
-            let mut b = [0u8; 65536];
-            while remaining > 0 {
-                let n = remaining.min(a.len() as u64) as usize;
-                f.read_exact(&mut a[..n])
-                    .map_err(|_| "invalid swap partial")?;
+            if let Some(source) = source {
+                let mut original = checked(source, expected)?;
                 original
-                    .read_exact(&mut b[..n])
-                    .map_err(|_| "invalid swap partial")?;
-                if a[..n] != b[..n] {
-                    return Err("swap partial changed".into());
+                    .seek(SeekFrom::Start(0))
+                    .map_err(|_| "cannot inspect swap partial")?;
+                let mut remaining = m.len();
+                let mut a = [0u8; 65536];
+                let mut b = [0u8; 65536];
+                while remaining > 0 {
+                    let n = remaining.min(a.len() as u64) as usize;
+                    f.read_exact(&mut a[..n])
+                        .map_err(|_| "invalid swap partial")?;
+                    original
+                        .read_exact(&mut b[..n])
+                        .map_err(|_| "invalid swap partial")?;
+                    if a[..n] != b[..n] {
+                        return Err("swap partial changed".into());
+                    }
+                    remaining -= n as u64;
                 }
-                remaining -= n as u64;
+            } else {
+                // Rollback may have no candidate. The prior executable still being
+                // installed shows that this unpublished copy was never used.
+                checked(&self.dir.join(BIN), &self.old)?;
             }
         }
         fs::remove_file(partial).map_err(|_| "cannot remove swap partial")?;

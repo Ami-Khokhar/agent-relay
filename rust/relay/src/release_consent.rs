@@ -502,7 +502,7 @@ mod tests {
             artifact_sha256: "b".repeat(64), manifest_digest: "c".repeat(64),
             notes: String::new(), expires_at: 4_000_000_000, affected_versions: vec![],
             data_schema: 1, reads_data_schemas: vec![1],
-            artifact_name: "agent-relay-linux-x86_64.tar.gz".into(), artifact_size: 10,
+            artifact_name: "agent-relay-native-linux-x86_64.tar.gz".into(), artifact_size: 10,
         };
         let now = 1_700_001_000;
         store_candidate(&state, "/inst", "1.0.0", &cand, now).unwrap();
