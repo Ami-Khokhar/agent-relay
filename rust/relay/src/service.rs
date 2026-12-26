@@ -907,6 +907,12 @@ fn route_api(
                 }
             }
         }
+    } else if path == "/v1/events"
+        || path == "/v1/events/ack"
+        || path == "/v1/subscriptions"
+        || path.starts_with("/v1/subscriptions/")
+    {
+        crate::events::route(method, path, query, &body, auth, is_owner, engine)
     } else if path == "/v1/teams" || path.starts_with("/v1/teams/") {
         route_teams(method, path, query, &body, auth, is_owner, context)
     } else if path == "/v1/sessions" || path.starts_with("/v1/sessions/") {
@@ -1306,6 +1312,7 @@ pub fn run() -> Result<(), String> {
     let team_state = Arc::new(state.clone());
     let team_auth = Arc::new(std::sync::Mutex::new(crate::team_auth::TeamAuth::default()));
     let journal = crate::journal::Journal::open(&state)?;
+    drop(crate::events::store().map_err(|e| format!("event store: {e}"))?);
     crate::session_resume::recover(&state).map_err(|e| format!("session resume ledger: {e}"))?;
     crate::team_recovery::recover(&state)?;
     let engine = crate::engine::Engine::new(agents, journal, &state)?;

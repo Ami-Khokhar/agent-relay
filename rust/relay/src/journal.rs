@@ -365,6 +365,8 @@ impl Journal {
                 )?;
             }
         }
+        drop(db);
+        crate::events::on_task(task, delegator);
         Ok(())
     }
 
