@@ -249,10 +249,14 @@ pub fn route_peer(method: &str, path: &str, body: &Value, auth_header: Option<&s
     }
     let Some(header) = auth_header.and_then(|h| h.strip_prefix("Peer ")) else { return (401, json!({"error":"unauthorized"})); };
     let Some((device, mac)) = header.split_once(':') else { return (401, json!({"error":"unauthorized"})); };
-    match store.authenticate(device, mac, method, path, raw) {
+    let authenticated = store.authenticate(device, mac, method, path, raw);
+    drop(guard);
+    match authenticated {
         Ok(peer) => {
             if path == "/v1/peer/ping" && method == "POST" {
                 (200, json!({"ok":true,"deviceId": device_id(&state_dir()).ok(), "peer": peer["deviceId"]}))
+            } else if path == "/v1/peer/deliver" && method == "POST" {
+                crate::peer_delivery::deliver(&peer, body)
             } else if path == "/v1/peer/events" && method == "POST" {
                 let project = body.get("projectId").and_then(Value::as_str);
                 if !Store::allows(&peer, "events.read", project) {
@@ -268,7 +272,6 @@ pub fn route_peer(method: &str, path: &str, body: &Value, auth_header: Option<&s
     }
 }
 
-#[allow(dead_code)]
 pub fn peer_secret(device: &str) -> Result<String, String> {
     let guard = store()?;
     let store = guard.as_ref().ok_or("peers_unavailable")?;

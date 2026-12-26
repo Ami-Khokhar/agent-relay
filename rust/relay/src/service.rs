@@ -1317,6 +1317,8 @@ pub fn run() -> Result<(), String> {
     drop(crate::events::store().map_err(|e| format!("event store: {e}"))?);
     crate::peers::ensure_device(&state)?;
     drop(crate::peers::store().map_err(|e| format!("peer store: {e}"))?);
+    drop(crate::peer_delivery::store().map_err(|e| format!("peer delivery: {e}"))?);
+    crate::peer_delivery::start();
     crate::session_resume::recover(&state).map_err(|e| format!("session resume ledger: {e}"))?;
     crate::team_recovery::recover(&state)?;
     let engine = crate::engine::Engine::new(agents, journal, &state)?;
