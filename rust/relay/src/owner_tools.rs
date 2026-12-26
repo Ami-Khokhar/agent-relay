@@ -72,7 +72,7 @@ fn relay_within(
 }
 
 /// The version of the source this binary was built from, which is what Python reports.
-fn installed_version() -> Result<&'static str, String> {
+pub(crate) fn installed_version() -> Result<&'static str, String> {
     include_str!("../../../pyproject.toml")
         .lines()
         .find_map(|line| line.strip_prefix("version = \"")?.split('"').next())

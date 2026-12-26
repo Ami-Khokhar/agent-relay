@@ -102,6 +102,13 @@ def stable(value):
     return json.loads(re.sub(r'\d{4}-\d\d-\d\dT[0-9:.]+Z', 'TIME', text))
 
 
+class ServerVersion(ToolParity):
+    def test_initialize_reports_the_installed_version_like_python(self):
+        params = {'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 't', 'version': '1'}}
+        python, rust = (self.rpc(r, 'initialize', params)['result']['serverInfo'] for r in RUNTIMES)
+        self.assertEqual(rust, python)
+
+
 class SessionPressureTools(ToolParity):
     NAMES = ('create_session', 'list_sessions', 'rename_session', 'get_pressure')
 
@@ -134,6 +141,12 @@ class SessionPressureTools(ToolParity):
             )]
             return stable(seen)
         self.assertEqual(flow('rust'), flow('python'))
+
+    def test_a_session_id_with_a_dot_is_refused_like_python(self):
+        python, rust = (self.relays[r].request('POST', '/v1/sessions/a.b/rename', {'name': 'x'})
+                        for r in RUNTIMES)
+        self.assertEqual(rust, (400, {'error': 'invalid_session_id'}))
+        self.assertEqual(rust, python)
 
     def test_pressure_answers_like_python(self):
         python, rust = (self.call(runtime, 'get_pressure') for runtime in RUNTIMES)

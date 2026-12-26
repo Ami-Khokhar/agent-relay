@@ -96,6 +96,9 @@ class ConsoleTests(unittest.TestCase):
                 status, _, body = request('GET', api + '/summary', headers={'Cookie': cookie})
                 self.assertEqual(status, 200, body)
                 data = json.loads(body)
+                pyproject = (Path(__file__).resolve().parents[3] / 'pyproject.toml').read_text()
+                self.assertEqual(data['release']['installedVersion'],
+                                 re.search(r'^version = "([^"]+)"', pyproject, re.M).group(1))
                 self.assertEqual(data['profiles'], ['safe'])
                 self.assertEqual(data['questions'], [{'id': 'q1', 'teamId': 'team1'}])
                 self.assertNotIn('Choose a release date', body.decode())

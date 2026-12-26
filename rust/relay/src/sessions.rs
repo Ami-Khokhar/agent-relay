@@ -21,6 +21,10 @@ pub fn valid_id(id: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-' || c == b'.')
 }
+/// A named session's ID as src/named_sessions.py accepts it: unlike `valid_id`, without dots.
+fn valid_named_id(id: &str) -> bool {
+    valid_id(id) && !id.contains('.')
+}
 fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
@@ -38,7 +42,7 @@ fn load() -> BTreeMap<String, Value> {
                 })
                 .unwrap_or(false)
             };
-            valid_id(id)
+            valid_named_id(id)
                 && v.get("name").and_then(Value::as_str).is_some()
                 && stamp(v.get("createdAt").and_then(Value::as_str))
                 && stamp(
@@ -139,7 +143,7 @@ pub fn route(
         return (400, json!({"error":"invalid_request"}));
     }
     if let Some(id) = rename {
-        if !valid_id(id) {
+        if !valid_named_id(id) {
             return (400, json!({"error":"invalid_session_id"}));
         }
     }
