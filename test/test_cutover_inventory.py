@@ -142,6 +142,8 @@ class RustReplacementPin(unittest.TestCase):
                       read("src/funnel_doorway.py"))
         self.assertIn("The default port is 43131", doc_text())
         self.assertIn("waits about ten seconds for `GET /healthz`", doc_text())
+        self.assertIn("switch|switch-back) ;;", installer)
+        self.assertIn("`./install-native-service.sh switch`", doc_text())
 
     def test_nothing_else_uses_the_consoles_default_port(self):
         consoles = {"rust/relay/src/console_server.rs", "src/owner_console.py"}

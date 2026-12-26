@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Opt-in per-user native service. Does not modify Python services or state.
 set -euo pipefail
-usage() { printf 'Usage: %s install --token-file PATH --agents-file PATH [--port PORT] [--artifacts] | uninstall\nExit 3: installed, but a service does not answer /healthz.\n' "${0##*/}"; }
+usage() { printf 'Usage: %s install --token-file PATH --agents-file PATH [--port PORT] [--artifacts] | uninstall | switch | switch-back\nExit 3: installed, but a service does not answer /healthz.\n' "${0##*/}"; }
 for key in AGENT_RELAY_WORKER_TOKEN AGENT_RELAY_TEAM_TOKEN AGENT_RELAY_PARENT_TASK_ID; do
   if [ "${!key+x}" ]; then printf 'Owner context required\n' >&2; exit 1; fi
 done
@@ -22,7 +22,300 @@ marker='installed by agent-relay native service installer v1'
 uid=$(id -u)
 operation=${1:-}; [ "$#" -gt 0 ] && shift || true
 if [ "$operation" = --help ] || [ "$operation" = -h ]; then usage; exit 0; fi
-case "$operation" in install|uninstall) ;; *) usage >&2; exit 2 ;; esac
+case "$operation" in install|uninstall|switch|switch-back) ;; *) usage >&2; exit 2 ;; esac
+if [ "$operation" = switch ] || [ "$operation" = switch-back ]; then
+  [ "$#" -eq 0 ] || { usage >&2; exit 2; }
+  # The Python service is being replaced, so python3 is already on this machine.
+  command -v python3 >/dev/null 2>&1 || { printf 'python3 is required to switch services\n' >&2; exit 1; }
+  package=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+  exec python3 -I - "$operation" "$platform" "$package/agent-relay" <<'PY'
+import datetime, fcntl, json, os, plistlib, re, shutil, socket, subprocess, sys, tempfile, time, urllib.request
+from pathlib import Path
+
+operation, platform, binary = sys.argv[1:]
+mac = platform == 'macos'
+home, uid = Path(os.environ['HOME']), os.getuid()
+state = home / '.local/state/agent-relay'
+token_file = home / '.config/agent-relay/token'
+work = home / '.local/state/agent-relay-switch'
+record_file = work / 'record.json'
+units = home / ('Library/LaunchAgents' if mac else '.config/systemd/user')
+PYTHON_ID, TIMER_ID, NATIVE_ID = (('com.agent-relay', 'com.agent-relay.update', 'com.agent-relay.native.switched') if mac else
+    ('agent-relay.service', 'agent-relay-update.timer', 'agent-relay-native-switched.service'))
+suffix = '.plist' if mac else ''
+python_unit, timer_unit, native_unit = (units / (name + suffix) for name in (PYTHON_ID, TIMER_ID, NATIVE_ID))
+MARKER = 'switched from the Python service by the agent-relay native installer v1'
+BACK = 'Run "install-native-service.sh switch-back" to restore the Python service.'
+
+class Refused(Exception):
+    pass
+
+def manager(*args, check=True):
+    command = ['launchctl', *args] if mac else ['systemctl', '--user', *args]
+    done = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    if check and done.returncode:
+        raise Refused(f'"{" ".join(command)}" failed: {done.stderr.strip()}')
+    return done.returncode == 0
+
+def loaded(name):
+    return manager(*(['print', f'gui/{uid}/{name}'] if mac else ['is-active', '--quiet', name]), check=False)
+
+def start(name, unit):
+    if mac:
+        manager('enable', f'gui/{uid}/{name}')
+        if not loaded(name):
+            manager('bootstrap', f'gui/{uid}', str(unit))
+    else:
+        manager('daemon-reload')
+        manager('enable', '--now', name)
+
+def stop(name):
+    """Stops a service and keeps it from returning at the next login."""
+    if mac:
+        manager('disable', f'gui/{uid}/{name}')
+        if loaded(name):
+            manager('bootout', f'gui/{uid}/{name}')
+    else:
+        manager('disable', '--now', name)
+
+def python_definition():
+    """The values in the definition scripts/install-service.sh writes, and nothing else."""
+    changed = Refused(f'{python_unit} is not what scripts/install-service.sh writes; nothing was changed. '
+                      'Run that installer again, or switch by hand.')
+    if python_unit.is_symlink() or not python_unit.is_file():
+        raise Refused(f'No Python service definition at {python_unit}; install it with scripts/install-service.sh first.')
+    try:
+        if mac:
+            data = plistlib.loads(python_unit.read_bytes())
+            env, checkout = data['EnvironmentVariables'], data['WorkingDirectory']
+            port, search = env['A2A_RELAY_PORT'], env['PATH']
+            log = str(state / 'relay.log')
+            expected = {'Label': PYTHON_ID, 'ProgramArguments': [data['ProgramArguments'][0], checkout + '/src/server.py'],
+                        'WorkingDirectory': checkout, 'EnvironmentVariables': {'PATH': search, 'A2A_RELAY_PORT': port},
+                        'RunAtLoad': True, 'KeepAlive': True, 'StandardOutPath': log, 'StandardErrorPath': log}
+            if data != expected:
+                raise changed
+        else:
+            if Path(str(python_unit) + '.d').exists():
+                raise changed
+            match = re.fullmatch(
+                r'\[Unit\]\nDescription=agent-relay local task service\nAfter=network.target\n\n\[Service\]\n'
+                r'Type=simple\nWorkingDirectory=(?P<checkout>.+)\nEnvironment=PATH=(?P<search>\S+)\n'
+                r'Environment=A2A_RELAY_PORT=(?P<port>\d+)\nExecStart=\S+ (?P=checkout)/src/server.py\n'
+                r'Restart=on-failure\nRestartSec=2\n\n\[Install\]\nWantedBy=default.target\n', python_unit.read_text())
+            if not match:
+                raise changed
+            checkout, search, port = match.group('checkout', 'search', 'port')
+        return {'checkout': checkout, 'search': search, 'port': int(port)}
+    except (ValueError, KeyError, IndexError, TypeError, plistlib.InvalidFileException):
+        raise changed from None
+
+def get(port, path, token=None):
+    headers = {'Authorization': 'Bearer ' + token} if token else {}
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(urllib.request.Request(f'http://127.0.0.1:{port}{path}', headers=headers), timeout=2) as response:
+        return json.load(response)
+
+def healthy(port, native):
+    """Waits for an authenticated answer from the wanted runtime; only the native one reports a schema."""
+    for _ in range(40):
+        try:
+            if ('schema' in get(port, '/healthz')) == native:
+                get(port, '/v1/status', token_file.read_text().strip())
+                return True
+        except (OSError, ValueError):
+            pass
+        time.sleep(.25)
+    return False
+
+def idle(port):
+    """Refuses while the Python relay runs or holds back work; returns its registry path."""
+    try:
+        health = get(port, '/healthz')
+        token = token_file.read_text().strip()
+        status = get(port, '/v1/status', token)
+        flows = get(port, '/v1/workflows', token)['workflows']
+    except (OSError, ValueError, KeyError) as exc:
+        raise Refused(f'The Python relay on port {port} did not answer with its token ({exc}). Start it first.') from None
+    if 'schema' in health:
+        raise Refused(f'Port {port} is answered by a native relay, not the Python service.')
+    running = sum(flow.get('status') == 'running' for flow in flows)
+    if status.get('active') != 0 or status.get('queued') != 0 or running:
+        raise Refused(f'The relay has {status.get("active")} running and {status.get("queued")} queued tasks and '
+                      f'{running} running workflows. See them with "agent-relay status" and "agent-relay history", '
+                      'and switch when they are done.')
+    return health['registry']
+
+def check_state():
+    # Stores that rust/relay/tests/service.py does not carry from Python to native and back.
+    for name in ('worktrees', 'team-history', 'update/admission-barrier.json'):
+        path = state / name
+        if path.is_file() or (path.is_dir() and any(path.iterdir())):
+            raise Refused(f'{path} exists: it is not proven that both relays can use it, so nothing was changed.')
+
+def state_lock():
+    """The lock a running relay of either kind holds on its state folder."""
+    handle = open(state / 'executions.lock', 'a+b')
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return handle
+    except OSError:
+        handle.close()
+
+def environment(port, registry, search, folder, xdg):
+    return {'AGENT_RELAY_HOST': '127.0.0.1', 'AGENT_RELAY_PORT': str(port), 'AGENT_RELAY_STATE_DIR': str(folder),
+            'XDG_STATE_HOME': str(xdg), 'AGENT_RELAY_AGENTS_FILE': registry,
+            'AGENT_RELAY_TOKEN_FILE': str(token_file), 'PATH': search}
+
+def probe(definition, registry):
+    """Starts the native binary on a free port and an empty state folder with the real registry and token."""
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        port = sock.getsockname()[1]
+    with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryFile() as errors:
+        root = Path(tmp).resolve()  # the relay opens no database through a symlink, such as macOS /var
+        env = dict(environment(port, registry, definition['search'], root / 'state', root / 'xdg'), HOME=str(home))
+        child = subprocess.Popen([binary, 'serve'], env=env, cwd=definition['checkout'],
+                                 stdout=subprocess.DEVNULL, stderr=errors)
+        try:
+            if not healthy(port, native=True) or child.poll() is not None:
+                errors.seek(0)
+                reason = errors.read(4000).decode(errors='replace').strip() or 'no healthy answer'
+                raise Refused(f'The native relay does not accept this setup, so nothing was changed: {reason}')
+        finally:
+            child.kill()
+            child.wait()
+
+def native_definition(definition, registry):
+    env = environment(definition['port'], registry, definition['search'], state, home / '.local/state')
+    if mac:
+        data = plistlib.dumps({'Label': NATIVE_ID, 'ProgramArguments': [binary, 'serve'],
+                               'WorkingDirectory': definition['checkout'], 'EnvironmentVariables': env,
+                               'RunAtLoad': True, 'KeepAlive': {'SuccessfulExit': False}})
+        return data.replace(b'?>\n', f'?>\n<!-- {MARKER} -->\n'.encode(), 1)
+
+    def quote(value):
+        return value.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%')
+    lines = ''.join(f'Environment="{key}={quote(value)}"\n' for key, value in env.items())
+    checkout = definition['checkout'].replace('%', '%%')
+    return (f'# {MARKER}\n[Unit]\nDescription=Agent Relay native service (switched)\n[Service]\n'
+            f'WorkingDirectory={checkout}\nExecStart="{quote(binary)}" serve\n{lines}'
+            'UnsetEnvironment=AGENT_RELAY_TOKEN A2A_RELAY_TOKEN A2A_RELAY_TOKEN_FILE AGENT_RELAY_WORKER_TOKEN '
+            'AGENT_RELAY_TEAM_TOKEN AGENT_RELAY_PARENT_TASK_ID\nRestart=on-failure\n[Install]\n'
+            'WantedBy=default.target\n').encode()
+
+def write(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name('.' + path.name + '.tmp')
+    partial.unlink(missing_ok=True)
+    with open(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as handle:
+        handle.write(data)
+        handle.flush(), os.fsync(handle.fileno())
+    os.replace(partial, path)
+
+def backup():
+    """Copies the SQLite files once the stopped Python service has let go of them."""
+    for _ in range(40):
+        lock = state_lock()
+        if lock:
+            break
+        time.sleep(.25)
+    else:
+        raise Refused('Something still holds the state folder after the Python service stopped.')
+    with lock:
+        target = work / ('backup-' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f'))
+        target.mkdir(mode=0o700)
+        for source in state.glob('*.sqlite3*'):
+            shutil.copyfile(source, target / source.name)
+            os.chmod(target / source.name, 0o600)
+    return target
+
+def restore(record):
+    """Puts the Python service and its timer back. Safe to repeat from any point."""
+    if python_unit.is_symlink() or not python_unit.is_file():
+        raise Refused(f'The Python service definition {python_unit} is missing; restore it with scripts/install-service.sh.')
+    port = record.get('port') or python_definition()['port']
+    if native_unit.exists():
+        if MARKER not in native_unit.read_text():
+            raise Refused(f'{native_unit} is not ours; remove it yourself.')
+        stop(NATIVE_ID)
+        native_unit.unlink()
+        mac or manager('daemon-reload')
+    start(PYTHON_ID, python_unit)
+    if record.get('timer_disabled'):
+        if mac:
+            manager('enable', f'gui/{uid}/{TIMER_ID}')
+        if record.get('timer_was_on'):
+            start(TIMER_ID, timer_unit)
+    if not healthy(port, native=False):
+        raise Refused('The Python service was started but does not answer. Check its log, then run switch-back again.')
+    record_file.unlink(missing_ok=True)
+
+def switch():
+    if record_file.exists():
+        record = json.loads(record_file.read_text())
+        if record.get('done') and native_unit.exists():
+            print('Already switched to the native service. ' + BACK)
+            return
+        raise Refused('An earlier switch or switch-back was interrupted. ' + BACK)
+    if (units / ('com.agent-relay.native.plist' if mac else 'agent-relay-native.service')).exists() or native_unit.exists():
+        raise Refused('A native service is already installed; run "install-native-service.sh uninstall" first.')
+    if not (os.path.isfile(binary) and os.access(binary, os.X_OK)):
+        raise Refused('Package binary unavailable')
+    definition = python_definition()
+    port = definition['port']
+    registry = idle(port)
+    lock = state_lock()
+    if lock is not None:
+        lock.close()
+        raise Refused(f'The Python relay does not hold {state}: it uses another state folder. Nothing was changed.')
+    check_state()
+    probe(definition, registry)
+    idle(port)
+    timer_on = timer_unit.exists() and (loaded(TIMER_ID) or (not mac and manager('is-enabled', '--quiet', TIMER_ID, check=False)))
+    record = {'port': port, 'timer_was_on': timer_on, 'timer_disabled': timer_unit.exists()}
+    work.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write(record_file, json.dumps(record).encode())
+    try:
+        if timer_unit.exists():
+            stop(TIMER_ID)
+        stop(PYTHON_ID)
+        copied = backup()
+        # The native relay refuses all work unless its state folder is private.
+        state.chmod(0o700)
+        write(native_unit, native_definition(definition, registry))
+        start(NATIVE_ID, native_unit)
+        if not healthy(port, native=True):
+            raise Refused('The native relay did not give a healthy, authenticated answer.')
+        write(record_file, json.dumps(dict(record, done=True)).encode())
+    except BaseException as failure:
+        print(f'Switch failed: {failure}', file=sys.stderr)
+        try:
+            restore(record)
+        except BaseException as again:
+            raise Refused(f'Restoring also failed: {again} Neither service is confirmed running. ' + BACK) from None
+        raise Refused('The Python service is running again; the native service was removed.') from None
+    print(f'The native relay now serves port {port}; the Python service and its timer are off.')
+    print(f'SQLite files were copied to {copied}. {BACK}')
+    print('Do not run scripts/update.sh or scripts/install-service.sh while switched: they start the Python service.')
+
+try:
+    if operation == 'switch':
+        switch()
+    elif record_file.exists() or native_unit.exists():
+        restore(json.loads(record_file.read_text()) if record_file.exists() else {})
+        print('The Python service is running again. The backup was not restored; current state is kept.')
+    else:
+        print('Not switched; nothing to do.')
+except (Refused, OSError, ValueError, subprocess.SubprocessError) as error:
+    print(error, file=sys.stderr)
+    sys.exit(1)
+PY
+fi
+# While switched, even halfway, only switch-back may change the services.
+for switched in "$HOME/.local/state/agent-relay-switch/record.json" "$HOME/.config/systemd/user/agent-relay-native-switched.service" "$HOME/Library/LaunchAgents/com.agent-relay.native.switched.plist"; do
+  [ ! -e "$switched" ] || { printf 'This relay was switched from Python; run "%s switch-back" first.\n' "${0##*/}" >&2; exit 1; }
+done
 # The manager's name for a definition: its file name, without .plist for launchd.
 service_id() { local name=${1##*/}; printf '%s' "${name%.plist}"; }
 check_owned() {
