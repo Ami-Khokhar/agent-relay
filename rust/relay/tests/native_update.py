@@ -1176,10 +1176,73 @@ class NativeUpdateRegressions(unittest.TestCase):
                 self.assertEqual(again[1]['id'], queued_id)
                 snap = fixture.service_state / 'xdg/agent-relay/update' / transaction / 'snapshot'
                 self.assertFalse(snap.exists(), 'a finished update must not keep a copy of the task databases')
+                self.assert_recorded(fixture, '1.3.0', 'failed')
             finally:
                 fixture.cleanup()
 
-    def approve_schema_candidate(self, fixture, version):
+    def release_listing(self, fixture):
+        return json.loads(fixture.cli('release', 'updates', '--json').stdout)
+
+    def assert_recorded(self, fixture, version, state):
+        listing = self.release_listing(fixture)
+        self.assertIsNone(listing['approved'], listing)
+        last = listing['lastUpdate']
+        self.assertEqual((last['version'], last['state']), (version, state), listing)
+        self.assertIn(f'Last update: "{version}" "{state}"', fixture.cli('release', 'updates').stdout)
+
+    def approved_fixture(self):
+        """An installed relay with one approved, signed, not yet prepared release."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        old_bytes = DEFAULT_BINARY.read_bytes()
+        fixture = NativeFixture(self, Path(tmp.name).resolve(), old_bytes, old_bytes + b'\n# approved update build\n')
+        self.addCleanup(fixture.cleanup)
+        fixture.install()
+        fixture.wait_ready()
+        fixture.write_release('1.3.0')
+        self.approve_schema_candidate(fixture, '1.3.0', schema=1)
+        write_private(fixture.candidate_package.parent / fixture.artifact_name, fixture.artifact_bytes)
+        return fixture
+
+    def test_applied_update_is_recorded_and_frees_the_next_release(self):
+        fixture = self.approved_fixture()
+        # Cancelling a transaction that never activated keeps the approval.
+        prepared = fixture.prepare('1.3.0')
+        fixture.cli('release', 'recover-native', prepared, '--wait-seconds', '5')
+        self.assertEqual(self.release_listing(fixture)['approved']['version'], '1.3.0')
+        self.assertIsNone(self.release_listing(fixture)['lastUpdate'])
+        transaction = fixture.prepare('1.3.0')
+        self.approve_schema_candidate(fixture, '1.4.0', schema=1, sequence=22, approve=False)
+        self.assertEqual(self.release_listing(fixture)['pending'][0]['state'], 'newer_available')
+        store = fixture.update_dir.parent / 'release-notices.sqlite3'
+        with sqlite3.connect(store) as db:
+            db.execute("CREATE TRIGGER refuse BEFORE UPDATE ON approvals "
+                       "BEGIN SELECT RAISE(ABORT, 'injected store failure'); END")
+        applied = fixture.cli('release', 'apply-native', '--transaction-id', transaction,
+                              '--wait-seconds', '5', check=None)
+        self.assertNotEqual(applied.returncode, 0, applied.stdout)
+        self.assertIn('outcome could not be recorded: injected store failure', applied.stderr)
+        self.assertEqual(fixture.installed.read_bytes(), fixture.candidate_bytes)
+        with sqlite3.connect(store) as db:
+            db.execute('DROP TRIGGER refuse')
+        recovered = fixture.cli('release', 'recover-native', transaction, '--wait-seconds', '5')
+        self.assertEqual(json.loads(recovered.stdout)['phase'], 'activated')
+        self.assertEqual(fixture.installed.read_bytes(), fixture.candidate_bytes)
+        self.assert_recorded(fixture, '1.3.0', 'activated')
+        self.assertEqual(self.release_listing(fixture)['pending'][0]['state'], 'noticed')
+        self.approve_schema_candidate(fixture, '1.4.0', schema=1, sequence=22)
+        self.assertEqual(self.release_listing(fixture)['approved']['version'], '1.4.0')
+
+    def test_recovered_interrupted_update_is_recorded_as_failed(self):
+        fixture = self.approved_fixture()
+        prepare = fixture.prepare
+        fixture.prepare = lambda: prepare('1.3.0')
+        transaction = fixture.interrupt_apply()
+        fixture.cli('release', 'recover-native', transaction, '--wait-seconds', '5')
+        self.assertEqual(fixture.installed.read_bytes(), fixture.installed_bytes)
+        self.assert_recorded(fixture, '1.3.0', 'failed')
+
+    def approve_schema_candidate(self, fixture, version, schema=2, sequence=21, approve=True):
         example = ROOT / 'rust/relay/target/debug/examples/release_metadata_fixture'
         if not example.exists():
             subprocess.run(['cargo', 'build', '--locked', '--manifest-path',
@@ -1197,7 +1260,7 @@ class NativeUpdateRegressions(unittest.TestCase):
         payload = {
             'schema': 'agent-relay.release-payload/v1',
             'repository': 'Ami-Khokhar/agent-relay',
-            'sequence': 21,
+            'sequence': sequence,
             'issuedAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now - 3600)),
             'expiresAt': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now + 7 * 86400)),
             'version': version, 'tag': version, 'commit': fixture.target_commit,
@@ -1209,7 +1272,7 @@ class NativeUpdateRegressions(unittest.TestCase):
                          'sha256': hashlib.sha256(manifest).hexdigest()},
             'severity': 'routine', 'category': 'feature', 'affectedVersions': [],
             'notes': 'schema rollback fixture',
-            'dataSchema': 2, 'readsDataSchemas': [2],
+            'dataSchema': schema, 'readsDataSchemas': [schema],
         }
         payload_path = fixture.root / 'payload.json'
         payload_path.write_text(json.dumps(payload))
@@ -1217,7 +1280,7 @@ class NativeUpdateRegressions(unittest.TestCase):
                              capture_output=True, text=True, timeout=60, check=True).stdout
         envelope, trust = out.split('---TRUST---')
         feed = fixture.root / 'feed'
-        feed.mkdir(mode=0o700)
+        feed.mkdir(mode=0o700, exist_ok=True)
         write_private(feed / 'agent-relay-release-metadata.json', envelope.strip())
         write_private(feed / 'releases.json', json.dumps([{'tag_name': version, 'assets': [
             {'name': 'agent-relay-release-metadata.json', 'id': 1},
@@ -1233,6 +1296,8 @@ class NativeUpdateRegressions(unittest.TestCase):
                                 '--installed', '1.2.0'], env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(check.returncode, 0, check.stderr)
         listing = json.loads(check.stdout)
+        if not approve:
+            return
         digest = listing['pending'][0]['identityDigest']
         master, slave = pty.openpty()
         proc = subprocess.Popen(

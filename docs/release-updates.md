@@ -46,6 +46,18 @@ preferences and decisions survive. Different `HOME` values stay isolated.
   never prompts for that version again. It stays discoverable via
   `release updates` and in console settings state.
 - Ignoring a notice changes nothing.
+- A release is listed and approvable only while it is newer than the
+  installed version, the one in `pyproject.toml` that Python, MCP and the
+  console also report. An approval for a release that was installed some
+  other way is marked `superseded` by the next check that finds a newer one.
+- Outcome: `release apply-native` and `release recover-native` mark the
+  approved release `activated` once the new revision has proved healthy, or
+  `failed` after a rollback. Releases held back as `newer_available` become
+  `noticed`. Cancelling a prepared update that never activated keeps the
+  approval. The console and `release updates` show the last outcome
+  (`lastUpdate` in JSON). If the outcome cannot be stored, the command fails
+  and keeps the journal; the update itself stays, and `release recover-native`
+  records it. A `failed` release cannot be approved again.
 
 ## Human surfaces
 

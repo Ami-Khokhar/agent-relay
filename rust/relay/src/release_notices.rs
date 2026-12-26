@@ -531,6 +531,45 @@ fn notice_json(row: &rusqlite::Row) -> rusqlite::Result<Value> {
 }
 const NOTICE_COLS: &str = "identity_digest,version,tag,commit_sha,platform,severity,category,metadata_sequence,metadata_digest,artifact_sha256,manifest_digest,notes,state,snooze_until,first_noticed_at,last_notified_at,hold_reason";
 
+fn is_newer(version: &str, installed_version: &str) -> bool {
+    matches!(crate::release_discovery::version_cmp(version, installed_version), Ok(std::cmp::Ordering::Greater))
+}
+
+/// Refuse consent for a release that is already installed or older.
+pub(crate) fn require_newer(state: &Path, installation: &str, identity_digest: &str, installed_version: &str) -> Result<(), String> {
+    let version = pending_candidate(state, installation, identity_digest)?.version;
+    if is_newer(&version, installed_version) { return Ok(()); }
+    Err(format!("release {version} is not newer than the installed version {installed_version}; nothing to approve"))
+}
+
+/// An ended approval no longer defers the releases stored behind it.
+fn surface_deferred(db: &Connection, installation: &str) -> Result<(), String> {
+    db.execute("UPDATE notices SET state='noticed',snooze_until=NULL WHERE installation=? AND state='newer_available'",
+        [installation]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Record how the approved release's update ended: `activated` once the new
+/// revision is proven healthy, `failed` after a rollback. Without a notice
+/// store or a matching approval there is nothing to record.
+pub(crate) fn record_outcome(state: &Path, installation: &str, manifest_digest: &str, commit: &str, outcome: &str, now: i64) -> Result<(), String> {
+    if !store_path(state).exists() { return Ok(()); }
+    let _lock = lock(state)?;
+    let mut db = open_store(state)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    let digest: Option<String> = tx.query_row(
+        "SELECT identity_digest FROM approvals WHERE installation=? AND manifest_digest=? AND commit_sha=? AND state='approved'",
+        params![installation, manifest_digest, commit], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+    let Some(digest) = digest else { return Ok(()); };
+    tx.execute("UPDATE approvals SET state=? WHERE installation=? AND identity_digest=?",
+        params![outcome, installation, digest]).map_err(|e| e.to_string())?;
+    tx.execute("UPDATE notices SET state=?,hold_reason=NULL,decided_at=? WHERE installation=? AND identity_digest=?",
+        params![outcome, now, installation, digest]).map_err(|e| e.to_string())?;
+    surface_deferred(&tx, installation)?;
+    decision(&tx, installation, Some(&digest), outcome, now, Surface::Cli, &json!(null))?;
+    tx.commit().map_err(|e| e.to_string())
+}
+
 /// Store a verified candidate after freshness validation.
 /// Severity side effects: a critical-security candidate affecting the
 /// installed or approved version holds the approved row; a newer routine
@@ -562,6 +601,17 @@ pub(crate) fn store_candidate(state: &Path, installation: &str, installed_versio
         if crate::release_discovery::version_cmp(&cand.version, hv)? == Ordering::Less {
             return Err("stale_version".into());
         }
+    }
+    // An approval for a release installed some other way is over.
+    let approved: Option<(String, String)> = tx.query_row(
+        "SELECT identity_digest,version FROM notices WHERE installation=? AND state IN ('approved','held') ORDER BY decided_at DESC LIMIT 1",
+        [installation], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(|e| e.to_string())?;
+    if let Some((digest, _)) = approved.filter(|(_, v)| !is_newer(v, installed_version)) {
+        tx.execute("UPDATE approvals SET state='superseded' WHERE installation=? AND identity_digest=? AND state='approved'",
+            params![installation, digest]).map_err(|e| e.to_string())?;
+        tx.execute("UPDATE notices SET state='superseded',hold_reason=NULL WHERE installation=? AND identity_digest=?",
+            params![installation, digest]).map_err(|e| e.to_string())?;
+        surface_deferred(&tx, installation)?;
     }
     // Idempotent re-store of the same identity.
     let existing: Option<String> = tx.query_row("SELECT state FROM notices WHERE installation=? AND identity_digest=?",
@@ -817,10 +867,10 @@ pub(crate) fn run_signed_check(
 pub(crate) fn start_scheduled_checks() {
     let _ = std::thread::Builder::new().name("release-checks".into()).spawn(|| loop {
         if crate::release_metadata::TrustStore::from_env().is_ok_and(|trust| !trust.is_empty()) {
-            if let (Ok(state), Ok(installation)) = (
-                owner_state_dir(), default_installation(),
+            if let (Ok(state), Ok(installation), Ok(installed)) = (
+                owner_state_dir(), default_installation(), crate::owner_tools::installed_version(),
             ) {
-                let _ = run_signed_check(&state, &installation, env!("CARGO_PKG_VERSION"), "scheduled", release_now());
+                let _ = run_signed_check(&state, &installation, installed, "scheduled", release_now());
             }
         }
         std::thread::sleep(std::time::Duration::from_secs(60));
@@ -833,7 +883,7 @@ pub(crate) fn list_notice(state: &Path, installation: &str, installed_version: &
         "currentVersion": installed_version, "installedVersion": installed_version,
         "enabled": true, "jitterSeconds": 0, "lastCheckAt": null, "nextCheckAt": null,
         "failureCount": 0, "backoffUntil": null, "pending": [], "approved": null,
-        "skippedVersions": [], "available": false,
+        "skippedVersions": [], "available": false, "lastUpdate": null,
     });
     let Some(db) = open_existing(state)? else { return Ok(base); };
     let inst: Option<(i32, i64, Option<i64>, Option<i64>, i64, Option<i64>)> = db.query_row(
@@ -849,6 +899,7 @@ pub(crate) fn list_notice(state: &Path, installation: &str, installed_version: &
     let installed_major = crate::release_discovery::version_major(installed_version).unwrap_or(0);
     for row in rows {
         let mut v = row.map_err(|e| e.to_string())?;
+        if !is_newer(v["version"].as_str().unwrap_or(""), installed_version) { continue; }
         let due = v["state"] == "noticed" || v["state"] == "held"
             || (v["state"] == "snoozed" && v["snoozeUntil"].as_i64().is_some_and(|u| now >= u));
         let major = crate::release_discovery::version_major(v["version"].as_str().unwrap_or("0.0.0")).unwrap_or(0);
@@ -860,6 +911,12 @@ pub(crate) fn list_notice(state: &Path, installation: &str, installed_version: &
     let approved: Option<Value> = db.query_row(&format!(
         "SELECT {NOTICE_COLS} FROM notices WHERE installation=? AND state='approved' ORDER BY decided_at DESC LIMIT 1"),
         [installation], notice_json).optional().map_err(|e| e.to_string())?;
+    let approved = approved.filter(|v| is_newer(v["version"].as_str().unwrap_or(""), installed_version));
+    let last_update: Option<Value> = db.query_row(&format!(
+        "SELECT {NOTICE_COLS} FROM notices WHERE installation=? AND state IN ('activated','failed') ORDER BY decided_at DESC LIMIT 1"),
+        [installation], notice_json).optional().map_err(|e| e.to_string())?;
+    // A failure stops mattering once that version is installed anyway.
+    let last_update = last_update.filter(|v| v["state"] == "activated" || is_newer(v["version"].as_str().unwrap_or(""), installed_version));
     let mut stmt = db.prepare("SELECT version FROM skipped_versions WHERE installation=? ORDER BY version").map_err(|e| e.to_string())?;
     let skipped: Vec<String> = stmt.query_map([installation], |r| r.get(0)).map_err(|e| e.to_string())?
         .collect::<Result<_, _>>().map_err(|e| e.to_string())?;
@@ -868,6 +925,7 @@ pub(crate) fn list_notice(state: &Path, installation: &str, installed_version: &
         "enabled": enabled == 1, "jitterSeconds": jitter, "lastCheckAt": last_check,
         "nextCheckAt": next_check, "failureCount": failures, "backoffUntil": backoff,
         "pending": pending, "approved": approved, "skippedVersions": skipped, "available": true,
+        "lastUpdate": last_update,
     }))
 }
 
@@ -966,6 +1024,7 @@ pub(crate) fn console_action(
             let version = obj.get("version").and_then(Value::as_str)
                 .filter(|v| !v.is_empty() && v.len() <= 64).ok_or("invalid_request")?;
             if obj.get("confirm").and_then(Value::as_bool) != Some(true) { return Err("invalid_request".into()); }
+            require_newer(state, installation, digest, installed_version).map_err(|_| "invalid_request")?;
             let approval = if action == "approve" {
                 approve_console(state, installation, digest, version, true, now)?
             } else {

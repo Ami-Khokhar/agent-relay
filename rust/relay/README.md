@@ -416,6 +416,9 @@ admission and clears the journal, printing `"phase":"activated"`. Optional
 prior executable and returns nonzero; `status-native` reads the journal
 without side effects, and `recover-native` finishes or rolls back a transaction
 and is idempotent. Responses report `rolled_back`, `activated` or `cleared`.
+When the release was approved through `release approve-release` or the console,
+both commands also record `activated` or `failed` for it, which
+`release updates` shows. A failed release cannot be approved again.
 When acquisition was interrupted before the journal was written,
 `status-native` reports the persisted intent as `interrupted` with the
 `recover-native` command that reconciles it without touching the drain.
@@ -429,6 +432,7 @@ Errors and recovery:
 - `another updater owns the transaction lock`: wait for or recover the existing transaction.
 - `server stayed busy` or `drain is not quiescent`: active work prevented the pause; retry prepare when idle.
 - `activation failed; the prior executable was restored`: verified rollback completed; confirm `status-native` reports no transaction and submit work.
+- `outcome could not be recorded`: the update or rollback is complete, but the release notice store refused the write. Fix the named store error and run `release recover-native ID`.
 - `recovery required; retry recovery`: the barrier, journal and backup were retained; fix the named condition and rerun `release recover-native ID` until it reports `recovered`. Never delete update state by hand.
 - `acquisition intent is ... exceeding the 65536-byte limit`: prepare rejected the newly serialized intent before acquiring the drain; shorten the package or service paths and retry. This attempt did not pause or swap the service.
 - `acquisition intent exceeds the 65536-byte limit`: status or recovery found an oversized intent already persisted on disk. A pause may already exist, so do not assume the service is accepting work or delete/replace update state. Preserve the state files, inspect the update directory and barrier, and escalate for operator-assisted recovery if the intent cannot be read; rerunning recovery will report the same error until the persisted state is safely resolved.

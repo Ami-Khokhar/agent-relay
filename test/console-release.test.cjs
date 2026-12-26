@@ -43,3 +43,10 @@ test('approval requires explicit confirmation of the exact release', async () =>
   assert.match(f.node.innerHTML, /exact release identity abc/);
   assert.match(f.node.innerHTML, /Confirm approval/);
 });
+
+test('the panel says whether the approved update worked', () => {
+  const ended=state=>consoleFixture({...base, lastUpdate:candidate(state)}).html();
+  assert.match(ended('activated'), /Update 1\.3\.0 is installed\./);
+  assert.match(ended('failed'), /Update 1\.3\.0 failed\. The previous version was restored\./);
+  assert.doesNotMatch(consoleFixture(base).html(), /is installed|failed\. The previous/);
+});
