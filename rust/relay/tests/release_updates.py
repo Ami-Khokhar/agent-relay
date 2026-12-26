@@ -17,6 +17,7 @@ import hashlib
 import http.client
 import json
 import os
+import sqlite3
 from pathlib import Path
 import platform
 import pty
@@ -286,6 +287,184 @@ class ReleaseUpdates(unittest.TestCase):
         return json.loads(body)['release']
 
     # ---------- the flow ----------
+    def write_native_definition(self, binary, port, token, agents):
+        """Write the installer-exact native service definition under HOME."""
+        state = self.home / '.local/state/agent-relay-native-service'
+        xdg = state / 'xdg'
+        for path in (state, xdg, state / 'xdg' / 'agent-relay'):
+            path.mkdir(parents=True, exist_ok=True)
+            path.chmod(0o700)
+        if sys.platform.startswith('linux'):
+            unit = self.home / '.config/systemd/user/agent-relay-native.service'
+            unit.parent.mkdir(parents=True, exist_ok=True)
+            text = (
+                '# installed by agent-relay native service installer v1\n'
+                '[Unit]\n'
+                'Description=Agent Relay native service\n'
+                '[Service]\n'
+                f'ExecStart="{binary}" serve\n'
+                'Environment="AGENT_RELAY_HOST=127.0.0.1"\n'
+                f'Environment="AGENT_RELAY_PORT={port}"\n'
+                f'Environment="AGENT_RELAY_STATE_DIR={state}"\n'
+                f'Environment="XDG_STATE_HOME={xdg}"\n'
+                f'Environment="AGENT_RELAY_AGENTS_FILE={agents}"\n'
+                f'Environment="AGENT_RELAY_TOKEN_FILE={token}"\n'
+                'UnsetEnvironment=AGENT_RELAY_TOKEN A2A_RELAY_TOKEN A2A_RELAY_TOKEN_FILE '
+                'AGENT_RELAY_WORKER_TOKEN AGENT_RELAY_TEAM_TOKEN AGENT_RELAY_PARENT_TASK_ID\n'
+                'Restart=on-failure\n'
+                '[Install]\n'
+                'WantedBy=default.target\n'
+            )
+        else:
+            unit = self.home / 'Library/LaunchAgents/com.agent-relay.native.plist'
+            unit.parent.mkdir(parents=True, exist_ok=True)
+            text = (
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<!--\n'
+                '# installed by agent-relay native service installer v1\n'
+                '-->\n'
+                '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+                '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+                '<plist version="1.0"><dict>\n'
+                '<key>Label</key><string>com.agent-relay.native</string>\n'
+                f'<key>ProgramArguments</key><array><string>{binary}</string>'
+                '<string>serve</string></array>\n'
+                '<key>EnvironmentVariables</key><dict>\n'
+                '<key>AGENT_RELAY_HOST</key><string>127.0.0.1</string>\n'
+                f'<key>AGENT_RELAY_PORT</key><string>{port}</string>\n'
+                f'<key>AGENT_RELAY_STATE_DIR</key><string>{state}</string>\n'
+                f'<key>XDG_STATE_HOME</key><string>{xdg}</string>\n'
+                f'<key>AGENT_RELAY_AGENTS_FILE</key><string>{agents}</string>\n'
+                f'<key>AGENT_RELAY_TOKEN_FILE</key><string>{token}</string>\n'
+                '<key>AGENT_RELAY_TOKEN</key><string></string>'
+                '<key>A2A_RELAY_TOKEN</key><string></string>\n'
+                '<key>A2A_RELAY_TOKEN_FILE</key><string></string>\n'
+                '</dict><key>RunAtLoad</key><true/><key>KeepAlive</key>'
+                '<dict><key>SuccessfulExit</key><false/></dict>\n'
+                '</dict></plist>\n'
+            )
+        unit.write_text(text)
+        unit.chmod(0o600)
+        return state, xdg
+
+    def test_service_discovery_and_shell_decision_share_owner_state(self):
+        registry = self.root / 'agents.json'
+        registry.write_text(json.dumps({'agents': []}))
+        registry.chmod(0o600)
+        token = self.root / 'token'
+        token.write_text('fixture-owner-token\n')
+        token.chmod(0o600)
+        with socket.socket() as sock:
+            sock.bind(('127.0.0.1', 0))
+            port = sock.getsockname()[1]
+        service_state, service_xdg = self.write_native_definition(
+            BINARY.resolve(), port, token, registry)
+        other_cwd = self.root / 'other-cwd'
+        other_cwd.mkdir(mode=0o700)
+        unrelated_xdg = self.root / 'unrelated-shell-xdg'
+        unrelated_xdg.mkdir(mode=0o700)
+        env = self.env(AGENT_RELAY_TOKEN='fixture-owner-token',
+                       AGENT_RELAY_PORT=str(port),
+                       AGENT_RELAY_STATE_DIR=str(service_state),
+                       XDG_STATE_HOME=str(service_xdg),
+                       AGENT_RELAY_AGENTS_FILE=str(registry))
+        shell = self.env()
+        shell['XDG_STATE_HOME'] = str(unrelated_xdg)
+        shell.pop('AGENT_RELAY_STATE_DIR', None)
+        proc = subprocess.Popen([str(BINARY), 'serve'], env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            deadline = time.monotonic() + 15
+            store = service_xdg / 'agent-relay' / 'release-notices.sqlite3'
+            noticed = False
+            while time.monotonic() < deadline and not noticed:
+                if proc.poll() is not None:
+                    self.fail(f'service exited: {proc.stderr.read().decode()}')
+                if store.exists():
+                    with sqlite3.connect(store) as db:
+                        noticed = db.execute(
+                            "SELECT COUNT(*) FROM notices WHERE version='1.3.0'"
+                        ).fetchone()[0] == 1
+                if not noticed:
+                    time.sleep(0.05)
+            self.assertTrue(noticed, 'service discovery must persist one notice')
+            self.assertIn('lookup releases.json', self.access_log())
+            self.assertNotIn('artifact ', self.access_log())
+            listing = subprocess.run(
+                [str(BINARY), 'release', 'updates', '--json', '--installed', '1.2.0'],
+                env=shell, cwd=str(other_cwd), capture_output=True, text=True, timeout=60)
+            self.assertEqual(listing.returncode, 0, listing.stderr)
+            data = json.loads(listing.stdout)
+            rows = self.pending(data, '1.3.0')
+            self.assertEqual(len(rows), 1, data)
+            digest = rows[0]['identityDigest']
+            self.assertTrue(rows[0]['visible'])
+            again = subprocess.run(
+                [str(BINARY), 'release', 'updates', '--json', '--installed', '1.2.0'],
+                env=shell, cwd=str(other_cwd), capture_output=True, text=True, timeout=60)
+            self.assertEqual(again.returncode, 0, again.stderr)
+            again_rows = self.pending(json.loads(again.stdout), '1.3.0')
+            self.assertEqual(len(again_rows), 1, again.stdout)
+            snooze = subprocess.run(
+                [str(BINARY), 'release', 'notice', '--action', 'snooze',
+                 '--identity-digest', digest],
+                env=shell, cwd=str(other_cwd), capture_output=True, text=True, timeout=60)
+            self.assertEqual(snooze.returncode, 0, snooze.stderr)
+        finally:
+            proc.terminate()
+            proc.communicate(timeout=10)
+        restarted = subprocess.run(
+            [str(BINARY), 'release', 'updates', '--json', '--installed', '1.2.0'],
+            env=shell, cwd=str(other_cwd), capture_output=True, text=True, timeout=60)
+        self.assertEqual(restarted.returncode, 0, restarted.stderr)
+        restarted_rows = self.pending(json.loads(restarted.stdout), '1.3.0')
+        self.assertEqual(len(restarted_rows), 1, restarted.stdout)
+        self.assertEqual(restarted_rows[0]['state'], 'snoozed')
+        self.assertFalse(restarted_rows[0]['visible'])
+        other_home = self.root / 'other-home'
+        other_home.mkdir(mode=0o700)
+        isolated = dict(shell)
+        isolated['HOME'] = str(other_home)
+        isolated['XDG_STATE_HOME'] = str(other_home / 'xdg')
+        foreign = subprocess.run(
+            [str(BINARY), 'release', 'updates', '--json', '--installed', '1.2.0'],
+            env=isolated, cwd=str(other_cwd), capture_output=True, text=True, timeout=60)
+        self.assertEqual(foreign.returncode, 0, foreign.stderr)
+        self.assertEqual(self.pending(json.loads(foreign.stdout), '1.3.0'), [])
+        self.assertFalse((unrelated_xdg / 'agent-relay' / 'release-notices.sqlite3').exists())
+
+    def test_existing_notice_preferences_survive_native_path_resolution(self):
+        env = self.env()
+        env.pop('XDG_STATE_HOME', None)
+        check = subprocess.run(
+            [str(BINARY), 'release', 'updates', '--check', '--json', '--installed', '1.2.0'],
+            env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(check.returncode, 0, check.stderr)
+        listing = json.loads(check.stdout)
+        digest = self.pending(listing, '1.3.0')[0]['identityDigest']
+        skip = subprocess.run(
+            [str(BINARY), 'release', 'notice', '--action', 'skip', '--identity-digest', digest],
+            env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(skip.returncode, 0, skip.stderr)
+        legacy = self.home / '.local/state/agent-relay' / 'release-notices.sqlite3'
+        self.assertTrue(legacy.exists())
+        token = self.root / 'token'
+        token.write_text('tok\n')
+        token.chmod(0o600)
+        agents = self.root / 'agents.json'
+        agents.write_text('{}')
+        agents.chmod(0o600)
+        self.write_native_definition(BINARY.resolve(), 43125, token, agents)
+        retained = subprocess.run(
+            [str(BINARY), 'release', 'updates', '--json', '--installed', '1.2.0'],
+            env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(retained.returncode, 0, retained.stderr)
+        data = json.loads(retained.stdout)
+        self.assertIn('1.3.0', data['skippedVersions'])
+        resolved = (self.home / '.local/state/agent-relay-native-service/xdg/agent-relay'
+                    / 'release-notices.sqlite3')
+        self.assertTrue(resolved.exists())
+
     def test_owner_service_schedules_signed_feed_check(self):
         registry = self.root / 'agents.json'
         registry.write_text(json.dumps({'agents': []}))

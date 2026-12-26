@@ -204,16 +204,23 @@ model treats a live `prepared` record as admission-closed by itself.
 When the candidate's signed metadata does not both read and write the running
 build's `CURRENT_DATA_SCHEMA` (`dataSchema == CURRENT_DATA_SCHEMA` and
 `readsDataSchemas` contains it), preflight takes a snapshot before any phase
-transition or executable swap: SQLite backup-API copies of
-`executions.sqlite3`/`teams.sqlite3` (integrity-checked) plus `agents.json`,
-`app-schema.json`, and `artifacts/` (modes preserved, symlinks refused) under
+transition or executable swap. Application databases and `app-schema.json`
+are read from the installed native service `AGENT_RELAY_STATE_DIR`, not from
+the updater journal root. Artifacts are read from the journal root, which is
+where the service keeps them. SQLite backup-API copies of
+`executions.sqlite3`/`teams.sqlite3` (integrity-checked) plus the service
+`agents.json`, `app-schema.json`, and `artifacts/` (modes preserved, symlinks
+refused) are stored under the updater journal
 `$STATE/update/<transactionId>/snapshot/` with an
 `agent-relay.release-snapshot/v1` manifest recording digests, sizes, modes,
 transaction, revision, and identity digest. Free space is checked with
 `statvfs` first (snapshot bytes x 1.1 plus 16 MiB); on shortage activation is
 refused with `insufficient_space_for_snapshot` before anything is written.
-Preflight records the `snapshotRequired` decision in the transaction journal
-before creating the snapshot, and a later preflight cannot downgrade a
+Activation is also refused when `executions.sqlite3` is not found. Preflight
+records the `snapshotRequired` decision in the transaction journal once the
+snapshot exists, so a failed snapshot can still be recovered. A later attempt
+takes a new snapshot, because the relay may have written since, and cannot
+downgrade a
 journaled `true` to `false`. A candidate that reads the old schema but writes
 a new `dataSchema` still requires the snapshot because the prior release
 cannot read the migrated format. Only a candidate that both reads and writes
@@ -234,13 +241,16 @@ migration, rollback restores the prior executable through the existing swap
 and restores only this transaction's verified snapshot, re-verifying
 digests before copying anything back. A journaled `snapshotRequired=true`
 with a missing manifest refuses rollback before either the executable or data
-is changed, leaving `recovery_required`; the verified snapshot is checked
-before the swap and copied after it. Once `activated` is durable, cleanup
+is changed, leaving `recovery_required`; the verified snapshot is checked and
+copied back before the swap. Rollback replaces databases only while the
+candidate is still installed and it holds the daemon's `executions.lock`. It
+skips them when the prior relay is still running or is already back in place, so
+work that relay has recorded is kept. Once `activated` is durable, cleanup
 failures never reopen or restore a snapshot: committed user work is never
 rolled back. If neither version proves healthy, the journal stays
 `recovery_required`, admission stays closed, and `status-native` names the
 snapshot and the recovery command to run. Snapshot and transaction
-artifacts are cleaned up only after a durable terminal outcome
+artifacts are deleted only after a durable terminal outcome
 (`activated`/`rolled_back`), by the existing clear step.
 
 ## Relation to the legacy updater and to automatic checks
@@ -276,10 +286,11 @@ RELAY_NATIVE_BINARY=/tmp/agent-relay-schema2 \
 python3 rust/relay/tests/native_update.py
 ```
 
-Remaining gap (explicit, not claimed passed): the `native_update.py`
-fixture does not yet carry signed `dataSchema`/`readsDataSchemas` into
-the native binding, so its two-build runs exercise swap/rollback with a
-schema-compatible candidate and never trigger the incompatible-schema
-snapshot path end-to-end. Closing it needs the fixture to approve a
-signed candidate (notice store) whose reads list excludes schema 1, or
-binding-carried reads fields, plus a forced post-migration failure.
+`native_update.py` now includes
+`test_schema_rollback_restores_runtime_data_and_admits_queued_work_once`.
+That case uses two debug builds (`AGENT_RELAY_DATA_SCHEMA=1` and `=2`),
+approves a signed candidate that writes schema 2, snapshots the live
+runtime database root, lets the schema 2 build start, then forces the
+health proof to fail. Rollback restores the prior executable, schema 1
+marker and seeded task row. Work queued during the hold is admitted once.
+A missing required snapshot refuses activation and rollback.
