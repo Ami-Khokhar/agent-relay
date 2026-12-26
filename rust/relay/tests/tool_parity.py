@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -453,6 +454,31 @@ class AdminReload(ToolParity):
                 os.unlink(relay.config)
                 self.assertEqual(relay.reload()[1]['error'], 'configuration_error')
                 self.assertEqual(relay.run_task(agentId='echo', input='x')['status'], 'completed')
+
+    def test_sighup_reloads_the_registry_and_keeps_it_when_the_next_is_invalid(self):
+        def flow(runtime):
+            relay = self.relays[runtime]
+
+            def agents():
+                return [agent['id'] for agent in relay.request('GET', '/v1/agents')[1]['agents']]
+            relay.write_registry([ToolParity.agent, dict(ToolParity.agent, id='late')])
+            relay.proc.send_signal(signal.SIGHUP)
+            deadline = time.monotonic() + 10
+            while 'late' not in agents() and time.monotonic() < deadline:
+                time.sleep(.02)
+            seen = [agents()]
+            Path(relay.config).write_text('{"agents": [{"id": "echo", "env": {"KEY": "sekrit-value"')
+            relay.proc.send_signal(signal.SIGHUP)
+            time.sleep(.5)
+            seen.append(agents())
+            relay.proc.terminate()
+            log = relay.proc.communicate(timeout=10)[1].decode()
+            self.assertIn('Configuration error', log)
+            self.assertNotIn('sekrit-value', log)
+            return seen
+        rust = flow('rust')
+        self.assertEqual(rust, [['echo', 'late']] * 2)
+        self.assertEqual(rust, flow('python'))
 
     def test_reload_is_for_the_owner_alone(self):
         def flow(runtime):
