@@ -29,12 +29,12 @@ Read the matching prose section below before changing the named paths.
 | D020 | accepted | Workflow causes prioritize failed steps and diagnostic limit reports | — |
 | D021 | accepted | Pressure admission aliases share validation and cause-neutral refusal advice | — |
 | D022 | accepted | Release discovery is metadata-only | — |
-| D023 | accepted | Scheduled checks only offer release metadata | — |
+| D023 | superseded | Scheduled checks only offer release metadata | — |
 | D024 | accepted | The release notice cache serializes whole transactions behind a private sibling lock | — |
 | D025 | accepted | Non-POSIX notice caches retain atomic writes without transaction serialization | — |
 | D026 | accepted | Truncated release notes say so instead of ending mid-sentence | — |
 | D027 | accepted | A foreach step matches fail patterns per item | — |
-| D028 | accepted | Tests never read or consume the device notice cache | `src/mcp_server.py` |
+| D028 | superseded | Tests never read or consume the device notice cache | `src/mcp_server.py` |
 | D029 | accepted | The release-check timer's units carry no relay environment | `src/release_discovery.py` |
 | D030 | accepted | A state directory that cannot be made private refuses the update | — |
 | D031 | accepted | Release identity is resolved from canonical tag refs and consent is a private device-local record | — |
@@ -922,3 +922,11 @@ silently skip a required backup or bypass revocation checks.
 **Decision:** The Rust relay supports macOS and Linux only. It stays two programs: `rust/relay` for the relay, CLI and MCP server, and `rust` for the artifact service. The Windows branches stay in the Python relay until it is retired, and are not ported.
 
 **Consequence:** Windows users need WSL once Python is retired, and the release notes for that version must say so. #698 tracks the remaining cut-over in place of #471.
+
+## An MCP session never mentions a release
+
+**Context:** "Scheduled checks only offer release metadata" (D023) let MCP initialization tell a client once about a new version. #721 asks for the opposite: an update notice must never reach a coding agent, because an agent that learns of a release may act on it or spend a turn on it.
+
+**Decision:** MCP initialization reads no release cache and says nothing about releases, in Python and in Rust. The owner learns of a release from a terminal, the owner console or an explicit `check_updates` call. This supersedes that part of D023; the scheduled check still only stores metadata and never installs. It also supersedes D028, because starting an MCP server no longer reads the notice cache.
+
+**Consequence:** The offer that `--cache-offer` stores has no reader. The option stays while installed timers call it, and goes with the timer (#698).

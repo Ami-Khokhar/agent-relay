@@ -5,7 +5,6 @@ import argparse
 import contextlib
 import http.client
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -33,7 +32,6 @@ MAX_VERSION = 256
 # An astral notes character serializes as a 12-character JSON surrogate escape,
 # so the read cap must cover the worst-case escaping of a maximum-size offer.
 MAX_CACHE = 32 * 1024
-OFFER_MAX_AGE = 14 * 24 * 60 * 60
 LOCK_TIMEOUT = 5.0
 TIMEOUT = 5
 _IS_POSIX = os.name == "posix"
@@ -312,47 +310,6 @@ def _write_cache(offer, notified_version=None):
             except OSError as exc:
                 raise DiscoveryError("cannot clean up the private notice cache; check cache directory permissions") from exc
     return value
-
-
-def _valid_offer(offer, installed):
-    if not isinstance(offer, dict):
-        return None
-    version, url, notes, checked = (offer.get(key) for key in
-                                    ("version", "url", "notes", "checkedAt"))
-    truncated = offer.get("notesTruncated", False)
-    try:
-        parsed = _version(version)
-    except (ValueError, TypeError):
-        return None
-    if (url != RELEASE_URL + version or not isinstance(notes, str) or len(notes) > MAX_NOTES
-            or not isinstance(truncated, bool)
-            or len(version) > MAX_VERSION
-            or not isinstance(checked, (int, float)) or isinstance(checked, bool)
-            or not math.isfinite(checked)
-            or checked > time.time() + 300 or time.time() - checked > OFFER_MAX_AGE
-            or _compare_parsed(parsed, _version(installed)) <= 0):
-        return None
-    cleaned = "".join(char for char in notes
-                      if char in "\n\t" or unicodedata.category(char) not in ("Cc", "Cf"))
-    if cleaned != notes:
-        return None
-    return {"version": version, "url": url, "notes": notes,
-            "notesTruncated": truncated, "checkedAt": checked}
-
-
-def cached_notice(installed=None):
-    """Return one validated, version/link-only notice from the private local cache."""
-    try:
-        installed = installed or installed_version()
-        with _cache_transaction():
-            cache = _read_cache()
-            offer = _valid_offer(cache.get("offer"), installed)
-            if offer is None or cache.get("notifiedVersion") == offer["version"]:
-                return None
-            _write_cache(offer, offer["version"])
-        return {"version": offer["version"], "url": offer["url"]}
-    except (DiscoveryError, OSError, TypeError, ValueError):
-        return None
 
 
 def cache_latest_offer(include_prereleases=False, installed=None):

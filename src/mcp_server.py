@@ -1146,12 +1146,6 @@ def create_http_handler(base_url=None, timeout=None, artifacts_url=None, *, serv
                 instructions = ("The worker credential is missing. Ask the parent to relaunch this "
                                 "task through the relay so it can provide a worker credential.")
             if not _worker_context() and "AGENT_RELAY_TEAM_TOKEN" not in os.environ:
-                notice = release_discovery.cached_notice()
-                if notice:
-                    instructions += (" Cached release notice: agent-relay version "
-                                     f"{notice['version']} is available at {notice['url']}. "
-                                     "Mention it once at a convenient checkpoint, not during active work; "
-                                     "call check_updates only when the user asks for current release notes.")
                 instructions += _stale_notice()
             return {
                 "protocolVersion": "2025-06-18",
