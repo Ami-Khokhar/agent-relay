@@ -243,10 +243,11 @@ def checkpoint_for(provenance, git_path):
     ancestor, _ = _git(git_path, cwd, "merge-base", "--is-ancestor", base, tip, allow=(0, 1))
     if ancestor != 0:
         raise WorktreeError("checkpoint {} does not descend from recorded base {}".format(tip, base))
-    _, listing = _git(git_path, cwd, "log", "--name-only", "--pretty=format:",
+    # -z: without it Git quotes unusual names, and a quoted ".env" passes the guard.
+    _, listing = _git(git_path, cwd, "log", "-z", "--name-only", "--pretty=format:",
                       "{}..{}".format(base, tip))
-    _, tree_diff = _git(git_path, cwd, "diff", "--name-only", base, tip)
-    changed = sorted({line for line in (listing + "\n" + tree_diff).splitlines() if line})
+    _, tree_diff = _git(git_path, cwd, "diff", "-z", "--name-only", base, tip)
+    changed = sorted({path for path in (listing + "\0" + tree_diff).split("\0") if path})
     return {"commit": tip, "base": base, "branch": branch,
             "worktree": worktree if isinstance(worktree, str) else None,
             "changed": changed, "unsafe": [path for path in changed if _unsafe_path(path)]}
