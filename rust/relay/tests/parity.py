@@ -581,6 +581,37 @@ class TaskFieldParity(unittest.TestCase):
                 self.assertEqual(replies[1][0], replies[0][0], replies)
                 self.assertEqual(replies[1][1].get('error'), replies[0][1].get('error'), replies)
 
+    def test_approved_doorway_job_runs_once_on_the_native_relay(self):
+        sys.path.insert(0, str(ROOT / 'src'))
+        self.addCleanup(sys.path.remove, str(ROOT / 'src'))
+        import cloud_doorway as door
+        native = NativeRelay(self.agents)
+        self.addCleanup(native.close)
+        state = self.root / 'home'
+        profiles = {'safe': {'agentId': 'guarded', 'cwd': str(self.root / 'allowed'), 'input': 'synthetic'}}
+        (state / 'lab-profiles.json').write_text(json.dumps(profiles))
+        db = door.connect(state / 'lab.sqlite3')
+        self.addCleanup(db.close)
+        for path, mode in ((state, 0o700), (state / 'lab.sqlite3', 0o600), (state / 'lab-profiles.json', 0o600)):
+            path.chmod(mode)
+        principal = door.issue(db, 'synthetic', ['safe'], profiles).split('.')[0].removeprefix('relay_')
+        job = door.dispatch_tool(db, principal, profiles, 'submit_job',
+                                 {'profile': 'safe', 'requestId': 'once'}, int(time.time()))['jobId']
+        row = db.execute('SELECT * FROM jobs WHERE id=?', (job,)).fetchone()
+        command = [str(BINARY), 'doorway', '--state', str(state), '--relay-port', str(native.port),
+                   'approve', job, door.approval_view(row, profiles['safe'])[1]]
+        env = {k: v for k, v in os.environ.items() if not k.startswith('AGENT_RELAY_')}
+        env['AGENT_RELAY_TOKEN'] = TOKEN
+        approved = subprocess.run(command, env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(approved.returncode, 0, approved.stderr)
+        self.assertNotEqual(subprocess.run(command, env=env, capture_output=True, timeout=15).returncode, 0)
+        self.assertEqual(db.execute('SELECT status FROM jobs WHERE id=?', (job,)).fetchone()[0], 'queued')
+        tasks = native.request('GET', '/v1/tasks')[1]['tasks']
+        self.assertEqual(len(tasks), 1, tasks)
+        task = native.wait_task(tasks[0]['id'])
+        self.assertEqual((task['status'], task['readOnly']), ('completed', True), task)
+        self.assertEqual(json.loads(task['output']), [str(self.root / 'allowed'), ['--ro', 'synthetic']])
+
     def test_child_cwd_does_not_move_it_out_of_the_parents_policy_scope(self):
         silent = {'version': 1, 'proposals': [], 'policies': {
             f"workspace:{self.root / 'allowed'}": {'changes': {'notificationMode': 'silent'}}}}
