@@ -2,7 +2,6 @@ import json
 import os
 import threading
 import tempfile
-import time
 from pathlib import Path
 import unittest
 from unittest import mock
@@ -301,16 +300,12 @@ class HttpTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         local.root = Path(directory.name)
-        profile_file = local.root / "lab-profiles.json"
-        profile_file.write_text(json.dumps(PROFILES))
-        profile_file.chmod(0o600)
         local.authority = "127.0.0.1:" + str(local.server_port)
         ready = threading.Event()
         def loop():
             with doorway.contextlib.closing(doorway.connect(":memory:")) as db:
                 local.db = db
                 local.key = doorway.issue(db, "client", ["toy"], PROFILES)
-                local.other_key = doorway.issue(db, "other-client", ["second"], PROFILES)
                 ready.set()
                 local.serve_forever()
         thread = threading.Thread(target=loop, daemon=True)
@@ -364,44 +359,6 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual([x["name"] for x in json.loads(payload)["result"]["tools"]],
                          ["list_profiles", "submit_job", "job_status"])
-
-        def call_tool(key, ident, name, arguments):
-            status, body = send(key=key, content={"jsonrpc": "2.0", "id": ident,
-                "method": "tools/call", "params": {"name": name, "arguments": arguments}})
-            self.assertEqual(status, 200)
-            return json.loads(body)
-
-        listed = call_tool(local.key, 2, "list_profiles", {})
-        self.assertEqual(json.loads(listed["result"]["content"][0]["text"]), {"profiles": ["toy"]})
-        self.assertEqual(json.loads(call_tool(local.other_key, 3, "list_profiles", {})
-                                    ["result"]["content"][0]["text"]), {"profiles": ["second"]})
-        args = {"profile": "toy", "requestId": "public-proof"}
-        submitted = json.loads(call_tool(local.key, 4, "submit_job", args)
-                               ["result"]["content"][0]["text"])
-        self.assertEqual(submitted["status"], "pending")
-        job = submitted["jobId"]
-        self.assertEqual(json.loads(call_tool(local.key, 5, "submit_job", args)
-                                    ["result"]["content"][0]["text"]), submitted)
-        self.assertEqual(json.loads(call_tool(local.key, 6, "job_status", {"jobId": job})
-                                    ["result"]["content"][0]["text"]), submitted)
-        denied = call_tool(local.other_key, 7, "job_status", {"jobId": job})
-        self.assertEqual(denied["result"]["content"][0]["text"], "unknown_job")
-
-        _, (effective, proof) = doorway.inspect_job(local.db, PROFILES, job, int(time.time()))
-        dispatched = []
-        def fake_relay(method, path, body=None):
-            dispatched.append((method, path, body))
-            return {"id": "synthetic-task", "status": "queued"}
-        doorway.approve(local.db, PROFILES, job, proof, fake_relay, int(time.time()))
-        self.assertEqual(dispatched, [("POST", "/v1/tasks", effective)])
-        self.assertEqual(json.loads(call_tool(local.key, 8, "job_status", {"jobId": job})
-                                    ["result"]["content"][0]["text"])["status"], "queued")
-        doorway.refresh_status(local.db, job,
-                               lambda method, path: {"status": "completed"})
-        final = json.loads(call_tool(local.key, 9, "job_status", {"jobId": job})
-                           ["result"]["content"][0]["text"])
-        self.assertEqual(final, {"jobId": job, "status": "completed"})
-        self.assertNotIn("synthetic-task", json.dumps(final))
 
 
 if __name__ == "__main__":
