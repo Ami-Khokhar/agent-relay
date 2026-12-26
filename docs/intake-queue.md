@@ -80,6 +80,10 @@ transaction. Validation/policy run before reservation, so a rejected
 request leaves no row. Same scoped key + fingerprint after a restart, or
 crossing normal<->barrier modes, returns the existing task (200) without
 re-executing; a different fingerprint returns `409 request_id_conflict`.
+At startup every key a stopped relay left open takes its task's journal
+status, so a retry of work that was cut short returns `interrupted`; use a
+new `requestId` to run it again. A key whose task never reached the journal
+did not start and is released, so its retry starts the work.
 If the journal write then fails, the reservation is rolled back. Engine
 completion/cancellation updates the dedupe status; terminal rows past
 `retain_until` are pruned opportunistically on later reservations, while
@@ -92,8 +96,17 @@ intake and are refused during a barrier by the existing gate).
 Retries use the stable client task id (`requestId`). The first durable
 commit stores the original receipt time once; retries never overwrite it.
 Dedupe rows carry `retain_until = receipt_at + 7 days`
-(`AGENT_RELAY_INTAKE_RETAIN_SECS` overrides for tests). Pruning of terminal
-rows past `retain_until` arrives with D3/D4.
+(`AGENT_RELAY_INTAKE_RETAIN_SECS` overrides for tests). Pruning a terminal
+key also deletes its entry and transfer rows.
+
+## Prompts on disk
+
+A queued entry must survive a restart, so `entries.request_json` holds the
+prompt while the entry can still be launched. It is replaced by its length
+(`inputChars`) once the entry is dispatched, failed or cancelled. An
+`ambiguous` entry keeps it for the owner to reconcile. `dedupe` and
+`transfers` rows, and ordinary submissions with a `requestId`, never store
+it. The database uses `secure_delete`.
 
 ## Limits
 
@@ -120,9 +133,9 @@ For each queued entry, in receipt order:
    resolves). Failures mark the entry `failed` durably with a reason,
    surfaced via `GET /v1/tasks/:id` (`status`/`failure`); nothing is
    silently dropped.
-2. Transfer commit: one SQLite transaction inserts the `transfers` row
-   (`state='committed'`, with the exact stored submission) and flips
-   entry+dedupe to `transferred`. Only after that commit does the engine
+2. Transfer commit: one SQLite transaction flips entry+dedupe to
+   `transferred` and inserts the `transfers` row (`state='committed'`).
+   It is refused if the entry was cancelled since the pass began. Only after that commit does the engine
    adopt the preassigned task id: journal record first, then in-memory
    insertion and normal dispatch. A successful hand-off marks the
    transfer `dispatched`.
