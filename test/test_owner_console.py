@@ -103,6 +103,11 @@ class ConsoleTests(unittest.TestCase):
         self.sign_in()
         status, body, _ = self.call("GET", "/summary")
         self.assertEqual(status, 200)
+        self.assertEqual(body["questions"], [{"id": "q1", "teamId": self.team}])
+        self.assertNotIn("Choose a date", str(body))
+        self.state.show_text = True
+        status, body, _ = self.call("GET", "/summary")
+        self.assertEqual(status, 200)
         self.assertEqual(body["questions"], [{"id": "q1", "teamId": self.team, "question": "Choose a date"}])
         self.assertNotIn("fictional private content", str(body))
 
