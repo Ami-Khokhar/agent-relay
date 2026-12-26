@@ -202,7 +202,7 @@ mod tests {
             commit: "a".repeat(40),
             platform: "macos-aarch64".into(),
             artifact: ArtifactRef {
-                name: "agent-relay-macos-aarch64.tar.gz".into(),
+                name: "agent-relay-native-macos-arm64.tar.gz".into(),
                 sha256: "b".repeat(64),
                 size: 5,
             },
