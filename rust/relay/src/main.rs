@@ -482,6 +482,15 @@ fn native_wait(seconds: u64) -> Result<std::time::Duration, String> {
 fn run() -> Result<(), String> {
     run_with(Cli::parse(), release_discovery::fetch_releases, print_value)
 }
+fn check_release(
+    installed: &str,
+    include_prereleases: bool,
+    fetch: impl FnOnce() -> Result<Value, String>,
+) -> Result<Value, String> {
+    release_discovery::validate_installed(installed)?;
+    let releases = fetch()?;
+    release_discovery::discover(installed, include_prereleases, &releases)
+}
 fn run_with(
     c: Cli,
     fetch: impl FnOnce() -> Result<Value, String>,
@@ -701,10 +710,8 @@ fn run_with(
                 },
         } => {
             owner()?;
-            release_discovery::validate_installed(&installed)?;
-            let releases = fetch()?;
             (
-                release_discovery::discover(&installed, include_prereleases, &releases)?,
+                check_release(&installed, include_prereleases, fetch)?,
                 false,
             )
         }
@@ -1031,6 +1038,7 @@ fn main() {
 #[cfg(test)]
 mod release_command_tests {
     use super::*;
+    // Stops short of `run_with`, whose owner gate reads the caller's environment.
     #[test]
     fn check_dispatch_includes_prereleases() {
         let cli = Cli::try_parse_from([
@@ -1042,13 +1050,19 @@ mod release_command_tests {
             "--include-prereleases",
         ])
         .unwrap();
+        let Command::Release {
+            action:
+                Release::Check {
+                    installed,
+                    include_prereleases,
+                },
+        } = cli.command
+        else {
+            panic!("not a release check");
+        };
         let releases = json!([{ "tag_name": "v1.1.0-rc.1", "draft": false, "prerelease": true, "html_url": "https://github.com/Ami-Khokhar/agent-relay/releases/tag/v1.1.0-rc.1" }]);
-        run_with(
-            cli,
-            || Ok(releases),
-            |value, _| assert_eq!(value["version"], "v1.1.0-rc.1"),
-        )
-        .unwrap();
+        let offer = check_release(&installed, include_prereleases, || Ok(releases)).unwrap();
+        assert_eq!(offer["version"], "v1.1.0-rc.1");
     }
 
     #[test]
