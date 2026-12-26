@@ -727,9 +727,8 @@ fn prepare_with(ctx: Context, binding: &Value) -> Result<Value, String> {
     let intent = json!({"schema": INTENT, "transactionId": id, "revision": revision, "requestId": request_id, "binding": fingerprint, "bindingDigest": ops.binding["bindingDigest"], "nativeBinding": ops.binding});
     let intent_bytes = serialize_intent(&intent)?;
     crate::release_consent::atomic_write(&update.join(INTENT_FILE), &intent_bytes)?;
-    // Stage only after approval (Lane B approval once a notice store
-    // exists; legacy consent when none does), then wait for idle WITHOUT
-    // holding admission.
+    // Stage only after approval, then wait for idle WITHOUT holding
+    // admission.
     if let Err(e) = crate::release_activation::check_approval_for_binding(&ops.state, &ops.binding) {
         let _ = ops.remove_intent();
         return Err(e);
@@ -862,6 +861,7 @@ pub(crate) fn recover(transaction: &str, binding: &Value, deadline: Duration) ->
 }
 pub(crate) fn prepare_native(tag: &str, package: &Path, metadata: Option<(Value, Vec<u8>)>, deadline: Duration) -> Result<Value, String> {
     let (_, installed, service, config) = inspect_service()?;
+    crate::release_notices::require_approved_tag(&config.xdg.join("agent-relay"), &crate::release_notices::default_installation()?, tag)?;
     let mut ctx = Context::with_config(config.clone(), deadline)?;
     ctx.endpoint.verify(&config)?;
     let revision = endpoint_revision(&mut ctx.endpoint)?;
@@ -872,15 +872,14 @@ pub(crate) fn prepare_native(tag: &str, package: &Path, metadata: Option<(Value,
         Some((identity, manifest)) => binding::bind_validated(tag, &identity, &manifest, &ctx.host, Some(&revision), &installed, &prior_sha, package, &service)?,
         None => binding::bind(tag, &ctx.host, Some(&revision), &installed, &prior_sha, package, &service)?,
     };
-    // Signed-path staging verification (P1): when a notice store governs,
-    // manifest and artifact bytes must match the approved signed
-    // candidate before any transaction is created. Legacy path: no-op.
+    // Manifest and artifact bytes must match the approved signed candidate
+    // before any transaction is created.
     let artifact_bytes = crate::release_activation::signed_artifact_bytes(&ctx.endpoint.state, &binding, package)?;
     crate::release_activation::verify_signed_stage_bytes(
         &ctx.endpoint.state,
         &binding,
         manifest_raw.as_deref(),
-        artifact_bytes.as_deref(),
+        Some(&artifact_bytes),
     )?;
     prepare(&binding, deadline)
 }
@@ -920,6 +919,9 @@ pub(crate) fn activate_native(transaction: &str, deadline: Duration) -> Result<V
     let state = config.xdg.join("agent-relay");
     let (record, binding) = stored_binding(&state)?.ok_or("no prepared native transaction is recorded")?;
     if record["transactionId"] != transaction { return Err("transaction ID differs from the recorded journal; refusing apply".into()); }
+    // A transaction prepared without an approval can only be cancelled.
+    crate::release_activation::check_approval_for_binding(&state, &binding)
+        .map_err(|e| format!("{e}. To cancel this transaction, run `agent-relay release recover-native {transaction}`."))?;
     activate(transaction, &binding, deadline)
 }
 pub(crate) fn status_native() -> Result<Value, String> {
@@ -996,7 +998,10 @@ mod tests {
         let raw = manifest(&candidate, h.platform, h.architecture);
         let prior = format!("{:x}", Sha256::digest(b"prior binary"));
         let binding = binding::bind_with(TAG, |p: &str, _| Ok(if p.contains("/releases/tags/") { json!({"tag_name":TAG,"draft":false,"prerelease":false,"html_url":format!("https://github.com/Ami-Khokhar/agent-relay/releases/tag/{TAG}"),"id":1,"published_at":"now","assets":[{"name":"agent-relay-manifest.json","id":2,"updated_at":"now"}]}).to_string().into_bytes() } else if p.contains("/git/ref/") { json!({"object":{"type":"commit","sha":TARGET}}).to_string().into_bytes() } else { raw.clone().into_bytes() }), &h, Some(PRIOR), &binary, &prior, &candidate, &service).unwrap();
-        F { base, home: home.clone(), binary, candidate, state: home.join(".local/state/agent-relay-native-service/xdg/agent-relay"), port, token: "tok".into(), binding }
+        let f = F { base, home: home.clone(), binary, candidate, state: home.join(".local/state/agent-relay-native-service/xdg/agent-relay"), port, token: "tok".into(), binding };
+        let schema = crate::release_schema::CURRENT_DATA_SCHEMA;
+        approve(&f, schema, vec![schema]);
+        f
     }
     struct Fake {
         rev: String, drain_rev: String, busy: bool, held: bool, tx: Option<String>,
@@ -1022,7 +1027,7 @@ mod tests {
             s.requests += 1;
             if s.down { return Err(RequestError { code: None, transport: true, message: "injected unreachable daemon".into(), reply: None }); }
             let reply = |s: &Fake| { if let Some(tx) = &s.state_tx_override { return json!({"admissionClosed":true,"barrier":{"transactionId":tx}}); } let id = fs::read_to_string(&barrier).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["transactionId"].as_str().map(str::to_owned)); if let Some(id) = id { json!({"admissionClosed":true,"barrier":{"transactionId":id}}) } else { json!({"admissionClosed":false,"barrier":null}) } };
-            if method == "GET" && (path == "/healthz" || path == "/v1/agents") { return Ok(json!({"revision":{"commit":s.rev}})); }
+            if method == "GET" && (path == "/healthz" || path == "/v1/agents") { return Ok(json!({"revision":{"commit":s.rev},"schema":crate::release_schema::CURRENT_DATA_SCHEMA})); }
             if method == "POST" && path == DRAIN {
                 let b = body.unwrap();
                 let tx = b["transactionId"].as_str().unwrap().to_owned();
@@ -1078,6 +1083,10 @@ mod tests {
     }
     /// Approve a release that writes schema 2, so activation needs a snapshot.
     fn approve_new_schema(f: &F) {
+        fs::remove_file(crate::release_notices::store_path(&f.state)).unwrap();
+        approve(f, 2, vec![1, 2]);
+    }
+    fn approve(f: &F, data_schema: u32, reads_data_schemas: Vec<u32>) {
         use crate::release_notices::{approve_verified, store_candidate, Candidate, Surface};
         let installation = crate::release_notices::default_installation().unwrap();
         let now = crate::release_notices::release_now();
@@ -1090,7 +1099,7 @@ mod tests {
             artifact_sha256: "b".repeat(64),
             manifest_digest: f.binding["identity"]["manifestDigest"].as_str().unwrap().into(),
             notes: "notes".into(), expires_at: now + 3600,
-            affected_versions: vec![], data_schema: 2, reads_data_schemas: vec![1, 2],
+            affected_versions: vec![], data_schema, reads_data_schemas,
             artifact_name: "agent-relay-native-linux-x86_64.tar.gz".into(), artifact_size: 10,
         };
         store_candidate(&f.state, &installation, "1.2.0", &cand, now).unwrap();
@@ -1218,6 +1227,7 @@ mod tests {
     #[test]
     fn endpoint_mismatch_refuses_before_side_effects() {
         let f = fixture(); let fake = new_fake();
+        fs::remove_dir_all(&f.state).unwrap(); // the fixture's approval
         for i in 0..3 {
             let mut c = ctx(&f, fake.clone());
             if i == 0 { c.endpoint.base = url::Url::parse("http://127.0.0.1:1/").unwrap(); }
@@ -1731,6 +1741,7 @@ mod tests {
     #[test]
     fn oversized_binding_is_rejected_before_any_state_or_pause() {
         let f = fixture();
+        fs::remove_dir_all(&f.state).unwrap(); // the fixture's approval
         let fake = new_fake();
         let binding = rehash_binding(f.binding.clone(), format!("/{}", "a/".repeat(40_000)));
         let err = prepare_with(ctx(&f, fake.clone()), &binding).unwrap_err();

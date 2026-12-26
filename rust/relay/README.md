@@ -415,7 +415,15 @@ agent-relay release recover-native update-...
 `download` fetches the package of the release approved with
 `release approve-release` into the owner's state directory; see
 [release updates](../../docs/release-updates.md#download). A package obtained
-some other way can be passed to `prepare-native` as before.
+some other way can be passed to `prepare-native` once its release is approved.
+
+`prepare-native` and `apply-native` need that approval, also for a package
+installed by hand: run `release updates --check`, `release approve-release`,
+then `release install`. Without it they refuse with `not_approved` before
+anything is looked up, staged, paused or restarted. There is no way to skip
+it. `status-native` and `recover-native` work without one, so a transaction
+prepared by an older version can be cancelled. Until a release signing key is
+compiled in, no release can be approved.
 
 `prepare-native` resolves the stable release from the fixed GitHub metadata
 (or reads an independently obtained release identity and manifest from private
@@ -442,6 +450,7 @@ When acquisition was interrupted before the journal was written,
 
 Errors and recovery:
 
+- `not_approved`: this exact release has no current approval; approve it, or cancel a prepared transaction with `release recover-native ID`.
 - `command is available only to the relay owner`: unset `AGENT_RELAY_WORKER_TOKEN`, `AGENT_RELAY_TEAM_TOKEN` and `AGENT_RELAY_PARENT_TASK_ID`.
 - `owner endpoint ... does not match`, `owner endpoint is unreachable` or `revision differs`: set `AGENT_RELAY_URL` to the service port and the token to the service's token file.
 - `stale install`, `candidate ...` or `package ...`: the installed executable or candidate changed; re-extract a private package and prepare again.

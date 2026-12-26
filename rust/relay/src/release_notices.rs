@@ -1368,6 +1368,19 @@ pub(crate) fn approved_candidate_by_manifest(
     Ok((approval, cand))
 }
 
+pub(crate) const HOW_TO_APPROVE: &str = "approve this exact release first: run `agent-relay release updates --check`, `agent-relay release approve-release`, then `agent-relay release install`";
+
+/// Refuse a release nobody approved before anything looks it up. The exact
+/// manifest and commit are still checked against the approval afterwards.
+pub(crate) fn require_approved_tag(state: &Path, installation: &str, tag: &str) -> Result<(), String> {
+    let approved = match open_existing(state)? {
+        Some(db) => db.query_row("SELECT EXISTS(SELECT 1 FROM approvals WHERE installation=? AND tag=? AND state='approved')",
+            params![installation, tag], |r| r.get::<_, bool>(0)).map_err(|e| e.to_string())?,
+        None => false,
+    };
+    if approved { Ok(()) } else { Err(format!("not_approved: {HOW_TO_APPROVE}")) }
+}
+
 /// Human-surface gate: a hint may be shown only on an interactive TTY with
 /// no pending release hidden by JSON/script/MCP/worker context.
 pub(crate) fn should_hint(stdin_tty: bool, stderr_tty: bool, explicit_json: bool, is_mcp: bool, worker_context: bool, pending_visible: bool) -> bool {

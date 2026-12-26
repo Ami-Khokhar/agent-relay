@@ -323,14 +323,8 @@ mod tests {
 /// the approval key). Named B errors (`cancelled`, `hold_critical_security`,
 /// `not_approved`, ...) fail activation closed.
 ///
-/// When no notice store exists, the legacy #697 consent path (enforced
-/// before binding) remains the authority and this returns `Ok`; that is
-/// the documented legacy fallback and keeps `native_update.py` scenarios
-/// working. The fallback never applies once a store exists.
+/// Approval is always required: without a notice store there is none.
 pub(crate) fn check_approval_for_binding(state: &Path, binding: &Value) -> Result<(), String> {
-    if fs::symlink_metadata(crate::release_notices::store_path(state)).is_err() {
-        return Ok(());
-    }
     let manifest_digest = binding["identity"]["manifestDigest"].as_str().unwrap_or("");
     let commit = binding["targetCommit"].as_str().unwrap_or("");
     if manifest_digest.is_empty() || commit.is_empty() {
@@ -340,17 +334,14 @@ pub(crate) fn check_approval_for_binding(state: &Path, binding: &Value) -> Resul
     let now = crate::release_notices::release_now();
     crate::release_notices::approval_for_activation_by_manifest(state, &installation, manifest_digest, commit, now)
         .map(|_| ())
-        .map_err(|e| format!("{e}: release approval does not authorize this activation"))
+        .map_err(|e| format!("{e}: {}", crate::release_notices::HOW_TO_APPROVE))
 }
 
-/// The approved Lane A candidate joined from a binding, when the notice
-/// store exists and its approval currently authorizes activation. C uses
+/// The approved Lane A candidate joined from a binding, when its approval
+/// currently authorizes activation. C uses
 /// its `dataSchema`/`readsDataSchemas` for snapshot and health-proof
 /// decisions instead of any binding-carried fallback.
 pub(crate) fn approved_signed_candidate(state: &Path, binding: &Value) -> Option<crate::release_notices::Candidate> {
-    if fs::symlink_metadata(crate::release_notices::store_path(state)).is_err() {
-        return None;
-    }
     let manifest_digest = binding["identity"]["manifestDigest"].as_str()?;
     let commit = binding["targetCommit"].as_str()?;
     let installation = crate::release_notices::default_installation().ok()?;
@@ -362,25 +353,21 @@ pub(crate) fn approved_signed_candidate(state: &Path, binding: &Value) -> Option
 
 /// Verify staged bytes against the approved signed candidate (P1).
 ///
-/// When a Lane B notice store exists, the candidate joined by manifest
-/// digest + commit must currently be approved, manifest bytes (when
+/// The candidate joined by manifest digest + commit must currently be
+/// approved, manifest bytes (when
 /// given) must match its signed manifest digest and pass manifest
 /// validation, and artifact bytes (when given) must match its signed
 /// sha256 and size via Lane A's `verify_artifact`. Changed, truncated
 /// or wrong-size artifacts and changed manifests are rejected here,
-/// before any transaction side effect. With no notice store the legacy
-/// #697 binding checks remain the authority (documented fallback).
+/// before any transaction side effect.
 pub(crate) fn verify_signed_stage_bytes(
     state: &Path,
     binding: &Value,
     manifest_raw: Option<&[u8]>,
     artifact_bytes: Option<&[u8]>,
 ) -> Result<(), String> {
-    if fs::symlink_metadata(crate::release_notices::store_path(state)).is_err() {
-        return Ok(());
-    }
     let cand = approved_signed_candidate(state, binding)
-        .ok_or("not_approved: signed release approval does not authorize these staged bytes")?;
+        .ok_or_else(|| format!("not_approved: {}", crate::release_notices::HOW_TO_APPROVE))?;
     if let Some(manifest) = manifest_raw {
         crate::release_verify::verify_manifest_digest(manifest, &cand.manifest_digest, &cand.tag, &cand.commit)?;
     }
@@ -392,18 +379,13 @@ pub(crate) fn verify_signed_stage_bytes(
 
 /// Artifact bytes for signed staging: the controlled feed file when a
 /// feed is configured, else `<package-parent>/<artifact_name>` beside the
-/// unpacked package directory. Returns `Ok(None)` on the legacy path (no
-/// notice store) and an error on the signed path when the approved
-/// artifact bytes are missing, so staging fails closed instead of
-/// activating unverified bytes.
-pub(crate) fn signed_artifact_bytes(state: &Path, binding: &Value, package: &Path) -> Result<Option<Vec<u8>>, String> {
-    if fs::symlink_metadata(crate::release_notices::store_path(state)).is_err() {
-        return Ok(None);
-    }
+/// unpacked package directory. Missing bytes are an error, so staging fails
+/// closed instead of activating unverified bytes.
+pub(crate) fn signed_artifact_bytes(state: &Path, binding: &Value, package: &Path) -> Result<Vec<u8>, String> {
     let cand = approved_signed_candidate(state, binding)
-        .ok_or("not_approved: signed release approval does not authorize staging")?;
+        .ok_or_else(|| format!("not_approved: {}", crate::release_notices::HOW_TO_APPROVE))?;
     if let Some(bytes) = crate::release_notices::controlled_artifact_bytes(&cand.artifact_name)? {
-        return Ok(Some(bytes));
+        return Ok(bytes);
     }
     let parent = package.parent().ok_or("package path has no parent directory")?;
     let path = parent.join(&cand.artifact_name);
@@ -411,7 +393,7 @@ pub(crate) fn signed_artifact_bytes(state: &Path, binding: &Value, package: &Pat
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err("signed artifact beside the staged package is not a regular file".into());
     }
-    fs::read(&path).map(Some).map_err(|e| format!("cannot read signed artifact bytes: {e}"))
+    fs::read(&path).map_err(|e| format!("cannot read signed artifact bytes: {e}"))
 }
 
 #[cfg(test)]
@@ -442,9 +424,9 @@ mod approval_adapter_tests {
         canon
     }
     #[test]
-    fn legacy_without_notice_store_is_allowed() {
-        let dir = state_dir("legacy");
-        assert!(check_approval_for_binding(&dir, &binding_for(&candidate())).is_ok());
+    fn without_a_notice_store_nothing_is_approved() {
+        let dir = state_dir("empty");
+        assert!(check_approval_for_binding(&dir, &binding_for(&candidate())).unwrap_err().starts_with("not_approved: "));
         assert!(approved_signed_candidate(&dir, &binding_for(&candidate())).is_none());
     }
     #[test]
@@ -500,10 +482,8 @@ mod approval_adapter_tests {
         let mut oversized = artifact.to_vec();
         oversized.push(b'!');
         assert!(verify_signed_stage_bytes(&dir, &binding, Some(&manifest_bytes), Some(&oversized)).is_err(), "oversized artifact rejected");
-        // Legacy path (no notice store) is unaffected by signed checks.
-        let legacy = state_dir("stagebytes-legacy");
-        assert!(verify_signed_stage_bytes(&legacy, &binding, Some(b"anything"), Some(b"anything")).is_ok());
+        // Without a notice store nothing is authorized.
+        assert!(verify_signed_stage_bytes(&state_dir("stagebytes-empty"), &binding, None, None).is_err());
         let _ = fs::remove_dir_all(&dir);
-        let _ = fs::remove_dir_all(&legacy);
     }
 }
