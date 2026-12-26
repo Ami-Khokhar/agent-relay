@@ -468,7 +468,6 @@ Relay endpoint reachable. Consequence: probe success confirms connector
 reachability and authentication only; it grants no local job, filesystem, or
 owner API access and does not authorize deployment.
 
-
 ## Keep cloud job requests on a separate scoped MCP listener
 
 The Funnel doorway needs to accept requests without extending the local owner
