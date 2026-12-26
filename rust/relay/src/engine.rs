@@ -356,6 +356,9 @@ fn listing(agent: &Value) -> Value {
             entry[key] = value.clone();
         }
     }
+    if let Some(options) = crate::agent_options::listing(agent) {
+        entry["options"] = options;
+    }
     if let Some(role) = agent.get("_role") {
         entry["roles"] = agent["roles"].clone();
         entry["role"] = role["id"].clone();
@@ -492,6 +495,7 @@ impl Engine {
         if data["input"].as_str().filter(|s| !s.is_empty()).is_none() { return Some("input_required".into()); }
         if data.get("timeoutMs").is_some() && data["timeoutMs"].as_u64().filter(|n| *n > 0).is_none() { return Some("invalid_timeout".into()); }
         // The registry may have changed across the restart that left this entry queued.
+        if let Err((_, refusal)) = crate::agent_options::resolve(agent, &data["options"]) { return refusal["error"].as_str().map(str::to_owned); }
         if data["readOnly"] == true && read_only_refusal(agent).is_some() { return Some("read_only_unsupported".into()); }
         if data.get("teamId").is_none() && data["cwd"].as_str().is_some() {
             if let Err((_, refusal)) = resolve_cwd(agent, &data["cwd"]) { return refusal["error"].as_str().map(str::to_owned); }
@@ -772,6 +776,10 @@ impl Engine {
             // The prompt of a team attempt already holds its participant's instructions, so the
             // agent's default role must not apply: only adapter delivery still travels.
             let mut data = data;
+            // Submission, or re-admission after a restart, refused options this entry lacks.
+            if let Ok(args) = crate::agent_options::resolve(&agent, &data["options"]) {
+                data["_extra_args"] = json!(args);
+            }
             if data["attemptId"].is_string() {
                 data["_team_role"] = agent["_roles"][data["role"].as_str().unwrap_or("")].clone();
                 data["_team_role_precomposed"] = json!(true);
@@ -1084,6 +1092,7 @@ impl Engine {
                         "parentTaskId",
                         "cwd",
                         "readOnly",
+                        "options",
                         "notify",
                         "urgency",
                     ]
@@ -1174,6 +1183,10 @@ impl Engine {
                 return (400, json!({"error":"invalid_timeout"}));
             }
             let entry = self.agents.iter().find(|a| a["id"] == agent).unwrap_or(&Value::Null);
+            let options = body.get("options").unwrap_or(&Value::Null);
+            if let Err(refusal) = crate::agent_options::resolve(entry, options) {
+                return refusal;
+            }
             let read_only = match body.get("readOnly") {
                 None => false,
                 Some(Value::Bool(value)) => *value,
@@ -1212,6 +1225,10 @@ impl Engine {
                 return refusal;
             }
             let mut request = body.clone();
+            // Absent, null and {} ask for the same options when a requestId is replayed.
+            if options.is_null() || options.as_object().is_some_and(|o| o.is_empty()) {
+                request.as_object_mut().unwrap().remove("options");
+            }
             // Absent and false are the same request when a requestId is replayed.
             if !read_only {
                 request.as_object_mut().unwrap().remove("readOnly");
