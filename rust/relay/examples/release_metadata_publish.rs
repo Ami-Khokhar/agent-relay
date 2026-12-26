@@ -4,6 +4,8 @@
 //!   release_metadata_publish --archive PATH --manifest PATH --version V
 //!     --commit HEX --platform NAME --sequence N --key-file PATH --key-id ID
 //!     --data-schema N --reads N[,N] --out PATH --trust-out PATH
+//!     [--severity routine|important|critical] [--category feature|bugfix|security|maintenance]
+//!     [--affected-versions V[,V]]
 #[allow(dead_code)]
 #[path = "../src/release_discovery.rs"]
 mod release_discovery;
@@ -24,6 +26,13 @@ fn arg(args: &[String], name: &str) -> String {
         .find(|pair| pair[0] == name)
         .map(|pair| pair[1].clone())
         .unwrap_or_else(|| panic!("missing {name}"))
+}
+
+fn optional_arg(args: &[String], name: &str, default: &str) -> String {
+    args.windows(2)
+        .find(|pair| pair[0] == name)
+        .map(|pair| pair[1].clone())
+        .unwrap_or_else(|| default.to_string())
 }
 
 fn sha256_file(path: &Path) -> (String, u64) {
@@ -61,6 +70,9 @@ fn main() {
     let key_id = arg(&args, "--key-id");
     let data_schema: u64 = arg(&args, "--data-schema").parse().expect("data-schema");
     let reads = arg(&args, "--reads");
+    let severity = optional_arg(&args, "--severity", "routine");
+    let category = optional_arg(&args, "--category", "maintenance");
+    let affected = optional_arg(&args, "--affected-versions", "");
     let out = arg(&args, "--out");
     let trust_out = arg(&args, "--trust-out");
     let meta = fs::symlink_metadata(&key_file).expect("signing key file");
@@ -92,6 +104,11 @@ fn main() {
         .collect();
     reads_schemas.sort_unstable();
     reads_schemas.dedup();
+    let affected_versions: Vec<String> = if affected.is_empty() {
+        Vec::new()
+    } else {
+        affected.split(',').map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).collect()
+    };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -108,9 +125,9 @@ fn main() {
         "platform": platform,
         "artifact": {"name": artifact_name, "sha256": artifact_sha, "size": artifact_size},
         "manifest": {"name": manifest_name, "sha256": manifest_sha},
-        "severity": "routine",
-        "category": "maintenance",
-        "affectedVersions": [],
+        "severity": severity,
+        "category": category,
+        "affectedVersions": affected_versions,
         "notes": format!("signed native package {version}"),
         "dataSchema": data_schema,
         "readsDataSchemas": reads_schemas,

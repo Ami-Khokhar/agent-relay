@@ -1188,7 +1188,9 @@ class NativeUpdateRegressions(unittest.TestCase):
         machine = os.uname().machine
         arch = 'x86_64' if machine in ('x86_64', 'amd64') else 'aarch64'
         platform_name = ('linux' if sys.platform.startswith('linux') else 'macos') + '-' + arch
-        fixture.artifact_name = f'agent-relay-{platform_name}.tar.gz'
+        pack_arch = 'x86_64' if arch == 'x86_64' else 'arm64'
+        os_name = 'linux' if sys.platform.startswith('linux') else 'macos'
+        fixture.artifact_name = f'agent-relay-native-{os_name}-{pack_arch}.tar.gz'
         fixture.artifact_bytes = b'schema-2 fixture artifact'
         manifest = (fixture.root / 'manifest.json').read_bytes()
         now = calendar.timegm((2026, 12, 24, 12, 0, 0, 0, 0, 0))

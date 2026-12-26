@@ -18,7 +18,7 @@ class SignedPublish(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name).resolve()
-        self.archive = self.root / 'agent-relay-linux-x86_64.tar.gz'
+        self.archive = self.root / 'agent-relay-native-linux-x86_64.tar.gz'
         self.manifest = self.root / 'agent-relay-manifest.json'
         self.archive.write_bytes(b'packaged native bytes')
         self.manifest.write_text(json.dumps({
@@ -58,6 +58,10 @@ class SignedPublish(unittest.TestCase):
         self.assertEqual(payload['platform'], 'linux-x86_64')
         self.assertEqual(payload['dataSchema'], 1)
         self.assertEqual(payload['readsDataSchemas'], [1])
+        self.assertEqual(payload['artifact']['name'], self.archive.name)
+        self.assertEqual(payload['severity'], 'routine')
+        self.assertEqual(payload['category'], 'maintenance')
+        self.assertEqual(payload['affectedVersions'], [])
         self.assertEqual(payload['artifact']['sha256'], hashlib.sha256(self.archive.read_bytes()).hexdigest())
         self.assertEqual(payload['artifact']['size'], self.archive.stat().st_size)
         self.assertEqual(payload['manifest']['sha256'], hashlib.sha256(self.manifest.read_bytes()).hexdigest())
@@ -167,6 +171,64 @@ class SignedPublish(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('release trust contains no keys', result.stderr)
         self.assertEqual(stat.S_IMODE(self.key.stat().st_mode), 0o600)
+
+    def test_packager_archive_name_is_signed(self):
+        packaged = self.root / 'packaged'
+        packaged.mkdir()
+        built = subprocess.run(
+            [str(ROOT / 'scripts/package-native.sh'), '--output-dir', str(packaged)],
+            cwd=ROOT, capture_output=True, text=True, timeout=600)
+        self.assertEqual(built.returncode, 0, built.stderr)
+        archives = list(packaged.glob('*.tar.gz'))
+        self.assertEqual(len(archives), 1, archives)
+        archive = archives[0]
+        machine = os.uname().machine
+        arch = 'x86_64' if machine in ('x86_64', 'amd64') else 'arm64'
+        platform_arch = 'x86_64' if arch == 'x86_64' else 'aarch64'
+        os_name = 'linux' if os.uname().sysname == 'Linux' else 'macos'
+        self.assertEqual(archive.name, f'agent-relay-native-{os_name}-{arch}.tar.gz')
+        self.archive = archive
+        result = self.publish(overrides={'--platform': f'{os_name}-{platform_arch}'})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads((self.out / 'agent-relay-release-metadata.json').read_text())['payload']
+        self.assertEqual(payload['artifact']['name'], archive.name)
+        self.assertEqual(payload['artifact']['sha256'], hashlib.sha256(archive.read_bytes()).hexdigest())
+        self.assertEqual(payload['artifact']['size'], archive.stat().st_size)
+
+    def test_previous_metadata_archive_name_is_refused(self):
+        renamed = self.root / 'agent-relay-linux-x86_64.tar.gz'
+        renamed.write_bytes(self.archive.read_bytes())
+        self.archive = renamed
+        result = self.publish()
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('artifact name does not match platform', result.stderr)
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_critical_security_release_records_severity_and_affected_versions(self):
+        result = self.publish(overrides={
+            '--severity': 'critical',
+            '--category': 'security',
+            '--affected-versions': '1.2.0,1.3.0',
+        })
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads((self.out / 'agent-relay-release-metadata.json').read_text())['payload']
+        self.assertEqual(payload['severity'], 'critical')
+        self.assertEqual(payload['category'], 'security')
+        self.assertEqual(payload['affectedVersions'], ['1.2.0', '1.3.0'])
+
+    def test_configured_cargo_target_is_refused(self):
+        env = os.environ.copy()
+        env['CARGO_TARGET_DIR'] = str(ROOT / 'rust/relay/target')
+        env['CARGO_BUILD_TARGET'] = 'x86_64-unknown-linux-gnu'
+        result = subprocess.run(
+            [str(SCRIPT), '--archive', str(self.archive), '--manifest', str(self.manifest),
+             '--version', '1.4.0', '--commit', 'a' * 40, '--platform', 'linux-x86_64',
+             '--sequence', '3', '--key-file', str(self.key), '--key-id', 'test-publish-1',
+             '--output-dir', str(self.out)],
+            capture_output=True, text=True, timeout=30, env=env)
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('Unset CARGO_BUILD_TARGET', result.stderr)
+        self.assertEqual(list(self.out.iterdir()), [])
 
 
 if __name__ == '__main__':

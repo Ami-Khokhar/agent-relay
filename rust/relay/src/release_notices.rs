@@ -1267,7 +1267,7 @@ mod tests {
             artifact_sha256: "b".repeat(64), manifest_digest: "c".repeat(64),
             notes: "notes".into(), expires_at: 4_000_000_000,
             affected_versions: vec![], data_schema: 1, reads_data_schemas: vec![1],
-            artifact_name: "agent-relay-linux-x86_64.tar.gz".into(), artifact_size: 10,
+            artifact_name: "agent-relay-native-linux-x86_64.tar.gz".into(), artifact_size: 10,
         }
     }
     fn state_dir(tag: &str) -> PathBuf {
@@ -1519,7 +1519,7 @@ mod tests {
         let payload = ReleasePayload {
             sequence: 12, issued_at: "2026-12-24T00:00:00Z".into(), expires_at: "2026-12-31T00:00:00Z".into(),
             version: "1.3.0".into(), tag: "v1.3.0".into(), commit: "a".repeat(40), platform: "macos-aarch64".into(),
-            artifact: ArtifactRef { name: "agent-relay-macos-aarch64.tar.gz".into(), sha256: "b".repeat(64), size: 5 },
+            artifact: ArtifactRef { name: "agent-relay-native-macos-arm64.tar.gz".into(), sha256: "b".repeat(64), size: 5 },
             manifest: ManifestRef { name: "agent-relay-manifest.json".into(), sha256: "c".repeat(64) },
             severity: "routine".into(), category: "feature".into(), affected_versions: vec!["1.2.0".into()],
             notes: "hi".into(), data_schema: 2, reads_data_schemas: vec![1, 2],

@@ -5,13 +5,16 @@
 set -euo pipefail
 
 usage() {
-  printf 'Usage: %s --archive PATH --manifest PATH --version VERSION --commit HEX --platform NAME --sequence N --key-file PATH --key-id ID --output-dir DIR [--trust-file PATH] [--data-schema N] [--reads LIST]\n' "${0##*/}"
+  printf 'Usage: %s --archive PATH --manifest PATH --version VERSION --commit HEX --platform NAME --sequence N --key-file PATH --key-id ID --output-dir DIR [--trust-file PATH] [--data-schema N] [--reads LIST] [--severity routine|important|critical] [--category feature|bugfix|security|maintenance] [--affected-versions LIST]\n' "${0##*/}"
 }
 
 archive= manifest= version= commit= platform= sequence= key_file= key_id= output_dir=
 trust_file=
 data_schema=1
 reads=1
+severity=routine
+category=maintenance
+affected_versions=
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --archive) archive=$2; shift 2 ;;
@@ -26,11 +29,19 @@ while [ "$#" -gt 0 ]; do
     --trust-file) trust_file=$2; shift 2 ;;
     --data-schema) data_schema=$2; shift 2 ;;
     --reads) reads=$2; shift 2 ;;
+    --severity) severity=$2; shift 2 ;;
+    --category) category=$2; shift 2 ;;
+    --affected-versions) affected_versions=$2; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
   esac
 done
 [ -n "$archive" ] && [ -n "$manifest" ] && [ -n "$version" ] && [ -n "$commit" ] && [ -n "$platform" ] && [ -n "$sequence" ] && [ -n "$key_file" ] && [ -n "$key_id" ] && [ -n "$output_dir" ] || { usage >&2; exit 2; }
+
+if [ -n "${CARGO_BUILD_TARGET:-}" ]; then
+  printf 'Unset CARGO_BUILD_TARGET to build for this host\n' >&2
+  exit 1
+fi
 
 caller_dir=$(pwd -P)
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
@@ -86,7 +97,8 @@ envelope="$stage/$envelope_name"
 trust="$stage/$trust_name"
 "$publish" --archive "$archive" --manifest "$manifest" --version "$version" --commit "$commit" \
   --platform "$platform" --sequence "$sequence" --key-file "$key_file" --key-id "$key_id" \
-  --data-schema "$data_schema" --reads "$reads" --out "$envelope" --trust-out "$trust"
+  --data-schema "$data_schema" --reads "$reads" --severity "$severity" --category "$category" \
+  --affected-versions "$affected_versions" --out "$envelope" --trust-out "$trust"
 # Independent verification uses only the public trust file and packaged bytes.
 verification_trust=$trust
 if [ -n "$trust_file" ]; then verification_trust=$trust_file; fi
