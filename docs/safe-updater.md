@@ -206,7 +206,8 @@ build's `CURRENT_DATA_SCHEMA` (`dataSchema == CURRENT_DATA_SCHEMA` and
 `readsDataSchemas` contains it), preflight takes a snapshot before any phase
 transition or executable swap. Application databases and `app-schema.json`
 are read from the installed native service `AGENT_RELAY_STATE_DIR`, not from
-the updater journal root. SQLite backup-API copies of
+the updater journal root. Artifacts are read from the journal root, which is
+where the service keeps them. SQLite backup-API copies of
 `executions.sqlite3`/`teams.sqlite3` (integrity-checked) plus the service
 `agents.json`, `app-schema.json`, and `artifacts/` (modes preserved, symlinks
 refused) are stored under the updater journal
@@ -217,8 +218,9 @@ transaction, revision, and identity digest. Free space is checked with
 refused with `insufficient_space_for_snapshot` before anything is written.
 Activation is also refused when `executions.sqlite3` is not found. Preflight
 records the `snapshotRequired` decision in the transaction journal once the
-snapshot exists, so a failed snapshot can still be recovered. A later preflight
-cannot downgrade a
+snapshot exists, so a failed snapshot can still be recovered. A later attempt
+takes a new snapshot, because the relay may have written since, and cannot
+downgrade a
 journaled `true` to `false`. A candidate that reads the old schema but writes
 a new `dataSchema` still requires the snapshot because the prior release
 cannot read the migrated format. Only a candidate that both reads and writes

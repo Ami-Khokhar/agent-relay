@@ -592,20 +592,10 @@ impl Operations for PackageOperations {
         binding::verify(&native, &self.host)?;
         let (receipt, config) = inspect(&self.home, &self.installed, self.config.kind.as_str())?;
         if receipt != native["service"] { return Err("native service definition changed; recovery required".into()); }
-        // Check the journaled snapshot decision before mutating the executable:
-        // a transaction that required a backup must never roll back silently
-        // when its manifest is missing, and a tampered snapshot must refuse
-        // before any partial restore.
         let tx_id = record["transactionId"].as_str().unwrap_or("");
         let required = record["snapshotRequired"].as_bool().unwrap_or(false);
         let manifest = crate::release_snapshot::snapshot_dir(&self.state, tx_id).join("manifest.json");
         let snapshot_present = manifest.exists();
-        if required && !snapshot_present {
-            return Err("snapshot manifest is missing for a transaction that required backup; refusing rollback without restoring database state; recovery required".into());
-        }
-        if required || snapshot_present {
-            crate::release_snapshot::verify_snapshot(&self.state, tx_id)?;
-        }
         let old = native["priorExecutableSha256"].as_str().ok_or("invalid prior executable digest")?;
         let new = native["targetExecutableSha256"].as_str().ok_or("invalid target executable digest")?;
         let installation = config.binary.parent().ok_or("installed executable has no package directory")?;
@@ -620,6 +610,11 @@ impl Operations for PackageOperations {
             if !crate::release_package_files::exists(&backup)? { return Err("rollback backup missing; recovery required; retry recovery after inspecting swap state".into()); }
             true
         } else { return Err("installed executable changed; recovery required; retry recovery".into()); };
+        // Never put the prior executable back beside data it may not read. While
+        // it is still installed nothing has been migrated, and none is needed.
+        if restored && required && !snapshot_present {
+            return Err("snapshot manifest is missing for a transaction that required backup; refusing rollback without restoring database state; recovery required".into());
+        }
         // Restore only this transaction's verified snapshot when required or
         // present. Committed user work is never touched here: this path runs
         // only before a durable terminal phase. Only an installed candidate can
@@ -1389,14 +1384,46 @@ mod tests {
             let db = rusqlite::Connection::open(&db_path).unwrap();
             db.execute("UPDATE t SET v='migrated' WHERE id='id-1'", []).unwrap();
         }
+        activate_target(&f);
+        fake.borrow_mut().down = true;
         let mut ops = open_recovery_ops(&f, fake.clone()).unwrap();
         let record = ops.read().unwrap().unwrap();
         let err = ops.restore_source(&record).unwrap_err();
         assert!(err.contains("snapshot manifest is missing"), "{err}");
-        assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
+        assert_eq!(fs::read(&f.binary).unwrap(), b"target binary");
         let db = rusqlite::Connection::open(&db_path).unwrap();
         let v: String = db.query_row("SELECT v FROM t WHERE id='id-1'", [], |r| r.get(0)).unwrap();
         assert_eq!(v, "migrated");
+    }
+    #[test]
+    fn a_failed_second_snapshot_can_be_recovered() {
+        use crate::release_coordinator::Operations as _;
+        let f = fixture(); let fake = new_fake();
+        let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
+        approve_new_schema(&f);
+        {
+            let mut ops = open_ops(&f, fake.clone(), false).unwrap();
+            let record = ops.read().unwrap().unwrap();
+            ops.preflight(&record).unwrap();
+            fs::remove_file(data(&f).join("executions.sqlite3")).unwrap();
+            ops.preflight(&record).unwrap_err();
+        }
+        assert_eq!(recover_with(ctx(&f, fake.clone()), &f.binding, &tx).unwrap()["phase"], "rolled_back");
+    }
+    #[test]
+    fn activation_refuses_when_the_required_snapshot_has_disappeared() {
+        use crate::release_coordinator::Operations as _;
+        let f = fixture(); let fake = new_fake();
+        let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
+        approve_new_schema(&f);
+        let mut ops = open_ops(&f, fake.clone(), false).unwrap();
+        let record = ops.read().unwrap().unwrap();
+        ops.preflight(&record).unwrap();
+        for (from, to) in [("prepared", "draining"), ("draining", "quiescent"), ("quiescent", "activating")] { ops.transition(&tx, from, to, json!({})).unwrap(); }
+        fs::remove_file(crate::release_snapshot::snapshot_dir(&f.state, &tx).join("manifest.json")).unwrap();
+        let err = ops.activate_source(&record).unwrap_err();
+        assert!(err.contains("without a valid required backup"), "{err}");
+        assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
     }
     #[test]
     fn busy_server_refuses_prepare_and_releases_drain() {
