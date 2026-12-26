@@ -25,6 +25,8 @@ class NativeServiceInstall(unittest.TestCase):
                 binary = package / 'agent-relay'
                 binary.write_text('#!/bin/sh\nexit 0\n')
                 binary.chmod(0o755)
+                artifactd = package / 'artifactd'
+                shutil.copy2(binary, artifactd)
                 token = home / 'secret token'
                 token.write_text('fixture-secret-should-not-appear\n')
                 token.chmod(0o600)
@@ -38,8 +40,10 @@ class NativeServiceInstall(unittest.TestCase):
                     file.write_text('#!/bin/sh\n' + body + '\n')
                     file.chmod(0o755)
                 command('uname', 'echo ' + platform)
-                command('systemctl', 'printf "%s\\n" "$*" >> "$FAKE_MANAGER_LOG"\ncase "$*" in *" show "*) echo not-found;; *" enable --now "*) [ "${FAIL_INSTALL:-0}" != 1 ] || exit 1;; *" disable --now "*) [ "${FAIL_CLEAN:-0}" != 1 ] || exit 1;; esac')
-                command('launchctl', 'printf "%s\\n" "$*" >> "$FAKE_MANAGER_LOG"\ncase "$*" in *"/com.agent-relay.native") exit 1;; bootstrap*) [ "${FAIL_INSTALL:-0}" != 1 ] || exit 1;; esac\nexit 0')
+                # Stands in for the port probe: 7 is curl's "connection refused".
+                command('curl', 'for last; do :; done\ncase "$last" in *":${BUSY_PORT:-none}/"*) exit 0;; esac\nexit 7')
+                command('systemctl', 'printf "%s\\n" "$*" >> "$FAKE_MANAGER_LOG"\ncase "$*" in *" show "*) echo not-found;; *" enable --now "*"-artifacts.service") [ "${FAIL_ARTIFACTS:-0}" != 1 ] || exit 1;; *" enable --now "*) [ "${FAIL_INSTALL:-0}" != 1 ] || exit 1;; *" disable --now "*) [ "${FAIL_CLEAN:-0}" != 1 ] || exit 1;; esac')
+                command('launchctl', 'printf "%s\\n" "$*" >> "$FAKE_MANAGER_LOG"\ncase "$*" in *"/com.agent-relay.native"|*"/com.agent-relay.native.artifacts") exit 1;; bootstrap*artifacts.plist) [ "${FAIL_ARTIFACTS:-0}" != 1 ] || exit 1;; bootstrap*) [ "${FAIL_INSTALL:-0}" != 1 ] || exit 1;; esac\nexit 0')
                 if platform == 'Darwin' and os.uname().sysname != 'Darwin':
                     command('stat', 'case "$2" in %u) exec /usr/bin/stat -c %u "$3";; %Lp) exec /usr/bin/stat -c %a "$3";; %z) exec /usr/bin/stat -c %s "$3";; esac\nexit 1')
                 if platform == 'Linux' and os.uname().sysname == 'Darwin':
@@ -114,11 +118,77 @@ class NativeServiceInstall(unittest.TestCase):
                 self.assertEqual(token.read_text(), 'fixture-secret-should-not-appear\n')
                 self.assertEqual(python_unit.read_text(), 'unrelated Python service')
                 unit.write_text('unrelated native-name service')
+                unit.unlink()
+                self.check_artifacts(platform, home, unit, run, args, env, artifactd, log)
+                unit.write_text('unrelated native-name service')
                 before = log.read_text()
                 self.assertNotEqual(run('uninstall').returncode, 0)
                 self.assertNotEqual(run(*args).returncode, 0)
                 self.assertEqual(unit.read_text(), 'unrelated native-name service')
                 self.assertEqual(log.read_text(), before)
+
+    def check_artifacts(self, platform, home, unit, run, args, env, artifactd, log):
+        other = (home / '.config/systemd/user/agent-relay-native-artifacts.service' if platform == 'Linux'
+                 else home / 'Library/LaunchAgents/com.agent-relay.native.artifacts.plist')
+        args = (*args, '--artifacts')
+        for port in ('43126', '43127'):
+            busy = run(*args, context=dict(env, BUSY_PORT=port))
+            self.assertNotEqual(busy.returncode, 0)
+            self.assertIn(f'Port {port} is in use. Stop the Python artifact service first', busy.stderr)
+            self.assertFalse(unit.exists() or other.exists())
+        clash = run(*args, '--port', '43127')
+        self.assertIn('belongs to the artifact service', clash.stderr)
+        failed = run(*args, context=dict(env, FAIL_ARTIFACTS='1'))
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertFalse(unit.exists() or other.exists(), 'a failed install must be undone')
+        if platform == 'Linux':
+            stuck = run(*args, context=dict(env, FAIL_ARTIFACTS='1', FAIL_CLEAN='1'))
+            self.assertNotEqual(stuck.returncode, 0)
+            self.assertTrue(unit.exists() and other.exists(), 'a unit that cannot be stopped is retained')
+            self.assertIn('Cleanup failed; run uninstall', stuck.stderr)
+            self.assertEqual(run('uninstall').returncode, 0)
+            self.assertFalse(unit.exists() or other.exists())
+        result = run(*args, context=dict(env, AGENT_ARTIFACTS_ALLOW_REMOTE='1',
+                                         AGENT_ARTIFACTS_HOST='0.0.0.0', AGENT_ARTIFACTS_DIR='/elsewhere'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        contents = other.read_text()
+        self.assertNotIn('AGENT_ARTIFACTS_DIR', contents)
+        self.assertNotIn('0.0.0.0', contents)
+        self.assertNotIn('secret', contents)
+        if platform == 'Darwin':
+            config = plistlib.loads(other.read_bytes())
+            self.assertEqual(config['Label'], 'com.agent-relay.native.artifacts')
+            self.assertEqual(config['ProgramArguments'], [str(artifactd.resolve()), 'serve'])
+            self.assertEqual(config['EnvironmentVariables'], {
+                'AGENT_ARTIFACTS_HOST': '127.0.0.1', 'AGENT_ARTIFACTS_PORT': '43126',
+                'AGENT_ARTIFACTS_CONTENT_PORT': '43127', 'AGENT_ARTIFACTS_ALLOW_REMOTE': ''})
+        else:
+            self.assertIn('artifactd" serve\n', contents)
+            self.assertIn('Environment="AGENT_ARTIFACTS_HOST=127.0.0.1"', contents)
+            self.assertIn('UnsetEnvironment=AGENT_ARTIFACTS_ALLOW_REMOTE\n', contents)
+            self.assertNotIn('ALLOW_REMOTE=', contents)
+        self.assertEqual(run('uninstall').returncode, 0)
+        self.assertFalse(unit.exists() or other.exists())
+
+        # An unrelated file or a symlink under the artifact name is left alone,
+        # and so is everything else.
+        for linked in (False, True):
+            if linked:
+                other.symlink_to(home / 'nowhere')
+            else:
+                other.write_text('unrelated artifact service')
+            before = log.read_text()
+            self.assertNotEqual(run(*args).returncode, 0)
+            self.assertFalse(unit.exists())
+            self.assertNotEqual(run('uninstall').returncode, 0)
+            self.assertTrue(other.is_symlink() if linked else other.read_text() == 'unrelated artifact service')
+            self.assertNotIn('disable', log.read_text()[len(before):])
+            self.assertNotIn('bootout', log.read_text()[len(before):])
+            other.unlink()
+        artifactd.unlink()
+        missing = run(*args)
+        self.assertIn('Package artifactd unavailable', missing.stderr)
+        self.assertFalse(unit.exists())
 
 
 if __name__ == '__main__':
