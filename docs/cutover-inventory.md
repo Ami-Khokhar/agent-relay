@@ -50,7 +50,7 @@ moves without this document changing with it.
 - **Rust replacement:** this is the replacement for section 1:
   `./install-native-service.sh install --token-file PATH --agents-file PATH [--port PORT]`
   and `... uninstall`, run from the archive that `scripts/package-native.sh`
-  builds. The default port is 43125.
+  builds (`agent-relay` and `artifactd`). The default port is 43125.
 - **State location:** launchd `~/Library/LaunchAgents/com.agent-relay.native.plist`
   or systemd `~/.config/systemd/user/agent-relay-native.service`; daemon state
   `~/.local/state/agent-relay-native-service`, with its `xdg` subdirectory set
@@ -184,8 +184,8 @@ moves without this document changing with it.
 - **State location:** `${AGENT_ARTIFACTS_DIR:-${XDG_STATE_HOME:-~/.local/state}/agent-relay/artifacts}`.
   The native service sets its own `XDG_STATE_HOME` (section 2), so it reads a
   different store unless `AGENT_ARTIFACTS_DIR` points at this one.
-- **Missing behavior:** `artifactd` is not packaged or installed as a service;
-  `package-native.sh` ships only `agent-relay`.
+- **Missing behavior:** `artifactd` is not installed as a service;
+  `package-native.sh` only ships it beside `agent-relay`.
 - **Smoke command:** `cargo test --locked --manifest-path rust/Cargo.toml`; on a
   real install, `curl -sS http://127.0.0.1:43126/healthz`.
 
@@ -225,7 +225,7 @@ The list is in the order the work should be done.
 
 1. `agent-relay serve`: decide how it picks up the Python state directory (#698).
 2. `agent-relay` command: install the binary as the wrapper (#698).
-3. `artifactd`: package it and install it as a service (#698).
+3. `artifactd`: install it as a service (#698).
 4. `install-native-service.sh`: add an upgrade path from the Python service that keeps state, installs the wrapper, offers a health check and does not take the Funnel Doorway's port (#698).
 5. `scripts/package-native.sh` and releases: provision the production signing key and publish a signed release that carries native archives (#751).
 6. `scripts/update.sh` and the update timer: replace pull and restart with the release flow, and remove the old timer during the switch (#698, #751).

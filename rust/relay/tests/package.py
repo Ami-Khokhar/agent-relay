@@ -28,6 +28,13 @@ class NativePackage(unittest.TestCase):
             (crate / 'Cargo.lock').write_text(
                 'version = 4\n\n[[package]]\nname = "agent-relay"\nversion = "0.1.0"\n')
             (crate / 'src/main.rs').write_text('fn main() { println!("fresh host binary"); }\n')
+            service = root / 'rust'
+            (service / 'src').mkdir()
+            (service / 'Cargo.toml').write_text(
+                '[package]\nname="artifactd"\nversion="0.1.0"\nedition="2021"\n')
+            (service / 'Cargo.lock').write_text(
+                'version = 4\n\n[[package]]\nname = "artifactd"\nversion = "0.1.0"\n')
+            (service / 'src/main.rs').write_text('fn main() { println!("fresh service binary"); }\n')
             config = crate / '.cargo/config.toml'
             config.parent.mkdir()
             config.write_text('[build]\ntarget = "invalid-config-target"\ntarget-dir = "wrong-target"\n')
@@ -51,6 +58,12 @@ class NativePackage(unittest.TestCase):
                     executable = next(m for m in tar.getmembers() if m.name.endswith('/agent-relay'))
                     binary = root / ('shared-binary' if shared else 'default-binary')
                     binary.write_bytes(tar.extractfile(executable).read())
+                    member = next(m for m in tar.getmembers() if m.name.endswith('/artifactd'))
+                    artifactd = root / ('shared-artifactd' if shared else 'default-artifactd')
+                    artifactd.write_bytes(tar.extractfile(member).read())
+                artifactd.chmod(0o755)
+                self.assertEqual(subprocess.check_output([str(artifactd)], text=True).strip(),
+                                 'fresh service binary')
                 binary.chmod(0o755)
                 self.assertEqual(subprocess.check_output([str(binary), '--help'], text=True).strip(),
                                  'fresh host binary')
@@ -73,11 +86,11 @@ class NativePackage(unittest.TestCase):
                 members = tar.getmembers()
                 top = archive.name.removesuffix('.tar.gz')
                 self.assertEqual({m.name for m in members},
-                                 {top, *(top + '/' + name for name in ('agent-relay', 'LICENSE', 'README.txt', 'SHA256SUMS', 'install-native-service.sh'))})
+                                 {top, *(top + '/' + name for name in ('agent-relay', 'artifactd', 'LICENSE', 'README.txt', 'SHA256SUMS', 'install-native-service.sh'))})
                 self.assertTrue(all(m.isdir() or m.isfile() for m in members))
                 self.assertEqual(tar.getmember(top).mode & 0o7777, 0o700)
                 checksums = tar.extractfile(top + '/SHA256SUMS').read().decode().splitlines()
-                self.assertEqual({line.split()[1] for line in checksums}, {'agent-relay', 'LICENSE', 'README.txt', 'install-native-service.sh'})
+                self.assertEqual({line.split()[1] for line in checksums}, {'agent-relay', 'artifactd', 'LICENSE', 'README.txt', 'install-native-service.sh'})
                 for line in checksums:
                     expected, name = line.split()
                     self.assertEqual(expected, hashlib.sha256(tar.extractfile(top + '/' + name).read()).hexdigest())
@@ -93,6 +106,10 @@ class NativePackage(unittest.TestCase):
             result = subprocess.run([str(binary), '--help'], env=env, capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('agent-relay', result.stdout)
+            result = subprocess.run([str(extracted / top / 'artifactd'), '--help'],
+                                    env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('serve', result.stdout)
             self.assertNotEqual(subprocess.run([str(BUILDER), '--debug', '--output-dir', str(output)],
                                               cwd=ROOT, capture_output=True, timeout=20).returncode, 0)
 

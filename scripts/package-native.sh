@@ -55,36 +55,43 @@ case "$host" in
   ''|*[!A-Za-z0-9_.-]*) printf 'Cannot determine the Rust host target\n' >&2; exit 1 ;;
 esac
 # Explicit flags override Cargo configuration and determine the exact artifact path.
-if [ "$profile" = release ]; then
-  (cd "$crate" && cargo build --locked --target "$host" --target-dir "$target_dir" --release)
-else
-  (cd "$crate" && cargo build --locked --target "$host" --target-dir "$target_dir")
-fi
+release_flag=
+if [ "$profile" = release ]; then release_flag=--release; fi
+# artifactd is its own crate in rust/; both share one target directory.
+for source in "$crate" "$repo/rust"; do
+  (cd "$source" && cargo build --locked --target "$host" --target-dir "$target_dir" $release_flag)
+done
 binary="$target_dir/$host/$profile/agent-relay"
-[ -f "$binary" ] && [ -x "$binary" ] || { printf 'Host binary was not produced\n' >&2; exit 1; }
-# Fail closed when Cargo configuration selected a binary that cannot run here.
-"$binary" --help >/dev/null
+artifactd="$target_dir/$host/$profile/artifactd"
+for built in "$binary" "$artifactd"; do
+  [ -f "$built" ] && [ -x "$built" ] || { printf 'Host binary was not produced: %s\n' "${built##*/}" >&2; exit 1; }
+  # Fail closed when Cargo configuration selected a binary that cannot run here.
+  "$built" --help >/dev/null
+done
 scratch=$(mktemp -d "$output_dir/.native-package.XXXXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 mkdir -m 700 "$scratch/$name"
 chmod 700 "$scratch/$name"
 cp "$binary" "$scratch/$name/agent-relay"
 chmod 755 "$scratch/$name/agent-relay"
+cp "$artifactd" "$scratch/$name/artifactd"
+chmod 755 "$scratch/$name/artifactd"
 cp "$repo/LICENSE" "$scratch/$name/LICENSE"
 cp "$repo/scripts/install-native-service.sh" "$scratch/$name/install-native-service.sh"
 chmod 755 "$scratch/$name/install-native-service.sh"
 cat > "$scratch/$name/README.txt" <<'EOF'
 Agent Relay native package
 
-Run ./agent-relay --help for available commands. This archive does not install
-or start a service. The native executable does not require Python at runtime.
+Run ./agent-relay --help or ./artifactd --help for available commands
+(./artifactd serve starts the artifact service). This archive does not install
+or start a service. The native executables do not require Python at runtime.
 Use ./install-native-service.sh --help for opt-in per-user service setup.
 
 This host-built package requires a compatible operating system, architecture,
 and system libraries. Configure owner credentials and any external agents
 separately. See https://github.com/Ami-Khokhar/agent-relay for documentation.
 EOF
-(cd "$scratch/$name" && checksum agent-relay LICENSE README.txt install-native-service.sh > SHA256SUMS)
+(cd "$scratch/$name" && checksum agent-relay artifactd LICENSE README.txt install-native-service.sh > SHA256SUMS)
 (cd "$scratch" && COPYFILE_DISABLE=1 tar -czf "$name.tar.gz" "$name")
 (cd "$scratch" && checksum "$name.tar.gz" > "$name.tar.gz.sha256")
 # Link into place without overwriting an existing package.

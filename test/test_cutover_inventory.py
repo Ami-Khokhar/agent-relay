@@ -123,11 +123,12 @@ class RustReplacementPin(unittest.TestCase):
             "the Funnel Doorway has no Rust version": "funnel" in rust.lower(),
             "`PRODUCTION_PUBLIC_KEYS` is empty": not re.search(
                 r"PRODUCTION_PUBLIC_KEYS:[^=]*= &\[\];", rust),
-            "`artifactd` is not packaged or installed": any(
+            "`artifactd` is not installed as a service": any(
                 "artifactd" in text for text in (
-                    package, read("scripts/install-service.sh"),
+                    read("scripts/install-service.sh"),
                     read("scripts/install-native-service.sh"))),
         }
+        self.assertIn('cp "$artifactd" "$scratch/$name/artifactd"', package)
         for phrase, present in gaps.items():
             with self.subTest(gap=phrase):
                 self.assertFalse(present, f"update the inventory: {phrase}")

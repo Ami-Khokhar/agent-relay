@@ -233,7 +233,16 @@ fn invalid_checksum_inventories_are_refused_before_replacement() {
             .join("\n")
             + "\n"
     };
+    // A package that also ships artifactd is complete; a swap keeps its line.
+    let f = Fixture::new();
+    let shipped = format!("{}  artifactd", "4".repeat(64));
+    fs::write(f.dir.join("SHA256SUMS"), format!("{valid}{shipped}\n")).unwrap();
+    sync_checksums(&f.dir, &f.new).unwrap();
+    let text = fs::read_to_string(f.dir.join("SHA256SUMS")).unwrap();
+    assert!(text.contains(&shipped), "{text}");
     let invalid = [
+        format!("{valid}{shipped}\n{shipped}\n"),
+        format!("{valid}{}  unexpected\n", "4".repeat(64)),
         String::new(),
         remove("  agent-relay"),
         remove("  LICENSE"),

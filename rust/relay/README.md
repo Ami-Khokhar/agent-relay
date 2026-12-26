@@ -18,17 +18,22 @@ The parity test expects the relay test helpers in the repository (`test/relay_he
 
 From the repository root, run `scripts/package-native.sh --output-dir DIR` to
 build a host release with the locked Cargo dependencies and write a tarball plus
-its SHA-256 checksum. The archive contains the native binary, license, usage
-notes, and checksums for its contents. Use `--debug` for a development build.
-The binary does not require Python at runtime; it requires a compatible host OS,
+its SHA-256 checksum. The archive contains the `agent-relay` and `artifactd`
+(crate in `rust/`) binaries, the service installer, license, usage notes, and
+checksums for its contents. Use `--debug` for a development build.
+The binaries do not require Python at runtime; they require a compatible host OS,
 architecture, and system libraries. Building does not install or start a service.
 
 The archive records its top directory as owner-only (mode 0700). The internal
 executable swap primitive requires that private mode. For older archives or
 extractors that change permissions, inspect the extracted directory and use
 `chmod 700` on it before any future swap. It replaces only `agent-relay`; it does not
-update `SHA256SUMS`, the installer, license, or other archive files. No CLI
+update `SHA256SUMS`, `artifactd`, the installer, license, or other archive files. No CLI
 currently exposes this primitive, and it does not restart a service.
+
+A release check accepts a candidate with or without `artifactd`, so an older
+release stays a valid target; the trusted manifest and the package must agree.
+A relay built before `artifactd` was added refuses a package that has it.
 
 After extracting the archive, a non-root owner can opt in to a separate user
 service with `./install-native-service.sh install --token-file /absolute/token
