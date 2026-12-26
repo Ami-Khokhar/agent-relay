@@ -1225,6 +1225,19 @@ mod tests {
         assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
     }
     #[test]
+    fn changed_candidate_before_switch_leaves_executable_untouched() {
+        let f = fixture(); let fake = new_fake();
+        let tx = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
+        let candidate = f.candidate.join(crate::release_package_files::BIN);
+        // The third write is the last barrier confirmation before the switch.
+        fake.borrow_mut().on_post = Some(Box::new(move |n| if n == 3 { fs::write(&candidate, b"other binary").unwrap(); }));
+        let mut ops = open_ops(&f, fake.clone(), false).unwrap();
+        // The fake restart also proves the switch never happened: only a switch restarts.
+        ops.restart_fake = Some(Box::new(|_| panic!("restarted after the candidate changed")));
+        assert_eq!(crate::release_coordinator::activate(&mut ops, &tx).unwrap(), crate::release_coordinator::Outcome::RolledBack);
+        assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
+    }
+    #[test]
     fn idle_race_defers_without_journal_and_releases_hold() {
         let f = fixture(); let fake = new_fake(); fake.borrow_mut().idle_then_busy = true;
         let err = prep(&f, fake.clone()).err().unwrap();
