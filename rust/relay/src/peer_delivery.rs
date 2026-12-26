@@ -63,6 +63,9 @@ impl Store {
         let inserted = db.execute("INSERT OR IGNORE INTO receipts (origin, event_id, received_at) VALUES (?1,?2,?3)", params![origin, event_id, now()]).map_err(|e| e.to_string())?;
         Ok(inserted > 0)
     }
+    pub fn pending_count(&self) -> Result<i64, String> {
+        self.db.lock().map_err(|e| e.to_string())?.query_row("SELECT COUNT(*) FROM outbound WHERE acked_at IS NULL", [], |r| r.get(0)).map_err(|e| e.to_string())
+    }
     pub fn prune(&self) -> Result<(), String> {
         let db = self.db.lock().map_err(|e| e.to_string())?;
         db.execute("DELETE FROM outbound WHERE acked_at IS NOT NULL AND acked_at<?1", [now() - RETAIN_ACKED_SECS]).map_err(|e| e.to_string())?;

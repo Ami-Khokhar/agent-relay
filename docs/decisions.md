@@ -1,5 +1,9 @@
 # Decisions
 
+## Workspace reads stay on demand and fall back to the durable inbox
+
+A returning owner needs connected devices, pending counts, and stale remote work without a background model turn. `GET /v1/workspace` reports those counts on demand. Missed updates are grouped by task or stream, each item keeps its event ID, and notification preferences can hide a group without deleting the record. If the harness has no push support, the durable inbox is the delivery path and the harness decides resumption.
+
 ## The accepting Relay is the only writer of a remote task
 
 A delegating peer stores a submission ID and a read-only projection. The Relay that accepts execution owns status, and cancel is a request to that owner. Retrying the same request ID returns the existing submission. A timeout leaves the projection pending or stale and never starts a second execution or transfers ownership. An accepted completion stays completed if a cancel arrives later. There is no automatic failover.

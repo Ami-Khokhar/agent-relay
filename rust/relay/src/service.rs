@@ -917,6 +917,8 @@ fn route_api(
         crate::peers::route_owner(method, path, &body, is_owner)
     } else if path == "/v1/remote/tasks" || path.starts_with("/v1/remote/tasks/") {
         crate::remote_tasks::route_owner(method, path, &body, is_owner)
+    } else if path == "/v1/workspace" || path == "/v1/events/inbox" {
+        crate::workspace::route(method, path, query, is_owner)
     } else if path == "/v1/teams" || path.starts_with("/v1/teams/") {
         route_teams(method, path, query, &body, auth, is_owner, context)
     } else if path == "/v1/sessions" || path.starts_with("/v1/sessions/") {
