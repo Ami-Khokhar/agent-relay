@@ -534,6 +534,7 @@ class TaskFieldParity(unittest.TestCase):
             {**base, 'id': 'separated', 'readOnly': {'args': ['--ro'], 'inputSeparator': '--'}},
             {**base, 'id': 'sandboxed', 'readOnly': {'sandbox': True}},
             {**base, 'id': 'plain'},
+            {**base, 'id': 'rootless', 'cwd': ''},
             {**base, 'id': 'parent', 'args': DELEGATE, 'delegateTo': ['plain'],
              'readOnly': {'args': ['--ro']}},
         ]
@@ -548,7 +549,9 @@ class TaskFieldParity(unittest.TestCase):
                  {'readOnly': True}, {'readOnly': False}, {'readOnly': None}, {'readOnly': 'true'},
                  {'readOnly': True, 'input': '--write'},
                  {'readOnly': True, 'input': '--write', 'agentId': 'separated'},
-                 {'readOnly': True, 'agentId': 'plain'}]
+                 {'readOnly': True, 'agentId': 'plain'},
+                 # An empty cwd must not turn the relay's own directory into an allowed root.
+                 {'agentId': 'rootless', 'cwd': os.getcwd()}]
         for case in cases:
             with self.subTest(case=case):
                 body = {'agentId': 'guarded', 'input': 'synthetic', **case}
