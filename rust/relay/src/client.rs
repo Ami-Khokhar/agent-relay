@@ -29,11 +29,7 @@ pub(crate) fn token() -> Result<String, String> {
         .open(path)
         .map_err(|_| "relay token unavailable")?;
     let m = f.metadata().map_err(|_| "relay token unavailable")?;
-    if !m.is_file()
-        || m.uid() != unsafe { libc::geteuid() }
-        || m.mode() & 0o077 != 0
-        || m.len() > 8192
-    {
+    if !m.is_file() || !private_token(m.uid(), unsafe { libc::geteuid() }, m.mode(), m.len()) {
         return Err("unsafe relay token file".into());
     }
     let mut s = String::new();
@@ -44,6 +40,11 @@ pub(crate) fn token() -> Result<String, String> {
         return Err("relay token unavailable".into());
     }
     Ok(s.to_owned())
+}
+
+// Apart from the read so a foreign owner can be tested without root.
+fn private_token(uid: u32, euid: u32, mode: u32, len: u64) -> bool {
+    uid == euid && mode & 0o077 == 0 && len <= 8192
 }
 
 pub(crate) fn base_url() -> Result<Url, String> {
@@ -324,7 +325,13 @@ fn send_request(
 
 #[cfg(test)]
 mod tests {
-    use super::validate_base_url;
+    use super::{private_token, validate_base_url};
+
+    #[test]
+    fn a_token_file_owned_by_another_user_is_refused() {
+        assert!(private_token(501, 501, 0o100600, 32));
+        assert!(!private_token(502, 501, 0o100600, 32));
+    }
 
     #[test]
     fn accepts_only_loopback_http_origins() {
