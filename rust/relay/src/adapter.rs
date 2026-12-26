@@ -285,6 +285,10 @@ pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool)
         cmd.env_remove(name);
     }
     cmd.env("A2A_ADAPTER_PROTOCOL", "relay.adapter/v1");
+    // Marks a worker even without a capability, so the relay's tools never treat it as the owner.
+    if task["teamId"].is_null() {
+        cmd.env("AGENT_RELAY_PARENT_TASK_ID", task["id"].as_str().unwrap_or(""));
+    }
     if !worker_token.is_empty() {
         let host = std::env::var("AGENT_RELAY_HOST")
             .or_else(|_| std::env::var("A2A_RELAY_HOST"))
@@ -311,10 +315,7 @@ pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool)
                     task["participantId"].as_str().unwrap_or(""),
                 );
         } else {
-            cmd.env("AGENT_RELAY_WORKER_TOKEN", worker_token).env(
-                "AGENT_RELAY_PARENT_TASK_ID",
-                task["id"].as_str().unwrap_or(""),
-            );
+            cmd.env("AGENT_RELAY_WORKER_TOKEN", worker_token);
         }
     }
     cmd.env("A2A_TASK_ID", task["id"].as_str().unwrap_or(""))
