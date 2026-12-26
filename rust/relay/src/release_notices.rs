@@ -367,6 +367,8 @@ pub(crate) fn installation_id(path: &Path) -> Result<String, String> {
 /// Default installation: the directory containing the running binary.
 pub(crate) fn default_installation() -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    // macOS reports the path the CLI was started by, which may be a symlink.
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
     let dir = exe.parent().ok_or("cannot determine installation directory")?;
     installation_id(dir).or_else(|_| Ok(dir.to_string_lossy().into_owned()))
 }
@@ -573,16 +575,25 @@ pub(crate) fn record_outcome(state: &Path, installation: &str, manifest_digest: 
     let _lock = lock(state)?;
     let mut db = open_store(state)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
-    let digest: Option<String> = tx.query_row(
-        "SELECT identity_digest FROM approvals WHERE installation=? AND manifest_digest=? AND commit_sha=? AND state='approved'",
-        params![installation, manifest_digest, commit], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
-    let Some(digest) = digest else { return Ok(()); };
-    tx.execute("UPDATE approvals SET state=? WHERE installation=? AND identity_digest=?",
-        params![outcome, installation, digest]).map_err(|e| e.to_string())?;
-    tx.execute("UPDATE notices SET state=?,hold_reason=NULL,decided_at=? WHERE installation=? AND identity_digest=?",
-        params![outcome, now, installation, digest]).map_err(|e| e.to_string())?;
-    surface_deferred(&tx, installation)?;
-    decision(&tx, installation, Some(&digest), outcome, now, Surface::Cli, &json!(null))?;
+    let mut approved: Vec<(String, String)> = {
+        let mut stmt = tx.prepare("SELECT installation,identity_digest FROM approvals WHERE manifest_digest=? AND commit_sha=? AND state='approved'")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt.query_map(params![manifest_digest, commit], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+    };
+    // With none under this id, one under another (an older build stored the
+    // folder of a symlink) is this update's approval and must end too.
+    if approved.iter().any(|(owner, _)| owner == installation) {
+        approved.retain(|(owner, _)| owner == installation);
+    }
+    for (installation, digest) in &approved {
+        tx.execute("UPDATE approvals SET state=? WHERE installation=? AND identity_digest=?",
+            params![outcome, installation, digest]).map_err(|e| e.to_string())?;
+        tx.execute("UPDATE notices SET state=?,hold_reason=NULL,decided_at=? WHERE installation=? AND identity_digest=?",
+            params![outcome, now, installation, digest]).map_err(|e| e.to_string())?;
+        surface_deferred(&tx, installation)?;
+        decision(&tx, installation, Some(digest), outcome, now, Surface::Cli, &json!(null))?;
+    }
     tx.commit().map_err(|e| e.to_string())
 }
 
@@ -618,11 +629,13 @@ pub(crate) fn store_candidate(state: &Path, installation: &str, installed_versio
             return Err("stale_version".into());
         }
     }
-    // An approval for a release installed some other way is over.
+    // An approval for a release installed some other way is over. Not while an
+    // update is recorded: it is the one installing it, and records the outcome.
+    let updating = state.join("update/transaction.json").exists();
     let approved: Option<(String, String)> = tx.query_row(
         "SELECT identity_digest,version FROM notices WHERE installation=? AND state IN ('approved','held') ORDER BY decided_at DESC LIMIT 1",
         [installation], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(|e| e.to_string())?;
-    if let Some((digest, _)) = approved.filter(|(_, v)| !is_newer(v, installed_version)) {
+    if let Some((digest, _)) = approved.filter(|(_, v)| !updating && !is_newer(v, installed_version)) {
         tx.execute("UPDATE approvals SET state='superseded' WHERE installation=? AND identity_digest=? AND state='approved'",
             params![installation, digest]).map_err(|e| e.to_string())?;
         tx.execute("UPDATE notices SET state='superseded',hold_reason=NULL WHERE installation=? AND identity_digest=?",
@@ -1284,8 +1297,8 @@ pub(crate) fn switch_console(state: &Path, installation: &str, identity_digest: 
 pub(crate) fn approval_for_activation(state: &Path, installation: &str, identity_digest: &str, now: i64) -> Result<Approval, String> {
     let _lock = lock(state)?;
     let db = open_store(state)?;
-    let foreign: Option<String> = db.query_row("SELECT installation FROM approvals WHERE identity_digest=? LIMIT 1",
-        [identity_digest], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
+    let foreign: Option<String> = db.query_row("SELECT installation FROM approvals WHERE identity_digest=? ORDER BY installation=? DESC LIMIT 1",
+        params![identity_digest, installation], |r| r.get(0)).optional().map_err(|e| e.to_string())?;
     if let Some(owner) = foreign {
         if owner != installation { return Err("foreign_installation".into()); }
     }
@@ -1309,6 +1322,11 @@ pub(crate) fn approval_for_activation(state: &Path, installation: &str, identity
     if notice_state == "cancelled" { return Err("cancelled".into()); }
     if notice_state == "superseded" { return Err("superseded".into()); }
     if notice_state != "approved" { return Err("not_approved".into()); }
+    // Download, prepare and apply all pass here: none of them may downgrade.
+    let installed = crate::owner_tools::installed_version()?;
+    if !is_newer(&approval.version, installed) {
+        return Err(format!("not_newer: approved release {} is not newer than the installed version {installed}", approval.version));
+    }
     let stored_value: Value = serde_json::from_str(&stored).map_err(|_| "identity_changed".to_string())?;
     if stored_value["identityDigest"].as_str() != Some(identity_digest)
         || stored_value["artifactSha256"].as_str() != Some(approval.artifact_sha256.as_str())
@@ -1405,6 +1423,54 @@ mod tests {
         let canon = std::fs::canonicalize(&base).unwrap();
         std::fs::remove_dir_all(&base).unwrap();
         canon
+    }
+
+    #[test]
+    fn an_approval_that_is_no_longer_newer_authorizes_nothing() {
+        let state = state_dir("downgrade");
+        let now = 1_700_000_000;
+        // Newer than the crate's 0.1.0, older than the installed release.
+        let c = cand("0.2.0", 1, "routine", "feature");
+        store_candidate(&state, "/inst", "0.1.0", &c, now).unwrap();
+        approve_verified(&state, "/inst", &c, Surface::Cli, now).unwrap();
+        let error = approval_for_activation(&state, "/inst", &c.identity_digest, now).unwrap_err();
+        assert!(error.starts_with("not_newer"), "{error}");
+    }
+
+    #[test]
+    fn an_outcome_ends_an_approval_stored_under_another_installation_id() {
+        let state = state_dir("otherid");
+        let now = 1_700_000_000;
+        let c = cand("1.3.0", 1, "routine", "feature");
+        for installation in ["/link", "/inst"] {
+            store_candidate(&state, installation, "1.2.0", &c, now).unwrap();
+        }
+        approve_verified(&state, "/link", &c, Surface::Cli, now).unwrap();
+        record_outcome(&state, "/inst", &c.manifest_digest, &c.commit, "failed", now).unwrap();
+        assert_eq!(approval_for_activation(&state, "/link", &c.identity_digest, now).unwrap_err(), "not_approved");
+        // The stray record does not stop a new approval under the right id.
+        let again = cand("1.4.0", 2, "routine", "feature");
+        for installation in ["/link", "/inst"] {
+            store_candidate(&state, installation, "1.2.0", &again, now).unwrap();
+            approve_verified(&state, installation, &again, Surface::Cli, now).unwrap();
+        }
+        approval_for_activation(&state, "/inst", &again.identity_digest, now).unwrap();
+    }
+
+    #[test]
+    fn a_check_during_an_update_leaves_its_approval_to_the_outcome() {
+        let state = state_dir("duringupdate");
+        let now = 1_700_000_000;
+        let c = cand("1.3.0", 1, "routine", "feature");
+        store_candidate(&state, "/inst", "1.2.0", &c, now).unwrap();
+        approve_verified(&state, "/inst", &c, Surface::Cli, now).unwrap();
+        std::fs::create_dir(state.join("update")).unwrap();
+        std::fs::write(state.join("update/transaction.json"), "{}").unwrap();
+        // The new relay is already running while its health is being proven.
+        store_candidate(&state, "/inst", "1.3.0", &cand("1.4.0", 2, "routine", "feature"), now).unwrap();
+        record_outcome(&state, "/inst", &c.manifest_digest, &c.commit, "activated", now).unwrap();
+        let list = list_notice(&state, "/inst", "1.3.0", now).unwrap();
+        assert_eq!(list["lastUpdate"]["state"], "activated", "{list}");
     }
 
     #[test]

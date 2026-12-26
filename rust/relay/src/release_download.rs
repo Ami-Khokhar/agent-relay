@@ -9,7 +9,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
@@ -22,7 +22,7 @@ const TOTAL_LIMIT: Duration = Duration::from_secs(600);
 /// The exact release the owner has approved for this installation right now.
 fn approved(state: &Path, installation: &str) -> Result<String, String> {
     let now = notices::release_now();
-    let list = notices::list_notice(state, installation, env!("CARGO_PKG_VERSION"), now)?;
+    let list = notices::list_notice(state, installation, crate::owner_tools::installed_version()?, now)?;
     let identity = list["approved"]["identityDigest"].as_str().ok_or(
         "not_approved: no release is approved for this installation; run `agent-relay release approve-release`",
     )?;
@@ -42,7 +42,7 @@ fn signed_release(identity: &str) -> Result<(notices::Candidate, u64), String> {
         &trust,
         notices::release_now(),
         &Default::default(),
-        env!("CARGO_PKG_VERSION"),
+        crate::owner_tools::installed_version()?,
     )?;
     let release = candidates
         .into_iter()
@@ -245,14 +245,34 @@ pub(crate) fn install(wait: Duration) -> Result<Value, String> {
     use crate::release_package_operations::{activate_native, prepare_native};
     let binary = std::env::current_exe().map_err(|e| e.to_string())?;
     let downloads = notices::owner_state_dir()?.join("downloads");
+    let mut unpacked = PathBuf::new();
     let installed = chain(
         &format!("{} release", quote(&binary.to_string_lossy())),
         download,
-        |tag, package| prepare_native(tag, Path::new(package), None, wait),
+        |tag, package| {
+            unpacked = package.into();
+            prepare_native(tag, &unpacked, None, wait)
+        },
         |transaction| activate_native(transaction, wait),
     )?;
-    let _ = fs::remove_dir_all(downloads);
-    Ok(installed)
+    let folder = notices::default_installation()?;
+    Ok(finish_install(installed, &unpacked, Path::new(&folder), &downloads))
+}
+
+/// `apply-native` swaps only the relay (#824). A package with `artifactd` is
+/// kept, since the owner still has to copy it from there.
+fn finish_install(mut installed: Value, package: &Path, folder: &Path, downloads: &Path) -> Value {
+    let new = package.join(ARTIFACTD);
+    if new.is_file() {
+        installed["artifactd"] = json!(format!(
+            "not updated: stop the artifact service, copy {} over {}, then start it",
+            quote(&new.to_string_lossy()),
+            quote(&folder.join(ARTIFACTD).to_string_lossy())
+        ));
+    } else {
+        let _ = fs::remove_dir_all(downloads);
+    }
+    installed
 }
 
 /// Stop at the first refusal and say what was left behind and how to go on.
@@ -297,6 +317,24 @@ mod tests {
 
     fn fetched() -> Result<Value, String> {
         Ok(json!({"tag": "v1.3.0", "package": "/p", "next": "NEXT"}))
+    }
+
+    #[test]
+    fn install_keeps_a_package_whose_artifactd_the_owner_must_still_copy() {
+        let root = std::env::temp_dir().join(format!("install-{}", crate::release_consent::random_hex().unwrap()));
+        let (downloads, package) = (root.join("downloads"), root.join("downloads/id/pkg"));
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join(ARTIFACTD), "new").unwrap();
+        let done = finish_install(json!({"phase": "activated"}), &package, Path::new("/opt"), &downloads);
+        let said = done["artifactd"].as_str().unwrap();
+        assert!(said.starts_with("not updated") && said.contains("'/opt/artifactd'"), "{said}");
+        assert!(package.join(ARTIFACTD).is_file());
+
+        fs::remove_file(package.join(ARTIFACTD)).unwrap();
+        let done = finish_install(json!({"phase": "activated"}), &package, Path::new("/opt"), &downloads);
+        assert_eq!(done, json!({"phase": "activated"}));
+        assert!(!downloads.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
