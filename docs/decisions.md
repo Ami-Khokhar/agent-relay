@@ -115,6 +115,7 @@ Read the matching prose section below before changing the named paths.
 | D106 | accepted | Session authority follows the whole delegation chain and reserves the session | — |
 | D107 | accepted | One old release does not fail an update check, and a bad signature always does | — |
 | D108 | accepted | Team messages and artifact reviews keep two stores behind one inbox | — |
+| D109 | accepted | The Rust relay runs on macOS and Linux, and retiring Python ends native Windows support | — |
 ## A team request resolves once through a validated reply link
 
 A thread alone cannot say which of several requests in it a reply answered, so native team messages gain two nullable event columns: `request_kind` (`question`, `blocker`, `review_request`, `request`, derived from `kind` when `requestKind` is omitted) and `reply_to`. A reply names the request event ID, must stay in that thread, must be addressed to the request author, and may come only from the addressed recipient or the lead; the first valid reply resolves that request and a second is refused with `409 request_resolved`, while cross-team targets, non-requests, mismatched threads/recipients, and unauthorized repliers are refused without inserting anything. `GET /v1/teams/{teamId}/requests` (and MCP `get_team_requests`, also available to read-only participants, whose scope this extends by that one read) returns only unresolved requests the caller may see, and automatic relay turns never carry a request kind. Consequence: the link is opt-in native behavior — opening an existing database on a native write backfills legacy participant `question`/`request` rows as requests, the Python server keeps no request state, so it refuses `requestKind`, `replyTo` and the requests endpoint with `400 native_relay_required` instead of dropping them, and a Python-opened request resolves only through a native `replyTo` reply.
@@ -917,3 +918,11 @@ silently skip a required backup or bypass revocation checks.
 **Decision:** Keep the team database and the artifact files as separate stores, and merge them only in the inbox. The proxy, the dual write and the store cut-over are dropped.
 
 **Consequence:** An artifact can be reviewed while the relay is down, and the artifact page never needs relay access. The Python and Rust artifact stores both stay, so a change to delivery rules must be made in both and in the team store.
+
+## The Rust relay runs on macOS and Linux, and retiring Python ends native Windows support
+
+**Context:** #471 asked whether the Rust rewrite should be Unix-only and how many programs it should ship. The packager and the native service installer accept only macOS and Linux, the Rust artifact service does not compile elsewhere, and file ownership checks, service control and the update path all rely on Unix facilities. The Python relay still has Windows branches for finding git.
+
+**Decision:** The Rust relay supports macOS and Linux only. It stays two programs: `rust/relay` for the relay, CLI and MCP server, and `rust` for the artifact service. The Windows branches stay in the Python relay until it is retired, and are not ported.
+
+**Consequence:** Windows users need WSL once Python is retired, and the release notes for that version must say so. #698 tracks the remaining cut-over in place of #471.
