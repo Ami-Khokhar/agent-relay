@@ -1411,6 +1411,67 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(len(self._entries(self.resume_log, taskId=task_u['id'])), 1)
         self.assertEqual(len(self._entries(self.steer_log, eventId=event)), 1)
 
+    def test_655_every_ancestor_must_share_the_session_to_resume(self):
+        # #655: a child planted in another session by a worker must not make
+        # its own children trusted there, also after a restart.
+        script = Path(self.tmp.name) / '655-chain.py'
+        script.write_text('''import json, os, sys, urllib.request
+json.load(sys.stdin)
+body = {"agentId": os.environ["NEXT_AGENT"], "input": "hop"}
+if os.environ.get("TARGET_FILE") and os.path.exists(os.environ["TARGET_FILE"]):
+    body["sessionId"] = open(os.environ["TARGET_FILE"]).read()
+req = urllib.request.Request(os.environ["AGENT_RELAY_URL"] + "/v1/tasks", data=json.dumps(body).encode(),
+    headers={"Authorization": "Bearer " + os.environ["AGENT_RELAY_WORKER_TOKEN"], "Content-Type": "application/json"})
+with urllib.request.urlopen(req) as response:
+    child = json.load(response)
+print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", "output": child["id"]}))
+''')
+        target = Path(self.tmp.name) / '655-chain-target'
+        agents_path = Path(self.env['AGENT_RELAY_AGENTS_FILE'])
+        agents = json.loads(agents_path.read_text())
+        for ident, nxt, extra in (('hop-first', 'hop-second', {'TARGET_FILE': str(target)}),
+                                  ('hop-second', 'echo', {})):
+            agents['agents'].append({'id': ident, 'type': 'stdio', 'command': sys.executable,
+                                     'args': [str(script)], 'delegateTo': [nxt],
+                                     'env': dict(NEXT_AGENT=nxt, **extra)})
+        agents_path.write_text(json.dumps(agents))
+        self.stop()
+        self.start()
+
+        def chain(sid):
+            first = self.wait(self.submit('hop-first', 'go', sessionId=sid))
+            second = self.wait({'id': first['output'].strip()})
+            last = self.wait({'id': second['output'].strip()})
+            self.assertEqual(last['status'], 'completed', last)
+            return last
+
+        def resume(sid, task):
+            return self.request('POST', '/v1/sessions/%s/resume-once' % sid,
+                                {'agentId': 'probe-stdio', 'taskId': task['id']})
+
+        def consented(sid, ref):
+            self._bind_session(sid, ref)
+            status, body = self.request('POST', '/v1/sessions/%s/resume-consent' % sid,
+                                        {'agentId': 'probe-stdio', 'enabled': True})
+            self.assertEqual(status, 200, body)
+
+        own = self._named_session('655 own chain')
+        legit = chain(own)
+        self.assertEqual(legit['sessionId'], own)
+        victim = self._named_session('655 chain victim')
+        target.write_text(victim)
+        planted = chain(self._named_session('655 chain attacker'))
+        self.assertEqual(planted['sessionId'], victim)
+        self.stop()
+        self.start()
+        consented(victim, 'chain-victim-ref')
+        self.assertEqual(resume(victim, planted), (403, {'error': 'untrusted_session'}))
+        self.assertEqual(self._entries(self.adapter_log, sessionId=victim), [])
+        self.assertIsNone(self._outcome_row(planted['id'])[2])
+        consented(own, 'chain-own-ref')
+        status, view = resume(own, legit)
+        self.assertEqual((status, view['state']), (200, 'accepted'), view)
+
     def test_655_stale_outcome_absent_from_pending_and_sse_replay(self):
         # #655 check 4: a completed child cancelled with its parent branch
         # is stale in the journal. Pending and SSE replay must omit it
