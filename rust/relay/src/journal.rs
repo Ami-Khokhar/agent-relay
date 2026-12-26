@@ -436,7 +436,7 @@ impl Journal {
         let db = self.db.lock().map_err(|e| e.to_string())?;
         let mut stmt = db
             .prepare(
-                "SELECT id, taskId, delegator, status, finishedAt, seq FROM task_outcomes WHERE delegator=?1 AND acknowledgedAt IS NULL AND stale=0 AND (?2 IS NULL OR seq>?2) AND ((status='completed' AND COALESCE(notify,'all') IN ('all','automatic','completion')) OR (status IN ('failed','timed_out','interrupted') AND COALESCE(notify,'all') IN ('all','automatic','failure','attention')) OR (status='cancelled' AND COALESCE(notify,'all') IN ('all','automatic','attention'))) ORDER BY seq LIMIT ?3",
+                "SELECT id, taskId, delegator, status, finishedAt, seq FROM task_outcomes WHERE delegator=?1 AND acknowledgedAt IS NULL AND stale=0 AND (?2 IS NULL OR seq>?2) AND ((status='completed' AND COALESCE(notify,'all') NOT IN ('silent','failure','attention')) OR (status IN ('failed','timed_out','interrupted') AND COALESCE(notify,'all') NOT IN ('silent','completion')) OR (status='cancelled' AND COALESCE(notify,'all') NOT IN ('silent','completion','failure'))) ORDER BY seq LIMIT ?3",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -475,7 +475,7 @@ impl Journal {
         let db = self.db.lock().map_err(|e| e.to_string())?;
         let mut stmt = db
             .prepare(
-                "SELECT id, taskId, delegator, status, finishedAt, seq FROM task_outcomes WHERE delegator=?1 AND acknowledgedAt IS NULL AND stale=0 AND (?2 IS NULL OR seq>?2) AND ((status='completed' AND COALESCE(notify,'all') IN ('all','automatic','completion')) OR (status IN ('failed','timed_out','interrupted') AND COALESCE(notify,'all') IN ('all','automatic','failure','attention')) OR (status='cancelled' AND COALESCE(notify,'all') IN ('all','automatic','attention'))) ORDER BY seq LIMIT ?3",
+                "SELECT id, taskId, delegator, status, finishedAt, seq FROM task_outcomes WHERE delegator=?1 AND acknowledgedAt IS NULL AND stale=0 AND (?2 IS NULL OR seq>?2) AND ((status='completed' AND COALESCE(notify,'all') NOT IN ('silent','failure','attention')) OR (status IN ('failed','timed_out','interrupted') AND COALESCE(notify,'all') NOT IN ('silent','completion')) OR (status='cancelled' AND COALESCE(notify,'all') NOT IN ('silent','completion','failure'))) ORDER BY seq LIMIT ?3",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
@@ -964,6 +964,42 @@ mod tests {
         assert!(j.acknowledge_outcome("lead-1", "task-outcome:a").unwrap());
         assert!(j.acknowledge_outcome("lead-1", "task-outcome:b").unwrap());
         assert!(j.pending_outcomes("lead-1", 10, None).unwrap().0.is_empty());
+        drop(j);
+        fs::remove_dir_all(p).unwrap();
+    }
+    #[test]
+    fn replay_matches_outcomes_for_unrecognized_stored_notification_mode() {
+        let p = dir();
+        let j = Journal::open(&p).unwrap();
+        for (id, status) in [("a", "completed"), ("b", "failed"), ("c", "cancelled")] {
+            j.record(
+                &json!({"id":id,"status":status,"notify":"legacy-mode"}),
+                "lead-1",
+            )
+            .unwrap();
+        }
+        let expected: Vec<_> = j
+            .outcomes("lead-1")
+            .unwrap()
+            .into_iter()
+            .map(|row| row["eventId"].clone())
+            .collect();
+        assert_eq!(expected.len(), 3);
+        let pending: Vec<_> = j
+            .pending_outcomes("lead-1", 10, None)
+            .unwrap()
+            .0
+            .into_iter()
+            .map(|row| row["eventId"].clone())
+            .collect();
+        let streamed: Vec<_> = j
+            .stream_outcomes("lead-1", 10, None)
+            .unwrap()
+            .into_iter()
+            .map(|(_, _, row)| row["eventId"].clone())
+            .collect();
+        assert_eq!(pending, expected);
+        assert_eq!(streamed, expected);
         drop(j);
         fs::remove_dir_all(p).unwrap();
     }
