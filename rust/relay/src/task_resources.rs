@@ -51,6 +51,10 @@ impl Connection {
 
     pub fn write(&self, value: &Value) -> Result<(), String> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // The process is about to exit, which would cut a line written now in half.
+        if state.closed {
+            return Ok(());
+        }
         write_line(&mut state.out, value)
     }
 

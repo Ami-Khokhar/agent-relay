@@ -1,6 +1,8 @@
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{self, BufRead};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 const TASK: &[&str] = &[
     "taskId",
@@ -470,111 +472,200 @@ fn participant_tool(name: &str) -> bool {
             | "ack_team_delivery"
     )
 }
+/// The reply to one request, and what has to follow it on stdout.
+fn respond(
+    conn: &Arc<crate::task_resources::Connection>,
+    r: &Value,
+    owner: bool,
+    participant: bool,
+) -> (Value, crate::task_resources::Action) {
+    let mut action = crate::task_resources::Action::None;
+    let id = &r["id"];
+    let method = r["method"].as_str().unwrap_or("");
+    let modern_enabled = modern_enabled();
+    let result = if method == "resources/subscribe" {
+        match crate::task_resources::subscribe(conn, r) {
+            Ok((value, next)) => {
+                action = next;
+                Ok(value)
+            }
+            Err(e) => Err(e),
+        }
+    } else if method == "resources/unsubscribe" {
+        crate::task_resources::unsubscribe(conn, r)
+    } else if method == "resources/templates/list" {
+        crate::task_resources::templates(r)
+    } else if method == "resources/read"
+        && r["params"]["uri"]
+            .as_str()
+            .is_none_or(|uri| uri.starts_with("relay://tasks"))
+    {
+        crate::task_resources::read(r)
+    } else {
+        let listed = handle_context(&json!({"method":"tools/list"}), owner, participant).unwrap();
+        let tools = listed["tools"].as_array().unwrap();
+        match crate::skills::handle(r, tools) {
+            Some(result) => result,
+            None => handle_context(r, owner, participant).map(|mut value| {
+                if modern_enabled && crate::skills::modern(r) {
+                    value["resultType"] = json!("complete");
+                    value["_meta"] =
+                        json!({"io.modelcontextprotocol/serverInfo":crate::skills::server_info()});
+                }
+                value
+            }),
+        }
+    };
+    let result = result.map(|mut value| {
+        if modern_enabled
+            && crate::skills::modern(r)
+            && matches!(method, "resources/templates/list" | "resources/read")
+        {
+            value["ttlMs"] = json!(0);
+            value["cacheScope"] = json!("private");
+            value["resultType"] = json!("complete");
+            value["_meta"] =
+                json!({"io.modelcontextprotocol/serverInfo":crate::skills::server_info()});
+        }
+        value
+    });
+    let response = match result {
+        Ok(v) => json!({"jsonrpc":"2.0","id":id,"result":v}),
+        Err((code, message)) => {
+            let mut error = json!({"code":code,"message":message});
+            if code == -32022 {
+                error["data"] = json!({"requested":r["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],"supported":["2026-07-28"]});
+            }
+            json!({"jsonrpc":"2.0","id":id,"error":error})
+        }
+    };
+    (response, action)
+}
+fn modern_enabled() -> bool {
+    std::env::var("AGENT_RELAY_MCP_SKILLS").unwrap_or_else(|_| "1".into()) == "1"
+}
+/// Python starts a thread for every request, without a limit; further calls here wait their turn.
+const WORKERS: usize = 32;
+/// How long calls may still take to answer once stdin has ended. Python waits for all of them,
+/// however long their waits are.
+const EOF_GRACE: Duration = Duration::from_secs(10);
+/// Python reads a line of any length.
+const MAX_LINE: usize = 1024 * 1024;
+/// The calls a client may still cancel, by request id, and whether it has. As in Python only
+/// modern requests are listed: a cancelled legacy call is still answered.
+type Cancellable = Arc<Mutex<HashMap<String, bool>>>;
+
 pub fn run(owner: bool, participant: bool) -> Result<(), String> {
     let conn = Arc::new(crate::task_resources::Connection::new());
+    let cancellable = Cancellable::default();
+    let (calls, queue) = mpsc::channel::<(Value, Option<String>)>();
+    let queue = Arc::new(Mutex::new(queue));
+    // Nothing is sent on this channel: it closes when the last worker is gone.
+    let (working, finished) = mpsc::channel::<()>();
+    for _ in 0..WORKERS {
+        let (conn, cancellable) = (conn.clone(), cancellable.clone());
+        let (queue, working) = (queue.clone(), working.clone());
+        std::thread::spawn(move || {
+            let _working = working;
+            loop {
+                let next = queue.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                let Ok((r, key)) = next else { break };
+                let listed = || cancellable.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(key) = &key {
+                    let mut listed = listed();
+                    if listed.get(key) == Some(&true) {
+                        listed.remove(key);
+                        continue;
+                    }
+                }
+                let (reply, _) = respond(&conn, &r, owner, participant);
+                // Held over the write, so a cancellation is either seen here or came too late.
+                let mut listed = key.as_ref().map(|_| listed());
+                let cancelled = match (&mut listed, &key) {
+                    (Some(listed), Some(key)) => listed.remove(key) == Some(true),
+                    _ => false,
+                };
+                if !cancelled {
+                    // A client that stopped reading gets no reply; end of stdin ends the session.
+                    let _ = conn.write(&reply);
+                }
+            }
+        });
+    }
+    drop(working);
     let stdin = io::stdin();
     let mut input = stdin.lock();
     loop {
         let mut buf = Vec::new();
         let n = (&mut input)
-            .take(1024 * 1024 + 1)
+            .take(MAX_LINE as u64 + 1)
             .read_until(b'\n', &mut buf)
             .map_err(|e| e.to_string())?;
         if n == 0 {
             break;
         }
-        if n > 1024 * 1024 {
-            return Err("MCP input line too large".into());
+        if n > MAX_LINE {
+            if !buf.ends_with(b"\n") {
+                input.skip_until(b'\n').map_err(|e| e.to_string())?;
+            }
+            conn.write(&json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"MCP input line too large"}}))?;
+            continue;
         }
         if buf.iter().all(|b| b.is_ascii_whitespace()) {
             continue;
         }
-        let mut action = crate::task_resources::Action::None;
-        let response = match serde_json::from_slice::<Value>(&buf) {
-            Err(_) => Some(
-                json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}),
-            ),
-            Ok(r) => {
-                if !r.is_object()
-                    || r["jsonrpc"] != "2.0"
-                    || !r["method"].is_string()
-                    || r.get("id").is_some_and(|id| !valid_id(id))
-                {
-                    Some(
-                        json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}),
-                    )
-                } else if r.get("id").is_none() {
-                    None
-                } else {
-                    let id = &r["id"];
-                    let method = r["method"].as_str().unwrap_or("");
-                    let modern_enabled = std::env::var("AGENT_RELAY_MCP_SKILLS")
-                        .unwrap_or_else(|_| "1".into())
-                        == "1";
-                    let result = if method == "resources/subscribe" {
-                        match crate::task_resources::subscribe(&conn, &r) {
-                            Ok((value, next)) => {
-                                action = next;
-                                Ok(value)
-                            }
-                            Err(e) => Err(e),
-                        }
-                    } else if method == "resources/unsubscribe" {
-                        crate::task_resources::unsubscribe(&conn, &r)
-                    } else if method == "resources/templates/list" {
-                        crate::task_resources::templates(&r)
-                    } else if method == "resources/read"
-                        && r["params"]["uri"]
-                            .as_str()
-                            .is_none_or(|uri| uri.starts_with("relay://tasks"))
-                    {
-                        crate::task_resources::read(&r)
-                    } else {
-                        let listed =
-                            handle_context(&json!({"method":"tools/list"}), owner, participant)
-                                .unwrap();
-                        let tools = listed["tools"].as_array().unwrap();
-                        match crate::skills::handle(&r, tools) {
-                            Some(result) => result,
-                            None => handle_context(&r, owner, participant).map(|mut value| {
-                                if modern_enabled && crate::skills::modern(&r) {
-                                    value["resultType"] = json!("complete");
-                                    value["_meta"] = json!({"io.modelcontextprotocol/serverInfo":crate::skills::server_info()});
-                                }
-                                value
-                            }),
-                        }
-                    };
-                    let result = result.map(|mut value| {
-                        if modern_enabled
-                            && crate::skills::modern(&r)
-                            && matches!(method, "resources/templates/list" | "resources/read")
-                        {
-                            value["ttlMs"] = json!(0);
-                            value["cacheScope"] = json!("private");
-                            value["resultType"] = json!("complete");
-                            value["_meta"] = json!({"io.modelcontextprotocol/serverInfo":crate::skills::server_info()});
-                        }
-                        value
-                    });
-                    Some(match result {
-                        Ok(v) => json!({"jsonrpc":"2.0","id":id,"result":v}),
-                        Err((code, message)) => {
-                            let mut error = json!({"code":code,"message":message});
-                            if code == -32022 {
-                                error["data"] = json!({"requested":r["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"],"supported":["2026-07-28"]});
-                            }
-                            json!({"jsonrpc":"2.0","id":id,"error":error})
-                        }
-                    })
-                }
+        let r = match serde_json::from_slice::<Value>(&buf) {
+            Ok(r) => r,
+            Err(_) => {
+                conn.write(&json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}))?;
+                continue;
             }
         };
-        if let Some(v) = response {
-            conn.write(&v)?;
+        if !r.is_object()
+            || r["jsonrpc"] != "2.0"
+            || !r["method"].is_string()
+            || r.get("id").is_some_and(|id| !valid_id(id))
+        {
+            conn.write(&json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}))?;
+            continue;
+        }
+        let Some(id) = r.get("id") else {
+            if r["method"] == "notifications/cancelled" {
+                let mut listed = cancellable.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(cancelled) = listed.get_mut(&r["params"]["requestId"].to_string()) {
+                    *cancelled = true;
+                }
+            }
+            continue;
+        };
+        let key = (modern_enabled()
+            && crate::skills::modern(&r)
+            && (id.is_string() || id.is_i64() || id.is_u64()))
+        .then(|| id.to_string());
+        if let Some(key) = &key {
+            let mut listed = cancellable.lock().unwrap_or_else(|e| e.into_inner());
+            if listed.contains_key(key) {
+                drop(listed);
+                conn.write(&json!({"jsonrpc":"2.0","id":id,"error":{"code":-32600,"message":"Duplicate in-flight request ID"}}))?;
+                continue;
+            }
+            if r["method"] == "tools/call" {
+                listed.insert(key.clone(), false);
+            }
+        }
+        // Only tool calls can wait for long. Everything else is answered before the next line is
+        // read, so `initialize` is done before anything that follows it.
+        if r["method"] == "tools/call" {
+            calls.send((r, key)).map_err(|e| e.to_string())?;
+        } else {
+            let (reply, action) = respond(&conn, &r, owner, participant);
+            conn.write(&reply)?;
             crate::task_resources::emit(&conn, action);
         }
     }
+    drop(calls);
+    // Calls still running after this are cut off when the process exits.
+    let _ = finished.recv_timeout(EOF_GRACE);
     conn.close();
     Ok(())
 }
