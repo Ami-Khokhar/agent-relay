@@ -89,6 +89,7 @@ mod team_worktree;
 mod teams;
 mod update_drain;
 mod update_gate;
+mod workflow_events;
 mod workflow_run;
 mod workflow_spec;
 mod workflows;
