@@ -297,6 +297,14 @@ pub(crate) fn cwd_required(agent: &Value, task_cwd: Option<&str>) -> Option<Stri
     let cwd = task_cwd.filter(|c| !c.is_empty()).or_else(|| agent["cwd"].as_str());
     (agent["readOnly"]["sandbox"] == true && cwd.is_none_or(str::is_empty)).then(|| format!("agent {id} runs read-only tasks in a sandbox that protects the task's cwd; pass cwd, or set cwd on the agent"))
 }
+/// A team's channel opens the relay port, so the owner token must not be readable beside it.
+pub(crate) fn team_token_refusal(agent: &Value) -> Option<String> {
+    (agent["communication"] != "none"
+        && agent["readOnly"]["sandbox"] == true
+        && crate::sandbox::available()
+        && crate::sandbox::owner_token_in_environment())
+    .then(|| "The relay process has AGENT_RELAY_TOKEN or A2A_RELAY_TOKEN in its environment, so a sandboxed read-only team task could read the owner token now that the relay port is reachable. Start the relay with that variable unset and a token file, then retry.".to_owned())
+}
 /// A role's instructions share a command agent's command line with the caller's input.
 fn input_overflow(agent: &Value, role: Option<&Value>, body: &Value) -> Option<(u16, Value)> {
     let id = agent["id"].as_str().unwrap_or("");
@@ -334,6 +342,11 @@ fn entry_refusal(agent: &Value, data: &Value) -> Option<(String, String)> {
     let team = data.get("teamId").is_some();
     let role = agent.get("_role").filter(|_| !team);
     let input = data["input"].as_str().unwrap_or("");
+    if team && data["readOnly"] == true {
+        if let Some(message) = team_token_refusal(agent) {
+            return Some(("team_owner_token_exposed".into(), message));
+        }
+    }
     if let Err(refusal) = crate::agent_options::resolve(agent, &data["options"]) {
         return Some(coded(refusal));
     }
@@ -923,6 +936,8 @@ impl Engine {
             task.http = agent["type"] == "http";
             let data = task.data.clone();
             let pin = task.request["doorwayPin"].as_str().map(str::to_owned);
+            let doorway_state = (task.request["doorwayAuto"] == true)
+                .then(|| task.request["doorwayState"].clone());
             let cancel = task.cancel.clone();
             let delegator = task.delegator.clone();
             self.record_team(&data);
@@ -941,6 +956,9 @@ impl Engine {
             // The check above refused options this entry lacks.
             if let Ok(args) = crate::agent_options::resolve(&agent, &data["options"]) {
                 data["_extra_args"] = json!(args);
+            }
+            if let Some(state) = doorway_state {
+                data["_doorway_state"] = state;
             }
             if let Some(role) = team_role {
                 data["_team_role"] = role;

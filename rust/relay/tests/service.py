@@ -313,7 +313,10 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             {'id': 'readonly', 'type': 'stdio', 'command': sys.executable,
              'args': [str(readonly_worker)], 'readOnly': {'args': ['--read-only']}},
             {'id': 'sandboxed', 'type': 'stdio', 'command': sys.executable,
-             'args': [str(readonly_worker)], 'readOnly': {'args': ['--read-only'], 'sandbox': True}},
+             'args': [str(readonly_worker)], 'readOnly': {'args': ['--read-only'], 'sandbox': True},
+             'cwd': str(source_repo)},
+            {'id': 'rootless', 'type': 'stdio', 'command': sys.executable,
+             'args': [str(readonly_worker)], 'readOnly': {'sandbox': True}},
             {'id': 'echo', 'type': 'command', 'command': '/bin/echo'},
             {'id': 'fail', 'type': 'command', 'command': '/bin/false'},
             {'id': 'slow', 'type': 'command', 'command': '/bin/sh',
@@ -4265,12 +4268,16 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertFalse(reopened['closed'])
 
     def test_team_research_and_review_require_and_apply_readonly_profile(self):
-        status, body = self.request('POST', '/v1/tasks', {'agentId': 'sandboxed', 'input': 'x', 'readOnly': True})
+        # This relay holds the owner token in its environment, which a team's open port would expose.
         sandbox = sys.platform == 'darwin' and os.access('/usr/bin/sandbox-exec', os.X_OK)
-        self.assertEqual((status, body['error']), (400, 'cwd_required' if sandbox else 'read_only_unsupported'))
+        refusals = {
+            'echo': (400, 'read_only_unsupported'), 'http': (400, 'read_only_unsupported'),
+            'sandboxed': (409, 'team_owner_token_exposed') if sandbox else (400, 'read_only_unsupported'),
+            'rootless': (400, 'cwd_required' if sandbox else 'read_only_unsupported'),
+        }
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
         for purpose in ('research', 'review'):
-            for agent in ('echo', 'http', 'sandboxed', 'readonly', 'readonly-command'):
+            for agent in (*refusals, 'readonly', 'readonly-command'):
                 with self.subTest(purpose=purpose, agent=agent):
                     run = store.create_run('Read-only dispatch', 'lead', [{'id': 'worker', 'agentId': agent}])
                     run_id = run['id']
@@ -4279,9 +4286,8 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                     assignment = store.assign(run_id, 'lead', 'worker', 'Inspect', purpose=purpose)
                     status, result = self.request('POST', '/v1/teams/' + run_id + '/dispatch',
                                                   {'assignmentId': assignment, 'requestId': 'request'})
-                    if agent not in ('readonly', 'readonly-command'):
-                        self.assertEqual(status, 400, result)
-                        self.assertEqual(result['error'], 'read_only_unsupported')
+                    if agent in refusals:
+                        self.assertEqual((status, result['error']), refusals[agent], result)
                         self.assertEqual(store.list_attempts(run_id), [])
                         continue
                     self.assertEqual(status, 202, result)

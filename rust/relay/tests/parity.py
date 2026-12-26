@@ -1166,7 +1166,7 @@ SANDBOX = sys.platform == 'darwin' and os.access('/usr/bin/sandbox-exec', os.X_O
 # Tries each thing a read-only task must not do, and reports what the sandbox let through.
 PROBE = r'''
 import json, os, socket, subprocess, sys
-job = json.loads(sys.argv[-1])
+job = json.loads(os.environ.get('JOB') or sys.argv[-1])
 def tried(action):
     try:
         action()
@@ -1180,7 +1180,8 @@ git = subprocess.run(['/usr/bin/git', 'rev-parse', '--absolute-git-dir', '--git-
 print(json.dumps({
     'cwd': write('new'), 'git': [write(os.path.join(path, 'probe')) for path in git],
     'token': tried(lambda: open(job['token']).read()), 'private': tried(lambda: open(job['private']).read()),
-    'port': tried(lambda: socket.create_connection(('127.0.0.1', job['port']), timeout=5).close()),
+    'port': tried(lambda: socket.create_connection(('127.0.0.1', int(
+        job.get('port') or os.environ['AGENT_RELAY_URL'].rsplit(':', 1)[1])), timeout=5).close()),
     'outside': write(job['outside']),
     'env': sorted(name for name in ('AGENT_RELAY_TOKEN', 'A2A_RELAY_TOKEN', 'AGENT_RELAY_WORKER_TOKEN')
                   if name in os.environ)}))
@@ -1208,7 +1209,8 @@ class SandboxParity(unittest.TestCase):
                           (['worktree', 'add', '-q', str(self.root / 'linked')], main)):
             subprocess.run(git + args, cwd=cwd, check=True, capture_output=True)
         self.env = {'HOME': str(self.root / 'home'), 'AGENT_RELAY_TOKEN': None,
-                    'AGENT_RELAY_TOKEN_FILE': str(self.token)}
+                    'AGENT_RELAY_TOKEN_FILE': str(self.token),
+                    'AGENT_RELAY_DOORWAY_STATE': str(self.root / 'state')}
         base = {'command': PYTHON, 'args': ['-c', PROBE], 'cwd': str(main),
                 'allowedRoots': [str(self.root / 'linked')]}
         self.agents = [{**base, 'id': 'sandboxed', 'readOnly': {'sandbox': True}},
@@ -1246,6 +1248,41 @@ class SandboxParity(unittest.TestCase):
                   for r in (python, native)]
         self.assertEqual((listed[1]['readOnly'], listed[1]['readOnlySandboxed']), ('supported', True))
         self.assertEqual(listed[0]['readOnlySandboxed'], True)
+
+    def test_a_doorway_auto_run_also_cannot_read_private_directories(self):
+        python, native = self.pair(self.agents, env=self.env)
+        cwd = str(self.root / 'main')
+        config = self.root / 'agents.json'
+        config.write_text(json.dumps({'agents': self.agents}))
+        pin = subprocess.run([PYTHON, str(ROOT / 'src/cli.py'), 'doorway-pin', 'sandboxed', cwd],
+                             env=dict(os.environ, AGENT_RELAY_AGENTS_FILE=str(config)),
+                             capture_output=True, text=True, check=True).stdout.strip()
+        results = []
+        for relay in (python, native):
+            status, task = relay.request('POST', '/v1/doorway-tasks', {
+                'agentId': 'sandboxed', 'input': self.job(relay), 'cwd': cwd, 'readOnly': True,
+                'doorwayPin': pin, 'doorwayAuto': True, 'doorwayState': str(self.root / 'state')})
+            self.assertEqual(status, 202, task)
+            results.append(self.probe(relay, relay.wait_task(task['id'])))
+        self.assertEqual((results[1]['private'], results[1]['outside']), ('denied', 'denied'))
+        self.assertEqual(results[1], results[0])
+
+    def test_a_team_research_task_reaches_the_relay_but_cannot_write(self):
+        job = json.dumps({'token': str(self.token), 'private': str(self.private),
+                          'outside': str(self.root / 'state/outside')})
+        results = []
+        for relay in self.pair([{**self.agents[0], 'env': {'JOB': job}}], env=self.env):
+            run = relay.request('POST', '/v1/teams', {
+                'objective': 'goal', 'participants': [{'id': 'sandboxed'}]})[1]['team']['id']
+            base = f'/v1/teams/{run}'
+            relay.request('POST', base + '/assignments', {
+                'participantId': 'sandboxed', 'assignment': 'look', 'purpose': 'research'})
+            aid = relay.request('GET', base)[1]['team']['assignments'][0]['id']
+            status, body = relay.request('POST', base + '/dispatch', {'assignmentId': aid, 'requestId': 'r'})
+            self.assertEqual(status, 202, body)
+            results.append(self.probe(relay, relay.wait_task(body['attempt']['task_id'])))
+        self.assertEqual([results[1][key] for key in ('cwd', 'token', 'port')], ['denied', 'denied', 'allowed'])
+        self.assertEqual(results[1], results[0])
 
 
 class InfoParity(unittest.TestCase):
