@@ -38,6 +38,7 @@ class ToolParity(unittest.TestCase):
 
     agent = {'id': 'echo', 'command': PYTHON, 'args': ['-c', "print('done')"]}
     relay_env = {}
+    python_mcp = MCP_SERVER
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -54,7 +55,7 @@ class ToolParity(unittest.TestCase):
         base = {k: v for k, v in os.environ.items() if not k.startswith(('AGENT_RELAY_', 'A2A_'))}
         base.update(HOME=str(self.tmp), AGENT_RELAY_URL=self.relays[runtime].base,
                     AGENT_RELAY_TOKEN=TOKEN, AGENT_RELAY_AUTOSTART='0', **(env or {}))
-        command = [PYTHON, MCP_SERVER] if runtime == 'python' else [str(BINARY), 'mcp']
+        command = [PYTHON, self.python_mcp] if runtime == 'python' else [str(BINARY), 'mcp']
         request = {'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params or {}}
         done = subprocess.run(command, input=json.dumps(request) + '\n', env=base,
                               capture_output=True, text=True, timeout=30)
@@ -253,3 +254,96 @@ class WorkflowEventTools(ToolParity):
 
     def test_credentials_are_refused(self):
         self.assert_refused_to_credentials('wait_workflow_events', {'sessionId': 's'})
+
+
+RELEASE_TAG = 'https://github.com/Ami-Khokhar/agent-relay/releases/tag/'
+# Stands in for GitHub in the Python runtime: the same file the Rust one reads as its release feed.
+PYTHON_FEED = '''import json, os, runpy, sys
+sys.path.insert(0, %r)
+import release_discovery
+def fetch():
+    try:
+        return json.load(open(os.environ['AGENT_RELAY_RELEASE_FEED_DIR'] + '/releases.json'))
+    except ValueError:
+        raise release_discovery.DiscoveryError('release service returned invalid JSON')
+release_discovery.fetch_releases = fetch
+runpy.run_path(%r, run_name='__main__')
+'''
+
+
+class UpdateFeedbackTools(ToolParity):
+    DRAFT = {'category': 'crash', 'operation': 'delegate', 'system': 'macOS', 'version': '1.2.3',
+             'blockedAction': 'Relay dropped the call ~ * + & = # \u00e9 \U0001f600',
+             'workaround': 'Ran it again'}
+
+    def setUp(self):
+        super().setUp()
+        self.feed_dir = self.tmp.resolve() / 'feed'
+        self.feed_dir.mkdir(mode=0o700)
+        wrapper = self.tmp / 'mcp_with_feed.py'
+        wrapper.write_text(PYTHON_FEED % (str(ROOT / 'src'), MCP_SERVER))
+        self.python_mcp = str(wrapper)
+        self.feed_env = {'AGENT_RELAY_RELEASE_FEED_DIR': str(self.feed_dir),
+                         'AGENT_RELAY_RELEASE_TRUST_FILE': str(self.tmp / 'unused-trust')}
+
+    def release(self, tag, prerelease=False, body='notes'):
+        return {'tag_name': tag, 'draft': False, 'prerelease': prerelease,
+                'html_url': RELEASE_TAG + tag, 'body': body}
+
+    def test_definitions_match_python(self):
+        self.assert_same_definitions(['check_updates', 'prepare_feedback'])
+
+    def test_check_updates_answers_like_python(self):
+        for releases in ([], [self.release('v0.0.1')],
+                         [self.release('v99.0.0', body='a\u200b\x1b\n' + 'x' * 2100),
+                          self.release('v100.0.0-rc.1', True)],
+                         {'not': 'a list'}, 'broken'):
+            text = 'broken{' if releases == 'broken' else json.dumps(releases)
+            (self.feed_dir / 'releases.json').write_text(text)
+            if isinstance(releases, dict):
+                continue  # the list check belongs to the HTTP fetch, which the feed replaces
+            for args in ({}, {'includePrereleases': True}, {'includePrereleases': 'yes'},
+                         {'extra': 1}):
+                with self.subTest(releases=text[:40], args=args):
+                    python, rust = (self.call(runtime, 'check_updates', args, self.feed_env)
+                                    for runtime in RUNTIMES)
+                    self.assertEqual(rust, python)
+
+    def test_prepare_feedback_answers_like_python(self):
+        cases = [{}, {'extra': 1}, {'category': 'nope'}, {'operation': 'nope'},
+                 {'system': 'BeOS'}, {'blockedAction': None}, {'workaround': '   '},
+                 {'blockedAction': '  padded  '}, {'blockedAction': 'x' * 250},
+                 {'blockedAction': '\U0001f600' * 250}, {'blockedAction': 'x' * 251},
+                 {'workaround': 'tab\there'}, {'workaround': 'bidi\u202eflip'}, {'category': 7},
+                 {'category': 'incorrect_behavior'}]
+        cases += [{'version': v} for v in ('unknown', 'abcdef1', 'v1.0.0-rc.1+build.5', '01.0.0',
+                                           'latest', '', 'a' * 81, 'sk-' + 'a' * 20)]
+        cases += [{'blockedAction': text} for text in (
+            'AKIA' + 'A' * 16, '-----BEGIN ' + 'RSA ' + 'PRIVATE KEY-----',
+            'https://user:password@example.invalid/path', 'AWS_SECRET_ACCESS_KEY=synthetic',
+            'secret_key: synthetic', 'access_token_v2=synthetic', 'ghp_' + 'a' * 24,
+            'github_pat_' + 'a' * 24, 'xoxb-' + '1' * 12, 'Bearer ' + 'a' * 16,
+            'Bearer abc123', 'Bearer Bearer abc123', 'Bearer auth failed', 'the token expired')]
+        for change in cases:
+            args = dict(self.DRAFT, **change)
+            with self.subTest(change=change):
+                python, rust = (self.call(runtime, 'prepare_feedback', args) for runtime in RUNTIMES)
+                self.assertEqual(rust, python)
+                if str(change.get('blockedAction')).startswith(('AKIA', 'Bearer abc')):
+                    self.assertEqual(rust, (-32602, None))
+        # The messages name what was refused without repeating it.
+        for change in ({'version': 'latest'}, {'blockedAction': 'Bearer abc123'}, {'category': 'no'}):
+            params = {'name': 'prepare_feedback', 'arguments': dict(self.DRAFT, **change)}
+            python, rust = (self.rpc(runtime, 'tools/call', params)['error'] for runtime in RUNTIMES)
+            self.assertEqual(rust, python)
+
+    def test_workers_are_refused(self):
+        worker = {'AGENT_RELAY_WORKER_TOKEN': 'synthetic', 'AGENT_RELAY_PARENT_TASK_ID': 'synthetic'}
+        for name, args in (('check_updates', {}), ('prepare_feedback', self.DRAFT)):
+            self.assert_refused_to_credentials(name, args)
+            # Python lets a team participant call both; Rust keeps participants to team tools.
+            team = {'AGENT_RELAY_TEAM_TOKEN': 'synthetic'}
+            self.assertEqual(self.call('rust', name, args, dict(team, **self.feed_env)),
+                             (-32602, None))
+            self.assertEqual(self.call('rust', name, args, dict(worker, **self.feed_env)),
+                             (-32602, None))

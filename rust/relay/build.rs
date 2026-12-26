@@ -68,6 +68,7 @@ fn main() {
     watch(&manifest.join("src"));
     watch_tree(&root.join("skills/agent-relay"));
     watch_tree(&root.join("src/console"));
+    watch(&root.join("pyproject.toml"));
     let Some(top) = git(&root, &["rev-parse", "--show-toplevel"])
         .and_then(text)
         .and_then(|s| PathBuf::from(s).canonicalize().ok())
@@ -104,6 +105,7 @@ fn main() {
         "rust/relay/src",
         "skills/agent-relay",
         "src/console",
+        "pyproject.toml",
     ];
     let mut diff = vec![
         "diff",

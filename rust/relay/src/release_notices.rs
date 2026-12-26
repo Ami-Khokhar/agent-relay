@@ -110,6 +110,14 @@ fn feed_read(dir: &Path, name: &str, max: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// The release list from the controlled feed. `Ok(None)` = no feed configured.
+pub(crate) fn controlled_releases() -> Result<Option<Value>, String> {
+    let Some(dir) = controlled_feed_dir()? else { return Ok(None) };
+    feed_log(&dir, "lookup releases.json");
+    let bytes = feed_read(&dir, "releases.json", 512 * 1024)?;
+    crate::release_discovery::read_releases(std::io::Cursor::new(bytes)).map(Some)
+}
+
 /// Artifact bytes from the controlled feed, for post-approval staging
 /// verification only. Logs `artifact <name>` so tests can prove no
 /// artifact was read before consent. `Ok(None)` = no feed configured.
