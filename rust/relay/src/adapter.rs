@@ -159,10 +159,33 @@ pub fn steer_session(
         && v["eventId"].as_str() == Some(event_id);
     ok.then_some(v)
 }
+/// The task text as a worker receives it: a prepending role's instructions, then the input.
+pub(crate) fn composed_input(role: Option<&Value>, input: &str) -> String {
+    let Some(r) = role.filter(|r| r["delivery"] == "prepend") else {
+        return input.to_owned();
+    };
+    let header = r["inputHeader"]
+        .as_str()
+        .map(|s| format!("{s}\n\n"))
+        .unwrap_or_default();
+    format!(
+        "{}\n\n{header}{input}",
+        r["instructions"].as_str().unwrap_or("")
+    )
+}
 pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool) -> Value {
     let kind = agent["type"].as_str().unwrap_or("command");
+    let role = task.get("_team_role").or_else(|| agent.get("_role"));
+    let precomposed = task["_team_role_precomposed"].as_bool().unwrap_or(false);
+    let input = composed_input(
+        role.filter(|_| !precomposed),
+        task["input"].as_str().unwrap_or(""),
+    );
     if kind == "http" {
-        return crate::http_adapter::run(agent, task, cancel);
+        let mut task = task.clone();
+        task["input"] = json!(input);
+        task["role"] = role.cloned().unwrap_or(Value::Null);
+        return crate::http_adapter::run(agent, &task, cancel);
     }
     if kind != "command" && kind != "stdio" {
         return failed("Unsupported adapter");
@@ -191,22 +214,6 @@ pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool)
                 };
                 cmd.arg(s);
             }
-        }
-    }
-    let mut input = task["input"].as_str().unwrap_or("").to_owned();
-    let role = task.get("_team_role").or_else(|| agent.get("_role"));
-    if let Some(r) = role {
-        if r["delivery"] == "prepend" && !task["_team_role_precomposed"].as_bool().unwrap_or(false)
-        {
-            input = format!(
-                "{}\n\n{}{}",
-                r["instructions"].as_str().unwrap_or(""),
-                r["inputHeader"]
-                    .as_str()
-                    .map(|s| format!("{s}\n\n"))
-                    .unwrap_or_default(),
-                input
-            );
         }
     }
     if task["readOnly"].as_bool().unwrap_or(false) {

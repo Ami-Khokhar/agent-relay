@@ -1,3 +1,4 @@
+use sha2::{Digest, Sha256};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -229,6 +230,9 @@ fn make_room(s: &mut State, capacity: usize) -> bool {
         s.queue.retain(|id| s.tasks.contains_key(id));
     }
     true
+}
+fn default_timeout() -> u64 {
+    limit("AGENT_RELAY_TIMEOUT_MS", "A2A_RELAY_TIMEOUT_MS", 900000).max(1)
 }
 fn now() -> String {
     chrono::Utc::now().to_rfc3339()
@@ -494,6 +498,30 @@ impl Engine {
             team_writer: team_writer(state_dir.to_owned()),
             state_dir: state_dir.to_owned(),
         }))
+    }
+    /// A role's instructions share a command agent's command line with the caller's input.
+    fn input_overflow(&self, id: &str, role: Option<&Value>, body: &Value) -> Option<(u16, Value)> {
+        let agent = self.agents.iter().find(|a| a["id"] == id)?;
+        if agent["type"] != "command" {
+            return None;
+        }
+        let max = limit(
+            "AGENT_RELAY_MAX_COMMAND_INPUT_BYTES",
+            "A2A_RELAY_MAX_COMMAND_INPUT_BYTES",
+            65536,
+        )
+        .max(1) as usize;
+        let input = body["input"].as_str()?;
+        if input.len() > max {
+            return Some((413, json!({"error":"command_input_too_large"})));
+        }
+        let role = role?;
+        let size = crate::adapter::composed_input(Some(role), input).len();
+        (size > max).then(|| {
+            let id_role = role["id"].as_str().unwrap_or("");
+            let prompt = size - input.len();
+            (413, json!({"error":"role_input_too_large","message":format!("agent {id} carries role {id_role} and takes its input on its command line: {prompt} bytes of instructions plus this input need {size} bytes, over AGENT_RELAY_MAX_COMMAND_INPUT_BYTES ({max})")}))
+        })
     }
     fn record_team(&self, task: &Value) {
         if task["attemptId"].is_string() {
@@ -932,6 +960,14 @@ impl Engine {
             if body["input"].as_str().filter(|s| !s.is_empty()).is_none() {
                 return (400, json!({"error":"input_required"}));
             }
+            let role = self
+                .agents
+                .iter()
+                .find(|a| a["id"] == agent)
+                .and_then(|a| a.get("_role"));
+            if let Some(refusal) = self.input_overflow(agent, role, &body) {
+                return refusal;
+            }
             if body.get("timeoutMs").is_some()
                 && body["timeoutMs"].as_u64().filter(|n| *n > 0).is_none()
             {
@@ -1179,11 +1215,17 @@ impl Engine {
                     .find(|a| a["id"] == agent)
                     .and_then(|a| a.get("timeoutMs"))
                     .cloned()
-                    .unwrap_or(json!(900000));
+                    .unwrap_or(json!(default_timeout()));
             }
             if let Some(timeout) = policy.as_ref().and_then(|p| p["timeoutMs"].as_u64()) {
                 data["timeoutMs"] =
                     json!(data["timeoutMs"].as_u64().unwrap_or(timeout).min(timeout));
+            }
+            // Team prompts compose their participant's role themselves.
+            if let Some(role) = role.filter(|_| !matches!(context, RouteContext::Team(..))) {
+                data["role"] = role["id"].clone();
+                let digest = Sha256::digest(role["instructions"].as_str().unwrap_or("").as_bytes());
+                data["rolePromptSha256"] = json!(format!("{digest:x}")[..12]);
             }
             data["id"] = json!(id);
             if data.get("rootTaskId").is_none() {
