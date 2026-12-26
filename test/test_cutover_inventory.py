@@ -135,10 +135,13 @@ class RustReplacementPin(unittest.TestCase):
                 self.assertIn(phrase, doc_text())
 
     def test_default_ports_that_collide_are_the_ones_listed(self):
-        self.assertIn("port=43125\n", read("scripts/install-native-service.sh"))
+        installer = read("scripts/install-native-service.sh")
+        self.assertIn("port=43131\n", installer)
+        self.assertIn("/healthz", installer)
         self.assertIn('serve.add_argument("--port", default=43125',
                       read("src/funnel_doorway.py"))
-        self.assertIn("default port 43125 is also the default port", doc_text())
+        self.assertIn("The default port is 43131", doc_text())
+        self.assertIn("waits about ten seconds for `GET /healthz`", doc_text())
 
     def test_nothing_else_uses_the_consoles_default_port(self):
         consoles = {"rust/relay/src/console_server.rs", "src/owner_console.py"}

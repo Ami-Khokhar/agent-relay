@@ -402,6 +402,8 @@ mod tests {
                 &fake.join("launchctl"),
                 "#!/bin/sh\ncase \"$*\" in *\"/com.agent-relay.native\") exit 1;; esac\nexit 0\n",
             );
+            // The installer probes the port: silent before the definition, then healthy.
+            write_exe(&fake.join("curl"), "#!/bin/sh\nfor f in \"$HOME\"/.config/systemd/user/agent-relay-native.service \"$HOME\"/Library/LaunchAgents/com.agent-relay.native.plist; do [ ! -e \"$f\" ] || exit 0; done\nexit 7\n");
             if cfg!(target_os = "linux") && os == "Darwin" {
                 write_exe(&fake.join("stat"),"#!/bin/sh\ncase \"$2\" in %u) exec /usr/bin/stat -c %u \"$3\";; %Lp) exec /usr/bin/stat -c %a \"$3\";; %z) exec /usr/bin/stat -c %s \"$3\";; esac\nexit 1\n");
             } else if cfg!(target_os = "macos") && os == "Linux" {
