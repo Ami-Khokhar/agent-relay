@@ -42,7 +42,7 @@
 #   AGENT_RELAY_UPDATE_INTERVAL_SECS  release-check timer period (default 21600 = 6 h)
 set -euo pipefail
 
-TARGET_DIR="${AGENT_RELAY_DIR:-$HOME/.local/share/agent-relay}"
+TARGET_DIR="${AGENT_RELAY_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)}"
 UPDATE_LABEL="com.agent-relay.update"
 ARTIFACTS_LABEL="com.agent-relay.artifacts"
 UPDATE_INTERVAL="${AGENT_RELAY_UPDATE_INTERVAL_SECS:-21600}"
@@ -59,6 +59,8 @@ WITH_UPDATE_TIMER=1
 UPDATE_TIMER_ONLY=0
 UNINSTALL=0
 DOCTOR=0
+RUNTIME="${AGENT_RELAY_RUNTIME:-auto}"
+NATIVE_HANDLED=0
 for arg in "$@"; do
   case "$arg" in
     --with-update-timer) ;;
@@ -66,6 +68,7 @@ for arg in "$@"; do
     --update-timer-only) UPDATE_TIMER_ONLY=1 ;;
     --uninstall) UNINSTALL=1 ;;
     --doctor) DOCTOR=1 ;;
+    --python) RUNTIME=python ;;
     *) echo "warning: unknown argument: $arg" >&2 ;;
   esac
 done
@@ -75,6 +78,64 @@ if [ "$UPDATE_TIMER_ONLY" = "1" ] && {
    }; then
   echo "error: --update-timer-only cannot be combined with --no-update-timer, --doctor, or --uninstall" >&2
   exit 1
+fi
+
+for key in AGENT_RELAY_WORKER_TOKEN AGENT_RELAY_TEAM_TOKEN AGENT_RELAY_PARENT_TASK_ID; do
+  if [ "${!key+x}" ]; then echo "error: owner context required" >&2; exit 1; fi
+done
+if [ "$UPDATE_TIMER_ONLY" = 0 ] && [ "$DOCTOR" = 0 ]; then
+  for switched in "$HOME/.local/state/agent-relay-switch/record.json" "$HOME/.config/systemd/user/agent-relay-native-switched.service" "$HOME/Library/LaunchAgents/com.agent-relay.native.switched.plist"; do
+    if [ -e "$switched" ] || [ -L "$switched" ]; then
+      echo 'error: switched service exists; use the native installer switch-back first' >&2; exit 1
+    fi
+  done
+fi
+
+case "$RUNTIME" in auto|python|native) ;; *) echo "error: AGENT_RELAY_RUNTIME must be auto, native, or python" >&2; exit 1 ;; esac
+if [ "$UPDATE_TIMER_ONLY" = 0 ]; then
+  case "$(uname -s)" in
+    Linux) legacy_unit="$HOME/.config/systemd/user/agent-relay.service"; native_unit="$HOME/.config/systemd/user/agent-relay-native.service" ;;
+    Darwin) legacy_unit="$HOME/Library/LaunchAgents/com.agent-relay.plist"; native_unit="$HOME/Library/LaunchAgents/com.agent-relay.native.plist" ;;
+    *) legacy_unit=; native_unit= ;;
+  esac
+  if [ -n "$native_unit" ] && { [ -e "$native_unit" ] || [ -L "$native_unit" ]; }; then
+    if [ "$RUNTIME" = python ] && [ "$DOCTOR" = 0 ] && [ "$UNINSTALL" = 0 ]; then
+      echo "error: native service exists; uninstall it before selecting Python" >&2; exit 1
+    fi
+    RUNTIME=native
+  elif [ "$RUNTIME" = auto ]; then
+    if [ -n "$legacy_unit" ] && { [ -e "$legacy_unit" ] || [ -L "$legacy_unit" ]; }; then RUNTIME=python
+    elif [ -e "$COMMAND" ] || [ -L "$COMMAND" ]; then
+      if [ ! -L "$COMMAND" ] && [ "$(sed -n '1p' "$COMMAND")" = '#!/bin/sh' ] &&
+         { [ "$(sed -n '2p' "$COMMAND")" = '# installed by agent-relay scripts/install-service.sh' ] || [[ "$(sed -n '2p' "$COMMAND")" = exec\ *src/cli.py* ]]; }; then RUNTIME=python
+      else echo "error: $COMMAND belongs to another installation; refusing to replace it" >&2; exit 1; fi
+    elif [ -n "$native_unit" ]; then RUNTIME=native
+    else RUNTIME=python; fi
+  fi
+  if [ "$RUNTIME" = python ] && [ "$DOCTOR" = 0 ] && [ "$UNINSTALL" = 0 ] && [ -n "$legacy_unit" ] && { [ -e "$legacy_unit" ] || [ -L "$legacy_unit" ]; }; then
+    if [ -L "$legacy_unit" ] || ! grep -q 'src/server.py' "$legacy_unit"; then
+      echo "error: $legacy_unit is not a recognized Python service; refusing to replace it" >&2; exit 1
+    fi
+  fi
+  if [ "$RUNTIME" = native ]; then
+    if [ -n "$legacy_unit" ] && { [ -e "$legacy_unit" ] || [ -L "$legacy_unit" ]; }; then
+      echo "error: an existing Python service must be switched explicitly; no service was changed" >&2; exit 1
+    fi
+    if [ "$DOCTOR" = 0 ] && [ "$UNINSTALL" = 0 ] && [ "$WITH_UPDATE_TIMER" = 0 ]; then
+      for timer in "$HOME/.config/systemd/user/agent-relay-update.timer" "$HOME/.config/systemd/user/agent-relay-update.service" "$HOME/Library/LaunchAgents/com.agent-relay.update.plist"; do
+        if [ -e "$timer" ] || [ -L "$timer" ]; then
+          echo 'error: an existing release timer needs migration; rerun without --no-update-timer' >&2; exit 1
+        fi
+      done
+    fi
+    action=install
+    [ "$DOCTOR" = 0 ] || action=doctor
+    [ "$UNINSTALL" = 0 ] || action=uninstall
+    "$(dirname "${BASH_SOURCE[0]}")/install-default-native.sh" "$action" "$TARGET_DIR" "$PORT"
+    [ "$action" = install ] || exit 0
+    NATIVE_HANDLED=1
+    if [ "$WITH_UPDATE_TIMER" = 1 ]; then UPDATE_TIMER_ONLY=1; fi
+  fi
 fi
 
 # One loopback TCP probe, bounded so a doctor run never hangs. Exit 0 only
@@ -119,7 +180,7 @@ fi
 # Install and uninstall apply one ownership rule: a file this installer did
 # not write is never replaced or removed. Refuse before touching the service,
 # so a foreign agent-relay program is neither destroyed nor reported installed.
-if [ "$UNINSTALL" = "0" ] && [ "$UPDATE_TIMER_ONLY" = "0" ]; then
+if [ "$UNINSTALL" = "0" ] && [ "$UPDATE_TIMER_ONLY" = "0" ] && [ "$NATIVE_HANDLED" = "0" ]; then
   if [ -L "$COMMAND" ]; then
     echo "error: $COMMAND is a symlink, not the installer's wrapper; refusing to replace it" >&2
     exit 1
@@ -267,7 +328,7 @@ if [ -n "${AGENT_RELAY_PATH:-}" ]; then
 fi
 
 # Timer-only migration never enters the full service install.
-if [ "$UPDATE_TIMER_ONLY" = "0" ]; then
+if [ "$UPDATE_TIMER_ONLY" = "0" ] && [ "$NATIVE_HANDLED" = "0" ]; then
 mkdir -p "$LOG_DIR"
 
 if [ "$(uname -s)" = "Darwin" ]; then

@@ -15,17 +15,42 @@
 #
 # Flags:
 #   --install-skill      same as AGENT_RELAY_INSTALL_SKILL=1
+#   --python             print instructions for the legacy Python runtime
 set -euo pipefail
 
 REPO_URL="${AGENT_RELAY_REPO:-https://github.com/Ami-Khokhar/agent-relay.git}"
 TARGET_DIR="${AGENT_RELAY_DIR:-$HOME/.local/share/agent-relay}"
 INSTALL_SKILL="${AGENT_RELAY_INSTALL_SKILL:-0}"
+RUNTIME="${AGENT_RELAY_RUNTIME:-}"
 for arg in "$@"; do
   case "$arg" in
     --install-skill) INSTALL_SKILL=1 ;;
+    --python) RUNTIME=python ;;
     *) echo "warning: unknown argument: $arg" >&2 ;;
   esac
 done
+
+case "$RUNTIME" in
+  ""|auto|native|python) ;;
+  *) echo "error: AGENT_RELAY_RUNTIME must be auto, native, or python" >&2; exit 1 ;;
+esac
+# Match the service installer's runtime selection, including existing wrappers.
+case "$(uname -s)" in
+  Linux) legacy_unit="$HOME/.config/systemd/user/agent-relay.service"; native_unit="$HOME/.config/systemd/user/agent-relay-native.service" ;;
+  Darwin) legacy_unit="$HOME/Library/LaunchAgents/com.agent-relay.plist"; native_unit="$HOME/Library/LaunchAgents/com.agent-relay.native.plist" ;;
+  *) legacy_unit=; native_unit= ;;
+esac
+if [ -n "$native_unit" ] && { [ -e "$native_unit" ] || [ -L "$native_unit" ]; }; then
+  RUNTIME=native
+elif [ -z "$RUNTIME" ] || [ "$RUNTIME" = auto ]; then
+  if { [ -n "$legacy_unit" ] && { [ -e "$legacy_unit" ] || [ -L "$legacy_unit" ]; }; } || [ -e "$HOME/.local/bin/agent-relay" ] || [ -L "$HOME/.local/bin/agent-relay" ]; then
+    RUNTIME=python
+  elif [ -n "$native_unit" ]; then
+    RUNTIME=native
+  else
+    RUNTIME=python
+  fi
+fi
 
 # 1. Python 3.9+
 if ! command -v python3 >/dev/null 2>&1; then
@@ -116,7 +141,20 @@ if [ "$INSTALL_SKILL" = "1" ]; then
   done
 fi
 
-MCP_CMD="$PYTHON $SRC/src/mcp_server.py"
+if [ "$RUNTIME" = python ]; then
+  MCP_PROGRAM="$PYTHON"
+  MCP_ARG="$SRC/src/mcp_server.py"
+  START_CMD="python3 $SRC/src/server.py"
+  PREFERENCES_CMD="python3 $SRC/src/cli.py preferences configure"
+  INSTALL_CMD="AGENT_RELAY_DIR=$(printf %q "$SRC") bash $(printf %q "$SRC/scripts/install-service.sh") --python"
+else
+  MCP_PROGRAM="$HOME/.local/bin/agent-relay"
+  MCP_ARG="mcp"
+  START_CMD="$MCP_PROGRAM serve"
+  PREFERENCES_CMD="$MCP_PROGRAM preferences configure"
+  INSTALL_CMD="AGENT_RELAY_RUNTIME=native AGENT_RELAY_DIR=$(printf %q "$SRC") bash $(printf %q "$SRC/scripts/install-service.sh")"
+fi
+MCP_CMD="\"$MCP_PROGRAM\" \"$MCP_ARG\""
 
 # Artifacts are an HTTP surface, not an MCP server, so they get a URL block
 # beside the MCP registration instead of a client entry. A checkout without the
@@ -136,33 +174,31 @@ fi
 cat <<EOF
 
 Next steps:
-  # Configure delegation preferences:
-  python3 "$SRC/src/cli.py" preferences configure
   # 1. edit the registry to register your target harnesses:
   #      $USER_CONFIG
   #    (or $SRC/config/agents.json)
-  # 2. start the HTTP service (core):
-  python3 $SRC/src/server.py
-  # 3. keep it running across reboots:
-  bash $SRC/scripts/install-service.sh
+  # 2. install and start the service:
+  $INSTALL_CMD
+  # 3. configure delegation preferences:
+  $PREFERENCES_CMD
 
-Register the MCP server (absolute paths; HTTP starts on demand):
+Register the MCP server after installing the service (HTTP starts on demand):
   Claude Code:
     claude mcp add --scope user agent-relay -e A2A_RELAY_URL=http://127.0.0.1:43124 -- $MCP_CMD
   Codex (~/.codex/config.toml):
     [mcp_servers.agent-relay]
-    command = "$PYTHON"
-    args = ["$SRC/src/mcp_server.py"]
+    command = "$MCP_PROGRAM"
+    args = ["$MCP_ARG"]
     env = { A2A_RELAY_URL = "http://127.0.0.1:43124" }
   OpenCode (opencode.json):
-    { "mcp": { "agent-relay": { "type": "local", "command": ["$PYTHON", "$SRC/src/mcp_server.py"],
+    { "mcp": { "agent-relay": { "type": "local", "command": ["$MCP_PROGRAM", "$MCP_ARG"],
       "environment": { "A2A_RELAY_URL": "http://127.0.0.1:43124" }, "enabled": true } } }
   Pi / generic JSON:
-    { "mcpServers": { "agent-relay": { "command": "$PYTHON",
-      "args": ["$SRC/src/mcp_server.py"], "env": { "A2A_RELAY_URL": "http://127.0.0.1:43124" } } } }
+    { "mcpServers": { "agent-relay": { "command": "$MCP_PROGRAM",
+      "args": ["$MCP_ARG"], "env": { "A2A_RELAY_URL": "http://127.0.0.1:43124" } } } }
   omp (~/.omp/agent/mcp.json):
-    { "mcpServers": { "agent-relay": { "command": "$PYTHON",
-      "args": ["$SRC/src/mcp_server.py"], "env": { "A2A_RELAY_URL": "http://127.0.0.1:43124" } } } }
+    { "mcpServers": { "agent-relay": { "command": "$MCP_PROGRAM",
+      "args": ["$MCP_ARG"], "env": { "A2A_RELAY_URL": "http://127.0.0.1:43124" } } } }
 
 $ARTIFACTS_BLOCK
 

@@ -313,6 +313,7 @@ class OnboardingPin(unittest.TestCase):
             config.write_text("{}", encoding="utf-8")
             env = base_env(home)
             env["AGENT_RELAY_SOURCE"] = str(ROOT)
+            env["AGENT_RELAY_RUNTIME"] = "python"
             env["AGENT_RELAY_SKIP_SELF_TEST"] = "1"
             result = run(["bash", ROOT / "skills/agent-relay/scripts/setup.sh",
                           "--bogus-typo"], env)
@@ -324,13 +325,10 @@ class OnboardingPin(unittest.TestCase):
             self.assertFalse((home / ".config/systemd").exists())
 
 
-class NativeNotDefaultPin(unittest.TestCase):
-    def test_default_installer_installs_python_runtime_not_native(self):
-        # Finding 6 (#717): exercise the default launch path, not file
-        # absence. The no-flag install runs in a temp HOME with fake
-        # launchctl/systemctl shims first on PATH, so no real service
-        # manager is touched. The optional native installer/binary may
-        # exist in the checkout; the default must still select Python.
+class NativeDefaultPin(unittest.TestCase):
+    def test_default_installer_installs_native_runtime(self):
+        # Exercise the no-flag launch path in a temp HOME with fake service
+        # managers, so no real service manager is touched.
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp) / "home"
             home.mkdir()
@@ -359,17 +357,16 @@ class NativeNotDefaultPin(unittest.TestCase):
             self.assertTrue(definitions,
                             "default install wrote no service/unit in temp HOME")
             joined = "\n".join(definitions.values())
-            self.assertIn(str(ROOT / "src/server.py"), joined)
-            self.assertIn("release_discovery.py", joined)
-            self.assertNotIn("agent-relay-native", joined)
+            self.assertIn("agent-relay-native", joined)
+            self.assertIn("native", joined)
+            self.assertIn(".local/share/agent-relay-native", joined)
             self.assertNotIn("install-native-service", joined)
             wrapper = home / ".local/bin/agent-relay"
             self.assertTrue(wrapper.is_file(),
                             "default install wrote no agent-relay command")
             # The installer %q-escapes the checkout path in the wrapper.
             wrapper_text = wrapper.read_text(encoding="utf-8").replace("\\ ", " ")
-            self.assertIn(str(ROOT / "src/cli.py"), wrapper_text)
-            self.assertNotIn("native", wrapper_text)
+            self.assertIn("native default installer", wrapper_text)
             info = run([wrapper, "info"], env)
             self.assertEqual(info.returncode, 0, info.stdout + info.stderr)
             self.assertIn("relay: http://127.0.0.1:43124", info.stdout)
