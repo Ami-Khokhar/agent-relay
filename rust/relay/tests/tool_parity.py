@@ -472,3 +472,83 @@ class AdminReload(ToolParity):
             relay.request('DELETE', '/v1/tasks/' + task['id'])
             return seen
         self.assertEqual(flow('rust'), flow('python'))
+
+
+class WorkflowStepFields(ToolParity):
+    """A step's `options`, `cwd` and `readOnly` reach its task, or are refused, as in Python."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        (self.root / 'work').mkdir()
+        (self.root / 'link').symlink_to(self.root / 'work')
+        script = 'import os,sys; print(os.path.basename(os.getcwd()), sys.argv[1:])'
+        worker = {'command': PYTHON, 'args': ['-c', script], 'allowedRoots': [str(self.root)],
+                  'options': {'mode': {'fast': ['--fast']}}}
+        self.agent = [dict(worker, id='echo', readOnly={'args': ['--ro'], 'inputSeparator': '--'}),
+                      dict(worker, id='plain')]
+        super().setUp()
+
+    def step(self, agent='echo', **extra):
+        return dict({'id': 'a', 'agentId': agent, 'input': 'x'}, **extra)
+
+    def finish(self, relay, status, run):
+        self.assertIn(status, (200, 202), run)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            run = relay.request('GET', '/v1/workflows/' + run['id'])[1]
+            if run['status'] not in ('queued', 'running'):
+                return run['status'], [(s['status'], s.get('error'), s.get('output')) for s in run['steps']]
+            time.sleep(.05)
+        self.fail('the run never ended: %s' % run)
+
+    def test_step_fields_reach_the_task_like_python(self):
+        def flow(runtime):
+            relay = self.relays[runtime]
+            spec = {'steps': [self.step(cwd=str(self.root / 'link'), options={'mode': 'fast'}, readOnly=True),
+                              self.step(id='b', options={}, readOnly=False)]}
+            return self.finish(relay, *relay.request('POST', '/v1/workflows', spec))
+        rust = flow('rust')
+        self.assertIn("work ['--fast', '--ro', '--', 'x']", rust[1][0][2])
+        self.assertEqual(rust, flow('python'))
+
+    def test_bad_step_fields_refuse_the_run_like_python(self):
+        cases = [{'cwd': ''}, {'cwd': 1}, {'cwd': 'a\0b'}, {'cwd': '/'}, {'cwd': str(self.root / 'missing')},
+                 {'options': []}, {'options': {'mode': 1}}, {'options': {'': 'fast'}},
+                 {'readOnly': 'yes'}, {'readOnly': None}]
+
+        def flow(runtime):
+            return [self.relays[runtime].request('POST', '/v1/workflows', {'steps': [self.step(**case)]})
+                    for case in cases]
+        self.assertEqual(flow('rust'), flow('python'))
+
+    def test_a_step_its_agent_cannot_honor_fails_without_running_like_python(self):
+        def flow(runtime):
+            relay = self.relays[runtime]
+            seen = [self.finish(relay, *relay.request('POST', '/v1/workflows', {'steps': [step]}))
+                    for step in (self.step('plain', readOnly=True), self.step(options={'mode': 'slow'}))]
+            self.assertEqual(relay.request('GET', '/v1/tasks')[1]['tasks'], [])
+            return seen
+        self.assertEqual(flow('rust'), flow('python'))
+
+    def test_replay_and_resume_keep_the_step_fields_like_python(self):
+        def flow(runtime):
+            relay = self.relays[runtime]
+            # The pattern fails the step, so the resume has to run it again.
+            step = self.step(cwd=str(self.root / 'work'), readOnly=True, failIfOutputMatches='ro')
+            spec = {'requestId': 'once', 'steps': [step]}
+            status, run = relay.request('POST', '/v1/workflows', spec)
+            seen = [self.finish(relay, status, run)]
+            for change in ({'cwd': str(self.root / 'link')}, {'readOnly': False}, {'cwd': str(self.root)}):
+                status, body = relay.request('POST', '/v1/workflows', dict(spec, steps=[dict(step, **change)]))
+                seen.append((status, body.get('error') if status == 409 else body['id'] == run['id']))
+            plain = {'requestId': 'plain', 'steps': [self.step()]}
+            first = relay.request('POST', '/v1/workflows', plain)[1]['id']
+            status, again = relay.request('POST', '/v1/workflows', {**plain, 'steps': [self.step(readOnly=False)]})
+            seen.append((status, again['id'] == first))
+            seen.append(self.finish(relay, *relay.request('POST', '/v1/workflows/%s/resume' % run['id'])))
+            return seen
+        rust = flow('rust')
+        self.assertIn("'--ro'", rust[-1][1][0][2])
+        self.assertEqual(rust, flow('python'))

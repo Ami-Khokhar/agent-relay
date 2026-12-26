@@ -434,11 +434,13 @@ pub fn route(
             return (400, err("invalid_request", &e));
         }
         let (_, agents) = engine.route("GET", "/v1/agents", &BTreeMap::new(), Value::Null, None);
-        for s in body["steps"].as_array().unwrap() {
-            if !agents["agents"]
+        // As src/workflows.py compares replays: the real directory, and no readOnly when false.
+        let mut body = body.clone();
+        for (position, s) in body["steps"].as_array_mut().unwrap().iter_mut().enumerate() {
+            let Some(agent) = agents["agents"]
                 .as_array()
-                .is_some_and(|a| a.iter().any(|x| x["id"] == s["agentId"]))
-            {
+                .and_then(|a| a.iter().find(|x| x["id"] == s["agentId"]))
+            else {
                 return (
                     400,
                     err(
@@ -450,6 +452,29 @@ pub fn route(
                         ),
                     ),
                 );
+            };
+            if let Err((code, message)) = crate::workflow_spec::step_fields(s, position) {
+                return (400, err(code, &message));
+            }
+            if !s["cwd"].is_null() {
+                match crate::engine::resolve_cwd(agent, &s["cwd"]) {
+                    Ok(cwd) => s["cwd"] = json!(cwd),
+                    Err((status, mut refusal)) => {
+                        let id = s["id"].as_str().unwrap_or("");
+                        let message = refusal["message"].as_str().unwrap_or("");
+                        refusal["message"] = json!(match refusal["error"].as_str() {
+                            Some("cwd_not_allowed") => format!(
+                                "Step {id}: cwd is not inside an allowed root for agent {}",
+                                s["agentId"].as_str().unwrap_or("")
+                            ),
+                            _ => format!("Step {id}: {message}"),
+                        });
+                        return (status, refusal);
+                    }
+                }
+            }
+            if s["readOnly"] == false {
+                s.as_object_mut().unwrap().remove("readOnly");
             }
         }
         if let Some(request) = body["requestId"].as_str() {
@@ -462,7 +487,7 @@ pub fn route(
                     if let Ok(bytes) = std::fs::read(path) {
                         if let Ok(saved) = serde_json::from_slice::<Value>(&bytes) {
                             if saved["requestId"].as_str() == Some(request) {
-                                if saved["_requested_spec"] != *body {
+                                if saved["_requested_spec"] != body {
                                     return (409, json!({"error":"idempotency_conflict"}));
                                 }
                                 if let Some(id) = saved["id"].as_str() {
