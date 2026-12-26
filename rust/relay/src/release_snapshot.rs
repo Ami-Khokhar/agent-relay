@@ -345,6 +345,18 @@ pub(crate) fn remove_snapshot(state: &Path, transaction_id: &str) -> Result<(), 
 pub(crate) fn restore_snapshot(state: &Path, data: &Path, transaction_id: &str, agents_json: Option<&Path>) -> Result<Value, String> {
     let manifest = verify_snapshot(state, transaction_id)?;
     let dir = snapshot_dir(state, transaction_id);
+    for name in DB_NAMES {
+        // A killed build's logs would be replayed onto the restored file, and a
+        // database the snapshot lacks was created by the candidate.
+        let saved = manifest["entries"].as_array().unwrap().iter().any(|e| e["path"] == name);
+        for suffix in ["-journal", "-wal", "-shm", ""] {
+            if saved && suffix.is_empty() { continue; }
+            match fs::remove_file(data.join(format!("{name}{suffix}"))) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("cannot remove {name}{suffix}; refusing restore")),
+                _ => {}
+            }
+        }
+    }
     for entry in manifest["entries"].as_array().unwrap() {
         let rel = entry["path"].as_str().unwrap();
         let kind = entry["kind"].as_str().unwrap_or("");
@@ -352,13 +364,6 @@ pub(crate) fn restore_snapshot(state: &Path, data: &Path, transaction_id: &str, 
             continue;
         }
         let dest = if kind == "sqlite" {
-            // Left behind by a killed build, these would be replayed onto the restored file.
-            for suffix in ["-wal", "-shm"] {
-                match fs::remove_file(data.join(format!("{rel}{suffix}"))) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("cannot remove {rel}{suffix}; refusing restore")),
-                    _ => {}
-                }
-            }
             data.join(rel)
         } else if rel == "agents.json" {
             match agents_json {
@@ -484,17 +489,37 @@ mod tests {
     }
 
     #[test]
-    fn restore_discards_the_write_ahead_log_of_a_crashed_build() {
+    fn restore_discards_what_a_killed_build_left_beside_the_database() {
+        // Each script leaves an unfinished transaction whose log SQLite replays on the next open.
+        for (log, script) in [
+            ("-journal", "CREATE TABLE big(v); INSERT INTO big SELECT zeroblob(2000) FROM (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<200) SELECT i FROM n); PRAGMA cache_size=1; BEGIN; UPDATE big SET v=randomblob(2000);"),
+            ("-wal", "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; UPDATE t SET v='migrated';"),
+        ] {
+            let f = Fixture::new();
+            f.create(2, &[2]).unwrap();
+            let (path, log) = (f.data.join("executions.sqlite3"), f.data.join(format!("executions.sqlite3{log}")));
+            let db = rusqlite::Connection::open(&path).unwrap();
+            db.execute_batch(script).unwrap();
+            let killed = (fs::read(&path).unwrap(), fs::read(&log).unwrap());
+            drop(db);
+            fs::write(&path, killed.0).unwrap();
+            fs::write(&log, killed.1).unwrap();
+            restore_snapshot(&f.state, &f.data, "tx-1", None).unwrap();
+            let db = rusqlite::Connection::open(&path).unwrap();
+            assert_eq!(db.query_row("SELECT v FROM t WHERE id='id-1'", [], |r| r.get::<_, String>(0)).unwrap(), "before");
+            drop(db);
+            assert!(fs::read(&path).unwrap() == fs::read(snapshot_dir(&f.state, "tx-1").join("executions.sqlite3")).unwrap(), "{log:?} was replayed");
+        }
+    }
+
+    #[test]
+    fn restore_removes_a_database_the_prior_release_never_had() {
         let f = Fixture::new();
         f.create(2, &[2]).unwrap();
-        let db = rusqlite::Connection::open(f.data.join("executions.sqlite3")).unwrap();
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; UPDATE t SET v='migrated';").unwrap();
-        std::mem::forget(db); // a killed process never removes its log
-        assert!(f.data.join("executions.sqlite3-wal").exists());
+        fs::write(f.data.join("teams.sqlite3"), b"written by the candidate").unwrap();
         restore_snapshot(&f.state, &f.data, "tx-1", None).unwrap();
-        assert!(!f.data.join("executions.sqlite3-wal").exists() && !f.data.join("executions.sqlite3-shm").exists());
-        let db = rusqlite::Connection::open(f.data.join("executions.sqlite3")).unwrap();
-        assert_eq!(db.query_row("SELECT v FROM t WHERE id='id-1'", [], |r| r.get::<_, String>(0)).unwrap(), "before");
+        assert!(!f.data.join("teams.sqlite3").exists());
+        assert!(f.data.join("intake-queue.sqlite3").exists(), "queued work is not the candidate's");
     }
 
     #[test]
