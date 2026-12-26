@@ -7,6 +7,7 @@ import pty
 import re
 import select
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -31,7 +32,23 @@ class ConsoleTests(unittest.TestCase):
             with socket.socket() as sock:
                 sock.bind(('127.0.0.1', 0))
                 port = sock.getsockname()[1]
-            command = [str(BINARY), 'console', '--inbox-state', str(inbox), '--local-state', str(local), '--port', str(port)]
+            team_dir = root / 'team'
+            team_dir.mkdir(mode=0o700)
+            team_db = team_dir / 'teams.sqlite3'
+            with sqlite3.connect(team_db) as db:
+                db.executescript("""
+                    CREATE TABLE runs(id TEXT, phase TEXT, updated INTEGER);
+                    CREATE TABLE events(seq INTEGER, id TEXT, run_id TEXT, thread_id TEXT, kind TEXT, actor TEXT, body TEXT);
+                    CREATE TABLE user_questions(event_id TEXT, answer_event_id TEXT);
+                    CREATE TABLE assignments(id TEXT,run_id TEXT,participant_id TEXT,updated REAL,dependencies TEXT,revision INTEGER);
+                    CREATE TABLE attempts(id TEXT,assignment_id TEXT,assignment_revision INTEGER,updated REAL,status TEXT);
+                    INSERT INTO runs VALUES('team1','build',1);
+                    INSERT INTO events VALUES(1,'q1','team1',NULL,'user_question','lead','Choose a release date');
+                    INSERT INTO events VALUES(2,'q2','team1',NULL,'user_question','lead','Already answered');
+                    INSERT INTO events VALUES(3,'peer','team1','thread1','question','worker','private peer text');
+                    INSERT INTO user_questions VALUES('q1',NULL),('q2','answer');
+                """)
+            command = [str(BINARY), 'console', '--team-db', str(team_db), '--inbox-state', str(inbox), '--local-state', str(local), '--port', str(port)]
             env = os.environ.copy()
             for key in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID'):
                 env.pop(key, None)
@@ -80,6 +97,9 @@ class ConsoleTests(unittest.TestCase):
                 self.assertEqual(status, 200, body)
                 data = json.loads(body)
                 self.assertEqual(data['profiles'], ['safe'])
+                self.assertEqual(data['questions'], [{'id': 'q1', 'teamId': 'team1', 'question': 'Choose a release date'}])
+                self.assertNotIn('private peer text', body.decode())
+                self.assertNotIn('Already answered', body.decode())
                 self.assertFalse(data['capabilities']['keysWrite'])
                 self.assertFalse(data['capabilities']['jobDeny'])
                 self.assertEqual(request('POST', api + '/keys', {}, {'Origin': origin, 'Cookie': cookie, 'X-Console-CSRF': csrf})[0], 403)
