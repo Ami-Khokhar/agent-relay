@@ -50,6 +50,19 @@ fn run_configure(root: &Path, path_env: &str, registry: &Path, input: &str) -> O
     child.wait_with_output().unwrap()
 }
 fn text(out: &Output) -> String { format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)) }
+fn run_configure_custom(bin: &Path, cwd: &Path, home: &Path, path_env: &str, registry: Option<&Path>, input: &str) -> Output {
+    let mut cmd = Command::new(bin);
+    cmd.args(["setup", "--configure"]).current_dir(cwd).env("PATH", path_env).env("HOME", home)
+        .env_remove("AGENT_RELAY_AGENTS_FILE").env_remove("A2A_AGENTS_FILE")
+        .env_remove("AGENT_RELAY_WORKER_TOKEN").env_remove("AGENT_RELAY_TEAM_TOKEN")
+        .env_remove("AGENT_RELAY_PARENT_TASK_ID").env_remove("A2A_RELAY_WORKER_TOKEN")
+        .env_remove("A2A_RELAY_TEAM_TOKEN").env_remove("A2A_RELAY_PARENT_TASK_ID")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let Some(reg) = registry { cmd.env("AGENT_RELAY_AGENTS_FILE", reg); }
+    let mut child = cmd.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    child.wait_with_output().unwrap()
+}
 
 fn registry(registry: &Path) -> Value { serde_json::from_str(&fs::read_to_string(registry).unwrap()).unwrap() }
 fn agent<'a>(root: &'a Value, id: &str) -> &'a Value {
@@ -272,4 +285,43 @@ fn generated_profiles_launch_through_daemon_with_exact_binding_args() {
     let log = fs::read_to_string(server._root.0.join("fake.log")).unwrap();
     assert!(log.contains("pi <--print> <--provider> <local> <--model> <fast-model> <hello-pi-input>"), "{log}");
     assert!(log.contains("opencode <run> <--model> <local/oc-model> <hello-opencode-input>"), "{log}");
+}
+
+#[test]
+fn configure_uses_existing_checkout_registry_instead_of_shadowing_it_with_a_user_file() {
+    let root = temp("checkout-reg");
+    let fake_bin = write_fake(&root.0.join("bin"), &root.0.join("fake.log"), false);
+    let checkout = root.0.join("checkout");
+    for d in ["rust/relay", "config", "bin", "workspace", "home"] { fs::create_dir_all(checkout.join(d)).unwrap(); }
+    fs::write(checkout.join("rust/relay/Cargo.toml"), "").unwrap();
+    let checkout_reg = checkout.join("config/agents.json");
+    let original = json!({"roles": {"worker": {"description": "Worker", "prompt": "Work."}}, "agents": [{"id": "checkout-only", "command": "/bin/echo", "cwd": root.0.to_str().unwrap(), "roles": ["worker"]}]});
+    fs::write(&checkout_reg, original.to_string()).unwrap();
+    let copied = checkout.join("bin/agent-relay");
+    fs::copy(env!("CARGO_BIN_EXE_agent-relay"), &copied).unwrap();
+    fs::set_permissions(&copied, fs::Permissions::from_mode(0o755)).unwrap();
+    let path_env = format!("{}:/usr/bin:/bin", fake_bin.display());
+    let out = run_configure_custom(&copied, &checkout.join("workspace"), &checkout.join("home"), &path_env, None, "y\n1\n\ny\n1\n\ny\n");
+    assert!(out.status.success(), "{}", text(&out));
+    let shown = text(&out);
+    assert!(shown.contains(&format!("registry: {}", checkout_reg.display())), "{shown}");
+    let saved = registry(&checkout_reg);
+    assert_eq!(saved["roles"], original["roles"]);
+    assert_eq!(agent(&saved, "checkout-only"), &original["agents"][0]);
+    assert_eq!(agent(&saved, "pi")["harness"], "pi");
+    assert_eq!(agent(&saved, "opencode")["harness"], "opencode");
+    let user_reg = checkout.join("home/.config/agent-relay/agents.json");
+    assert!(!user_reg.exists(), "configure created a higher-priority user registry that would hide checkout agents");
+
+    // An existing user registry still wins, matching the daemon's precedence.
+    fs::create_dir_all(user_reg.parent().unwrap()).unwrap();
+    let user_original = json!({"agents": [{"id": "user-only", "command": "/bin/echo"}]});
+    fs::write(&user_reg, user_original.to_string()).unwrap();
+    let checkout_before = fs::read(&checkout_reg).unwrap();
+    let picked = run_configure_custom(&copied, &checkout.join("workspace"), &checkout.join("home"), &path_env, None, "n\nn\n");
+    assert!(picked.status.success(), "{}", text(&picked));
+    let picked_text = text(&picked);
+    assert!(picked_text.contains(&format!("registry: {}", user_reg.display())), "{picked_text}");
+    assert_eq!(fs::read(&checkout_reg).unwrap(), checkout_before);
+    assert_eq!(registry(&user_reg), user_original);
 }

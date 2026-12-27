@@ -39,7 +39,18 @@ fn registry_path() -> Result<PathBuf, String> {
     }
     let home = std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_absolute())
         .ok_or("HOME must be an absolute path to find ~/.config/agent-relay/agents.json")?;
-    Ok(home.join(".config/agent-relay/agents.json"))
+    let user = home.join(".config/agent-relay/agents.json");
+    if user.exists() {
+        return Ok(user);
+    }
+    // Match service precedence: an existing checkout registry outranks a new
+    // user file, so onboarding cannot shadow previously registered agents.
+    let checkout = std::env::current_exe().ok()
+        .and_then(|exe| std::fs::canonicalize(exe).ok())
+        .and_then(|exe| crate::client::checkout(&exe))
+        .map(|dir| dir.join("config/agents.json"))
+        .filter(|path| path.exists());
+    Ok(checkout.unwrap_or(user))
 }
 fn load(path: &Path) -> Result<Value, String> {
     if !path.exists() { return Ok(json!({"agents": []})); }
@@ -105,35 +116,61 @@ fn parse_opencode(text: &str) -> Vec<(String, String)> {
             .then(|| (provider.to_owned(), model.to_owned()))
     }).collect()
 }
-fn catalog(harness: &str, exe: &Path) -> Result<Vec<(String, String)>, String> {
+fn kill_group(pid: u32) {
+    #[cfg(unix)]
+    unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+}
+fn wait_reader(reader: &std::thread::JoinHandle<Vec<u8>>, until: Instant) -> bool {
+    while !reader.is_finished() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    reader.is_finished()
+}
+fn catalog_with_timeout(harness: &str, exe: &Path, timeout: Duration) -> Result<Vec<(String, String)>, String> {
     let args: &[&str] = if harness == "pi" { &["--list-models"] } else { &["models"] };
     let mut cmd = Command::new(exe);
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).process_group(0);
     let mut child = cmd.spawn().map_err(|e| format!("cannot run {}: {e}", exe.display()))?;
+    let pid = child.id();
     let mut stdout = child.stdout.take().expect("piped stdout");
     let reader = std::thread::spawn(move || {
         let mut bytes = Vec::new();
         let _ = stdout.by_ref().take(CATALOG_LIMIT + 1).read_to_end(&mut bytes);
         bytes
     });
-    let deadline = Instant::now() + CATALOG_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
-        if let Ok(Some(status)) = child.try_wait() { break Some(status); }
+        if let Ok(Some(status)) = child.try_wait() { break status; }
         if Instant::now() >= deadline {
-            unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+            kill_group(pid);
             let _ = child.wait();
-            return Err(format!("{harness} catalog timed out after {}s", CATALOG_TIMEOUT.as_secs()));
+            return Err(format!("{harness} catalog timed out after {}s", timeout.as_secs()));
         }
         std::thread::sleep(Duration::from_millis(10));
     };
+    if !status.success() {
+        kill_group(pid);
+        let _ = wait_reader(&reader, Instant::now() + Duration::from_millis(250));
+        if reader.is_finished() { let _ = reader.join(); }
+        return Err(format!("{harness} catalog exited with {status}"));
+    }
+    // The child may have exited while a descendant still holds stdout open.
+    // Bound the drain by the same deadline and then kill the process group.
+    if !wait_reader(&reader, deadline) {
+        kill_group(pid);
+        let _ = wait_reader(&reader, Instant::now() + Duration::from_millis(250));
+        if reader.is_finished() { let _ = reader.join(); }
+        return Err(format!("{harness} catalog timed out after {}s", timeout.as_secs()));
+    }
     let bytes = reader.join().unwrap_or_default();
     if bytes.len() as u64 > CATALOG_LIMIT { return Err(format!("{harness} catalog output exceeded {} bytes", CATALOG_LIMIT)); }
-    let Some(status) = status else { return Err(format!("{harness} catalog did not finish")) };
-    if !status.success() { return Err(format!("{harness} catalog exited with {status}")); }
     let text = String::from_utf8_lossy(&bytes);
     let models = if harness == "pi" { parse_pi(&text) } else { parse_opencode(&text) };
     if models.is_empty() { return Err(format!("{harness} catalog listed no models (unparseable or empty output)")); }
     Ok(models)
+}
+fn catalog(harness: &str, exe: &Path) -> Result<Vec<(String, String)>, String> {
+    catalog_with_timeout(harness, exe, CATALOG_TIMEOUT)
 }
 fn select_models(lines: &mut Lines, harness: &str, models: &[(String, String)]) -> Vec<(String, String)> {
     loop {
@@ -279,4 +316,23 @@ pub fn run() -> Result<(), String> {
     let count = save(&path, root, profiles)?;
     println!("saved {count} profile(s) to {}", path.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn catalog_times_out_when_descendant_keeps_stdout_open() {
+        let dir = std::env::temp_dir().join(format!("relay-catalog-hang-{}-{}", std::process::id(), Instant::now().elapsed().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("pi");
+        std::fs::write(&script, "#!/bin/sh\n(sleep 5) &\nprintf 'provider model\\nlocal fast-model\\n'\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = Instant::now();
+        let err = catalog_with_timeout("pi", &script, Duration::from_millis(300)).unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(2), "catalog blocked {:?}", started.elapsed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
