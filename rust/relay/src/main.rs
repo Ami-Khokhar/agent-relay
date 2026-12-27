@@ -25,6 +25,7 @@ mod events;
 mod feedback;
 mod file_lock;
 mod history_git;
+mod harness_setup;
 mod peer_delivery;
 mod peers;
 mod remote_tasks;
@@ -141,6 +142,9 @@ enum Command {
         /// Also copy the agent-relay skill into each client's skill folder
         #[arg(long)]
         install_skill: bool,
+        /// Discover local pi/opencode harnesses and save provider-backed profiles after confirmation
+        #[arg(long)]
+        configure: bool,
     },
     Preferences(preferences_cli::Preferences),
     Release {
@@ -1068,9 +1072,13 @@ fn run_with(
             preferences_cli::run(p)?;
             return Ok(());
         }
-        Command::Setup { install_skill } => {
+        Command::Setup { install_skill, configure } => {
             owner()?;
-            setup::run(install_skill)?;
+            if configure {
+                harness_setup::run()?;
+            } else {
+                setup::run(install_skill)?;
+            }
             return Ok(());
         }
         Command::Mcp => {
