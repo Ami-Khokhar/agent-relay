@@ -20,6 +20,15 @@ class PreferencesTest(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
+    def test_checkpoint_interval_defaults_to_900_seconds_15_minutes(self):
+        self.assertEqual(prefs.effective()["checkpointIntervalSeconds"], 900)
+        self.assertEqual(prefs.effective()["checkpointIntervalMinutes"], 15)
+        prefs.set_policy({"checkpointIntervalSeconds": 60})
+        self.assertEqual(prefs.effective()["checkpointIntervalSeconds"], 60)
+        self.assertEqual(prefs.effective()["checkpointIntervalMinutes"], 1)
+        with self.assertRaises(ValueError):
+            prefs.set_policy({"checkpointIntervalSeconds": 5})
+
     def test_reads_do_not_create_state_and_return_defaults(self):
         self.assertFalse(prefs.configured())
         self.assertEqual(prefs.effective()["concurrency"], 3)
