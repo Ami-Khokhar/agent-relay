@@ -110,8 +110,10 @@ moves without this document changing with it.
   `doorway-pin`, `sessions`, `preferences`, `status`, `history`, `usage`,
   `inbox`.
 - **Rust replacement:** the `agent-relay` binary has all eight, plus `serve`,
-  `mcp`, `setup`, `inspect`, `release`, `console`, `doorway`. `setup` links
-  `~/.local/bin/agent-relay` to the binary it runs from.
+  `mcp`, `setup`, `inspect`, `release`, `console`, `doorway`, `diagnose`.
+  `diagnose` reports caller connectivity, daemon health and one worker's
+  readiness with a safe next action; it never starts a relay by itself. `setup`
+  links `~/.local/bin/agent-relay` to the binary it runs from.
 - **State location:** token `~/.config/agent-relay/token` (or
   `AGENT_RELAY_TOKEN_FILE`); ledger
   `~/.local/state/agent-relay/executions.sqlite3`.
