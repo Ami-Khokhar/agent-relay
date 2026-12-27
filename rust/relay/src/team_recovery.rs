@@ -546,8 +546,13 @@ pub fn decide_with_policy(state: &Path, registry: &[Value], run: &str, body: &Va
             // Terminal states first; an existing successor is idempotent.
             if offer["state"] == "successor_created" {
                 if let Some(succ_id) = offer["successorAttemptId"].as_str() {
-                    let succ = view["attempts"].as_array().and_then(|xs| xs.iter().find(|a| a["id"] == succ_id)).cloned().unwrap_or(Value::Null);
-                    return (200, json!({"offer":offer,"attempt":succ,"duplicate":true}));
+                    // A racing decision can observe the successor committed after
+                    // our initial snapshot, so read the attempt from fresh state.
+                    let fresh = crate::team_db::open_read(state.join("teams.sqlite3")).ok().and_then(|db| crate::teams::snapshot(&db, run, true).ok().flatten());
+                    let succ = fresh.as_ref().and_then(|v| v["attempts"].as_array()).and_then(|xs| xs.iter().find(|a| a["id"] == succ_id)).cloned().unwrap_or(Value::Null);
+                    if !succ.is_null() {
+                        return (200, json!({"offer":offer,"attempt":succ,"duplicate":true}));
+                    }
                 }
                 return err409("recovery_already_resolved", "Recovery already produced a successor");
             }
