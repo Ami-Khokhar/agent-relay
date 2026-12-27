@@ -533,6 +533,21 @@ reports can only be computed when adapters report structured token counts, so
 coverage may be incomplete. Conversation cursors are tied to their filters;
 task cursors are positions in the ordered task records.
 
+## Task outputs (paginated)
+
+When a task exposes an output reference (`refId`), inspect it before
+reading: call MCP `inspect_output {refId}` (or
+`GET /v1/output-references/{refId}/metadata`) for `byteLen`, `version`,
+`contentType`, `truncated`/`complete` and `expiresAt`. Then read with
+`read_output_page {refId, offset, limit}` (or `?offset=&limit=`), following
+`nextOffset` until `eof`. Offsets and limits are bytes. A page may split a
+UTF-8 character, so concatenate `contentBase64` bytes across pages and
+decode at the end; never decode each page separately. `limit=0` and
+`offset > byteLen` are invalid; `offset == byteLen` is an empty EOF page.
+A reference or ID alone grants nothing: the relay re-checks your scope,
+expiry and revocation on every page, so a cancelled worker loses access
+immediately. Never ask for a whole output in one call.
+
 ## Task lifecycle
 
 Statuses: `queued` → `running` → one of `completed`, `failed`, `timed_out`, `cancelled`.

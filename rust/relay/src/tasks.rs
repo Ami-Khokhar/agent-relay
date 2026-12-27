@@ -41,6 +41,18 @@ pub fn tools() -> Vec<Value> {
             vec![],
         ),
         (
+            "inspect_output",
+            "Inspect a task output reference: size, type, version, completeness and expiry. Call before reading pages.",
+            json!({"refId":{"type":"string","minLength":1,"maxLength":128}}),
+            vec!["refId"],
+        ),
+        (
+            "read_output_page",
+            "Read one bounded byte page of a task output. Offsets/limits are bytes. Concatenate contentBase64 across pages before decoding; a page may split a UTF-8 sequence. Follow nextOffset until eof.",
+            json!({"refId":{"type":"string","minLength":1,"maxLength":128},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1}}),
+            vec!["refId"],
+        ),
+        (
             "get_delegation_policy",
             "Read delegation policy for a scope",
             json!({"workspace":{"type":"string"},"sessionId":{"type":"string"},"taskId":{"type":"string"}}),
@@ -147,7 +159,8 @@ pub fn call(name: &str, args: &Map<String, Value>, schema: &Value) -> Result<Val
                     k,
                     if k == "workspace" {
                         4096
-                    } else if ["agentId", "taskId", "sessionId", "requestId"].contains(&k.as_str())
+                    } else if ["agentId", "taskId", "sessionId", "requestId", "refId"]
+                        .contains(&k.as_str())
                     {
                         128
                     } else {
@@ -162,7 +175,12 @@ pub fn call(name: &str, args: &Map<String, Value>, schema: &Value) -> Result<Val
                 }
             }
             "integer" => {
-                if v.as_u64().filter(|n| *n > 0).is_none() {
+                let ok = if k == "offset" {
+                    v.as_u64().is_some()
+                } else {
+                    v.as_u64().filter(|n| *n > 0).is_some()
+                };
+                if !ok {
                     return Err(invalid(format!("{k} must be a positive integer")));
                 }
             }
@@ -211,6 +229,34 @@ pub fn call(name: &str, args: &Map<String, Value>, schema: &Value) -> Result<Val
             ("GET", String::new())
         }
         "cancel_task" => ("DELETE", format!("/v1/tasks/{}", id())),
+        "inspect_output" => (
+            "GET",
+            format!(
+                "/v1/output-references/{}/metadata",
+                enc(args["refId"].as_str().unwrap())
+            ),
+        ),
+        "read_output_page" => {
+            let mut q = Vec::new();
+            if let Some(o) = args.get("offset") {
+                q.push(format!("offset={}", o.as_u64().unwrap()));
+            }
+            if let Some(l) = args.get("limit") {
+                q.push(format!("limit={}", l.as_u64().unwrap()));
+            }
+            (
+                "GET",
+                format!(
+                    "/v1/output-references/{}{}",
+                    enc(args["refId"].as_str().unwrap()),
+                    if q.is_empty() {
+                        String::new()
+                    } else {
+                        format!("?{}", q.join("&"))
+                    }
+                ),
+            )
+        }
         "list_tasks" => {
             if let Some(s) = args.get("status") {
                 if ![
@@ -361,7 +407,7 @@ mod tests {
     use super::*;
     #[test]
     fn schemas_and_validation() {
-        assert_eq!(tools().len(), 8);
+        assert_eq!(tools().len(), 10);
         assert!(call("delegate", &Map::new(), &tools()[1]).is_err());
         assert!(call(
             "list_agents",

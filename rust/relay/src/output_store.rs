@@ -11,10 +11,13 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
 };
 
 pub const POLICY_ENV: &str = "AGENT_RELAY_OUTPUT_STORE";
@@ -22,6 +25,8 @@ pub const QUOTA_ENV: &str = "AGENT_RELAY_OUTPUT_STORE_MAX_BYTES";
 pub const DEFAULT_QUOTA: u64 = 64 * 1024 * 1024;
 pub const KINDS: [&str; 4] = ["owner", "delegator", "task", "worker"];
 pub const MAX_PAGE: usize = 1024 * 1024;
+pub const DEFAULT_PAGE: usize = 64 * 1024;
+pub const DEFAULT_CONTENT_TYPE: &str = "application/octet-stream";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -70,12 +75,16 @@ pub struct ObjectMeta {
     pub truncated: bool,
     pub sha256: String,
     pub created_at: String,
+    pub content_type: String,
+    pub expires_at: Option<String>,
 }
 impl ObjectMeta {
     pub fn to_json(&self, ref_id: Option<&str>) -> Value {
-        json!({"objectId":self.object_id,"refId":ref_id,"taskId":self.task_id,
+        json!({"objectId":self.object_id,"version":self.object_id,"refId":ref_id,"taskId":self.task_id,
           "attemptId":self.attempt_id,"delegator":self.delegator,"byteLen":self.byte_len,
-          "truncated":self.truncated,"sha256":self.sha256,"createdAt":self.created_at})
+          "truncated":self.truncated,"complete":!self.truncated,"sha256":self.sha256,
+          "createdAt":self.created_at,"contentType":self.content_type,"type":self.content_type,
+          "expiresAt":self.expires_at})
     }
 }
 #[derive(Clone, Debug)]
@@ -86,6 +95,56 @@ pub struct Reference {
     pub scope_id: String,
     pub created_by: String,
     pub created_at: String,
+    pub revoked: bool,
+}
+
+/// One bounded byte page. Offsets and limits are in bytes, never chars.
+#[derive(Clone, Debug)]
+pub struct Page {
+    pub reference: Reference,
+    pub meta: ObjectMeta,
+    pub offset: u64,
+    pub limit: usize,
+    pub bytes: Vec<u8>,
+    pub next_offset: Option<u64>,
+    pub eof: bool,
+}
+impl Page {
+    pub fn to_json(&self) -> Value {
+        let mut v = self.reference.to_json(&self.meta);
+        v["offset"] = json!(self.offset);
+        v["limit"] = json!(self.limit);
+        v["bytesReturned"] = json!(self.bytes.len());
+        v["byteLenReturned"] = json!(self.bytes.len());
+        v["nextOffset"] = json!(self.next_offset);
+        v["eof"] = json!(self.eof);
+        v["contentBase64"] = json!(base64_of(&self.bytes));
+        // Decoded text only when this exact slice is valid UTF-8; a page may
+        // end mid-sequence, so clients must concatenate bytes and decode then.
+        v["text"] = match std::str::from_utf8(&self.bytes) {
+            Ok(t) => json!(t),
+            Err(_) => Value::Null,
+        };
+        v
+    }
+}
+fn base64_of(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+fn check_live(m: &ObjectMeta, r: &Reference) -> Result<(), String> {
+    if r.revoked {
+        return Err("forbidden: reference revoked".into());
+    }
+    if let Some(exp) = &m.expires_at {
+        let expired = chrono::DateTime::parse_from_rfc3339(exp)
+            .map(|t| t <= chrono::Utc::now().fixed_offset())
+            .unwrap_or(true);
+        if expired {
+            return Err("expired: output expired".into());
+        }
+    }
+    Ok(())
 }
 impl Reference {
     pub fn to_json(&self, m: &ObjectMeta) -> Value {
@@ -126,8 +185,28 @@ pub struct OutputStore {
     inner: Mutex<Inner>,
     mode: Mode,
     quota: u64,
+    range_bytes_read: AtomicU64,
 }
 
+fn ensure_column(db: &Connection, table: &str, column: &str, decl: &str) -> Result<(), String> {
+    let mut stmt = db
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| e.to_string())?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    drop(stmt);
+    if !cols.iter().any(|c| c == column) {
+        db.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"),
+            [],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
 pub fn policy_from_env() -> Mode {
     match std::env::var(POLICY_ENV).or_else(|_| std::env::var("A2A_RELAY_OUTPUT_STORE")) {
         Ok(v) if v.eq_ignore_ascii_case("persistent") => Mode::Persistent,
@@ -151,10 +230,13 @@ fn meta(row: &rusqlite::Row) -> rusqlite::Result<ObjectMeta> {
         truncated: row.get::<_, i64>(5)? != 0,
         sha256: row.get(6)?,
         created_at: row.get(7)?,
+        content_type: row.get(8)?,
+        expires_at: row.get(9)?,
     })
 }
-const META_SQL: &str = "SELECT object_id,task_id,attempt_id,delegator,byte_len,truncated,sha256,created_at FROM objects";
-const REF_SQL: &str = "SELECT ref_id,object_id,scope_kind,scope_id,created_by,created_at FROM refs";
+const META_SQL: &str = "SELECT object_id,task_id,attempt_id,delegator,byte_len,truncated,sha256,created_at,content_type,expires_at FROM objects";
+const REF_SQL: &str =
+    "SELECT ref_id,object_id,scope_kind,scope_id,created_by,created_at,revoked FROM refs";
 
 #[allow(dead_code)]
 impl OutputStore {
@@ -167,6 +249,7 @@ impl OutputStore {
                 inner: Mutex::new(Inner::Transient { objects: HashMap::new(), refs: HashMap::new() }),
                 mode,
                 quota,
+                range_bytes_read: AtomicU64::new(0),
             });
         }
         let dir = state_dir.join("outputs");
@@ -184,8 +267,11 @@ impl OutputStore {
              CREATE TABLE IF NOT EXISTS refs(ref_id TEXT PRIMARY KEY,object_id TEXT NOT NULL REFERENCES objects(object_id),scope_kind TEXT NOT NULL,scope_id TEXT NOT NULL,created_by TEXT NOT NULL,created_at TEXT NOT NULL,UNIQUE(object_id,scope_kind,scope_id));",
         )
         .map_err(|e| e.to_string())?;
+        ensure_column(&db, "objects", "content_type", "TEXT NOT NULL DEFAULT 'application/octet-stream'")?;
+        ensure_column(&db, "objects", "expires_at", "TEXT")?;
+        ensure_column(&db, "refs", "revoked", "INTEGER NOT NULL DEFAULT 0")?;
         reconcile(&db, &objects_dir)?;
-        Ok(Self { inner: Mutex::new(Inner::Persistent { objects_dir, db }), mode, quota })
+        Ok(Self { inner: Mutex::new(Inner::Persistent { objects_dir, db }), mode, quota, range_bytes_read: AtomicU64::new(0) })
     }
     pub fn is_persistent(&self) -> bool {
         self.mode == Mode::Persistent
@@ -195,7 +281,13 @@ impl OutputStore {
     pub fn publish(&self, task_id: &str, attempt_id: &str, delegator: &str, bytes: &[u8], truncated: bool) -> Result<ObjectMeta, String> {
         self.publish_with(task_id, attempt_id, delegator, bytes, truncated, FailPoint::None)
     }
+    pub fn publish_typed(&self, task_id: &str, attempt_id: &str, delegator: &str, bytes: &[u8], truncated: bool, content_type: &str, expires_at: Option<&str>) -> Result<ObjectMeta, String> {
+        self.publish_inner(task_id, attempt_id, delegator, bytes, truncated, FailPoint::None, content_type, expires_at)
+    }
     pub fn publish_with(&self, task_id: &str, attempt_id: &str, delegator: &str, bytes: &[u8], truncated: bool, fail: FailPoint) -> Result<ObjectMeta, String> {
+        self.publish_inner(task_id, attempt_id, delegator, bytes, truncated, fail, DEFAULT_CONTENT_TYPE, None)
+    }
+    fn publish_inner(&self, task_id: &str, attempt_id: &str, delegator: &str, bytes: &[u8], truncated: bool, fail: FailPoint, content_type: &str, expires_at: Option<&str>) -> Result<ObjectMeta, String> {
         for (v, name) in [(task_id, "taskId"), (attempt_id, "attemptId"), (delegator, "delegator")] {
             if v.is_empty() || v.len() > 512 {
                 return Err(format!("invalid_request: bad {name}"));
@@ -225,6 +317,12 @@ impl OutputStore {
             truncated,
             sha256: sha(bytes),
             created_at: now(),
+            content_type: if content_type.is_empty() {
+                DEFAULT_CONTENT_TYPE.into()
+            } else {
+                content_type.into()
+            },
+            expires_at: expires_at.map(str::to_owned),
         };
         match &mut *inner {
             Inner::Transient { objects, .. } => {
@@ -257,7 +355,7 @@ impl OutputStore {
                 if let Some(r) = refs.values().find(|r| r.object_id == object_id && r.scope_kind == scope_kind && r.scope_id == scope_id) {
                     return Ok(r.clone());
                 }
-                let r = Reference { ref_id: uuid::Uuid::new_v4().to_string(), object_id: object_id.into(), scope_kind: scope_kind.into(), scope_id: scope_id.into(), created_by: created_by.into(), created_at: now() };
+                let r = Reference { ref_id: uuid::Uuid::new_v4().to_string(), object_id: object_id.into(), scope_kind: scope_kind.into(), scope_id: scope_id.into(), created_by: created_by.into(), created_at: now(), revoked: false };
                 refs.insert(r.ref_id.clone(), r.clone());
                 Ok(r)
             }
@@ -272,8 +370,8 @@ impl OutputStore {
                 if let Some(r) = existing {
                     return Ok(r);
                 }
-                let r = Reference { ref_id: uuid::Uuid::new_v4().to_string(), object_id: object_id.into(), scope_kind: scope_kind.into(), scope_id: scope_id.into(), created_by: created_by.into(), created_at: now() };
-                db.execute("INSERT INTO refs VALUES(?1,?2,?3,?4,?5,?6)", params![r.ref_id, r.object_id, r.scope_kind, r.scope_id, r.created_by, r.created_at])
+                let r = Reference { ref_id: uuid::Uuid::new_v4().to_string(), object_id: object_id.into(), scope_kind: scope_kind.into(), scope_id: scope_id.into(), created_by: created_by.into(), created_at: now(), revoked: false };
+                db.execute("INSERT INTO refs(ref_id,object_id,scope_kind,scope_id,created_by,created_at,revoked) VALUES(?1,?2,?3,?4,?5,?6,0)", params![r.ref_id, r.object_id, r.scope_kind, r.scope_id, r.created_by, r.created_at])
                     .map_err(|e| e.to_string())?;
                 Ok(r)
             }
@@ -286,7 +384,64 @@ impl OutputStore {
             return Err("forbidden: reference scope".into());
         }
         let m = get_meta_inner(&inner, &r.object_id)?.ok_or("not_found: object")?;
+        check_live(&m, &r)?;
         Ok((r, m))
+    }
+    /// Inspect metadata on demand. Checks scope, revocation and expiry.
+    pub fn inspect(
+        &self,
+        ref_id: &str,
+        principal: &Principal,
+    ) -> Result<(Reference, ObjectMeta), String> {
+        self.resolve(ref_id, principal)
+    }
+    /// Revoke a reference immediately; the next inspect/page is denied.
+    pub fn revoke_reference(&self, ref_id: &str) -> Result<(), String> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *inner {
+            Inner::Transient { refs, .. } => {
+                let r = refs.get_mut(ref_id).ok_or("not_found: reference")?;
+                r.revoked = true;
+            }
+            Inner::Persistent { db, .. } => {
+                if db
+                    .execute("UPDATE refs SET revoked=1 WHERE ref_id=?1", params![ref_id])
+                    .map_err(|e| e.to_string())?
+                    == 0
+                {
+                    return Err("not_found: reference".into());
+                }
+            }
+        }
+        Ok(())
+    }
+    /// Set/clear object expiry (minimal #872 placeholder; #874 will merge
+    /// lifecycle columns). Checked on every inspect/read/page, fail-closed.
+    pub fn set_object_expiry(
+        &self,
+        object_id: &str,
+        expires_at: Option<&str>,
+    ) -> Result<(), String> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *inner {
+            Inner::Transient { objects, .. } => {
+                let o = objects.get_mut(object_id).ok_or("not_found: object")?;
+                o.meta.expires_at = expires_at.map(str::to_owned);
+            }
+            Inner::Persistent { db, .. } => {
+                if db
+                    .execute(
+                        "UPDATE objects SET expires_at=?2 WHERE object_id=?1",
+                        params![object_id, expires_at],
+                    )
+                    .map_err(|e| e.to_string())?
+                    == 0
+                {
+                    return Err("not_found: object".into());
+                }
+            }
+        }
+        Ok(())
     }
     pub fn read_by_reference(&self, ref_id: &str, principal: &Principal) -> Result<(ObjectMeta, Vec<u8>), String> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -295,18 +450,72 @@ impl OutputStore {
             return Err("forbidden: reference scope".into());
         }
         let m = get_meta_inner(&inner, &r.object_id)?.ok_or("not_found: object")?;
+        check_live(&m, &r)?;
         Ok((m.clone(), read_object_bytes(&inner, &m)?))
     }
     /// Bounded page read for #873. `max_len` is clamped to MAX_PAGE.
+    /// Legacy helper: offset past EOF clamps to an empty tail.
     pub fn read_range(&self, ref_id: &str, principal: &Principal, offset: u64, max_len: usize) -> Result<(ObjectMeta, Vec<u8>), String> {
-        let (m, bytes) = self.read_by_reference(ref_id, principal)?;
-        let start = (offset.min(m.byte_len)) as usize;
-        let end = start.saturating_add(max_len.min(MAX_PAGE)).min(bytes.len());
-        Ok((m, bytes[start..end].to_vec()))
+        let page = self.read_page_clamped(ref_id, principal, offset, max_len)?;
+        Ok((page.meta, page.bytes))
+    }
+    fn read_page_clamped(
+        &self,
+        ref_id: &str,
+        principal: &Principal,
+        offset: u64,
+        max_len: usize,
+    ) -> Result<Page, String> {
+        let (r, m) = self.resolve(ref_id, principal)?;
+        let start = offset.min(m.byte_len);
+        let eff = max_len.min(MAX_PAGE);
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = read_slice(&inner, &m, start, eff)?;
+        self.range_bytes_read
+            .fetch_add(bytes.len() as u64, Ordering::SeqCst);
+        Ok(make_page(r, m, start, eff, bytes))
+    }
+    /// Strict bounded page: zero limit and offset > byteLen are
+    /// `invalid_request`; offset == byteLen is an empty EOF page.
+    /// Every call re-checks scope, revocation and expiry, and reads only
+    /// the requested slice (seek + bounded read, never a full load).
+    pub fn read_page(
+        &self,
+        ref_id: &str,
+        principal: &Principal,
+        offset: u64,
+        limit: usize,
+    ) -> Result<Page, String> {
+        if limit == 0 {
+            return Err("invalid_request: limit must be positive".into());
+        }
+        let (r, m) = self.resolve(ref_id, principal)?;
+        if offset > m.byte_len {
+            return Err("invalid_request: offset out of bounds".into());
+        }
+        let eff = limit.min(MAX_PAGE);
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = read_slice(&inner, &m, offset, eff)?;
+        self.range_bytes_read
+            .fetch_add(bytes.len() as u64, Ordering::SeqCst);
+        Ok(make_page(r, m, offset, eff, bytes))
+    }
+    /// Total bytes read by paged reads (test instrumentation proving a
+    /// small page does not load the whole object).
+    pub fn range_bytes_read(&self) -> u64 {
+        self.range_bytes_read.load(Ordering::SeqCst)
     }
     pub fn read_by_object(&self, object_id: &str, principal: &Principal) -> Result<(ObjectMeta, Vec<u8>), String> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let m = get_meta_inner(&inner, object_id)?.ok_or("not_found: object")?;
+        if let Some(exp) = &m.expires_at {
+            let dead = chrono::DateTime::parse_from_rfc3339(exp)
+                .map(|t| t <= chrono::Utc::now().fixed_offset())
+                .unwrap_or(true);
+            if dead {
+                return Err("expired: output expired".into());
+            }
+        }
         if !principal.allows_object(&m) {
             return Err("forbidden: object access".into());
         }
@@ -326,8 +535,44 @@ impl OutputStore {
 }
 
 fn ref_row(row: &rusqlite::Row) -> rusqlite::Result<Reference> {
-    Ok(Reference { ref_id: row.get(0)?, object_id: row.get(1)?, scope_kind: row.get(2)?, scope_id: row.get(3)?, created_by: row.get(4)?, created_at: row.get(5)? })
+    Ok(Reference { ref_id: row.get(0)?, object_id: row.get(1)?, scope_kind: row.get(2)?, scope_id: row.get(3)?, created_by: row.get(4)?, created_at: row.get(5)?, revoked: row.get::<_, i64>(6)? != 0 })
 }
+fn make_page(r: Reference, m: ObjectMeta, offset: u64, limit: usize, bytes: Vec<u8>) -> Page {
+    let next = offset.saturating_add(bytes.len() as u64);
+    let eof = next >= m.byte_len;
+    Page {
+        reference: r,
+        meta: m,
+        offset,
+        limit,
+        bytes,
+        next_offset: if eof { None } else { Some(next) },
+        eof,
+    }
+}
+/// Seek + bounded read of only `limit` bytes; never reads the whole object.
+fn read_slice(inner: &Inner, m: &ObjectMeta, offset: u64, limit: usize) -> Result<Vec<u8>, String> {
+    match inner {
+        Inner::Transient { objects, .. } => {
+            let o = objects.get(&m.object_id).ok_or("not_found: object")?;
+            let start = (offset as usize).min(o.bytes.len());
+            let end = start.saturating_add(limit).min(o.bytes.len());
+            Ok(o.bytes[start..end].to_vec())
+        }
+        Inner::Persistent { objects_dir, .. } => {
+            let path = object_path(objects_dir, &m.object_id);
+            let mut f = File::open(&path).map_err(|e| format!("store_error: {e}"))?;
+            f.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+            let mut buf = Vec::with_capacity(limit.min(m.byte_len.saturating_sub(offset) as usize));
+            (&mut f)
+                .take(limit as u64)
+                .read_to_end(&mut buf)
+                .map_err(|e| e.to_string())?;
+            Ok(buf)
+        }
+    }
+}
+
 fn get_meta(db: &Connection, object_id: &str) -> Result<Option<ObjectMeta>, String> {
     db.query_row(&format!("{META_SQL} WHERE object_id=?1"), params![object_id], meta).optional().map_err(|e| e.to_string())
 }
@@ -360,8 +605,8 @@ fn used_bytes(inner: &Inner) -> Result<u64, String> {
 }
 fn insert_meta(db: &Connection, m: &ObjectMeta) -> Result<(), String> {
     db.execute(
-        "INSERT INTO objects VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-        params![m.object_id, m.task_id, m.attempt_id, m.delegator, m.byte_len as i64, m.truncated as i64, m.sha256, m.created_at],
+        "INSERT INTO objects(object_id,task_id,attempt_id,delegator,byte_len,truncated,sha256,created_at,content_type,expires_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        params![m.object_id, m.task_id, m.attempt_id, m.delegator, m.byte_len as i64, m.truncated as i64, m.sha256, m.created_at, m.content_type, m.expires_at],
     )
     .map_err(|e| e.to_string())?;
     Ok(())
@@ -557,6 +802,175 @@ mod tests {
         assert_eq!(page, b"3456");
         let (_, tail) = store.read_range(&r.ref_id, &principal("delegator", "alice"), 8, 99).unwrap();
         assert_eq!(tail, b"89");
+        let _ = fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn multibyte_reassembly_across_small_pages_and_eof() {
+        let dir = tmp("pages");
+        let store = OutputStore::open_with(&dir, Mode::Persistent, 1 << 20).unwrap();
+        let body = "aé€😀b".repeat(10);
+        let m = store
+            .publish_typed(
+                "t",
+                "a",
+                "boss",
+                body.as_bytes(),
+                false,
+                "text/plain; charset=utf-8",
+                None,
+            )
+            .unwrap();
+        let r = store
+            .create_reference(&m.object_id, "task", "parent9", "owner")
+            .unwrap();
+        let who = principal("task", "parent9");
+        let (rr, meta) = store.inspect(&r.ref_id, &who).unwrap();
+        assert_eq!(meta.object_id, m.object_id);
+        assert_eq!(meta.content_type, "text/plain; charset=utf-8");
+        assert_eq!(rr.ref_id, r.ref_id);
+        let mut got = Vec::new();
+        let mut off = 0u64;
+        let mut pages = 0;
+        loop {
+            let page = store.read_page(&r.ref_id, &who, off, 3).unwrap();
+            assert_eq!(page.meta.object_id, m.object_id);
+            assert_eq!(page.offset, off);
+            got.extend_from_slice(&page.bytes);
+            pages += 1;
+            if page.eof {
+                assert_eq!(page.next_offset, None);
+                break;
+            }
+            off = page.next_offset.unwrap();
+            assert!(pages < 1000);
+        }
+        assert_eq!(
+            got,
+            body.as_bytes(),
+            "bytes reassemble exactly, no missing/repeated"
+        );
+        // offset == byteLen: empty EOF page
+        let eof = store.read_page(&r.ref_id, &who, m.byte_len, 10).unwrap();
+        assert!(eof.bytes.is_empty() && eof.eof && eof.next_offset.is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn page_ranges_are_strict_and_do_not_load_whole_file() {
+        let dir = tmp("ranges");
+        let store = OutputStore::open_with(&dir, Mode::Persistent, 1 << 20).unwrap();
+        let body = vec![b'x'; 10_000];
+        let m = store.publish("t", "a", "boss", &body, false).unwrap();
+        let r = store
+            .create_reference(&m.object_id, "delegator", "alice", "owner")
+            .unwrap();
+        let who = principal("delegator", "alice");
+        assert!(store
+            .read_page(&r.ref_id, &who, 0, 0)
+            .unwrap_err()
+            .starts_with("invalid_request"));
+        assert!(store
+            .read_page(&r.ref_id, &who, m.byte_len + 1, 10)
+            .unwrap_err()
+            .starts_with("invalid_request"));
+        let before = store.range_bytes_read();
+        let page = store.read_page(&r.ref_id, &who, 100, 16).unwrap();
+        assert_eq!(page.bytes.len(), 16);
+        assert_eq!(
+            store.range_bytes_read() - before,
+            16,
+            "only the slice was read"
+        );
+        // limit clamped to cap and reported effective
+        let big = store.read_page(&r.ref_id, &who, 0, usize::MAX).unwrap();
+        assert_eq!(big.limit, MAX_PAGE);
+        assert_eq!(big.bytes.len(), 10_000);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn expiry_and_revocation_deny_next_page_and_newer_attempt_keeps_old_version() {
+        let dir = tmp("expiry");
+        let store = OutputStore::open_with(&dir, Mode::Persistent, 1 << 20).unwrap();
+        let m1 = store
+            .publish("t", "a1", "boss", b"old-version-bytes", false)
+            .unwrap();
+        let r1 = store
+            .create_reference(&m1.object_id, "task", "reader", "owner")
+            .unwrap();
+        let who = principal("task", "reader");
+        let p1 = store.read_page(&r1.ref_id, &who, 0, 3).unwrap();
+        assert_eq!(p1.bytes, b"old");
+        // concurrent newer attempt does not mutate the old reference
+        let m2 = store
+            .publish("t", "a2", "boss", b"NEW-newer-bytes!!", false)
+            .unwrap();
+        assert_ne!(m1.object_id, m2.object_id);
+        let p2 = store.read_page(&r1.ref_id, &who, 3, 100).unwrap();
+        assert_eq!(p2.meta.object_id, m1.object_id);
+        assert_eq!(p2.bytes, b"-version-bytes");
+        // expiry mid-read denies next page
+        store
+            .set_object_expiry(&m1.object_id, Some("2000-01-01T00:00:00Z"))
+            .unwrap();
+        assert!(store
+            .read_page(&r1.ref_id, &who, 3, 10)
+            .unwrap_err()
+            .starts_with("expired"));
+        assert!(store
+            .inspect(&r1.ref_id, &who)
+            .unwrap_err()
+            .starts_with("expired"));
+        store.set_object_expiry(&m1.object_id, None).unwrap();
+        // revocation mid-read denies next page
+        assert!(store.read_page(&r1.ref_id, &who, 0, 3).is_ok());
+        store.revoke_reference(&r1.ref_id).unwrap();
+        assert!(store
+            .read_page(&r1.ref_id, &who, 3, 10)
+            .unwrap_err()
+            .starts_with("forbidden"));
+        // unrelated task denied throughout
+        assert!(store
+            .inspect(&r1.ref_id, &principal("task", "other"))
+            .is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn page_response_shape_has_no_path_and_stable_version() {
+        let dir = tmp("shape");
+        let store = OutputStore::open_with(&dir, Mode::Transient, 1 << 20).unwrap();
+        let m = store
+            .publish("t", "a", "boss", "héllo😀".as_bytes(), false)
+            .unwrap();
+        let r = store
+            .create_reference(&m.object_id, "worker", "w1", "owner")
+            .unwrap();
+        let page = store
+            .read_page(&r.ref_id, &principal("worker", "w1"), 0, 2)
+            .unwrap();
+        let v = page.to_json();
+        for k in [
+            "objectId",
+            "version",
+            "byteLen",
+            "contentType",
+            "truncated",
+            "expiresAt",
+            "offset",
+            "limit",
+            "bytesReturned",
+            "nextOffset",
+            "eof",
+            "contentBase64",
+        ] {
+            assert!(v.get(k).is_some(), "missing {k}: {v}");
+        }
+        assert_eq!(v["version"], json!(m.object_id));
+        assert_eq!(v["eof"], json!(false));
+        assert!(
+            !v.to_string().contains(&dir.to_string_lossy().to_string()),
+            "no raw path leaked"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 }

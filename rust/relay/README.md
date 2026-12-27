@@ -539,11 +539,44 @@ principal):
   scopeKind: owner|delegator|task|worker, scopeId}` → `201` reference JSON
   (`refId`, `objectId`, `taskId`, `attemptId`, `byteLen`, `truncated`, …).
   Repeating a scope returns the existing reference.
-- `GET /v1/output-references/{refId}` → metadata plus `content` (UTF-8
-  lossy). `?offset=&limit=` returns a bounded page (limit clamped to
-  1048576 bytes) for #873. Errors map `forbidden`→403, `not_found`→404,
-  `conflict`→409, `quota_exceeded`→413, `invalid_request`→400.
+- `GET /v1/output-references/{refId}` → one bounded page (see below).
+  With no paging params it returns the first page (default limit 65536),
+  not the whole object, so large outputs are never loaded unbounded.
+- `GET /v1/output-references/{refId}/metadata` (alias `/inspect`) →
+  metadata only, no bytes: `objectId`, `version` (= objectId, the
+  immutable version identity), `refId`, `taskId`, `attemptId`,
+  `byteLen` (size in bytes), `contentType`/`type`, `truncated`/`complete`,
+  `sha256`, `createdAt`, `expiresAt` (nullable; #872 lifecycle pending),
+  `scopeKind`, `scopeId`. Inspect before reading.
+
+Bounded pages (#873): offsets and limits are **bytes**, not chars. A page
+may end inside a multibyte UTF-8 sequence; concatenate `contentBase64`
+across pages and decode only then. `text` is present only when that exact
+slice is valid UTF-8 (else `null`) — no bytes are dropped or repeated.
+Page fields: `offset`, effective `limit` (clamped to 1048576),
+`bytesReturned`, `nextOffset` (`null` at EOF), `eof`, `contentBase64`,
+plus all metadata above. `limit=0`, negative/non-numeric ranges and
+`offset > byteLen` → `400 invalid_request`; `offset == byteLen` → empty
+EOF page. Pages are read with seek + a bounded read of only the slice,
+never a full-file load, and the served `version` never changes when a
+newer attempt publishes. Every inspect/page re-checks scope, expiry
+(`410 expired`) and revocation: a running worker token (`task/<own id>`,
+`worker/<own id>`, or team `worker/<participant>`) reads only references
+granted to it, and cancellation/revocation denies the next page. Errors
+map `forbidden`→403, `not_found`→404, `expired`→410, `conflict`→409,
+`quota_exceeded`→413, `invalid_request`→400. No raw filesystem paths ever
+appear in responses. MCP (owner and worker): `inspect_output {refId}`,
+`read_output_page {refId, offset?, limit?}`.
+
+Client example:
+
+```bash
+AUTH="authorization: Bearer $(cat ~/.config/agent-relay/token)"
+curl -sS -H "$AUTH" http://127.0.0.1:43124/v1/output-references/$REF/metadata
+curl -sS -H "$AUTH" "http://127.0.0.1:43124/v1/output-references/$REF?offset=0&limit=65536"
+# follow nextOffset until eof=true; base64-decode and concatenate bytes
+```
 - Rust: `OutputStore::open/open_with`, `publish(task, attempt, delegator,
   bytes, truncated)`, `create_reference`, `resolve`, `read_by_reference`,
-  `read_range(ref, principal, offset, max_len)`, `read_by_object`,
+  `read_range(ref, principal, offset, max_len)`, `inspect`, `read_page(ref, principal, offset, limit) -> Page`, `revoke_reference`, `publish_typed(..., content_type, expires_at)`, `read_by_object`,
   `get_by_task_attempt`, `Principal::{owner,new}`.
