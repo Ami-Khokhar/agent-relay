@@ -1258,6 +1258,8 @@ fn route_api(
         crate::remote_tasks::route_owner(method, path, &body, is_owner)
     } else if path == "/v1/workspace" || path == "/v1/events/inbox" {
         crate::workspace::route(method, path, query, is_owner)
+    } else if path == "/v1/output-references" || path.starts_with("/v1/output-references/") {
+        route_output_references(method, path, query, &body, auth, is_owner, engine)
     } else if path == "/v1/teams" || path.starts_with("/v1/teams/") {
         let mut result = route_teams(method, path, query, &body, auth, is_owner, context);
         if result.0 == 200 || result.0 == 201 {
@@ -1366,6 +1368,108 @@ fn route_api(
             body,
             if is_owner { None } else { auth },
         )
+    }
+}
+
+fn output_error(e: String) -> RouteResult {
+    let code = if e.starts_with("forbidden") {
+        403
+    } else if e.starts_with("not_found") {
+        404
+    } else if e.starts_with("conflict") {
+        409
+    } else if e.starts_with("quota_exceeded") {
+        413
+    } else if e.starts_with("invalid_request") {
+        400
+    } else {
+        500
+    };
+    (code, json!({"error": e.split(':').next().unwrap_or("store_error")}))
+}
+
+/// #871 reference API. Creating a reference is owner-only; reading checks the
+/// authenticated principal against the reference scope server-side. An object
+/// or reference ID alone never grants access. See rust/relay/README.md.
+fn route_output_references(
+    method: &str,
+    path: &str,
+    query: &BTreeMap<String, String>,
+    body: &Value,
+    auth: Option<&str>,
+    is_owner: bool,
+    engine: &Arc<crate::engine::Engine>,
+) -> RouteResult {
+    let store = engine.output_store();
+    if path == "/v1/output-references" {
+        if method != "POST" {
+            return (405, json!({"error":"method_not_allowed"}));
+        }
+        if !is_owner {
+            return (403, json!({"error":"forbidden"}));
+        }
+        let obj = match body.as_object() {
+            Some(o) if o.keys().all(|k| ["objectId", "taskId", "attemptId", "scopeKind", "scopeId"].contains(&k.as_str())) => o,
+            _ => return (400, json!({"error":"invalid_request"})),
+        };
+        let (Some(kind), Some(scope_id)) = (obj.get("scopeKind").and_then(Value::as_str), obj.get("scopeId").and_then(Value::as_str)) else {
+            return (400, json!({"error":"invalid_request"}));
+        };
+        let object_id = if let Some(id) = obj.get("objectId").and_then(Value::as_str) {
+            id.to_owned()
+        } else if let (Some(task), Some(attempt)) = (obj.get("taskId").and_then(Value::as_str), obj.get("attemptId").and_then(Value::as_str)) {
+            match store.get_by_task_attempt(task, attempt) {
+                Ok(Some(m)) => m.object_id,
+                Ok(None) => return (404, json!({"error":"not_found"})),
+                Err(e) => return output_error(e),
+            }
+        } else {
+            return (400, json!({"error":"invalid_request"}));
+        };
+        return match store.create_reference(&object_id, kind, scope_id, "owner") {
+            Ok(r) => match store.resolve(&r.ref_id, &crate::output_store::Principal::owner()) {
+                Ok((r, m)) => (201, r.to_json(&m)),
+                Err(e) => output_error(e),
+            },
+            Err(e) => output_error(e),
+        };
+    }
+    let ref_id = path.strip_prefix("/v1/output-references/").unwrap_or("");
+    if method != "GET" || ref_id.is_empty() || ref_id.contains('/') {
+        return (405, json!({"error":"method_not_allowed"}));
+    }
+    let principal = if is_owner {
+        Some(crate::output_store::Principal::owner())
+    } else if let Some(token) = auth {
+        if let Some((_, participant)) = engine.team_scope(token) {
+            crate::output_store::Principal::new("worker", &participant).ok()
+        } else {
+            engine.delegator_for_token(token).and_then(|d| crate::output_store::Principal::new("delegator", &d).ok())
+        }
+    } else {
+        None
+    };
+    let Some(principal) = principal else {
+        return (401, json!({"error":"unauthorized"}));
+    };
+    let offset: u64 = query.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let limit: usize = query.get("limit").and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+    let paged = query.contains_key("offset") || query.contains_key("limit");
+    let result = if paged {
+        store.read_range(ref_id, &principal, offset, limit)
+    } else {
+        store.read_by_reference(ref_id, &principal)
+    };
+    match result {
+        Ok((m, bytes)) => {
+            let mut v = m.to_json(Some(ref_id));
+            v["content"] = json!(String::from_utf8_lossy(&bytes));
+            if paged {
+                v["offset"] = json!(offset);
+            }
+            (200, v)
+        }
+        Err(e) => output_error(e),
     }
 }
 

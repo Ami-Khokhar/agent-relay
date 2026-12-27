@@ -67,6 +67,7 @@ pub struct Engine {
     intake: crate::intake_queue::IntakeQueue,
     intake_drain_lock: Mutex<()>,
     readiness: crate::readiness::Readiness,
+    output_store: Arc<crate::output_store::OutputStore>,
 }
 /// Keeps a session idle while a resume is dispatched into it. Its tasks are admitted
 /// but stay queued, so no lock is held across the adapter call and other sessions run.
@@ -159,7 +160,7 @@ fn persist_team_task(state: &std::path::Path, task: &Value) -> Result<(), String
         None
     } else {
         let mut result = serde_json::Map::new();
-        for key in ["output", "error", "outputTruncated", "finishedAt"] {
+        for key in ["output", "error", "outputTruncated", "outputObjectId", "finishedAt"] {
             if let Some(v) = task.get(key) {
                 result.insert(key.to_owned(), v.clone());
             }
@@ -794,6 +795,7 @@ impl Engine {
             .and_then(|s| s.parse().ok())
             .filter(|n| *n > 0)
             .unwrap_or(4);
+        let output_store = Arc::new(crate::output_store::OutputStore::open(state_dir)?);
         let intake = crate::intake_queue::IntakeQueue::open(state_dir)?;
         intake.settle_after_restart(|id| journal.task_status(id))?;
         Ok(Arc::new(Self {
@@ -813,7 +815,11 @@ impl Engine {
             team_writer: team_writer(state_dir.to_owned()),
             state_dir: state_dir.to_owned(),
             readiness: crate::readiness::Readiness::from_env(),
+            output_store,
         }))
+    }
+    pub fn output_store(&self) -> Arc<crate::output_store::OutputStore> {
+        self.output_store.clone()
     }
     pub(crate) fn agents(&self) -> Arc<Vec<Value>> {
         self.agents.read().unwrap_or_else(|e| e.into_inner()).clone()
@@ -852,6 +858,7 @@ impl Engine {
                 "output",
                 "error",
                 "outputTruncated",
+                "outputObjectId",
                 "finishedAt",
             ] {
                 if let Some(value) = task.get(key) {
@@ -1012,6 +1019,24 @@ impl Engine {
                         for key in ["output", "outputTruncated", "error", "usage"] {
                             if let Some(v) = result.get(key) {
                                 t.data[key] = v.clone();
+                            }
+                        }
+                        // Publish before the terminal transition is journalled below,
+                        // so outputObjectId never names incomplete content. A store
+                        // failure leaves the task completed in memory only (#871 opt-in).
+                        if status == "completed" && engine.output_store.is_persistent() {
+                            if let Some(output) = t.data.get("output").cloned() {
+                                let bytes = match &output {
+                                    Value::String(s) => s.clone().into_bytes(),
+                                    other => other.to_string().into_bytes(),
+                                };
+                                let attempt = t.data["attemptId"].as_str().unwrap_or(id.as_str()).to_owned();
+                                let truncated = t.data["outputTruncated"] == true;
+                                let delegator = t.delegator.clone();
+                                match engine.output_store.publish(&id, &attempt, &delegator, &bytes, truncated) {
+                                    Ok(m) => { t.data["outputObjectId"] = json!(m.object_id); }
+                                    Err(e) => eprintln!("relay: failed to store output for task {id}: {e}"),
+                                }
                             }
                         }
                         engine.record_team(&t.data);

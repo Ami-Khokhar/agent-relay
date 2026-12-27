@@ -491,3 +491,59 @@ Errors and recovery:
 - `acquisition intent is ... exceeding the 65536-byte limit`: prepare rejected the newly serialized intent before acquiring the drain; shorten the package or service paths and retry. This attempt did not pause or swap the service.
 - `acquisition intent exceeds the 65536-byte limit`: status or recovery found an oversized intent already persisted on disk. A pause may already exist, so do not assume the service is accepting work or delete/replace update state. Preserve the state files, inspect the update directory and barrier, and escalate for operator-assisted recovery if the intent cannot be read; rerunning recovery will report the same error until the persisted state is safely resolved.
 - `refusing recovery without exclusive ownership` or `foreign drain is held`: a reachable daemon or another hold prevents proving the old pause is gone. Stop the reachable daemon or release the foreign hold, then rerun `recover-native`; the barrier, journal and verified backup remain in place until recovery proves exclusive ownership.
+
+## Immutable task outputs (#871, for #872/#873)
+
+Opt-in only. `AGENT_RELAY_OUTPUT_STORE=persistent` (default: unset or any
+other value = `transient`) stores a completed task's output once so several
+authorized consumers can reference it without the lead copying it. Transient
+mode keeps objects and references in memory only and creates no files, so
+existing privacy-sensitive installs persist nothing new. Quota:
+`AGENT_RELAY_OUTPUT_STORE_MAX_BYTES` (positive integer, default 67108864);
+over-quota publishes fail with `quota_exceeded` and leave no payload or
+reference. Only `completed` tasks with output publish, on the completion
+path in `engine.rs`, before the terminal journal record; the task then gains
+`outputObjectId`. A store failure is logged without output content and does
+not fail the task. Existing capture limits apply upstream: `byteLen` is the
+stored length and `truncated` (from `outputTruncated`) distinguishes a
+capture-limited copy from full content. No prompts or credentials are stored
+in metadata or logs; metadata holds only ids, lengths, SHA-256 (integrity
+check, not content addressing or deduplication) and timestamps.
+
+Storage (persistent, under `<state-dir>/outputs/`, dirs `0700`, files `0600`):
+
+- `objects/<objectId>.bin` — the single immutable payload. Published by
+  writing `<objectId>.tmp-<uuid>`, fsyncing it, renaming into place and
+  fsyncing the directory, all before the metadata commit.
+- `outputs.sqlite3` — SQLite (`synchronous=FULL`) metadata:
+  `objects(object_id PK, task_id, attempt_id, delegator, byte_len,
+  truncated, sha256, created_at, UNIQUE(task_id,attempt_id))` binds one
+  task+attempt to exactly one object version; a retry with identical bytes
+  returns the same object, different bytes fail with `conflict`, and a new
+  attempt (new `attemptId`; non-team tasks use their task id) gets a new
+  object and can never mutate an existing reference.
+  `refs(ref_id PK, object_id FK, scope_kind, scope_id, created_by,
+  created_at, UNIQUE(object_id,scope_kind,scope_id))` — reference IDs are
+  separate opaque UUIDs. On open, tmp files and payload files with no
+  committed row are removed, and rows whose file is missing are deleted with
+  their references, so a crash before commit never exposes a broken
+  reference (#872 can add expiry/retention/pin columns to `refs`/`objects`).
+
+Reference API (`rust/relay/src/output_store.rs`, exposed in `service.rs`;
+an ID or path never grants permission — reads check the authenticated
+principal server-side: owner, or exact `(scopeKind, scopeId)` match;
+object-level reads additionally allow the object's own delegator/task
+principal):
+
+- `POST /v1/output-references` (owner only) `{objectId | taskId+attemptId,
+  scopeKind: owner|delegator|task|worker, scopeId}` → `201` reference JSON
+  (`refId`, `objectId`, `taskId`, `attemptId`, `byteLen`, `truncated`, …).
+  Repeating a scope returns the existing reference.
+- `GET /v1/output-references/{refId}` → metadata plus `content` (UTF-8
+  lossy). `?offset=&limit=` returns a bounded page (limit clamped to
+  1048576 bytes) for #873. Errors map `forbidden`→403, `not_found`→404,
+  `conflict`→409, `quota_exceeded`→413, `invalid_request`→400.
+- Rust: `OutputStore::open/open_with`, `publish(task, attempt, delegator,
+  bytes, truncated)`, `create_reference`, `resolve`, `read_by_reference`,
+  `read_range(ref, principal, offset, max_len)`, `read_by_object`,
+  `get_by_task_attempt`, `Principal::{owner,new}`.
