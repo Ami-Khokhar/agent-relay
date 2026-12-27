@@ -74,6 +74,7 @@ mod release_snapshot;
 mod release_stage;
 mod release_status;
 mod release_transition;
+mod readiness;
 mod revision;
 mod sandbox;
 mod service;

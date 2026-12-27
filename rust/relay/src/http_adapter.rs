@@ -17,6 +17,9 @@ impl Drop for Slot {
         IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
     }
 }
+pub(crate) fn in_flight() -> usize {
+    IN_FLIGHT.load(Ordering::SeqCst)
+}
 fn failure(status: &str, error: &str) -> Value {
     json!({"status":status,"output":"","error":error})
 }
