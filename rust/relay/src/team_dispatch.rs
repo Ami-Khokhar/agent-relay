@@ -198,6 +198,15 @@ pub fn dispatch_inner(
     if !body.is_object() {
         return (400, json!({"error":"invalid_request"}));
     }
+    // Stale/cancelled/unavailable lead and expired parent authority refuse
+    // new dispatch before any attempt is prepared (#882).
+    let lead_now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64();
+    if let Err(response) = crate::team_lead_loss::check_dispatch_allowed(state, run, body, lead_now) {
+        return response;
+    }
     let Some(assignment) = body
         .get("assignmentId")
         .and_then(Value::as_str)

@@ -1683,6 +1683,24 @@ fn route_teams(
         }
     } else if let Some(id) = path
         .strip_prefix("/v1/teams/")
+        .and_then(|p| p.strip_suffix("/lead/replace"))
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+    {
+        if method == "POST" {
+            let mut auth = team_auth.lock().unwrap();
+            let result =
+                crate::teams::owner_route(method, path, query, body, team_registry, team_state);
+            if result.0 == 200 {
+                if let Some(previous) = result.1["lead"]["previousLead"].as_str() {
+                    auth.revoke_participant(id, previous);
+                }
+            }
+            result
+        } else {
+            (405, json!({"error":"method_not_allowed"}))
+        }
+    } else if let Some(id) = path
+        .strip_prefix("/v1/teams/")
         .and_then(|p| p.strip_suffix("/close"))
         .filter(|id| !id.is_empty() && !id.contains('/'))
     {
@@ -1786,6 +1804,27 @@ fn route_team_participant(
             } else {
                 result
             }
+        }
+        Some((run, participant))
+            if method == "POST"
+                && ["disconnect", "fail", "reconnect"].iter().any(|a| {
+                    path == format!("/v1/teams/{run}/lead/{a}")
+                }) =>
+        {
+            let action = path.rsplit('/').next().unwrap_or("");
+            drop(guard);
+            crate::team_lead_loss::transition_at(
+                team_state,
+                &run,
+                action,
+                body,
+                &participant,
+                false,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs_f64(),
+            )
         }
         _ => (403, json!({"error":"forbidden"})),
     }
@@ -2113,6 +2152,9 @@ pub fn run() -> Result<(), String> {
     crate::peer_delivery::start();
     crate::session_resume::recover(&state).map_err(|e| format!("session resume ledger: {e}"))?;
     crate::team_recovery::recover(&state)?;
+    if let Err(e) = crate::team_lead_loss::reconcile(&state) {
+        eprintln!("relay: lead-loss reconciliation failed: {e}");
+    }
     let engine = crate::engine::Engine::new(agents, journal, &state)?;
     let team_registry = engine.agents();
     // Periodic structured checkpoints (#880): heartbeat/wake independent,

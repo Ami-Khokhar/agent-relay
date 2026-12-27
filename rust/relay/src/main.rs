@@ -98,6 +98,7 @@ mod team_db;
 mod team_dispatch;
 mod team_history;
 mod team_lifecycle;
+mod team_lead_loss;
 mod team_messages;
 mod team_prompt;
 mod team_recovery;
