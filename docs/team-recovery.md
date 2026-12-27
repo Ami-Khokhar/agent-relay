@@ -141,3 +141,58 @@ row). No paid calls, network or live workers are needed.
 Note on this Mac: run tests with `TMPDIR=/private/tmp`. `TMPDIR=/tmp`
 fails on the base branch too, because `/tmp` is a symlink and the native
 relay refuses symlinked database paths.
+
+## Structured periodic checkpoints (#880, E6)
+
+`team_checkpoint` persists structured checkpoints in a lazily created
+`structured_checkpoints` table in the existing `teams.sqlite3` (no schema
+file changes; created idempotently on first use, including old DBs):
+
+| Column | Meaning |
+|---|---|
+| `run_id`, `assignment_id` | Run and task (assignment) identity. |
+| `attempt_id` | Latest attempt at capture time, when known. |
+| `seq` | Monotonic per-task sequence, assigned inside the insert transaction. |
+| `trigger` | `periodic`, `dispatch`, `handoff`, `cancellation_requested`, `completed`, `failed`, `cancelled`, `uncertain`, `reconciled`, or `resume`. |
+| `created` | Capture time (epoch seconds; fake-clock aware in tests). |
+| `digest` | FNV-1a digest of the evidence JSON; periodic capture skips unchanged state. |
+| `evidence` | Whitelisted JSON only: attempt id/status/outcome/worker/generation, participant, assignment revision, provenance repo basename/branch/base commit, validated opaque resource refs. Never prompts, results, file content, secrets, or absolute source paths. |
+
+Every record carries `replaySafe: false`: a checkpoint is not proof that
+external side effects are safe to repeat.
+
+Interval: preference `checkpointIntervalSeconds` (bounded 10-86400, both
+Rust and Python delegation preferences), default **900 seconds = 15
+minutes**, shown in resolved preferences as `checkpointIntervalMinutes`.
+No 5-minute default exists. Narrower scopes override wider ones. Owner-only
+writes go through the existing preferences `set` path.
+
+Capture points:
+
+- `capture_due(state, registry, now)` resolves the preference and calls
+  `capture_due_interval(state, interval_seconds, now)`. Due when
+  `now - anchor >= interval`, anchor being the last checkpoint time or the
+  attempt creation time. Unchanged periodic state writes nothing.
+- `capture_event(state, run, assignment, attempt_id, trigger, now, extra)`
+  always writes a new sequence for meaningful transitions (dispatch,
+  handoff, cancellation request, completion/failure/cancel/uncertain,
+  reconciliation, resume). `extra` may carry validated opaque
+  `outputObjectId` / `resourceRefs` (also read from a result JSON when
+  supplied); invalid refs are dropped. E7 can call `capture_event` with
+  trigger `periodic` after a worktree snapshot or register its own trigger
+  by extending `TRIGGERS`.
+- `spawn_periodic(state, registry)` is the service-startup tick (60s sleep,
+  real clock), independent of heartbeat/wake; it launches no worker and
+  makes no model calls.
+
+Retrieval (owner-only, in `route_teams`):
+
+- `GET /v1/teams/{id}/checkpoints?assignmentId=&trigger=&limit=` returns
+  `{checkpoints:[...], checkpointIntervalSeconds, checkpointIntervalMinutes}`.
+- `POST /v1/teams/{id}/checkpoints` with `{assignmentId, attemptId?,
+  trigger, now?, outputObjectId?, resourceRefs?}` captures explicitly
+  (201). The `now` field is the fake-clock seam used by tests.
+
+Interrupted writes roll back whole (single `IMMEDIATE` transaction per
+insert), so a partial checkpoint is never visible and no sequence is
+consumed.

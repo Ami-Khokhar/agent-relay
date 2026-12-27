@@ -5,14 +5,36 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const LIMITS: [(&str, i64, i64); 6] = [
+const LIMITS: [(&str, i64, i64); 7] = [
     ("concurrency", 1, 100),
     ("maxTasks", 1, 1000),
     ("maxDepth", 0, 20),
     ("timeoutMs", 1, 86400000),
     ("retries", 0, 100),
     ("reviewers", 0, 100),
+    ("checkpointIntervalSeconds", 10, 86400),
 ];
+/// Default periodic structured-checkpoint interval (#880): 15 minutes.
+pub const CHECKPOINT_INTERVAL_DEFAULT_SECONDS: i64 = 900;
+pub fn checkpoint_interval_seconds(value: &Value) -> i64 {
+    value
+        .get("checkpointIntervalSeconds")
+        .and_then(Value::as_i64)
+        .unwrap_or(CHECKPOINT_INTERVAL_DEFAULT_SECONDS)
+        .clamp(10, 86400)
+}
+pub fn checkpoint_interval_minutes(seconds: i64) -> Value {
+    if seconds % 60 == 0 {
+        json!(seconds / 60)
+    } else {
+        json!(seconds as f64 / 60.0)
+    }
+}
+fn enrich_checkpoint(value: &mut Value) {
+    let seconds = checkpoint_interval_seconds(value);
+    value["checkpointIntervalSeconds"] = json!(seconds);
+    value["checkpointIntervalMinutes"] = checkpoint_interval_minutes(seconds);
+}
 pub const NOTIFY_MODES: [&str; 6] = [
     "automatic",
     "silent",
@@ -512,6 +534,7 @@ fn resolve(data: &Value, scopes: &[String]) -> Option<Value> {
     result["profile"] = json!("medium");
     result["routing"] = json!({"light":null,"scoped":null,"review":null});
     result["notificationMode"] = json!("automatic");
+    result["checkpointIntervalSeconds"] = json!(CHECKPOINT_INTERVAL_DEFAULT_SECONDS);
     let mut ceilings = HashMap::new();
     let mut found = false;
     let now = SystemTime::now()
@@ -551,6 +574,9 @@ fn resolve(data: &Value, scopes: &[String]) -> Option<Value> {
             }
         }
     }
+    if found {
+        enrich_checkpoint(&mut result);
+    }
     found.then_some(result)
 }
 pub fn resolved(
@@ -571,6 +597,7 @@ pub fn effective(
         v["profile"] = json!("medium");
         v["routing"] = json!({"light":null,"scoped":null,"review":null});
         v["notificationMode"] = json!("automatic");
+        enrich_checkpoint(&mut v);
         v
     }))
 }
@@ -587,6 +614,27 @@ mod tests {
             v["routing"],
             json!({"light":"a","scoped":null,"review":"b"})
         );
+    }
+    #[test]
+    fn checkpoint_interval_defaults_to_900s_and_overrides_narrow() {
+        // Default is 15 minutes (900s), never 5 minutes.
+        let data = json!({"policies":{"global":{"changes":{"concurrency":2}}}});
+        let v = resolve(&data, &["global".into()]).unwrap();
+        assert_eq!(v["checkpointIntervalSeconds"], 900);
+        assert_eq!(v["checkpointIntervalMinutes"], 15);
+        // Owner override at a narrower scope wins and clamps wider scopes.
+        let data = json!({"policies":{
+            "global":{"changes":{"checkpointIntervalSeconds":3600}},
+            "session:s":{"changes":{"checkpointIntervalSeconds":60}}}});
+        let v = resolve(&data, &["global".into(), "session:s".into()]).unwrap();
+        assert_eq!(v["checkpointIntervalSeconds"], 60);
+        assert_eq!(v["checkpointIntervalMinutes"], 1);
+        assert!(validate(&json!({"checkpointIntervalSeconds":60})).is_ok());
+        assert!(validate(&json!({"checkpointIntervalSeconds":9})).is_err());
+        assert!(validate(&json!({"checkpointIntervalSeconds":86401})).is_err());
+        assert!(validate(&json!({"checkpointIntervalSeconds":"900"})).is_err());
+        assert!(validate(&json!({"checkpointIntervalSeconds":true})).is_err());
+        assert_eq!(checkpoint_interval_seconds(&json!({})), 900);
     }
     #[test]
     fn validation() {
@@ -786,6 +834,7 @@ fn effective_data(
         v["profile"] = json!("medium");
         v["routing"] = json!({"light":null,"scoped":null,"review":null});
         v["notificationMode"] = json!("automatic");
+        enrich_checkpoint(&mut v);
         v
     }))
 }

@@ -27,7 +27,8 @@ _PRESETS = {
                        timeoutMs=1800000, retries=2, reviewers=2),
 }
 _LIMITS = {"concurrency": (1, 100), "maxTasks": (1, 1000), "maxDepth": (0, 20),
-           "timeoutMs": (1, 86400000), "retries": (0, 100), "reviewers": (0, 100)}
+           "timeoutMs": (1, 86400000), "retries": (0, 100), "reviewers": (0, 100),
+           "checkpointIntervalSeconds": (10, 86400)}
 _TTL = 86400
 _LOCK = threading.RLock()
 _NOTIFICATION_MODES = {"automatic", "silent", "completion", "failure", "attention", "all"}
@@ -315,7 +316,8 @@ def _effective(data, workspace=None, session_id=None, task_id=None):
 
 
 def _effective_scopes(data, scopes):
-    result = dict(profile="medium", routing={"light": None, "scoped": None, "review": None})
+    result = dict(profile="medium", routing={"light": None, "scoped": None, "review": None},
+                  checkpointIntervalSeconds=900)
     result.update(_PRESETS["medium"])
     ceilings = {}
     for scope in scopes:
@@ -327,6 +329,9 @@ def _effective_scopes(data, scopes):
             for key in _LIMITS:
                 if key in entry["changes"]:
                     ceilings[key] = result[key]
+    seconds = result.get("checkpointIntervalSeconds", 900)
+    result["checkpointIntervalSeconds"] = seconds
+    result["checkpointIntervalMinutes"] = seconds // 60 if seconds % 60 == 0 else seconds / 60
     return result
 
 
