@@ -72,6 +72,15 @@ pub fn prepare_inner(
             )
         })?;
     if let Some(resume) = resume {
+        // Retrying a recovery whose successor already exists returns that
+        // successor unchanged; the unique replaces_attempt_id index and the
+        // IMMEDIATE transaction make a second successor impossible.
+        if let Some(succ) = view["attempts"].as_array().and_then(|xs| {
+            xs.iter()
+                .find(|v| v["replaces_attempt_id"] == resume.prior)
+        }) {
+            return Ok((succ.clone(), false));
+        }
         if view["closed"] == true {
             return Err(err("run_closed", "Closed team runs cannot resume work"));
         }
@@ -115,6 +124,7 @@ pub fn prepare_inner(
         }
         if view["attempts"].as_array().unwrap().iter().any(|v| {
             v["assignment_id"] == assignment
+                && v["superseded_at"].is_null()
                 && ["preparing", "queued", "running", "submission_unknown"]
                     .contains(&v["status"].as_str().unwrap_or(""))
         }) {
@@ -348,8 +358,9 @@ pub fn prepare_inner(
         }
     }
     let active = |v: &&Value| {
-        ["preparing", "queued", "running", "submission_unknown"]
-            .contains(&v["status"].as_str().unwrap_or(""))
+        v["superseded_at"].is_null()
+            && ["preparing", "queued", "running", "submission_unknown"]
+                .contains(&v["status"].as_str().unwrap_or(""))
     };
     if attempts
         .iter()
@@ -423,7 +434,23 @@ pub fn prepare_inner(
         }
     }
     let id = uuid::Uuid::new_v4().to_string();
-    tx.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,communication,degraded,role_unresolved,created,updated) VALUES(?,?,?,?,?,?,?,'preparing',?,?,?,?,?)", params![id,run,assignment,a["revision"].as_i64().unwrap_or(1),request,prompt,purpose,communication,communication == "none",role.is_none(),now,now]).map_err(internal)?;
+    let generation = match resume {
+        Some(resume) => attempts
+            .iter()
+            .find(|v| v["id"] == resume.prior)
+            .and_then(|v| v["authorization_generation"].as_i64())
+            .unwrap_or(1)
+            + 1,
+        None => attempts
+            .iter()
+            .filter(|v| v["assignment_id"] == assignment)
+            .filter_map(|v| v["authorization_generation"].as_i64())
+            .max()
+            .map(|g| g + 1)
+            .unwrap_or(1),
+    };
+    let replaces = resume.map(|r| r.prior);
+    tx.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,communication,degraded,role_unresolved,created,updated,worker,authorization_generation,outcome,replaces_attempt_id) VALUES(?,?,?,?,?,?,?,'preparing',?,?,?,?,?,?,?,'pending',?)", params![id,run,assignment,a["revision"].as_i64().unwrap_or(1),request,prompt,purpose,communication,communication == "none",role.is_none(),now,now,p["id"].as_str(),generation,replaces]).map_err(internal)?;
     tx.execute(
         "CREATE TABLE IF NOT EXISTS native_attempt_owners (attempt_id TEXT PRIMARY KEY)",
         [],
@@ -451,6 +478,76 @@ pub fn prepare_inner(
         .find(|v| v["id"] == id)
         .unwrap()
         .clone();
+    tx.commit().map_err(internal)?;
+    Ok((result, true))
+}
+
+/// Create the single authorized successor for a prior attempt (#878).
+///
+/// The successor keeps the same assignment (task) id, revision, lineage,
+/// dependencies and subscriptions; only the attempt identity changes, with
+/// `authorization_generation` incremented and `replaces_attempt_id` linking
+/// back to the prior attempt. The prior attempt is marked superseded in the
+/// same IMMEDIATE transaction, so its late results can no longer commit
+/// (see `team_dispatch::persist_with_generation`). Retrying recovery, or
+/// racing two recovery requests, returns the existing successor instead of
+/// creating a duplicate. A succeeded prior attempt cannot be superseded.
+/// The new attempt's prompt is built exactly as a fresh dispatch would be;
+/// no prompt or result is copied into history beyond the attempt row itself
+/// and the `attempt` event carries ids/status only.
+pub fn supersede(
+    state: &Path,
+    run: &str,
+    assignment: &str,
+    prior_attempt: &str,
+    request: &str,
+    registry: &[Value],
+) -> Result<(Value, bool), (u16, Value)> {
+    if run.trim().is_empty() || assignment.trim().is_empty() || prior_attempt.trim().is_empty() || request.trim().is_empty() {
+        return Err((400, json!({"error":"invalid_request_id","message":"A stable request ID is required"})));
+    }
+    let path = state.join("teams.sqlite3");
+    if !path.exists() {
+        return Err((404, json!({"error":"run_not_found","message":"Team run was not found"})));
+    }
+    let mut db = crate::team_db::open_write(&path).map_err(internal)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(internal)?;
+    let view = crate::teams::snapshot(&tx, run, true).map_err(internal)?.ok_or_else(|| (404, json!({"error":"run_not_found","message":"Team run was not found"})))?;
+    let attempts = view["attempts"].as_array().ok_or_else(|| internal("missing attempts"))?;
+    if let Some(succ) = attempts.iter().find(|v| v["replaces_attempt_id"] == prior_attempt) {
+        return Ok((succ.clone(), false));
+    }
+    let prior = attempts.iter().find(|v| v["id"] == prior_attempt && v["assignment_id"] == assignment).ok_or_else(|| (404, json!({"error":"attempt_not_found","message":"Prior attempt was not found for this assignment"})))?;
+    if prior["outcome"] == "succeeded" || prior["status"] == "completed" {
+        return Err(err("attempt_already_succeeded", "A succeeded attempt cannot be superseded"));
+    }
+    if !prior["superseded_at"].is_null() {
+        return Err(err("attempt_superseded", "Prior attempt is already superseded with no successor recorded"));
+    }
+    if view["closed"] == true {
+        return Err(err("run_closed", "Closed team runs cannot create a successor attempt"));
+    }
+    let a = view["assignments"].as_array().and_then(|v| v.iter().find(|v| v["id"] == assignment)).ok_or_else(|| (404, json!({"error":"assignment_not_found","message":"Assignment was not found"})))?;
+    let p = view["participants"].as_array().and_then(|v| v.iter().find(|p| p["id"] == a["participant_id"])).ok_or_else(|| err("agent_not_configured", "Assignment participant has no configured agent"))?;
+    let agent = p["agentId"].as_str().unwrap_or("");
+    let entry = registry.iter().find(|v| v["id"] == agent || v["agentId"] == agent);
+    let role = entry.and_then(|e| crate::team_create::role_for(e, p["role"].as_str().unwrap_or(""), true).ok()).flatten();
+    let communication = entry.and_then(|e| e["communication"].as_str()).unwrap_or("poll");
+    let prompt = crate::team_prompt::build(&view, a, p, communication, role).map_err(internal)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(internal)?.as_secs_f64();
+    let generation = prior["authorization_generation"].as_i64().unwrap_or(1) + 1;
+    let revision = prior["assignment_revision"].as_i64().unwrap_or_else(|| a["revision"].as_i64().unwrap_or(1));
+    let id = uuid::Uuid::new_v4().to_string();
+    // Mark the prior attempt superseded first so no commit path can land a
+    // late result from it after this transaction, then insert the successor.
+    tx.execute("UPDATE attempts SET superseded_at=?,updated=?,outcome=CASE WHEN outcome='pending' THEN 'uncertain' ELSE outcome END WHERE id=? AND run_id=? AND superseded_at IS NULL", params![now,now,prior_attempt,run]).map_err(internal)?;
+    tx.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,communication,degraded,role_unresolved,created,updated,worker,authorization_generation,outcome,replaces_attempt_id) VALUES(?,?,?,?,?,?,?,'preparing',?,?,?,?,?,?,?,'pending',?)", params![id,run,assignment,revision,request,prompt,prior["purpose"].as_str().unwrap_or(""),communication,communication=="none",role.is_none(),now,now,p["id"].as_str(),generation,prior_attempt]).map_err(internal)?;
+    tx.execute("CREATE TABLE IF NOT EXISTS native_attempt_owners (attempt_id TEXT PRIMARY KEY)", []).map_err(internal)?;
+    tx.execute("INSERT INTO native_attempt_owners(attempt_id) VALUES(?)", [&id]).map_err(internal)?;
+    let body = json!({"attemptId":id,"assignmentId":assignment,"requestId":request,"status":"preparing","taskId":null,"replacesAttemptId":prior_attempt,"authorizationGeneration":generation}).to_string();
+    tx.execute("INSERT INTO events(id,run_id,kind,actor,body,created) VALUES(?,?,'attempt','relay',?,?)", params![uuid::Uuid::new_v4().to_string(),run,body,now]).map_err(internal)?;
+    tx.execute("UPDATE runs SET updated=? WHERE id=?", params![now,run]).map_err(internal)?;
+    let result = crate::teams::snapshot(&tx, run, true).map_err(internal)?.unwrap()["attempts"].as_array().unwrap().iter().find(|v| v["id"] == id).unwrap().clone();
     tx.commit().map_err(internal)?;
     Ok((result, true))
 }
@@ -502,6 +599,7 @@ pub fn abort_resume(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn admission_and_request_replay() {
@@ -553,6 +651,112 @@ mod tests {
                 .1["error"],
             "request_id_conflict"
         );
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn supersede_state() -> (PathBuf, rusqlite::Connection) {
+        let dir = std::env::temp_dir().join(format!("team-supersede-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let db = rusqlite::Connection::open(dir.join("teams.sqlite3")).unwrap();
+        db.execute_batch(include_str!("team_schema.sql")).unwrap();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
+        db.execute("INSERT INTO runs VALUES('run','objective','lead','build',NULL,1,0,'{}',?,?,NULL)", params![now, now]).unwrap();
+        db.execute("INSERT INTO participants VALUES('run','worker','worker','command',NULL,'agent')", []).unwrap();
+        db.execute("INSERT INTO assignments VALUES('assignment','run','worker','do work','[]',?,'implementation',3,'{}')", [now]).unwrap();
+        db.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,task_id,created,updated,worker,authorization_generation,outcome) VALUES('old','run','assignment',3,'req-old','secret prompt','implementation','running','task-old',?,?, 'worker',1,'pending')", params![now, now]).unwrap();
+        db.execute("INSERT INTO events(id,run_id,kind,actor,recipient,assignment_id,body,created) VALUES('sub','run','message','lead','worker','assignment','watch this task',?)", [now]).unwrap();
+        db.execute("INSERT INTO deliveries(event_id,recipient) VALUES('sub','worker')", []).unwrap();
+        (dir, db)
+    }
+
+    fn registry() -> Vec<Value> { vec![json!({"id":"agent","type":"command"})] }
+
+    #[test]
+    fn supersede_rejects_late_old_result_and_successor_commits() {
+        let (dir, db) = supersede_state();
+        let (succ, is_new) = supersede(&dir, "run", "assignment", "old", "req-succ", &registry()).unwrap();
+        assert!(is_new);
+        assert_eq!(succ["replaces_attempt_id"], "old");
+        assert_eq!(succ["authorization_generation"], 2);
+        assert_eq!(succ["worker"], "worker");
+        assert_eq!(succ["assignment_id"], "assignment");
+        assert_eq!(succ["assignment_revision"], 3);
+        assert_eq!(succ["outcome"], "pending");
+        let succ_id = succ["id"].as_str().unwrap().to_string();
+        // Retry of the same recovery returns the existing successor.
+        let (retry, is_new) = supersede(&dir, "run", "assignment", "old", "req-succ", &registry()).unwrap();
+        assert!(!is_new);
+        assert_eq!(retry["id"], succ["id"]);
+        // Late result from the superseded attempt is atomically rejected:
+        // no status/result/outcome change and no new event carrying it.
+        let events_before: i64 = db.query_row("SELECT count(*) FROM events", [], |r| r.get(0)).unwrap();
+        crate::team_dispatch::persist(&dir, "run", "old", None, "completed", Some(&json!({"output":"late"}))).unwrap();
+        crate::team_dispatch::persist_with_generation(&dir, "run", "old", Some(1), None, "completed", Some(&json!({"output":"late"})), std::time::Duration::from_secs(10)).unwrap();
+        let old: (String, Option<String>, String, Option<f64>) = db.query_row("SELECT status,result,outcome,superseded_at FROM attempts WHERE id='old'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap();
+        assert_eq!(old.0, "running");
+        assert_eq!(old.1, None);
+        assert_eq!(old.2, "uncertain");
+        assert!(old.3.is_some());
+        let events_after: i64 = db.query_row("SELECT count(*) FROM events", [], |r| r.get(0)).unwrap();
+        assert_eq!(events_before, events_after);
+        // Generation-stale commit from the successor itself is also rejected.
+        crate::team_dispatch::persist_with_generation(&dir, "run", &succ_id, Some(1), None, "completed", Some(&json!({"output":"stale gen"})), std::time::Duration::from_secs(10)).unwrap();
+        let succ_status: String = db.query_row("SELECT status FROM attempts WHERE id=?", [&succ_id], |r| r.get(0)).unwrap();
+        assert_eq!(succ_status, "preparing");
+        // The one authorized successor commits normally.
+        crate::team_dispatch::persist_with_generation(&dir, "run", &succ_id, Some(2), None, "completed", Some(&json!({"output":"done"})), std::time::Duration::from_secs(10)).unwrap();
+        let (status, outcome): (String, String) = db.query_row("SELECT status,outcome FROM attempts WHERE id=?", [&succ_id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((status.as_str(), outcome.as_str()), ("completed", "succeeded"));
+        // Task identity, lineage and subscriptions are untouched, and no
+        // event copies the raw prompt of either attempt.
+        let assignment: (String, String, i64) = db.query_row("SELECT id,dependencies,revision FROM assignments WHERE run_id='run'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!(assignment, ("assignment".to_string(), "[]".to_string(), 3));
+        let deliveries: i64 = db.query_row("SELECT count(*) FROM deliveries WHERE event_id='sub' AND recipient='worker'", [], |r| r.get(0)).unwrap();
+        assert_eq!(deliveries, 1);
+        let prompts_in_events: i64 = db.query_row("SELECT count(*) FROM events WHERE body LIKE '%secret prompt%'", [], |r| r.get(0)).unwrap();
+        assert_eq!(prompts_in_events, 0);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_supersede_creates_exactly_one_successor() {
+        let (dir, db) = supersede_state();
+        drop(db);
+        let mut handles = Vec::new();
+        for request in ["req-a", "req-b"] {
+            let dir = dir.clone();
+            handles.push(std::thread::spawn(move || supersede(&dir, "run", "assignment", "old", request, &registry()).map(|(v, _)| v["id"].as_str().unwrap().to_string())));
+        }
+        let ids: Vec<String> = handles.into_iter().map(|h| h.join().unwrap().unwrap()).collect();
+        assert_eq!(ids[0], ids[1]);
+        let db = rusqlite::Connection::open(dir.join("teams.sqlite3")).unwrap();
+        let successors: i64 = db.query_row("SELECT count(*) FROM attempts WHERE replaces_attempt_id='old'", [], |r| r.get(0)).unwrap();
+        assert_eq!(successors, 1);
+        let total: i64 = db.query_row("SELECT count(*) FROM attempts", [], |r| r.get(0)).unwrap();
+        assert_eq!(total, 2);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn restart_after_supersede_still_rejects_old_result() {
+        let (dir, db) = supersede_state();
+        let (succ, _) = supersede(&dir, "run", "assignment", "old", "req-succ", &registry()).unwrap();
+        drop(db);
+        // Simulate a restart: only a fresh connection sees the transition.
+        let db = crate::team_db::open_write(dir.join("teams.sqlite3")).unwrap();
+        let (gen, superseded): (i64, Option<f64>) = db.query_row("SELECT authorization_generation,superseded_at FROM attempts WHERE id='old'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(gen, 1);
+        assert!(superseded.is_some());
+        crate::team_dispatch::persist(&dir, "run", "old", None, "completed", Some(&json!({"output":"late after restart"}))).unwrap();
+        let status: String = db.query_row("SELECT status FROM attempts WHERE id='old'", [], |r| r.get(0)).unwrap();
+        assert_eq!(status, "running");
+        let succ_row: (i64, String) = db.query_row("SELECT authorization_generation,status FROM attempts WHERE id=?", [succ["id"].as_str().unwrap()], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(succ_row, (2, "preparing".to_string()));
+        let history: i64 = db.query_row("SELECT count(*) FROM attempts", [], |r| r.get(0)).unwrap();
+        assert_eq!(history, 2);
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }

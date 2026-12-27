@@ -35,6 +35,25 @@ pub(crate) fn persist_with_timeout(
     result: Option<&Value>,
     timeout: Duration,
 ) -> Result<(), String> {
+    persist_with_generation(state, run, attempt, None, task, status, result, timeout)
+}
+
+/// Atomic compare-and-set commit for an attempt outcome. The UPDATE only
+/// lands while the attempt is still authorized: not superseded, and (when a
+/// generation is supplied) still at that authorization generation. A late
+/// result from a superseded attempt therefore changes zero rows and emits
+/// no event, inside the same IMMEDIATE transaction as the successor check.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn persist_with_generation(
+    state: &Path,
+    run: &str,
+    attempt: &str,
+    generation: Option<i64>,
+    task: Option<&str>,
+    status: &str,
+    result: Option<&Value>,
+    timeout: Duration,
+) -> Result<(), String> {
     let mut db =
         crate::team_db::open_write(state.join("teams.sqlite3")).map_err(|e| e.to_string())?;
     db.busy_timeout(timeout).map_err(|e| e.to_string())?;
@@ -53,7 +72,8 @@ pub(crate) fn persist_with_timeout(
             json!({"truncated":true,"message":"Result exceeded 32 KiB"}).to_string()
         }
     });
-    let changed = tx.execute("UPDATE attempts SET task_id=COALESCE(?1,task_id),status=?2,result=?3,updated=?4 WHERE id=?5 AND run_id=?6 AND status IN ('preparing','queued','running','submission_unknown') AND NOT (status='running' AND ?2='queued') AND (status != ?2 OR (task_id IS NULL AND ?1 IS NOT NULL))", params![task,status,serialized,now,attempt,run]).map_err(|e| e.to_string())?;
+    let outcome = crate::team_db::outcome_for_status(status);
+    let changed = tx.execute("UPDATE attempts SET task_id=COALESCE(?1,task_id),status=?2,result=?3,updated=?4,outcome=?7 WHERE id=?5 AND run_id=?6 AND superseded_at IS NULL AND (?8 IS NULL OR authorization_generation=?8) AND NOT EXISTS(SELECT 1 FROM attempts succ WHERE succ.replaces_attempt_id=attempts.id) AND status IN ('preparing','queued','running','submission_unknown') AND NOT (status='running' AND ?2='queued') AND (status != ?2 OR (task_id IS NULL AND ?1 IS NOT NULL))", params![task,status,serialized,now,attempt,run,outcome,generation]).map_err(|e| e.to_string())?;
     if changed == 0 {
         return tx.commit().map_err(|e| e.to_string());
     }

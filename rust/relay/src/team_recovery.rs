@@ -19,7 +19,7 @@ pub fn recover(state: &Path) -> Result<(), String> {
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     let rows = {
-        let mut stmt = tx.prepare("SELECT a.id,a.run_id,a.task_id,a.assignment_id,a.request_id FROM attempts a JOIN native_attempt_owners n ON n.attempt_id=a.id WHERE a.status IN ('preparing','queued','running','submission_unknown')").map_err(|e| e.to_string())?;
+        let mut stmt = tx.prepare("SELECT a.id,a.run_id,a.task_id,a.assignment_id,a.request_id,a.superseded_at FROM attempts a JOIN native_attempt_owners n ON n.attempt_id=a.id WHERE a.status IN ('preparing','queued','running','submission_unknown') AND a.superseded_at IS NULL").map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |r| {
                 Ok((
@@ -64,9 +64,13 @@ pub fn recover(state: &Path) -> Result<(), String> {
                 .contains(&s.as_str())
             })
             .unwrap_or_else(|| "interrupted".to_owned());
+        // Recovery only settles still-authorized attempts. A superseded
+        // attempt keeps its recorded outcome; its successor is the single
+        // authorized attempt. Repeated recover() calls find no active rows,
+        // so no duplicate events are emitted.
         tx.execute(
-            "UPDATE attempts SET status=?,updated=? WHERE id=?",
-            params![status, now, id],
+            "UPDATE attempts SET status=?,updated=?,outcome=? WHERE id=? AND superseded_at IS NULL",
+            params![status, now, crate::team_db::outcome_for_status(&status), id],
         )
         .map_err(|e| e.to_string())?;
         tx.execute("UPDATE runs SET updated=? WHERE id=?", params![now, run])
@@ -265,10 +269,15 @@ mod tests {
                 .unwrap();
             assert_eq!(status, expected);
         }
+        // Repeated recover() is a no-op: no duplicate events, and outcomes
+        // record uncertainty instead of confirmed failure for lost work.
+        recover(&dir).unwrap();
         let count: i64 = db
             .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 2);
+        let outcomes: Vec<(String, String)> = db.prepare("SELECT id,outcome FROM attempts WHERE id IN ('native','lost') ORDER BY id").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap();
+        assert_eq!(outcomes, vec![("lost".to_string(), "uncertain".to_string()), ("native".to_string(), "uncertain".to_string())]);
         drop(ledger);
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
