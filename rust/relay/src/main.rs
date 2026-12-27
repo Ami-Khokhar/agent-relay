@@ -79,6 +79,7 @@ mod revision;
 mod sandbox;
 mod service;
 mod session_capability;
+mod session_continuation;
 mod session_resume;
 mod sessions;
 mod setup;

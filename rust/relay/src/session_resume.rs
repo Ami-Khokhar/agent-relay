@@ -12,6 +12,9 @@ pub(crate) fn lock_dispatch() -> MutexGuard<'static, ()> {
 fn now() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
+pub(crate) fn ledger(state: &Path) -> Result<BTreeMap<String, Value>, String> {
+    load(state)
+}
 fn load(state: &Path) -> Result<BTreeMap<String, Value>, String> {
     match std::fs::read(state.join("session_resume.json")) {
         Ok(s) => {

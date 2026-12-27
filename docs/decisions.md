@@ -123,6 +123,7 @@ Read the matching prose section below before changing the named paths.
 | D114 | accepted | The accepting Relay is the only writer of a remote task | — |
 | D115 | accepted | Workspace reads stay on demand and fall back to the durable inbox | — |
 | D116 | accepted | A native update always needs an approval of the exact release | `rust/relay/src/release_activation.rs` |
+| D117 | accepted | Continuation discovery offers fresh first and never exposes a harness reference | `rust/relay/src/session_continuation.rs` |
 | D118 | accepted | Harness setup discovers locally and writes only on owner confirmation | `rust/relay/src/harness_setup.rs` |
 ## A team request resolves once through a validated reply link
 
@@ -998,3 +999,11 @@ A returning owner needs connected devices, pending counts, and stale remote work
 **Decision:** The effective view carries explicit `cancellation` notes and a `communication` object (`mode`, `teamMessaging`, `livePush: "unknown"`, `credentials` as a kind only, never a value). Local cancellation is confirmed only after the process group is reaped; HTTP cancellation is `request_only`, unconfirmed, and marked `remoteRequestMayStillRun` on the task. Cancelling an HTTP caller frees the caller at once, but the adapter holds its capacity slot until the request thread finishes and drops the late reply. HTTP adapters receive no worker or owner credential; local workers get a scoped task credential. Team views surface `communicationCapabilities`, `communicationDegraded`, and warnings before dispatch. There is no remote kill endpoint and `livePush` is never claimed from configuration.
 
 **Consequence:** A reader can tell before dispatch whether editing work will be refused or run degraded, and after a cancel whether termination was actually confirmed. The legacy `/v1/agents` listing is unchanged.
+
+## Continuation discovery offers fresh first and never exposes a harness reference
+
+**Context:** D088 identifies a bound harness session by a live probe, D094 resumes a consented idle session once per finished outcome, and D095 steers a busy session only by explicit opt-in. A caller choosing between a fresh task and a resume had no workspace-scoped way to discover which relay sessions could resume, and any listing that echoed the stored harness reference would hand callers an identifier they must never hold.
+
+**Decision:** Owner-only `GET /v1/sessions/continuations` lists, for one agent and one canonical workspace, the fresh choice first and as the default, then relay sessions with an owner binding for that agent and workspace computed through the existing supported, ambiguous, relay-busy, consent and probe checks. `POST /v1/sessions/{id}/continuations/resolve` accepts only `new` or the opaque `resume:<sessionId>:<agentId>:<bindingRevision>` target for the current binding and reports the same state as a failure reason. Neither route returns a harness reference, starts a turn, creates a task or mutates state, and neither resumes or steers: acting stays with the existing `resume-once` and `steer` routes. `canSteer` is reported separately from `canResume`.
+
+**Consequence:** Callers distinguish starting fresh from resuming by an explicit target tied to a binding revision, bindings outside the requested agent or workspace are invisible rather than merely marked unavailable, and the existing capability, binding, consent and steering contracts keep their meanings.

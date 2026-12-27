@@ -59,7 +59,7 @@ fn probe_can_steer(b: &Value, p: &Value, reg_steer_stdio: bool) -> bool {
 }
 /// Only a missing file is an empty store. Anything unreadable fails closed: treating it as
 /// empty restarts revisions, which revives old consent, and the next save drops every binding.
-fn load_all(state: &Path) -> Result<BTreeMap<String, Value>, (u16, Value)> {
+pub(crate) fn load_all(state: &Path) -> Result<BTreeMap<String, Value>, (u16, Value)> {
     let read = match std::fs::read(state.join("harness_sessions.json")) {
         Ok(s) => serde_json::from_slice::<BTreeMap<String, Value>>(&s).map_err(|e| e.to_string()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
@@ -101,7 +101,7 @@ fn valid_binding(v: &Value) -> bool {
 fn existing(map: &BTreeMap<String, Value>, sid: &str, aid: &str) -> Option<Value> {
     map.get(&format!("{sid}\u{1f}{aid}")).cloned()
 }
-fn workspace_ok(agent: &Value, ws: &Path) -> bool {
+pub(crate) fn workspace_ok(agent: &Value, ws: &Path) -> bool {
     if let Some(roots) = agent.get("allowedRoots").and_then(Value::as_array) {
         return roots
             .iter()
