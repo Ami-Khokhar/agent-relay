@@ -1055,7 +1055,7 @@ fn route_api(
             || (path.starts_with("/v1/workflows/") && path.ends_with("/resume")))
             || (path == "/v1/teams"
                 || (path.starts_with("/v1/teams/")
-                    && (path.ends_with("/dispatch") || path.ends_with("/resume")))));
+                    && (path.ends_with("/dispatch") || path.ends_with("/resume") || path.ends_with("/recovery")))));
     let _admission = if creates_work {
         let guard = engine.update_gate.lock();
         if let Some(refusal) = crate::update_gate::Gate::refusal(&guard) {
@@ -1623,7 +1623,20 @@ fn route_teams(
     if !is_owner {
         return route_team_participant(method, path, query, body, auth, context);
     }
-    if let Some(id) = path
+    if let Some(_id) = path
+        .strip_prefix("/v1/teams/")
+        .and_then(|p| p.strip_suffix("/recovery"))
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+    {
+        if method == "POST" {
+            let _guard = team_auth.lock().unwrap();
+            crate::team_recovery::route(method, path, body, team_registry, team_state)
+        } else if method == "GET" {
+            crate::team_recovery::route(method, path, body, team_registry, team_state)
+        } else {
+            (405, json!({"error":"method_not_allowed"}))
+        }
+    } else if let Some(id) = path
         .strip_prefix("/v1/teams/")
         .and_then(|p| p.strip_suffix("/resume"))
         .filter(|id| !id.is_empty() && !id.contains('/'))

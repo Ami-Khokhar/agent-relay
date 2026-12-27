@@ -60,6 +60,21 @@ pub(crate) fn resume_expected(
     if prior["status"] != "interrupted" {
         return (409, json!({"error":"resume_not_interrupted"}));
     }
+    // Recovery safety gate (#879): cancellation, ambiguous side effects,
+    // retry exhaustion and unconfirmed stop refuse resume when a recovery
+    // offer exists. An owner body may assert stop confirmation here.
+    {
+        let prior_id = prior["id"].as_str().unwrap_or("");
+        if let Some(stop) = body.get("stopStatus").and_then(Value::as_str) {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+            if crate::team_recovery::apply_stop_status(state, run, assignment, prior_id, stop, body.get("stopEvidence").and_then(Value::as_str), now).is_err() {
+                return (400, json!({"error":"invalid_stop_status"}));
+            }
+        }
+        if let Some(e) = crate::team_recovery::resume_gate(state, run, assignment, prior_id, expected.is_some()) {
+            return e;
+        }
+    }
     let (status, inspected) = crate::team_checkpoint::inspect(state, registry, run, body);
     if status != 200 {
         return if status == 400 {
@@ -104,6 +119,10 @@ pub(crate) fn resume_expected(
     );
     if status != 200 && status != 202 {
         return (status, result);
+    }
+    if let Some(succ) = result["attempt"]["id"].as_str() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        let _ = crate::team_recovery::note_successor(state, run, assignment, prior_id, succ, now);
     }
     (
         202,

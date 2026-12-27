@@ -246,3 +246,58 @@ within 24h before the earliest abandoned expiry: the E7
 with `stopConfirmed` true/false; a lost connection is never reported as
 stopped. Notice/event bodies carry run/task/attempt/notice ids and the
 next action (`#737` workspace-inbox contract), never prompts or results.
+## Owner-controlled recovery (#879, E8)
+
+`team_recovery` adds a lazy ledger table `team_recovery_offers` (created
+idempotently by the recovery module, not in `team_schema.sql`) keyed by the
+prior attempt id. Each row records `state`
+(`needs_owner`, `successor_created`, `cancelled`, `declined`, `exhausted`,
+`reconciled_completed`), `stop_status` (`unknown`, `confirmed_stopped`,
+`isolated`), `side_effect_status` (`none`, `ambiguous`,
+`reconciled_not_performed`, `reconciled_completed`) plus kind,
+`retries_used`, the successor id, chosen participant/agent/provider/model,
+session id and authorization generation. `recover()` records offers for
+settled native attempts without dispatching; `submission_unknown` attempts
+start `ambiguous`. A cancelled attempt's offer stays `cancelled` across
+restarts.
+
+Owner policy is the native-only `recovery` preference
+(see `docs/delegation-preferences.md`): default `ask`. `auto_resume` under
+`ask` records the offer and never dispatches. Under `same_agent_retry` it
+may still resume only when the safety gates pass; `fallback` never resumes
+the same participant automatically.
+
+Owner-only endpoints: `GET /v1/teams/{run}/recovery` lists offers and the
+effective policy; `POST /v1/teams/{run}/recovery` takes
+`{assignmentId, attemptId?, action, ...}` with actions `retry_same`,
+`fallback`, `handoff`, `confirm_stop`, `isolate`, `record_side_effect`,
+`reconcile`, `cancel`, `decline`. A successor request may carry
+`stopStatus` (`confirmed_stopped`/`isolated`) and `stopEvidence`.
+`fallback` uses the next entry of the ordered `fallbackAgents` policy at
+index `retriesUsed`; if that candidate is no longer an authorized
+participant/agent the request fails `fallback_not_authorized` and nothing
+is dispatched. `handoff` requires an explicit `participantId` or `agentId`
+and works even when automatic fallback is disabled; optional `provider` /
+`model` must match the target's declared identity. Optional `sessionId`
+continuation is checked against session existence and binding/consent
+(`session_unavailable` otherwise).
+
+Safety gates before any writable successor: owner cancellation wins;
+`ambiguous` side effects require `reconcile` with `sideEffectOutcome`
+`completed` (no successor ever, so a possibly published action is never
+duplicated) or `not_performed`; `retriesUsed >= maxRetries` exhausts;
+stop must be `confirmed_stopped`/`isolated` unless the prior outcome is
+`confirmed_failure`. A successor keeps the same assignment id and revision
+(checkpoint/provenance untouched), generation + 1, `replaces_attempt_id`
+set, and is a single row even under concurrent decisions (unique index +
+IMMEDIATE transaction); late writes from the prior attempt are rejected by
+the E5 commit CAS. Target revalidation covers participant/registry
+presence, role support, editing communication, owner-token exposure,
+workspace `allowedRoots`/`cwd`, and read-only profiles where applicable.
+
+The legacy `POST /v1/teams/{run}/resume` route keeps its behavior when no
+recovery offer exists, and is gated by `team_recovery::resume_gate` when
+one does. Helpers for downstream work (#882): `eligibility`,
+`resume_gate`, `record_offer`, `mark_side_effect`, `apply_stop_status`,
+`decide_with_policy`, and the `recovery` preference accessors
+`recovery_policy` / `default_recovery` / `recovery_loosens`.
