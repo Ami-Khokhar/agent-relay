@@ -282,6 +282,17 @@ the client is holding a process that serves old code. Say so once, then start a 
 or reconnect the MCP server to pick it up; the server never restarts itself, and the relay
 takes its own code on its next restart.
 
+Before delegating to an agent you are unsure about, run diagnostics first:
+`agent-relay diagnose --agent <id> --json` (native binary) or MCP
+`get_relay_status {"agentId":"<id>","require":"<capability>"}`. It separates caller
+connectivity, daemon health and worker readiness and ends in one `diagnosis` with a
+`nextAction`. Handle safe steps yourself (waiting out `worker_busy`, reconnecting a stale
+MCP, running `--check`). Ask the owner only when `ownerInputRequired` is true: a missing
+executable or bad cwd in the registry, a harness sign-in, or a token problem. Never ask the
+owner to inspect shell args, env values, or tokens, and never copy them into a question.
+Never retry an ambiguous `delegate` blindly: reuse the original `requestId` or read it back
+with `get_task` first.
+
 ## 5. Delegate work
 
 **Via HTTP** (submit returns `202` immediately; then long-poll):

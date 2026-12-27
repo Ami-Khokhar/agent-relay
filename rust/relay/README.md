@@ -151,6 +151,8 @@ The daemon reads the same registry as `src/server.py`, with these limits. It ref
 
 ```sh
 cargo run --locked -- status
+cargo run --locked -- diagnose --json
+cargo run --locked -- diagnose --agent pi-coder --require resume --check --json
 cargo run --locked -- history tasks --json
 cargo run --locked -- usage --json
 cargo run --locked -- sessions list
@@ -162,6 +164,8 @@ cargo run --locked -- preferences history
 cargo run --locked -- release check --installed 1.0.0
 cargo run --locked -- mcp
 ```
+
+`diagnose` prints the same report as MCP `get_relay_status` with `agentId`/`require`/`check`: caller connectivity, daemon health (with the #852 version fields), and one worker's readiness, capabilities and identity, ending in a stable `diagnosis` (`reason`, `nextAction`, `ownerInputRequired`, `retrySafe`). It probes loopback directly with short timeouts and never starts a relay, creates a task, retries a submission, or prints a token or registry secret; `--check` runs only the documented non-inference Pi auth check through the daemon. With no diagnostic arguments, `get_relay_status` keeps returning the plain `/v1/status` overview unchanged.
 
 `preferences` supports `show`, `set`, `reset`, `history`, `proposals`, `approve`, `dismiss`, and interactive `configure` or `wizard` commands. Policy proposals require owner review; approval and dismissal are available through the owner CLI.
 

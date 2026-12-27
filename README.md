@@ -478,6 +478,18 @@ Example registry entries for Codex and Pi (flags checked against codex-cli 0.162
 
 Codex rejects a repeated `--sandbox`/`-s` (`the argument '--sandbox <SANDBOX_MODE>' cannot be used multiple times`), so a Codex entry with a read-only profile cannot also have `-s workspace-write` in its base `args`. The example leaves `-s` out of `args` (`codex exec` then runs read-only) and offers it as the `access` option: a task that needs to edit files passes `"options": {"access": "write"}`. A task that asks for both `readOnly` and `access: write` fails with Codex's error instead of running writable. Codex enforces `readOnly` through its own sandbox (`--sandbox read-only`), so the entry does not set `"sandbox": true`.
 
+## Diagnose connection, daemon, and worker problems
+
+`agent-relay diagnose` (native binary) separates the three layers that are usually confused: whether this caller can authenticate to the relay, whether the daemon itself is healthy, and whether one worker is ready. The same report is available from MCP `get_relay_status` with any of `agentId`, `require`, or `check`; with no arguments that tool still returns the plain status overview.
+
+```bash
+agent-relay diagnose --json
+agent-relay diagnose --agent pi-coder --require resume --json
+agent-relay diagnose --agent pi-coder --check   # explicit, non-inference Pi auth check
+```
+
+The report carries a stable `diagnosis.reason`, a short safe `nextAction`, `ownerInputRequired` (only the device owner can fix it) and `retrySafe` (safe to retry once the stated fix is done). Caller problems (`caller_cannot_reach_relay`, `caller_auth_invalid`, `caller_token_unavailable`, `caller_invalid_url`) never claim daemon health; worker problems (`worker_missing_executable`, `worker_invalid_cwd`, `worker_sign_in_required`, `worker_capability_unsupported`, `worker_busy`, `worker_auth_unknown`, `worker_unknown`, `worker_unavailable`, `worker_unknown_agent`) override a stale-MCP note. `mcp_stale` means reconnect the MCP server or start a new session; nothing restarts automatically. Sign-in happens inside the harness (for example `pi auth login <provider>`); Relay never stores provider credentials, and executable presence never proves sign-in. Diagnostics never starts a relay, creates a task, or retries a submission, and it never prints a token, command, args, env, or URL. For an ambiguous submission, do not retry blindly: reuse the original `requestId` or read the task back with `get_task`.
+
 ## Report a relay problem
 
 Feedback stays quiet unless agent-relay itself blocks a concrete action. First use a concrete

@@ -11,6 +11,7 @@ mod console_server;
 mod console_session;
 mod conversations;
 mod delivery;
+mod diagnostics;
 mod doorway_authority;
 mod doorway_dispatch;
 mod doorway_inbox;
@@ -134,6 +135,17 @@ enum Command {
         action: Session,
     },
     Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Report caller, daemon and worker readiness with a recovery action; never starts the relay
+    Diagnose {
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long, value_parser = ["readOnly", "resume", "steer", "teamMessaging"])]
+        require: Option<String>,
+        #[arg(long)]
+        check: bool,
         #[arg(long)]
         json: bool,
     },
@@ -1069,6 +1081,16 @@ fn run_with(
         Command::Status { json } => {
             owner()?;
             (client::request("GET", "/v1/status", None)?, !json)
+        }
+        Command::Diagnose { agent, require, check, json } => {
+            owner()?;
+            let report = diagnostics::diagnose(agent.as_deref(), require.as_deref(), check);
+            if json {
+                println!("{report}");
+            } else {
+                print!("{}", diagnostics::render(&report));
+            }
+            return Ok(());
         }
         Command::Preferences(p) => {
             preferences_cli::run(p)?;
