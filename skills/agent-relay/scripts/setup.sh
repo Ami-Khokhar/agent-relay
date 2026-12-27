@@ -177,6 +177,7 @@ Next steps:
   # 1. edit the registry to register your target harnesses:
   #      $USER_CONFIG
   #    (or $SRC/config/agents.json)
+  #    or run agent-relay setup --configure to discover local pi/opencode harnesses
   # 2. install and start the service:
   $INSTALL_CMD
   # 3. configure delegation preferences:
