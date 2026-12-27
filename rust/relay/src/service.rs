@@ -1400,6 +1400,22 @@ fn route_teams(
         }
     } else if let Some(id) = path
         .strip_prefix("/v1/teams/")
+        .and_then(|p| p.strip_suffix("/checkpoints"))
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+    {
+        match method {
+            "GET" => crate::team_checkpoint::list_checkpoints(
+                team_state,
+                id,
+                query.get("assignmentId").map(String::as_str),
+                query.get("trigger").map(String::as_str),
+                query.get("limit").and_then(|v| v.parse().ok()).unwrap_or(100),
+            ).map(|v| (200, v)).unwrap_or_else(|e| e),
+            "POST" => crate::team_checkpoint::capture_route(team_state, id, body),
+            _ => (405, json!({"error":"method_not_allowed"})),
+        }
+    } else if let Some(id) = path
+        .strip_prefix("/v1/teams/")
         .and_then(|p| p.strip_suffix("/checkpoint"))
         .filter(|id| !id.is_empty() && !id.contains('/'))
     {
@@ -1863,6 +1879,11 @@ pub fn run() -> Result<(), String> {
     crate::team_recovery::recover(&state)?;
     let engine = crate::engine::Engine::new(agents, journal, &state)?;
     let team_registry = engine.agents();
+    // Periodic structured checkpoints (#880): heartbeat/wake independent,
+    // no model turns. Tick uses the real clock; tests call capture_due
+    // with an explicit fake `now`.
+    let _checkpoint_thread =
+        crate::team_checkpoint::spawn_periodic(state.clone(), (*team_registry).clone());
     let reload_engine = engine.clone();
     std::thread::spawn(move || {
         while reloads.read_exact(&mut [0]).is_ok() {
