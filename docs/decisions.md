@@ -990,3 +990,11 @@ A returning owner needs connected devices, pending counts, and stale remote work
 **Decision:** The native relay reports readiness only from evidence it already has: a local launchability check, the last finished execution under the same launch-config fingerprint, live engine/HTTP capacity, or the explicit owner `POST /v1/agents/{id}/check`. For Pi that check is the documented `auth check --json --no-refresh` only. Evidence expires after `AGENT_RELAY_READINESS_TTL_MS` and a registry reload discards it.
 
 **Consequence:** `unknown` is a normal answer for HTTP agents and for authentication, an executable alone never claims sign-in, and no readiness read can spend a model turn, refresh a credential, or grant permission. Later connectivity work consumes this evidence instead of probing.
+
+## Cancellation and communication limits are stated, not implied
+
+**Context:** Cancellation already differed by adapter (process signal for local workers, request-only for HTTP) and team dispatch already degraded for `communication: none`, but neither limit was visible before dispatch, and a cancelled HTTP task gave no sign that the remote request could still be running.
+
+**Decision:** The effective view carries explicit `cancellation` notes and a `communication` object (`mode`, `teamMessaging`, `livePush: "unknown"`, `credentials` as a kind only, never a value). Local cancellation is confirmed only after the process group is reaped; HTTP cancellation is `request_only`, unconfirmed, and marked `remoteRequestMayStillRun` on the task. Cancelling an HTTP caller frees the caller at once, but the adapter holds its capacity slot until the request thread finishes and drops the late reply. HTTP adapters receive no worker or owner credential; local workers get a scoped task credential. Team views surface `communicationCapabilities`, `communicationDegraded`, and warnings before dispatch. There is no remote kill endpoint and `livePush` is never claimed from configuration.
+
+**Consequence:** A reader can tell before dispatch whether editing work will be refused or run degraded, and after a cancel whether termination was actually confirmed. The legacy `/v1/agents` listing is unchanged.

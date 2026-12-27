@@ -1963,6 +1963,11 @@ impl Engine {
                                 "process_signal"
                             });
                             t.data["cancellationConfirmed"] = json!(false);
+                            if t.http {
+                                // No remote kill exists: the HTTP request may
+                                // still run to completion at the adapter.
+                                t.data["remoteRequestMayStillRun"] = json!(true);
+                            }
                         } else {
                             t.data["cancellationConfirmed"] = json!(true);
                         }

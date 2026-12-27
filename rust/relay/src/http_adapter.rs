@@ -17,11 +17,15 @@ impl Drop for Slot {
         IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
     }
 }
-pub(crate) fn in_flight() -> usize {
-    IN_FLIGHT.load(Ordering::SeqCst)
-}
 fn failure(status: &str, error: &str) -> Value {
     json!({"status":status,"output":"","error":error})
+}
+
+/// HTTP requests still occupying a capacity slot, including detached ones
+/// whose caller already cancelled. A slot is released only when the request
+/// thread finishes, never when the caller stops waiting.
+pub(crate) fn in_flight() -> usize {
+    IN_FLIGHT.load(Ordering::SeqCst)
 }
 
 pub fn probe_session(agent: &Value, sid: &str, href: &str, ws: &str) -> Option<Value> {
@@ -233,6 +237,104 @@ pub fn run(agent: &Value, task: &Value, cancel: &AtomicBool) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        sync::{Arc, Mutex},
+    };
+
+    fn read_request(stream: &mut TcpStream) -> String {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+        let header_end = loop {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break buf.len(),
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") { break pos + 4; }
+                }
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+        let len: usize = head.lines().filter_map(|l| l.strip_prefix("content-length:")).next().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+        while buf.len() < header_end + len {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        String::from_utf8_lossy(&buf[..(header_end + len).min(buf.len())]).into_owned()
+    }
+
+    fn delayed_fixture() -> (u16, Arc<Mutex<Vec<String>>>, mpsc::Sender<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let seen = captured.clone();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let mut first = true;
+            for conn in listener.incoming() {
+                let Ok(mut stream) = conn else { break };
+                let raw = read_request(&mut stream);
+                seen.lock().unwrap().push(raw);
+                if first {
+                    first = false;
+                    let _ = release_rx.recv();
+                }
+                let body = r#"{"protocolVersion":"relay.adapter/v1","status":"completed","output":"fixture-ok"}"#;
+                let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body);
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (port, captured, release_tx)
+    }
+
+    fn wait_captured(captured: &Arc<Mutex<Vec<String>>>, count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while captured.lock().unwrap().len() < count {
+            assert!(Instant::now() < deadline, "fixture never received request {count}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn cancelled_caller_returns_fast_but_slot_is_held_until_response() {
+        let baseline = in_flight();
+        let (port, captured, release) = delayed_fixture();
+        let agent = json!({"url": format!("http://127.0.0.1:{port}/agent"), "env": {"FIXTURE_SECRET": "fixture-env-secret-marker-c4"}});
+        std::env::set_var("RELAY_HTTP_FIXTURE_SECRET", "fixture-env-secret-marker-c4");
+        let task = json!({"id":"t-delayed","sessionId":"s1","input":"delayed-probe-input","timeoutMs":10000});
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel::<Value>();
+        let (agent2, task2, cancel2) = (agent.clone(), task.clone(), cancel.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(run(&agent2, &task2, &cancel2));
+        });
+        wait_captured(&captured, 1);
+        assert_eq!(in_flight(), baseline + 1);
+        cancel.store(true, Ordering::SeqCst);
+        let result = rx.recv_timeout(Duration::from_secs(2)).expect("cancel must return without waiting for the delayed response");
+        assert_eq!(result["status"], "cancelled");
+        assert_eq!(in_flight(), baseline + 1, "capacity slot must be held until the actual HTTP request finishes");
+        let raw = captured.lock().unwrap()[0].clone();
+        for marker in ["owner-token-marker-c4", "worker-token-marker-c4", "fixture-env-secret-marker-c4", "AGENT_RELAY_WORKER_TOKEN", "AGENT_RELAY_TOKEN"] {
+            assert!(!raw.contains(marker), "{marker} leaked into HTTP request: {raw}");
+        }
+        assert!(raw.contains("delayed-probe-input"), "{raw}");
+        std::env::remove_var("RELAY_HTTP_FIXTURE_SECRET");
+        let _ = release.send(());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while in_flight() != baseline {
+            assert!(Instant::now() < deadline, "in-flight slot never released");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let second = run(&agent, &json!({"id":"t-second","input":"second-input","timeoutMs":5000}), &AtomicBool::new(false));
+        assert_eq!(second["status"], "completed", "{second}");
+        assert_eq!(second["output"], "fixture-ok");
+    }
+
     #[test]
     fn rejects_non_loopback() {
         assert_eq!(

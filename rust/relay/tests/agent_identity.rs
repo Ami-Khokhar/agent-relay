@@ -217,6 +217,9 @@ fn agent_identity_and_detail_route_match_fixtures() {
             assert_eq!(&agent["effective"][key], value, "{id} effective.{key}");
         }
         assert_eq!(agent["effective"]["cancellation"]["mode"], agent["capabilities"]["cancellation"], "{id} cancellation");
+        assert_eq!(agent["effective"]["communication"]["mode"], agent["effective"]["policy"]["communication"], "{id} communication mode");
+        assert_eq!(agent["effective"]["communication"]["teamMessaging"], agent["effective"]["policy"]["teamMessaging"], "{id} teamMessaging");
+        assert_eq!(agent["effective"]["communication"]["livePush"], "unknown", "{id} livePush");
         assert_eq!(agent["launchability"], agent["effective"]["launchability"], "{id} launchability");
         assert_eq!(agent["readOnly"], agent["effective"]["policy"]["readOnly"], "{id} readOnly");
         assert_eq!(agent["adapter"], agent["effective"]["adapter"], "{id} adapter");
