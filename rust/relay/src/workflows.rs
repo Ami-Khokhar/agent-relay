@@ -416,6 +416,7 @@ fn reset_unfinished(v: &mut Value) {
                 s["attemptTimes"] = json!([]);
                 s["taskIds"] = json!([]);
                 s["_current"] = json!([]);
+                s["_outputDeps"] = json!([]);
                 s["output"] = Value::Null;
                 s["error"] = Value::Null;
                 s["errorDetail"] = Value::Null;

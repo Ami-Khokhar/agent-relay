@@ -67,6 +67,7 @@ pub struct Engine {
     intake: crate::intake_queue::IntakeQueue,
     intake_drain_lock: Mutex<()>,
     readiness: crate::readiness::Readiness,
+    output_store: Arc<crate::output_store::OutputStore>,
 }
 /// Keeps a session idle while a resume is dispatched into it. Its tasks are admitted
 /// but stay queued, so no lock is held across the adapter call and other sessions run.
@@ -159,7 +160,7 @@ fn persist_team_task(state: &std::path::Path, task: &Value) -> Result<(), String
         None
     } else {
         let mut result = serde_json::Map::new();
-        for key in ["output", "error", "outputTruncated", "finishedAt"] {
+        for key in ["output", "error", "outputTruncated", "outputObjectId", "finishedAt"] {
             if let Some(v) = task.get(key) {
                 result.insert(key.to_owned(), v.clone());
             }
@@ -306,25 +307,290 @@ pub(crate) fn team_token_refusal(agent: &Value) -> Option<String> {
         && crate::sandbox::owner_token_in_environment())
     .then(|| "The relay process has AGENT_RELAY_TOKEN or A2A_RELAY_TOKEN in its environment, so a sandboxed read-only team task could read the owner token now that the relay port is reachable. Start the relay with that variable unset and a token file, then retry.".to_owned())
 }
-/// A role's instructions share a command agent's command line with the caller's input.
+pub(crate) const MAX_INPUT_REFERENCES: usize = 32;
+/// Hard ceiling on a reference manifest's own size is the adapter limit
+/// itself; each line is fixed-format with UUID-width ids.
+pub(crate) fn manifest_for_bindings(bindings: &Value) -> String {
+    let Some(arr) = bindings.as_array().filter(|a| !a.is_empty()) else { return String::new() };
+    let mut out = String::from("\n\n[relay:granted-input-references]\n");
+    for b in arr {
+        out.push_str(&format!(
+            "refId={} version={} byteLen={} truncated={} contentType={}\n",
+            b["refId"].as_str().unwrap_or(""),
+            b["version"].as_str().unwrap_or(""),
+            b["byteLen"].as_u64().unwrap_or(0),
+            b["truncated"].as_bool().unwrap_or(false),
+            b["contentType"].as_str().unwrap_or(""),
+        ));
+    }
+    out.push_str("Read each granted reference with inspect/read pages using your worker token before answering.\n[/relay:granted-input-references]");
+    out
+}
+fn input_alternatives(agent: &Value, has_refs: bool) -> Value {
+    let kind = agent["type"].as_str().unwrap_or("command");
+    if kind == "http" {
+        json!([{"kind":"inline","description":"send the full input inline in the request body to the HTTP adapter (external transfer)"}])
+    } else if has_refs {
+        json!([{"kind":"inline","description":"send the full text inline as input"},{"kind":"inputReferences","description":"shorten the input and pass selected reports as inputReferences"}])
+    } else {
+        json!([{"kind":"inputReferences","description":"store the large reports as task outputs, create references to them, and submit a short input with inputReferences (pages are read by the worker, never copied into the prompt)"},{"kind":"inline","description":"send the full text inline if it fits the adapter limit"}])
+    }
+}
+fn overflow_body(error: &str, message: Option<String>, agent: &Value, size: usize, max: usize, has_refs: bool) -> Value {
+    let mut v = json!({"error":error,
+        "actualBytes": size, "allowedBytes": max, "overBy": size.saturating_sub(max),
+        "limit": "AGENT_RELAY_MAX_COMMAND_INPUT_BYTES", "limitEnv": "AGENT_RELAY_MAX_COMMAND_INPUT_BYTES",
+        "supportedAlternatives": input_alternatives(agent, has_refs)});
+    if let Some(m) = message { v["message"] = json!(m); }
+    v
+}
+/// The relay-generated reference manifest counts toward the actual encoded
+/// input whenever bindings are present (dispatch) or preview bindings were
+/// injected (admission). Fixed-width UUID ids keep preview == admission.
 fn input_overflow(agent: &Value, role: Option<&Value>, body: &Value) -> Option<(u16, Value)> {
     let id = agent["id"].as_str().unwrap_or("");
     if agent["type"] != "command" {
+        // References are never offered to HTTP adapters (no worker credential).
+        if agent["type"] == "http" && body.get("inputReferenceBindings").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+            return Some((400, json!({"error":"input_references_unsupported_adapter","message":"HTTP adapters cannot receive input references: they hold no worker credential. Send the text inline, accepting the external transfer, or choose a local command/stdio agent."})));
+        }
         return None;
     }
     let max = max_command_input() as usize;
     let input = body["input"].as_str()?;
-    if input.len() > max {
-        return Some((413, json!({"error":"command_input_too_large"})));
+    let manifest = body.get("inputReferenceBindings").map(manifest_for_bindings).unwrap_or_default();
+    let has_refs = !manifest.is_empty();
+    let full = format!("{input}{manifest}");
+    let size = crate::adapter::composed_input(role, &full).len();
+    if size <= max { return None; }
+    if role.is_some() {
+        let role_v = role.unwrap();
+        let id_role = role_v["id"].as_str().unwrap_or("");
+        let prompt = size - full.len();
+        Some((413, overflow_body("role_input_too_large", Some(format!("agent {id} carries role {id_role} and takes its input on its command line: {prompt} bytes of instructions plus this input need {size} bytes, over AGENT_RELAY_MAX_COMMAND_INPUT_BYTES ({max})")), agent, size, max, has_refs)))
+    } else {
+        Some((413, overflow_body("command_input_too_large", None, agent, size, max, has_refs)))
     }
-    let role = role?;
-    let size = crate::adapter::composed_input(Some(role), input).len();
-    (size > max).then(|| {
-        let id_role = role["id"].as_str().unwrap_or("");
-        let prompt = size - input.len();
-        (413, json!({"error":"role_input_too_large","message":format!("agent {id} carries role {id_role} and takes its input on its command line: {prompt} bytes of instructions plus this input need {size} bytes, over AGENT_RELAY_MAX_COMMAND_INPUT_BYTES ({max})")}))
-    })
 }
+fn adapter_input_limit(agent: &Value) -> Option<u64> {
+    (agent["type"] == "command").then(|| max_command_input())
+}
+/// Actual encoded bytes the adapter receives: role-prepended composed input
+/// plus the manifest. stdio wraps it in its JSON request (fixed-width dummy
+/// ids so preview equals admission); http reports the composed length.
+fn actual_encoded_bytes(agent: &Value, role: Option<&Value>, input: &str, manifest: &str) -> u64 {
+    let composed = crate::adapter::composed_input(role, &format!("{input}{manifest}"));
+    match agent["type"].as_str().unwrap_or("command") {
+        "stdio" => {
+            let dummy = "00000000-0000-0000-0000-000000000000";
+            json!({"protocolVersion":"relay.adapter/v1","task":{"id":dummy,"sessionId":dummy,"input":composed,"timeoutMs":900000}}).to_string().len() as u64
+        }
+        _ => composed.len() as u64,
+    }
+}
+type RefError = (u16, Value);
+fn ref_error(code: &str, status: u16, message: &str) -> RefError {
+    (status, json!({"error":code,"message":message}))
+}
+/// Validate `inputReferences`: count/format, adapter support, and caller
+/// authorization (owner, delegator of own task, task/<own>, worker/<own>).
+/// Returns preview bindings (source refIds; same fixed width as the consumer
+/// refIds minted at admission, so manifest bytes match).
+fn resolve_input_references(this: &Engine, body: &Value, agent: &Value, principals: &[crate::output_store::Principal]) -> Result<Vec<Value>, RefError> {
+    let Some(raw) = body.get("inputReferences") else { return Ok(vec![]) };
+    let Some(arr) = raw.as_array() else {
+        return Err(ref_error("invalid_input_references", 400, "inputReferences must be an array of reference id strings"));
+    };
+    if arr.len() > MAX_INPUT_REFERENCES {
+        return Err(ref_error("invalid_input_references", 400, &format!("inputReferences accepts at most {MAX_INPUT_REFERENCES} references")));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut ids: Vec<String> = Vec::new();
+    for v in arr {
+        let Some(id) = v.as_str().filter(|s| !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')) else {
+            return Err(ref_error("invalid_input_references", 400, "each inputReference must be a reference id string of at most 128 characters"));
+        };
+        if !seen.insert(id.to_owned()) {
+            return Err(ref_error("invalid_input_references", 400, "duplicate inputReference"));
+        }
+        ids.push(id.to_owned());
+    }
+    if ids.is_empty() { return Ok(vec![]); }
+    if agent["type"] == "http" {
+        return Err(ref_error("input_references_unsupported_adapter", 400, "HTTP adapters cannot receive input references: they hold no worker credential. Send the text inline, accepting the external transfer, or choose a local command/stdio agent."));
+    }
+    let store = this.output_store();
+    let mut out = Vec::new();
+    for id in &ids {
+        let mut resolved = None;
+        let mut saw_expired = false;
+        let mut saw_forbidden = false;
+        for pr in principals {
+            match store.inspect(id, pr) {
+                Ok(pair) => { resolved = Some(pair); break; }
+                Err(e) => {
+                    if e.starts_with("expired") { saw_expired = true; }
+                    else if e.starts_with("forbidden") { saw_forbidden = true; }
+                }
+            }
+        }
+        let Some((r, m)) = resolved else {
+            if saw_expired {
+                return Err(ref_error("expired", 410, "an input reference has expired; create a fresh reference or submit without it"));
+            } else if saw_forbidden {
+                return Err(ref_error("forbidden", 403, "the caller is not authorized for an input reference"));
+            } else {
+                return Err(ref_error("not_found", 404, "an input reference was not found"));
+            }
+        };
+        out.push(json!({
+            "refId": id, "sourceRefId": id,
+            "objectId": m.object_id, "version": m.object_id,
+            "byteLen": m.byte_len, "truncated": m.truncated, "complete": !m.truncated,
+            "contentType": m.content_type,
+            "expiresAt": r.to_json(&m)["expiresAt"].clone(), "expiresAtMs": r.expires_at_ms,
+            "pinned": r.pinned, "scopeKind": r.scope_kind, "scopeId": r.scope_id,
+            "sha256": m.sha256,
+        }));
+    }
+    Ok(out)
+}
+fn caller_principals(worker_id: &Option<String>) -> Vec<crate::output_store::Principal> {
+    match worker_id {
+        Some(id) => {
+            let mut v = Vec::new();
+            for kind in ["task", "worker"] {
+                if let Ok(pr) = crate::output_store::Principal::new(kind, id) { v.push(pr); }
+            }
+            v
+        }
+        None => vec![crate::output_store::Principal::owner()],
+    }
+}
+/// Mint independent consumer references bound to the exact immutable object
+/// versions, scoped to the admitted task as worker. Source expiry/revocation
+/// cannot break them; they are revoked on the task's terminal transition.
+fn mint_consumer_references(this: &Engine, preview: &[Value], task_id: &str) -> Result<Vec<Value>, RefError> {
+    let store = this.output_store();
+    let mut out = Vec::new();
+    for b in preview {
+        let oid = b["objectId"].as_str().unwrap_or("");
+        match store.create_reference_for(oid, "worker", task_id, crate::output_store::Retention::TaskLifetime, &crate::output_store::Principal::owner()) {
+            Ok(r) => {
+                let mut nb = b.clone();
+                nb["refId"] = json!(r.ref_id);
+                nb["consumerRefId"] = json!(r.ref_id);
+                nb["scopeKind"] = json!("worker");
+                nb["scopeId"] = json!(task_id);
+                out.push(nb);
+            }
+            Err(e) => {
+                let _ = store.revoke_references_for_scope("worker", task_id);
+                let status = if e.starts_with("expired") { 410 } else if e.starts_with("forbidden") { 403 } else if e.starts_with("not_found") { 404 } else { 400 };
+                return Err((status, json!({"error": e.split(':').next().unwrap_or("invalid_request"), "message": e})));
+            }
+        }
+    }
+    Ok(out)
+}
+fn revoke_consumer_references(this: &Engine, task_id: &str) {
+    let _ = this.output_store().revoke_references_for_scope("worker", task_id);
+}
+/// POST /v1/tasks/preview: same validation as admission, zero launches.
+fn preview_task(this: &Engine, body: &Value, worker_id: &Option<String>) -> RefError {
+    // Returns (status, value); 200 with canRun=false for refusals that are
+    // the caller's to fix by choosing another delivery.
+    let Some(obj) = body.as_object() else { return (400, json!({"error":"invalid_request"})); };
+    for k in obj.keys() {
+        if !["agentId","input","inputReferences","readOnly","options","cwd","sessionId","requestId","timeoutMs","parentTaskId","notify","urgency"].contains(&k.as_str()) {
+            return (400, json!({"error":"unknown_field","message":format!("Unknown request field: {k}")}));
+        }
+    }
+    let Some(agent_id) = body["agentId"].as_str() else { return (404, json!({"error":"unknown_agent"})); };
+    let agents = this.agents();
+    let Some(agent) = agents.iter().find(|a| a["id"] == agent_id).cloned() else { return (404, json!({"error":"unknown_agent"})); };
+    let input = body["input"].as_str().unwrap_or("");
+    let role = agent.get("_role").cloned();
+    let principals = caller_principals(worker_id);
+    let (preview_bindings, ref_err) = match resolve_input_references(this, body, &agent, &principals) {
+        Ok(b) => (b, None),
+        Err(e) => (vec![], Some(e)),
+    };
+    let manifest = manifest_for_bindings(&json!(preview_bindings));
+    let actual = actual_encoded_bytes(&agent, role.as_ref(), input, &manifest);
+    let allowed = adapter_input_limit(&agent);
+    let effective = crate::agent_view::effective(&agent);
+    let kind = agent["type"].as_str().unwrap_or("command").to_owned();
+    let limit_name = if kind == "command" { "AGENT_RELAY_MAX_COMMAND_INPUT_BYTES" } else { "" };
+    let mut can_run = true;
+    let mut refusal_v = Value::Null;
+    if let Some((st, v)) = ref_err {
+        // Authorization/expiry problems are hard errors, matching admission.
+        if st == 410 || st == 403 {
+            let mut v = v;
+            v["canRun"] = json!(false);
+            v["actualBytes"] = json!(actual);
+            v["allowedBytes"] = allowed.map_or(Value::Null, |n| json!(n));
+            v["overBy"] = json!(allowed.map_or(0, |n| actual.saturating_sub(n)));
+            return (st, v);
+        }
+        can_run = false;
+        refusal_v = json!({"code": v["error"].clone(), "message": v["message"].clone()});
+        let _ = st;
+    }
+    if input.is_empty() && refusal_v.is_null() {
+        can_run = false;
+        refusal_v = json!({"code":"input_required","message":"input must be a non-empty string"});
+    }
+    // Adapter-limit check with preview bindings injected (same sizes).
+    if refusal_v.is_null() {
+        let mut probe = body.clone();
+        if !preview_bindings.is_empty() {
+            probe["inputReferenceBindings"] = json!(preview_bindings);
+        }
+        if let Some((st, v)) = input_overflow(&agent, role.as_ref(), &probe) {
+            let _ = st;
+            can_run = false;
+            refusal_v = json!({"code": v["error"].clone(), "message": v.get("message").cloned().unwrap_or(Value::Null)});
+        }
+    }
+    let over_by = allowed.map_or(0, |n| actual.saturating_sub(n));
+    if allowed.is_some_and(|n| actual > n) { can_run = false; }
+    let has_refs = !preview_bindings.is_empty() || body.get("inputReferences").and_then(Value::as_array).is_some_and(|a| !a.is_empty());
+    let delivery = if kind == "http" {
+        json!({"mode":"inline","transfer":"external","location":"http_adapter_request_body","externalTransfer":true,"externalApprovalRequired":true,"workerCredential":false,"note":"Input is sent to the remote HTTP adapter; no worker credential is issued and input references are not offered."})
+    } else if has_refs {
+        json!({"mode":"input_references","transfer":"local","location":"local_worker_via_scoped_credential","externalTransfer":false,"externalApprovalRequired":false,"workerCredential":true,"note":"The local worker reads each granted reference with its scoped token; report bodies never enter the prompt or argv."})
+    } else if kind == "command" {
+        json!({"mode":"inline","transfer":"local","location":"command_argv","externalTransfer":false,"externalApprovalRequired":false,"workerCredential":true})
+    } else {
+        json!({"mode":"inline","transfer":"local","location":"stdio_stdin_json","externalTransfer":false,"externalApprovalRequired":false,"workerCredential":true})
+    };
+    let mut out = json!({
+        "canRun": can_run,
+        "agentId": agent_id,
+        "adapter": kind,
+        "identity": effective["identity"].clone(),
+        "effective": {"adapter": effective["adapter"].clone(), "identity": effective["identity"].clone(), "limits": effective["limits"].clone(), "policy": effective["policy"].clone(), "readOnly": effective["policy"]["readOnly"].clone(), "launchability": effective["launchability"].clone()},
+        "actualBytes": actual,
+        "allowedBytes": allowed.map_or(Value::Null, |n| json!(n)),
+        "overBy": over_by,
+        "limit": limit_name, "limitEnv": limit_name,
+        "inputBytes": input.len(),
+        "manifestBytes": manifest.len(),
+        "references": preview_bindings,
+        "referenceCount": preview_bindings.len(),
+        "delivery": delivery,
+        "supportedAlternatives": input_alternatives(&agent, has_refs),
+        "previewOnly": true,
+    });
+    if !refusal_v.is_null() {
+        out["refusal"] = refusal_v;
+        out["error"] = out["refusal"]["code"].clone();
+    }
+    (200, out)
+}
+
 /// A read-only run's input must not be readable as an option that undoes its arguments.
 fn option_like_input(agent: &Value, role: Option<&Value>, input: &str) -> Option<(u16, Value)> {
     let unsafe_input = agent["type"] == "command"
@@ -597,6 +863,14 @@ fn visible(v: &Value, include: bool) -> Value {
     }
     v
 }
+fn strip_output(mut v: Value) -> Value {
+    if let Some(o) = v.as_object_mut() {
+        if let Some(out) = o.remove("output") {
+            o.insert("outputBytes".into(), json!(out.as_str().map(|x| x.len() as u64).unwrap_or(0)));
+        }
+    }
+    v
+}
 fn waited(data: &Value, include: bool, ms: Option<u64>) -> Value {
     let mut result = visible(data, include);
     if let Some(ms) = ms {
@@ -722,6 +996,7 @@ impl Engine {
                         // bypass revocation, cancellation or compatibility.
                         if let Some(reason) = self.intake_reject_reason(&entry) {
                             eprintln!("relay: committed intake transfer {task_id} rejected: {reason}");
+                            revoke_consumer_references(self, &task_id);
                             let _ = self.intake.reject_transfer(&task_id, &reason);
                             continue;
                         }
@@ -739,6 +1014,7 @@ impl Engine {
         for entry in entries {
             if let Some(reason) = self.intake_reject_reason(&entry) {
                 eprintln!("relay: intake entry {} rejected: {}", entry.task_id, reason);
+                revoke_consumer_references(self, &entry.task_id);
                 let _ = self.intake.mark_failed(&entry.task_id, &reason);
                 continue;
             }
@@ -794,6 +1070,15 @@ impl Engine {
             .and_then(|s| s.parse().ok())
             .filter(|n| *n > 0)
             .unwrap_or(4);
+        let output_store = Arc::new(crate::output_store::OutputStore::open(state_dir)?);
+        // Restart reconciliation (#872): reclaim objects whose references,
+        // dependency holds and leases have all ended. Pinned, unexpired and
+        // held data is kept; expired references stay denied regardless.
+        if output_store.is_persistent() {
+            if let Err(e) = output_store.cleanup() {
+                eprintln!("relay: output retention cleanup on open failed: {e}");
+            }
+        }
         let intake = crate::intake_queue::IntakeQueue::open(state_dir)?;
         intake.settle_after_restart(|id| journal.task_status(id))?;
         Ok(Arc::new(Self {
@@ -813,7 +1098,11 @@ impl Engine {
             team_writer: team_writer(state_dir.to_owned()),
             state_dir: state_dir.to_owned(),
             readiness: crate::readiness::Readiness::from_env(),
+            output_store,
         }))
+    }
+    pub fn output_store(&self) -> Arc<crate::output_store::OutputStore> {
+        self.output_store.clone()
     }
     pub(crate) fn agents(&self) -> Arc<Vec<Value>> {
         self.agents.read().unwrap_or_else(|e| e.into_inner()).clone()
@@ -852,6 +1141,7 @@ impl Engine {
                 "output",
                 "error",
                 "outputTruncated",
+                "outputObjectId",
                 "finishedAt",
             ] {
                 if let Some(value) = task.get(key) {
@@ -944,6 +1234,7 @@ impl Engine {
                     eprintln!("relay: failed to record task transition");
                 }
                 let _ = self.intake.update_task_status(&id, "failed");
+                revoke_consumer_references(self, &id);
                 self.changed.notify_all();
                 continue;
             }
@@ -995,9 +1286,17 @@ impl Engine {
             let engine = self.clone();
             std::thread::spawn(move || {
                 let agent_snapshot = agent.clone();
+                let mut run_data = data.clone();
+                if let Some(bindings) = run_data.get("inputReferenceBindings").cloned() {
+                    let manifest = manifest_for_bindings(&bindings);
+                    if !manifest.is_empty() {
+                        let orig = run_data["input"].as_str().unwrap_or("").to_owned();
+                        run_data["input"] = json!(format!("{orig}{manifest}"));
+                    }
+                }
                 let result = match pin {
-                    Some(pin) => crate::doorway_pin::run(agent, &data, &pin, &cancel),
-                    None => crate::adapter::run(&agent, &data, &token, &cancel),
+                    Some(pin) => crate::doorway_pin::run(agent, &run_data, &pin, &cancel),
+                    None => crate::adapter::run(&agent, &run_data, &token, &cancel),
                 };
                 let mut s = engine.state.lock().unwrap();
                 let mut finished: Option<String> = None;
@@ -1014,11 +1313,30 @@ impl Engine {
                                 t.data[key] = v.clone();
                             }
                         }
+                        // Publish before the terminal transition is journalled below,
+                        // so outputObjectId never names incomplete content. A store
+                        // failure leaves the task completed in memory only (#871 opt-in).
+                        if status == "completed" && engine.output_store.is_persistent() {
+                            if let Some(output) = t.data.get("output").cloned() {
+                                let bytes = match &output {
+                                    Value::String(s) => s.clone().into_bytes(),
+                                    other => other.to_string().into_bytes(),
+                                };
+                                let attempt = t.data["attemptId"].as_str().unwrap_or(id.as_str()).to_owned();
+                                let truncated = t.data["outputTruncated"] == true;
+                                let delegator = t.delegator.clone();
+                                match engine.output_store.publish(&id, &attempt, &delegator, &bytes, truncated) {
+                                    Ok(m) => { t.data["outputObjectId"] = json!(m.object_id); }
+                                    Err(e) => eprintln!("relay: failed to store output for task {id}: {e}"),
+                                }
+                            }
+                        }
                         engine.record_team(&t.data);
                         if engine.journal.record(&t.data, &t.delegator).is_err() {
                             eprintln!("relay: failed to record task transition");
                         }
                         if let Some(st) = t.data["status"].as_str() { let _ = engine.intake.update_task_status(&id, st); }
+                        if finished.is_some() { revoke_consumer_references(&engine, &id); }
                         // Under the state lock, so no observer can see this
                         // terminal status before its readiness evidence lands.
                         engine.readiness.record_execution(&agent_snapshot, status, crate::readiness::now_ms());
@@ -1131,6 +1449,11 @@ impl Engine {
     #[rustfmt::skip]
     pub fn attempt_session_resume(self: &Arc<Self>, task_id: &str, agent: Option<&str>, manual: bool) -> (u16, Value) {
         crate::session_resume::attempt(self, &self.state_dir, &self.agents(), task_id, agent, manual, None)
+    }
+    pub fn task_delegator_for_token(&self, token: &str) -> Option<String> {
+        let state = self.state.lock().unwrap();
+        state.tasks.values().find(|t| t.token.as_deref() == Some(token) && t.data["status"] == "running")
+            .map(|t| t.delegator.clone())
     }
     pub fn delegator_for_token(&self, token: &str) -> Option<String> {
         let state = self.state.lock().unwrap();
@@ -1346,6 +1669,12 @@ impl Engine {
             let (durable, ambiguous) = self.durable_counts();
             return (200, json!({"active":s.active,"queued":s.queue.len(),"durableQueued":durable,"intakeAmbiguous":ambiguous}));
         }
+        if path == "/v1/tasks/preview" {
+            if method != "POST" {
+                return (405, json!({"error":"method_not_allowed"}));
+            }
+            return preview_task(self, &body, &worker_id);
+        }
         // A doorway job is a task submission with a pin, held to stricter rules.
         let doorway = path == "/v1/doorway-tasks" && method == "POST";
         if (path == "/v1/tasks" || doorway) && method == "POST" {
@@ -1370,6 +1699,7 @@ impl Engine {
                         "options",
                         "notify",
                         "urgency",
+                        "inputReferences",
                     ]
                     .contains(&k.as_str())
                     && !pinned(k)
@@ -1510,8 +1840,19 @@ impl Engine {
             if let Some(refusal) = read_only.then(|| option_like_input(entry, role, input)).flatten() {
                 return refusal;
             }
-            if let Some(refusal) = input_overflow(entry, role, &body) {
-                return refusal;
+            let refs_resolution = resolve_input_references(self, &body, entry, &caller_principals(&worker_id));
+            let preview_bindings: Vec<Value> = refs_resolution.clone().unwrap_or_default();
+            {
+                let mut probe = body.clone();
+                if !preview_bindings.is_empty() {
+                    probe["inputReferenceBindings"] = json!(preview_bindings);
+                }
+                if let Some(refusal) = input_overflow(entry, role, &probe) {
+                    return refusal;
+                }
+                // stdio has no relay byte limit, but HTTP reference requests
+                // were already refused inside resolve; keep the probe honest.
+                let _ = &probe;
             }
             let mut request = body.clone();
             // Absent, null and {} ask for the same options when a requestId is replayed.
@@ -1637,6 +1978,9 @@ impl Engine {
                     return (200, visible(&t.data, false));
                 }
             }
+            if let Err(e) = &refs_resolution {
+                return e.clone();
+            }
             let mut queue_for_barrier = false;
             if let Some(ref guard) = admission {
                 if guard.drain.is_held()
@@ -1755,6 +2099,12 @@ impl Engine {
             if data.get("sessionId").is_none() {
                 data["sessionId"] = json!(uuid::Uuid::new_v4().to_string());
             }
+            if !preview_bindings.is_empty() {
+                match mint_consumer_references(self, &preview_bindings, &id) {
+                    Ok(bindings) => { data["inputReferenceBindings"] = json!(bindings); }
+                    Err(e) => return e,
+                }
+            }
             if queue_for_barrier {
                 let submitter = worker_id
                     .as_ref()
@@ -1770,13 +2120,16 @@ impl Engine {
                 let stored = json!({"data":data,"request":request}).to_string();
                 return match self.intake.enqueue(&submitter, &workspace_id, &client_task_id, &fp, &stored, &id, &receipt_at) {
                     Ok(enq) => {
+                        // A replay returns the original task; consumer refs
+                        // minted above for this fresh id are throwaway.
+                        if enq.replay && enq.task_id != id { revoke_consumer_references(self, &id); }
                         let shape = self.intake.current_entry(&enq.task_id).ok().flatten().map(|e| e.visible()).or_else(|| self.intake.get_dedupe_by_task(&enq.task_id).ok().flatten().map(|e| e.visible())).unwrap_or_else(|| visible(&data, false));
                         (if enq.replay { 200 } else { 202 }, shape)
                     }
-                    Err(crate::intake_queue::EnqueueError::Conflict) => (409, json!({"error":"request_id_conflict"})),
-                    Err(crate::intake_queue::EnqueueError::Full) => (429, json!({"error":"intake_queue_full"})),
-                    Err(crate::intake_queue::EnqueueError::StorageFull(m)) => (507, json!({"error":"intake_storage_full","message":m})),
-                    Err(crate::intake_queue::EnqueueError::Other(m)) => (500, json!({"error":"intake_unavailable","message":m})),
+                    Err(crate::intake_queue::EnqueueError::Conflict) => { revoke_consumer_references(self, &id); (409, json!({"error":"request_id_conflict"})) }
+                    Err(crate::intake_queue::EnqueueError::Full) => { revoke_consumer_references(self, &id); (429, json!({"error":"intake_queue_full"})) }
+                    Err(crate::intake_queue::EnqueueError::StorageFull(m)) => { revoke_consumer_references(self, &id); (507, json!({"error":"intake_storage_full","message":m})) }
+                    Err(crate::intake_queue::EnqueueError::Other(m)) => { revoke_consumer_references(self, &id); (500, json!({"error":"intake_unavailable","message":m})) }
                 };
             }
             if !matches!(context, RouteContext::Workflow(..)) {
@@ -1790,21 +2143,23 @@ impl Engine {
                     let receipt_at = data["createdAt"].as_str().unwrap_or("").to_owned();
                     match self.intake.reserve_normal(&submitter, &workspace_id, &req_id, &fp, &id, &receipt_at, &data.to_string()) {
                         Ok(enq) if enq.replay => {
+                            revoke_consumer_references(self, &id);
                             if let Some(existing) = s.tasks.get(&enq.task_id) { return (200, visible(&existing.data, false)); }
                             if let Ok(Some(e)) = self.intake.current_entry(&enq.task_id) { return (200, e.visible()); }
                             if let Ok(Some(e)) = self.intake.get_dedupe_by_task(&enq.task_id) { return (200, e.visible()); }
                             return (200, visible(&data, false));
                         }
                         Ok(_) => {}
-                        Err(crate::intake_queue::EnqueueError::Conflict) => return (409, json!({"error":"request_id_conflict"})),
-                        Err(crate::intake_queue::EnqueueError::StorageFull(m)) => return (507, json!({"error":"intake_storage_full","message":m})),
-                        Err(crate::intake_queue::EnqueueError::Other(m)) => return (500, json!({"error":"intake_unavailable","message":m})),
-                        Err(crate::intake_queue::EnqueueError::Full) => return (429, json!({"error":"intake_queue_full"})),
+                        Err(crate::intake_queue::EnqueueError::Conflict) => { revoke_consumer_references(self, &id); return (409, json!({"error":"request_id_conflict"})); }
+                        Err(crate::intake_queue::EnqueueError::StorageFull(m)) => { revoke_consumer_references(self, &id); return (507, json!({"error":"intake_storage_full","message":m})); }
+                        Err(crate::intake_queue::EnqueueError::Other(m)) => { revoke_consumer_references(self, &id); return (500, json!({"error":"intake_unavailable","message":m})); }
+                        Err(crate::intake_queue::EnqueueError::Full) => { revoke_consumer_references(self, &id); return (429, json!({"error":"intake_queue_full"})); }
                     }
                 }
             }
             let delegator = worker_id.clone().unwrap_or_else(|| "owner".into());
             if self.journal.record(&data, &delegator).is_err() {
+                revoke_consumer_references(self, &id);
                 let _ = self.intake.release_reservation(&id);
                 return (500, json!({"error":"journal_error"}));
             }
@@ -1869,7 +2224,10 @@ impl Engine {
                             .is_none_or(|v| t.data["sessionId"] == *v)
                         && query.get("status").is_none_or(|v| t.data["status"] == *v)
                 })
-                .map(|t| visible(&t.data, false))
+                .map(|t| {
+                    let v = visible(&t.data, false);
+                    if query.get("includeOutput").is_some_and(|x| x == "false") { strip_output(v) } else { v }
+                })
                 .collect();
             if query.get("status").is_none_or(|v| v == "queued") {
                 let known: std::collections::HashSet<String> = tasks.iter().filter_map(|t| t["id"].as_str().map(str::to_owned)).collect();
@@ -1881,7 +2239,7 @@ impl Engine {
                         }
                         let shape = e.visible();
                         if query.get("sessionId").is_some_and(|v| shape["sessionId"] != *v) { continue; }
-                        tasks.push(shape);
+                        tasks.push(if query.get("includeOutput").is_some_and(|x| x == "false") { strip_output(shape) } else { shape });
                     }
                 }
             }
@@ -1986,11 +2344,15 @@ impl Engine {
                         eprintln!("relay: failed to mark stale outcomes: {e}");
                     }
                 }
+                for task_id in &order { revoke_consumer_references(self, task_id); }
                 s.queue.retain(|queued| !wanted.contains(queued.as_str()));
                 self.changed.notify_all();
                 return (200, result);
             }
             if !cancel && method == "GET" {
+                if query.get("includeOutput").is_some_and(|v| !matches!(v.as_str(), "true" | "false")) {
+                    return (400, json!({"error":"invalid_request"}));
+                }
                 if query.get("waitMs").is_some_and(|v| {
                     v.parse::<u64>()
                         .ok()
@@ -2010,18 +2372,17 @@ impl Engine {
                         s = next;
                     }
                 }
+                let include_output = !query.get("includeOutput").is_some_and(|v| v == "false");
                 return s
                     .tasks
                     .get(id)
                     .map_or((404, json!({"error":"unknown_task"})), |t| {
-                        (
-                            200,
-                            waited(
-                                &t.data,
-                                query.get("includeInput").is_some_and(|v| v == "true"),
-                                query.get("waitMs").and_then(|v| v.parse().ok()),
-                            ),
-                        )
+                        let v = waited(
+                            &t.data,
+                            query.get("includeInput").is_some_and(|v| v == "true"),
+                            query.get("waitMs").and_then(|v| v.parse().ok()),
+                        );
+                        (200, if include_output { v } else { strip_output(v) })
                     });
             }
         }

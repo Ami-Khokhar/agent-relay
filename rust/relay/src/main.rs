@@ -35,6 +35,7 @@ mod intake_queue;
 mod journal;
 mod ledger;
 mod mcp;
+mod output_store;
 mod owner_tools;
 mod preferences;
 mod preferences_cli;
