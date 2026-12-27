@@ -854,4 +854,46 @@ mod tests {
         assert_eq!(rec["replaySafe"], false);
         fs::remove_dir_all(&state).unwrap();
     }
+
+    #[test]
+    fn terminal_dispatch_persist_writes_an_immediate_sanitized_checkpoint() {
+        let dir = std::env::temp_dir().join(format!("checkpoint-hook-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = rusqlite::Connection::open(dir.join("teams.sqlite3")).unwrap();
+        db.execute_batch(include_str!("team_schema.sql")).unwrap();
+        db.execute_batch(
+            "INSERT INTO runs VALUES('run','objective','lead','build',NULL,1,0,'{}',1000,1000,NULL);
+             INSERT INTO assignments(id,run_id,participant_id,text,dependencies,updated,purpose,revision,dependency_revisions) VALUES('asg','run','worker','do work','[]',1000,'implementation',1,'{}');
+             INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,task_id,created,updated,worker,authorization_generation,outcome) VALUES('attempt','run','asg',1,'req','secret prompt','implementation','running','task-1',1000,1000,'worker',1,'pending');",
+        )
+        .unwrap();
+        drop(db);
+        crate::team_dispatch::persist(
+            &dir,
+            "run",
+            "attempt",
+            Some("task-1"),
+            "completed",
+            Some(&json!({"output":"secret output","task_status":"completed"})),
+        )
+        .unwrap();
+        let db = rusqlite::Connection::open(dir.join("teams.sqlite3")).unwrap();
+        let (trigger, evidence): (String, String) = db
+            .query_row(
+                "SELECT trigger,evidence FROM structured_checkpoints WHERE run_id='run' AND assignment_id='asg'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(trigger, "completed");
+        let value: Value = serde_json::from_str(&evidence).unwrap();
+        assert_eq!(value["attemptId"], "attempt");
+        assert_eq!(value["attemptStatus"], "completed");
+        assert_eq!(value["attemptOutcome"], "succeeded");
+        assert!(!evidence.contains("secret output"));
+        assert!(!evidence.contains("secret prompt"));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
 }
