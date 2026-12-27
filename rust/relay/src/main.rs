@@ -108,6 +108,8 @@ mod team_tools;
 mod team_wake;
 mod team_worktree;
 mod teams;
+#[cfg(test)]
+mod recovery_integration_tests;
 mod update_drain;
 mod update_gate;
 mod workflow_events;

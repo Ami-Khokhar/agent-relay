@@ -92,7 +92,28 @@ pub(crate) fn persist_with_generation(
     .map_err(|e| e.to_string())?;
     tx.execute("UPDATE runs SET updated=? WHERE id=?", params![now, run])
         .map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())
+    tx.commit().map_err(|e| e.to_string())?;
+    let trigger = match status {
+        "completed" => "completed",
+        "failed" => "failed",
+        "cancelled" => "cancelled",
+        "timed_out" | "interrupted" | "submission_unknown" => "uncertain",
+        _ => "",
+    };
+    if !trigger.is_empty() {
+        let mut extra = json!({});
+        if let Some(result) = result {
+            for key in ["outputObjectId", "resourceRefs"] {
+                if let Some(value) = result.get(key) {
+                    extra[key] = value.clone();
+                }
+            }
+        }
+        let _ = crate::team_checkpoint::capture_event(
+            state, run, &assignment, Some(attempt), trigger, now, &extra,
+        );
+    }
+    Ok(())
 }
 fn record_provenance(state: &Path, run: &str, assignment: &str, revision: i64, after_seq: i64) -> Result<(), String> {
     let mut db = crate::team_db::open_write(state.join("teams.sqlite3")).map_err(|e| e.to_string())?;

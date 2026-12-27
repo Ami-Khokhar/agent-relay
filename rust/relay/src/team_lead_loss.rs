@@ -643,6 +643,21 @@ pub fn transition_at(state: &Path, run: &str, action: &str, body: &Value, actor:
         Ok(v) => v,
         Err(_) => return err(500, "internal_error", "Lead state unavailable"),
     };
+    if code == 200 && action == "cancel" {
+        // Owner cancellation is also an execution event: capture immediate
+        // checkpoints (and opted-in final snapshots through the checkpoint hook).
+        let cancelled: Vec<(String, String)> = crate::team_db::open_read(state.join("teams.sqlite3"))
+            .ok()
+            .and_then(|db| {
+                let mut stmt = db.prepare("SELECT id,assignment_id FROM attempts WHERE run_id=? AND status='cancelled' AND updated=?").ok()?;
+                let rows = stmt.query_map(rusqlite::params![run, now], |r| Ok((r.get(0)?, r.get(1)?))).ok()?;
+                rows.collect::<Result<Vec<_>, _>>().ok()
+            })
+            .unwrap_or_default();
+        for (attempt, assignment) in cancelled {
+            let _ = crate::team_checkpoint::capture_event(state, run, &assignment, Some(&attempt), "cancelled", now, &json!({}));
+        }
+    }
     if code == 200 && matches!(action, "disconnect" | "fail") {
         let _ = reconcile_run_at(state, run, now);
         let (_, status) = status_at(state, run);

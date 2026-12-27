@@ -479,6 +479,10 @@ pub fn prepare_inner(
         .unwrap()
         .clone();
     tx.commit().map_err(internal)?;
+    let trigger = if resume.is_some() { "resume" } else { "dispatch" };
+    let _ = crate::team_checkpoint::capture_event(
+        state, run, assignment, Some(&id), trigger, now, &json!({}),
+    );
     Ok((result, true))
 }
 

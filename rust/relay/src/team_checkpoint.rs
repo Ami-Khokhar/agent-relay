@@ -496,7 +496,28 @@ pub fn capture_event(
     };
     let evidence = build_evidence(&db, run, assignment, attempt_id, extra);
     let attempt = evidence.get("attemptId").and_then(Value::as_str).map(str::to_owned);
-    insert_checkpoint(&db, run, assignment, attempt.as_deref(), trigger, now, &evidence)
+    let record = insert_checkpoint(&db, run, assignment, attempt.as_deref(), trigger, now, &evidence)?;
+    let (snapshot_kind, terminal_kind) = match trigger {
+        "periodic" => ("periodic", None),
+        "handoff" => ("handoff", None),
+        "completed" => ("final", Some("completed")),
+        "failed" => ("final", Some("failed")),
+        "cancelled" => ("final", Some("cancelled")),
+        "uncertain" => ("final", None),
+        _ => ("checkpoint", None),
+    };
+    let _ = crate::team_snapshot::capture_for_event(
+        state,
+        run,
+        None,
+        Some(assignment),
+        attempt.as_deref().or(attempt_id),
+        snapshot_kind,
+        terminal_kind,
+        now,
+        false,
+    );
+    Ok(record)
 }
 
 /// Periodic capture with an explicit interval. Due when `now - anchor >=

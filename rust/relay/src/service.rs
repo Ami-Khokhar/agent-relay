@@ -2218,6 +2218,9 @@ pub fn run() -> Result<(), String> {
             {
                 eprintln!("relay: automatic team recovery failed: {e}");
             }
+            if let Err(e) = crate::team_lead_loss::reconcile(team_state.as_path()) {
+                eprintln!("relay: lead-loss reconciliation after recovery failed: {e}");
+            }
             drop(guard);
             let drain_engine = engine.clone();
             std::thread::spawn(move || { drain_engine.drain_intake(); });

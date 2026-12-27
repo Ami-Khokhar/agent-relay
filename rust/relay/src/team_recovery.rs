@@ -447,6 +447,9 @@ fn create_successor(state: &Path, run: &str, assignment: &str, prior_attempt: &s
     tx.execute("UPDATE runs SET updated=? WHERE id=?", params![now, run]).map_err(|e| (500, json!({"error":"internal_error","message":e.to_string()})))?;
     let result = crate::teams::snapshot(&tx, run, true).map_err(|e| (500, json!({"error":"internal_error","message":e})))?.unwrap()["attempts"].as_array().unwrap().iter().find(|v| v["id"] == id).unwrap().clone();
     tx.commit().map_err(|e| (500, json!({"error":"internal_error","message":e.to_string()})))?;
+    let _ = crate::team_checkpoint::capture_event(
+        state, run, assignment, Some(&id), "handoff", now, &json!({}),
+    );
     Ok((result, true))
 }
 pub fn decide(state: &Path, registry: &[Value], run: &str, body: &Value) -> (u16, Value) {
