@@ -196,7 +196,7 @@ pub(crate) fn max_wait_setting() -> Result<u64, String> {
 pub(crate) fn max_wait_ms() -> u64 {
     max_wait_setting().unwrap_or(600_000)
 }
-fn max_command_input() -> u64 {
+pub(crate) fn max_command_input() -> u64 {
     limit(
         "AGENT_RELAY_MAX_COMMAND_INPUT_BYTES",
         "A2A_RELAY_MAX_COMMAND_INPUT_BYTES",
@@ -446,7 +446,7 @@ fn default_timeout() -> u64 {
     limit("AGENT_RELAY_TIMEOUT_MS", "A2A_RELAY_TIMEOUT_MS", 900000).max(1)
 }
 /// Why a command or stdio worker cannot start, judged as `_worker_launchability` in src/server.py.
-fn launchability(agent: &Value) -> Value {
+pub(crate) fn launchability(agent: &Value) -> Value {
     use std::os::unix::fs::PermissionsExt;
     let blocked = |reason: &str, message: &str| json!({"status":"blocked","reason":reason,"message":message});
     if agent["type"] == "http" {
@@ -498,9 +498,15 @@ fn listing(agent: &Value) -> Value {
     });
     entry["capabilities"]["cancellation"] =
         json!(if agent["type"] == "http" { "request_only" } else { "process_signal" });
-    for key in ["description", "model", "tags", "cwd", "allowedRoots", "delegateTo"] {
+    for key in ["description", "harness", "provider", "model", "tags", "cwd", "allowedRoots", "delegateTo"] {
         if let Some(value) = agent.get(key) {
             entry[key] = value.clone();
+        }
+    }
+    for key in ["harness", "provider"] {
+        match entry[key].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(value) => entry[key] = json!(value),
+            None => { entry.as_object_mut().unwrap().remove(key); }
         }
     }
     if let Some(options) = crate::agent_options::listing(agent) {
@@ -1269,6 +1275,26 @@ impl Engine {
             return (
                 200,
                 json!({"agents":agents,"revision":{"commit":crate::revision::commit()}}),
+            );
+        }
+        if let Some(rest) = path.strip_prefix("/v1/agents/") {
+            if rest.is_empty() || rest.contains('/') {
+                return (404, json!({"error":"not_found"}));
+            }
+            if method != "GET" {
+                return (405, json!({"error":"method_not_allowed"}));
+            }
+            let agent = self.agents().iter().find(|a| a["id"].as_str() == Some(rest)).cloned();
+            let Some(agent) = agent else {
+                return (404, json!({"error":"unknown_agent"}));
+            };
+            let effective = crate::agent_view::effective(&agent);
+            let mut entry = listing(&agent);
+            entry["identity"] = effective["identity"].clone();
+            entry["effective"] = effective;
+            return (
+                200,
+                json!({"agent":entry,"revision":{"commit":crate::revision::commit()}}),
             );
         }
         if method == "GET" && path == "/v1/status" {

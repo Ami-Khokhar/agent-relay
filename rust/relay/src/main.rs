@@ -1,5 +1,6 @@
 mod adapter;
 mod agent_options;
+mod agent_view;
 mod artifact_delivery;
 mod artifact_tools;
 mod autostart;

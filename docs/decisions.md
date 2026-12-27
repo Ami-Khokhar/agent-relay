@@ -965,3 +965,11 @@ A returning owner needs connected devices, pending counts, and stale remote work
 **Decision:** `prepare-native` and `apply-native` refuse with `not_approved` unless the notice store holds an approval of this exact release for this installation. This supersedes the sentence "With no notice store present the legacy #697 consent path stays authoritative". No option skips the approval. `status-native` and `recover-native` need none, so a transaction prepared by an older version can be cancelled but not activated, and an interrupted update can always be finished.
 
 **Consequence:** A native update needs signed release metadata, a hand-installed package included. While the compiled trust store has no key, no release can be approved and so none can be installed with these commands.
+
+## One Rust effective view describes an agent
+
+**Context:** Agent identity and adapter facts were assembled where each reader needed them, so later connectivity work risked drifting from the listing semantics clients already see.
+
+**Decision:** `agent_view::effective` in the native relay is the single effective view of an agent: declared `harness`/`provider`/`model` identity (never inferred from command, args or env), adapter, cancellation, limits, policy, sessions, roles and launchability. The legacy `GET /v1/agents` listing is unchanged for legacy agents and adds `harness`/`provider` only when declared. Capabilities describe what an adapter can do and never grant permission.
+
+**Consequence:** Later work consumes this view and the owner-only `GET /v1/agents/{id}` detail route instead of re-deriving identity or limits, and a semantics change lands in one place.

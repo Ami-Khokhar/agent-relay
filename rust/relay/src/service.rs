@@ -181,11 +181,13 @@ fn validate_agent_metadata(
             "agent {id}: allowInsecureHttp is not supported by the native relay, which calls only loopback HTTP adapters"
         ));
     }
-    if let Some(model) = obj.get("model") {
-        let model = non_blank(model)
-            .ok_or_else(|| format!("Invalid model: agent {id}: model must be a non-blank string"))?
-            .to_owned();
-        obj.insert("model".into(), json!(model));
+    for field in ["harness", "provider", "model"] {
+        if let Some(value) = obj.get(field) {
+            let value = non_blank(value)
+                .ok_or_else(|| format!("Invalid {field}: agent {id}: {field} must be a non-blank string"))?
+                .to_owned();
+            obj.insert(field.into(), json!(value));
+        }
     }
     if let Some(tags) = obj.get("tags") {
         let tags = tags.as_array().ok_or_else(|| {
@@ -304,6 +306,8 @@ fn validate_registry(config: &Value, base: &Path) -> Result<Vec<Value>, String> 
                 "communication",
                 "name",
                 "description",
+                "harness",
+                "provider",
                 "model",
                 "tags",
                 "role",
@@ -2310,6 +2314,20 @@ mod tests {
             check(&json!({"agents":[{"id":"a","command":"x","delegateTo":[1]}]}))
                 .is_err()
         );
+    }
+    #[test]
+    fn registry_trims_harness_provider_and_model_and_rejects_blank() {
+        let agents = check(&json!({"agents":[{"id":"a","command":"x","harness":" pi ","provider":" local ","model":" m "}]})).unwrap();
+        assert_eq!(agents[0]["harness"], "pi");
+        assert_eq!(agents[0]["provider"], "local");
+        assert_eq!(agents[0]["model"], "m");
+        for agent in [
+            json!({"id":"a","command":"x","harness":"  "}),
+            json!({"id":"a","command":"x","provider":""}),
+            json!({"id":"a","command":"x","model":1}),
+        ] {
+            assert!(check(&json!({"agents":[agent]})).is_err());
+        }
     }
     #[test]
     fn stream_permits_enforce_global_and_recipient_caps() {

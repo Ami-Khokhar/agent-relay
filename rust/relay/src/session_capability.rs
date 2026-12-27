@@ -8,7 +8,7 @@ pub const TIMEOUT_MS: u64 = 2000;
 const OWNER: &str = "owner";
 static LOCK: Mutex<()> = Mutex::new(());
 
-fn flags(agent: &Value) -> (bool, bool) {
+pub(crate) fn flags(agent: &Value) -> (bool, bool) {
     let r = &agent["sessionResume"];
     let ok = r["enabled"].as_bool().unwrap_or(false)
         && matches!(agent["type"].as_str(), Some("stdio" | "http"));
