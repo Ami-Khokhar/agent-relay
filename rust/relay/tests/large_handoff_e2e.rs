@@ -175,7 +175,7 @@ print("synth ok refs=%d bytes=%d unrelated_denied=%s" % (len(refs), total, "true
         {"id": "web", "type": "http", "url": "http://127.0.0.1:9/agent", "harness": "web", "provider": "remote", "model": "web-1"}
     ]}).to_string()).unwrap();
 
-    let server = start_server(&root, &registry);
+    let mut server = start_server(&root, &registry);
     let port = server.port;
     let mut lead_texts: Vec<String> = Vec::new();
     let markers: Vec<String> = (1..=6).map(|i| format!("REPORT-{i}-MARKER")).collect();
@@ -328,6 +328,45 @@ print("synth ok refs=%d bytes=%d unrelated_denied=%s" % (len(refs), total, "true
     assert_eq!(st, 200, "{replay}");
     assert_eq!(replay["id"].as_str().unwrap(), synth_id.as_str(), "{replay}");
     assert_eq!(replay["inputReferenceBindings"], json!(bindings), "{replay}");
+
+    // Regression (#874 review): consumer references minted at admission must
+    // be revoked when admission then fails, or idempotent replay mints a
+    // throwaway set. A requestId conflict after mint must not leave live
+    // worker-scoped refs behind.
+    let live_worker_refs = |dir: &Path| -> i64 {
+        let db = dir.join("state/outputs/outputs.sqlite3");
+        let script = "import os, sqlite3, sys\nfor _ in range(50):\n    try:\n        c = sqlite3.connect('file:%s?mode=ro' % os.environ['LEAK_DB'], uri=True)\n        print(c.execute(\"SELECT count(*) FROM refs WHERE scope_kind='worker' AND revoked=0\").fetchone()[0])\n        break\n    except sqlite3.OperationalError:\n        import time; time.sleep(0.1)\nelse:\n    sys.exit('db locked')\n";
+        let out = Command::new(python3()).arg("-c").arg(script).env("LEAK_DB", &db).output().unwrap();
+        assert!(out.status.success(), "ref count failed: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+    };
+    let (st, _, first) = http_json(port, "POST", "/v1/tasks", Some(TOKEN), &json!({"agentId": "synth", "input": "Synthesize one report.", "requestId": "conflict-check", "inputReferences": [ref_ids[0].clone()]}).to_string());
+    assert!(matches!(st, 200 | 202), "{st} {first}");
+    let first_id = first["id"].as_str().unwrap().to_owned();
+    let first_done = wait_done(port, &first_id, &mut lead_texts);
+    let first_bindings = first_done["inputReferenceBindings"].clone();
+    let live_before = live_worker_refs(&server.dir);
+    // Restart so the original task is no longer in memory: the in-memory
+    // requestId pre-check misses and the conflict surfaces at
+    // intake.reserve_normal, after consumer refs were minted for a fresh id.
+    let _ = server.child.kill();
+    let _ = server.child.wait();
+    std::mem::forget(server);
+    let server = start_server(&root, &registry);
+    let port = server.port;
+    // Same requestId, changed body: admission mints two consumer refs for a
+    // fresh id, then reserve_normal returns Conflict -> 409, refs revoked.
+    let (st, _, conflict) = http_json(port, "POST", "/v1/tasks", Some(TOKEN), &json!({"agentId": "synth", "input": "Synthesize two different reports.", "requestId": "conflict-check", "inputReferences": [ref_ids[0].clone(), ref_ids[1].clone()]}).to_string());
+    assert_eq!(st, 409, "{conflict}");
+    assert_eq!(conflict["error"], json!("request_id_conflict"), "{conflict}");
+    assert_eq!(live_worker_refs(&server.dir), live_before, "conflict leaked live worker-scoped consumer refs");
+    // Idempotent replay of the original body still returns the original task
+    // and its persisted bindings, and its throwaway mint is revoked too.
+    let (st, _, replay2) = http_json(port, "POST", "/v1/tasks", Some(TOKEN), &json!({"agentId": "synth", "input": "Synthesize one report.", "requestId": "conflict-check", "inputReferences": [ref_ids[0].clone()]}).to_string());
+    assert_eq!(st, 200, "{replay2}");
+    assert_eq!(replay2["id"].as_str().unwrap(), first_id.as_str(), "{replay2}");
+    assert_eq!(replay2["inputReferenceBindings"], first_bindings, "{replay2}");
+    assert_eq!(live_worker_refs(&server.dir), live_before, "replay leaked live worker-scoped consumer refs");
 
     // Expiry: a 1-second source reference denies metadata, preview and new
     // submission with 410 before cleanup; an already-admitted slow task's

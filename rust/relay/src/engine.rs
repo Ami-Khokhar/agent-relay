@@ -2120,13 +2120,16 @@ impl Engine {
                 let stored = json!({"data":data,"request":request}).to_string();
                 return match self.intake.enqueue(&submitter, &workspace_id, &client_task_id, &fp, &stored, &id, &receipt_at) {
                     Ok(enq) => {
+                        // A replay returns the original task; consumer refs
+                        // minted above for this fresh id are throwaway.
+                        if enq.replay && enq.task_id != id { revoke_consumer_references(self, &id); }
                         let shape = self.intake.current_entry(&enq.task_id).ok().flatten().map(|e| e.visible()).or_else(|| self.intake.get_dedupe_by_task(&enq.task_id).ok().flatten().map(|e| e.visible())).unwrap_or_else(|| visible(&data, false));
                         (if enq.replay { 200 } else { 202 }, shape)
                     }
-                    Err(crate::intake_queue::EnqueueError::Conflict) => (409, json!({"error":"request_id_conflict"})),
-                    Err(crate::intake_queue::EnqueueError::Full) => (429, json!({"error":"intake_queue_full"})),
-                    Err(crate::intake_queue::EnqueueError::StorageFull(m)) => (507, json!({"error":"intake_storage_full","message":m})),
-                    Err(crate::intake_queue::EnqueueError::Other(m)) => (500, json!({"error":"intake_unavailable","message":m})),
+                    Err(crate::intake_queue::EnqueueError::Conflict) => { revoke_consumer_references(self, &id); (409, json!({"error":"request_id_conflict"})) }
+                    Err(crate::intake_queue::EnqueueError::Full) => { revoke_consumer_references(self, &id); (429, json!({"error":"intake_queue_full"})) }
+                    Err(crate::intake_queue::EnqueueError::StorageFull(m)) => { revoke_consumer_references(self, &id); (507, json!({"error":"intake_storage_full","message":m})) }
+                    Err(crate::intake_queue::EnqueueError::Other(m)) => { revoke_consumer_references(self, &id); (500, json!({"error":"intake_unavailable","message":m})) }
                 };
             }
             if !matches!(context, RouteContext::Workflow(..)) {
@@ -2147,15 +2150,16 @@ impl Engine {
                             return (200, visible(&data, false));
                         }
                         Ok(_) => {}
-                        Err(crate::intake_queue::EnqueueError::Conflict) => return (409, json!({"error":"request_id_conflict"})),
-                        Err(crate::intake_queue::EnqueueError::StorageFull(m)) => return (507, json!({"error":"intake_storage_full","message":m})),
-                        Err(crate::intake_queue::EnqueueError::Other(m)) => return (500, json!({"error":"intake_unavailable","message":m})),
-                        Err(crate::intake_queue::EnqueueError::Full) => return (429, json!({"error":"intake_queue_full"})),
+                        Err(crate::intake_queue::EnqueueError::Conflict) => { revoke_consumer_references(self, &id); return (409, json!({"error":"request_id_conflict"})); }
+                        Err(crate::intake_queue::EnqueueError::StorageFull(m)) => { revoke_consumer_references(self, &id); return (507, json!({"error":"intake_storage_full","message":m})); }
+                        Err(crate::intake_queue::EnqueueError::Other(m)) => { revoke_consumer_references(self, &id); return (500, json!({"error":"intake_unavailable","message":m})); }
+                        Err(crate::intake_queue::EnqueueError::Full) => { revoke_consumer_references(self, &id); return (429, json!({"error":"intake_queue_full"})); }
                     }
                 }
             }
             let delegator = worker_id.clone().unwrap_or_else(|| "owner".into());
             if self.journal.record(&data, &delegator).is_err() {
+                revoke_consumer_references(self, &id);
                 let _ = self.intake.release_reservation(&id);
                 return (500, json!({"error":"journal_error"}));
             }
