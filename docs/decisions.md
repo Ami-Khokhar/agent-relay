@@ -973,3 +973,11 @@ A returning owner needs connected devices, pending counts, and stale remote work
 **Decision:** `agent_view::effective` in the native relay is the single effective view of an agent: declared `harness`/`provider`/`model` identity (never inferred from command, args or env), adapter, cancellation, limits, policy, sessions, roles and launchability. The legacy `GET /v1/agents` listing is unchanged for legacy agents and adds `harness`/`provider` only when declared. Capabilities describe what an adapter can do and never grant permission.
 
 **Consequence:** Later work consumes this view and the owner-only `GET /v1/agents/{id}` detail route instead of re-deriving identity or limits, and a semantics change lands in one place.
+
+## Readiness is recent evidence, never a background probe
+
+**Context:** Connectivity work needs to say whether an agent can be used, but a listing that probes executables, networks or providers on every read would be slow, inventing confidence for HTTP agents, and could run model turns or refresh credentials nobody asked for.
+
+**Decision:** The native relay reports readiness only from evidence it already has: a local launchability check, the last finished execution under the same launch-config fingerprint, live engine/HTTP capacity, or the explicit owner `POST /v1/agents/{id}/check`. For Pi that check is the documented `auth check --json --no-refresh` only. Evidence expires after `AGENT_RELAY_READINESS_TTL_MS` and a registry reload discards it.
+
+**Consequence:** `unknown` is a normal answer for HTTP agents and for authentication, an executable alone never claims sign-in, and no readiness read can spend a model turn, refresh a credential, or grant permission. Later connectivity work consumes this evidence instead of probing.
