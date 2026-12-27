@@ -102,6 +102,7 @@ mod team_messages;
 mod team_prompt;
 mod team_recovery;
 mod team_resume;
+mod team_snapshot;
 mod team_tools;
 mod team_wake;
 mod team_worktree;
