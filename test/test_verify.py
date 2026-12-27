@@ -122,29 +122,6 @@ class DeliveryModelScriptTests(unittest.TestCase):
         self.assertIn("MessageDeliveryBrokenExpiry.cfg", result.stdout)
 
 
-class ReviewMetricsTests(unittest.TestCase):
-    def test_later_success_does_not_erase_first_round_changes(self):
-        import json
-        script = Path(__file__).resolve().parents[1] / "scripts" / "review_metrics.py"
-
-        def comment(round_number, outcome, author="github-actions"):
-            data = json.dumps({"round": round_number, "outcome": outcome})
-            return {"author": {"login": author}, "body": f"<!-- pr-gatekeeper {data} -->"}
-
-        sample = [
-            {"comments": [comment(2, "MERGE"), comment(1, "CHANGES")]},
-            {"comments": [comment(1, "MERGE")]},
-            {"comments": [comment(1, "HUMAN")]},
-            {"comments": [comment(1, "MERGE", "someone-else")]},
-            {"comments": [comment(3, "MERGE")]},
-        ]
-        result = subprocess.run([sys.executable, str(script)], input=json.dumps(sample),
-                                capture_output=True, text=True, timeout=10)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout), {
-            "MERGE": 1, "HUMAN": 1, "CHANGES": 1, "unknown": 2, "first_pass_percent": 33.3})
-
-
 class ParallelDiscoveryTests(unittest.TestCase):
     def test_one_failing_module_fails_the_run_and_siblings_run_once(self):
         source = Path(__file__).resolve().parents[1] / "scripts" / "ci_tests.py"

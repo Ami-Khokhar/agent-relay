@@ -95,19 +95,3 @@ locked dependencies on first use. After changing Python team MCP tool
 definitions, run `python3 scripts/generate_team_schemas.py` and commit the
 native snapshot. `--check` fails when the snapshot is stale. Rust builds and
 runs without Python.
-
-## Track first-round review results
-
-For an optional read-only sample, use an authenticated GitHub CLI or pipe
-an existing export of the same shape into the script.
-
-```sh
-gh pr list --state all --limit 30 --json comments | python3 scripts/review_metrics.py
-```
-
-The percentage is first-round MERGE decisions divided by PRs with a known
-round-one GitHub Actions decision. CHANGES and HUMAN are counted separately.
-Missing, truncated or unavailable round-one records count as unknown. A
-later successful revision cannot replace the first verdict. Compare similar
-PR cohorts and inspect actual findings before attributing changes to agent
-quality. The script performs no network calls or model inference.
