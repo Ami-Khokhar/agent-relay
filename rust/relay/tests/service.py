@@ -3994,7 +3994,10 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         expected = store.main_view(run['id'])
         # The server adds what the current registry says about each worker, as src/server.py does.
         next(p for p in expected['participants'] if p['id'] == 'codex').update(
-            communication='poll', roles=[], roleUnresolved=True)
+            communication='poll', roles=[], roleUnresolved=True,
+            communicationCapabilities={'mode': 'poll', 'teamMessaging': True,
+                                       'livePush': 'unknown', 'credentials': 'scoped_task'},
+            communicationDegraded=False)
         self.assertEqual({key: snapshot[key] for key in expected}, expected)
         self.assertEqual(self.request('GET', '/v1/teams/not-a-team')[0], 404)
 
@@ -4010,7 +4013,14 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(status, 201, response)
         store = TeamStore(store_path)
         run_id = response['team']['id']
-        self.assertEqual(response['team'], store.get_run(run_id))
+        expected = store.get_run(run_id)
+        # The create response now carries the same registry describe as GET.
+        next(p for p in expected['participants'] if p['id'] == 'codex').update(
+            communication='poll', roles=[], roleUnresolved=True,
+            communicationCapabilities={'mode': 'poll', 'teamMessaging': True,
+                                       'livePush': 'unknown', 'credentials': 'scoped_task'},
+            communicationDegraded=False)
+        self.assertEqual(response['team'], expected)
 
         assignment = store.assign(run_id, 'lead', 'codex', 'Persisted from Python fixture')
         status, snapshot = self.request('GET', '/v1/teams/' + run_id)

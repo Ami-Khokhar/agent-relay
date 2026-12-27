@@ -48,7 +48,11 @@ pub(crate) fn role_for<'a>(
 }
 
 /// The fields a team view adds to each worker from the current registry.
+/// Communication limits come from the shared effective view so a degraded
+/// participant (communication `none`, HTTP included) is visible before any
+/// dispatch: editing work is then refused, and research/review runs degraded.
 pub(crate) fn describe(team: &mut Value, registry: &[Value]) {
+    let mut warnings = Vec::new();
     let participants = team.get_mut("participants").and_then(Value::as_array_mut);
     for p in participants.into_iter().flatten() {
         let Some(agent) = registry.iter().find(|a| a["id"] == p["agentId"]) else {
@@ -61,6 +65,20 @@ pub(crate) fn describe(team: &mut Value, registry: &[Value]) {
         p["roleUnresolved"] = json!(matches!(role, Ok(None)));
         p["roles"] = agent.get("roles").cloned().unwrap_or_else(|| json!([]));
         p["communication"] = agent["communication"].clone();
+        let communication = crate::agent_view::communication_view(agent);
+        let degraded = communication["teamMessaging"] != true;
+        p["communicationCapabilities"] = communication;
+        p["communicationDegraded"] = json!(degraded);
+        if degraded {
+            warnings.push(json!({
+                "participantId": p["id"].clone(),
+                "code": "communication_degraded",
+                "message": "Participant has no team messaging; editing dispatch will be refused and research/review dispatch will run degraded.",
+            }));
+        }
+    }
+    if !warnings.is_empty() {
+        team["warnings"] = json!(warnings);
     }
 }
 
@@ -230,4 +248,52 @@ fn persist(
     Ok(
         json!({"id":id,"objective":objective,"lead":"lead","phase":"exploration","spec":null,"approved":false,"closed":false,"limits":limits,"created":now,"updated":now,"window_started":now,"participants":roster,"assignments":[],"events":[{"seq":seq,"id":event_id,"run_id":id,"kind":"created","actor":"lead","recipient":null,"thread_id":null,"assignment_id":null,"body":objective,"created":now,"request_kind":null,"reply_to":null}],"artifacts":[],"provenance":[]}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn describe_surfaces_communication_limits_before_dispatch() {
+        let registry = vec![
+            json!({"id":"poll-agent","type":"command","command":"/bin/echo","communication":"poll"}),
+            json!({"id":"silent-agent","type":"command","command":"/bin/echo","communication":"none"}),
+            json!({"id":"web-agent","type":"http","url":"http://127.0.0.1:9/","communication":"none"}),
+        ];
+        let mut team = json!({"participants":[
+            {"id":"lead","role":"lead","agentId":null},
+            {"id":"prep","role":"worker","agentId":"poll-agent"},
+            {"id":"psilent","role":"worker","agentId":"silent-agent"},
+            {"id":"pweb","role":"worker","agentId":"web-agent"},
+        ]});
+        describe(&mut team, &registry);
+        let by_id = |id: &str| team["participants"].as_array().unwrap().iter().find(|p| p["id"] == id).unwrap().clone();
+        let poll = by_id("prep");
+        assert_eq!(poll["communication"], "poll");
+        assert_eq!(poll["communicationCapabilities"], json!({"mode":"poll","teamMessaging":true,"livePush":"unknown","credentials":"scoped_task"}));
+        assert_eq!(poll["communicationDegraded"], false);
+        let silent = by_id("psilent");
+        assert_eq!(silent["communication"], "none");
+        assert_eq!(silent["communicationCapabilities"], json!({"mode":"none","teamMessaging":false,"livePush":"unknown","credentials":"scoped_task"}));
+        assert_eq!(silent["communicationDegraded"], true);
+        let web = by_id("pweb");
+        assert_eq!(web["communication"], "none");
+        assert_eq!(web["communicationCapabilities"], json!({"mode":"none","teamMessaging":false,"livePush":"unknown","credentials":"none"}));
+        assert_eq!(web["communicationDegraded"], true);
+        assert!(by_id("lead").get("communicationCapabilities").is_none());
+        let warnings = team["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 2);
+        let warned: Vec<&str> = warnings.iter().map(|w| w["participantId"].as_str().unwrap()).collect();
+        assert_eq!(warned, ["psilent", "pweb"]);
+        assert!(warnings.iter().all(|w| w["code"] == "communication_degraded"));
+    }
+
+    #[test]
+    fn describe_adds_no_warnings_when_every_participant_can_message() {
+        let registry = vec![json!({"id":"poll-agent","type":"command","command":"/bin/echo","communication":"poll"})];
+        let mut team = json!({"participants":[{"id":"prep","role":"worker","agentId":"poll-agent"}]});
+        describe(&mut team, &registry);
+        assert!(team.get("warnings").is_none(), "{team}");
+    }
 }

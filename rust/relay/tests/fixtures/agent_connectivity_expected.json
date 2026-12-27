@@ -5,7 +5,8 @@
       "identity": {"harness": null, "provider": null, "model": null},
       "effective": {
         "adapter": "command",
-        "cancellation": {"mode": "process_signal", "canSignalProcess": true, "termination": "reaped", "confirmationSource": "process_reap"},
+        "cancellation": {"mode": "process_signal", "canSignalProcess": true, "termination": "reaped", "confirmationSource": "process_reap", "note": "Cancellation is confirmed only after the process group is reaped."},
+        "communication": {"mode": "poll", "teamMessaging": true, "livePush": "unknown", "credentials": "scoped_task"},
         "limits": {"inputBytes": 65536, "outputBytes": 1048576, "httpConcurrency": null},
         "policy": {"readOnly": "supported", "readOnlySandboxed": false, "communication": "poll", "teamMessaging": true},
         "sessions": {"probe": false, "resume": false, "steer": false},
@@ -18,7 +19,8 @@
       "identity": {"harness": "pi", "provider": "local", "model": "shared-model-1"},
       "effective": {
         "adapter": "stdio",
-        "cancellation": {"mode": "process_signal", "canSignalProcess": true, "termination": "reaped", "confirmationSource": "process_reap"},
+        "cancellation": {"mode": "process_signal", "canSignalProcess": true, "termination": "reaped", "confirmationSource": "process_reap", "note": "Cancellation is confirmed only after the process group is reaped."},
+        "communication": {"mode": "push", "teamMessaging": true, "livePush": "unknown", "credentials": "scoped_task"},
         "limits": {"inputBytes": null, "outputBytes": 1048576, "httpConcurrency": null},
         "policy": {"readOnly": "unsupported", "readOnlySandboxed": false, "communication": "push", "teamMessaging": true},
         "sessions": {"probe": true, "resume": true, "steer": true},
@@ -30,7 +32,8 @@
       "identity": {"harness": "opencode", "provider": "local", "model": "shared-model-1"},
       "effective": {
         "adapter": "stdio",
-        "cancellation": {"mode": "process_signal", "canSignalProcess": true, "termination": "reaped", "confirmationSource": "process_reap"},
+        "cancellation": {"mode": "process_signal", "canSignalProcess": true, "termination": "reaped", "confirmationSource": "process_reap", "note": "Cancellation is confirmed only after the process group is reaped."},
+        "communication": {"mode": "poll", "teamMessaging": true, "livePush": "unknown", "credentials": "scoped_task"},
         "limits": {"inputBytes": null, "outputBytes": 1048576, "httpConcurrency": null},
         "policy": {"readOnly": "unsupported", "readOnlySandboxed": false, "communication": "poll", "teamMessaging": true},
         "sessions": {"probe": true, "resume": true, "steer": false},
@@ -42,7 +45,8 @@
       "identity": {"harness": "pi", "provider": "local", "model": "fast-model-1"},
       "effective": {
         "adapter": "command",
-        "cancellation": {"mode": "process_signal", "canSignalProcess": true, "termination": "reaped", "confirmationSource": "process_reap"},
+        "cancellation": {"mode": "process_signal", "canSignalProcess": true, "termination": "reaped", "confirmationSource": "process_reap", "note": "Cancellation is confirmed only after the process group is reaped."},
+        "communication": {"mode": "poll", "teamMessaging": true, "livePush": "unknown", "credentials": "scoped_task"},
         "limits": {"inputBytes": 65536, "outputBytes": 1048576, "httpConcurrency": null},
         "policy": {"readOnly": "unsupported", "readOnlySandboxed": false, "communication": "poll", "teamMessaging": true},
         "sessions": {"probe": false, "resume": false, "steer": false},
@@ -54,7 +58,8 @@
       "identity": {"harness": "pi", "provider": "local", "model": "deep-model-1"},
       "effective": {
         "adapter": "command",
-        "cancellation": {"mode": "process_signal", "canSignalProcess": true, "termination": "reaped", "confirmationSource": "process_reap"},
+        "cancellation": {"mode": "process_signal", "canSignalProcess": true, "termination": "reaped", "confirmationSource": "process_reap", "note": "Cancellation is confirmed only after the process group is reaped."},
+        "communication": {"mode": "poll", "teamMessaging": true, "livePush": "unknown", "credentials": "scoped_task"},
         "limits": {"inputBytes": 65536, "outputBytes": 1048576, "httpConcurrency": null},
         "policy": {"readOnly": "unsupported", "readOnlySandboxed": false, "communication": "poll", "teamMessaging": true},
         "sessions": {"probe": false, "resume": false, "steer": false},
@@ -66,7 +71,8 @@
       "identity": {"harness": "web", "provider": "remote", "model": "web-model-1"},
       "effective": {
         "adapter": "http",
-        "cancellation": {"mode": "request_only", "canSignalProcess": false, "termination": "request_may_still_run", "confirmationSource": "none"},
+        "cancellation": {"mode": "request_only", "canSignalProcess": false, "termination": "request_may_still_run", "confirmationSource": "none", "note": "The remote request may still run; there is no remote cancellation endpoint and termination is never confirmed."},
+        "communication": {"mode": "none", "teamMessaging": false, "livePush": "unknown", "credentials": "none"},
         "limits": {"inputBytes": null, "outputBytes": 1048576, "httpConcurrency": 32},
         "policy": {"readOnly": "unsupported", "readOnlySandboxed": false, "communication": "none", "teamMessaging": false},
         "sessions": {"probe": true, "resume": false, "steer": false},

@@ -1260,7 +1260,7 @@ fn route_api(
         crate::workspace::route(method, path, query, is_owner)
     } else if path == "/v1/teams" || path.starts_with("/v1/teams/") {
         let mut result = route_teams(method, path, query, &body, auth, is_owner, context);
-        if result.0 == 200 {
+        if result.0 == 200 || result.0 == 201 {
             if let Some(team) = result.1.get_mut("team") {
                 crate::team_create::describe(team, context.team_registry);
             }
