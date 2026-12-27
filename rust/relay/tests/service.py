@@ -5303,6 +5303,8 @@ LEGACY_SECRET = 'synthetic-legacy-token-D1-702-marker'
 LEGACY_DEFAULT = {'profile': 'medium', 'mode': 'balanced', 'concurrency': 3,
                   'maxTasks': 6, 'maxDepth': 1, 'timeoutMs': 900000,
                   'retries': 1, 'reviewers': 1,
+                  'checkpointIntervalSeconds': 900,
+                  'checkpointIntervalMinutes': 15,
                   'routing': {'light': None, 'scoped': None, 'review': None}}
 # Native-only notificationMode (docs/delegation-preferences.md: the Python
 # relay has no notify field), so Rust effective() adds it with this default.
