@@ -54,12 +54,6 @@ def doc_files(root):
     return [path for path in files if path.is_file()]
 
 
-def scan_text(path, text):
-    if path.name == "AGENTS.md":
-        return text.split("<!-- pr-gatekeeper:start -->", 1)[0]
-    return text
-
-
 def path_exists(root, doc, ref):
     ref = ref.split("#", 1)[0].strip().rstrip(".,);:")
     if not ref or ref.startswith(SKIP_LINK_PREFIXES) or ref.startswith(("~", "/")):
@@ -96,7 +90,7 @@ def check_docs(root):
     errors = []
     for doc in doc_files(root):
         relative = doc.relative_to(root).as_posix()
-        text = scan_text(doc, doc.read_text(encoding="utf-8"))
+        text = doc.read_text(encoding="utf-8")
         for target in LINK_RE.findall(text):
             href = target.split("#", 1)[0].strip()
             if not href or href.startswith(SKIP_LINK_PREFIXES):
