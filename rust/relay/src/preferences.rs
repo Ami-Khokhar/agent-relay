@@ -22,6 +22,15 @@ pub const NOTIFY_MODES: [&str; 6] = [
     "all",
 ];
 
+/// Native-only preference keys: persisted in the sibling native file, never
+/// the shared file prior Python runtimes read (they reject unknown keys).
+pub const NATIVE_FIELDS: [&str; 2] = ["notificationMode", "worktreeSnapshots"];
+fn has_native_field(changes: &Value) -> bool {
+    changes
+        .as_object()
+        .is_some_and(|m| NATIVE_FIELDS.iter().any(|f| m.contains_key(*f)))
+}
+
 pub fn valid_notify_mode(mode: &str) -> bool {
     NOTIFY_MODES.contains(&mode)
 }
@@ -86,7 +95,7 @@ fn validate(v: &Value) -> Result<(), String> {
     let mut unknown: Vec<_> = m
         .keys()
         .filter(|k| {
-            !["profile", "mode", "routing", "guidance", "notificationMode"].contains(&k.as_str())
+            !["profile", "mode", "routing", "guidance", "notificationMode", "worktreeSnapshots"].contains(&k.as_str())
                 && !LIMITS.iter().any(|(n, _, _)| n == &k.as_str())
         })
         .cloned()
@@ -117,6 +126,9 @@ fn validate(v: &Value) -> Result<(), String> {
             .is_some_and(valid_notify_mode)
     {
         return Err("invalid notificationMode".into());
+    }
+    if m.contains_key("worktreeSnapshots") && !m["worktreeSnapshots"].is_boolean() {
+        return Err("invalid worktreeSnapshots".into());
     }
     for (key, lo, hi) in LIMITS {
         if let Some(v) = m.get(key) {
@@ -254,7 +266,7 @@ fn read_native(path: &Path) -> Result<Value, String> {
             scope(k, v)?;
         }
         let changes = entry["changes"].as_object().ok_or_else(invalid)?;
-        if changes.len() != 1 || !changes.contains_key("notificationMode") {
+        if changes.is_empty() || changes.keys().any(|k| !NATIVE_FIELDS.contains(&k.as_str())) {
             return Err(invalid());
         }
         validate(&entry["changes"])?;
@@ -272,9 +284,7 @@ fn read_native(path: &Path) -> Result<Value, String> {
             || !item["scope"].is_string()
             || !item["revision"].is_i64()
             || !item["reason"].is_string()
-            || !item["changes"]
-                .as_object()
-                .is_some_and(|c| c.contains_key("notificationMode"))
+            || !has_native_field(&item["changes"])
         {
             return Err(invalid());
         }
@@ -290,16 +300,13 @@ fn read_native(path: &Path) -> Result<Value, String> {
     }
     Ok(data)
 }
-fn has_notification_mode(changes: &Value) -> bool {
-    changes.as_object().is_some_and(|m| m.contains_key("notificationMode"))
-}
 fn is_dirty(shared: &Value) -> bool {
     shared["policies"]
         .as_object()
-        .is_some_and(|p| p.values().any(|e| has_notification_mode(&e["changes"])))
+        .is_some_and(|p| p.values().any(|e| has_native_field(&e["changes"])))
         || shared["proposals"]
             .as_array()
-            .is_some_and(|ps| ps.iter().any(|p| has_notification_mode(&p["changes"])))
+            .is_some_and(|ps| ps.iter().any(|p| has_native_field(&p["changes"])))
 }
 fn merged_expiry(a: &Value, b: &Value) -> Value {
     match (a.as_f64(), b.as_f64()) {
@@ -315,17 +322,19 @@ fn merge(shared: &Value, native: &Value) -> Value {
     let mut data = shared.clone();
     if let Some(policies) = data["policies"].as_object_mut() {
         for (scope_name, entry) in native["policies"].as_object().unwrap() {
-            let mode = entry["changes"]["notificationMode"].clone();
+            let native_changes = entry["changes"].as_object().unwrap().clone();
             match policies.get_mut(scope_name) {
                 Some(existing) => {
-                    existing["changes"]["notificationMode"] = mode;
+                    for (k, v) in &native_changes {
+                        existing["changes"][k] = v.clone();
+                    }
                     let expiry = merged_expiry(&existing["expiresAt"], &entry["expiresAt"]);
                     existing["expiresAt"] = expiry;
                 }
                 None => {
                     policies.insert(
                         scope_name.clone(),
-                        json!({"changes":{"notificationMode":mode},"expiresAt":entry["expiresAt"]}),
+                        json!({"changes":Value::Object(native_changes),"expiresAt":entry["expiresAt"]}),
                     );
                 }
             }
@@ -356,9 +365,15 @@ fn split(data: &Value) -> (Value, Value) {
         for name in names {
             let entry = &mut policies[&name];
             if let Some(changes) = entry["changes"].as_object_mut() {
-                if let Some(mode) = changes.remove("notificationMode") {
+                let mut moved = serde_json::Map::new();
+                for field in NATIVE_FIELDS {
+                    if let Some(v) = changes.remove(field) {
+                        moved.insert(field.into(), v);
+                    }
+                }
+                if !moved.is_empty() {
                     native["policies"][&name] =
-                        json!({"changes":{"notificationMode":mode},"expiresAt":entry["expiresAt"]});
+                        json!({"changes":Value::Object(moved),"expiresAt":entry["expiresAt"]});
                 }
             }
             if entry["changes"].as_object().is_some_and(|c| c.is_empty()) {
@@ -369,7 +384,7 @@ fn split(data: &Value) -> (Value, Value) {
     if let Some(proposals) = shared["proposals"].as_array_mut() {
         let mut kept = Vec::new();
         for proposal in proposals.drain(..) {
-            if has_notification_mode(&proposal["changes"]) {
+            if has_native_field(&proposal["changes"]) {
                 native["proposals"].as_array_mut().unwrap().push(proposal);
             } else {
                 kept.push(proposal);
@@ -512,6 +527,7 @@ fn resolve(data: &Value, scopes: &[String]) -> Option<Value> {
     result["profile"] = json!("medium");
     result["routing"] = json!({"light":null,"scoped":null,"review":null});
     result["notificationMode"] = json!("automatic");
+    result["worktreeSnapshots"] = json!(false);
     let mut ceilings = HashMap::new();
     let mut found = false;
     let now = SystemTime::now()
@@ -571,6 +587,7 @@ pub fn effective(
         v["profile"] = json!("medium");
         v["routing"] = json!({"light":null,"scoped":null,"review":null});
         v["notificationMode"] = json!("automatic");
+        v["worktreeSnapshots"] = json!(false);
         v
     }))
 }
@@ -594,6 +611,10 @@ mod tests {
         assert!(validate(&json!({"routing":{"light":null}})).is_ok());
         assert!(validate(&json!({"notificationMode":"failure"})).is_ok());
         assert!(validate(&json!({"notificationMode":"sometimes"})).is_err());
+        assert!(validate(&json!({"worktreeSnapshots":true})).is_ok());
+        assert!(validate(&json!({"worktreeSnapshots":"yes"})).is_err());
+        let resolved_snap = resolve(&json!({"policies":{"global":{"changes":{"concurrency":2}}}}), &["global".into()]).unwrap();
+        assert_eq!(resolved_snap["worktreeSnapshots"], false);
         assert!(validate(&json!({"notificationMode":1})).is_err());
     }
     #[test]
@@ -786,6 +807,7 @@ fn effective_data(
         v["profile"] = json!("medium");
         v["routing"] = json!({"light":null,"scoped":null,"review":null});
         v["notificationMode"] = json!("automatic");
+        v["worktreeSnapshots"] = json!(false);
         v
     }))
 }

@@ -251,6 +251,13 @@ pub fn owner_route(
                 ),
             }
         }
+        [id, "snapshots"]
+        | [id, "snapshots", "prune"]
+        | [id, "snapshots", _, "pin" | "unpin" | "restore"]
+            if !id.is_empty() =>
+        {
+            crate::team_snapshot::route(method, path, body, state)
+        }
         [id, "assignments"] if !id.is_empty() => {
             if method == "POST" {
                 crate::team_assign::assign(id, body, state)
