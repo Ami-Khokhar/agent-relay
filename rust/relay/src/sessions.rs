@@ -98,6 +98,12 @@ fn render(id: &str, v: &Value, tasks: &[Value]) -> Value {
 pub fn exists(session_id: &str) -> bool {
     valid_id(session_id) && load().contains_key(session_id)
 }
+pub fn name(session_id: &str) -> Option<String> {
+    load()
+        .get(session_id)
+        .and_then(|v| v["name"].as_str())
+        .map(str::to_owned)
+}
 pub fn touch(session_id: &str) -> Result<(), String> {
     let _guard = LOCK.lock().map_err(|e| e.to_string())?;
     let mut data = load();

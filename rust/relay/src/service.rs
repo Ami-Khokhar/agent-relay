@@ -1269,6 +1269,18 @@ fn route_api(
     } else if path == "/v1/sessions" || path.starts_with("/v1/sessions/") {
         if !is_owner {
             (403, json!({"error":"forbidden"}))
+        } else if path == "/v1/sessions/continuations"
+            || path.ends_with("/continuations/resolve")
+        {
+            crate::session_continuation::route(
+                method,
+                path,
+                query,
+                &body,
+                &engine.task_snapshot(),
+                context.team_registry.as_slice(),
+                context.team_state.as_path(),
+            )
         } else if path.contains("/harness-bindings")
             || path.ends_with("/capability")
             || path.contains("/resume-consent")
