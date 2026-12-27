@@ -141,3 +141,54 @@ row). No paid calls, network or live workers are needed.
 Note on this Mac: run tests with `TMPDIR=/private/tmp`. `TMPDIR=/tmp`
 fails on the base branch too, because `/tmp` is a symlink and the native
 relay refuses symlinked database paths.
+
+## Lead loss, independent continuation and owner notices (#882, E9)
+
+`team_lead_loss.rs` owns durable lead lifecycle on top of the attempt
+ledger above. Lazy tables (created idempotently by the module, not in
+`team_schema.sql`): `e9_lead_state(run_id, lead, generation, status,
+previous_lead, abandoned_expires_at)` with status `active` /
+`disconnected` / `lead_failed` / `owner_cancelled`;
+`e9_assignment_authority(assignment_id, independent_completion)`;
+`e9_continuations`; `e9_owner_notices` (unique `(run_id, dedup_key)`);
+`e9_remote_stops`. Legacy runs are generation 1.
+
+Owner routes (owner token required by the service layer; a participant
+token works only for the current lead's `disconnect`/`fail`/`reconnect`):
+
+- `GET /v1/teams/{id}/lead` — lead status, continuations, remote stops,
+  notices (ids only).
+- `POST /v1/teams/{id}/lead/{disconnect,fail,reconnect,cancel,replace}` —
+  `replace` needs `{"ownerOptIn":true,"newLeadId":<existing participant>,
+  "expectedGeneration":N}` and transfers authority atomically
+  (generation + 1, previous lead recorded and its token revoked).
+  `cancel` is deliberate owner cancellation: it closes the run, revokes
+  local authorization, records every active attempt's remote stop as
+  `unconfirmed`, and blocks reconnect/replacement after restart.
+- `GET /v1/teams/{id}/lead-notices` and
+  `POST /v1/teams/{id}/lead-notices/dismiss` (`noticeId` or `dedupKey`).
+  Dismissal marks the notice only; events, attempts, snapshots and
+  history are retained.
+
+Assignment bodies accept `"independentCompletion":true` (default false,
+stored at assignment time and never widened by recovery) and an optional
+integer `"leadGeneration"`. Stale generations, lead absence and cancelled
+runs refuse new assignment/dispatch (`stale_lead_generation`,
+`lead_unavailable`, `lead_cancelled`); `team_lifecycle` lead actions
+apply the same generation check when supplied.
+
+On lead disconnect/failure, and at startup (`service.rs` calls
+`team_lead_loss::reconcile` after `team_recovery::recover`), healthy
+attempts whose original authority allows independent completion and whose
+parent authority has not expired are left running untouched — one durable
+`lead_loss_continuation` event per attempt, results preserved through the
+existing CAS, never re-dispatched. Denied or expired-parent work is not
+continued; it yields one deduped owner notice (an `owner_notice` event
+with recipient `owner` plus a delivery, so `delivery peek/claim
+--recipient @owner` sees it). A deduped `expiry_reminder` notice fires
+within 24h before the earliest abandoned expiry: the E7
+`worktree_snapshots` expiry when that table exists, else the standalone
+`abandonedExpiresAt` recorded on cancel/fail. Remote stops are reported
+with `stopConfirmed` true/false; a lost connection is never reported as
+stopped. Notice/event bodies carry run/task/attempt/notice ids and the
+next action (`#737` workspace-inbox contract), never prompts or results.
