@@ -547,3 +547,94 @@ principal):
   bytes, truncated)`, `create_reference`, `resolve`, `read_by_reference`,
   `read_range(ref, principal, offset, max_len)`, `read_by_object`,
   `get_by_task_attempt`, `Principal::{owner,new}`.
+
+### Retention, expiry and cleanup (#872, for #873/#874)
+
+Retention is **per reference**, on top of the immutable object binding above.
+Kinds: `transient` (process lifetime / until explicit removal),
+`task_lifetime` (no time expiry; expires when `revoke_task_lifetime(taskId)`
+ends the task's lifetime), `ttl_seconds` (fixed deadline), and `pinned`
+(never expires until unpinned or removed). Defaults and limits:
+
+- Persistent store: a reference created without a retention gets
+  `ttl_seconds = 86400` counted **from the object's completion**
+  (`objects.expires_at_ms`), and the object itself carries that same default
+  deadline for object-level reads. `MAX_TTL_SECS = 2592000` (30 days) caps
+  any TTL and any extension, counted from when it is set.
+- Transient mode (`AGENT_RELAY_OUTPUT_STORE` unset/other) never silently
+  persists: references default to `transient`, objects have no deadline,
+  and nothing is written to disk. Persistence is still opt-in only.
+
+Schema (additive, migrated idempotently on open — no data loss for #871
+databases; existing references become `ttl_seconds` expiring 86,400 s after
+their object's completion):
+
+- `objects` gains `created_at_ms`, `expires_at_ms`.
+- `refs` gains `retention_kind` (default `'ttl_seconds'`),
+  `expires_at_ms` (NULL for transient/task-lifetime/pinned), `pinned`,
+  `revoked`.
+- `leases(lease_id PK, object_id, ref_id, expires_at_ms)` — read leases,
+  300 s each; all leases are dropped on restart (a dead process holds
+  no read).
+- `dependency_holds(hold_id PK, workflow_id, step_id, object_id,
+  created_at_ms, UNIQUE(workflow_id, step_id, object_id))` — workflow
+  dependency holds (below).
+
+Expiry is enforced **at access time**, before any cleanup: `resolve`, reads
+and range reads check liveness against the store clock (injectable via
+`OutputStore::open_with_clock(state_dir, mode, quota, clock)` for tests;
+production uses the current time). An expired or revoked reference fails
+with `expired: …` → HTTP **410** (`{"error":"expired"}`), immediately and
+identically before and after cleanup runs. Expired references can never be
+extended, pinned or re-created into life — re-creating the same scope
+returns the existing (still expired) reference. Object-level reads follow
+the object's default deadline unless a live reference or dependency hold
+still protects the bytes.
+
+Owner-authorized policy changes only (workers/delegators get `forbidden`;
+pinning at creation likewise requires the owner principal):
+
+- `POST /v1/output-references/{refId}/extend` `{ttlSeconds}` — owner;
+  `ttl_seconds` references only; new deadline must be later and within
+  30 days from now.
+- `POST /v1/output-references/{refId}/pin` — owner; live references only.
+- `POST /v1/output-references/{refId}/unpin` `{ttlSeconds?}` — owner;
+  pinned references only; defaults to 86,400 s from now.
+- `DELETE /v1/output-references/{refId}` — owner; unlinks that reference.
+- `POST /v1/output-references/cleanup` — owner; runs one reclaim pass and
+  returns `{objectsDeleted, refsDeleted, bytesReclaimed, objectsKept}`.
+- Creation accepts `{retention:{kind, ttlSeconds}}` (or top-level
+  `retentionKind`/`ttlSeconds`) on `POST /v1/output-references`.
+- Rust: `Retention::{Transient,TaskLifetime,TtlSeconds,Pinned}` +
+  `Retention::parse`, `create_reference_for(..., retention, principal)`,
+  `extend_reference`, `pin_reference`, `unpin_reference`,
+  `remove_reference`, `revoke_task_lifetime`, `acquire_read_lease` /
+  `release_read_lease` / `begin_read` (RAII `ReadGuard`),
+  `acquire_dependency_hold` / `release_dependency_holds_for_step|_workflow`,
+  `cleanup() -> CleanupReport`.
+
+Cleanup/reclaim: bytes (and the object's rows) are deleted only when no
+live reference, no dependency hold and no live read lease remains — an
+object with no references is reclaimed once its default deadline passes.
+Cleanup runs on engine open (persistent mode) and on demand via the owner
+route; it is restart-safe because protection is recomputed from the
+persisted rows each pass. Quota pressure never evicts protected data:
+publishing over quota fails with `quota_exceeded` (413) and leaves pinned,
+unexpired and held content intact. Unlinking one reference does **not**
+erase other permitted copies: other references to the same object, other
+objects, and any content already exported outside the store are unaffected;
+the unlinked object's bytes are reclaimed only when nothing protects them
+any more.
+
+Workflow dependency holds: when a workflow step starts, for each completed
+`needs` step the runner (`workflow_run.rs`) looks up each task's
+`outputObjectId` and acquires a hold on that exact immutable object version
+for `(workflowId, stepId)`. Holds are persisted additively in the step
+record as `_outputDeps` (`[{holdId, workflowId, stepId, objectId,
+createdAtMs, fromStep}]`, hidden from the public workflow projection like
+`_current`), re-acquired idempotently on recovery/retry, and released when
+the step reaches a terminal state (or the workflow is cancelled/failed).
+A hold blocks cleanup so an already-authorized downstream step cannot lose
+its upstream bytes mid-run; it grants no read access by itself and never
+resurrects an expired reference. With the store transient/off, no holds are
+taken and behavior is unchanged; old workflow records remain readable.

@@ -1378,6 +1378,8 @@ fn output_error(e: String) -> RouteResult {
         404
     } else if e.starts_with("conflict") {
         409
+    } else if e.starts_with("expired") {
+        410
     } else if e.starts_with("quota_exceeded") {
         413
     } else if e.starts_with("invalid_request") {
@@ -1409,8 +1411,30 @@ fn route_output_references(
             return (403, json!({"error":"forbidden"}));
         }
         let obj = match body.as_object() {
-            Some(o) if o.keys().all(|k| ["objectId", "taskId", "attemptId", "scopeKind", "scopeId"].contains(&k.as_str())) => o,
+            Some(o) if o.keys().all(|k| ["objectId", "taskId", "attemptId", "scopeKind", "scopeId", "retention", "retentionKind", "ttlSeconds"].contains(&k.as_str())) => o,
             _ => return (400, json!({"error":"invalid_request"})),
+        };
+        // Optional per-reference retention (#872): {retention:{kind,ttlSeconds}}
+        // or top-level retentionKind+ttlSeconds. Absent = store default
+        // (persistent: ttl_seconds 86400 from completion; transient: transient).
+        let retention = {
+            let parsed = if let Some(ret) = obj.get("retention") {
+                let kind = ret.get("kind").and_then(Value::as_str);
+                let ttl = ret.get("ttlSeconds").and_then(Value::as_u64);
+                match kind {
+                    Some(k) => Some(crate::output_store::Retention::parse(k, ttl)),
+                    None => Some(Err("invalid_request: retention.kind required".into())),
+                }
+            } else if let Some(k) = obj.get("retentionKind").and_then(Value::as_str) {
+                Some(crate::output_store::Retention::parse(k, obj.get("ttlSeconds").and_then(Value::as_u64)))
+            } else {
+                None
+            };
+            match parsed {
+                Some(Err(e)) => return output_error(e),
+                Some(Ok(r)) => Some(r),
+                None => None,
+            }
         };
         let (Some(kind), Some(scope_id)) = (obj.get("scopeKind").and_then(Value::as_str), obj.get("scopeId").and_then(Value::as_str)) else {
             return (400, json!({"error":"invalid_request"}));
@@ -1426,13 +1450,68 @@ fn route_output_references(
         } else {
             return (400, json!({"error":"invalid_request"}));
         };
-        return match store.create_reference(&object_id, kind, scope_id, "owner") {
+        let created = match retention {
+            Some(ret) => store.create_reference_for(&object_id, kind, scope_id, ret, &crate::output_store::Principal::owner()),
+            None => store.create_reference(&object_id, kind, scope_id, "owner"),
+        };
+        return match created {
             Ok(r) => match store.resolve(&r.ref_id, &crate::output_store::Principal::owner()) {
                 Ok((r, m)) => (201, r.to_json(&m)),
                 Err(e) => output_error(e),
             },
             Err(e) => output_error(e),
         };
+    }
+    // Owner-only retention administration (#872): cleanup sweep and
+    // per-reference pin/unpin/extend/remove. Workers and delegators are
+    // rejected by the store itself; these routes additionally require owner
+    // auth so the refusal is identical for every caller.
+    if path == "/v1/output-references/cleanup" {
+        if method != "POST" {
+            return (405, json!({"error":"method_not_allowed"}));
+        }
+        if !is_owner {
+            return (403, json!({"error":"forbidden"}));
+        }
+        return match store.cleanup() {
+            Ok(rep) => (200, rep.to_json()),
+            Err(e) => output_error(e),
+        };
+    }
+    if let Some(rest) = path.strip_prefix("/v1/output-references/") {
+        let mut parts = rest.split('/');
+        let (head, tail) = (parts.next().unwrap_or(""), parts.next());
+        if !head.is_empty() && tail.is_none() && method == "DELETE" {
+            if !is_owner {
+                return (403, json!({"error":"forbidden"}));
+            }
+            return match store.remove_reference(head, &crate::output_store::Principal::owner()) {
+                Ok(()) => (200, json!({"removed":true,"refId":head})),
+                Err(e) => output_error(e),
+            };
+        }
+        if !head.is_empty() && matches!(tail, Some("pin" | "unpin" | "extend")) && method == "POST" {
+            if !is_owner {
+                return (403, json!({"error":"forbidden"}));
+            }
+            let owner = crate::output_store::Principal::owner();
+            let ttl = body.get("ttlSeconds").and_then(Value::as_u64);
+            let result = match tail.unwrap() {
+                "pin" => store.pin_reference(head, &owner),
+                "unpin" => store.unpin_reference(head, &owner, ttl),
+                _ => match ttl {
+                    Some(s) => store.extend_reference(head, &owner, s),
+                    None => return (400, json!({"error":"invalid_request"})),
+                },
+            };
+            return match result {
+                Ok(r) => match store.resolve(&r.ref_id, &owner) {
+                    Ok((r, m)) => (200, r.to_json(&m)),
+                    Err(e) => output_error(e),
+                },
+                Err(e) => output_error(e),
+            };
+        }
     }
     let ref_id = path.strip_prefix("/v1/output-references/").unwrap_or("");
     if method != "GET" || ref_id.is_empty() || ref_id.contains('/') {

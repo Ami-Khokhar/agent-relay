@@ -796,6 +796,14 @@ impl Engine {
             .filter(|n| *n > 0)
             .unwrap_or(4);
         let output_store = Arc::new(crate::output_store::OutputStore::open(state_dir)?);
+        // Restart reconciliation (#872): reclaim objects whose references,
+        // dependency holds and leases have all ended. Pinned, unexpired and
+        // held data is kept; expired references stay denied regardless.
+        if output_store.is_persistent() {
+            if let Err(e) = output_store.cleanup() {
+                eprintln!("relay: output retention cleanup on open failed: {e}");
+            }
+        }
         let intake = crate::intake_queue::IntakeQueue::open(state_dir)?;
         intake.settle_after_restart(|id| journal.task_status(id))?;
         Ok(Arc::new(Self {
