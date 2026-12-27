@@ -145,7 +145,7 @@ fn diagnostics_report_separates_caller_daemon_and_worker() {
     assert!(by_id.contains_key(&2), "MCP replies: {replies:?}");
     let tools = by_id[&2]["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 58, "{names:?}"); // baseline count on the C1-C5 base
+    assert_eq!(names.len(), 61, "{names:?}"); // C1-C5 base plus 02A output preview/inspect/page tools
     assert_eq!(names.iter().filter(|n| **n == "get_relay_status").count(), 1);
     assert!(!names.contains(&"diagnose"), "{names:?}");
     let schema = tools.iter().find(|t| t["name"] == "get_relay_status").unwrap()["inputSchema"]["properties"].clone();
