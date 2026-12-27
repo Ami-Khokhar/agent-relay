@@ -26,6 +26,99 @@ pub fn valid_notify_mode(mode: &str) -> bool {
     NOTIFY_MODES.contains(&mode)
 }
 
+/// Native-only preference keys kept out of the shared delegation file so
+/// older Python runtimes that reject unknown keys stay readable.
+const NATIVE_KEYS: [&str; 2] = ["notificationMode", "recovery"];
+pub const RECOVERY_MODES: [&str; 3] = ["ask", "same_agent_retry", "fallback"];
+pub const RECOVERY_MAX_RETRIES_CAP: i64 = 3;
+
+pub fn valid_recovery_mode(mode: &str) -> bool {
+    RECOVERY_MODES.contains(&mode)
+}
+/// Stricterness rank: a higher rank asks the owner more and substitutes less.
+pub fn recovery_rank(mode: &str) -> i64 {
+    match mode {
+        "ask" => 2,
+        "same_agent_retry" => 1,
+        _ => 0,
+    }
+}
+pub fn default_recovery() -> Value {
+    json!({"mode":"ask","maxRetries":1,"fallbackAgents":[]})
+}
+fn validate_recovery(v: &Value) -> Result<(), String> {
+    let m = v.as_object().ok_or("invalid recovery")?;
+    if m.keys().any(|k| !["mode", "maxRetries", "fallbackAgents"].contains(&k.as_str())) {
+        return Err("invalid recovery".into());
+    }
+    if let Some(mode) = m.get("mode") {
+        if !mode.as_str().is_some_and(valid_recovery_mode) {
+            return Err("invalid recovery.mode".into());
+        }
+    }
+    if let Some(n) = m.get("maxRetries") {
+        if !n.as_i64().is_some_and(|n| (0..=RECOVERY_MAX_RETRIES_CAP).contains(&n)) {
+            return Err(format!("invalid recovery.maxRetries"));
+        }
+    }
+    if let Some(list) = m.get("fallbackAgents") {
+        let arr = list.as_array().ok_or("invalid recovery.fallbackAgents")?;
+        if arr.len() > 10 {
+            return Err("invalid recovery.fallbackAgents".into());
+        }
+        let mut seen = std::collections::HashSet::new();
+        for item in arr {
+            let s = item.as_str().filter(|s| !s.trim().is_empty() && s.chars().count() <= 256).ok_or("invalid recovery.fallbackAgents")?;
+            if !seen.insert(s.to_owned()) {
+                return Err("invalid recovery.fallbackAgents".into());
+            }
+        }
+    }
+    Ok(())
+}
+/// True when `proposed` (a recovery object) widens behavior beyond `current`:
+/// a less strict mode, a higher retry bound, or a fallback list that adds or
+/// reorders agents. Removing fallbacks or lowering either knob is stricter.
+pub fn recovery_loosens(current: &Value, proposed: &Value) -> bool {
+    let cur_mode = current["mode"].as_str().unwrap_or("ask");
+    if let Some(mode) = proposed["mode"].as_str() {
+        if recovery_rank(mode) < recovery_rank(cur_mode) {
+            return true;
+        }
+    }
+    if let Some(n) = proposed["maxRetries"].as_i64() {
+        if n > current["maxRetries"].as_i64().unwrap_or(1) {
+            return true;
+        }
+    }
+    if let Some(list) = proposed["fallbackAgents"].as_array() {
+        let cur: Vec<&str> = current["fallbackAgents"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let mut at = 0usize;
+        for item in list {
+            let Some(s) = item.as_str() else { return true };
+            match cur[at..].iter().position(|c| *c == s) {
+                Some(off) => at += off + 1,
+                None => return true,
+            }
+        }
+    }
+    false
+}
+/// Agents may propose only stricter/equal recovery behavior. Owner `set`
+/// paths do not call this; proposals that loosen are denied outright.
+pub fn enforce_stricter_recovery(current_effective: &Value, changes: &Value) -> Result<Value, String> {
+    if let Some(rec) = changes.get("recovery") {
+        let current = if current_effective["recovery"].is_object() { current_effective["recovery"].clone() } else { default_recovery() };
+        if recovery_loosens(&current, rec) {
+            return Err("proposal would loosen recovery policy; agents may only request stricter recovery behavior".into());
+        }
+    }
+    Ok(changes.clone())
+}
+pub fn recovery_policy(workspace: Option<&str>, session: Option<&str>, task: Option<&str>) -> Result<Value, String> {
+    Ok(effective(workspace, session, task)?["recovery"].clone())
+}
+
 pub const URGENCIES: [&str; 2] = ["routine", "urgent"];
 
 pub fn valid_urgency(urgency: &str) -> bool {
@@ -86,7 +179,7 @@ fn validate(v: &Value) -> Result<(), String> {
     let mut unknown: Vec<_> = m
         .keys()
         .filter(|k| {
-            !["profile", "mode", "routing", "guidance", "notificationMode"].contains(&k.as_str())
+            !["profile", "mode", "routing", "guidance", "notificationMode", "recovery"].contains(&k.as_str())
                 && !LIMITS.iter().any(|(n, _, _)| n == &k.as_str())
         })
         .cloned()
@@ -124,6 +217,9 @@ fn validate(v: &Value) -> Result<(), String> {
                 return Err(format!("invalid {key}"));
             }
         }
+    }
+    if let Some(v) = m.get("recovery") {
+        validate_recovery(v)?;
     }
     if let Some(v) = m.get("guidance") {
         if !v.as_str().is_some_and(|s| s.chars().count() <= 10000) {
@@ -254,7 +350,7 @@ fn read_native(path: &Path) -> Result<Value, String> {
             scope(k, v)?;
         }
         let changes = entry["changes"].as_object().ok_or_else(invalid)?;
-        if changes.len() != 1 || !changes.contains_key("notificationMode") {
+        if changes.is_empty() || changes.keys().any(|k| !NATIVE_KEYS.contains(&k.as_str())) {
             return Err(invalid());
         }
         validate(&entry["changes"])?;
@@ -272,9 +368,7 @@ fn read_native(path: &Path) -> Result<Value, String> {
             || !item["scope"].is_string()
             || !item["revision"].is_i64()
             || !item["reason"].is_string()
-            || !item["changes"]
-                .as_object()
-                .is_some_and(|c| c.contains_key("notificationMode"))
+            || !item["changes"].as_object().is_some_and(|c| c.keys().any(|k| NATIVE_KEYS.contains(&k.as_str())))
         {
             return Err(invalid());
         }
@@ -291,7 +385,16 @@ fn read_native(path: &Path) -> Result<Value, String> {
     Ok(data)
 }
 fn has_notification_mode(changes: &Value) -> bool {
-    changes.as_object().is_some_and(|m| m.contains_key("notificationMode"))
+    changes.as_object().is_some_and(|m| m.keys().any(|k| NATIVE_KEYS.contains(&k.as_str())))
+}
+fn native_changes(changes: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(m) = changes.as_object() {
+        for k in NATIVE_KEYS {
+            if let Some(v) = m.get(k) { out.insert(k.into(), v.clone()); }
+        }
+    }
+    Value::Object(out)
 }
 fn is_dirty(shared: &Value) -> bool {
     shared["policies"]
@@ -315,18 +418,15 @@ fn merge(shared: &Value, native: &Value) -> Value {
     let mut data = shared.clone();
     if let Some(policies) = data["policies"].as_object_mut() {
         for (scope_name, entry) in native["policies"].as_object().unwrap() {
-            let mode = entry["changes"]["notificationMode"].clone();
+            let changes = native_changes(&entry["changes"]);
             match policies.get_mut(scope_name) {
                 Some(existing) => {
-                    existing["changes"]["notificationMode"] = mode;
+                    for (k, v) in changes.as_object().unwrap() { existing["changes"][k] = v.clone(); }
                     let expiry = merged_expiry(&existing["expiresAt"], &entry["expiresAt"]);
                     existing["expiresAt"] = expiry;
                 }
                 None => {
-                    policies.insert(
-                        scope_name.clone(),
-                        json!({"changes":{"notificationMode":mode},"expiresAt":entry["expiresAt"]}),
-                    );
+                    policies.insert(scope_name.clone(), json!({"changes":changes,"expiresAt":entry["expiresAt"]}));
                 }
             }
         }
@@ -355,10 +455,12 @@ fn split(data: &Value) -> (Value, Value) {
         let names: Vec<String> = policies.keys().cloned().collect();
         for name in names {
             let entry = &mut policies[&name];
-            if let Some(changes) = entry["changes"].as_object_mut() {
-                if let Some(mode) = changes.remove("notificationMode") {
-                    native["policies"][&name] =
-                        json!({"changes":{"notificationMode":mode},"expiresAt":entry["expiresAt"]});
+            if entry["changes"].is_object() {
+                let taken = native_changes(&entry["changes"]);
+                if !taken.as_object().unwrap().is_empty() {
+                    let kept: serde_json::Map<String, Value> = entry["changes"].as_object().unwrap().iter().filter(|(k, _)| !NATIVE_KEYS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+                    entry["changes"] = Value::Object(kept);
+                    native["policies"][&name] = json!({"changes":taken,"expiresAt":entry["expiresAt"]});
                 }
             }
             if entry["changes"].as_object().is_some_and(|c| c.is_empty()) {
@@ -512,6 +614,7 @@ fn resolve(data: &Value, scopes: &[String]) -> Option<Value> {
     result["profile"] = json!("medium");
     result["routing"] = json!({"light":null,"scoped":null,"review":null});
     result["notificationMode"] = json!("automatic");
+    result["recovery"] = default_recovery();
     let mut ceilings = HashMap::new();
     let mut found = false;
     let now = SystemTime::now()
@@ -536,6 +639,11 @@ fn resolve(data: &Value, scopes: &[String]) -> Option<Value> {
             if k == "routing" {
                 for (route, value) in v.as_object().unwrap() {
                     result["routing"][route] = value.clone();
+                }
+            } else if k == "recovery" {
+                if !result["recovery"].is_object() { result["recovery"] = default_recovery(); }
+                for (field, value) in v.as_object().unwrap() {
+                    result["recovery"][field] = value.clone();
                 }
             } else {
                 result[k] = v.clone();
@@ -571,6 +679,7 @@ pub fn effective(
         v["profile"] = json!("medium");
         v["routing"] = json!({"light":null,"scoped":null,"review":null});
         v["notificationMode"] = json!("automatic");
+        v["recovery"] = default_recovery();
         v
     }))
 }
@@ -595,6 +704,54 @@ mod tests {
         assert!(validate(&json!({"notificationMode":"failure"})).is_ok());
         assert!(validate(&json!({"notificationMode":"sometimes"})).is_err());
         assert!(validate(&json!({"notificationMode":1})).is_err());
+    }
+    #[test]
+    fn recovery_defaults_to_ask_and_validates_bounds() {
+        assert_eq!(default_recovery(), json!({"mode":"ask","maxRetries":1,"fallbackAgents":[]}));
+        let data = json!({"policies":{}});
+        assert!(resolve(&data, &["global".into()]).is_none());
+        let data = json!({"policies":{"global":{"changes":{"recovery":{"mode":"fallback","fallbackAgents":["a","b"]}},"expiresAt":null}}});
+        let v = resolve(&data, &["global".into()]).unwrap();
+        assert_eq!(v["recovery"], json!({"mode":"fallback","maxRetries":1,"fallbackAgents":["a","b"]}));
+        assert!(validate(&json!({"recovery":{"mode":"sometimes"}})).is_err());
+        assert!(validate(&json!({"recovery":{"maxRetries":4}})).is_err());
+        assert!(validate(&json!({"recovery":{"maxRetries":true}})).is_err());
+        assert!(validate(&json!({"recovery":{"fallbackAgents":["a","a"]}})).is_err());
+        assert!(validate(&json!({"recovery":{"fallbackAgents":[""]}})).is_err());
+        assert!(validate(&json!({"recovery":{"unknown":1}})).is_err());
+        assert!(validate(&json!({"recovery":{"mode":"same_agent_retry","maxRetries":0}})).is_ok());
+    }
+    #[test]
+    fn agent_proposals_cannot_loosen_recovery() {
+        let mut d = json!({"revision":0,"policies":{},"history":[],"proposals":[]});
+        // Default is ask/1/[]: loosening to auto-retry or raising the bound fails.
+        assert!(mutate(&mut d, "propose", &json!({"changes":{"recovery":{"mode":"same_agent_retry"}},"reason":"r"})).is_err());
+        assert!(mutate(&mut d, "propose", &json!({"changes":{"recovery":{"maxRetries":2}},"reason":"r"})).is_err());
+        assert!(mutate(&mut d, "propose", &json!({"changes":{"recovery":{"fallbackAgents":["x"]}},"reason":"r"})).is_err());
+        // Stricter/equal proposals pass: keep ask, lower bound to 0.
+        let p = mutate(&mut d, "propose", &json!({"changes":{"recovery":{"mode":"ask","maxRetries":0}},"reason":"r"})).unwrap();
+        assert_eq!(p["changes"]["recovery"]["maxRetries"], 0);
+        // Owner set may widen (owner is the only authority to loosen).
+        mutate(&mut d, "set", &json!({"changes":{"recovery":{"mode":"fallback","maxRetries":2,"fallbackAgents":["a","b"]}}})).unwrap();
+        let eff = effective_data(&d, None, None, None).unwrap();
+        assert_eq!(eff["recovery"]["mode"], "fallback");
+        // Reordering/expanding the fallback list is loosening; narrowing is not.
+        assert!(mutate(&mut d, "propose", &json!({"changes":{"recovery":{"fallbackAgents":["b","a"]}},"reason":"r"})).is_err());
+        assert!(mutate(&mut d, "propose", &json!({"changes":{"recovery":{"fallbackAgents":["a","c"]}},"reason":"r"})).is_err());
+        assert!(mutate(&mut d, "propose", &json!({"changes":{"recovery":{"fallbackAgents":["a"]}},"reason":"r"})).is_ok());
+        // same_agent_retry is stricter than fallback, so it may be proposed;
+        // raising the retry bound above the owner's 2 may not.
+        assert!(mutate(&mut d, "propose", &json!({"changes":{"recovery":{"mode":"same_agent_retry"}},"reason":"r"})).is_ok());
+        assert!(mutate(&mut d, "propose", &json!({"changes":{"recovery":{"maxRetries":3}},"reason":"r"})).is_err());
+    }
+    #[test]
+    fn recovery_is_native_only_like_notification_mode() {
+        let data = json!({"version":1,"revision":2,"history":[],"policies":{"global":{"changes":{"concurrency":2,"recovery":{"mode":"fallback"}},"expiresAt":null}},"proposals":[]});
+        let (shared, native) = split(&data);
+        assert!(!is_dirty(&shared));
+        assert_eq!(shared["policies"]["global"]["changes"], json!({"concurrency":2}));
+        assert_eq!(native["policies"]["global"]["changes"]["recovery"]["mode"], "fallback");
+        assert_eq!(merge(&shared, &native), data);
     }
     #[test]
     fn notification_modes_intersect_and_alert() {
@@ -786,6 +943,7 @@ fn effective_data(
         v["profile"] = json!("medium");
         v["routing"] = json!({"light":null,"scoped":null,"review":null});
         v["notificationMode"] = json!("automatic");
+        v["recovery"] = default_recovery();
         v
     }))
 }
@@ -830,6 +988,9 @@ fn mutate(data: &mut Value, action: &str, args: &Value) -> Result<Value, String>
             let sc = one_scope(args)?;
             let changes = &args["changes"];
             validate(changes)?;
+            let (w, s, t) = context(args)?;
+            let current = effective_data(data, w, s, t)?;
+            enforce_stricter_recovery(&current, changes)?;
             let reason = args["reason"]
                 .as_str()
                 .filter(|s| !s.trim().is_empty() && s.chars().count() <= 10000)
