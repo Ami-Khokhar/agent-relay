@@ -539,13 +539,46 @@ principal):
   scopeKind: owner|delegator|task|worker, scopeId}` → `201` reference JSON
   (`refId`, `objectId`, `taskId`, `attemptId`, `byteLen`, `truncated`, …).
   Repeating a scope returns the existing reference.
-- `GET /v1/output-references/{refId}` → metadata plus `content` (UTF-8
-  lossy). `?offset=&limit=` returns a bounded page (limit clamped to
-  1048576 bytes) for #873. Errors map `forbidden`→403, `not_found`→404,
-  `conflict`→409, `quota_exceeded`→413, `invalid_request`→400.
+- `GET /v1/output-references/{refId}` → one bounded page (see below).
+  With no paging params it returns the first page (default limit 65536),
+  not the whole object, so large outputs are never loaded unbounded.
+- `GET /v1/output-references/{refId}/metadata` (alias `/inspect`) →
+  metadata only, no bytes: `objectId`, `version` (= objectId, the
+  immutable version identity), `refId`, `taskId`, `attemptId`,
+  `byteLen` (size in bytes), `contentType`/`type`, `truncated`/`complete`,
+  `sha256`, `createdAt`, `expiresAt` (nullable; #872 lifecycle pending),
+  `scopeKind`, `scopeId`. Inspect before reading.
+
+Bounded pages (#873): offsets and limits are **bytes**, not chars. A page
+may end inside a multibyte UTF-8 sequence; concatenate `contentBase64`
+across pages and decode only then. `text` is present only when that exact
+slice is valid UTF-8 (else `null`) — no bytes are dropped or repeated.
+Page fields: `offset`, effective `limit` (clamped to 1048576),
+`bytesReturned`, `nextOffset` (`null` at EOF), `eof`, `contentBase64`,
+plus all metadata above. `limit=0`, negative/non-numeric ranges and
+`offset > byteLen` → `400 invalid_request`; `offset == byteLen` → empty
+EOF page. Pages are read with seek + a bounded read of only the slice,
+never a full-file load, and the served `version` never changes when a
+newer attempt publishes. Every inspect/page re-checks scope, expiry
+(`410 expired`) and revocation: a running worker token (`task/<own id>`,
+`worker/<own id>`, or team `worker/<participant>`) reads only references
+granted to it, and cancellation/revocation denies the next page. Errors
+map `forbidden`→403, `not_found`→404, `expired`→410, `conflict`→409,
+`quota_exceeded`→413, `invalid_request`→400. No raw filesystem paths ever
+appear in responses. MCP (owner and worker): `inspect_output {refId}`,
+`read_output_page {refId, offset?, limit?}`.
+
+Client example:
+
+```bash
+AUTH="authorization: Bearer $(cat ~/.config/agent-relay/token)"
+curl -sS -H "$AUTH" http://127.0.0.1:43124/v1/output-references/$REF/metadata
+curl -sS -H "$AUTH" "http://127.0.0.1:43124/v1/output-references/$REF?offset=0&limit=65536"
+# follow nextOffset until eof=true; base64-decode and concatenate bytes
+```
 - Rust: `OutputStore::open/open_with`, `publish(task, attempt, delegator,
   bytes, truncated)`, `create_reference`, `resolve`, `read_by_reference`,
-  `read_range(ref, principal, offset, max_len)`, `read_by_object`,
+  `read_range(ref, principal, offset, max_len)`, `inspect`, `read_page(ref, principal, offset, limit) -> Page`, `revoke_reference`, `publish_typed(..., content_type, expires_at)`, `read_by_object`,
   `get_by_task_attempt`, `Principal::{owner,new}`.
 
 ### Retention, expiry and cleanup (#872, for #873/#874)
@@ -638,3 +671,69 @@ A hold blocks cleanup so an already-authorized downstream step cannot lose
 its upstream bytes mid-run; it grants no read access by itself and never
 resurrects an expired reference. With the store transient/off, no holds are
 taken and behavior is unchanged; old workflow records remain readable.
+
+## Large swarm handoffs by reference (#874)
+
+Small prompts stay inline and validate exactly as before. When a report is
+too large for the selected adapter's command-line limit
+(`AGENT_RELAY_MAX_COMMAND_INPUT_BYTES`), the lead never copies the body into
+a prompt. The lead creates references to completed task outputs, previews the
+submission, and submits a short synthesis input with `inputReferences`. The
+relay mints an independent consumer reference per admitted task (scoped to
+`worker/<taskId>`, bound to the exact immutable object version) and injects
+a small manifest of granted refs (refId, version, byteLen, truncated,
+contentType — never a body) into the worker input. The manifest counts
+toward the encoded-size validation at preview, admission and dispatch, and
+consumer grants are revoked when the task reaches a terminal state.
+
+`POST /v1/tasks/preview` (and MCP `preview_task`) runs the same validation as
+admission with zero launches. It returns the effective identity from the
+agent view (provider/model/harness, adapter, readOnly/launchability), the
+actual encoded bytes (role-prepended input plus manifest), `allowedBytes`,
+`overBy`, a stable refusal code when the task cannot run, the selected
+reference metadata only, the delivery plan (local vs external transfer; HTTP
+adapters are flagged external with approval required and are never offered
+reference delivery), and supported alternatives. Oversized submissions still
+fail with the old codes (`command_input_too_large` / `role_input_too_large`),
+now carrying `actualBytes`, `allowedBytes`, `overBy`, `limit`/`limitEnv` and
+`supportedAlternatives`. `includeOutput=false` on `GET /v1/tasks`,
+`GET /v1/tasks/{id}` (and MCP `get_task`/`wait_task`) returns
+`outputObjectId`/`outputBytes` without the `output` body; the default (`true`)
+preserves existing clients.
+
+```sh
+AUTH="Authorization: Bearer $TOKEN"
+BASE=http://127.0.0.1:43124
+
+# Preview an oversized inline prompt (no task is created):
+curl -sS -X POST -H "$AUTH" -H 'Content-Type: application/json' $BASE/v1/tasks/preview \
+  -d '{"agentId":"synth","input":"<large text>"}'
+
+# Create references from completed task-output metadata (no bodies read):
+curl -sS -X POST -H "$AUTH" -H 'Content-Type: application/json' $BASE/v1/output-references \
+  -d '{"objectId":"<objectId>","scopeKind":"delegator","scopeId":"lead"}'
+
+# Preview the short synthesis task with the selected references:
+curl -sS -X POST -H "$AUTH" -H 'Content-Type: application/json' $BASE/v1/tasks/preview \
+  -d '{"agentId":"synth","input":"Synthesize the selected reports.","inputReferences":["<refId>"]}'
+
+# Submit it (retrying the same requestId replays the same pinned versions):
+curl -sS -X POST -H "$AUTH" -H 'Content-Type: application/json' $BASE/v1/tasks \
+  -d '{"agentId":"synth","input":"Synthesize the selected reports.","requestId":"synth-1","inputReferences":["<refId>"]}'
+
+# Poll without ever receiving report bodies:
+curl -sS -H "$AUTH" "$BASE/v1/tasks/<taskId>?includeOutput=false"
+
+# Inside the worker (scoped token in AGENT_RELAY_WORKER_TOKEN):
+curl -sS -H "Authorization: Bearer $AGENT_RELAY_WORKER_TOKEN" \
+  "$AGENT_RELAY_URL/v1/output-references/<consumerRefId>/metadata"
+curl -sS -H "Authorization: Bearer $AGENT_RELAY_WORKER_TOKEN" \
+  "$AGENT_RELAY_URL/v1/output-references/<consumerRefId>?offset=0&limit=8192"
+```
+
+Expired source references deny preview, submission, metadata and pages with
+`410` before cleanup; an already-admitted task's consumer grant still reads
+its exact pinned version after the source expires. Revoked references deny
+with `403`. The whole flow is proven end to end by
+`rust/relay/tests/large_handoff_e2e.rs` (five 50 KiB reports, a synthesis
+worker reading 8 KiB pages, an unrelated sixth reference denied).

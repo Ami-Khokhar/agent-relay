@@ -1513,43 +1513,96 @@ fn route_output_references(
             };
         }
     }
-    let ref_id = path.strip_prefix("/v1/output-references/").unwrap_or("");
+    // Principals re-derived per request: owner, delegator of the caller's
+    // task, task/<own>, worker/<own>, team worker/<participant>.
+    let mut principals: Vec<crate::output_store::Principal> = Vec::new();
+    if is_owner {
+        principals.push(crate::output_store::Principal::owner());
+    } else if let Some(token) = auth {
+        if let Some((_, participant)) = engine.team_scope(token) {
+            if let Ok(pr) = crate::output_store::Principal::new("worker", &participant) {
+                principals.push(pr);
+            }
+        }
+        if let Some(task_id) = engine.delegator_for_token(token) {
+            for kind in ["task", "worker"] {
+                if let Ok(pr) = crate::output_store::Principal::new(kind, &task_id) {
+                    principals.push(pr);
+                }
+            }
+            if let Some(d) = engine.task_delegator_for_token(token) {
+                if let Ok(pr) = crate::output_store::Principal::new("delegator", &d) {
+                    principals.push(pr);
+                }
+            }
+        }
+    }
+    serve_output_get(&store, method, path, query, &principals)
+}
+
+fn serve_output_get(
+    store: &crate::output_store::OutputStore,
+    method: &str,
+    path: &str,
+    query: &BTreeMap<String, String>,
+    principals: &[crate::output_store::Principal],
+) -> RouteResult {
+    let rest = path.strip_prefix("/v1/output-references/").unwrap_or("");
+    let (ref_id, inspect_only) = if let Some(id) = rest.strip_suffix("/metadata") {
+        (id, true)
+    } else if let Some(id) = rest.strip_suffix("/inspect") {
+        (id, true)
+    } else {
+        (rest, false)
+    };
     if method != "GET" || ref_id.is_empty() || ref_id.contains('/') {
         return (405, json!({"error":"method_not_allowed"}));
     }
-    let principal = if is_owner {
-        Some(crate::output_store::Principal::owner())
-    } else if let Some(token) = auth {
-        if let Some((_, participant)) = engine.team_scope(token) {
-            crate::output_store::Principal::new("worker", &participant).ok()
-        } else {
-            engine.delegator_for_token(token).and_then(|d| crate::output_store::Principal::new("delegator", &d).ok())
-        }
-    } else {
-        None
-    };
-    let Some(principal) = principal else {
+    if principals.is_empty() {
         return (401, json!({"error":"unauthorized"}));
-    };
-    let offset: u64 = query.get("offset").and_then(|v| v.parse().ok()).unwrap_or(0);
-    let limit: usize = query.get("limit").and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
-    let paged = query.contains_key("offset") || query.contains_key("limit");
-    let result = if paged {
-        store.read_range(ref_id, &principal, offset, limit)
-    } else {
-        store.read_by_reference(ref_id, &principal)
-    };
-    match result {
-        Ok((m, bytes)) => {
-            let mut v = m.to_json(Some(ref_id));
-            v["content"] = json!(String::from_utf8_lossy(&bytes));
-            if paged {
-                v["offset"] = json!(offset);
-            }
-            (200, v)
-        }
-        Err(e) => output_error(e),
     }
+    let parse_q = |k: &str| -> Result<Option<u64>, RouteResult> {
+        match query.get(k) {
+            None => Ok(None),
+            Some(v) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) => v
+                .parse::<u64>()
+                .map(Some)
+                .map_err(|_| (400, json!({"error":"invalid_request"}))),
+            Some(_) => Err((400, json!({"error":"invalid_request"}))),
+        }
+    };
+    let (offset, limit) = match (parse_q("offset"), parse_q("limit")) {
+        (Ok(o), Ok(l)) => (o.unwrap_or(0), l.unwrap_or(crate::output_store::DEFAULT_PAGE as u64)),
+        (Err(e), _) | (_, Err(e)) => return e,
+    };
+    if inspect_only {
+        let mut last_err: Option<String> = None;
+        for pr in principals {
+            match store.inspect(ref_id, pr) {
+                Ok((r, m)) => return (200, r.to_json(&m)),
+                Err(e) => { if !e.starts_with("forbidden") { return output_error(e); } last_err = Some(e); }
+            }
+        }
+        let _ = last_err;
+        return (403, json!({"error":"forbidden"}));
+    }
+    for pr in principals {
+        match store.read_page(ref_id, pr, offset, limit as usize) {
+            Ok(page) => {
+                let mut v = page.to_json();
+                if page.offset == 0 && page.eof {
+                    v["content"] = json!(String::from_utf8_lossy(&page.bytes));
+                }
+                return (200, v);
+            }
+            Err(e) => {
+                if !e.starts_with("forbidden") {
+                    return output_error(e);
+                }
+            }
+        }
+    }
+    (403, json!({"error":"forbidden"}))
 }
 
 fn route_teams(
@@ -2545,6 +2598,51 @@ mod tests {
         drop((first, third, replacement));
         assert!(counts.lock().unwrap().is_empty());
     }
+
+    #[test]
+    fn output_reference_routes_page_inspect_and_deny() {
+        let dir = std::env::temp_dir().join(format!("relay-out-route-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::output_store::OutputStore::open_with(&dir, crate::output_store::Mode::Persistent, 1 << 20).unwrap();
+        let body = "héllo😀 world";
+        let m = store.publish_typed("t1", "a1", "boss", body.as_bytes(), false, "text/plain; charset=utf-8", None).unwrap();
+        let r = store.create_reference(&m.object_id, "task", "reader1", "owner").unwrap();
+        let owner = vec![crate::output_store::Principal::owner()];
+        let q = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<_, _>>();
+        let (code, v) = serve_output_get(&store, "GET", &format!("/v1/output-references/{}/metadata", r.ref_id), &q(&[]), &owner);
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["byteLen"], json!(body.len() as u64));
+        assert_eq!(v["contentType"], json!("text/plain; charset=utf-8"));
+        assert_eq!(v["version"], json!(m.object_id));
+        assert!(v.get("contentBase64").is_none());
+        assert!(!v.to_string().contains(&dir.to_string_lossy().to_string()));
+        let mut got = Vec::new();
+        let mut next: Option<u64> = Some(0);
+        while let Some(off) = next {
+            let (code, v) = serve_output_get(&store, "GET", &format!("/v1/output-references/{}", r.ref_id), &q(&[("offset", &off.to_string()), ("limit", "2")]), &owner);
+            assert_eq!(code, 200, "{v}");
+            use base64::Engine as _;
+            got.extend(base64::engine::general_purpose::STANDARD.decode(v["contentBase64"].as_str().unwrap()).unwrap());
+            next = v["nextOffset"].as_u64();
+        }
+        assert_eq!(got, body.as_bytes());
+        for (pairs, want) in [(vec![("limit", "0")], 400), (vec![("offset", "-1")], 400), (vec![("offset", "abc")], 400), (vec![("offset", "9999"), ("limit", "2")], 400)] {
+            let (code, _) = serve_output_get(&store, "GET", &format!("/v1/output-references/{}", r.ref_id), &q(&pairs), &owner);
+            assert_eq!(code, want, "{pairs:?}");
+        }
+        let (code, v) = serve_output_get(&store, "GET", &format!("/v1/output-references/{}", r.ref_id), &q(&[("offset", &body.len().to_string())]), &owner);
+        assert_eq!((code, v["eof"].clone(), v["bytesReturned"].clone()), (200, json!(true), json!(0)));
+        let (code, _) = serve_output_get(&store, "GET", &format!("/v1/output-references/{}", r.ref_id), &q(&[]), &[]);
+        assert_eq!(code, 401);
+        let stranger = vec![crate::output_store::Principal::new("task", "other").unwrap()];
+        let (code, _) = serve_output_get(&store, "GET", &format!("/v1/output-references/{}/metadata", r.ref_id), &q(&[]), &stranger);
+        assert_eq!(code, 403);
+        store.revoke_reference(&r.ref_id).unwrap();
+        let (code, v) = serve_output_get(&store, "GET", &format!("/v1/output-references/{}", r.ref_id), &q(&[("offset", "0")]), &owner);
+        assert_eq!(code, 403, "{v}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn blocking_classification_covers_all_wait_forms() {
         let query = |pairs: &[(&str, &str)]| {
