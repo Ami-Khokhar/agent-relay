@@ -1640,9 +1640,14 @@ class McpServeTests(unittest.TestCase):
                                             return_value=FakeReleaseOpener(offer_version)):
                 result = handle({"method": "tools/call", "params": {
                     "name": "check_updates", "arguments": {}}})
-            self.assertEqual(result["structuredContent"]["availableVersion"], offer_version)
-            self.assertEqual(result["structuredContent"]["releaseNotes"], "release notes are data")
-            self.assertIs(result["structuredContent"]["releaseNotesTruncated"], False)
+            content = result["structuredContent"]
+            self.assertEqual(content["installedVersion"], installed)
+            self.assertEqual(content["runningMcpVersion"], mcp_server.RUNNING_VERSION)
+            self.assertIs(content["mcpRestartRequired"], False)
+            self.assertIs(content["updateAvailable"], True)
+            self.assertEqual(content["availableVersion"], offer_version)
+            self.assertEqual(content["releaseNotes"], "release notes are data")
+            self.assertIs(content["releaseNotesTruncated"], False)
             self.assertEqual(upstream.calls, [])
             tools = {tool["name"]: tool for tool in handle({"method": "tools/list"})["tools"]}
             self.assertIn("untrusted data", tools["check_updates"]["description"])
@@ -1663,11 +1668,116 @@ class McpServeTests(unittest.TestCase):
                 result = handle({"method": "tools/call", "params": {
                     "name": "check_updates", "arguments": {}}})
             content = result["structuredContent"]
+            self.assertEqual(content["installedVersion"], mcp_server.release_discovery.installed_version())
+            self.assertEqual(content["runningMcpVersion"], mcp_server.RUNNING_VERSION)
+            self.assertIs(content["mcpRestartRequired"], False)
             self.assertEqual(len(content["releaseNotes"]), mcp_server.release_discovery.MAX_NOTES)
             self.assertIs(content["releaseNotesTruncated"], True)
             self.assertEqual(upstream.calls, [])
         finally:
             upstream.close()
+
+    def test_check_updates_keeps_disk_running_and_offer_fields_independent(self):
+        loaded = mcp_server.RUNNING_VERSION
+        disk = newer_version(loaded)
+        upstream = FakeUpstream(lambda method, path, body: (200, {}))
+        handle = mcp_server.create_http_handler(upstream.url, timeout=1)
+        try:
+            # Disk matches the running MCP, but a newer release exists.
+            with unittest.mock.patch.object(mcp_server.release_discovery, "installed_version",
+                                            return_value=loaded), \
+                 unittest.mock.patch.object(mcp_server.release_discovery, "build_opener",
+                                            return_value=FakeReleaseOpener(disk)):
+                result = handle({"method": "tools/call", "params": {
+                    "name": "check_updates", "arguments": {}}})
+            content = result["structuredContent"]
+            self.assertEqual(content["installedVersion"], loaded)
+            self.assertEqual(content["runningMcpVersion"], loaded)
+            self.assertIs(content["mcpRestartRequired"], False)
+            self.assertIs(content["updateAvailable"], True)
+
+            # The disk moved ahead while this MCP process kept its loaded version.
+            # The newest release is the disk version, so there is nothing to update
+            # but the MCP still needs reconnecting.
+            with unittest.mock.patch.object(mcp_server.release_discovery, "installed_version",
+                                            return_value=disk), \
+                 unittest.mock.patch.object(mcp_server.release_discovery, "build_opener",
+                                            return_value=FakeReleaseOpener(disk)):
+                result = handle({"method": "tools/call", "params": {
+                    "name": "check_updates", "arguments": {}}})
+            content = result["structuredContent"]
+            self.assertEqual(content["installedVersion"], disk)
+            self.assertEqual(content["runningMcpVersion"], loaded)
+            self.assertIs(content["mcpRestartRequired"], True)
+            self.assertIs(content["updateAvailable"], False)
+
+            # A loaded source file changed while the versions are equal: still stale.
+            current = {path: stamp + 1 for path, stamp in mcp_server.LOADED_SOURCES.items()}
+            self.assertTrue(current)
+            with unittest.mock.patch.object(mcp_server, "_loaded_sources", return_value=current), \
+                 unittest.mock.patch.object(mcp_server.release_discovery, "installed_version",
+                                            return_value=loaded), \
+                 unittest.mock.patch.object(mcp_server.release_discovery, "build_opener",
+                                            return_value=FakeReleaseOpener(disk)):
+                result = handle({"method": "tools/call", "params": {
+                    "name": "check_updates", "arguments": {}}})
+            content = result["structuredContent"]
+            self.assertEqual(content["installedVersion"], loaded)
+            self.assertEqual(content["runningMcpVersion"], loaded)
+            self.assertIs(content["mcpRestartRequired"], True)
+        finally:
+            upstream.close()
+
+    def test_check_updates_reports_the_startup_version_when_the_disk_version_changes(self):
+        release_url = "https://github.com/Ami-Khokhar/agent-relay/releases/tag/"
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = os.path.join(tmp, "checkout")
+            shutil.copytree(os.path.join(ROOT, "src"), os.path.join(checkout, "src"))
+            pyproject = os.path.join(checkout, "pyproject.toml")
+            with open(pyproject, "w", encoding="utf-8") as handle:
+                handle.write('[project]\nname = "agent-relay"\nversion = "0.4.0"\n')
+            feed = os.path.join(tmp, "feed")
+            os.mkdir(feed)
+            releases = os.path.join(feed, "releases.json")
+            with open(releases, "w", encoding="utf-8") as handle:
+                json.dump([{"tag_name": "0.5.0", "draft": False, "prerelease": False,
+                            "html_url": release_url + "0.5.0", "body": "notes"}], handle)
+            wrapper = os.path.join(tmp, "mcp_with_feed.py")
+            source = os.path.join(checkout, "src", "mcp_server.py")
+            with open(wrapper, "w", encoding="utf-8") as handle:
+                handle.write(
+                    "import json, os, runpy, sys\n"
+                    f"sys.path.insert(0, {os.path.join(checkout, 'src')!r})\n"
+                    "import release_discovery\n"
+                    "def fetch():\n"
+                    "    return json.load(open(os.environ['AGENT_RELAY_RELEASE_FEED_DIR'] + '/releases.json'))\n"
+                    "release_discovery.fetch_releases = fetch\n"
+                    f"runpy.run_path({source!r}, run_name='__main__')\n")
+            env = {"A2A_RELAY_AUTOSTART": "0", "AGENT_RELAY_RELEASE_FEED_DIR": feed}
+            client = McpClient("http://127.0.0.1:1", env=env, server=wrapper)
+            try:
+                client.call("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                           "clientInfo": {"name": "stale-version-test", "version": "1"}})
+                with open(pyproject, "w", encoding="utf-8") as handle:
+                    handle.write('[project]\nname = "agent-relay"\nversion = "0.5.0"\n')
+                result = client.call("tools/call", {"name": "check_updates", "arguments": {}})
+                content = result["result"]["structuredContent"]
+                self.assertEqual(content["installedVersion"], "0.5.0")
+                self.assertEqual(content["runningMcpVersion"], "0.4.0")
+                self.assertIs(content["mcpRestartRequired"], True)
+                self.assertIs(content["updateAvailable"], False)
+
+                with open(releases, "w", encoding="utf-8") as handle:
+                    json.dump([{"tag_name": "0.6.0", "draft": False, "prerelease": False,
+                                "html_url": release_url + "0.6.0", "body": "notes"}], handle)
+                result = client.call("tools/call", {"name": "check_updates", "arguments": {}})
+                content = result["result"]["structuredContent"]
+                self.assertEqual(content["installedVersion"], "0.5.0")
+                self.assertEqual(content["runningMcpVersion"], "0.4.0")
+                self.assertIs(content["mcpRestartRequired"], True)
+                self.assertIs(content["updateAvailable"], True)
+            finally:
+                client.close()
 
     def test_stdio_reports_malformed_requests_and_does_not_serialize_independent_calls(self):
         class QueueInput:
