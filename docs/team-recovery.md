@@ -301,3 +301,12 @@ one does. Helpers for downstream work (#882): `eligibility`,
 `resume_gate`, `record_offer`, `mark_side_effect`, `apply_stop_status`,
 `decide_with_policy`, and the `recovery` preference accessors
 `recovery_policy` / `default_recovery` / `recovery_loosens`.
+
+## Owner recovery execution scope
+
+Owner retry, fallback and handoff submit the newly authorized read-only
+successor to its chosen participant. Repeated decisions return the existing
+successor. Session continuation and editing successors are refused before
+creation; editing recovery remains available through the checkpoint-based
+legacy resume path. Automatic fallback is not implemented: startup skips
+fallback mode and requires a separate owner decision.

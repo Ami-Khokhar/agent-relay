@@ -1630,9 +1630,9 @@ fn route_teams(
     {
         if method == "POST" {
             let _guard = team_auth.lock().unwrap();
-            crate::team_recovery::route(method, path, body, team_registry, team_state)
+            crate::team_recovery::route(method, path, body, team_registry, team_state, engine)
         } else if method == "GET" {
-            crate::team_recovery::route(method, path, body, team_registry, team_state)
+            crate::team_recovery::route(method, path, body, team_registry, team_state, engine)
         } else {
             (405, json!({"error":"method_not_allowed"}))
         }

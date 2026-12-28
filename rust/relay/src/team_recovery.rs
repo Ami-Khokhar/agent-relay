@@ -656,17 +656,101 @@ pub fn list_offers(state: &Path, run: &str) -> (u16, Value) {
     let policy = crate::preferences::recovery_policy(None, None, None).unwrap_or_else(|_| crate::preferences::default_recovery());
     (200, json!({"runId":run,"policy":policy,"offers":offers}))
 }
-pub fn route(method: &str, path: &str, body: &Value, registry: &[Value], state: &Path) -> (u16, Value) {
-    let Some(run) = path.strip_prefix("/v1/teams/").and_then(|p| p.strip_suffix("/recovery")).filter(|id| !id.is_empty() && !id.contains('/')) else {
+pub fn route(
+    method: &str,
+    path: &str,
+    body: &Value,
+    registry: &[Value],
+    state: &Path,
+    engine: &std::sync::Arc<crate::engine::Engine>,
+) -> (u16, Value) {
+    let Some(run) = path
+        .strip_prefix("/v1/teams/")
+        .and_then(|p| p.strip_suffix("/recovery"))
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+    else {
         return (404, json!({"error":"not_found"}));
     };
     match method {
         "GET" => list_offers(state, run),
-        "POST" => decide(state, registry, run, body),
+        "POST" => {
+            let action = body["action"].as_str().unwrap_or("");
+            let launching = [
+                "retry",
+                "retry_same",
+                "same_agent_retry",
+                "fallback",
+                "handoff",
+                "manual_handoff",
+            ]
+            .contains(&action);
+            if launching {
+                if body.get("sessionId").is_some() {
+                    return err409(
+                        "session_unavailable",
+                        "Recovery session continuation is not supported",
+                    );
+                }
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs_f64();
+                if let Err(response) =
+                    crate::team_lead_loss::check_dispatch_allowed(state, run, body, now)
+                {
+                    return response;
+                }
+                let view = match crate::team_db::open_read(state.join("teams.sqlite3"))
+                    .ok()
+                    .and_then(|db| crate::teams::snapshot(&db, run, true).ok().flatten())
+                {
+                    Some(view) => view,
+                    None => return (404, json!({"error":"run_not_found"})),
+                };
+                let assignment = body["assignmentId"].as_str().unwrap_or("");
+                if view["assignments"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|a| {
+                        a["id"] == assignment
+                            && ["prototype", "implementation"]
+                                .contains(&a["purpose"].as_str().unwrap_or(""))
+                    })
+                {
+                    return err409(
+                        "recovery_editing_unsupported",
+                        "Recovery of editing assignments is not supported",
+                    );
+                }
+            }
+            let (status, mut result) = decide(state, registry, run, body);
+            if launching && status == 202 && result["duplicate"] == false {
+                let attempt = result["attempt"].clone();
+                let assignment = attempt["assignment_id"].as_str().unwrap_or("");
+                let request = attempt["request_id"].as_str().unwrap_or("");
+                let (code, submitted) = crate::team_dispatch::submit_prepared(
+                    engine,
+                    state,
+                    registry,
+                    run,
+                    assignment,
+                    request,
+                    attempt.clone(),
+                    None,
+                    0,
+                );
+                if code != 202 {
+                    return (code, submitted);
+                }
+                result["attempt"] = submitted["attempt"].clone();
+                return (code, result);
+            }
+            (status, result)
+        }
         _ => (405, json!({"error":"method_not_allowed"})),
     }
 }
-
 
 #[cfg(test)]
 mod tests {

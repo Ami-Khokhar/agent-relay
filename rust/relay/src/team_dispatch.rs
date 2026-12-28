@@ -273,6 +273,10 @@ pub fn dispatch_inner(
     if !new {
         return (200, json!({"attempt":attempt}));
     }
+    submit_prepared(engine, state, registry, run, assignment, request, attempt, resume, after_seq)
+}
+
+pub fn submit_prepared(engine: &Arc<Engine>, state: &Path, registry: &[Value], run: &str, assignment: &str, request: &str, attempt: Value, resume: Option<&crate::team_attempt::Resume<'_>>, after_seq: i64) -> (u16, Value) {
     let Some(id) = attempt["id"].as_str() else {
         return (
             500,
@@ -319,7 +323,7 @@ pub fn dispatch_inner(
             "Assignment changed after preparation",
         );
     }
-    let Some(participant) = a["participant_id"].as_str() else {
+    let Some(participant) = attempt["worker"].as_str().or_else(|| a["participant_id"].as_str()) else {
         return fail(500, "internal_error", "Assignment participant missing");
     };
     let Some(p) = view["participants"]

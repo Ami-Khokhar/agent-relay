@@ -4335,6 +4335,33 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                     else:
                         self.assertTrue(task['output'].startswith('--read-only -- '), task)
 
+    def test_owner_recovery_handoff_launches_successor(self):
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        run = store.create_run('Recovery', 'lead', [
+            {'id': 'first', 'agentId': 'readonly'},
+            {'id': 'second', 'agentId': 'readonly-command'}])
+        path = '/v1/teams/' + run['id']
+        assignment = store.assign(run['id'], 'lead', 'first', 'Inspect', purpose='research')
+        status, dispatched = self.request('POST', path + '/dispatch', {'assignmentId': assignment})
+        self.assertEqual(status, 202, dispatched)
+        self.wait({'id': dispatched['attempt']['task_id']})
+        prior = dispatched['attempt']['id']
+        with sqlite3.connect(Path(self.tmp.name) / 'teams.sqlite3') as db:
+            db.execute("UPDATE attempts SET status='failed', outcome='confirmed_failure' WHERE id=?", (prior,))
+        body = {'assignmentId': assignment, 'attemptId': prior, 'action': 'handoff', 'participantId': 'second'}
+        status, recovered = self.request('POST', path + '/recovery', body)
+        self.assertEqual(status, 202, recovered)
+        successor = recovered['attempt']
+        self.assertEqual(successor['worker'], 'second')
+        self.assertTrue(successor['task_id'], recovered)
+        task = self.wait({'id': successor['task_id']})
+        self.assertEqual(task['status'], 'completed', task)
+        self.assertTrue(task['output'].startswith('--read-only -- '), task)
+        status, replay = self.request('POST', path + '/recovery', body)
+        self.assertEqual(status, 200, replay)
+        self.assertEqual(replay['attempt']['id'], successor['id'])
+        self.assertEqual(len(store.list_attempts(run['id'])), 2)
+
     def test_native_team_dispatch_approval_and_request_replay(self):
         self.init_dispatch_repo()
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
