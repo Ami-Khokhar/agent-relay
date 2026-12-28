@@ -501,8 +501,16 @@ pub fn decide_with_policy(state: &Path, registry: &[Value], run: &str, body: &Va
     let explicit_prior = body.get("attemptId").or_else(|| body.get("priorAttemptId")).and_then(Value::as_str).map(str::to_string);
     let prior_attempt: String = match explicit_prior {
         Some(p) => p,
-        None => match view["attempts"].as_array().and_then(|xs| xs.iter().rev().find(|a| a["assignment_id"] == assignment)).and_then(|a| a["id"].as_str()) {
-            Some(id) => id.to_string(),
+        None => match view["attempts"].as_array().and_then(|xs| xs.iter().rev().find(|a| a["assignment_id"] == assignment)) {
+            Some(latest) => {
+                // A replay that observes the newly created active successor
+                // still targets its prior offer, rather than making a chain
+                // of successors from the same owner decision. A terminal
+                // successor can itself be recovered on a later decision.
+                let active = ["preparing", "queued", "running", "submission_unknown"].contains(&latest["status"].as_str().unwrap_or(""));
+                let id = if active { latest["replaces_attempt_id"].as_str().or_else(|| latest["id"].as_str()) } else { latest["id"].as_str() };
+                match id { Some(id) => id.to_string(), None => return (500, json!({"error":"internal_error"})) }
+            }
             None => return (404, json!({"error":"attempt_not_found"})),
         },
     };
@@ -1043,6 +1051,26 @@ mod tests {
         let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","action":"retry_same","stopStatus":"confirmed_stopped"}), &pol, 2002.0);
         assert_eq!(status, 202, "{body}");
         assert_eq!(attempt_count(&db), 2);
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn replay_without_prior_targets_active_successors_offer() {
+        let (dir, db) = recovery_fixture();
+        let body = json!({"assignmentId":"assignment","action":"retry_same","stopStatus":"isolated"});
+        let policy = policy_e8("ask", 3, json!([]));
+        let first = decide_with_policy(&dir, &registry_e8(), "run", &body, &policy, 2000.0);
+        let second = decide_with_policy(&dir, &registry_e8(), "run", &body, &policy, 2001.0);
+        assert_eq!((first.0, second.0), (202, 200), "{first:?} {second:?}");
+        assert_eq!(first.1["attempt"]["id"], second.1["attempt"]["id"]);
+        assert_eq!(attempt_count(&db), 2);
+        let successor = first.1["attempt"]["id"].as_str().unwrap();
+        db.execute("UPDATE attempts SET status='failed',outcome='confirmed_failure' WHERE id=?", [successor]).unwrap();
+        let third = decide_with_policy(&dir, &registry_e8(), "run", &body, &policy, 2002.0);
+        assert_eq!(third.0, 202, "{third:?}");
+        assert_eq!(third.1["attempt"]["replaces_attempt_id"], successor);
+        assert_eq!(attempt_count(&db), 3);
         drop(db);
         std::fs::remove_dir_all(&dir).unwrap();
     }
