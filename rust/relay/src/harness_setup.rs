@@ -258,7 +258,7 @@ fn profile(harness: &str, provider: &str, model: &str, command: &Path, workspace
         "cwd": workspace, "communication": "poll"
     })
 }
-fn save(path: &Path, mut root: Value, profiles: Vec<Value>) -> Result<usize, String> {
+fn save(path: &Path, mut root: Value, profiles: Vec<Value>, original: Option<&[u8]>) -> Result<usize, String> {
     let count = profiles.len();
     let agents = root.get_mut("agents").filter(|v| !v.is_null()).and_then(Value::as_array_mut)
         .ok_or_else(|| "registry agents is not an array".to_owned())?;
@@ -274,6 +274,15 @@ fn save(path: &Path, mut root: Value, profiles: Vec<Value>) -> Result<usize, Str
         file.write_all(text.as_bytes()).and_then(|_| file.sync_all()).map_err(|e| format!("cannot write {}: {e}", temp.display()))
     })();
     if let Err(e) = write { let _ = std::fs::remove_file(&temp); return Err(e); }
+    let current = match std::fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => { let _ = std::fs::remove_file(&temp); return Err(format!("cannot re-read registry: {e}")); }
+    };
+    if current.as_deref() != original {
+        let _ = std::fs::remove_file(&temp);
+        return Err("registry changed during setup; nothing was saved, please retry".into());
+    }
     std::fs::rename(&temp, path).map_err(|e| {
         let _ = std::fs::remove_file(&temp);
         format!("cannot write {}: {e}", path.display())
@@ -285,6 +294,11 @@ pub fn run() -> Result<(), String> {
     let path = registry_path()?;
     let cwd = std::env::current_dir().map_err(|e| format!("cannot read current directory: {e}"))?;
     let cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+    let original = match std::fs::read(&path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("cannot read registry {}: {e}", path.display())),
+    };
     let root = load(&path)?;
     let existing = root.get("agents").and_then(Value::as_array).cloned().unwrap_or_default();
     println!("registry: {}", path.display());
@@ -313,7 +327,7 @@ pub fn run() -> Result<(), String> {
         println!("  {} {} {}/{}", field("id"), field("harness"), field("provider"), field("model"));
     }
     if !ask_yes(&mut lines, "Save these profiles? [y/N] ") { println!("not saved; nothing was changed"); return Ok(()); }
-    let count = save(&path, root, profiles)?;
+    let count = save(&path, root, profiles, original.as_deref())?;
     println!("saved {count} profile(s) to {}", path.display());
     Ok(())
 }
@@ -321,6 +335,20 @@ pub fn run() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn save_refuses_registry_changed_during_setup() {
+        let dir = std::env::temp_dir().join(format!("setup-registry-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("agents.json");
+        let original = br#"{"agents":[]}"#;
+        std::fs::write(&path, original).unwrap();
+        let root = load(&path).unwrap();
+        let changed = br#"{"agents":[{"id":"other"}]}"#;
+        std::fs::write(&path, changed).unwrap();
+        assert!(save(&path, root, vec![json!({"id":"new"})], Some(original)).unwrap_err().contains("changed during setup"));
+        assert_eq!(std::fs::read(&path).unwrap(), changed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn catalog_times_out_when_descendant_keeps_stdout_open() {
         let dir = std::env::temp_dir().join(format!("relay-catalog-hang-{}-{}", std::process::id(), Instant::now().elapsed().as_nanos()));
