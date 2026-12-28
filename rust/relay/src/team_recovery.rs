@@ -792,6 +792,7 @@ mod tests {
             let result = create_successor(&dir, "run", "assignment", "prior", "worker", "request", &registry_e8(), None, None, None, 1, 2001.0);
             assert_eq!(result.unwrap_err().1["error"], expected);
             assert_eq!(attempt_count(&db), 1);
+            assert_eq!(resume_gate_transaction(&db, "prior").unwrap().1["error"], expected);
             if state == "declined" {
                 assert_eq!(resume_gate(&dir, "run", "assignment", "prior", false).unwrap().1["error"], "recovery_declined");
             }
