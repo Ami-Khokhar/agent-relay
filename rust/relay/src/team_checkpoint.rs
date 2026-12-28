@@ -526,6 +526,10 @@ pub fn capture_event(
 /// nothing. Returns the number of checkpoints written. No heartbeat, wake,
 /// model turn, or process launch is involved.
 pub fn capture_due_interval(state: &Path, interval_seconds: i64, now: f64) -> Result<usize, String> {
+    capture_due_interval_inner(state, interval_seconds, now, false)
+}
+
+fn capture_due_interval_inner(state: &Path, interval_seconds: i64, now: f64, explicit_opt_in: bool) -> Result<usize, String> {
     let interval = interval_seconds.clamp(1, 86400) as f64;
     let Some(db) = open_db(state)? else {
         return Ok(0);
@@ -559,6 +563,14 @@ pub fn capture_due_interval(state: &Path, interval_seconds: i64, now: f64) -> Re
         };
         if now - anchor < interval {
             continue;
+        }
+        // Snapshot scheduling is independent of metadata digest: the worktree
+        // can change while the assignment evidence remains identical. Use the
+        // last successful periodic snapshot to bound writes to the interval.
+        let last_snapshot = opt_real(&db, "SELECT MAX(created) FROM worktree_snapshots WHERE run_id=?1 AND assignment_id=?2 AND kind='periodic' AND status='valid'", &[&run, &assignment]);
+        if last_snapshot.is_none_or(|created| now - created >= interval) {
+            let attempt = evidence.get("attemptId").and_then(Value::as_str);
+            let _ = crate::team_snapshot::capture_for_event(state, &run, None, Some(&assignment), attempt, "periodic", None, now, explicit_opt_in);
         }
         if last.as_ref().is_some_and(|(_, _, d)| *d == digest) {
             continue;
@@ -799,6 +811,37 @@ mod tests {
         touch(&state, 1050.0, "running");
         assert_eq!(capture_due_interval(&state, 60, 1059.0).unwrap(), 0);
         assert_eq!(capture_due_interval(&state, 60, 1060.0).unwrap(), 1);
+        fs::remove_dir_all(&state).unwrap();
+    }
+
+    #[test]
+    fn periodic_snapshots_capture_worktree_only_changes_at_interval() {
+        let state = seed_state();
+        let source = state.join("source");
+        fs::create_dir(&source).unwrap();
+        git_ok(&source, &["init", "-q"]);
+        git_ok(&source, &["config", "user.email", "test@example.invalid"]);
+        git_ok(&source, &["config", "user.name", "Test"]);
+        fs::write(source.join("file"), "base").unwrap();
+        git_ok(&source, &["add", "."]);
+        git_ok(&source, &["commit", "-qm", "base"]);
+        let base = git_ok(&source, &["rev-parse", "HEAD"]);
+        let (target, _) = crate::team_worktree::provision(&state, "run1", "w1", &json!({"cwd": source}), source.to_str().unwrap(), &base, 1, false).unwrap();
+        let db = rusqlite::Connection::open(state.join("teams.sqlite3")).unwrap();
+        db.execute("UPDATE dispatch_provenance SET worktree=?1 WHERE assignment_id='a1'", [target.to_str().unwrap()]).unwrap();
+        drop(db);
+        fs::write(target.join("file"), "first").unwrap();
+        assert_eq!(capture_due_interval_inner(&state, 60, 1060.0, true).unwrap(), 1);
+        fs::write(target.join("file"), "second").unwrap();
+        assert_eq!(capture_due_interval_inner(&state, 60, 1119.0, true).unwrap(), 0);
+        assert_eq!(capture_due_interval_inner(&state, 60, 1120.0, true).unwrap(), 0);
+        let db = rusqlite::Connection::open(state.join("teams.sqlite3")).unwrap();
+        let commits: Vec<String> = db.prepare("SELECT snapshot_commit FROM worktree_snapshots WHERE status='valid' ORDER BY created").unwrap()
+            .query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+        assert_eq!(commits.len(), 2);
+        assert_eq!(git_ok(&target, &["show", &format!("{}:file", commits[0])]), "first");
+        assert_eq!(git_ok(&target, &["show", &format!("{}:file", commits[1])]), "second");
+        drop(db);
         fs::remove_dir_all(&state).unwrap();
     }
 
