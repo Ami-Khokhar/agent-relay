@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Read,
-    os::unix::process::CommandExt,
+    os::unix::{io::AsRawFd, fs::OpenOptionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -116,6 +116,18 @@ pub fn ensure_schema(db: &Connection) -> Result<(), (u16, Value)> {
          CREATE INDEX IF NOT EXISTS worktree_snapshots_run ON worktree_snapshots(run_id,created);",
     )
     .map_err(|e| err(500, "snapshot_db_error", e.to_string()))
+}
+// Serialize capture and recovery/cleanup across threads and relay processes.
+// A crashed process releases its lock, allowing the next operation to clean up.
+fn snapshot_lock(state: &Path) -> Result<fs::File, (u16, Value)> {
+    fs::create_dir_all(state).map_err(|e| err(500, "snapshot_io_error", e.to_string()))?;
+    let file = fs::OpenOptions::new().create(true).write(true).mode(0o600)
+        .open(state.join("snapshot.lock"))
+        .map_err(|e| err(500, "snapshot_io_error", e.to_string()))?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(err(500, "snapshot_io_error", std::io::Error::last_os_error().to_string()));
+    }
+    Ok(file)
 }
 fn cleanup_pending(state: &Path, db: &Connection) {
     if let Ok(mut stmt) = db.prepare("SELECT id FROM worktree_snapshots WHERE status='pending'") {
@@ -249,13 +261,16 @@ fn git(cwd: &Path, envs: &[(&str, &str)], args: &[&str]) -> Result<String, (u16,
     let reader = std::thread::spawn(move || {
         let mut out = Vec::new();
         let mut buf = [0u8; 8192];
-        while let Ok(n) = stdout.read(&mut buf) {
+        let mut overflow = false;
+        loop {
+            let n = stdout.read(&mut buf)?;
             if n == 0 { break; }
+            if n > 8 * 1024 * 1024 - out.len() { overflow = true; }
             if out.len() < 8 * 1024 * 1024 {
                 out.extend_from_slice(&buf[..n.min(8 * 1024 * 1024 - out.len())]);
             }
         }
-        out
+        Ok::<_, std::io::Error>((out, overflow))
     });
     let start = Instant::now();
     loop {
@@ -270,12 +285,15 @@ fn git(cwd: &Path, envs: &[(&str, &str)], args: &[&str]) -> Result<String, (u16,
         std::thread::sleep(Duration::from_millis(10));
     }
     let status = child.wait().map_err(|e| err(500, "snapshot_git_error", e.to_string()))?;
-    let out = reader.join().map_err(|_| err(500, "snapshot_git_error", "git output reader failed"))?;
+    let (out, overflow) = reader.join().map_err(|_| err(500, "snapshot_git_error", "git output reader failed"))?
+        .map_err(|e| err(500, "snapshot_git_error", e.to_string()))?;
+    if overflow { return Err(err(500, "snapshot_git_error", "git output exceeds limit")); }
     if !status.success() {
         return Err(err(400, "snapshot_git_error", "git snapshot operation failed"));
     }
     // Trailing newline only: porcelain -z status lines start with a space.
-    Ok(String::from_utf8_lossy(&out).trim_end_matches(['\n', '\r']).to_owned())
+    let output = String::from_utf8(out).map_err(|_| err(400, "snapshot_git_error", "git output is not UTF-8"))?;
+    Ok(output.trim_end_matches(['\n', '\r']).to_owned())
 }
 fn git_ok(cwd: &Path, args: &[&str]) -> Result<String, (u16, Value)> {
     git(cwd, &[], args)
@@ -415,6 +433,7 @@ pub fn capture(
     let (target, branch, source_repo) = validate_dedicated(state, worktree_in)?;
     let head = git_ok(&target, &["rev-parse", "HEAD"])?;
     let id = uuid::Uuid::new_v4().to_string();
+    let _lock = snapshot_lock(state)?;
     let db = open(state)?;
     cleanup_pending(state, &db);
     let expires = retention_expires(kind, opts.terminal_kind.as_deref(), opts.terminal_at, now);
@@ -457,19 +476,21 @@ pub fn capture(
         }
         for path in &excluded_paths {
             // Restore HEAD version (or drop staged-new entry) in temp index only.
-            let _ = git(&target, &env, &["restore", "--source=HEAD", "--staged", "--", path]);
             let in_head = git(&target, &[], &["cat-file", "-e", &format!("HEAD:{path}")]).is_ok();
-            if !in_head {
-                let _ = git(&target, &env, &["rm", "--cached", "-r", "--ignore-unmatch", "-q", "--", path]);
+            if in_head {
+                git(&target, &env, &["restore", "--source=HEAD", "--staged", "--", path])?;
+            } else {
+                git(&target, &env, &["rm", "--cached", "-r", "--ignore-unmatch", "-q", "--", path])?;
             }
         }
         let index_tree = git(&target, &env, &["write-tree"])?;
         git(&target, &env, &["add", "-u"])?;
         for path in &excluded_paths {
-            let _ = git(&target, &env, &["restore", "--source=HEAD", "--staged", "--", path]);
             let in_head = git(&target, &[], &["cat-file", "-e", &format!("HEAD:{path}")]).is_ok();
-            if !in_head {
-                let _ = git(&target, &env, &["rm", "--cached", "-r", "--ignore-unmatch", "-q", "--", path]);
+            if in_head {
+                git(&target, &env, &["restore", "--source=HEAD", "--staged", "--", path])?;
+            } else {
+                git(&target, &env, &["rm", "--cached", "-r", "--ignore-unmatch", "-q", "--", path])?;
             }
         }
         let commit_tree = git(&target, &env, &["write-tree"])?;
@@ -581,6 +602,7 @@ fn is_protected(db: &Connection, row: &Row) -> bool {
 /// snapshot ref; metadata rows (history) survive, user worktrees untouched.
 pub fn prune(state: &Path, now_in: f64) -> Result<Vec<String>, (u16, Value)> {
     let now = if now_in > 0.0 { now_in } else { now_secs() };
+    let _lock = snapshot_lock(state)?;
     let db = open(state)?;
     cleanup_pending(state, &db);
     let rows = load_all(&db, true)?;
@@ -631,6 +653,7 @@ pub fn prune(state: &Path, now_in: f64) -> Result<Vec<String>, (u16, Value)> {
 }
 
 pub fn list(state: &Path, run_id: &str) -> Result<Vec<Value>, (u16, Value)> {
+    let _lock = snapshot_lock(state)?;
     let db = open(state)?;
     cleanup_pending(state, &db);
     let mut out = Vec::new();
@@ -662,6 +685,7 @@ pub fn set_pin(state: &Path, run_id: &str, id: &str, pinned: bool, now: f64) -> 
 /// Restore into a brand-new isolated worktree + branch. Never touches the
 /// original worktree, its index, or subsequent edits there.
 pub fn restore_into_isolated(state: &Path, run_id: &str, id: &str) -> Result<Value, (u16, Value)> {
+    let _lock = snapshot_lock(state)?;
     let db = open(state)?;
     cleanup_pending(state, &db);
     let row = load(&db, id)?.filter(|r| r.run_id == run_id)
@@ -804,6 +828,39 @@ mod tests {
     fn status_of(f: &Fixture, id: &str) -> String {
         let db = Connection::open(f.state.join("teams.sqlite3")).unwrap();
         db.query_row("SELECT status FROM worktree_snapshots WHERE id=?1", [id], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn concurrent_capture_and_listing_preserve_both_snapshots() {
+        let f = fixture();
+        fs::write(f.target.join("a.txt"), "changed").unwrap();
+        let state = f.state.clone();
+        let target = f.target.clone();
+        let first = std::thread::spawn(move || capture(&state, "run-1", &target, "periodic", &opts(1000.0)));
+        let state = f.state.clone();
+        let target = f.target.clone();
+        let second = std::thread::spawn(move || capture(&state, "run-1", &target, "periodic", &opts(1001.0)));
+        let state = f.state.clone();
+        let reader = std::thread::spawn(move || list(&state, "run-1"));
+        first.join().unwrap().unwrap();
+        second.join().unwrap().unwrap();
+        reader.join().unwrap().unwrap();
+        assert_eq!(list(&f.state, "run-1").unwrap().len(), 2);
+        fs::remove_dir_all(&f.root).unwrap();
+    }
+
+    #[test]
+    fn non_utf8_changed_path_fails_closed() {
+        use std::os::unix::ffi::OsStringExt;
+        let f = fixture();
+        let name = std::ffi::OsString::from_vec(b"bad-\xff.key".to_vec());
+        fs::write(f.target.join(&name), "secret").unwrap();
+        let status = std::process::Command::new("git").current_dir(&f.target)
+            .arg("add").arg(&name).status().unwrap();
+        assert!(status.success());
+        assert!(capture(&f.state, "run-1", &f.target, "periodic", &opts(1000.0)).is_err());
+        assert!(list(&f.state, "run-1").unwrap().is_empty());
+        fs::remove_dir_all(&f.root).unwrap();
     }
 
     #[test]
