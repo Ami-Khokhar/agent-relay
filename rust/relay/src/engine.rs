@@ -475,7 +475,7 @@ fn mint_consumer_references(this: &Engine, preview: &[Value], task_id: &str) -> 
     let mut out = Vec::new();
     for b in preview {
         let oid = b["objectId"].as_str().unwrap_or("");
-        match store.create_reference_for(oid, "worker", task_id, crate::output_store::Retention::TaskLifetime, &crate::output_store::Principal::owner()) {
+        match store.create_consumer_reference(oid, task_id) {
             Ok(r) => {
                 let mut nb = b.clone();
                 nb["refId"] = json!(r.ref_id);
@@ -1071,16 +1071,15 @@ impl Engine {
             .filter(|n| *n > 0)
             .unwrap_or(4);
         let output_store = Arc::new(crate::output_store::OutputStore::open(state_dir)?);
-        // Restart reconciliation (#872): reclaim objects whose references,
-        // dependency holds and leases have all ended. Pinned, unexpired and
-        // held data is kept; expired references stay denied regardless.
+        let intake = crate::intake_queue::IntakeQueue::open(state_dir)?;
+        intake.settle_after_restart(|id| journal.task_status(id))?;
+        output_store.reconcile_consumer_references(|id| intake.needs_consumer_grant(id))?;
+        // Reclaim bytes only after orphaned task grants have been revoked.
         if output_store.is_persistent() {
             if let Err(e) = output_store.cleanup() {
                 eprintln!("relay: output retention cleanup on open failed: {e}");
             }
         }
-        let intake = crate::intake_queue::IntakeQueue::open(state_dir)?;
-        intake.settle_after_restart(|id| journal.task_status(id))?;
         Ok(Arc::new(Self {
             intake,
             intake_drain_lock: Mutex::new(()),
