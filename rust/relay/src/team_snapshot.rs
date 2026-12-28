@@ -248,6 +248,7 @@ fn git(cwd: &Path, envs: &[(&str, &str)], args: &[&str]) -> Result<String, (u16,
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_LITERAL_PATHSPECS", "1")
         .args(["-c", "core.hooksPath=/dev/null"])
         .args(args)
         .stdin(Stdio::null())
@@ -461,7 +462,7 @@ pub fn capture(
         }
         let env = [("GIT_INDEX_FILE", tmp_index.to_str().unwrap())];
         // Paths changed vs HEAD (tracked only; untracked excluded by construction).
-        let status = git(&target, &[], &["status", "--porcelain=v1", "-z", "--untracked-files=no"])?;
+        let status = git(&target, &[], &["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=no"])?;
         let mut excluded_counts = json!({"secret": 0, "generated": 0});
         let mut excluded_paths: Vec<String> = Vec::new();
         for entry in status.split('\0') {
@@ -846,6 +847,24 @@ mod tests {
         second.join().unwrap().unwrap();
         reader.join().unwrap().unwrap();
         assert_eq!(list(&f.state, "run-1").unwrap().len(), 2);
+        fs::remove_dir_all(&f.root).unwrap();
+    }
+
+    #[test]
+    fn rename_and_literal_secret_path_are_safe() {
+        let f = fixture();
+        fs::write(f.target.join("éfile"), "content").unwrap();
+        sh(&f.target, &["add", "éfile"]);
+        sh(&f.target, &["commit", "-qm", "add unicode"]);
+        sh(&f.target, &["mv", "éfile", "renamed"]);
+        fs::create_dir_all(f.target.join(":(glob)")).unwrap();
+        fs::write(f.target.join(":(glob)/.env"), "secret").unwrap();
+        sh(&f.target, &["--literal-pathspecs", "add", ":(glob)/.env"]);
+        let snap = capture(&f.state, "run-1", &f.target, "periodic", &opts(1000.0)).unwrap();
+        let commit = snap["snapshotCommit"].as_str().unwrap();
+        let names = sh(&f.target, &["ls-tree", "-r", "--name-only", commit]);
+        assert!(!names.contains(":(glob)/.env"));
+        assert!(names.lines().any(|p| p == "renamed"));
         fs::remove_dir_all(&f.root).unwrap();
     }
 
