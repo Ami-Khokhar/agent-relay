@@ -35,6 +35,25 @@ pub(crate) fn persist_with_timeout(
     result: Option<&Value>,
     timeout: Duration,
 ) -> Result<(), String> {
+    persist_with_generation(state, run, attempt, None, task, status, result, timeout)
+}
+
+/// Atomic compare-and-set commit for an attempt outcome. The UPDATE only
+/// lands while the attempt is still authorized: not superseded, and (when a
+/// generation is supplied) still at that authorization generation. A late
+/// result from a superseded attempt therefore changes zero rows and emits
+/// no event, inside the same IMMEDIATE transaction as the successor check.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn persist_with_generation(
+    state: &Path,
+    run: &str,
+    attempt: &str,
+    generation: Option<i64>,
+    task: Option<&str>,
+    status: &str,
+    result: Option<&Value>,
+    timeout: Duration,
+) -> Result<(), String> {
     let mut db =
         crate::team_db::open_write(state.join("teams.sqlite3")).map_err(|e| e.to_string())?;
     db.busy_timeout(timeout).map_err(|e| e.to_string())?;
@@ -53,7 +72,8 @@ pub(crate) fn persist_with_timeout(
             json!({"truncated":true,"message":"Result exceeded 32 KiB"}).to_string()
         }
     });
-    let changed = tx.execute("UPDATE attempts SET task_id=COALESCE(?1,task_id),status=?2,result=?3,updated=?4 WHERE id=?5 AND run_id=?6 AND status IN ('preparing','queued','running','submission_unknown') AND NOT (status='running' AND ?2='queued') AND (status != ?2 OR (task_id IS NULL AND ?1 IS NOT NULL))", params![task,status,serialized,now,attempt,run]).map_err(|e| e.to_string())?;
+    let outcome = crate::team_db::outcome_for_status(status);
+    let changed = tx.execute("UPDATE attempts SET task_id=COALESCE(?1,task_id),status=?2,result=?3,updated=?4,outcome=?7 WHERE id=?5 AND run_id=?6 AND superseded_at IS NULL AND (?8 IS NULL OR authorization_generation=?8) AND NOT EXISTS(SELECT 1 FROM attempts succ WHERE succ.replaces_attempt_id=attempts.id) AND status IN ('preparing','queued','running','submission_unknown') AND NOT (status='running' AND ?2='queued') AND (status != ?2 OR (task_id IS NULL AND ?1 IS NOT NULL))", params![task,status,serialized,now,attempt,run,outcome,generation]).map_err(|e| e.to_string())?;
     if changed == 0 {
         return tx.commit().map_err(|e| e.to_string());
     }
@@ -72,7 +92,28 @@ pub(crate) fn persist_with_timeout(
     .map_err(|e| e.to_string())?;
     tx.execute("UPDATE runs SET updated=? WHERE id=?", params![now, run])
         .map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())
+    tx.commit().map_err(|e| e.to_string())?;
+    let trigger = match status {
+        "completed" => "completed",
+        "failed" => "failed",
+        "cancelled" => "cancelled",
+        "timed_out" | "interrupted" | "submission_unknown" => "uncertain",
+        _ => "",
+    };
+    if !trigger.is_empty() {
+        let mut extra = json!({});
+        if let Some(result) = result {
+            for key in ["outputObjectId", "resourceRefs"] {
+                if let Some(value) = result.get(key) {
+                    extra[key] = value.clone();
+                }
+            }
+        }
+        let _ = crate::team_checkpoint::capture_event(
+            state, run, &assignment, Some(attempt), trigger, now, &extra,
+        );
+    }
+    Ok(())
 }
 fn record_provenance(state: &Path, run: &str, assignment: &str, revision: i64, after_seq: i64) -> Result<(), String> {
     let mut db = crate::team_db::open_write(state.join("teams.sqlite3")).map_err(|e| e.to_string())?;
@@ -178,6 +219,15 @@ pub fn dispatch_inner(
     if !body.is_object() {
         return (400, json!({"error":"invalid_request"}));
     }
+    // Stale/cancelled/unavailable lead and expired parent authority refuse
+    // new dispatch before any attempt is prepared (#882).
+    let lead_now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64();
+    if let Err(response) = crate::team_lead_loss::check_dispatch_allowed(state, run, body, lead_now) {
+        return response;
+    }
     let Some(assignment) = body
         .get("assignmentId")
         .and_then(Value::as_str)
@@ -223,6 +273,10 @@ pub fn dispatch_inner(
     if !new {
         return (200, json!({"attempt":attempt}));
     }
+    submit_prepared(engine, state, registry, run, assignment, request, attempt, resume, after_seq)
+}
+
+pub fn submit_prepared(engine: &Arc<Engine>, state: &Path, registry: &[Value], run: &str, assignment: &str, request: &str, attempt: Value, resume: Option<&crate::team_attempt::Resume<'_>>, after_seq: i64) -> (u16, Value) {
     let Some(id) = attempt["id"].as_str() else {
         return (
             500,
@@ -269,7 +323,7 @@ pub fn dispatch_inner(
             "Assignment changed after preparation",
         );
     }
-    let Some(participant) = a["participant_id"].as_str() else {
+    let Some(participant) = attempt["worker"].as_str().or_else(|| a["participant_id"].as_str()) else {
         return fail(500, "internal_error", "Assignment participant missing");
     };
     let Some(p) = view["participants"]

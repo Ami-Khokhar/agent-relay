@@ -66,6 +66,16 @@ pub fn route(method: &str, id: &str, action: &str, body: &Value, state: &Path) -
         let Some((lead, closed, approved, old_spec, limits, created, window)) = run else {
             return Ok(err(404, "run_not_found", "Team run was not found"));
         };
+        if let Some(generation) = body.get("leadGeneration") {
+            match generation.as_i64() {
+                Some(g) => {
+                    if let Err(response) = crate::team_lead_loss::check_generation(&db, id, Some(g)) {
+                        return Ok(response);
+                    }
+                }
+                None => return Ok(err(400, "invalid_request", "leadGeneration must be an integer")),
+            }
+        }
         if action != "reopen" && closed != 0 {
             return Ok(err(409, "run_closed", "Closed team runs cannot be changed"));
         }

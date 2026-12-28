@@ -79,6 +79,11 @@ impl TeamAuth {
         self.tokens.retain(|_, scope| scope.0 != id);
     }
 
+    pub fn revoke_participant(&mut self, id: &str, participant: &str) {
+        self.tokens
+            .retain(|_, scope| scope.0 != id || scope.1 != participant);
+    }
+
     pub fn view(&self, id: &str, participant: &str, state: &Path) -> (u16, Value) {
         let db = match crate::team_db::open_read(state.join("teams.sqlite3")) {
             Ok(db) => db,

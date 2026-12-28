@@ -54,6 +54,10 @@ pub fn assign(id: &str, body: &Value, state: &Path) -> (u16, Value) {
             .unwrap_or("")
             .to_owned();
         let deps = body.get("dependencies").cloned().unwrap_or(json!([]));
+        let independent_completion = body
+            .get("independentCompletion")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let exists = if let Some(p) = participant {
             tx.query_row(
                 "SELECT 1 FROM participants WHERE run_id=? AND id=?",
@@ -75,6 +79,10 @@ pub fn assign(id: &str, body: &Value, state: &Path) -> (u16, Value) {
             || !deps
                 .as_array()
                 .is_some_and(|a| a.iter().all(Value::is_string))
+            || body
+                .get("independentCompletion")
+                .is_some_and(|v| !v.is_boolean())
+            || body.get("leadGeneration").is_some_and(|v| v.as_i64().is_none())
         {
             return Ok((400, json!({"error":"invalid_request"})));
         }
@@ -146,6 +154,14 @@ pub fn assign(id: &str, body: &Value, state: &Path) -> (u16, Value) {
                 "Only the stored lead may change assignments",
             ));
         }
+        if let Err(response) = crate::team_lead_loss::check_new_work(
+            &tx,
+            id,
+            body.get("leadGeneration").and_then(Value::as_i64),
+            now,
+        ) {
+            return Ok(response);
+        }
         if participant == lead {
             return Ok(error(
                 400,
@@ -215,8 +231,9 @@ pub fn assign(id: &str, body: &Value, state: &Path) -> (u16, Value) {
         }
         let dep_revs: HashMap<_, _> = deps.iter().map(|d| (d.clone(), revisions[d])).collect();
         tx.execute("INSERT OR REPLACE INTO assignments(id,run_id,participant_id,text,dependencies,updated,purpose,revision,dependency_revisions) VALUES(?,?,?,?,?,?,?,?,?)",params![aid,id,participant,text,json!(deps).to_string(),now,purpose,revision,json!(dep_revs).to_string()]).map_err(|e|e.to_string())?;
+        crate::team_lead_loss::record_assignment_authority(&tx, id, &aid, independent_completion, now).map_err(|e|e.to_string())?;
         let eid = uuid::Uuid::new_v4().simple().to_string();
-        let event = json!({"text":text,"purpose":purpose,"revision":revision,"dependencies":deps})
+        let event = json!({"text":text,"purpose":purpose,"revision":revision,"dependencies":deps,"independentCompletion":independent_completion})
             .to_string();
         tx.execute("INSERT INTO events(id,run_id,kind,actor,recipient,assignment_id,body,created) VALUES(?,?,'assignment','lead',?,?,?,?)",params![eid,id,participant,aid,event,now]).map_err(|e|e.to_string())?;
         tx.execute(

@@ -224,6 +224,20 @@ pub fn owner_route(
         [id, action @ ("phase" | "close" | "reopen")] if !id.is_empty() => {
             crate::team_lifecycle::route(method, id, action, body, state)
         }
+        [id, "lead"] if !id.is_empty() => {
+            crate::team_lead_loss::route_owner(method, id, None, body, state)
+        }
+        [id, "lead", action @ ("disconnect" | "fail" | "reconnect" | "cancel" | "replace")]
+            if !id.is_empty() =>
+        {
+            crate::team_lead_loss::route_owner(method, id, Some(action), body, state)
+        }
+        [id, "lead-notices"] if !id.is_empty() => {
+            crate::team_lead_loss::route_notices(method, id, false, body, state)
+        }
+        [id, "lead-notices", "dismiss"] if !id.is_empty() => {
+            crate::team_lead_loss::route_notices(method, id, true, body, state)
+        }
         [id, "history"] if !id.is_empty() => {
             if method == "POST" {
                 crate::team_history::export(id, state)
@@ -250,6 +264,13 @@ pub fn owner_route(
                     json!({"error":"run_not_found","message":"Team run was not found"}),
                 ),
             }
+        }
+        [id, "snapshots"]
+        | [id, "snapshots", "prune"]
+        | [id, "snapshots", _, "pin" | "unpin" | "restore"]
+            if !id.is_empty() =>
+        {
+            crate::team_snapshot::route(method, path, body, state)
         }
         [id, "assignments"] if !id.is_empty() => {
             if method == "POST" {

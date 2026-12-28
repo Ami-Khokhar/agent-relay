@@ -98,14 +98,18 @@ mod team_db;
 mod team_dispatch;
 mod team_history;
 mod team_lifecycle;
+mod team_lead_loss;
 mod team_messages;
 mod team_prompt;
 mod team_recovery;
 mod team_resume;
+mod team_snapshot;
 mod team_tools;
 mod team_wake;
 mod team_worktree;
 mod teams;
+#[cfg(test)]
+mod recovery_integration_tests;
 mod update_drain;
 mod update_gate;
 mod workflow_events;

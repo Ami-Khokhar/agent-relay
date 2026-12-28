@@ -1055,7 +1055,7 @@ fn route_api(
             || (path.starts_with("/v1/workflows/") && path.ends_with("/resume")))
             || (path == "/v1/teams"
                 || (path.starts_with("/v1/teams/")
-                    && (path.ends_with("/dispatch") || path.ends_with("/resume")))));
+                    && (path.ends_with("/dispatch") || path.ends_with("/resume") || path.ends_with("/recovery")))));
     let _admission = if creates_work {
         let guard = engine.update_gate.lock();
         if let Some(refusal) = crate::update_gate::Gate::refusal(&guard) {
@@ -1623,7 +1623,20 @@ fn route_teams(
     if !is_owner {
         return route_team_participant(method, path, query, body, auth, context);
     }
-    if let Some(id) = path
+    if let Some(_id) = path
+        .strip_prefix("/v1/teams/")
+        .and_then(|p| p.strip_suffix("/recovery"))
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+    {
+        if method == "POST" {
+            let _guard = team_auth.lock().unwrap();
+            crate::team_recovery::route(method, path, body, team_registry, team_state, engine)
+        } else if method == "GET" {
+            crate::team_recovery::route(method, path, body, team_registry, team_state, engine)
+        } else {
+            (405, json!({"error":"method_not_allowed"}))
+        }
+    } else if let Some(id) = path
         .strip_prefix("/v1/teams/")
         .and_then(|p| p.strip_suffix("/resume"))
         .filter(|id| !id.is_empty() && !id.contains('/'))
@@ -1633,6 +1646,22 @@ fn route_teams(
             crate::team_resume::resume(engine, team_state, team_registry, id, body)
         } else {
             (405, json!({"error":"method_not_allowed"}))
+        }
+    } else if let Some(id) = path
+        .strip_prefix("/v1/teams/")
+        .and_then(|p| p.strip_suffix("/checkpoints"))
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+    {
+        match method {
+            "GET" => crate::team_checkpoint::list_checkpoints(
+                team_state,
+                id,
+                query.get("assignmentId").map(String::as_str),
+                query.get("trigger").map(String::as_str),
+                query.get("limit").and_then(|v| v.parse().ok()).unwrap_or(100),
+            ).map(|v| (200, v)).unwrap_or_else(|e| e),
+            "POST" => crate::team_checkpoint::capture_route(team_state, id, body),
+            _ => (405, json!({"error":"method_not_allowed"})),
         }
     } else if let Some(id) = path
         .strip_prefix("/v1/teams/")
@@ -1662,6 +1691,59 @@ fn route_teams(
     {
         if method == "POST" {
             team_auth.lock().unwrap().mint(id, body, team_state)
+        } else {
+            (405, json!({"error":"method_not_allowed"}))
+        }
+    } else if let Some(id) = path
+        .strip_prefix("/v1/teams/")
+        .and_then(|p| p.strip_suffix("/lead/cancel"))
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+    {
+        if method != "POST" {
+            return (405, json!({"error":"method_not_allowed"}));
+        }
+        // Serialize with team dispatch and participant authentication. Capture
+        // only active attempts before the transition makes them terminal.
+        let mut auth = team_auth.lock().unwrap();
+        let task_ids = (|| -> Result<Vec<String>, String> {
+            let db = crate::team_db::open_read(team_state.join("teams.sqlite3"))
+                .map_err(|e| e.to_string())?;
+            let mut stmt = db.prepare("SELECT task_id FROM attempts WHERE run_id=? AND superseded_at IS NULL AND status IN ('preparing','queued','running','submission_unknown') AND task_id IS NOT NULL")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt.query_map([id], |r| r.get(0)).map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        })();
+        let task_ids = match task_ids {
+            Ok(ids) => ids,
+            Err(_) => return (500, json!({"error":"internal_error","message":"Could not identify active team tasks"})),
+        };
+        let mut result = crate::teams::owner_route(method, path, query, body, team_registry, team_state);
+        if result.0 == 200 {
+            auth.revoke(id);
+            engine.revoke_team(id);
+            let mut failed = 0;
+            for task_id in &task_ids {
+                let (code, _) = engine.route("POST", &format!("/v1/tasks/{task_id}/cancel"), &BTreeMap::new(), json!({}), None);
+                if code != 200 { failed += 1; }
+            }
+            result.1["cancellationRequests"] = json!({"attempted":task_ids.len(),"failed":failed,"stopConfirmed":false});
+        }
+        result
+    } else if let Some(id) = path
+        .strip_prefix("/v1/teams/")
+        .and_then(|p| p.strip_suffix("/lead/replace"))
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+    {
+        if method == "POST" {
+            let mut auth = team_auth.lock().unwrap();
+            let result =
+                crate::teams::owner_route(method, path, query, body, team_registry, team_state);
+            if result.0 == 200 {
+                if let Some(previous) = result.1["lead"]["previousLead"].as_str() {
+                    auth.revoke_participant(id, previous);
+                }
+            }
+            result
         } else {
             (405, json!({"error":"method_not_allowed"}))
         }
@@ -1770,6 +1852,27 @@ fn route_team_participant(
             } else {
                 result
             }
+        }
+        Some((run, participant))
+            if method == "POST"
+                && ["disconnect", "fail", "reconnect"].iter().any(|a| {
+                    path == format!("/v1/teams/{run}/lead/{a}")
+                }) =>
+        {
+            let action = path.rsplit('/').next().unwrap_or("");
+            drop(guard);
+            crate::team_lead_loss::transition_at(
+                team_state,
+                &run,
+                action,
+                body,
+                &participant,
+                false,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs_f64(),
+            )
         }
         _ => (403, json!({"error":"forbidden"})),
     }
@@ -2097,8 +2200,16 @@ pub fn run() -> Result<(), String> {
     crate::peer_delivery::start();
     crate::session_resume::recover(&state).map_err(|e| format!("session resume ledger: {e}"))?;
     crate::team_recovery::recover(&state)?;
+    if let Err(e) = crate::team_lead_loss::reconcile(&state) {
+        eprintln!("relay: lead-loss reconciliation failed: {e}");
+    }
     let engine = crate::engine::Engine::new(agents, journal, &state)?;
     let team_registry = engine.agents();
+    // Periodic structured checkpoints (#880): heartbeat/wake independent,
+    // no model turns. Tick uses the real clock; tests call capture_due
+    // with an explicit fake `now`.
+    let _checkpoint_thread =
+        crate::team_checkpoint::spawn_periodic(state.clone(), (*team_registry).clone());
     let reload_engine = engine.clone();
     std::thread::spawn(move || {
         while reloads.read_exact(&mut [0]).is_ok() {
@@ -2141,6 +2252,9 @@ pub fn run() -> Result<(), String> {
             if let Err(e) = crate::team_recovery::auto_resume(&engine, &team_state, &team_registry)
             {
                 eprintln!("relay: automatic team recovery failed: {e}");
+            }
+            if let Err(e) = crate::team_lead_loss::reconcile(team_state.as_path()) {
+                eprintln!("relay: lead-loss reconciliation after recovery failed: {e}");
             }
             drop(guard);
             let drain_engine = engine.clone();
