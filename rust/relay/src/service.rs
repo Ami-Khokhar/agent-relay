@@ -1696,6 +1696,41 @@ fn route_teams(
         }
     } else if let Some(id) = path
         .strip_prefix("/v1/teams/")
+        .and_then(|p| p.strip_suffix("/lead/cancel"))
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+    {
+        if method != "POST" {
+            return (405, json!({"error":"method_not_allowed"}));
+        }
+        // Serialize with team dispatch and participant authentication. Capture
+        // only active attempts before the transition makes them terminal.
+        let mut auth = team_auth.lock().unwrap();
+        let task_ids = (|| -> Result<Vec<String>, String> {
+            let db = crate::team_db::open_read(team_state.join("teams.sqlite3"))
+                .map_err(|e| e.to_string())?;
+            let mut stmt = db.prepare("SELECT task_id FROM attempts WHERE run_id=? AND superseded_at IS NULL AND status IN ('preparing','queued','running','submission_unknown') AND task_id IS NOT NULL")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt.query_map([id], |r| r.get(0)).map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+        })();
+        let task_ids = match task_ids {
+            Ok(ids) => ids,
+            Err(_) => return (500, json!({"error":"internal_error","message":"Could not identify active team tasks"})),
+        };
+        let mut result = crate::teams::owner_route(method, path, query, body, team_registry, team_state);
+        if result.0 == 200 {
+            auth.revoke(id);
+            engine.revoke_team(id);
+            let mut failed = 0;
+            for task_id in &task_ids {
+                let (code, _) = engine.route("POST", &format!("/v1/tasks/{task_id}/cancel"), &BTreeMap::new(), json!({}), None);
+                if code != 200 { failed += 1; }
+            }
+            result.1["cancellationRequests"] = json!({"attempted":task_ids.len(),"failed":failed,"stopConfirmed":false});
+        }
+        result
+    } else if let Some(id) = path
+        .strip_prefix("/v1/teams/")
         .and_then(|p| p.strip_suffix("/lead/replace"))
         .filter(|id| !id.is_empty() && !id.contains('/'))
     {

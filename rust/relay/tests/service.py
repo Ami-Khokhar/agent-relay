@@ -4505,6 +4505,32 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertIn(self.request('GET', path, token=token)[0], (401, 403))
         self.assertEqual(self.request('GET', path)[0], 200)
 
+    def test_owner_lead_cancel_requests_running_task_stop_and_revokes_access(self):
+        self.init_dispatch_repo()
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        run = store.create_run('Cancel', 'lead', [{'id': 'worker', 'agentId': 'slow-team-worker'}])
+        assignment = store.assign(run['id'], 'lead', 'worker', 'edit')
+        store.set_phase(run['id'], 'lead', 'specification', 'Approved', approved=True)
+        store.set_phase(run['id'], 'lead', 'build')
+        path = '/v1/teams/' + run['id']
+        status, dispatched = self.request('POST', path + '/dispatch', {
+            'assignmentId': assignment, 'sourceRepo': str(self.source_repo), 'baseCommit': self.source_commit})
+        self.assertEqual(status, 202, dispatched)
+        deadline = time.monotonic() + 5
+        while not self.team_token_file.exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertTrue(self.team_token_file.exists())
+        token = self.team_token_file.read_text()
+        self.assertEqual(self.request('GET', path, token=token)[0], 200)
+        status, cancelled = self.request('POST', path + '/lead/cancel', {})
+        self.assertEqual(status, 200, cancelled)
+        self.assertEqual(cancelled['cancellationRequests'], {'attempted': 1, 'failed': 0, 'stopConfirmed': False})
+        self.assertIn(self.request('GET', path, token=token)[0], (401, 403))
+        task = self.wait({'id': dispatched['attempt']['task_id']})
+        self.assertEqual(task['status'], 'cancelled', task)
+        self.assertEqual(task['cancellation'], 'process_signal', task)
+        self.assertEqual(store.list_attempts(run['id'])[0]['status'], 'cancelled')
+
     def test_resume_after_restart_rolls_back_rejected_admission(self):
         self.init_dispatch_repo()
         (self.source_repo / '.git' / 'info' / 'exclude').write_text('ignored\n')

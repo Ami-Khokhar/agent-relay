@@ -310,3 +310,9 @@ successor. Session continuation and editing successors are refused before
 creation; editing recovery remains available through the checkpoint-based
 legacy resume path. Automatic fallback is not implemented: startup skips
 fallback mode and requires a separate owner decision.
+
+Owner lead cancellation closes the run, revokes team access, and requests
+cancellation of active linked tasks and their descendants. Its response reports
+how many cancellation requests were attempted and failed. A request does not
+confirm that a remote worker stopped; the lead cancellation record continues
+to report the stop as unconfirmed.
