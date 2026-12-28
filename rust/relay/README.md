@@ -491,3 +491,249 @@ Errors and recovery:
 - `acquisition intent is ... exceeding the 65536-byte limit`: prepare rejected the newly serialized intent before acquiring the drain; shorten the package or service paths and retry. This attempt did not pause or swap the service.
 - `acquisition intent exceeds the 65536-byte limit`: status or recovery found an oversized intent already persisted on disk. A pause may already exist, so do not assume the service is accepting work or delete/replace update state. Preserve the state files, inspect the update directory and barrier, and escalate for operator-assisted recovery if the intent cannot be read; rerunning recovery will report the same error until the persisted state is safely resolved.
 - `refusing recovery without exclusive ownership` or `foreign drain is held`: a reachable daemon or another hold prevents proving the old pause is gone. Stop the reachable daemon or release the foreign hold, then rerun `recover-native`; the barrier, journal and verified backup remain in place until recovery proves exclusive ownership.
+
+## Immutable task outputs (#871, for #872/#873)
+
+Opt-in only. `AGENT_RELAY_OUTPUT_STORE=persistent` (default: unset or any
+other value = `transient`) stores a completed task's output once so several
+authorized consumers can reference it without the lead copying it. Transient
+mode keeps objects and references in memory only and creates no files, so
+existing privacy-sensitive installs persist nothing new. Quota:
+`AGENT_RELAY_OUTPUT_STORE_MAX_BYTES` (positive integer, default 67108864);
+over-quota publishes fail with `quota_exceeded` and leave no payload or
+reference. Only `completed` tasks with output publish, on the completion
+path in `engine.rs`, before the terminal journal record; the task then gains
+`outputObjectId`. A store failure is logged without output content and does
+not fail the task. Existing capture limits apply upstream: `byteLen` is the
+stored length and `truncated` (from `outputTruncated`) distinguishes a
+capture-limited copy from full content. No prompts or credentials are stored
+in metadata or logs; metadata holds only ids, lengths, SHA-256 (integrity
+check, not content addressing or deduplication) and timestamps.
+
+Storage (persistent, under `<state-dir>/outputs/`, dirs `0700`, files `0600`):
+
+- `objects/<objectId>.bin` — the single immutable payload. Published by
+  writing `<objectId>.tmp-<uuid>`, fsyncing it, renaming into place and
+  fsyncing the directory, all before the metadata commit.
+- `outputs.sqlite3` — SQLite (`synchronous=FULL`) metadata:
+  `objects(object_id PK, task_id, attempt_id, delegator, byte_len,
+  truncated, sha256, created_at, UNIQUE(task_id,attempt_id))` binds one
+  task+attempt to exactly one object version; a retry with identical bytes
+  returns the same object, different bytes fail with `conflict`, and a new
+  attempt (new `attemptId`; non-team tasks use their task id) gets a new
+  object and can never mutate an existing reference.
+  `refs(ref_id PK, object_id FK, scope_kind, scope_id, created_by,
+  created_at, UNIQUE(object_id,scope_kind,scope_id))` — reference IDs are
+  separate opaque UUIDs. On open, tmp files and payload files with no
+  committed row are removed, and rows whose file is missing are deleted with
+  their references, so a crash before commit never exposes a broken
+  reference (#872 can add expiry/retention/pin columns to `refs`/`objects`).
+
+Reference API (`rust/relay/src/output_store.rs`, exposed in `service.rs`;
+an ID or path never grants permission — reads check the authenticated
+principal server-side: owner, or exact `(scopeKind, scopeId)` match;
+object-level reads additionally allow the object's own delegator/task
+principal):
+
+- `POST /v1/output-references` (owner only) `{objectId | taskId+attemptId,
+  scopeKind: owner|delegator|task|worker, scopeId}` → `201` reference JSON
+  (`refId`, `objectId`, `taskId`, `attemptId`, `byteLen`, `truncated`, …).
+  Repeating a scope returns the existing reference.
+- `GET /v1/output-references/{refId}` → one bounded page (see below).
+  With no paging params it returns the first page (default limit 65536),
+  not the whole object, so large outputs are never loaded unbounded.
+- `GET /v1/output-references/{refId}/metadata` (alias `/inspect`) →
+  metadata only, no bytes: `objectId`, `version` (= objectId, the
+  immutable version identity), `refId`, `taskId`, `attemptId`,
+  `byteLen` (size in bytes), `contentType`/`type`, `truncated`/`complete`,
+  `sha256`, `createdAt`, `expiresAt` (nullable; #872 lifecycle pending),
+  `scopeKind`, `scopeId`. Inspect before reading.
+
+Bounded pages (#873): offsets and limits are **bytes**, not chars. A page
+may end inside a multibyte UTF-8 sequence; concatenate `contentBase64`
+across pages and decode only then. `text` is present only when that exact
+slice is valid UTF-8 (else `null`) — no bytes are dropped or repeated.
+Page fields: `offset`, effective `limit` (clamped to 1048576),
+`bytesReturned`, `nextOffset` (`null` at EOF), `eof`, `contentBase64`,
+plus all metadata above. `limit=0`, negative/non-numeric ranges and
+`offset > byteLen` → `400 invalid_request`; `offset == byteLen` → empty
+EOF page. Pages are read with seek + a bounded read of only the slice,
+never a full-file load, and the served `version` never changes when a
+newer attempt publishes. Every inspect/page re-checks scope, expiry
+(`410 expired`) and revocation: a running worker token (`task/<own id>`,
+`worker/<own id>`, or team `worker/<participant>`) reads only references
+granted to it, and cancellation/revocation denies the next page. Errors
+map `forbidden`→403, `not_found`→404, `expired`→410, `conflict`→409,
+`quota_exceeded`→413, `invalid_request`→400. No raw filesystem paths ever
+appear in responses. MCP (owner and worker): `inspect_output {refId}`,
+`read_output_page {refId, offset?, limit?}`.
+
+Client example:
+
+```bash
+AUTH="authorization: Bearer $(cat ~/.config/agent-relay/token)"
+curl -sS -H "$AUTH" http://127.0.0.1:43124/v1/output-references/$REF/metadata
+curl -sS -H "$AUTH" "http://127.0.0.1:43124/v1/output-references/$REF?offset=0&limit=65536"
+# follow nextOffset until eof=true; base64-decode and concatenate bytes
+```
+- Rust: `OutputStore::open/open_with`, `publish(task, attempt, delegator,
+  bytes, truncated)`, `create_reference`, `resolve`, `read_by_reference`,
+  `read_range(ref, principal, offset, max_len)`, `inspect`, `read_page(ref, principal, offset, limit) -> Page`, `revoke_reference`, `publish_typed(..., content_type, expires_at)`, `read_by_object`,
+  `get_by_task_attempt`, `Principal::{owner,new}`.
+
+### Retention, expiry and cleanup (#872, for #873/#874)
+
+Retention is **per reference**, on top of the immutable object binding above.
+Kinds: `transient` (process lifetime / until explicit removal),
+`task_lifetime` (no time expiry; expires when `revoke_task_lifetime(taskId)`
+ends the task's lifetime), `ttl_seconds` (fixed deadline), and `pinned`
+(never expires until unpinned or removed). Defaults and limits:
+
+- Persistent store: a reference created without a retention gets
+  `ttl_seconds = 86400` counted **from the object's completion**
+  (`objects.expires_at_ms`), and the object itself carries that same default
+  deadline for object-level reads. `MAX_TTL_SECS = 2592000` (30 days) caps
+  any TTL and any extension, counted from when it is set.
+- Transient mode (`AGENT_RELAY_OUTPUT_STORE` unset/other) never silently
+  persists: references default to `transient`, objects have no deadline,
+  and nothing is written to disk. Persistence is still opt-in only.
+
+Schema (additive, migrated idempotently on open — no data loss for #871
+databases; existing references become `ttl_seconds` expiring 86,400 s after
+their object's completion):
+
+- `objects` gains `created_at_ms`, `expires_at_ms`.
+- `refs` gains `retention_kind` (default `'ttl_seconds'`),
+  `expires_at_ms` (NULL for transient/task-lifetime/pinned), `pinned`,
+  `revoked`.
+- `leases(lease_id PK, object_id, ref_id, expires_at_ms)` — read leases,
+  300 s each; all leases are dropped on restart (a dead process holds
+  no read).
+- `dependency_holds(hold_id PK, workflow_id, step_id, object_id,
+  created_at_ms, UNIQUE(workflow_id, step_id, object_id))` — workflow
+  dependency holds (below).
+
+Expiry is enforced **at access time**, before any cleanup: `resolve`, reads
+and range reads check liveness against the store clock (injectable via
+`OutputStore::open_with_clock(state_dir, mode, quota, clock)` for tests;
+production uses the current time). An expired or revoked reference fails
+with `expired: …` → HTTP **410** (`{"error":"expired"}`), immediately and
+identically before and after cleanup runs. Expired references can never be
+extended, pinned or re-created into life — re-creating the same scope
+returns the existing (still expired) reference. Object-level reads follow
+the object's default deadline unless a live reference or dependency hold
+still protects the bytes.
+
+Owner-authorized policy changes only (workers/delegators get `forbidden`;
+pinning at creation likewise requires the owner principal):
+
+- `POST /v1/output-references/{refId}/extend` `{ttlSeconds}` — owner;
+  `ttl_seconds` references only; new deadline must be later and within
+  30 days from now.
+- `POST /v1/output-references/{refId}/pin` — owner; live references only.
+- `POST /v1/output-references/{refId}/unpin` `{ttlSeconds?}` — owner;
+  pinned references only; defaults to 86,400 s from now.
+- `DELETE /v1/output-references/{refId}` — owner; unlinks that reference.
+- `POST /v1/output-references/cleanup` — owner; runs one reclaim pass and
+  returns `{objectsDeleted, refsDeleted, bytesReclaimed, objectsKept}`.
+- Creation accepts `{retention:{kind, ttlSeconds}}` (or top-level
+  `retentionKind`/`ttlSeconds`) on `POST /v1/output-references`.
+- Rust: `Retention::{Transient,TaskLifetime,TtlSeconds,Pinned}` +
+  `Retention::parse`, `create_reference_for(..., retention, principal)`,
+  `extend_reference`, `pin_reference`, `unpin_reference`,
+  `remove_reference`, `revoke_task_lifetime`, `acquire_read_lease` /
+  `release_read_lease` / `begin_read` (RAII `ReadGuard`),
+  `acquire_dependency_hold` / `release_dependency_holds_for_step|_workflow`,
+  `cleanup() -> CleanupReport`.
+
+Cleanup/reclaim: bytes (and the object's rows) are deleted only when no
+live reference, no dependency hold and no live read lease remains — an
+object with no references is reclaimed once its default deadline passes.
+Cleanup runs on engine open (persistent mode) and on demand via the owner
+route; it is restart-safe because protection is recomputed from the
+persisted rows each pass. Quota pressure never evicts protected data:
+publishing over quota fails with `quota_exceeded` (413) and leaves pinned,
+unexpired and held content intact. Unlinking one reference does **not**
+erase other permitted copies: other references to the same object, other
+objects, and any content already exported outside the store are unaffected;
+the unlinked object's bytes are reclaimed only when nothing protects them
+any more.
+
+Workflow dependency holds: when a workflow step starts, for each completed
+`needs` step the runner (`workflow_run.rs`) looks up each task's
+`outputObjectId` and acquires a hold on that exact immutable object version
+for `(workflowId, stepId)`. Holds are persisted additively in the step
+record as `_outputDeps` (`[{holdId, workflowId, stepId, objectId,
+createdAtMs, fromStep}]`, hidden from the public workflow projection like
+`_current`), re-acquired idempotently on recovery/retry, and released when
+the step reaches a terminal state (or the workflow is cancelled/failed).
+A hold blocks cleanup so an already-authorized downstream step cannot lose
+its upstream bytes mid-run; it grants no read access by itself and never
+resurrects an expired reference. With the store transient/off, no holds are
+taken and behavior is unchanged; old workflow records remain readable.
+
+## Large swarm handoffs by reference (#874)
+
+Small prompts stay inline and validate exactly as before. When a report is
+too large for the selected adapter's command-line limit
+(`AGENT_RELAY_MAX_COMMAND_INPUT_BYTES`), the lead never copies the body into
+a prompt. The lead creates references to completed task outputs, previews the
+submission, and submits a short synthesis input with `inputReferences`. The
+relay mints an independent consumer reference per admitted task (scoped to
+`worker/<taskId>`, bound to the exact immutable object version) and injects
+a small manifest of granted refs (refId, version, byteLen, truncated,
+contentType — never a body) into the worker input. The manifest counts
+toward the encoded-size validation at preview, admission and dispatch, and
+consumer grants are revoked when the task reaches a terminal state.
+
+`POST /v1/tasks/preview` (and MCP `preview_task`) runs the same validation as
+admission with zero launches. It returns the effective identity from the
+agent view (provider/model/harness, adapter, readOnly/launchability), the
+actual encoded bytes (role-prepended input plus manifest), `allowedBytes`,
+`overBy`, a stable refusal code when the task cannot run, the selected
+reference metadata only, the delivery plan (local vs external transfer; HTTP
+adapters are flagged external with approval required and are never offered
+reference delivery), and supported alternatives. Oversized submissions still
+fail with the old codes (`command_input_too_large` / `role_input_too_large`),
+now carrying `actualBytes`, `allowedBytes`, `overBy`, `limit`/`limitEnv` and
+`supportedAlternatives`. `includeOutput=false` on `GET /v1/tasks`,
+`GET /v1/tasks/{id}` (and MCP `get_task`/`wait_task`) returns
+`outputObjectId`/`outputBytes` without the `output` body; the default (`true`)
+preserves existing clients.
+
+```sh
+AUTH="Authorization: Bearer $TOKEN"
+BASE=http://127.0.0.1:43124
+
+# Preview an oversized inline prompt (no task is created):
+curl -sS -X POST -H "$AUTH" -H 'Content-Type: application/json' $BASE/v1/tasks/preview \
+  -d '{"agentId":"synth","input":"<large text>"}'
+
+# Create references from completed task-output metadata (no bodies read):
+curl -sS -X POST -H "$AUTH" -H 'Content-Type: application/json' $BASE/v1/output-references \
+  -d '{"objectId":"<objectId>","scopeKind":"delegator","scopeId":"lead"}'
+
+# Preview the short synthesis task with the selected references:
+curl -sS -X POST -H "$AUTH" -H 'Content-Type: application/json' $BASE/v1/tasks/preview \
+  -d '{"agentId":"synth","input":"Synthesize the selected reports.","inputReferences":["<refId>"]}'
+
+# Submit it (retrying the same requestId replays the same pinned versions):
+curl -sS -X POST -H "$AUTH" -H 'Content-Type: application/json' $BASE/v1/tasks \
+  -d '{"agentId":"synth","input":"Synthesize the selected reports.","requestId":"synth-1","inputReferences":["<refId>"]}'
+
+# Poll without ever receiving report bodies:
+curl -sS -H "$AUTH" "$BASE/v1/tasks/<taskId>?includeOutput=false"
+
+# Inside the worker (scoped token in AGENT_RELAY_WORKER_TOKEN):
+curl -sS -H "Authorization: Bearer $AGENT_RELAY_WORKER_TOKEN" \
+  "$AGENT_RELAY_URL/v1/output-references/<consumerRefId>/metadata"
+curl -sS -H "Authorization: Bearer $AGENT_RELAY_WORKER_TOKEN" \
+  "$AGENT_RELAY_URL/v1/output-references/<consumerRefId>?offset=0&limit=8192"
+```
+
+Expired source references deny preview, submission, metadata and pages with
+`410` before cleanup; an already-admitted task's consumer grant still reads
+its exact pinned version after the source expires. Revoked references deny
+with `403`. The whole flow is proven end to end by
+`rust/relay/tests/large_handoff_e2e.rs` (five 50 KiB reports, a synthesis
+worker reading 8 KiB pages, an unrelated sixth reference denied).

@@ -213,12 +213,27 @@ fn task_path_allowed(method: &str, path: &str) -> bool {
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
     });
+    let output_ref = |rest: &str| {
+        let id = rest
+            .strip_suffix("/metadata")
+            .or_else(|| rest.strip_suffix("/inspect"))
+            .unwrap_or(rest);
+        !id.is_empty()
+            && id.len() <= 128
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+    };
+    let output_detail = pathname
+        .strip_prefix("/v1/output-references/")
+        .is_some_and(output_ref);
     let allowed = match (method, pathname) {
         ("GET", "/v1/agents" | "/v1/tasks" | "/v1/delegation/policy" | "/v1/delegation/usage") => {
             true
         }
-        ("POST", "/v1/tasks") => true,
+        ("POST", "/v1/tasks" | "/v1/tasks/preview") => true,
         ("GET" | "DELETE", _) if detail => true,
+        ("GET", _) if output_detail => true,
         _ => false,
     };
     if !allowed {
@@ -229,9 +244,11 @@ fn task_path_allowed(method: &str, path: &str) -> bool {
             return false;
         }
         let keys: &[&str] = if pathname == "/v1/tasks" {
-            &["sessionId", "status", "limit"]
+            &["sessionId", "status", "limit", "includeOutput"]
+        } else if output_detail {
+            &["offset", "limit"]
         } else if detail {
-            &["waitMs", "includeInput"]
+            &["waitMs", "includeInput", "includeOutput"]
         } else if pathname == "/v1/delegation/policy" || pathname == "/v1/delegation/usage" {
             &["taskId", "workspace", "sessionId"]
         } else {
@@ -245,7 +262,14 @@ fn task_path_allowed(method: &str, path: &str) -> bool {
             if key == "waitMs" && (value.is_empty() || !value.bytes().all(|c| c.is_ascii_digit())) {
                 return false;
             }
-            if key == "includeInput" && value != "true" && value != "false" {
+            if (key == "offset" || key == "limit")
+                && (value.is_empty()
+                    || value.len() > 20
+                    || !value.bytes().all(|c| c.is_ascii_digit()))
+            {
+                return false;
+            }
+            if (key == "includeInput" || key == "includeOutput") && value != "true" && value != "false" {
                 return false;
             }
         }
@@ -582,11 +606,33 @@ mod task_tests {
             "/v1/tasks?sessionId=a%2Fb&status=active&limit=2"
         ));
         assert!(task_path_allowed("GET", "/v1/tasks/abc?includeInput=true"));
+        assert!(task_path_allowed("POST", "/v1/tasks/preview"));
+        assert!(task_path_allowed("GET", "/v1/tasks/abc?includeOutput=false"));
+        assert!(task_path_allowed("GET", "/v1/tasks?includeOutput=false"));
+        assert!(!task_path_allowed("GET", "/v1/tasks/abc?includeOutput=yes"));
         assert!(task_path_allowed(
             "GET",
             "/v1/delegation/policy?workspace=a%2Fb&taskId=x"
         ));
         assert!(!task_path_allowed("GET", "/v1/tasks?limit=1&limit=2"));
+        assert!(task_path_allowed(
+            "GET",
+            "/v1/output-references/abc-1/metadata"
+        ));
+        assert!(task_path_allowed(
+            "GET",
+            "/v1/output-references/abc-1?offset=0&limit=128"
+        ));
+        assert!(!task_path_allowed(
+            "GET",
+            "/v1/output-references/abc-1?offset=-1"
+        ));
+        assert!(!task_path_allowed("GET", "/v1/output-references/../x"));
+        assert!(!task_path_allowed("POST", "/v1/output-references/abc-1"));
+        assert!(!task_path_allowed(
+            "GET",
+            "/v1/output-references/abc-1?path=/etc/passwd"
+        ));
         assert!(!task_path_allowed("GET", "/v1/tasks?unknown=1"));
     }
 }

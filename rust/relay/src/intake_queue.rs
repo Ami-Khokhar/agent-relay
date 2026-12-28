@@ -219,6 +219,13 @@ impl IntakeQueue {
             Ok(())
         }).map_err(EnqueueError::message)
     }
+    /// Keep grants while an intake entry or reservation has an unresolved outcome.
+    pub(crate) fn needs_consumer_grant(&self, task_id: &str) -> Result<bool, String> {
+        self.with_db(|db| db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM entries WHERE task_id=?1 AND status IN ('queued','transferred','ambiguous') UNION ALL SELECT 1 FROM dedupe WHERE task_id=?1 AND status IN ('queued','transferred','ambiguous'))",
+            params![task_id], |r| r.get(0),
+        ).map_err(|e| e.to_string()))
+    }
     pub(crate) fn update_task_status(&self, task_id: &str, status: &str) -> Result<(), String> {
         self.with_db(|db| { db.execute("UPDATE dedupe SET status=?2, updated_at=?3 WHERE task_id=?1", params![task_id, status, now_rfc3339()]).map_err(|e| e.to_string())?; Ok(()) })
     }

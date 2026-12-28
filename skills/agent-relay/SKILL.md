@@ -533,6 +533,44 @@ reports can only be computed when adapters report structured token counts, so
 coverage may be incomplete. Conversation cursors are tied to their filters;
 task cursors are positions in the ordered task records.
 
+## Task outputs (paginated)
+
+When a task exposes an output reference (`refId`), inspect it before
+reading: call MCP `inspect_output {refId}` (or
+`GET /v1/output-references/{refId}/metadata`) for `byteLen`, `version`,
+`contentType`, `truncated`/`complete` and `expiresAt`. Then read with
+`read_output_page {refId, offset, limit}` (or `?offset=&limit=`), following
+`nextOffset` until `eof`. Offsets and limits are bytes. A page may split a
+UTF-8 character, so concatenate `contentBase64` bytes across pages and
+decode at the end; never decode each page separately. `limit=0` and
+`offset > byteLen` are invalid; `offset == byteLen` is an empty EOF page.
+A reference or ID alone grants nothing: the relay re-checks your scope,
+expiry and revocation on every page, so a cancelled worker loses access
+immediately. Never ask for a whole output in one call.
+
+## Large handoffs: preview, then references (never copy bodies)
+
+Before submitting a large inline input, call MCP `preview_task
+{agentId, input}` (or `POST /v1/tasks/preview`): it launches nothing and
+returns `actualBytes`/`allowedBytes`/`overBy`, the adapter limit name, a
+stable refusal code when it cannot run, and supported alternatives. Actual
+bytes include role-prepended instructions and any reference manifest, for
+the adapter actually selected.
+
+When a prompt would overflow, do not paste report bodies into it. Poll source
+tasks with `get_task {taskId, includeOutput: false}` (or
+`GET /v1/tasks/{id}?includeOutput=false`) so you see only `outputObjectId`
+and `outputBytes`. Create references from that metadata (`POST
+/v1/output-references`, owner only), preview the short synthesis task with
+`inputReferences: [refId, ...]`, then submit it (MCP `delegate` accepts
+`inputReferences` too). The worker receives a small manifest of its granted
+references — never the bodies — and reads each one with
+`inspect_output`/`read_output_page` using its scoped token. Unrelated
+references are denied. HTTP adapters never receive references (no worker
+credential); their preview is flagged as an external transfer instead.
+Retrying the same `requestId` replays the same task with the same pinned
+reference versions, even after a source reference expires.
+
 ## Task lifecycle
 
 Statuses: `queued` → `running` → one of `completed`, `failed`, `timed_out`, `cancelled`.

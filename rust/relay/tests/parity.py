@@ -234,7 +234,8 @@ class Parity(unittest.TestCase):
         env = dict(self.env, AGENT_RELAY_WORKER_TOKEN=info['token'],
                    AGENT_RELAY_PARENT_TASK_ID=info['parent'], AGENT_RELAY_TOKEN='')
         expected = {'list_agents', 'delegate', 'get_task', 'list_tasks', 'wait_task',
-                    'cancel_task', 'get_usage', 'get_delegation_policy'}
+                    'cancel_task', 'get_usage', 'get_delegation_policy',
+                    'preview_task', 'read_output_page', 'inspect_output'}
         tools = self.mcp('tools/list', env=env)['result']['tools']
         self.assertEqual({t['name'] for t in tools}, expected)
         forbidden = self.mcp('tools/call', {'name': 'get_usage_summary', 'arguments': {}}, env)
@@ -577,7 +578,13 @@ class RegistryParity(unittest.TestCase):
                     if key != 'output' or agent != 'slow':
                         self.assertEqual(actual.get(key), expected.get(key), key)
         oversized = {'agentId': 'reviewer~1', 'input': 'x' * 65530}
-        self.assertEqual(native.submit(**oversized), python.submit(**oversized))
+        native_status, native_body = native.submit(**oversized)
+        python_status, python_body = python.submit(**oversized)
+        self.assertEqual(native_status, python_status)
+        self.assertEqual(native_body['error'], python_body['error'])
+        self.assertIn('actualBytes', native_body)
+        self.assertIn('allowedBytes', native_body)
+        self.assertGreater(native_body['actualBytes'], native_body['allowedBytes'])
 
     def test_invalid_registries_are_refused_like_python(self):
         sys.path.insert(0, str(ROOT / 'src'))

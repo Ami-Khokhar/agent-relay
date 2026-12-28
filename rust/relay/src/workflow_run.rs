@@ -25,6 +25,69 @@ fn save(run: &Arc<Mutex<Value>>, f: impl FnOnce(&mut Value)) -> bool {
     let _ = crate::workflows::persist(&v);
     true
 }
+/// Acquire independent dependency holds (#872) for a step about to run:
+/// for each completed `needs` step, hold every task output object recorded
+/// on it (`outputObjectId`, present only when the persistent output store
+/// published it). Holds protect the exact immutable object version from
+/// cleanup until this step finishes; they grant no read access, and the
+/// step's rendered input still comes from the workflow record as before.
+/// No-op when the output store is transient/off, so existing behavior is
+/// unchanged there. Returns JSON entries to persist as `_outputDeps`.
+fn acquire_step_holds(engine: &Arc<Engine>, workflow_id: &str, step: &Value, steps: &[Value]) -> Vec<Value> {
+    if !engine.output_store().is_persistent() {
+        return Vec::new();
+    }
+    let step_id = step["id"].as_str().unwrap_or("");
+    let mut out: Vec<Value> = Vec::new();
+    for dep_id in step["needs"].as_array().into_iter().flatten() {
+        let Some(dep) = steps.iter().find(|s| s["id"] == *dep_id) else { continue };
+        if dep["status"] != "completed" {
+            continue;
+        }
+        for task_id in dep["taskIds"].as_array().into_iter().flatten() {
+            let Some(task_id) = task_id.as_str() else { continue };
+            let (_, task) = engine.route("GET", &format!("/v1/tasks/{task_id}"), &BTreeMap::new(), Value::Null, None);
+            let Some(object_id) = task["outputObjectId"].as_str() else { continue };
+            match engine.output_store().acquire_dependency_hold(workflow_id, step_id, object_id) {
+                Ok(h) => {
+                    let mut entry = h.to_json();
+                    entry["fromStep"] = dep_id.clone();
+                    if !out.iter().any(|e| e["objectId"] == object_id && e["fromStep"] == *dep_id) {
+                        out.push(entry);
+                    }
+                }
+                Err(e) => eprintln!("relay: dependency hold for workflow {workflow_id} step {step_id} object {object_id} failed: {e}"),
+            }
+        }
+    }
+    out
+}
+/// Re-establish holds persisted in `_outputDeps` (restart recovery). Holds
+/// are idempotent per (workflow, step, object); acquiring one never
+/// resurrects an expired reference — reads still check expiry at access.
+fn reacquire_persisted_holds(engine: &Arc<Engine>, workflow_id: &str, step: &Value) {
+    if !engine.output_store().is_persistent() {
+        return;
+    }
+    let step_id = step["id"].as_str().unwrap_or("");
+    for entry in step["_outputDeps"].as_array().into_iter().flatten() {
+        if let Some(object_id) = entry["objectId"].as_str() {
+            if let Err(e) = engine.output_store().acquire_dependency_hold(workflow_id, step_id, object_id) {
+                eprintln!("relay: re-acquiring dependency hold for workflow {workflow_id} step {step_id} failed: {e}");
+            }
+        }
+    }
+}
+fn release_step_holds(engine: &Arc<Engine>, workflow_id: &str, step_id: &str) {
+    if engine.output_store().is_persistent() {
+        let _ = engine.output_store().release_dependency_holds_for_step(workflow_id, step_id);
+    }
+}
+fn release_workflow_holds(engine: &Arc<Engine>, workflow_id: &str) {
+    if engine.output_store().is_persistent() {
+        let _ = engine.output_store().release_dependency_holds_for_workflow(workflow_id);
+    }
+}
 fn cancel(engine: &Arc<Engine>, ids: &[Value]) {
     for id in ids {
         if let Some(id) = id.as_str() {
@@ -56,6 +119,7 @@ pub fn run(engine: Arc<Engine>, run: Arc<Mutex<Value>>) {
                     s["_current"].as_array().map(Vec::as_slice).unwrap_or(&[]),
                 );
             }
+            release_workflow_holds(&engine, snapshot["id"].as_str().unwrap_or(""));
             return;
         }
         if snapshot["status"] == "cancelled" || snapshot["_cancel"] == true {
@@ -78,6 +142,7 @@ pub fn run(engine: Arc<Engine>, run: Arc<Mutex<Value>>) {
                 v["status"] = json!("cancelled");
                 let _ = crate::workflows::persist(&v);
             }
+            release_workflow_holds(&engine, snapshot["id"].as_str().unwrap_or(""));
             return;
         }
         if steps
@@ -114,6 +179,7 @@ pub fn run(engine: Arc<Engine>, run: Arc<Mutex<Value>>) {
                 }
                 v["finishedAt"] = json!(stamp());
             });
+            release_workflow_holds(&engine, snapshot["id"].as_str().unwrap_or(""));
             return;
         }
         for (i, step) in steps.iter().enumerate() {
@@ -150,11 +216,15 @@ pub fn run(engine: Arc<Engine>, run: Arc<Mutex<Value>>) {
                         v["steps"][i]["status"] = json!("skipped");
                         v["steps"][i]["error"] = json!("dependency_not_completed");
                     });
+                    release_step_holds(&engine, snapshot["id"].as_str().unwrap_or(""), step["id"].as_str().unwrap_or(""));
                     continue;
                 }
                 if !ready {
                     continue;
                 }
+                // Preserve independent holds on completed needs' outputs
+                // before this step runs (#872); persisted in _outputDeps.
+                let hold_entries = acquire_step_holds(&engine, snapshot["id"].as_str().unwrap_or(""), step, &steps);
                 let items = step["foreach"]
                     .as_array()
                     .cloned()
@@ -230,6 +300,17 @@ pub fn run(engine: Arc<Engine>, run: Arc<Mutex<Value>>) {
                         }
                         s["taskIds"].as_array_mut().unwrap().extend(ids.clone());
                         s["_current"] = json!(ids);
+                        if !hold_entries.is_empty() {
+                            if !s["_outputDeps"].is_array() {
+                                s["_outputDeps"] = json!([]);
+                            }
+                            let arr = s["_outputDeps"].as_array_mut().unwrap();
+                            for e in &hold_entries {
+                                if !arr.iter().any(|x| x["objectId"] == e["objectId"] && x["fromStep"] == e["fromStep"]) {
+                                    arr.push(e.clone());
+                                }
+                            }
+                        }
                         if !s["attemptTimes"].is_array() {
                             s["attemptTimes"] = json!([]);
                         }
@@ -243,6 +324,8 @@ pub fn run(engine: Arc<Engine>, run: Arc<Mutex<Value>>) {
                     cancel(&engine, &cancel_ids);
                 }
             } else if status == "running" {
+                // Recovery: re-establish persisted dependency holds.
+                reacquire_persisted_holds(&engine, snapshot["id"].as_str().unwrap_or(""), step);
                 let ids = step["_current"].as_array().cloned().unwrap_or_default();
                 let tasks: Vec<_> = ids
                     .iter()
@@ -334,6 +417,15 @@ pub fn run(engine: Arc<Engine>, run: Arc<Mutex<Value>>) {
                         s["finishedAt"] = json!(stamp());
                     }
                 });
+                // A finished step releases its incoming dependency holds;
+                // downstream steps acquire their own when they start.
+                let now_terminal = {
+                    let cur = run.lock().unwrap();
+                    terminal(cur["steps"][i]["status"].as_str().unwrap_or(""))
+                };
+                if now_terminal {
+                    release_step_holds(&engine, snapshot["id"].as_str().unwrap_or(""), step["id"].as_str().unwrap_or(""));
+                }
             }
         }
         thread::sleep(Duration::from_millis(100));

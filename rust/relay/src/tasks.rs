@@ -6,26 +6,26 @@ pub fn tools() -> Vec<Value> {
         ("list_agents", "List registered agents", json!({}), vec![]),
         (
             "delegate",
-            "Submit a task to an agent; optionally wait for completion. Supply a stable requestId for each task so an uncertain network failure can be recovered by retrying with the same requestId without creating a duplicate.",
-            json!({"agentId":{"type":"string"},"input":{"type":"string"},"sessionId":{"type":"string"},"requestId":{"type":"string"},"timeoutMs":{"type":"integer","minimum":1},"cwd":{"type":"string"},"options":{"type":"object","additionalProperties":{"type":"string"}},"readOnly":{"type":"boolean"},"waitMs":{"type":"integer","minimum":1},"notify":{"type":"string","enum":["automatic","silent","completion","failure","attention","all"]},"urgency":{"type":"string","enum":["routine","urgent"]}}),
+            "Submit a task to an agent; optionally wait for completion. Supply a stable requestId for each task so an uncertain network failure can be recovered by retrying with the same requestId without creating a duplicate. For large reports pass inputReferences (output reference ids) with a short input instead of copying bodies into the prompt.",
+            json!({"agentId":{"type":"string"},"input":{"type":"string"},"inputReferences":{"type":"array","items":{"type":"string"}},"sessionId":{"type":"string"},"requestId":{"type":"string"},"timeoutMs":{"type":"integer","minimum":1},"cwd":{"type":"string"},"options":{"type":"object","additionalProperties":{"type":"string"}},"readOnly":{"type":"boolean"},"waitMs":{"type":"integer","minimum":1},"notify":{"type":"string","enum":["automatic","silent","completion","failure","attention","all"]},"urgency":{"type":"string","enum":["routine","urgent"]}}),
             vec!["agentId", "input"],
         ),
         (
             "get_task",
             "Read a task",
-            json!({"taskId":{"type":"string"},"includeInput":{"type":"boolean"}}),
+            json!({"taskId":{"type":"string"},"includeInput":{"type":"boolean"},"includeOutput":{"type":"boolean"}}),
             vec!["taskId"],
         ),
         (
             "list_tasks",
             "List tasks with optional filters",
-            json!({"sessionId":{"type":"string"},"status":{"type":"string","enum":["queued","running","completed","failed","cancelled","timed_out"]},"limit":{"type":"integer","minimum":1}}),
+            json!({"sessionId":{"type":"string"},"includeOutput":{"type":"string","enum":["true","false"]},"status":{"type":"string","enum":["queued","running","completed","failed","cancelled","timed_out"]},"limit":{"type":"integer","minimum":1}}),
             vec![],
         ),
         (
             "wait_task",
             "Read a task, optionally waiting for completion",
-            json!({"taskId":{"type":"string"},"maxWaitMs":{"type":"integer","minimum":1}}),
+            json!({"taskId":{"type":"string"},"maxWaitMs":{"type":"integer","minimum":1},"includeOutput":{"type":"boolean"}}),
             vec!["taskId"],
         ),
         (
@@ -39,6 +39,24 @@ pub fn tools() -> Vec<Value> {
             "Read delegation usage for a scope",
             json!({"workspace":{"type":"string"},"sessionId":{"type":"string"},"taskId":{"type":"string"}}),
             vec![],
+        ),
+        (
+            "inspect_output",
+            "Inspect a task output reference: size, type, version, completeness and expiry. Call before reading pages.",
+            json!({"refId":{"type":"string","minLength":1,"maxLength":128}}),
+            vec!["refId"],
+        ),
+        (
+            "read_output_page",
+            "Read one bounded byte page of a task output. Offsets/limits are bytes. Concatenate contentBase64 across pages before decoding; a page may split a UTF-8 sequence. Follow nextOffset until eof.",
+            json!({"refId":{"type":"string","minLength":1,"maxLength":128},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1}}),
+            vec!["refId"],
+        ),
+        (
+            "preview_task",
+            "Preview a task submission without launching it: actual/allowed/overBy bytes for the selected adapter, refusal if any, selected reference metadata, and the delivery plan. Use before submitting large inline inputs.",
+            json!({"agentId":{"type":"string"},"input":{"type":"string"},"inputReferences":{"type":"array","items":{"type":"string"}},"readOnly":{"type":"boolean"},"cwd":{"type":"string"},"options":{"type":"object","additionalProperties":{"type":"string"}}}),
+            vec!["agentId", "input"],
         ),
         (
             "get_delegation_policy",
@@ -67,6 +85,14 @@ pub(crate) fn read_task(
     include_input: bool,
     wait_ms: u64,
 ) -> Result<Value, client::RequestError> {
+    read_task_output(task_id, include_input, wait_ms, true)
+}
+pub(crate) fn read_task_output(
+    task_id: &str,
+    include_input: bool,
+    wait_ms: u64,
+    include_output: bool,
+) -> Result<Value, client::RequestError> {
     if !valid_task_id(task_id) {
         return Err("invalid task id".into());
     }
@@ -76,6 +102,9 @@ pub(crate) fn read_task(
     }
     if include_input {
         query.push("includeInput=true".into());
+    }
+    if !include_output {
+        query.push("includeOutput=false".into());
     }
     let path = format!(
         "/v1/tasks/{}{}",
@@ -147,7 +176,8 @@ pub fn call(name: &str, args: &Map<String, Value>, schema: &Value) -> Result<Val
                     k,
                     if k == "workspace" {
                         4096
-                    } else if ["agentId", "taskId", "sessionId", "requestId"].contains(&k.as_str())
+                    } else if ["agentId", "taskId", "sessionId", "requestId", "refId"]
+                        .contains(&k.as_str())
                     {
                         128
                     } else {
@@ -162,7 +192,12 @@ pub fn call(name: &str, args: &Map<String, Value>, schema: &Value) -> Result<Val
                 }
             }
             "integer" => {
-                if v.as_u64().filter(|n| *n > 0).is_none() {
+                let ok = if k == "offset" {
+                    v.as_u64().is_some()
+                } else {
+                    v.as_u64().filter(|n| *n > 0).is_some()
+                };
+                if !ok {
                     return Err(invalid(format!("{k} must be a positive integer")));
                 }
             }
@@ -210,7 +245,36 @@ pub fn call(name: &str, args: &Map<String, Value>, schema: &Value) -> Result<Val
             wait = args.get("maxWaitMs").and_then(Value::as_u64).unwrap_or(0);
             ("GET", String::new())
         }
+        "preview_task" => ("POST", "/v1/tasks/preview".into()),
         "cancel_task" => ("DELETE", format!("/v1/tasks/{}", id())),
+        "inspect_output" => (
+            "GET",
+            format!(
+                "/v1/output-references/{}/metadata",
+                enc(args["refId"].as_str().unwrap())
+            ),
+        ),
+        "read_output_page" => {
+            let mut q = Vec::new();
+            if let Some(o) = args.get("offset") {
+                q.push(format!("offset={}", o.as_u64().unwrap()));
+            }
+            if let Some(l) = args.get("limit") {
+                q.push(format!("limit={}", l.as_u64().unwrap()));
+            }
+            (
+                "GET",
+                format!(
+                    "/v1/output-references/{}{}",
+                    enc(args["refId"].as_str().unwrap()),
+                    if q.is_empty() {
+                        String::new()
+                    } else {
+                        format!("?{}", q.join("&"))
+                    }
+                ),
+            )
+        }
         "list_tasks" => {
             if let Some(s) = args.get("status") {
                 if ![
@@ -303,14 +367,16 @@ pub fn call(name: &str, args: &Map<String, Value>, schema: &Value) -> Result<Val
     };
     let asked = wait;
     let response = match name {
-        "get_task" => read_task(
+        "get_task" => read_task_output(
             args["taskId"].as_str().unwrap(),
             args.get("includeInput") == Some(&json!(true)),
             0,
+            args.get("includeOutput") != Some(&json!(false)),
         ),
         "wait_task" => waiting(&mut wait, |ms| {
-            read_task(args["taskId"].as_str().unwrap(), false, ms)
+            read_task_output(args["taskId"].as_str().unwrap(), false, ms, args.get("includeOutput") != Some(&json!(false)))
         }),
+        "preview_task" => client::task_request(method, &path, Some(&body), 0),
         "delegate" => waiting(&mut wait, |ms| {
             let mut body = body.clone();
             if ms > 0 {
@@ -361,7 +427,7 @@ mod tests {
     use super::*;
     #[test]
     fn schemas_and_validation() {
-        assert_eq!(tools().len(), 8);
+        assert_eq!(tools().len(), 11);
         assert!(call("delegate", &Map::new(), &tools()[1]).is_err());
         assert!(call(
             "list_agents",

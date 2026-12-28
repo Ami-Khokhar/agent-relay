@@ -1258,6 +1258,8 @@ fn route_api(
         crate::remote_tasks::route_owner(method, path, &body, is_owner)
     } else if path == "/v1/workspace" || path == "/v1/events/inbox" {
         crate::workspace::route(method, path, query, is_owner)
+    } else if path == "/v1/output-references" || path.starts_with("/v1/output-references/") {
+        route_output_references(method, path, query, &body, auth, is_owner, engine)
     } else if path == "/v1/teams" || path.starts_with("/v1/teams/") {
         let mut result = route_teams(method, path, query, &body, auth, is_owner, context);
         if result.0 == 200 || result.0 == 201 {
@@ -1367,6 +1369,240 @@ fn route_api(
             if is_owner { None } else { auth },
         )
     }
+}
+
+fn output_error(e: String) -> RouteResult {
+    let code = if e.starts_with("forbidden") {
+        403
+    } else if e.starts_with("not_found") {
+        404
+    } else if e.starts_with("conflict") {
+        409
+    } else if e.starts_with("expired") {
+        410
+    } else if e.starts_with("quota_exceeded") {
+        413
+    } else if e.starts_with("invalid_request") {
+        400
+    } else {
+        500
+    };
+    (code, json!({"error": e.split(':').next().unwrap_or("store_error")}))
+}
+
+/// #871 reference API. Creating a reference is owner-only; reading checks the
+/// authenticated principal against the reference scope server-side. An object
+/// or reference ID alone never grants access. See rust/relay/README.md.
+fn route_output_references(
+    method: &str,
+    path: &str,
+    query: &BTreeMap<String, String>,
+    body: &Value,
+    auth: Option<&str>,
+    is_owner: bool,
+    engine: &Arc<crate::engine::Engine>,
+) -> RouteResult {
+    let store = engine.output_store();
+    if path == "/v1/output-references" {
+        if method != "POST" {
+            return (405, json!({"error":"method_not_allowed"}));
+        }
+        if !is_owner {
+            return (403, json!({"error":"forbidden"}));
+        }
+        let obj = match body.as_object() {
+            Some(o) if o.keys().all(|k| ["objectId", "taskId", "attemptId", "scopeKind", "scopeId", "retention", "retentionKind", "ttlSeconds"].contains(&k.as_str())) => o,
+            _ => return (400, json!({"error":"invalid_request"})),
+        };
+        // Optional per-reference retention (#872): {retention:{kind,ttlSeconds}}
+        // or top-level retentionKind+ttlSeconds. Absent = store default
+        // (persistent: ttl_seconds 86400 from completion; transient: transient).
+        let retention = {
+            let parsed = if let Some(ret) = obj.get("retention") {
+                let kind = ret.get("kind").and_then(Value::as_str);
+                let ttl = ret.get("ttlSeconds").and_then(Value::as_u64);
+                match kind {
+                    Some(k) => Some(crate::output_store::Retention::parse(k, ttl)),
+                    None => Some(Err("invalid_request: retention.kind required".into())),
+                }
+            } else if let Some(k) = obj.get("retentionKind").and_then(Value::as_str) {
+                Some(crate::output_store::Retention::parse(k, obj.get("ttlSeconds").and_then(Value::as_u64)))
+            } else {
+                None
+            };
+            match parsed {
+                Some(Err(e)) => return output_error(e),
+                Some(Ok(r)) => Some(r),
+                None => None,
+            }
+        };
+        let (Some(kind), Some(scope_id)) = (obj.get("scopeKind").and_then(Value::as_str), obj.get("scopeId").and_then(Value::as_str)) else {
+            return (400, json!({"error":"invalid_request"}));
+        };
+        let object_id = if let Some(id) = obj.get("objectId").and_then(Value::as_str) {
+            id.to_owned()
+        } else if let (Some(task), Some(attempt)) = (obj.get("taskId").and_then(Value::as_str), obj.get("attemptId").and_then(Value::as_str)) {
+            match store.get_by_task_attempt(task, attempt) {
+                Ok(Some(m)) => m.object_id,
+                Ok(None) => return (404, json!({"error":"not_found"})),
+                Err(e) => return output_error(e),
+            }
+        } else {
+            return (400, json!({"error":"invalid_request"}));
+        };
+        let created = match retention {
+            Some(ret) => store.create_reference_for(&object_id, kind, scope_id, ret, &crate::output_store::Principal::owner()),
+            None => store.create_reference(&object_id, kind, scope_id, "owner"),
+        };
+        return match created {
+            Ok(r) => match store.resolve(&r.ref_id, &crate::output_store::Principal::owner()) {
+                Ok((r, m)) => (201, r.to_json(&m)),
+                Err(e) => output_error(e),
+            },
+            Err(e) => output_error(e),
+        };
+    }
+    // Owner-only retention administration (#872): cleanup sweep and
+    // per-reference pin/unpin/extend/remove. Workers and delegators are
+    // rejected by the store itself; these routes additionally require owner
+    // auth so the refusal is identical for every caller.
+    if path == "/v1/output-references/cleanup" {
+        if method != "POST" {
+            return (405, json!({"error":"method_not_allowed"}));
+        }
+        if !is_owner {
+            return (403, json!({"error":"forbidden"}));
+        }
+        return match store.cleanup() {
+            Ok(rep) => (200, rep.to_json()),
+            Err(e) => output_error(e),
+        };
+    }
+    if let Some(rest) = path.strip_prefix("/v1/output-references/") {
+        let mut parts = rest.split('/');
+        let (head, tail) = (parts.next().unwrap_or(""), parts.next());
+        if !head.is_empty() && tail.is_none() && method == "DELETE" {
+            if !is_owner {
+                return (403, json!({"error":"forbidden"}));
+            }
+            return match store.remove_reference(head, &crate::output_store::Principal::owner()) {
+                Ok(()) => (200, json!({"removed":true,"refId":head})),
+                Err(e) => output_error(e),
+            };
+        }
+        if !head.is_empty() && matches!(tail, Some("pin" | "unpin" | "extend")) && method == "POST" {
+            if !is_owner {
+                return (403, json!({"error":"forbidden"}));
+            }
+            let owner = crate::output_store::Principal::owner();
+            let ttl = body.get("ttlSeconds").and_then(Value::as_u64);
+            let result = match tail.unwrap() {
+                "pin" => store.pin_reference(head, &owner),
+                "unpin" => store.unpin_reference(head, &owner, ttl),
+                _ => match ttl {
+                    Some(s) => store.extend_reference(head, &owner, s),
+                    None => return (400, json!({"error":"invalid_request"})),
+                },
+            };
+            return match result {
+                Ok(r) => match store.resolve(&r.ref_id, &owner) {
+                    Ok((r, m)) => (200, r.to_json(&m)),
+                    Err(e) => output_error(e),
+                },
+                Err(e) => output_error(e),
+            };
+        }
+    }
+    // Principals re-derived per request: owner, delegator of the caller's
+    // task, task/<own>, worker/<own>, team worker/<participant>.
+    let mut principals: Vec<crate::output_store::Principal> = Vec::new();
+    if is_owner {
+        principals.push(crate::output_store::Principal::owner());
+    } else if let Some(token) = auth {
+        if let Some((_, participant)) = engine.team_scope(token) {
+            if let Ok(pr) = crate::output_store::Principal::new("worker", &participant) {
+                principals.push(pr);
+            }
+        }
+        if let Some(task_id) = engine.delegator_for_token(token) {
+            for kind in ["task", "worker"] {
+                if let Ok(pr) = crate::output_store::Principal::new(kind, &task_id) {
+                    principals.push(pr);
+                }
+            }
+            if let Some(d) = engine.task_delegator_for_token(token) {
+                if let Ok(pr) = crate::output_store::Principal::new("delegator", &d) {
+                    principals.push(pr);
+                }
+            }
+        }
+    }
+    serve_output_get(&store, method, path, query, &principals)
+}
+
+fn serve_output_get(
+    store: &crate::output_store::OutputStore,
+    method: &str,
+    path: &str,
+    query: &BTreeMap<String, String>,
+    principals: &[crate::output_store::Principal],
+) -> RouteResult {
+    let rest = path.strip_prefix("/v1/output-references/").unwrap_or("");
+    let (ref_id, inspect_only) = if let Some(id) = rest.strip_suffix("/metadata") {
+        (id, true)
+    } else if let Some(id) = rest.strip_suffix("/inspect") {
+        (id, true)
+    } else {
+        (rest, false)
+    };
+    if method != "GET" || ref_id.is_empty() || ref_id.contains('/') {
+        return (405, json!({"error":"method_not_allowed"}));
+    }
+    if principals.is_empty() {
+        return (401, json!({"error":"unauthorized"}));
+    }
+    let parse_q = |k: &str| -> Result<Option<u64>, RouteResult> {
+        match query.get(k) {
+            None => Ok(None),
+            Some(v) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) => v
+                .parse::<u64>()
+                .map(Some)
+                .map_err(|_| (400, json!({"error":"invalid_request"}))),
+            Some(_) => Err((400, json!({"error":"invalid_request"}))),
+        }
+    };
+    let (offset, limit) = match (parse_q("offset"), parse_q("limit")) {
+        (Ok(o), Ok(l)) => (o.unwrap_or(0), l.unwrap_or(crate::output_store::DEFAULT_PAGE as u64)),
+        (Err(e), _) | (_, Err(e)) => return e,
+    };
+    if inspect_only {
+        let mut last_err: Option<String> = None;
+        for pr in principals {
+            match store.inspect(ref_id, pr) {
+                Ok((r, m)) => return (200, r.to_json(&m)),
+                Err(e) => { if !e.starts_with("forbidden") { return output_error(e); } last_err = Some(e); }
+            }
+        }
+        let _ = last_err;
+        return (403, json!({"error":"forbidden"}));
+    }
+    for pr in principals {
+        match store.read_page(ref_id, pr, offset, limit as usize) {
+            Ok(page) => {
+                let mut v = page.to_json();
+                if page.offset == 0 && page.eof {
+                    v["content"] = json!(String::from_utf8_lossy(&page.bytes));
+                }
+                return (200, v);
+            }
+            Err(e) => {
+                if !e.starts_with("forbidden") {
+                    return output_error(e);
+                }
+            }
+        }
+    }
+    (403, json!({"error":"forbidden"}))
 }
 
 fn route_teams(
@@ -2362,6 +2598,51 @@ mod tests {
         drop((first, third, replacement));
         assert!(counts.lock().unwrap().is_empty());
     }
+
+    #[test]
+    fn output_reference_routes_page_inspect_and_deny() {
+        let dir = std::env::temp_dir().join(format!("relay-out-route-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::output_store::OutputStore::open_with(&dir, crate::output_store::Mode::Persistent, 1 << 20).unwrap();
+        let body = "héllo😀 world";
+        let m = store.publish_typed("t1", "a1", "boss", body.as_bytes(), false, "text/plain; charset=utf-8", None).unwrap();
+        let r = store.create_reference(&m.object_id, "task", "reader1", "owner").unwrap();
+        let owner = vec![crate::output_store::Principal::owner()];
+        let q = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<_, _>>();
+        let (code, v) = serve_output_get(&store, "GET", &format!("/v1/output-references/{}/metadata", r.ref_id), &q(&[]), &owner);
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v["byteLen"], json!(body.len() as u64));
+        assert_eq!(v["contentType"], json!("text/plain; charset=utf-8"));
+        assert_eq!(v["version"], json!(m.object_id));
+        assert!(v.get("contentBase64").is_none());
+        assert!(!v.to_string().contains(&dir.to_string_lossy().to_string()));
+        let mut got = Vec::new();
+        let mut next: Option<u64> = Some(0);
+        while let Some(off) = next {
+            let (code, v) = serve_output_get(&store, "GET", &format!("/v1/output-references/{}", r.ref_id), &q(&[("offset", &off.to_string()), ("limit", "2")]), &owner);
+            assert_eq!(code, 200, "{v}");
+            use base64::Engine as _;
+            got.extend(base64::engine::general_purpose::STANDARD.decode(v["contentBase64"].as_str().unwrap()).unwrap());
+            next = v["nextOffset"].as_u64();
+        }
+        assert_eq!(got, body.as_bytes());
+        for (pairs, want) in [(vec![("limit", "0")], 400), (vec![("offset", "-1")], 400), (vec![("offset", "abc")], 400), (vec![("offset", "9999"), ("limit", "2")], 400)] {
+            let (code, _) = serve_output_get(&store, "GET", &format!("/v1/output-references/{}", r.ref_id), &q(&pairs), &owner);
+            assert_eq!(code, want, "{pairs:?}");
+        }
+        let (code, v) = serve_output_get(&store, "GET", &format!("/v1/output-references/{}", r.ref_id), &q(&[("offset", &body.len().to_string())]), &owner);
+        assert_eq!((code, v["eof"].clone(), v["bytesReturned"].clone()), (200, json!(true), json!(0)));
+        let (code, _) = serve_output_get(&store, "GET", &format!("/v1/output-references/{}", r.ref_id), &q(&[]), &[]);
+        assert_eq!(code, 401);
+        let stranger = vec![crate::output_store::Principal::new("task", "other").unwrap()];
+        let (code, _) = serve_output_get(&store, "GET", &format!("/v1/output-references/{}/metadata", r.ref_id), &q(&[]), &stranger);
+        assert_eq!(code, 403);
+        store.revoke_reference(&r.ref_id).unwrap();
+        let (code, v) = serve_output_get(&store, "GET", &format!("/v1/output-references/{}", r.ref_id), &q(&[("offset", "0")]), &owner);
+        assert_eq!(code, 403, "{v}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn blocking_classification_covers_all_wait_forms() {
         let query = |pairs: &[(&str, &str)]| {
