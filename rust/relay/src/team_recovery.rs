@@ -311,7 +311,7 @@ pub fn note_successor(state: &Path, run: &str, assignment: &str, prior: &str, su
     let db = crate::team_db::open_write(state.join("teams.sqlite3")).map_err(|e| e.to_string())?;
     ensure_schema_tx(&db)?;
     let generation: Option<i64> = db.query_row("SELECT authorization_generation FROM attempts WHERE id=?", [successor], |r| r.get(0)).ok();
-    db.execute("UPDATE team_recovery_offers SET state='successor_created',successor_attempt_id=?,authorization_generation=?,retries_used=retries_used+1,updated=? WHERE attempt_id=? AND state!='cancelled'", params![successor, generation, now, prior]).map_err(|e| e.to_string())?;
+    db.execute("UPDATE team_recovery_offers SET state='successor_created',successor_attempt_id=?,authorization_generation=?,retries_used=retries_used+1,updated=? WHERE attempt_id=? AND state NOT IN ('cancelled','successor_created')", params![successor, generation, now, prior]).map_err(|e| e.to_string())?;
     Ok(fetch_offer(&db, prior))
 }
 /// Eligibility snapshot reused by `auto_resume`, `team_resume` and E9 (#882).
@@ -345,17 +345,36 @@ pub fn resume_gate(state: &Path, run: &str, assignment: &str, prior: &str, autom
     if offer["attemptId"] != prior { return None; }
     let refuse = |code: &str, msg: &str| Some((409, json!({"error":code,"message":msg})));
     if elig["cancelled"] == true { return refuse("recovery_cancelled", "Recovery was cancelled by the owner; no successor may be created"); }
+    if offer["state"] == "declined" { return refuse("recovery_declined", "Owner declined recovery for this attempt"); }
     if elig["sideEffectStatus"] == "ambiguous" { return refuse("recovery_reconciliation_required", "Attempt may have performed an ambiguous side effect; reconcile before retry"); }
     if elig["sideEffectStatus"] == "reconciled_completed" || offer["state"] == "reconciled_completed" { return refuse("recovery_side_effect_completed", "Side effect already completed; a successor would duplicate it"); }
     if elig["retriesExhausted"] == true { return refuse("recovery_exhausted", "Recovery retry bound exhausted"); }
     let stop_ok = ["confirmed_stopped", "isolated"].contains(&offer["stopStatus"].as_str().unwrap_or(""));
     let confirmed_failure = offer["outcome"] == "confirmed_failure";
     if automatic && !stop_ok && !confirmed_failure { return refuse("recovery_stop_unconfirmed", "Confirm the prior attempt stopped or isolate it before a writable successor"); }
-    if !automatic && !stop_ok && !confirmed_failure && offer["state"] == "needs_owner" {
+    if !automatic && !stop_ok && !confirmed_failure {
         // Owner-initiated legacy resume is itself an owner decision, but a
         // recovery offer already engaged the safety gate: stop must be proven.
         return refuse("recovery_stop_unconfirmed", "Confirm the prior attempt stopped or isolate it before a writable successor");
     }
+    None
+}
+pub fn resume_gate_transaction(db: &rusqlite::Connection, prior: &str) -> Option<(u16, Value)> {
+    let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_recovery_offers')", [], |r| r.get(0)).unwrap_or(false);
+    if !exists { return None; }
+    let offer = fetch_offer(db, prior)?;
+    let refuse = |code: &str, msg: &str| Some((409, json!({"error":code,"message":msg})));
+    match offer["state"].as_str().unwrap_or("") {
+        "cancelled" => return refuse("recovery_cancelled", "Recovery was cancelled by the owner"),
+        "declined" => return refuse("recovery_declined", "Owner declined recovery"),
+        "reconciled_completed" => return refuse("recovery_side_effect_completed", "Side effect already completed"),
+        _ => {}
+    }
+    if offer["sideEffectStatus"] == "ambiguous" { return refuse("recovery_reconciliation_required", "Reconcile the side effect before retry"); }
+    if offer["sideEffectStatus"] == "reconciled_completed" { return refuse("recovery_side_effect_completed", "Side effect already completed"); }
+    let policy = crate::preferences::recovery_policy(None, None, None).unwrap_or_else(|_| crate::preferences::default_recovery());
+    if offer["retriesUsed"].as_i64().unwrap_or(0) >= policy["maxRetries"].as_i64().unwrap_or(1) { return refuse("recovery_exhausted", "Recovery retry bound exhausted"); }
+    if !["confirmed_stopped", "isolated"].contains(&offer["stopStatus"].as_str().unwrap_or("")) && offer["outcome"] != "confirmed_failure" { return refuse("recovery_stop_unconfirmed", "Confirm the prior attempt stopped or isolate it"); }
     None
 }
 fn err409(code: &str, msg: &str) -> (u16, Value) { (409, json!({"error":code,"message":msg})) }
@@ -416,7 +435,7 @@ fn check_session(state: &Path, body: &Value, agent_id: &str, entry: &Value) -> O
         Err(_) => Some(err409("session_unavailable", "Session binding unavailable")),
     }
 }
-fn create_successor(state: &Path, run: &str, assignment: &str, prior_attempt: &str, participant_id: &str, request: &str, registry: &[Value], expected_provider: Option<&str>, expected_model: Option<&str>, session_id: Option<&str>, now: f64) -> Result<(Value, bool), (u16, Value)> {
+fn create_successor(state: &Path, run: &str, assignment: &str, prior_attempt: &str, participant_id: &str, request: &str, registry: &[Value], expected_provider: Option<&str>, expected_model: Option<&str>, session_id: Option<&str>, max_retries: i64, now: f64) -> Result<(Value, bool), (u16, Value)> {
     let path = state.join("teams.sqlite3");
     let mut db = crate::team_db::open_write(&path).map_err(|e| (500, json!({"error":"internal_error","message":e.to_string()})))?;
     ensure_schema_tx(&db).map_err(|e| (500, json!({"error":"internal_error","message":e})))?;
@@ -425,6 +444,17 @@ fn create_successor(state: &Path, run: &str, assignment: &str, prior_attempt: &s
     let attempts = view["attempts"].as_array().ok_or_else(|| (500, json!({"error":"internal_error"})))?;
     if let Some(succ) = attempts.iter().find(|v| v["replaces_attempt_id"] == prior_attempt) { return Ok((succ.clone(), false)); }
     let prior = attempts.iter().find(|v| v["id"] == prior_attempt && v["assignment_id"] == assignment).ok_or_else(|| (404, json!({"error":"attempt_not_found"})))?.clone();
+    let offer = fetch_offer(&tx, prior_attempt).ok_or_else(|| err409("recovery_offer_not_found", "Recovery offer no longer exists"))?;
+    match offer["state"].as_str().unwrap_or("") {
+        "cancelled" => return Err(err409("recovery_cancelled", "Recovery was cancelled by the owner")),
+        "declined" => return Err(err409("recovery_declined", "Owner declined recovery for this attempt")),
+        "reconciled_completed" => return Err(err409("recovery_side_effect_completed", "Side effect already completed")),
+        _ => {}
+    }
+    if offer["sideEffectStatus"] == "ambiguous" { return Err(err409("recovery_reconciliation_required", "Ambiguous side effect must be reconciled before retry")); }
+    if offer["sideEffectStatus"] == "reconciled_completed" { return Err(err409("recovery_side_effect_completed", "Side effect already completed")); }
+    if offer["retriesUsed"].as_i64().unwrap_or(0) >= max_retries { return Err(err409("recovery_exhausted", "Recovery retry bound exhausted")); }
+    if !["confirmed_stopped", "isolated"].contains(&offer["stopStatus"].as_str().unwrap_or("")) && prior["outcome"] != "confirmed_failure" { return Err(err409("recovery_stop_unconfirmed", "Confirm the prior attempt stopped or isolate it before a writable successor")); }
     if prior["outcome"] == "succeeded" || prior["status"] == "completed" { return Err(err409("attempt_already_succeeded", "A succeeded attempt cannot be superseded")); }
     if prior["status"] == "cancelled" { return Err(err409("recovery_cancelled", "Cancelled attempts cannot be recovered")); }
     if view["closed"] == true { return Err(err409("run_closed", "Closed team runs cannot create a successor attempt")); }
@@ -486,7 +516,7 @@ pub fn decide_with_policy(state: &Path, registry: &[Value], run: &str, body: &Va
             let _ = ensure_schema_tx(&db);
             let sets: Vec<String> = fields.iter().enumerate().map(|(i, (k, _))| format!("{k}=?{}", i + 1)).collect();
             let n = fields.len();
-            let sql = format!("UPDATE team_recovery_offers SET {},updated=?{} WHERE attempt_id=?{}", sets.join(","), n + 1, n + 2);
+            let sql = format!("UPDATE team_recovery_offers SET {},updated=?{} WHERE attempt_id=?{} AND state != 'successor_created'", sets.join(","), n + 1, n + 2);
             let mut wire: Vec<rusqlite::types::Value> = Vec::new();
             for (_, v) in fields {
                 wire.push(match v { Value::String(s) => rusqlite::types::Value::Text(s.clone()), Value::Number(num) => num.as_i64().map(rusqlite::types::Value::Integer).unwrap_or(rusqlite::types::Value::Real(num.as_f64().unwrap_or(0.0))), Value::Bool(b) => rusqlite::types::Value::Integer(if *b { 1 } else { 0 }), _ => rusqlite::types::Value::Null });
@@ -529,10 +559,12 @@ pub fn decide_with_policy(state: &Path, registry: &[Value], run: &str, body: &Va
             match outcome {
                 Some("completed") => {
                     let o = update_offer(&[("side_effect_status", json!("reconciled_completed")), ("state", json!("reconciled_completed"))]);
+                    if o["state"] == "successor_created" { return err409("recovery_already_resolved", "A successor already exists"); }
                     (200, json!({"offer":o,"action":action,"sideEffectOutcome":"completed","successorAllowed":false}))
                 }
                 Some("not_performed") => {
                     let o = update_offer(&[("side_effect_status", json!("reconciled_not_performed")), ("state", json!("needs_owner"))]);
+                    if o["state"] == "successor_created" { return err409("recovery_already_resolved", "A successor already exists"); }
                     (200, json!({"offer":o,"action":action,"sideEffectOutcome":"not_performed","successorAllowed":true}))
                 }
                 _ => (400, json!({"error":"invalid_request","message":"sideEffectOutcome must be completed or not_performed"})),
@@ -542,6 +574,7 @@ pub fn decide_with_policy(state: &Path, registry: &[Value], run: &str, body: &Va
             if offer["state"] == "successor_created" { return err409("recovery_already_resolved", "A successor already exists; cancellation cannot remove it"); }
             let new_state = if action == "cancel" { "cancelled" } else { "declined" };
             let o = update_offer(&[("state", json!(new_state))]);
+            if o["state"] == "successor_created" { return err409("recovery_already_resolved", "A successor already exists"); }
             (200, json!({"offer":o,"action":action}))
         }
         "retry_same" | "same_agent_retry" | "fallback" | "handoff" | "manual_handoff" => {
@@ -597,7 +630,7 @@ pub fn decide_with_policy(state: &Path, registry: &[Value], run: &str, body: &Va
             let expected_provider = body.get("provider").and_then(Value::as_str);
             let expected_model = body.get("model").and_then(Value::as_str);
             let session_id = body.get("sessionId").and_then(Value::as_str);
-            match create_successor(state, run, assignment, &prior_attempt, &participant_id, &request_id, registry, expected_provider, expected_model, session_id, now) {
+            match create_successor(state, run, assignment, &prior_attempt, &participant_id, &request_id, registry, expected_provider, expected_model, session_id, max_retries, now) {
                 Ok((attempt, is_new)) => {
                     let o = fetch(state).unwrap_or(offer.clone());
                     let status = if is_new { 202 } else { 200 };
@@ -743,6 +776,34 @@ mod tests {
     }
     fn attempt_count(db: &rusqlite::Connection) -> i64 {
         db.query_row("SELECT count(*) FROM attempts", [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn successor_transaction_rechecks_owner_decision_and_legacy_gate() {
+        for (state, side, expected) in [
+            ("cancelled", "none", "recovery_cancelled"),
+            ("declined", "none", "recovery_declined"),
+            ("needs_owner", "ambiguous", "recovery_reconciliation_required"),
+            ("needs_owner", "reconciled_completed", "recovery_side_effect_completed"),
+        ] {
+            let (dir, db) = recovery_fixture();
+            record_offer(&dir, "run", "assignment", "prior", 2000.0).unwrap();
+            db.execute("UPDATE team_recovery_offers SET state=?,side_effect_status=?,stop_status='isolated' WHERE attempt_id='prior'", params![state, side]).unwrap();
+            let result = create_successor(&dir, "run", "assignment", "prior", "worker", "request", &registry_e8(), None, None, None, 1, 2001.0);
+            assert_eq!(result.unwrap_err().1["error"], expected);
+            assert_eq!(attempt_count(&db), 1);
+            if state == "declined" {
+                assert_eq!(resume_gate(&dir, "run", "assignment", "prior", false).unwrap().1["error"], "recovery_declined");
+            }
+            drop(db);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        let (dir, db) = recovery_fixture();
+        record_offer(&dir, "run", "assignment", "prior", 2000.0).unwrap();
+        db.execute("UPDATE team_recovery_offers SET state='exhausted' WHERE attempt_id='prior'", []).unwrap();
+        assert_eq!(resume_gate(&dir, "run", "assignment", "prior", false).unwrap().1["error"], "recovery_stop_unconfirmed");
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

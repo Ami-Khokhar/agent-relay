@@ -81,6 +81,7 @@ pub fn prepare_inner(
         }) {
             return Ok((succ.clone(), false));
         }
+        if let Some(e) = crate::team_recovery::resume_gate_transaction(&tx, resume.prior) { return Err(e); }
         if view["closed"] == true {
             return Err(err("run_closed", "Closed team runs cannot resume work"));
         }
@@ -451,6 +452,13 @@ pub fn prepare_inner(
     };
     let replaces = resume.map(|r| r.prior);
     tx.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,communication,degraded,role_unresolved,created,updated,worker,authorization_generation,outcome,replaces_attempt_id) VALUES(?,?,?,?,?,?,?,'preparing',?,?,?,?,?,?,?,'pending',?)", params![id,run,assignment,a["revision"].as_i64().unwrap_or(1),request,prompt,purpose,communication,communication == "none",role.is_none(),now,now,p["id"].as_str(),generation,replaces]).map_err(internal)?;
+    if let Some(resume) = resume {
+        // Resolve the offer while holding the same write lock as successor creation.
+        let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_recovery_offers')", [], |r| r.get(0)).map_err(internal)?;
+        if exists {
+            tx.execute("UPDATE team_recovery_offers SET state='successor_created',successor_attempt_id=?,authorization_generation=?,retries_used=retries_used+1,updated=? WHERE attempt_id=?", params![id, generation, now, resume.prior]).map_err(internal)?;
+        }
+    }
     tx.execute(
         "CREATE TABLE IF NOT EXISTS native_attempt_owners (attempt_id TEXT PRIMARY KEY)",
         [],
