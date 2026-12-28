@@ -573,7 +573,7 @@ fn successor_exists(db: &Connection, row: &Row) -> bool {
     }
     false
 }
-fn unknown_execution(db: &Connection, row: &Row) -> bool {
+fn unknown_execution(db: &Connection, row: &Row, rolling: bool) -> bool {
     if row.protections.iter().any(|p| p == "unknown") {
         return true;
     }
@@ -582,12 +582,18 @@ fn unknown_execution(db: &Connection, row: &Row) -> bool {
         Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
     })
     .map(|(status, outcome)| {
+        // Known active attempts need their newest rolling snapshots, but do
+        // not need every older one. Uncertain outcomes remain protected.
+        if rolling && matches!(status.as_str(), "preparing" | "queued" | "running")
+            && matches!(outcome.as_deref(), None | Some("pending")) {
+            return false;
+        }
         NON_TERMINAL.contains(&status.as_str())
             || matches!(outcome.as_deref(), Some("pending") | Some("uncertain"))
     })
     .unwrap_or(false)
 }
-fn is_protected(db: &Connection, row: &Row) -> bool {
+fn is_protected(db: &Connection, row: &Row, rolling: bool) -> bool {
     if row.pinned || row.protections.iter().any(|p| p == "pin") {
         return true;
     }
@@ -595,7 +601,7 @@ fn is_protected(db: &Connection, row: &Row) -> bool {
     if handoff && !successor_exists(db, row) {
         return true;
     }
-    unknown_execution(db, row)
+    unknown_execution(db, row, rolling)
 }
 
 /// Prune expired/excess snapshots at explicit `now` (fake-clock friendly).
@@ -613,7 +619,7 @@ pub fn prune(state: &Path, now_in: f64) -> Result<Vec<String>, (u16, Value)> {
             .or(row.expires_at)
             .map(|e| now >= e)
             .unwrap_or(false);
-        if expired && !is_protected(&db, row) {
+        if expired && !is_protected(&db, row, false) {
             pruned.push(row.id.clone());
         }
     }
@@ -637,7 +643,7 @@ pub fn prune(state: &Path, now_in: f64) -> Result<Vec<String>, (u16, Value)> {
             let mut sorted: Vec<&&Row> = group.iter().collect();
             sorted.sort_by(|a, b| b.created.partial_cmp(&a.created).unwrap_or(std::cmp::Ordering::Equal));
             for row in sorted.iter().skip(KEEP_PERIODIC) {
-                if !is_protected(&db, row) {
+                if !is_protected(&db, row, true) {
                     pruned.push(row.id.clone());
                 }
             }
@@ -957,6 +963,26 @@ mod tests {
         let db = Connection::open(f.state.join("teams.sqlite3")).unwrap();
         let n: i64 = db.query_row("SELECT COUNT(*) FROM worktree_snapshots", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 7);
+        fs::remove_dir_all(&f.root).unwrap();
+    }
+
+    #[test]
+    fn rolling_prune_bounds_known_running_attempt_but_protects_uncertainty_and_pin() {
+        let f = fixture();
+        let db = Connection::open(f.state.join("teams.sqlite3")).unwrap();
+        for (id, status, outcome) in [("active", "running", "pending"), ("unknown", "submission_unknown", "uncertain")] {
+            db.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,created,updated,outcome) VALUES(?1,'run-1','asg',1,?1,'p','implementation',?2,0,0,?3)", params![id, status, outcome]).unwrap();
+        }
+        drop(db);
+        for i in 0..7 {
+            insert_row(&f, &format!("active-{i}"), "periodic", Some("active"), None, None, &[], i == 0, 1000.0 + i as f64);
+            insert_row(&f, &format!("unknown-{i}"), "periodic", Some("unknown"), None, None, &[], false, 1000.0 + i as f64);
+        }
+        prune(&f.state, 9000.0).unwrap();
+        assert_eq!(status_of(&f, "active-0"), "valid", "pin protects an older snapshot");
+        assert_eq!(status_of(&f, "active-1"), "pruned");
+        assert_eq!(status_of(&f, "active-2"), "valid");
+        assert_eq!(status_of(&f, "unknown-0"), "valid");
         fs::remove_dir_all(&f.root).unwrap();
     }
 
