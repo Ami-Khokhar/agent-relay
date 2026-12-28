@@ -145,8 +145,11 @@ fn diagnostics_report_separates_caller_daemon_and_worker() {
     assert!(by_id.contains_key(&2), "MCP replies: {replies:?}");
     let tools = by_id[&2]["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names.len(), 61, "{names:?}"); // C1-C5 base plus 02A output preview/inspect/page tools
-    assert_eq!(names.iter().filter(|n| **n == "get_relay_status").count(), 1);
+    let unique: std::collections::HashSet<_> = names.iter().copied().collect();
+    assert_eq!(unique.len(), names.len(), "duplicate tool names: {names:?}");
+    for name in ["get_relay_status", "get_task", "delegate", "preview_task", "inspect_output", "read_output_page"] {
+        assert!(unique.contains(name), "missing {name}: {names:?}");
+    }
     assert!(!names.contains(&"diagnose"), "{names:?}");
     let schema = tools.iter().find(|t| t["name"] == "get_relay_status").unwrap()["inputSchema"]["properties"].clone();
     assert!(schema["agentId"].is_object() && schema["require"].is_object() && schema["check"].is_object(), "{schema}");

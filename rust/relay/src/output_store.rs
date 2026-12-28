@@ -571,6 +571,32 @@ impl OutputStore {
         let created_by = if principal.kind == "owner" { "owner".to_owned() } else { format!("{}:{}", principal.kind, principal.id) };
         self.create_reference_with(object_id, scope_kind, scope_id, &created_by, Some(retention), Some(principal))
     }
+    /// Create the relay-owned grant for an admitted consumer task.
+    pub(crate) fn create_consumer_reference(&self, object_id: &str, task_id: &str) -> Result<Reference, String> {
+        self.create_reference_with(object_id, "worker", task_id, "relay-consumer-task", Some(Retention::TaskLifetime), Some(&Principal::owner()))
+    }
+    /// Revoke relay-created task grants that no durable intake entry still needs.
+    pub(crate) fn reconcile_consumer_references(&self, keep: impl Fn(&str) -> Result<bool, String>) -> Result<(), String> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *inner {
+            Inner::Transient { refs, .. } => {
+                for r in refs.values_mut() {
+                    if r.created_by == "relay-consumer-task" && !r.revoked && !keep(&r.scope_id)? { r.revoked = true; }
+                }
+            }
+            Inner::Persistent { db, .. } => {
+                let grants: Vec<(String, String)> = {
+                    let mut st = db.prepare("SELECT ref_id, scope_id FROM refs WHERE created_by='relay-consumer-task' AND revoked=0").map_err(|e| e.to_string())?;
+                    let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(|e| e.to_string())?;
+                    rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+                };
+                for (ref_id, task_id) in grants {
+                    if !keep(&task_id)? { db.execute("UPDATE refs SET revoked=1 WHERE ref_id=?1", params![ref_id]).map_err(|e| e.to_string())?; }
+                }
+            }
+        }
+        Ok(())
+    }
     fn default_retention(&self, m: &ObjectMeta) -> (String, Option<i64>, bool) {
         if self.mode == Mode::Persistent {
             ("ttl_seconds".into(), m.expires_at_ms, false)
@@ -1797,6 +1823,24 @@ mod tests {
         }
         assert_eq!(v["version"], json!(m.object_id));
         assert!(!v.to_string().contains(&dir.to_string_lossy().to_string()));
+        let _ = fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn restart_reconciliation_revokes_only_orphan_relay_grants() {
+        let dir = tmp("orphan-consumer");
+        let store = OutputStore::open_with(&dir, Mode::Persistent, 1 << 20).unwrap();
+        let m = store.publish("producer", "a", "boss", b"report", false).unwrap();
+        let orphan = store.create_consumer_reference(&m.object_id, "orphan").unwrap();
+        let queued = store.create_consumer_reference(&m.object_id, "queued").unwrap();
+        let transferred = store.create_consumer_reference(&m.object_id, "transferred").unwrap();
+        let ambiguous = store.create_consumer_reference(&m.object_id, "ambiguous").unwrap();
+        let owner = store.create_reference_for(&m.object_id, "worker", "owner-grant", Retention::TaskLifetime, &Principal::owner()).unwrap();
+        store.reconcile_consumer_references(|id| Ok(["queued", "transferred", "ambiguous"].contains(&id))).unwrap();
+        let refs = store.references_for_object(&m.object_id).unwrap();
+        for (r, revoked) in [(&orphan, true), (&queued, false), (&transferred, false), (&ambiguous, false), (&owner, false)] {
+            assert_eq!(refs.iter().find(|v| v.ref_id == r.ref_id).unwrap().revoked, revoked);
+        }
+        drop(store);
         let _ = fs::remove_dir_all(dir);
     }
     #[test]
