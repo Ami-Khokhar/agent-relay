@@ -570,7 +570,11 @@ fn capture_due_interval_inner(state: &Path, interval_seconds: i64, now: f64, exp
         let last_snapshot = opt_real(&db, "SELECT MAX(created) FROM worktree_snapshots WHERE run_id=?1 AND assignment_id=?2 AND kind='periodic' AND status='valid'", &[&run, &assignment]);
         if last_snapshot.is_none_or(|created| now - created >= interval) {
             let attempt = evidence.get("attemptId").and_then(Value::as_str);
-            let _ = crate::team_snapshot::capture_for_event(state, &run, None, Some(&assignment), attempt, "periodic", None, now, explicit_opt_in);
+            if matches!(crate::team_snapshot::capture_for_event(state, &run, None, Some(&assignment), attempt, "periodic", None, now, explicit_opt_in), Ok(Some(_))) {
+                // A successful capture initializes the store; prune only Relay
+                // snapshot refs according to its existing retention policy.
+                let _ = crate::team_snapshot::prune(state, now);
+            }
         }
         if last.as_ref().is_some_and(|(_, _, d)| *d == digest) {
             continue;
@@ -841,6 +845,16 @@ mod tests {
         assert_eq!(commits.len(), 2);
         assert_eq!(git_ok(&target, &["show", &format!("{}:file", commits[0])]), "first");
         assert_eq!(git_ok(&target, &["show", &format!("{}:file", commits[1])]), "second");
+        drop(db);
+        for i in 3..=6 {
+            fs::write(target.join("file"), format!("version-{i}")).unwrap();
+            assert_eq!(capture_due_interval_inner(&state, 60, 1000.0 + 60.0 * i as f64, true).unwrap(), 0);
+        }
+        let db = rusqlite::Connection::open(state.join("teams.sqlite3")).unwrap();
+        let valid: i64 = db.query_row("SELECT COUNT(*) FROM worktree_snapshots WHERE status='valid'", [], |r| r.get(0)).unwrap();
+        let pruned: i64 = db.query_row("SELECT COUNT(*) FROM worktree_snapshots WHERE status='pruned'", [], |r| r.get(0)).unwrap();
+        assert_eq!((valid, pruned), (5, 1));
+        assert_eq!(fs::read_to_string(target.join("file")).unwrap(), "version-6");
         drop(db);
         fs::remove_dir_all(&state).unwrap();
     }
