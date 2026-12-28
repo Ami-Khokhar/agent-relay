@@ -40,7 +40,7 @@ fn spec(name: &str) -> Option<(&'static str, Vec<&'static str>, Vec<&'static str
             vec!["workflowId", "waitMs"],
             vec!["workflowId"],
         ),
-        "get_relay_status" => ("status", vec![], vec![]),
+        "get_relay_status" => ("status", vec!["agentId", "require", "check"], vec![]),
         "propose_policy_change" => (
             "proposals",
             vec!["workspace", "sessionId", "taskId", "changes", "reason"],
@@ -92,6 +92,9 @@ fn tool(name: &str) -> Value {
                 "recipient" => json!({"type":"string","minLength":1,"description":"Recipient identity, for example codex."}),
                 "receipt" => json!({"type":"string","minLength":1,"description":"Receipt from the current claim; use the new receipt after redelivery."}),
                 "unreadOnly" => json!({"type":"boolean"}),
+                "agentId" if name == "get_relay_status" => json!({"type":"string","minLength":1,"maxLength":128}),
+                "require" if name == "get_relay_status" => json!({"type":"string","enum":["readOnly","resume","steer","teamMessaging"]}),
+                "check" if name == "get_relay_status" => json!({"type":"boolean"}),
                 _ => json!({"type":"string","minLength":1}),
             },
         );
@@ -275,11 +278,28 @@ fn handle_context(r: &Value, owner: bool, participant: bool) -> Result<Value, (i
                     "limit" => v.as_u64().is_some_and(|n| n > 0),
                     "lease" => v.as_u64().is_some_and(|n| (2..=300).contains(&n)),
                     "unreadOnly" => v.is_boolean(),
+                    "agentId" if endpoint == "status" => v
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty() && s.chars().count() <= 128),
+                    "require" if endpoint == "status" => v
+                        .as_str()
+                        .is_some_and(|s| crate::diagnostics::REQUIREMENTS.contains(&s)),
+                    "check" if endpoint == "status" => v.is_boolean(),
                     _ => v.as_str().is_some_and(|s| !s.trim().is_empty()),
                 };
                 if !valid {
                     return Err(invalid(&format!("Invalid {k}")));
                 }
+            }
+            if endpoint == "status" && !args.is_empty() {
+                // Any diagnostic argument switches to the shared diagnose
+                // report; {} keeps the plain /v1/status response unchanged.
+                let value = crate::diagnostics::diagnose(
+                    args.get("agentId").and_then(Value::as_str),
+                    args.get("require").and_then(Value::as_str),
+                    args.get("check").and_then(Value::as_bool).unwrap_or(false),
+                );
+                return Ok(json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value}));
             }
             if endpoint.starts_with("workflows_") {
                 return workflow_call(endpoint, args);
@@ -720,6 +740,28 @@ mod tests {
                 .unwrap_err()
                 .0,
                 -32602
+            );
+        }
+    }
+    #[test]
+    fn get_relay_status_diagnostic_args_are_validated() {
+        let schema = tool("get_relay_status")["inputSchema"]["properties"].clone();
+        assert_eq!(schema["agentId"]["maxLength"], 128);
+        assert_eq!(schema["require"]["enum"], json!(["readOnly", "resume", "steer", "teamMessaging"]));
+        assert_eq!(schema["check"]["type"], "boolean");
+        for args in [
+            json!({"agentId": 7}),
+            json!({"agentId": ""}),
+            json!({"agentId": "x".repeat(129)}),
+            json!({"require": "bogus"}),
+            json!({"require": 3}),
+            json!({"check": "yes"}),
+            json!({"agentId": "echo", "bogus": 1}),
+        ] {
+            assert_eq!(
+                handle(&json!({"method":"tools/call","params":{"name":"get_relay_status","arguments":args}}), true).unwrap_err().0,
+                -32602,
+                "{args}"
             );
         }
     }

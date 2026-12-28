@@ -1,5 +1,6 @@
 mod adapter;
 mod agent_options;
+mod agent_view;
 mod artifact_delivery;
 mod artifact_tools;
 mod autostart;
@@ -10,6 +11,7 @@ mod console_server;
 mod console_session;
 mod conversations;
 mod delivery;
+mod diagnostics;
 mod doorway_authority;
 mod doorway_dispatch;
 mod doorway_inbox;
@@ -24,6 +26,7 @@ mod events;
 mod feedback;
 mod file_lock;
 mod history_git;
+mod harness_setup;
 mod peer_delivery;
 mod peers;
 mod remote_tasks;
@@ -72,10 +75,12 @@ mod release_snapshot;
 mod release_stage;
 mod release_status;
 mod release_transition;
+mod readiness;
 mod revision;
 mod sandbox;
 mod service;
 mod session_capability;
+mod session_continuation;
 mod session_resume;
 mod sessions;
 mod setup;
@@ -133,6 +138,17 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Report caller, daemon and worker readiness with a recovery action; never starts the relay
+    Diagnose {
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long, value_parser = ["readOnly", "resume", "steer", "teamMessaging"])]
+        require: Option<String>,
+        #[arg(long)]
+        check: bool,
+        #[arg(long)]
+        json: bool,
+    },
     Inspect(Inspect),
     Mcp,
     /// Create the registry and the `agent-relay` command, and print the MCP registrations
@@ -140,6 +156,9 @@ enum Command {
         /// Also copy the agent-relay skill into each client's skill folder
         #[arg(long)]
         install_skill: bool,
+        /// Discover local pi/opencode harnesses and save provider-backed profiles after confirmation
+        #[arg(long)]
+        configure: bool,
     },
     Preferences(preferences_cli::Preferences),
     Release {
@@ -1063,13 +1082,27 @@ fn run_with(
             owner()?;
             (client::request("GET", "/v1/status", None)?, !json)
         }
+        Command::Diagnose { agent, require, check, json } => {
+            owner()?;
+            let report = diagnostics::diagnose(agent.as_deref(), require.as_deref(), check);
+            if json {
+                println!("{report}");
+            } else {
+                print!("{}", diagnostics::render(&report));
+            }
+            return Ok(());
+        }
         Command::Preferences(p) => {
             preferences_cli::run(p)?;
             return Ok(());
         }
-        Command::Setup { install_skill } => {
+        Command::Setup { install_skill, configure } => {
             owner()?;
-            setup::run(install_skill)?;
+            if configure {
+                harness_setup::run()?;
+            } else {
+                setup::run(install_skill)?;
+            }
             return Ok(());
         }
         Command::Mcp => {

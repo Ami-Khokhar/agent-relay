@@ -1,0 +1,7 @@
+{"agents":[
+ {"id":"echo","type":"command","command":"/bin/echo","cwd":"/"},
+ {"id":"missing","type":"command","command":"/definitely/missing-relay-bin-862","cwd":"/"},
+ {"id":"badcwd","type":"command","command":"/bin/echo","cwd":"/definitely/missing-relay-dir-862"},
+ {"id":"web","type":"http","url":"http://127.0.0.1:9/agent?key=planted-diagnose-secret","harness":"web","provider":"remote","model":"web-1"},
+ {"id":"pi","type":"command","command":"FAKE_PI_SCRIPT","cwd":"/","harness":"pi","provider":"fake-provider","model":"fake-model","args":["planted-arg-secret-862"],"env":{"FAKE_SECRET":"planted-env-secret-862"}}
+]}

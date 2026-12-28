@@ -103,10 +103,18 @@ fn disk_version(embedded: &str) -> String {
         .to_owned()
 }
 
+/// Installed vs running version evidence (#852), with no network use.
+/// Shared by `check_updates` and diagnostics so both report the same fields.
+pub(crate) fn version_evidence() -> Value {
+    let running = installed_version().unwrap_or("unknown");
+    let installed = disk_version(running);
+    json!({"installedVersion":installed,"runningMcpVersion":running,"mcpRestartRequired":installed != running})
+}
+
 fn check_updates(prereleases: bool) -> Result<Value, String> {
     use crate::release_discovery::{discover, fetch_releases};
-    let running = installed_version()?;
-    let installed = disk_version(running);
+    let evidence = version_evidence();
+    let installed = evidence["installedVersion"].as_str().unwrap_or("unknown");
     let releases = match crate::release_notices::controlled_releases() {
         Ok(Some(releases)) => releases,
         Ok(None) => fetch_releases()?,
@@ -115,11 +123,10 @@ fn check_updates(prereleases: bool) -> Result<Value, String> {
         }
         Err(e) => return Err(e),
     };
-    let offer = discover(&installed, prereleases, &releases)?;
-    let restart_required = installed != running;
+    let offer = discover(installed, prereleases, &releases)?;
     // Indexing the null of "no offer" gives null fields, as Python returns.
     Ok(
-        json!({"installedVersion":installed,"runningMcpVersion":running,"mcpRestartRequired":restart_required,"updateAvailable":!offer.is_null(),"availableVersion":offer["version"],"releaseUrl":offer["url"],"releaseNotes":offer["notes"],"releaseNotesTruncated":offer["notesTruncated"]}),
+        json!({"installedVersion":evidence["installedVersion"],"runningMcpVersion":evidence["runningMcpVersion"],"mcpRestartRequired":evidence["mcpRestartRequired"],"updateAvailable":!offer.is_null(),"availableVersion":offer["version"],"releaseUrl":offer["url"],"releaseNotes":offer["notes"],"releaseNotesTruncated":offer["notesTruncated"]}),
     )
 }
 

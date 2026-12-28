@@ -181,11 +181,13 @@ fn validate_agent_metadata(
             "agent {id}: allowInsecureHttp is not supported by the native relay, which calls only loopback HTTP adapters"
         ));
     }
-    if let Some(model) = obj.get("model") {
-        let model = non_blank(model)
-            .ok_or_else(|| format!("Invalid model: agent {id}: model must be a non-blank string"))?
-            .to_owned();
-        obj.insert("model".into(), json!(model));
+    for field in ["harness", "provider", "model"] {
+        if let Some(value) = obj.get(field) {
+            let value = non_blank(value)
+                .ok_or_else(|| format!("Invalid {field}: agent {id}: {field} must be a non-blank string"))?
+                .to_owned();
+            obj.insert(field.into(), json!(value));
+        }
     }
     if let Some(tags) = obj.get("tags") {
         let tags = tags.as_array().ok_or_else(|| {
@@ -304,6 +306,8 @@ fn validate_registry(config: &Value, base: &Path) -> Result<Vec<Value>, String> 
                 "communication",
                 "name",
                 "description",
+                "harness",
+                "provider",
                 "model",
                 "tags",
                 "role",
@@ -1256,7 +1260,7 @@ fn route_api(
         crate::workspace::route(method, path, query, is_owner)
     } else if path == "/v1/teams" || path.starts_with("/v1/teams/") {
         let mut result = route_teams(method, path, query, &body, auth, is_owner, context);
-        if result.0 == 200 {
+        if result.0 == 200 || result.0 == 201 {
             if let Some(team) = result.1.get_mut("team") {
                 crate::team_create::describe(team, context.team_registry);
             }
@@ -1265,6 +1269,18 @@ fn route_api(
     } else if path == "/v1/sessions" || path.starts_with("/v1/sessions/") {
         if !is_owner {
             (403, json!({"error":"forbidden"}))
+        } else if path == "/v1/sessions/continuations"
+            || path.ends_with("/continuations/resolve")
+        {
+            crate::session_continuation::route(
+                method,
+                path,
+                query,
+                &body,
+                &engine.task_snapshot(),
+                context.team_registry.as_slice(),
+                context.team_state.as_path(),
+            )
         } else if path.contains("/harness-bindings")
             || path.ends_with("/capability")
             || path.contains("/resume-consent")
@@ -2310,6 +2326,20 @@ mod tests {
             check(&json!({"agents":[{"id":"a","command":"x","delegateTo":[1]}]}))
                 .is_err()
         );
+    }
+    #[test]
+    fn registry_trims_harness_provider_and_model_and_rejects_blank() {
+        let agents = check(&json!({"agents":[{"id":"a","command":"x","harness":" pi ","provider":" local ","model":" m "}]})).unwrap();
+        assert_eq!(agents[0]["harness"], "pi");
+        assert_eq!(agents[0]["provider"], "local");
+        assert_eq!(agents[0]["model"], "m");
+        for agent in [
+            json!({"id":"a","command":"x","harness":"  "}),
+            json!({"id":"a","command":"x","provider":""}),
+            json!({"id":"a","command":"x","model":1}),
+        ] {
+            assert!(check(&json!({"agents":[agent]})).is_err());
+        }
     }
     #[test]
     fn stream_permits_enforce_global_and_recipient_caps() {

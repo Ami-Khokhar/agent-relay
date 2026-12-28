@@ -66,6 +66,7 @@ pub struct Engine {
     state_dir: std::path::PathBuf,
     intake: crate::intake_queue::IntakeQueue,
     intake_drain_lock: Mutex<()>,
+    readiness: crate::readiness::Readiness,
 }
 /// Keeps a session idle while a resume is dispatched into it. Its tasks are admitted
 /// but stay queued, so no lock is held across the adapter call and other sessions run.
@@ -196,7 +197,7 @@ pub(crate) fn max_wait_setting() -> Result<u64, String> {
 pub(crate) fn max_wait_ms() -> u64 {
     max_wait_setting().unwrap_or(600_000)
 }
-fn max_command_input() -> u64 {
+pub(crate) fn max_command_input() -> u64 {
     limit(
         "AGENT_RELAY_MAX_COMMAND_INPUT_BYTES",
         "A2A_RELAY_MAX_COMMAND_INPUT_BYTES",
@@ -446,7 +447,7 @@ fn default_timeout() -> u64 {
     limit("AGENT_RELAY_TIMEOUT_MS", "A2A_RELAY_TIMEOUT_MS", 900000).max(1)
 }
 /// Why a command or stdio worker cannot start, judged as `_worker_launchability` in src/server.py.
-fn launchability(agent: &Value) -> Value {
+pub(crate) fn launchability(agent: &Value) -> Value {
     use std::os::unix::fs::PermissionsExt;
     let blocked = |reason: &str, message: &str| json!({"status":"blocked","reason":reason,"message":message});
     if agent["type"] == "http" {
@@ -498,9 +499,15 @@ fn listing(agent: &Value) -> Value {
     });
     entry["capabilities"]["cancellation"] =
         json!(if agent["type"] == "http" { "request_only" } else { "process_signal" });
-    for key in ["description", "model", "tags", "cwd", "allowedRoots", "delegateTo"] {
+    for key in ["description", "harness", "provider", "model", "tags", "cwd", "allowedRoots", "delegateTo"] {
         if let Some(value) = agent.get(key) {
             entry[key] = value.clone();
+        }
+    }
+    for key in ["harness", "provider"] {
+        match entry[key].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(value) => entry[key] = json!(value),
+            None => { entry.as_object_mut().unwrap().remove(key); }
         }
     }
     if let Some(options) = crate::agent_options::listing(agent) {
@@ -805,6 +812,7 @@ impl Engine {
             max_active,
             team_writer: team_writer(state_dir.to_owned()),
             state_dir: state_dir.to_owned(),
+            readiness: crate::readiness::Readiness::from_env(),
         }))
     }
     pub(crate) fn agents(&self) -> Arc<Vec<Value>> {
@@ -812,6 +820,26 @@ impl Engine {
     }
     pub(crate) fn set_agents(&self, agents: Vec<Value>) {
         *self.agents.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(agents);
+        self.readiness.clear();
+    }
+    fn readiness_for(&self, agent: &Value) -> Value {
+        let active = self.state.lock().unwrap_or_else(|e| e.into_inner()).active;
+        self.readiness.current(agent, crate::readiness::now_ms(), active, self.max_active, crate::http_adapter::in_flight())
+    }
+    /// Explicit check only: a Pi agent with provider and model runs the
+    /// documented non-inference auth check; every other agent reports its
+    /// current evidence and executes nothing.
+    fn check_readiness(&self, agent: &Value) -> (Value, Value) {
+        let unsupported = json!({"supported": false, "reason": "auth_check_unsupported"});
+        let trimmed = |key: &str| agent.get(key).and_then(Value::as_str).map(str::trim).unwrap_or("");
+        let is_pi = trimmed("harness").eq_ignore_ascii_case("pi");
+        let local = crate::readiness::local_check(agent, crate::readiness::now_ms(), self.readiness.ttl_ms);
+        if is_pi && !trimmed("provider").is_empty() && !trimmed("model").is_empty() && local["reason"] == "command_available" {
+            let readiness = crate::readiness::run_pi_auth_check(agent, self.readiness.ttl_ms);
+            self.readiness.record_evidence(agent, readiness.clone());
+            return (readiness, json!({"supported": true, "reason": "auth_check_completed"}));
+        }
+        (self.readiness_for(agent), unsupported)
     }
     fn record_team(&self, task: &Value) {
         if task["attemptId"].is_string() {
@@ -966,6 +994,7 @@ impl Engine {
             }
             let engine = self.clone();
             std::thread::spawn(move || {
+                let agent_snapshot = agent.clone();
                 let result = match pin {
                     Some(pin) => crate::doorway_pin::run(agent, &data, &pin, &cancel),
                     None => crate::adapter::run(&agent, &data, &token, &cancel),
@@ -990,6 +1019,9 @@ impl Engine {
                             eprintln!("relay: failed to record task transition");
                         }
                         if let Some(st) = t.data["status"].as_str() { let _ = engine.intake.update_task_status(&id, st); }
+                        // Under the state lock, so no observer can see this
+                        // terminal status before its readiness evidence lands.
+                        engine.readiness.record_execution(&agent_snapshot, status, crate::readiness::now_ms());
                     } else if t.data["status"] == "cancelled" {
                         if !t.http {
                             t.data["cancellationConfirmed"] = json!(true);
@@ -1269,6 +1301,44 @@ impl Engine {
             return (
                 200,
                 json!({"agents":agents,"revision":{"commit":crate::revision::commit()}}),
+            );
+        }
+        if let Some(rest) = path.strip_prefix("/v1/agents/") {
+            if let Some(id) = rest.strip_suffix("/check") {
+                if id.is_empty() || id.contains('/') {
+                    return (404, json!({"error":"not_found"}));
+                }
+                if method != "POST" {
+                    return (405, json!({"error":"method_not_allowed"}));
+                }
+                if !(body.is_null() || body.as_object().is_some_and(|o| o.is_empty())) {
+                    return (400, json!({"error":"invalid_request"}));
+                }
+                let agent = self.agents().iter().find(|a| a["id"].as_str() == Some(id)).cloned();
+                let Some(agent) = agent else {
+                    return (404, json!({"error":"unknown_agent"}));
+                };
+                let (readiness, check) = self.check_readiness(&agent);
+                return (200, json!({"agentId":id,"readiness":readiness,"check":check}));
+            }
+            if rest.is_empty() || rest.contains('/') {
+                return (404, json!({"error":"not_found"}));
+            }
+            if method != "GET" {
+                return (405, json!({"error":"method_not_allowed"}));
+            }
+            let agent = self.agents().iter().find(|a| a["id"].as_str() == Some(rest)).cloned();
+            let Some(agent) = agent else {
+                return (404, json!({"error":"unknown_agent"}));
+            };
+            let effective = crate::agent_view::effective(&agent);
+            let mut entry = listing(&agent);
+            entry["identity"] = effective["identity"].clone();
+            entry["effective"] = effective;
+            entry["readiness"] = self.readiness_for(&agent);
+            return (
+                200,
+                json!({"agent":entry,"revision":{"commit":crate::revision::commit()}}),
             );
         }
         if method == "GET" && path == "/v1/status" {
@@ -1893,6 +1963,11 @@ impl Engine {
                                 "process_signal"
                             });
                             t.data["cancellationConfirmed"] = json!(false);
+                            if t.http {
+                                // No remote kill exists: the HTTP request may
+                                // still run to completion at the adapter.
+                                t.data["remoteRequestMayStillRun"] = json!(true);
+                            }
                         } else {
                             t.data["cancellationConfirmed"] = json!(true);
                         }

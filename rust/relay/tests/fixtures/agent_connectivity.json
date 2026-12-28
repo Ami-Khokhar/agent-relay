@@ -1,0 +1,76 @@
+{
+  "roles": {
+    "reviewer": {
+      "description": "Reviews changes",
+      "prompt": "Review carefully."
+    }
+  },
+  "agents": [
+    {
+      "id": "legacy-reviewer",
+      "type": "command",
+      "command": "/bin/echo",
+      "cwd": "/",
+      "role": "reviewer",
+      "tags": ["legacy", "review"],
+      "readOnly": {"args": ["-n"]},
+      "timeoutMs": 120000
+    },
+    {
+      "id": "pi-coder",
+      "type": "stdio",
+      "command": "/bin/cat",
+      "cwd": "/",
+      "harness": " pi ",
+      "provider": "local",
+      "model": "shared-model-1",
+      "communication": "push",
+      "sessionResume": {"enabled": true, "canSteer": true},
+      "env": {"PLANTED_AGENT_SECRET": "planted-env-secret-858"},
+      "tags": ["coding"]
+    },
+    {
+      "id": "opencode-coder",
+      "type": "stdio",
+      "command": "/bin/cat",
+      "cwd": "/",
+      "args": ["planted-args-secret-858"],
+      "harness": "opencode",
+      "provider": "local",
+      "model": "shared-model-1",
+      "sessionResume": {"enabled": true, "canSteer": false},
+      "tags": ["coding"]
+    },
+    {
+      "id": "pi-fast",
+      "type": "command",
+      "command": "/bin/echo",
+      "cwd": "/",
+      "harness": "pi",
+      "provider": "local",
+      "model": "fast-model-1",
+      "tags": ["fast"]
+    },
+    {
+      "id": "pi-deep",
+      "type": "command",
+      "command": "/bin/echo",
+      "cwd": "/",
+      "harness": "pi",
+      "provider": "local",
+      "model": "deep-model-1",
+      "sessionResume": {"enabled": true, "canSteer": true},
+      "tags": ["deep"]
+    },
+    {
+      "id": "web-agent",
+      "type": "http",
+      "url": "http://127.0.0.1:9/agent?key=planted-url-secret-858",
+      "harness": "web",
+      "provider": "remote",
+      "model": "web-model-1",
+      "sessionResume": {"enabled": true},
+      "tags": ["web"]
+    }
+  ]
+}
