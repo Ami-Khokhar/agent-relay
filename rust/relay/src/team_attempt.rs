@@ -585,6 +585,10 @@ pub fn abort_resume(
     let Some(event) = event else {
         return Ok(false);
     };
+    let has_offers: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_recovery_offers')", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    if has_offers {
+        tx.execute("UPDATE team_recovery_offers SET state='needs_owner',successor_attempt_id=NULL,authorization_generation=NULL,retries_used=MAX(retries_used-1,0) WHERE attempt_id=? AND state='successor_created' AND successor_attempt_id=?", params![resume.prior, attempt]).map_err(|e| e.to_string())?;
+    }
     tx.execute("DELETE FROM events WHERE run_id=? AND kind='attempt' AND json_extract(body,'$.attemptId')=?", params![run,attempt]).map_err(|e| e.to_string())?;
     tx.execute(
         "DELETE FROM native_attempt_owners WHERE attempt_id=?",
