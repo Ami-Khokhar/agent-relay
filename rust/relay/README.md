@@ -39,9 +39,9 @@ architecture, and system libraries. Building does not install or start a service
 The archive records its top directory as owner-only (mode 0700). The internal
 executable swap primitive requires that private mode. For older archives or
 extractors that change permissions, inspect the extracted directory and use
-`chmod 700` on it before any future swap. It replaces only `agent-relay`; it does not
-update `SHA256SUMS`, `artifactd`, the installer, license, or other archive files. No CLI
-currently exposes this primitive, and it does not restart a service.
+`chmod 700` on it before any future swap. The relay swap updates the
+`agent-relay` line in `SHA256SUMS`; `release apply-native` and `release install`
+use it and restart the relay service.
 
 A release check accepts a candidate with or without `artifactd`, so an older
 release stays a valid target; the trusted manifest and the package must agree.
@@ -462,8 +462,13 @@ journal and admission barrier; it does not swap or restart anything. A relay
 that stays busy for `--wait-seconds` (1-600, default 120) defers the update.
 
 `apply-native` takes the exclusive transaction lock, revalidates the service
-and candidate, swaps only the executable, restarts the service and verifies
-the exact target revision with this transaction's barrier. It refreshes
+and candidate, swaps the relay executable, restarts the service and verifies
+the exact target revision with this transaction's barrier. After committing the
+relay swap it updates `artifactd` from the approved package when both the
+package and installation have it. An installed, unchanged artifact service is
+restarted and checked for health. If the new artifact service fails, the old
+artifact executable is restored and restarted, while the relay remains updated.
+Recovery completes an interrupted artifact update. The command refreshes
 admission and clears the journal, printing `"phase":"activated"`. Optional
 `--wait-seconds` (1-600, default 120) bounds proofs. On failure it restores the
 prior executable and returns nonzero; `status-native` reads the journal

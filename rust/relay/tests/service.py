@@ -5,6 +5,7 @@ from recover import Recover
 from update_state import UpdateState
 from revision_build import RevisionBuild
 from native_update import NativeUpdate, NativeUpdateRegressions
+from artifact_update import ArtifactUpdate
 from release_rehearsal import ReleaseRehearsal
 from release_updates import ReleaseUpdates
 from signed_publish import SignedPublish

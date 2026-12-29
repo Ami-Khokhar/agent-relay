@@ -516,6 +516,7 @@ class NativeFixture:
         self.manager_log, self.children = [], []
         self.active = [None]
         self.on_restart = None
+        self.artifact_manager = None
         self.guard = threading.Lock()
         self.trigger = root / 'interrupt-apply'
         self.service_state = self.home / '.local/state/agent-relay-native-service'
@@ -531,7 +532,10 @@ class NativeFixture:
                 args = json.loads(self.rfile.readline())['args']
                 outer.manager_log.append(args)
                 status, output = 0, ''
-                if args[:2] == ['--user', 'restart'] or args[:1] == ['kickstart']:
+                artifact = any('native-artifacts' in arg or 'native.artifacts' in arg for arg in args)
+                if artifact and outer.artifact_manager is not None:
+                    status, output = outer.artifact_manager(args)
+                elif args[:2] == ['--user', 'restart'] or args[:1] == ['kickstart']:
                     if outer.trigger.exists():
                         outer.stop_active()
                     else:
@@ -599,9 +603,9 @@ class NativeFixture:
                 except subprocess.TimeoutExpired:
                     child.kill()
                     child.wait(timeout=5)
-    def install(self):
+    def install(self, artifacts=False):
         result = subprocess.run([str(self.old_package / 'install-native-service.sh'), 'install', '--token-file', str(self.token),
-                                 '--agents-file', str(self.agents), '--port', str(self.service_port)],
+                                 '--agents-file', str(self.agents), '--port', str(self.service_port)] + (['--artifacts'] if artifacts else []),
                                 env=self.env, capture_output=True, text=True, timeout=15)
         self.test.assertEqual(result.returncode, 0, result.stderr)
     def cleanup(self):
@@ -661,7 +665,7 @@ class NativeFixture:
         self.target_commit = probe_revision(self.candidate_package / 'agent-relay')
         manifest_files = [{'path': f'native/{self.platform}-{self.arch}/{name}', 'mode': f'100{mode & 0o777:o}',
                            'sha256': hashlib.sha256((self.candidate_package / name).read_bytes()).hexdigest()}
-                          for name, mode in FILES]
+                          for name, mode in FILES + ((('artifactd', 0o755),) if (self.candidate_package / 'artifactd').exists() else ())]
         manifest = {'schema': 'agent-relay.update/v1', 'repository': 'Ami-Khokhar/agent-relay',
                     'version': tag, 'tag': tag, 'commit': self.target_commit, 'files': manifest_files}
         raw_manifest = json.dumps(manifest, separators=(',', ':')).encode()

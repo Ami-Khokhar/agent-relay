@@ -1,5 +1,6 @@
 //! Internal executable-only swap. The caller authenticates both expected hashes.
-//! This does not update SHA256SUMS, other archive files, services, or admission.
+//! It updates the agent-relay checksum; other archive files, services, and
+//! admission are managed by its caller.
 //! All operations require a private package directory and the held swap lock.
 //! An interrupted candidate copy can be resumed by prepare or discarded by
 //! rollback; a durable commit decision can only be finalized.
