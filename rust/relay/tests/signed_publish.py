@@ -49,6 +49,12 @@ class SignedPublish(unittest.TestCase):
         env['CARGO_TARGET_DIR'] = str(ROOT / 'rust/relay/target')
         return subprocess.run(cmd, capture_output=True, text=True, timeout=180, env=env, **extra)
 
+    def test_protected_signing_job(self):
+        result = subprocess.run(
+            [os.sys.executable, str(ROOT / 'rust/relay/tests/protected_signing.py')],
+            capture_output=True, text=True, timeout=300, env=os.environ.copy())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_publish_hashes_packaged_bytes_and_verifies_before_output(self):
         result = self.publish()
         self.assertEqual(result.returncode, 0, result.stderr)
