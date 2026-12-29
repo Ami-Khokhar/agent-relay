@@ -59,7 +59,7 @@ class ArtifactUpdate(unittest.TestCase):
                 elif 'restart' in args or 'enable' in args or args[0] in ('kickstart', 'bootstrap'):
                     stop()
                     starts.append(installed.read_bytes())
-                    if not (fail_new[0] and starts[-1] == new_artifact):
+                    if not (fail_new[0] and (starts[-1] == new_artifact or fail_new[0] == "all")):
                         env = dict(HOME=str(fixture.home), PATH='/usr/bin:/bin',
                                    AGENT_ARTIFACTS_HOST='127.0.0.1', AGENT_ARTIFACTS_PORT='43126',
                                    AGENT_ARTIFACTS_CONTENT_PORT='43127',
@@ -150,3 +150,20 @@ class ArtifactUpdate(unittest.TestCase):
             self.assertEqual(starts[-1], new)
             self.assertTrue(self.health()['revision']['commit'])
             self.assertEqual(fixture.installed.read_bytes(), fixture.candidate_bytes)
+
+    def test_failed_rollback_health_keeps_transaction_for_recovery(self):
+        with self.installed() as (fixture, installed, old, new, starts, fail_new):
+            fail_new[0] = "all"
+            transaction = fixture.prepare()
+            result = fixture.cli('release', 'apply-native', '--transaction-id', transaction,
+                                 '--wait-seconds', '5', check=None, timeout=60)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(installed.read_bytes(), old)
+            self.assertTrue((fixture.update_dir / 'transaction.json').exists())
+            fail_new[0] = False
+            result = fixture.cli('release', 'recover-native', transaction, '--wait-seconds', '5',
+                                 check=None, timeout=60)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(installed.read_bytes(), old)
+            self.assertTrue(self.health()['ok'])
+            self.assertFalse((fixture.update_dir / 'transaction.json').exists())

@@ -132,7 +132,7 @@ pub(crate) fn restart(home: &Path, binary: &Path, receipt: &Value) -> Result<(),
     })
 }
 
-fn check(url: &str, commit: &str, timeout: Duration) -> Result<(), String> {
+fn check(url: &str, commit: Option<&str>, timeout: Duration) -> Result<(), String> {
     let agent = ureq::AgentBuilder::new()
         .try_proxy_from_env(false)
         .redirects(0)
@@ -157,18 +157,54 @@ fn check(url: &str, commit: &str, timeout: Duration) -> Result<(), String> {
     }
     let crate::release_manifest::Strict(value) =
         serde_json::from_slice(&raw).map_err(|_| "invalid artifact health response")?;
-    if value["revision"]["commit"].as_str() != Some(commit) || value["ok"] != true {
+    if commit.is_some_and(|c| value["revision"]["commit"].as_str() != Some(c))
+        || value["ok"] != true
+    {
         return Err("artifact service revision or health differs".into());
     }
     Ok(())
 }
 
+pub(crate) fn prior_revision() -> Option<String> {
+    let agent = ureq::AgentBuilder::new()
+        .try_proxy_from_env(false)
+        .redirects(0)
+        .timeout(Duration::from_secs(1))
+        .build();
+    let response = agent.get("http://127.0.0.1:43126/healthz").call().ok()?;
+    let mut raw = Vec::new();
+    response
+        .into_reader()
+        .take(8193)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() > 8192 {
+        return None;
+    }
+    let crate::release_manifest::Strict(value) = serde_json::from_slice(&raw).ok()?;
+    if value["ok"] != true {
+        return None;
+    }
+    value["revision"]["commit"]
+        .as_str()
+        .filter(|s| {
+            s.len() == 40
+                && s.bytes()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        })
+        .map(str::to_owned)
+}
+
 pub(crate) fn healthy(commit: &str, timeout: Duration) -> Result<(), String> {
-    if commit.len() != 40
-        || !commit
-            .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-    {
+    wait_health(Some(commit), timeout)
+}
+pub(crate) fn wait_health(commit: Option<&str>, timeout: Duration) -> Result<(), String> {
+    if commit.is_some_and(|commit| {
+        commit.len() != 40
+            || !commit
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    }) {
         return Err("invalid artifact target revision".into());
     }
     let deadline = Instant::now() + timeout;
@@ -263,7 +299,7 @@ mod tests {
             });
             let result = check(
                 &format!("http://{addr}/healthz"),
-                commit,
+                Some(commit),
                 Duration::from_secs(2),
             )
             .is_ok();

@@ -88,7 +88,12 @@ pub(crate) fn finish(
             .as_str()
             .ok_or("invalid service kind")?;
         let service = crate::release_artifact_service::inspect(home, &installed, kind)?;
-        record = json!({"transactionId":id, "bindingDigest":binding["bindingDigest"], "prior":prior, "target":target, "service":service, "phase":"updating"});
+        let prior_revision = if service.is_some() {
+            crate::release_artifact_service::prior_revision()
+        } else {
+            None
+        };
+        record = json!({"priorRevision":prior_revision, "transactionId":id, "bindingDigest":binding["bindingDigest"], "prior":prior, "target":target, "service":service, "phase":"updating"});
         save(&record_path, &record)?;
     }
     if record["transactionId"] != id
@@ -185,7 +190,9 @@ pub(crate) fn finish(
     }
     let observed = crate::release_artifact_service::inspect(home, &installed, kind)?;
     if serde_json::to_value(observed).map_err(|_| "invalid artifact service receipt")? != service {
-        return Err("artifact service definition changed; retry recovery after restoring it".into());
+        return Err(
+            "artifact service definition changed; retry recovery after restoring it".into(),
+        );
     }
     let actual = current(&installed)?;
     if actual != prior && actual != target {
@@ -201,6 +208,11 @@ pub(crate) fn finish(
         crate::release_artifact_service::restart(home, &installed, &service).map_err(|e| {
             format!("artifactd restored but service restart failed: {e}; retry recovery")
         })?;
+        crate::release_artifact_service::wait_health(
+            record["priorRevision"].as_str(),
+            Duration::from_secs(10),
+        )
+        .map_err(|e| format!("artifactd restored but service unhealthy: {e}; retry recovery"))?;
     }
     record["phase"] = json!("failed");
     save(&record_path, &record)?;
