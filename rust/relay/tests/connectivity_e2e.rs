@@ -87,14 +87,15 @@ fn agent_by_harness<'a>(agents: &'a [Value], harness: &str) -> &'a Value {
 }
 
 /// Delayed loopback HTTP fixture: records raw requests, answers only after release.
-struct Fixture { port: u16, captured: Arc<Mutex<Vec<String>>>, released: Arc<(Mutex<bool>, Condvar)> }
+struct Fixture { port: u16, captured: Arc<Mutex<Vec<String>>>, released: Arc<(Mutex<bool>, Condvar)>, completed: Arc<Mutex<bool>> }
 impl Fixture {
     fn start() -> Fixture {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let captured = Arc::new(Mutex::new(Vec::new()));
         let released = Arc::new((Mutex::new(false), Condvar::new()));
-        let (seen, gate) = (captured.clone(), released.clone());
+        let completed = Arc::new(Mutex::new(false));
+        let (seen, gate, finished) = (captured.clone(), released.clone(), completed.clone());
         std::thread::spawn(move || {
             for conn in listener.incoming() {
                 let Ok(mut stream) = conn else { break };
@@ -106,10 +107,14 @@ impl Fixture {
                 let body = r#"{"protocolVersion":"relay.adapter/v1","status":"completed","output":"late-result-e2e"}"#;
                 let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body);
                 let _ = stream.write_all(response.as_bytes());
-                let _ = stream.flush();
+                stream.flush().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut byte = [0; 1];
+                assert_eq!(stream.read(&mut byte).unwrap(), 0, "HTTP adapter did not close after receiving response");
+                *finished.lock().unwrap() = true;
             }
         });
-        Fixture { port, captured, released }
+        Fixture { port, captured, released, completed }
     }
     fn release(&self) {
         let (lock, cvar) = &*self.released;
@@ -547,10 +552,7 @@ else:
     assert_eq!(cancelled["cancellationConfirmed"], false, "{cancelled}");
     assert_eq!(cancelled["remoteRequestMayStillRun"], true, "{cancelled}");
     fixture.release();
-    wait_until(|| {
-        let (_, task) = get_task(port, &web_task_id);
-        task["lateResultSuppressed"] == true
-    }, "late HTTP result to be suppressed");
+    wait_until(|| *fixture.completed.lock().unwrap(), "fixture to send its late HTTP result");
     let (late_text, late) = get_task(port, &web_task_id);
     assert_eq!(late["status"], "cancelled", "{late}");
     assert!(!late["output"].as_str().unwrap_or("").contains("late-result-e2e"), "{late}");
