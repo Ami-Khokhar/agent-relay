@@ -911,8 +911,12 @@ pub fn index_page(artifacts: &[Artifact]) -> String {
     if rows.is_empty() { rows.push_str("<tr><td colspan=\"3\" class=\"muted\">No artifacts yet.</td></tr>"); }
     INDEX_TEMPLATE.replace("__BODY__", &rows)
 }
+fn revision() -> Option<&'static str> {
+    let value = env!("AGENT_RELAY_BUILD_COMMIT");
+    if value.len() == 40 && value.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) { Some(value) } else { None }
+}
 pub fn health() -> Value {
-    json!({"ok": true, "artifacts": all_artifacts().len(), "dir": state_dir().to_string_lossy()})
+    json!({"ok": true, "artifacts": all_artifacts().len(), "dir": state_dir().to_string_lossy(), "revision": {"commit": revision()}})
 }
 
 #[cfg(test)]

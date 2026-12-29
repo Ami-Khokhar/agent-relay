@@ -1,5 +1,6 @@
 //! Internal executable-only swap. The caller authenticates both expected hashes.
-//! This does not update SHA256SUMS, other archive files, services, or admission.
+//! It updates the agent-relay checksum; other archive files, services, and
+//! admission are managed by its caller.
 //! All operations require a private package directory and the held swap lock.
 //! An interrupted candidate copy can be resumed by prepare or discarded by
 //! rollback; a durable commit decision can only be finalized.
@@ -123,7 +124,7 @@ impl Swap {
         self.guard_path(&self.tx())
     }
     fn record_executable(&self, executable_sha256: &str) -> Result<(), String> {
-        sync_checksums(&self.dir, executable_sha256)?;
+        sync_checksums(&self.dir, BIN, executable_sha256)?;
         verify_installed_checksums(&self.dir)
     }
     // Complete or discard a reserved partial file after checking its ownership and
@@ -488,7 +489,7 @@ impl Swap {
             .map_err(|_| "cannot inspect executable")?
             .mode()
             & 0o777;
-        sync_checksums(&self.dir, &self.new)?;
+        sync_checksums(&self.dir, BIN, &self.new)?;
         verify_installed_checksums(&self.dir)?;
         let done = self.dir.join(DONE);
         if exists(&done)? {

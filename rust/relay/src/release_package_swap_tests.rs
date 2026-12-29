@@ -1,4 +1,5 @@
 use super::*;
+use crate::release_package_files::ARTIFACTD;
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::symlink;
 
@@ -219,6 +220,18 @@ fn partial_decision_and_empty_finalized_directory_are_recoverable() {
 }
 
 #[test]
+fn checksum_sync_adds_and_replaces_artifact_entry() {
+    let f = Fixture::new();
+    sync_checksums(&f.dir, ARTIFACTD, &f.new).unwrap();
+    let text = fs::read_to_string(f.dir.join("SHA256SUMS")).unwrap();
+    assert!(text.lines().any(|line| line == format!("{}  artifactd", f.new)));
+    sync_checksums(&f.dir, ARTIFACTD, &f.old).unwrap();
+    let text = fs::read_to_string(f.dir.join("SHA256SUMS")).unwrap();
+    assert_eq!(text.lines().filter(|line| line.ends_with("  artifactd")).count(), 1);
+    assert!(text.lines().any(|line| line == format!("{}  artifactd", f.old)));
+}
+
+#[test]
 fn invalid_checksum_inventories_are_refused_before_replacement() {
     let valid = String::from_utf8(inventory(&format!(
         "{:x}",
@@ -237,7 +250,7 @@ fn invalid_checksum_inventories_are_refused_before_replacement() {
     let f = Fixture::new();
     let shipped = format!("{}  artifactd", "4".repeat(64));
     fs::write(f.dir.join("SHA256SUMS"), format!("{valid}{shipped}\n")).unwrap();
-    sync_checksums(&f.dir, &f.new).unwrap();
+    sync_checksums(&f.dir, BIN, &f.new).unwrap();
     let text = fs::read_to_string(f.dir.join("SHA256SUMS")).unwrap();
     assert!(text.contains(&shipped), "{text}");
     let invalid = [
@@ -258,7 +271,7 @@ fn invalid_checksum_inventories_are_refused_before_replacement() {
         assert!(swap.prepare(&f.candidate).is_err());
         assert_eq!(f.current(), b"original executable");
         assert!(!swap.tx().exists());
-        assert!(sync_checksums(&f.dir, &f.new).is_err());
+        assert!(sync_checksums(&f.dir, BIN, &f.new).is_err());
         assert_eq!(fs::read(f.dir.join("SHA256SUMS")).unwrap(), before);
         assert_eq!(f.current(), b"original executable");
     }

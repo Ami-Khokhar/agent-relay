@@ -7,6 +7,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[3]
 SOURCE = ROOT / 'rust/relay/build.rs'
+SHARED = ROOT / 'rust/build_revision.rs'
+ARTIFACT = ROOT / 'rust/build.rs'
 
 
 class RevisionBuild(unittest.TestCase):
@@ -18,6 +20,7 @@ class RevisionBuild(unittest.TestCase):
             (crate / 'Cargo.toml').write_text('[package]\nname="fixture"\nversion="0.1.0"\n')
             (crate / 'Cargo.lock').write_text('lock\n')
             (crate / 'build.rs').write_bytes(SOURCE.read_bytes())
+            (root / 'rust/build_revision.rs').write_bytes(SHARED.read_bytes())
             skill = root / 'skills/agent-relay/SKILL.md'
             console = root / 'src/console/console.js'
             for embedded in (skill, console):
@@ -74,6 +77,9 @@ class RevisionBuild(unittest.TestCase):
             source.write_text('dirty\n')
             self.assertEqual(probe(), '')
             git('checkout', '--', 'rust/relay/src/main.rs')
+            (root / 'rust/build_revision.rs').write_text('dirty\n')
+            self.assertEqual(probe(), '')
+            git('checkout', '--', 'rust/build_revision.rs')
             (crate / 'Cargo.lock').write_text('dirty\n')
             self.assertEqual(probe(), '')
             git('checkout', '--', 'rust/relay/Cargo.lock')
@@ -92,6 +98,37 @@ class RevisionBuild(unittest.TestCase):
             self.assertEqual(probe(root / 'missing'), '')
 
 
+    def test_artifact_revision_uses_its_own_inputs_and_shared_logic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            crate = root / 'rust'
+            (crate / 'src').mkdir(parents=True)
+            (crate / 'build.rs').write_bytes(ARTIFACT.read_bytes())
+            (crate / 'build_revision.rs').write_bytes(SHARED.read_bytes())
+            for name in ('Cargo.toml', 'Cargo.lock', 'src/main.rs'):
+                (crate / name).write_text('fixture\n')
+            def git(*args):
+                return subprocess.check_output(['/usr/bin/git', *args], cwd=root,
+                                               stderr=subprocess.DEVNULL).decode().strip()
+            git('init', '-q')
+            git('config', 'user.name', 'Synthetic')
+            git('config', 'user.email', 'synthetic@example.invalid')
+            git('add', '.')
+            git('commit', '-qm', 'initial')
+            exe = root / '.git/probe'
+            subprocess.run(['rustc', str(ARTIFACT), '-o', str(exe)], check=True)
+            def probe():
+                output = subprocess.check_output([str(exe)], env=dict(os.environ, CARGO_MANIFEST_DIR=str(crate)), text=True)
+                return [line.split('=', 1)[1] for line in output.splitlines()
+                        if line.startswith('cargo:rustc-env=AGENT_RELAY_BUILD_COMMIT=')][-1].split('=', 1)[1]
+            self.assertEqual(probe(), git('rev-parse', 'HEAD'))
+            for name in ('src/main.rs', 'build_revision.rs'):
+                (crate / name).write_text('dirty\n')
+                self.assertEqual(probe(), '')
+                git('checkout', '--', str((crate / name).relative_to(root)))
+            (crate / 'src/added.rs').write_text('untracked\n')
+            self.assertEqual(probe(), '')
+
     def test_cargo_rebuilds_when_embedded_inputs_change(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -100,6 +137,7 @@ class RevisionBuild(unittest.TestCase):
             (crate / 'Cargo.toml').write_text('[package]\nname="fixture"\nversion="0.1.0"\nedition="2021"\n')
             (crate / 'Cargo.lock').write_text('version = 4\n\n[[package]]\nname = "fixture"\nversion = "0.1.0"\n')
             (crate / 'build.rs').write_bytes(SOURCE.read_bytes())
+            (root / 'rust/build_revision.rs').write_bytes(SHARED.read_bytes())
             (crate / 'src/main.rs').write_text(
                 'const SKILL: &str = include_str!("../../../skills/agent-relay/SKILL.md");\n'
                 'const UI: &str = include_str!("../../../src/console/console.js");\n'
