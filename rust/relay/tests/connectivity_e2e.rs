@@ -106,7 +106,7 @@ impl Fixture {
                 drop(open);
                 let body = r#"{"protocolVersion":"relay.adapter/v1","status":"completed","output":"late-result-e2e"}"#;
                 let response = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body);
-                let _ = stream.write_all(response.as_bytes());
+                stream.write_all(response.as_bytes()).unwrap();
                 stream.flush().unwrap();
                 stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
                 let mut byte = [0; 1];
