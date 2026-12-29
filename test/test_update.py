@@ -142,6 +142,40 @@ class UpdateScriptTests(unittest.TestCase):
                 with open(env["AGENT_RELAY_RESTART_LOG"], encoding="utf-8") as handle:
                     self.assertEqual(handle.read(), "", "no service restart may run")
 
+    def test_rewritten_history_reports_recovery_and_preserves_local_work(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            seed = DeployedRevisionTests._checkout(tmp)
+            checkout = clone_repo(seed, os.path.join(tmp, "install with spaces"))
+            relay = Relay({"id": "echo", "command": PYTHON, "args": ["-c", "print(1)"]},
+                          server=os.path.join(checkout, "src", "server.py"))
+            self.addCleanup(relay.close)
+            env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+                   "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
+            def git(repo, *args):
+                return subprocess.run(["git", *args], cwd=repo, env=env, check=True,
+                                      capture_output=True, text=True).stdout.strip()
+            Path(checkout, "local.txt").write_text("local commit\n")
+            git(checkout, "add", "local.txt")
+            git(checkout, "commit", "-m", "local")
+            before = git(checkout, "rev-parse", "HEAD")
+            Path(checkout, "uncommitted.txt").write_text("keep me\n")
+            git(seed, "commit", "--amend", "-m", "rewritten")
+            result = run_update(checkout)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("git reset --keep ", result.stderr)
+            self.assertEqual(git(checkout, "rev-parse", "HEAD"), before)
+            self.assertEqual(Path(checkout, "uncommitted.txt").read_text(), "keep me\n")
+            self.assertEqual(relay.request("GET", "/healthz", token=None)[1]["update"]["reason"],
+                             "diverged_history")
+            git(checkout, "stash", "push", "--all")
+            command = next(line.strip() for line in result.stderr.splitlines() if line.startswith("  cd "))
+            subprocess.run(["bash", "-c", command], check=True, capture_output=True, text=True)
+            self.assertEqual(git(checkout, "show", f"agent-relay-before-recovery-{before}:local.txt"), "local commit")
+            self.assertIn("uncommitted.txt", git(checkout, "stash", "show", "--include-untracked", "--name-only"))
+            advance_repo(seed, "next")
+            result = run_update(checkout, "--no-restart")
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_new_commit_restarts_and_verifies_health(self):
         """A real relay runs on a helper-chosen port; uname/launchctl are stubbed
         through PATH so the restart branch runs without touching launchd."""
