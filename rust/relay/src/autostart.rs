@@ -60,12 +60,8 @@ fn spawn(base: &Url, log_path: &Path) -> std::io::Result<Child> {
     let host = base.host_str().unwrap_or_default().trim_matches(['[', ']']);
     // The daemon listens where the request goes, whatever host this process was given.
     command.env("AGENT_RELAY_HOST", host);
-    let port = base.port().unwrap_or(43124).to_string();
-    for (name, value) in [("AGENT_RELAY_PORT", &port), ("A2A_RELAY_PORT", &port)] {
-        if std::env::var_os(name).is_none() {
-            command.env(name, value);
-        }
-    }
+    let port = base.port_or_known_default().unwrap_or(43124).to_string();
+    command.env("AGENT_RELAY_PORT", &port).env("A2A_RELAY_PORT", &port);
     // SAFETY: only async-signal-safe calls run between fork and exec.
     unsafe {
         command.pre_exec(|| {
