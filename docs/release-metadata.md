@@ -95,3 +95,6 @@ independently approved public trust store. Without it, the script reports
 result needs independent verification with approved public trust before
 publishing. The generated public trust output is retained either way. See
 `docs/safe-updater.md` for rotation, revocation, and the first trusted build.
+
+For the protected manual job that checks archive contents against the native
+manifest inventory before signing, see [protected signing](protected-signing.md).

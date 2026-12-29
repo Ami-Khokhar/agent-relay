@@ -1025,3 +1025,14 @@ A returning owner needs connected devices, pending counts, and stale remote work
 **Decision:** One report, shared by `agent-relay diagnose` and MCP `get_relay_status` with diagnostic arguments (no new tool; `{}` keeps the plain status), layers caller connectivity (authenticated `/v1/status`), daemon health (unauthenticated `/healthz`, plus the #852 version evidence), and one worker's readiness, effective capabilities and identity. The diagnosis carries a stable `reason`, a safe `nextAction`, `ownerInputRequired` and `retrySafe`, with worker problems overriding `mcp_stale`. Probes are direct bounded loopback requests: diagnostics never starts or restarts a relay, creates a task, retries a submission, stores credentials, or echoes a token, command, args, env or URL. An unreachable caller claims no daemon health; `--check` is the existing explicit non-inference Pi auth check.
 
 **Consequence:** A calling agent can name the failing layer and the safe next step, ask the owner only for owner-owned fixes (token, executable, cwd, sign-in in the harness), and reconnect a stale MCP itself instead of restarting anything.
+
+## Protected release preparation requires independent trust and package inventory
+
+The standalone signing tool can self-check using the public key it just derived,
+which does not establish approval, and a signed archive digest alone does not
+prove the native files match the manifest consumed by activation. The protected
+manual entrypoint therefore requires an independently approved trust input and
+checks the staged archive's complete native inventory and checksums against the
+manifest before signing. It returns the verified staged bytes locally and does
+not publish. Runner protection, release approval and first trust provisioning
+remain maintainer responsibilities.
