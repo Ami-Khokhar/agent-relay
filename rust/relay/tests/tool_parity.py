@@ -630,6 +630,18 @@ class Autostart(unittest.TestCase):
         failed, text = self.finish(self.client('list_agents', {'AGENT_RELAY_HOST': '0.0.0.0'}))
         self.assertFalse(failed, text)
 
+    def test_the_child_listens_at_the_url_when_port_environment_differs(self):
+        other_port = str(free_port())
+        while self.url.endswith(':' + other_port):
+            other_port = str(free_port())
+        failed, text = self.finish(self.client('list_agents', {
+            'AGENT_RELAY_PORT': other_port, 'A2A_RELAY_PORT': other_port,
+        }))
+        self.assertFalse(failed, text)
+        self.assertIn('echo', text)
+        with urlopen(self.url + '/healthz', timeout=5) as reply:
+            self.assertEqual(reply.status, 200)
+
     def test_a_daemon_that_exits_is_not_waited_for_and_its_log_is_named(self):
         started = time.monotonic()
         for name in ('list_sessions', 'list_agents'):

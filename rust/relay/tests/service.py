@@ -2218,6 +2218,88 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                                      'threads leaked after slow drip: %s -> %s'
                                      % (threads_before, threads_after))
 
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'tiny_http burst regression is Linux-specific')
+    def test_808_fast_connections_answer_during_simultaneous_slow_burst(self):
+        # #808: connections accepted together must not queue behind slow
+        # request bodies. The fast half of the burst must be served promptly.
+        self.env['AGENT_RELAY_BODY_READ_TIMEOUT_MS'] = '4000'
+        self.stop()
+        self.start()
+
+        slow_count = 32
+        fast_count = 32
+        burst_count = slow_count + fast_count
+        sockets = [None] * burst_count
+        burst_barrier = threading.Barrier(burst_count)
+        slow_errors = {}
+        fast_results = {}
+
+        slow_request = (
+            'POST /v1/tasks HTTP/1.1\r\n'
+            'Host: 127.0.0.1:%d\r\n'
+            'Authorization: Bearer %s\r\n'
+            'Content-Type: application/json\r\n'
+            'Content-Length: 65536\r\n'
+            'Connection: close\r\n\r\n'
+        ) % (self.port, TOKEN)
+        fast_request = (
+            'GET /healthz HTTP/1.1\r\n'
+            'Host: 127.0.0.1:%d\r\n'
+            'Connection: close\r\n\r\n'
+        ) % self.port
+
+        def run_connection(index):
+            started = time.monotonic()
+            try:
+                burst_barrier.wait(timeout=5)
+                started = time.monotonic()
+                conn = socket.create_connection(('127.0.0.1', self.port), timeout=5)
+                sockets[index] = conn
+                if index < slow_count:
+                    conn.sendall(slow_request.encode() + b'{')
+                    slow_errors[index] = None
+                    return
+                conn.settimeout(1.0)
+                conn.sendall(fast_request.encode())
+                response = http.client.HTTPResponse(conn)
+                response.begin()
+                body = response.read()
+                fast_results[index] = (response.status, body, time.monotonic() - started)
+            except Exception as exc:  # noqa: BLE001 - collected and asserted below
+                if index < slow_count:
+                    slow_errors[index] = exc
+                else:
+                    fast_results[index] = (None, exc, time.monotonic() - started)
+
+        threads = [threading.Thread(target=run_connection, args=(i,), daemon=True)
+                   for i in range(burst_count)]
+        try:
+            for thread in threads:
+                thread.start()
+            burst_started = time.monotonic()
+            deadline = burst_started + 1.5
+            for thread in threads:
+                thread.join(timeout=max(0, deadline - time.monotonic()))
+            self.assertEqual(len(slow_errors), slow_count,
+                             'only %d/%d slow submissions sent: %s'
+                             % (len(slow_errors), slow_count, slow_errors))
+            self.assertTrue(all(error is None for error in slow_errors.values()),
+                            'slow submission send failed: %s' % slow_errors)
+            self.assertEqual(len(fast_results), fast_count,
+                             'only %d/%d fast connections replied within deadline'
+                             % (len(fast_results), fast_count))
+            for index, (status, body, latency) in fast_results.items():
+                self.assertEqual(status, 200, 'fast connection %d response status: %s' % (index, status))
+                self.assertLess(latency, 1.0,
+                                'fast connection %d waited %.3fs behind slow burst' % (index, latency))
+        finally:
+            for conn in sockets:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+
     def test_655_unread_sse_client_releases_stream_permit_at_deadline(self):
         # #655 check 7: a client that never reads fills the socket with
         # replay frames and blocks the writer thread. The stream must
