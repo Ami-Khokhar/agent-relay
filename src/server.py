@@ -376,7 +376,7 @@ def update_status(root):
         return None
     if not isinstance(value, dict):
         return None
-    known = ("at", "outcome", "from", "to", "pendingRestart")
+    known = ("at", "outcome", "from", "to", "pendingRestart", "reason")
     return {key: value[key] for key in known if key in value} or None
 
 

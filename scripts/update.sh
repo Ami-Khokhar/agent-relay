@@ -68,10 +68,12 @@ else:
 # into the log. Renamed into place, so a reader never sees a half-written
 # record; failing to record warns and never changes the outcome of the update.
 record_status() {
-  local outcome="$1" pending="$2"
+  local outcome="$1" pending="$2" reason="${3:-}"
   local tmp="$STATUS.tmp.$$"
-  if printf '{"at":"%s","outcome":"%s","from":"%s","to":"%s","pendingRestart":%s}\n' \
-      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$outcome" "${OLD_HEAD:-}" "${NEW_HEAD:-}" "$pending" \
+  local reason_field=""
+  if [ -n "$reason" ]; then reason_field=',"reason":"'"$reason"'"'; fi
+  if printf '{"at":"%s","outcome":"%s","from":"%s","to":"%s","pendingRestart":%s%s}\n' \
+      "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$outcome" "${OLD_HEAD:-}" "${NEW_HEAD:-}" "$pending" "$reason_field" \
       > "$tmp" && mv -f "$tmp" "$STATUS"; then
     return 0
   fi
@@ -130,9 +132,23 @@ fi
 #    earlier run instead of exiting: the code is already new, only the running
 #    process may still be old.
 OLD_HEAD="$(git -C "$TARGET_DIR" rev-parse HEAD)"
-if ! git -C "$TARGET_DIR" pull --ff-only origin main; then
+if ! git -C "$TARGET_DIR" fetch origin main; then
+  echo "warning: could not fetch main" >&2
+  record_status failed "$(pending_flag)" fetch_failed
+  exit 1
+fi
+if ! git -C "$TARGET_DIR" merge --ff-only FETCH_HEAD; then
   echo "warning: could not fast-forward to main; the checkout may need manual attention" >&2
-  record_status failed "$(pending_flag)"
+  if ! git -C "$TARGET_DIR" merge-base --is-ancestor "$OLD_HEAD" FETCH_HEAD && \
+     ! git -C "$TARGET_DIR" merge-base --is-ancestor FETCH_HEAD "$OLD_HEAD"; then
+    echo "The checkout and origin/main have diverged. Preserve or stash all uncommitted and ignored files first, then run:" >&2
+    FETCHED_HEAD="$(git -C "$TARGET_DIR" rev-parse FETCH_HEAD)"
+    printf '  cd %q && test -z "$(git status --porcelain --ignored)" && git branch agent-relay-before-recovery-%s HEAD && git reset --keep %s && git rev-parse HEAD > .git/agent-relay-pending-restart\n' "$TARGET_DIR" "$OLD_HEAD" "$FETCHED_HEAD" >&2
+    echo "The branch preserves the old commits. Inspect it and restore any wanted changes separately, then rerun the updater to restart the relay." >&2
+    record_status failed "$(pending_flag)" diverged_history
+  else
+    record_status failed "$(pending_flag)" fast_forward_failed
+  fi
   exit 1
 fi
 NEW_HEAD="$(git -C "$TARGET_DIR" rev-parse HEAD)"
