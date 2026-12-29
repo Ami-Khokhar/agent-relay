@@ -673,6 +673,7 @@ impl Operations for PackageOperations {
             Err(_) => return Err("cannot inspect barrier; refusing to clear".into()),
         }
         let attempted = record["evidence"].as_array().is_some_and(|e| e.iter().any(|entry| entry["phase"] == "draining"));
+        let mut artifact_failed = false;
         if phase == "activated" {
             let tx = self.installation.join(crate::release_package_files::SWAP); let done = self.installation.join(crate::release_package_files::DONE);
             if crate::release_package_files::exists(&tx)? || crate::release_package_files::exists(&done)? {
@@ -680,6 +681,9 @@ impl Operations for PackageOperations {
                 let new = self.binding["targetExecutableSha256"].as_str().ok_or("invalid target executable digest")?;
                 crate::release_package_swap::Swap::open(&self.installation, old, new)?.commit()?;
             }
+        }
+        if phase == "activated" {
+            artifact_failed = crate::release_artifact_update::finish(&self.state, &self.installation, &self.candidate, &self.home, &self.binding, id)?;
         }
         crate::release_snapshot::remove_snapshot(&self.state, id)?;
         // A prepared transaction that was only cancelled keeps its approval.
@@ -697,7 +701,9 @@ impl Operations for PackageOperations {
             .map_err(|e| format!("update is {phase}, but its outcome could not be recorded: {e}; fix the release notice store and run `release recover-native {id}`"))?;
         }
         fs::remove_file(update.join("transaction.json")).map_err(|_| "cannot clear terminal journal")?;
-        File::open(update).and_then(|f| f.sync_all()).map_err(|_| "cannot sync update directory".into())
+        File::open(update).and_then(|f| f.sync_all()).map_err(|_| "cannot sync update directory".to_string())?;
+        if artifact_failed { return Err("artifactd update failed; previous artifactd restored and relay remains updated".into()); }
+        Ok(())
     }
 }
 fn serialize_intent(intent: &Value) -> Result<Vec<u8>, String> {

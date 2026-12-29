@@ -188,29 +188,35 @@ pub(crate) fn verify_installed_checksums(dir: &Path) -> Result<(), String> {
 // Keep the installed package's SHA256SUMS line for the executable honest after
 // an executable swap, commit or rollback. The whole inventory is validated;
 // missing, malformed or duplicate entries fail closed.
-pub(crate) fn sync_checksums(dir: &Path, executable_sha256: &str) -> Result<(), String> {
-    if !digest_ok(executable_sha256) {
-        return Err("invalid executable digest".into());
+pub(crate) fn sync_checksums(dir: &Path, name: &str, executable_sha256: &str) -> Result<(), String> {
+    if ![BIN, ARTIFACTD].contains(&name) || !digest_ok(executable_sha256) {
+        return Err("invalid executable digest or name".into());
     }
     let text = read_checksums(dir)?;
     parse_checksums(&text)?;
     let mut out = String::with_capacity(text.len());
+    let mut found = false;
     for line in text.split_inclusive('\n') {
         let body = line.strip_suffix('\n').unwrap_or(line);
-        let name = body
+        let line_name = body
             .split_once("  ")
             .map(|(_, name)| name)
             .ok_or("invalid package checksum entry")?;
-        if name == BIN {
+        if line_name == name {
+            found = true;
             out.push_str(executable_sha256);
             out.push_str("  ");
-            out.push_str(BIN);
+            out.push_str(name);
             if line.ends_with('\n') {
                 out.push('\n');
             }
         } else {
             out.push_str(line);
         }
+    }
+    if !found {
+        if !out.is_empty() && !out.ends_with('\n') { out.push('\n'); }
+        out.push_str(&format!("{executable_sha256}  {name}\n"));
     }
     let tmp = dir.join(".SHA256SUMS.tmp");
     if exists(&tmp)? {
@@ -232,7 +238,7 @@ pub(crate) fn sync_checksums(dir: &Path, executable_sha256: &str) -> Result<(), 
     sync_dir(dir)?;
     if parse_checksums(&read_checksums(dir)?)?
         .iter()
-        .find(|(n, _)| n.as_str() == BIN)
+        .find(|(n, _)| n.as_str() == name)
         .map(|(_, d)| d.as_str())
         != Some(executable_sha256)
     {

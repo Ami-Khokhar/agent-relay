@@ -107,7 +107,7 @@ fn package_hashes(package: &Path) -> Result<BTreeMap<String, String>, String> {
     if sums.len() != files.len() - 1 { return Err("SHA256SUMS lists unexpected files".into()); }
     Ok(hashes)
 }
-fn verify_package(manifest: &Value, host: &Host, package: &Path) -> Result<String, String> {
+fn verify_package(manifest: &Value, host: &Host, package: &Path) -> Result<BTreeMap<String, String>, String> {
     let prefix = format!("native/{}-{}/", host.platform, host.architecture);
     let mut expected = BTreeMap::new();
     for entry in manifest["files"].as_array().ok_or("invalid manifest inventory")? {
@@ -129,7 +129,7 @@ fn verify_package(manifest: &Value, host: &Host, package: &Path) -> Result<Strin
         if hashes.get(name) != Some(d) { return Err(format!("package {name} content does not match trusted release")); }
     }
     if expected.len() != hashes.len() { return Err("trusted native package inventory is incomplete".into()); }
-    Ok(hashes[BIN].clone())
+    Ok(hashes)
 }
 pub(crate) fn validate_service(s: &Value) -> Result<(), String> {
     let o = s.as_object().ok_or("invalid native service receipt")?;
@@ -152,7 +152,7 @@ pub(crate) fn validate_service(s: &Value) -> Result<(), String> {
 fn check_scheme(b: &Value, host: &Host) -> Result<(), String> {
     valid_host(host)?;
     let o = b.as_object().ok_or("binding must be an object")?;
-    if o.len() != KEYS.len() || KEYS.iter().any(|k| !o.contains_key(*k)) {
+    if !(o.len() == KEYS.len() || (o.len() == KEYS.len() + 1 && o.contains_key("targetArtifactdSha256"))) || KEYS.iter().any(|k| !o.contains_key(*k)) {
         return Err("invalid native binding shape".into());
     }
     if b["schema"] != SCHEMA { return Err("invalid native binding schema".into()); }
@@ -164,6 +164,9 @@ fn check_scheme(b: &Value, host: &Host) -> Result<(), String> {
     }
     for k in ["priorExecutableSha256", "targetExecutableSha256"] {
         if !b[k].as_str().is_some_and(digest_ok) { return Err(format!("invalid {k}")); }
+    }
+    if let Some(v) = o.get("targetArtifactdSha256") {
+        if !v.as_str().is_some_and(digest_ok) { return Err("invalid targetArtifactdSha256".into()); }
     }
     let package = b["packagePath"].as_str()
         .filter(|p| Path::new(p).is_absolute() && !p.contains(['\0', '\n', '\r']))
@@ -215,8 +218,14 @@ pub(crate) fn verify_candidate(b: &Value, package: &Path) -> Result<(), String> 
     if b["packagePath"].as_str() != root.to_str() {
         return Err("package path differs from bound package path".into());
     }
-    if package_hashes(&root)?[BIN] != expected {
+    let hashes = package_hashes(&root)?;
+    if hashes[BIN] != expected {
         return Err("candidate executable digest does not match binding".into());
+    }
+    if let Some(expected) = b.get("targetArtifactdSha256") {
+        if hashes.get(ARTIFACTD).map(String::as_str) != expected.as_str() {
+            return Err("candidate artifactd digest does not match binding".into());
+        }
     }
     Ok(())
 }
@@ -230,7 +239,7 @@ fn finish_binding(
         return Err("release manifest does not match release identity".into());
     }
     let (manifest, _) = crate::release_manifest::parse(manifest_raw, tag, commit)?;
-    let target_sha = verify_package(&manifest, host, package)?;
+    let hashes = verify_package(&manifest, host, package)?;
     let prior_commit = revision.filter(|s| hex(s, 40)).ok_or("prior build revision is unavailable or unverified")?;
     if !digest_ok(prior_sha256) { return Err("invalid prior executable digest".into()); }
     let mut prior = open_file(prior_executable, true)?;
@@ -246,10 +255,11 @@ fn finish_binding(
     let mut binding = json!({
         "schema": SCHEMA, "platform": host.platform, "architecture": host.architecture,
         "priorCommit": prior_commit, "targetCommit": commit,
-        "priorExecutableSha256": prior_sha256, "targetExecutableSha256": target_sha,
+        "priorExecutableSha256": prior_sha256, "targetExecutableSha256": hashes[BIN],
         "packagePath": package_path, "service": service, "identity": identity,
         "identityDigest": identity_digest,
     });
+    if let Some(digest) = hashes.get(ARTIFACTD) { binding["targetArtifactdSha256"] = json!(digest); }
     let digest = crate::release_consent::digest(&binding);
     binding["bindingDigest"] = json!(digest);
     check_scheme(&binding, host)?;
@@ -383,6 +393,22 @@ mod tests {
         for e in manifest["files"].as_array_mut().unwrap() { e["path"] = json!("other/file"); }
         assert!(bind_with(TAG, fetcher(manifest.to_string()), &host().unwrap(), Some(PRIOR),
             &g.prior, &g.prior_sha(), &g.package, &g.service).is_err());
+    }
+    #[test]
+    fn artifact_digest_is_bound_and_old_bindings_remain_readable() {
+        let f = new_fixture();
+        let b = f.ok();
+        assert_eq!(b["targetArtifactdSha256"], format!("{:x}", Sha256::digest(b"artifact service")));
+        let mut changed = b.clone();
+        changed["targetArtifactdSha256"] = json!("1".repeat(64));
+        assert!(verify(&changed, &host().unwrap()).is_err());
+        let mut old = b.clone();
+        old.as_object_mut().unwrap().remove("targetArtifactdSha256");
+        old.as_object_mut().unwrap().remove("bindingDigest");
+        old["bindingDigest"] = json!(crate::release_consent::digest(&old));
+        verify(&old, &host().unwrap()).unwrap();
+        let f = fixture_with(false);
+        assert!(f.ok().get("targetArtifactdSha256").is_none());
     }
     #[test]
     fn accepts_both_layouts_and_never_a_partial_one() {

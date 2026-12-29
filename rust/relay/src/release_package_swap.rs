@@ -123,7 +123,7 @@ impl Swap {
         self.guard_path(&self.tx())
     }
     fn record_executable(&self, executable_sha256: &str) -> Result<(), String> {
-        sync_checksums(&self.dir, executable_sha256)?;
+        sync_checksums(&self.dir, BIN, executable_sha256)?;
         verify_installed_checksums(&self.dir)
     }
     // Complete or discard a reserved partial file after checking its ownership and
@@ -488,7 +488,7 @@ impl Swap {
             .map_err(|_| "cannot inspect executable")?
             .mode()
             & 0o777;
-        sync_checksums(&self.dir, &self.new)?;
+        sync_checksums(&self.dir, BIN, &self.new)?;
         verify_installed_checksums(&self.dir)?;
         let done = self.dir.join(DONE);
         if exists(&done)? {

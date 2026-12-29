@@ -255,24 +255,8 @@ pub(crate) fn install(wait: Duration) -> Result<Value, String> {
         },
         |transaction| activate_native(transaction, wait),
     )?;
-    let folder = notices::default_installation()?;
-    Ok(finish_install(installed, &unpacked, Path::new(&folder), &downloads))
-}
-
-/// `apply-native` swaps only the relay (#824). A package with `artifactd` is
-/// kept, since the owner still has to copy it from there.
-fn finish_install(mut installed: Value, package: &Path, folder: &Path, downloads: &Path) -> Value {
-    let new = package.join(ARTIFACTD);
-    if new.is_file() {
-        installed["artifactd"] = json!(format!(
-            "not updated: stop the artifact service, copy {} over {}, then start it",
-            quote(&new.to_string_lossy()),
-            quote(&folder.join(ARTIFACTD).to_string_lossy())
-        ));
-    } else {
-        let _ = fs::remove_dir_all(downloads);
-    }
-    installed
+    let _ = fs::remove_dir_all(&downloads);
+    Ok(installed)
 }
 
 /// Stop at the first refusal and say what was left behind and how to go on.
@@ -317,24 +301,6 @@ mod tests {
 
     fn fetched() -> Result<Value, String> {
         Ok(json!({"tag": "v1.3.0", "package": "/p", "next": "NEXT"}))
-    }
-
-    #[test]
-    fn install_keeps_a_package_whose_artifactd_the_owner_must_still_copy() {
-        let root = std::env::temp_dir().join(format!("install-{}", crate::release_consent::random_hex().unwrap()));
-        let (downloads, package) = (root.join("downloads"), root.join("downloads/id/pkg"));
-        fs::create_dir_all(&package).unwrap();
-        fs::write(package.join(ARTIFACTD), "new").unwrap();
-        let done = finish_install(json!({"phase": "activated"}), &package, Path::new("/opt"), &downloads);
-        let said = done["artifactd"].as_str().unwrap();
-        assert!(said.starts_with("not updated") && said.contains("'/opt/artifactd'"), "{said}");
-        assert!(package.join(ARTIFACTD).is_file());
-
-        fs::remove_file(package.join(ARTIFACTD)).unwrap();
-        let done = finish_install(json!({"phase": "activated"}), &package, Path::new("/opt"), &downloads);
-        assert_eq!(done, json!({"phase": "activated"}));
-        assert!(!downloads.exists());
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

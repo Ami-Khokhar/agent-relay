@@ -7,7 +7,7 @@ pub(crate) struct NativeService {
     binary: PathBuf,
     receipt: Value,
 }
-fn manager_for(systemd: bool) -> Result<PathBuf, String> {
+pub(crate) fn manager_for(systemd: bool) -> Result<PathBuf, String> {
     #[cfg(debug_assertions)]
     if let Some(path) = test_manager()? {
         return Ok(path);

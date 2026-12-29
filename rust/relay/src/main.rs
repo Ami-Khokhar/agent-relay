@@ -1,3 +1,5 @@
+mod release_artifact_service;
+mod release_artifact_update;
 mod adapter;
 mod agent_options;
 mod agent_view;
