@@ -61,6 +61,8 @@ def check_package(archive, manifest, platform, version, commit):
             if (file not in FILES or file in hashes or not member.isfile()
                     or member.size < 1 or member.size > LIMIT or member.mode & 0o7022):
                 raise ValueError("invalid archive entry")
+            if not member.mode & 0o400 or (FILES[file] == "100755" and not member.mode & 0o100):
+                raise ValueError("package file lacks owner access")
             mode = "100755" if member.mode & 0o111 else "100644"
             if mode != FILES[file] or entries[file].get("mode") != mode:
                 raise ValueError("package mode mismatch")

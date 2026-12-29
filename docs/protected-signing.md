@@ -14,7 +14,8 @@ native file inventory under `native/<os>-<arch>/` (using `arm64` for the
 manifest and archive on ARM; the metadata platform uses `aarch64`). The
 inventory must include both binaries, LICENSE, README.txt,
 install-native-service.sh and SHA256SUMS, with their actual modes and SHA-256
-hashes. Ensure the build and source revision were independently reviewed: file
+hashes. Package files must be owner-readable and executables owner-executable;
+private modes such as 0600 and 0700 are accepted. Ensure the build and source revision were independently reviewed: file
 hashes do not prove build provenance or the architecture of a binary.
 
 Provide the owner-only signing seed file outside the repository and an

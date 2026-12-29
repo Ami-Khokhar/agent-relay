@@ -37,12 +37,12 @@ class ProtectedSigning(unittest.TestCase):
         self.out.mkdir()
         self.package()
 
-    def package(self, alter=False, mismatch=False):
-        files = dict(FILES)
+    def package(self, alter=False, mismatch=False, modes=None):
+        files = {name: (data, (modes or {}).get(name, mode)) for name, (data, mode) in FILES.items()}
         sums = ''.join(f'{hashlib.sha256(data).hexdigest()}  {name}\n' for name, (data, _) in files.items()).encode()
         files['SHA256SUMS'] = (sums, 0o644)
         entries = [{'path': 'native/linux-x86_64/' + name,
-                    'mode': '100755' if mode == 0o755 else '100644',
+                    'mode': '100755' if mode & 0o111 else '100644',
                     'sha256': hashlib.sha256(data).hexdigest()} for name, (data, mode) in files.items()]
         if mismatch:
             entries[0]['sha256'] = '0' * 64
@@ -86,6 +86,18 @@ class ProtectedSigning(unittest.TestCase):
         result = self.run_job(('--trust-file', str(self.trust)))
         self.assertIn('does not match manifest', result.stderr)
         self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_owner_permissions_are_required_but_private_modes_are_valid(self):
+        self.package(modes={'agent-relay': 0o001})
+        result = self.run_job(('--trust-file', str(self.trust)))
+        self.assertIn('owner access', result.stderr)
+        self.package(modes={'LICENSE': 0o000})
+        result = self.run_job(('--trust-file', str(self.trust)))
+        self.assertIn('owner access', result.stderr)
+        self.package(modes={name: (0o700 if mode == 0o755 else 0o600)
+                            for name, (_, mode) in FILES.items()})
+        result = self.run_job(('--trust-file', str(self.trust)))
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_rejects_wrong_release_identity_and_missing_inventory(self):
         data = json.loads(self.manifest.read_text())
