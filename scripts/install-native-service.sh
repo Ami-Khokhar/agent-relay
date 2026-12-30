@@ -534,7 +534,7 @@ def switch():
     if record['cli'] is None:
         print(f'Left {cli} unchanged because it is not the compatibility installer wrapper.')
     print(f'SQLite files were copied to {copied}. {BACK}')
-    print('Do not run scripts/update.sh or scripts/install-service.sh while switched: they start the Python service.')
+    print('Use agent-relay release for native updates. Switch back before using the Python installer.')
 
 try:
     if operation == 'switch':
