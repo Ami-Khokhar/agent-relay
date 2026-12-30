@@ -577,6 +577,65 @@ pub fn decide(
 mod tests {
     use super::*;
     #[test]
+    fn rejected_restore_removes_only_the_new_worktree() {
+        let dir = std::env::temp_dir().join(format!("handoff-cleanup-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source");
+        let tree = dir.join("restored");
+        std::fs::create_dir_all(&source).unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&source)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        assert!(git(&["init", "-q"]).status.success());
+        assert!(git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "base"
+        ])
+        .status
+        .success());
+        let tree_text = tree.to_str().unwrap();
+        assert!(git(&[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "relay-cleanup-test",
+            tree_text
+        ])
+        .status
+        .success());
+        {
+            let _guard = RestoredWorktree {
+                source: source.to_str().unwrap(),
+                tree: tree_text,
+                branch: "relay-cleanup-test",
+                committed: false,
+            };
+        }
+        assert!(source.is_dir());
+        assert!(!tree.exists());
+        assert!(!git(&[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/heads/relay-cleanup-test"
+        ])
+        .status
+        .success());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn pending_request_is_durable_and_visible_after_reopen() {
         let dir = std::env::temp_dir().join(format!("handoff-list-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
