@@ -1293,9 +1293,41 @@ impl Engine {
                         run_data["input"] = json!(format!("{orig}{manifest}"));
                     }
                 }
+                let team_evidence = (agent["type"] != "http")
+                    .then(|| {
+                        Some((
+                            run_data["teamId"].as_str()?.to_owned(),
+                            run_data["assignmentId"].as_str()?.to_owned(),
+                            run_data["attemptId"].as_str()?.to_owned(),
+                        ))
+                    })
+                    .flatten();
                 let result = match pin {
                     Some(pin) => crate::doorway_pin::run(agent, &run_data, &pin, &cancel),
-                    None => crate::adapter::run(&agent, &run_data, &token, &cancel),
+                    None => match team_evidence {
+                        Some((run_id, assignment_id, attempt_id)) => {
+                            crate::adapter::run_observed(
+                                &agent,
+                                &run_data,
+                                &token,
+                                &cancel,
+                                |pid| {
+                                    if let Err(error) = crate::team_execution::record_spawn(
+                                        &engine.state_dir,
+                                        &run_id,
+                                        &assignment_id,
+                                        &attempt_id,
+                                        pid,
+                                    ) {
+                                        eprintln!(
+                                            "relay: failed to record process evidence for team attempt {attempt_id}: {error}"
+                                        );
+                                    }
+                                },
+                            )
+                        }
+                        None => crate::adapter::run(&agent, &run_data, &token, &cancel),
+                    },
                 };
                 let mut s = engine.state.lock().unwrap();
                 let mut finished: Option<String> = None;
@@ -2937,6 +2969,127 @@ mod tests {
         s.tasks.get_mut("b").unwrap().active = false;
         assert!(make_room(&mut s, 2));
         assert!(s.tasks.is_empty());
+    }
+    #[test]
+    fn team_local_task_records_real_spawned_process_group() {
+        use rusqlite::Connection;
+        let dir = std::env::temp_dir()
+            .join(format!("relay-team-exec-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        {
+            let db = Connection::open(dir.join("teams.sqlite3")).unwrap();
+            db.execute_batch(include_str!("team_schema.sql")).unwrap();
+            db.execute_batch("INSERT INTO runs VALUES('run','objective','lead','build',NULL,1,0,'{}',0,0,NULL); INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,created,updated) VALUES('attempt','run','assignment',1,'request','prompt','research','preparing',0,0);").unwrap();
+        }
+        let pidfile = dir.join("child.pid");
+        let script = format!("echo $$ > '{}'; sleep 0.5", pidfile.display());
+        let agent = json!({"id":"sh","type":"command","command":"/bin/sh","args":["-c",script]});
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let engine = Arc::new(Engine::new(vec![agent], journal, &dir).unwrap());
+        {
+            let mut s = engine.state.lock().unwrap();
+            let mut t = task("task-id", "task-id", "queued", false);
+            t.data["agentId"] = json!("sh");
+            t.data["teamId"] = json!("run");
+            t.data["attemptId"] = json!("attempt");
+            t.data["assignmentId"] = json!("assignment");
+            t.data["input"] = json!("");
+            t.data["timeoutMs"] = json!(10000);
+            s.tasks.insert("task-id".into(), t);
+            s.queue.push_back("task-id".into());
+            engine.drain(&mut s);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if crate::team_execution::process_record(&dir, "attempt").is_some() && pidfile.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let record = crate::team_execution::process_record(&dir, "attempt").expect("team spawn evidence recorded");
+        let child_pid: i64 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+        assert_eq!(record["attemptId"], json!("attempt"));
+        assert_eq!(record["runId"], json!("run"));
+        assert_eq!(record["assignmentId"], json!("assignment"));
+        assert_eq!(record["pid"], json!(child_pid));
+        assert_eq!(record["pgid"], json!(child_pid));
+        assert!(record["startedAt"].as_f64().unwrap() > 0.0);
+        assert!(crate::team_execution::process_group_alive(child_pid as i32));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let status = engine.state.lock().unwrap().tasks.get("task-id").unwrap().data["status"].clone();
+            if matches!(status.as_str(), Some("completed" | "failed" | "timed_out")) {
+                assert_eq!(status, json!("completed"));
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "team task did not settle: {status}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let stopped = crate::team_execution::stop_evidence(&dir, "attempt", 42.0);
+        assert_eq!(stopped["status"], json!("confirmed_stopped"));
+        assert_eq!(stopped["evidence"], json!("process_group_absent"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while Arc::strong_count(&engine) > 1 {
+            assert!(std::time::Instant::now() < deadline, "launch thread kept the engine");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn non_team_task_records_no_process_evidence() {
+        use rusqlite::Connection;
+        let dir = std::env::temp_dir()
+            .join(format!("relay-non-team-exec-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        {
+            let db = Connection::open(dir.join("teams.sqlite3")).unwrap();
+            db.execute_batch(include_str!("team_schema.sql")).unwrap();
+        }
+        let agent = json!({"id":"true","type":"command","command":"/bin/echo"});
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let engine = Arc::new(Engine::new(vec![agent], journal, &dir).unwrap());
+        {
+            let mut s = engine.state.lock().unwrap();
+            let mut t = task("free-task", "free-task", "queued", false);
+            t.data["agentId"] = json!("true");
+            t.data["input"] = json!("");
+            t.data["timeoutMs"] = json!(5000);
+            s.tasks.insert("free-task".into(), t);
+            s.queue.push_back("free-task".into());
+            engine.drain(&mut s);
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let status = engine.state.lock().unwrap().tasks.get("free-task").unwrap().data["status"].clone();
+            if matches!(status.as_str(), Some("completed" | "failed" | "timed_out")) {
+                let data = engine.state.lock().unwrap().tasks.get("free-task").unwrap().data.clone();
+                assert_eq!(status, json!("completed"), "{data}");
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "free task did not settle: {status}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while Arc::strong_count(&engine) > 1 {
+            assert!(std::time::Instant::now() < deadline, "launch thread kept the engine");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(crate::team_execution::process_record(&dir, "free-task").is_none());
+        let db = Connection::open(dir.join("teams.sqlite3")).unwrap();
+        let table: i64 = db
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='team_execution_processes'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(table, 0);
+        drop(db);
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
     }
     #[test]
     fn a_link_without_a_target_resolves_to_the_name_it_gives() {

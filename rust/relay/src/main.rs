@@ -98,6 +98,7 @@ mod team_checkpoint;
 mod team_create;
 mod team_db;
 mod team_dispatch;
+mod team_execution;
 mod team_history;
 mod team_lifecycle;
 mod team_lead_loss;
