@@ -66,7 +66,9 @@ moves without this document changing with it.
 - **Switch from section 1:** `./install-native-service.sh switch` serves the same
   port, token, registry and state folder (made 0700) with the native relay, under
   `com.agent-relay.native.switched`, and `switch-back` restores Python. It stops
-  on running tasks, team worktrees, `team-history` or an admission barrier. It
+  on running tasks or an admission barrier. Team worktrees must be clean
+  and match Relay's dispatch records. History must be a clean, dedicated
+  local repository. Linked history worktrees and remotes block switching. It
   tries the binary first, copies the SQLite files to
   `~/.local/state/agent-relay-switch`, turns off the Python service and release
   check timer, and goes back by itself if the native relay does not answer.
@@ -78,9 +80,12 @@ moves without this document changing with it.
   `switch-back` stops on running work too, unless the native relay is silent.
   Quit the clients of the Python MCP server first: when nothing answers on the
   port, it starts `server.py`. A task submitted during the switch is cut off.
-  While switched, do not run `update.sh` or `install-service.sh`; the native
-  `release` commands and section 1 gaps still apply. Only fake service managers
-  have run the switch so far.
+  Use `agent-relay release` while switched. The updater checks the completed
+  switch record and service definition. It accepts only verified releases
+  that read and write the current data schema so Python can resume.
+  Finish or recover an update before switching back. If the original
+  switch record predates these checks, switch back and switch again with
+  the current installer. Tests use simulated service managers.
 
 ## 3. scripts/update.sh (and the safe updater)
 
@@ -261,6 +266,6 @@ moves without this document changing with it.
 
 The list is in the order the work should be done.
 
-1. `install-native-service.sh switch`: prove that both relays can use team worktrees and `team-history`, so it need not refuse them; let the native `release` commands update a switched service (#698).
+1. Verify switch, update and switch-back with real systemd and launchd services (#698).
 2. `scripts/package-native.sh` and releases: provision the production signing key and publish a signed release that carries native archives (#751).
 3. `funnel_doorway` and `doorway_edge`: port them or decide that they stay in Python (#698, #544).
