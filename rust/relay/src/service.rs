@@ -1632,7 +1632,7 @@ fn route_teams(
         match method {
             "POST" => {
                 let _guard = team_auth.lock().unwrap();
-                crate::team_handoff::request(team_state, team_registry, id, body)
+                crate::team_handoff::request(engine, team_state, team_registry, id, body)
             }
             "GET" => crate::team_handoff::list(team_state, id),
             _ => (405, json!({"error":"method_not_allowed"})),
@@ -1850,7 +1850,7 @@ fn route_team_participant(
                 ).ok()).is_some_and(|lead| lead == participant);
             if !is_lead { return (403, json!({"error":"forbidden"})); }
             if method == "POST" {
-                crate::team_handoff::request(team_state, context.team_registry, &run, body)
+                crate::team_handoff::request(engine, team_state, context.team_registry, &run, body)
             } else {
                 crate::team_checkpoint::list_checkpoints(team_state, &run,
                     query.get("assignmentId").map(String::as_str),
