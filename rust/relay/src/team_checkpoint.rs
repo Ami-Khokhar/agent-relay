@@ -637,8 +637,12 @@ pub fn list_checkpoints(
     let interval = crate::preferences::effective(None, None, assignment)
         .map(|v| crate::preferences::checkpoint_interval_seconds(&v))
         .unwrap_or(crate::preferences::CHECKPOINT_INTERVAL_DEFAULT_SECONDS);
+    let snapshots = if let Some(assignment) = assignment {
+        crate::team_snapshot::restorable(state, run, Some(assignment))?
+    } else { Vec::new() };
+    let latest = snapshots.first().cloned();
     let empty = |run: &str| {
-        json!({"runId": run, "checkpoints": [],
+        json!({"runId": run, "checkpoints": [], "restorableSnapshots": snapshots, "latestRestorableSnapshot": latest,
                "checkpointIntervalSeconds": interval,
                "checkpointIntervalMinutes": crate::preferences::checkpoint_interval_minutes(interval)})
     };
@@ -674,7 +678,7 @@ pub fn list_checkpoints(
     for row in rows {
         checkpoints.push(row.map_err(|e| (500, json!({"error":"internal_error","message":e.to_string()})))?);
     }
-    Ok(json!({"runId": run, "checkpoints": checkpoints,
+    Ok(json!({"runId": run, "checkpoints": checkpoints, "restorableSnapshots": snapshots, "latestRestorableSnapshot": latest,
               "checkpointIntervalSeconds": interval,
               "checkpointIntervalMinutes": crate::preferences::checkpoint_interval_minutes(interval)}))
 }
