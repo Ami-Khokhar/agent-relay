@@ -20,6 +20,11 @@ import unittest
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / 'src'))
+from team_history import export_run_history
+from team_worktrees import provision_edit_worktree
+from teams import TeamStore
+
 BINARY = Path(os.environ.get('RELAY_NATIVE_BINARY', ROOT / 'rust/relay/target/debug/agent-relay'))
 
 class Services:
@@ -242,6 +247,58 @@ class SwitchFromPython(unittest.TestCase):
         shutil.rmtree(state / 'worktrees')
         registry.write_text(json.dumps(dict(agents, unknownField=True))), refused('does not accept this setup')
         registry.write_text(json.dumps(agents))
+
+        # A worktree is carried only when the legacy dispatch provenance identifies
+        # its run, participant, branch, base and exact managed path.
+        git = shutil.which('git')
+        self.assertIsNotNone(git)
+        source = root / 'source-repo'
+        source.mkdir()
+        subprocess.run([git, '-C', str(source), 'init', '--quiet'], check=True)
+        (source / 'base.txt').write_text('base\n')
+        subprocess.run([git, '-C', str(source), 'add', 'base.txt'], check=True)
+        subprocess.run([git, '-C', str(source), '-c', 'user.name=Switch Test',
+                        '-c', 'user.email=switch@test.invalid', 'commit', '-qm', 'base'], check=True)
+        base = subprocess.check_output([git, '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
+        teams = TeamStore(state / 'teams.sqlite3')
+        team_run = teams.create_run('Switch compatibility', 'lead', [{'id': 'worker'}])
+        teams.set_phase(team_run['id'], 'lead', 'specification', 'Approved switch spec', approved=True)
+        teams.set_phase(team_run['id'], 'lead', 'build')
+        assignment = teams.assign(team_run['id'], 'lead', 'worker', 'edit source')
+        attempt = teams.prepare_attempt(team_run['id'], assignment, 'switch-proof', 'edit source', 1,
+                                        purpose='implementation')
+        teams.record_attempt_submission(team_run['id'], attempt['id'], 'switch-proof-task', 'queued')
+        teams.record_attempt_result(team_run['id'], attempt['id'], 'completed', {'output': 'complete'})
+        worktree = provision_edit_worktree(str(source), state, team_run['id'], 'worker', base, git)
+        teams.record_dispatch_provenance(team_run['id'], assignment, 1, str(source), base,
+                                         branch=worktree['branch'], worktree=worktree['cwd'])
+        carry = Path(worktree['cwd']) / 'owner-edit.txt'
+        carry.write_text('preserve this local edit\n')
+        history_export = export_run_history(teams, team_run['id'], state / 'team-history', git)
+
+        history_repo = state / 'team-history'
+        remote_repo = root / 'history-remote'
+        remote_repo.mkdir()
+        subprocess.run([git, '-C', str(remote_repo), 'init', '--bare', '--quiet'], check=True)
+        subprocess.run([git, '-C', str(history_repo), 'remote', 'add', 'origin', str(remote_repo)], check=True)
+        refused('dedicated history repository')
+        subprocess.run([git, '-C', str(history_repo), 'remote', 'remove', 'origin'], check=True)
+
+        switched = run('switch')
+        self.assertEqual(switched.returncode, 0, switched.stdout + switched.stderr)
+        self.assertTrue(native())
+        restored = run('switch-back')
+        self.assertEqual(restored.returncode, 0, restored.stdout + restored.stderr)
+        python_restored()
+        self.assertEqual(carry.read_text(), 'preserve this local edit\n')
+        self.assertEqual(subprocess.check_output(
+            [git, '-C', str(worktree['cwd']), 'rev-parse', 'HEAD'], text=True
+        ).strip(), base)
+        self.assertEqual(subprocess.check_output(
+            [git, '-C', str(state / 'team-history'), 'rev-parse', 'HEAD'], text=True
+        ).strip(), history_export['commit'])
+        self.assertEqual(teams.get_run(team_run['id'])['objective'], 'Switch compatibility')
+
 
         # A native service that never answers is removed again.
         services.broken = True

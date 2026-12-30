@@ -29,7 +29,7 @@ if [ "$operation" = switch ] || [ "$operation" = switch-back ]; then
   command -v python3 >/dev/null 2>&1 || { printf 'python3 is required to switch services\n' >&2; exit 1; }
   package=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
   exec python3 -I - "$operation" "$platform" "$package/agent-relay" <<'PY'
-import base64, contextlib, datetime, fcntl, hashlib, json, os, plistlib, re, shlex, shutil, signal, socket, stat, subprocess, sys, tempfile, time, urllib.request
+import base64, contextlib, datetime, fcntl, hashlib, json, os, plistlib, re, shlex, shutil, signal, socket, sqlite3, stat, subprocess, sys, tempfile, time, urllib.request
 from pathlib import Path
 
 operation, platform, binary = sys.argv[1:]
@@ -156,12 +156,153 @@ def idle(port):
     except (OSError, ValueError, KeyError) as exc:
         raise Refused(f'The Python relay on port {port} did not answer with its token ({exc}). Start it first.') from None
 
+def _git(path, *args):
+    git = shutil.which('git')
+    if not git:
+        return None
+    try:
+        result = subprocess.run([git, '-C', str(path), *args], capture_output=True,
+                                text=True, timeout=5, env={'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
+                                                            'HOME': str(home), 'GIT_CONFIG_NOSYSTEM': '1',
+                                                            'GIT_CONFIG_GLOBAL': os.devnull,
+                                                            'GIT_TERMINAL_PROMPT': '0'})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout.strip() if result.returncode == 0 else None
+
+def _managed_worktrees(path):
+    if path.is_symlink() or not path.is_dir():
+        return False
+    try:
+        children = list(path.iterdir())
+    except OSError:
+        return False
+    if not children:
+        return True
+    db_path = state / 'teams.sqlite3'
+    if db_path.is_symlink() or not db_path.is_file():
+        return False
+    try:
+        uri = 'file:' + str(db_path.resolve()) + '?mode=ro'
+        with sqlite3.connect(uri, uri=True, timeout=2) as db:
+            rows = db.execute('SELECT p.run_id, a.participant_id, p.assignment_revision, '
+                              'p.source_repo, p.base_commit, p.branch, p.worktree '
+                              'FROM dispatch_provenance p JOIN assignments a '
+                              'ON a.run_id=p.run_id AND a.id=p.assignment_id').fetchall()
+    except (OSError, sqlite3.Error, ValueError):
+        return False
+    expected = {}
+    for run_id, participant, revision, source_value, base, branch, worktree in rows:
+        if worktree is None and branch is None:
+            continue
+        if (not isinstance(run_id, str) or not isinstance(participant, str)
+                or not isinstance(revision, int) or revision < 1
+                or not isinstance(source_value, str) or not Path(source_value).is_absolute()
+                or not isinstance(base, str) or len(base) not in (40, 64)
+                or not re.fullmatch(r'[0-9a-fA-F]+', base)
+                or not isinstance(branch, str) or not isinstance(worktree, str)):
+            return False
+        run_key = hashlib.sha256(run_id.encode()).hexdigest()[:20]
+        participant_key = hashlib.sha256(participant.encode()).hexdigest()[:20]
+        suffix = '' if revision == 1 else f'-r{revision}'
+        target = path / run_key / (participant_key + suffix)
+        if Path(worktree) != target or target.is_symlink() or not target.is_dir():
+            return False
+        expected[str(target)] = (source_value, base, branch)
+    actual = set()
+    for run_dir in children:
+        if run_dir.is_symlink() or not run_dir.is_dir() or not re.fullmatch(r'[0-9a-f]{20}', run_dir.name):
+            return False
+        try:
+            leaves = list(run_dir.iterdir())
+        except OSError:
+            return False
+        for target in leaves:
+            if target.is_symlink() or not target.is_dir() or not re.fullmatch(r'[0-9a-f]{20}(?:-r[2-9][0-9]*)?', target.name):
+                return False
+            key = str(target)
+            record = expected.get(key)
+            if record is None:
+                return False
+            source_value, base, branch = record
+            if (target / '.git').is_symlink() or not (target / '.git').is_file():
+                return False
+            top = _git(target, 'rev-parse', '--show-toplevel')
+            common = _git(target, 'rev-parse', '--git-common-dir')
+            current_branch = _git(target, 'symbolic-ref', '--quiet', '--short', 'HEAD')
+            source = Path(source_value)
+            source_top = _git(source, 'rev-parse', '--show-toplevel')
+            source_common = _git(source, 'rev-parse', '--git-common-dir')
+            try:
+                canonical_target = target.resolve(strict=True)
+                canonical_source = source.resolve(strict=True)
+                common_path = Path(common) if common and Path(common).is_absolute() else target / (common or '')
+                source_common_path = Path(source_common) if source_common and Path(source_common).is_absolute() else source / (source_common or '')
+                canonical_common = common_path.resolve(strict=True)
+                canonical_source_common = source_common_path.resolve(strict=True)
+            except (OSError, TypeError, ValueError):
+                return False
+            if (top is None or Path(top).resolve() != canonical_target or source_top is None
+                    or Path(source_top).resolve() != canonical_source or current_branch != branch
+                    or canonical_common != canonical_source_common):
+                return False
+            resolved_base = _git(target, 'rev-parse', '--verify', base + '^{commit}')
+            head = _git(target, 'rev-parse', '--verify', 'HEAD^{commit}')
+            ancestor = _git(target, 'merge-base', '--is-ancestor', base, 'HEAD')
+            if not resolved_base or resolved_base.lower() != base.lower() or not head or ancestor is None:
+                return False
+            actual.add(key)
+    return actual == set(expected)
+
+def _dedicated_history(path):
+    if path.is_symlink() or not path.is_dir():
+        return False
+    if not any(path.iterdir()):
+        return True
+    git_dir = path / '.git'
+    if git_dir.is_symlink() or not git_dir.is_dir():
+        return False
+    top = _git(path, 'rev-parse', '--show-toplevel')
+    remotes = _git(path, 'remote')
+    status = _git(path, 'status', '--porcelain', '--untracked-files=all')
+    tracked = _git(path, 'ls-tree', '-r', '-z', 'HEAD')
+    try:
+        canonical = path.resolve(strict=True)
+    except OSError:
+        return False
+    if top is None or Path(top).resolve() != canonical or remotes is None or remotes or status is None or status:
+        return False
+    if tracked is None:
+        return False
+    for entry in tracked.split('\0'):
+        if not entry:
+            continue
+        metadata, separator, name = entry.partition('\t')
+        fields = metadata.split()
+        parts = name.split('/')
+        if (not separator or len(fields) != 3 or fields[0] == '120000'
+                or len(parts) != 3 or parts[0] != 'runs'
+                or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', parts[1])
+                or parts[2] not in ('run.json', 'specification.md', 'decisions.json',
+                                    'milestones.json', 'artifacts.json')):
+            return False
+    for root, dirs, files in os.walk(path, followlinks=False):
+        if Path(root) == path:
+            dirs.remove('.git')
+        if any((Path(root) / name).is_symlink() for name in dirs + files):
+            return False
+    return True
+
 def check_state():
-    # Stores that rust/relay/tests/service.py does not carry from Python to native and back.
-    for name in ('worktrees', 'team-history', 'update/admission-barrier.json'):
-        path = state / name
-        if path.is_file() or (path.is_dir() and any(path.iterdir())):
-            raise Refused(f'{path} exists: it is not proven that both relays can use it, so nothing was changed.')
+    worktrees = state / 'worktrees'
+    if worktrees.is_symlink() or (worktrees.exists() and not _managed_worktrees(worktrees)):
+        raise Refused(f'{worktrees} exists: it is not proven to be a clean managed worktree layout, so nothing was changed.')
+    history = state / 'team-history'
+    if history.is_symlink() or (history.exists() and not _dedicated_history(history)):
+        raise Refused(f'{history} exists: it is not a clean dedicated history repository, so nothing was changed.')
+    barrier = state / 'update/admission-barrier.json'
+    if barrier.is_file() or (barrier.is_dir() and any(barrier.iterdir())):
+        raise Refused(f'{barrier} exists: it is not proven that both relays can use it, so nothing was changed.')
 
 def state_lock():
     """The lock a running relay of either kind holds on its state folder."""
