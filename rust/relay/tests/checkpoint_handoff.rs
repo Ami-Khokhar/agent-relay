@@ -19,10 +19,9 @@ const BIN: &str = env!("CARGO_BIN_EXE_agent-relay");
 fn dechunk(body: &str) -> String {
     let (mut out, mut rest) = (String::new(), body);
     while let Some(end) = rest.find("\r\n") {
-        let Ok(size) = usize::from_str_radix(
-            rest[..end].trim().split(';').next().unwrap_or(""),
-            16,
-        ) else {
+        let Ok(size) =
+            usize::from_str_radix(rest[..end].trim().split(';').next().unwrap_or(""), 16)
+        else {
             break;
         };
         if size == 0 {
@@ -36,7 +35,13 @@ fn dechunk(body: &str) -> String {
     }
     out
 }
-fn try_http(port: u16, method: &str, path: &str, token: Option<&str>, body: &str) -> Option<(u16, String)> {
+fn try_http(
+    port: u16,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: &str,
+) -> Option<(u16, String)> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
@@ -56,7 +61,10 @@ fn try_http(port: u16, method: &str, path: &str, token: Option<&str>, body: &str
     let text = String::from_utf8_lossy(&bytes).into_owned();
     let (head, rest) = text.split_once("\r\n\r\n")?;
     let status: u16 = head.split_whitespace().nth(1)?.parse().ok()?;
-    let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+    let body = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
         dechunk(rest)
     } else {
         rest.to_owned()
@@ -112,19 +120,15 @@ fn git(dir: &Path, args: &[&str]) -> String {
     );
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
-fn group_alive(pgid: i32) -> bool {
-    if pgid <= 1 {
-        return false;
-    }
-    let rc = unsafe { libc::kill(-pgid, 0) };
-    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
 struct Root(PathBuf);
 impl Root {
     fn new(label: &str) -> Root {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("relay-895-{label}-{}-{nanos}", std::process::id()));
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("relay-895-{label}-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         for d in ["home", "state", "source"] {
             fs::create_dir_all(dir.join(d)).unwrap();
@@ -166,8 +170,6 @@ impl Drop for Root {
 struct Server {
     child: Option<Child>,
     port: u16,
-    registry: PathBuf,
-    root: PathBuf,
 }
 impl Server {
     fn start(root: &Path, registry: &Path) -> Server {
@@ -177,7 +179,11 @@ impl Server {
             .unwrap()
             .port();
         let log = root.join("server.log");
-        let log_out = fs::OpenOptions::new().create(true).append(true).open(&log).unwrap();
+        let log_out = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .unwrap();
         let log_err = log_out.try_clone().unwrap();
         let child = Command::new(BIN)
             .arg("serve")
@@ -187,7 +193,10 @@ impl Server {
             .env("AGENT_RELAY_TOKEN_FILE", root.join("token"))
             .env("AGENT_RELAY_PORT", port.to_string())
             .env("AGENT_RELAY_HOST", "127.0.0.1")
-            .env("AGENT_RELAY_PREFERENCES_FILE", root.join("preferences.json"))
+            .env(
+                "AGENT_RELAY_PREFERENCES_FILE",
+                root.join("preferences.json"),
+            )
             .env("HOME", root.join("home"))
             .env("XDG_STATE_HOME", root.join("xdg"))
             .env_remove("AGENT_RELAY_WORKER_TOKEN")
@@ -206,8 +215,6 @@ impl Server {
         let mut server = Server {
             child: Some(child),
             port,
-            registry: registry.to_path_buf(),
-            root: root.to_path_buf(),
         };
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
@@ -229,12 +236,6 @@ impl Server {
         }
         server
     }
-    fn restart(&mut self) {
-        self.kill();
-        let mut fresh = Server::start(&self.root, &self.registry);
-        self.child = fresh.child.take();
-        self.port = fresh.port;
-    }
     fn kill(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
@@ -243,9 +244,6 @@ impl Server {
     }
     fn port(&self) -> u16 {
         self.port
-    }
-    fn log(&self) -> String {
-        fs::read_to_string(self.root.join("server.log")).unwrap_or_default()
     }
 }
 impl Drop for Server {
@@ -269,12 +267,22 @@ fn create_build_run(server: &Server, participants: Value) -> String {
         json!({"phase": "specification", "spec": "keep newer edits; finish the task", "approved": true}),
     );
     assert_eq!(status, 200, "{body}");
-    let (status, body) = post(port, &format!("/v1/teams/{run}/phase"), json!({"phase": "build"}));
+    let (status, body) = post(
+        port,
+        &format!("/v1/teams/{run}/phase"),
+        json!({"phase": "build"}),
+    );
     assert_eq!(status, 200, "{body}");
     run
 }
 
-fn assign_and_dispatch(server: &Server, root: &Root, run: &str, participant: &str, request: &str) -> (String, String) {
+fn assign_and_dispatch(
+    server: &Server,
+    root: &Root,
+    run: &str,
+    participant: &str,
+    request: &str,
+) -> (String, String) {
     let port = server.port();
     let (status, assigned) = post(
         port,
@@ -315,39 +323,113 @@ fn team_view(server: &Server, run: &str) -> Value {
 fn live_worker_handoff_restores_saved_edit_in_separate_worktree() {
     let root = Root::new("handoff");
     let python = python3();
-    let a = root.script("a.py", r#"import os, pathlib, time
+    let a = root.script(
+        "a.py",
+        r#"import os, pathlib, time
 p = pathlib.Path(os.getcwd())
 (p / "work.txt").write_text("edit1\n")
 (p / "ready").write_text("1")
-while not (p / "continue").exists(): time.sleep(.02)
+deadline = time.monotonic() + 30
+while not (p / "continue").exists() and time.monotonic() < deadline: time.sleep(.02)
 (p / "work.txt").write_text("edit2\n")
 (p / "edited").write_text("1")
-while not (p / "stop").exists(): time.sleep(.02)
-"#);
-    let b = root.script("b.py", r#"import os, pathlib
+deadline = time.monotonic() + 30
+while not (p / "stop").exists() and time.monotonic() < deadline: time.sleep(.02)
+print("A_FINISHED_STALE")
+"#,
+    );
+    let b = root.script(
+        "b.py",
+        r#"import os, pathlib
 p = pathlib.Path(os.getcwd())
 assert (p / "work.txt").read_text() == "edit1\n"
 (p / "b.done").write_text("1")
-"#);
+"#,
+    );
     let registry = root.path().join("agents.json");
     fs::write(&registry, json!({"agents":[
         {"id":"a-agent","type":"command","command":python,"args":[a.to_string_lossy()],"cwd":root.path().to_string_lossy(),"allowedRoots":[root.path().to_string_lossy()],"communication":"poll","harness":"a","provider":"local","model":"a"},
         {"id":"b-agent","type":"command","command":python,"args":[b.to_string_lossy()],"cwd":root.path().to_string_lossy(),"allowedRoots":[root.path().to_string_lossy()],"communication":"poll","harness":"b","provider":"local","model":"b"}
     ]}).to_string()).unwrap();
     let server = Server::start(root.path(), &registry);
-    let run = create_build_run(&server, json!([{"id":"a","agentId":"a-agent"},{"id":"b","agentId":"b-agent"}]));
+    let run = create_build_run(
+        &server,
+        json!([{"id":"a","agentId":"a-agent"},{"id":"b","agentId":"b-agent"}]),
+    );
     let (assignment, prior) = assign_and_dispatch(&server, &root, &run, "a", "request-a");
     let mut worktree = PathBuf::new();
-    wait_until(|| { let view = team_view(&server, &run); if let Some(w) = view["provenance"].as_array().and_then(|p| p.first()).and_then(|p| p["worktree"].as_str()) { worktree = PathBuf::from(w); worktree.join("ready").exists() } else { false } }, "first edit");
-    let (status, checkpoint) = post(server.port(), &format!("/v1/teams/{run}/checkpoints"), json!({"assignmentId":assignment,"attemptId":prior,"trigger":"periodic"}));
-    assert_eq!(status, 201, "{checkpoint}");
+    wait_until(
+        || {
+            let view = team_view(&server, &run);
+            if let Some(w) = view["provenance"]
+                .as_array()
+                .and_then(|p| p.first())
+                .and_then(|p| p["worktree"].as_str())
+            {
+                worktree = PathBuf::from(w);
+                worktree.join("ready").exists()
+            } else {
+                false
+            }
+        },
+        "first edit",
+    );
+    let (status, checkpoint) = post(
+        server.port(),
+        &format!("/v1/teams/{run}/snapshots"),
+        json!({"assignmentId":assignment,"attemptId":prior,"worktree":worktree.to_string_lossy(),"kind":"periodic","optIn":true}),
+    );
+    assert_eq!(status, 200, "{checkpoint}");
     fs::write(worktree.join("continue"), "1").unwrap();
     wait_until(|| worktree.join("edited").exists(), "second edit");
-    let (status, request) = post(server.port(), &format!("/v1/teams/{run}/handoff"), json!({"assignmentId":assignment,"agentId":"b-agent"}));
+    let (status, request) = post(
+        server.port(),
+        &format!("/v1/teams/{run}/handoff"),
+        json!({"assignmentId":assignment,"agentId":"b-agent"}),
+    );
     assert_eq!(status, 202, "{request}");
-    let (status, decision) = post(server.port(), &format!("/v1/teams/{run}/handoff/decision"), json!({"requestId":request["requestId"],"action":"continue_once"}));
+    let (status, decision) = post(
+        server.port(),
+        &format!("/v1/teams/{run}/handoff/decision"),
+        json!({"requestId":request["requestId"],"action":"continue_once"}),
+    );
     assert!(status == 200 || status == 202, "{decision}");
-    wait_until(|| { let view = team_view(&server, &run); view["attempts"].as_array().is_some_and(|a| a.iter().any(|a| a["id"] != prior && a["status"] == "completed")) }, "successor completion");
-    assert_eq!(fs::read_to_string(worktree.join("work.txt")).unwrap(), "edit2\n");
+    wait_until(
+        || {
+            let view = team_view(&server, &run);
+            view["attempts"].as_array().is_some_and(|a| {
+                a.iter()
+                    .any(|a| a["id"] != prior && a["status"] == "completed")
+            })
+        },
+        "successor completion",
+    );
+    assert_eq!(
+        fs::read_to_string(worktree.join("work.txt")).unwrap(),
+        "edit2\n"
+    );
+    let (duplicate_status, duplicate) = post(
+        server.port(),
+        &format!("/v1/teams/{run}/handoff/decision"),
+        json!({"requestId":request["requestId"],"action":"continue_once"}),
+    );
+    assert!(
+        duplicate_status == 200 || duplicate_status == 409,
+        "{duplicate}"
+    );
     fs::write(worktree.join("stop"), "1").unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let view = team_view(&server, &run);
+    let attempts = view["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2, "{view}");
+    assert!(
+        attempts
+            .iter()
+            .any(|a| a["id"] != prior && a["status"] == "completed"),
+        "{view}"
+    );
+    assert_eq!(
+        fs::read_to_string(worktree.join("work.txt")).unwrap(),
+        "edit2\n"
+    );
 }
