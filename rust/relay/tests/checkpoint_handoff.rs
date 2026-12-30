@@ -149,9 +149,6 @@ impl Root {
     fn source(&self) -> PathBuf {
         self.0.join("source")
     }
-    fn state(&self) -> PathBuf {
-        self.0.join("state")
-    }
     fn script(&self, name: &str, body: &str) -> PathBuf {
         let path = self.0.join(name);
         write_script(&path, body);
@@ -319,8 +316,7 @@ fn team_view(server: &Server, run: &str) -> Value {
     body["team"].clone()
 }
 
-#[test]
-fn live_worker_handoff_restores_saved_edit_in_separate_worktree() {
+fn handoff_case(pause_and_cancel: bool) {
     let root = Root::new("handoff");
     let python = python3();
     let a = root.script(
@@ -351,7 +347,7 @@ assert (p / "work.txt").read_text() == "edit1\n"
         {"id":"a-agent","type":"command","command":python,"args":[a.to_string_lossy()],"cwd":root.path().to_string_lossy(),"allowedRoots":[root.path().to_string_lossy()],"communication":"poll","harness":"a","provider":"local","model":"a"},
         {"id":"b-agent","type":"command","command":python,"args":[b.to_string_lossy()],"cwd":root.path().to_string_lossy(),"allowedRoots":[root.path().to_string_lossy()],"communication":"poll","harness":"b","provider":"local","model":"b"}
     ]}).to_string()).unwrap();
-    let server = Server::start(root.path(), &registry);
+    let mut server = Server::start(root.path(), &registry);
     let run = create_build_run(
         &server,
         json!([{"id":"a","agentId":"a-agent"},{"id":"b","agentId":"b-agent"}]),
@@ -380,14 +376,86 @@ assert (p / "work.txt").read_text() == "edit1\n"
         json!({"assignmentId":assignment,"attemptId":prior,"worktree":worktree.to_string_lossy(),"kind":"periodic","optIn":true}),
     );
     assert_eq!(status, 200, "{checkpoint}");
-    fs::write(worktree.join("continue"), "1").unwrap();
-    wait_until(|| worktree.join("edited").exists(), "second edit");
+    let (status, missing) = post(
+        server.port(),
+        &format!("/v1/teams/{run}/handoff"),
+        json!({"assignmentId":assignment,"agentId":"b-agent","checkpointId":"missing"}),
+    );
+    assert_eq!(status, 409, "{missing}");
     let (status, request) = post(
         server.port(),
         &format!("/v1/teams/{run}/handoff"),
         json!({"assignmentId":assignment,"agentId":"b-agent"}),
     );
     assert_eq!(status, 202, "{request}");
+    fs::write(worktree.join("continue"), "1").unwrap();
+    wait_until(|| worktree.join("edited").exists(), "second edit");
+    let (status, newer) = post(
+        server.port(),
+        &format!("/v1/teams/{run}/snapshots"),
+        json!({"assignmentId":assignment,"attemptId":prior,"worktree":worktree.to_string_lossy(),"kind":"periodic","optIn":true}),
+    );
+    assert_eq!(status, 200, "{newer}");
+    assert_ne!(request["checkpoint"]["id"], newer["snapshot"]["id"]);
+    if pause_and_cancel {
+        let (status, marked) = post(
+            server.port(),
+            &format!("/v1/teams/{run}/recovery"),
+            json!({"assignmentId":assignment,"attemptId":prior,"action":"record_side_effect","sideEffectKind":"publication_lost_ack"}),
+        );
+        assert_eq!(status, 200, "{marked}");
+        let (status, refused) = post(
+            server.port(),
+            &format!("/v1/teams/{run}/handoff/decision"),
+            json!({"requestId":request["requestId"],"action":"continue_once"}),
+        );
+        assert_eq!(status, 409, "{refused}");
+        assert_eq!(
+            team_view(&server, &run)["attempts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let (status, paused) = post(
+            server.port(),
+            &format!("/v1/teams/{run}/handoff/decision"),
+            json!({"requestId":request["requestId"],"action":"pause"}),
+        );
+        assert_eq!(status, 200, "{paused}");
+        assert_eq!(paused["state"], "paused");
+        server.kill();
+        server = Server::start(root.path(), &registry);
+        let (status, pending) = get(server.port(), &format!("/v1/teams/{run}/handoff"));
+        assert_eq!(status, 200, "{pending}");
+        assert!(
+            pending
+                .to_string()
+                .contains(request["requestId"].as_str().unwrap()),
+            "{pending}"
+        );
+        let (status, cancelled) = post(
+            server.port(),
+            &format!("/v1/teams/{run}/handoff/decision"),
+            json!({"requestId":request["requestId"],"action":"cancel"}),
+        );
+        assert_eq!(status, 200, "{cancelled}");
+        let (status, refused) = post(
+            server.port(),
+            &format!("/v1/teams/{run}/handoff/decision"),
+            json!({"requestId":request["requestId"],"action":"continue_once"}),
+        );
+        assert_eq!(status, 409, "{refused}");
+        assert_eq!(
+            team_view(&server, &run)["attempts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        fs::write(worktree.join("stop"), "1").unwrap();
+        return;
+    }
     let (status, decision) = post(
         server.port(),
         &format!("/v1/teams/{run}/handoff/decision"),
@@ -432,4 +500,14 @@ assert (p / "work.txt").read_text() == "edit1\n"
         fs::read_to_string(worktree.join("work.txt")).unwrap(),
         "edit2\n"
     );
+}
+
+#[test]
+fn live_worker_handoff_restores_saved_edit_in_separate_worktree() {
+    handoff_case(false);
+}
+
+#[test]
+fn paused_request_survives_restart_and_cancel_prevents_dispatch() {
+    handoff_case(true);
 }
