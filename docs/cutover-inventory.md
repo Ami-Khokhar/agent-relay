@@ -164,7 +164,10 @@ moves without this document changing with it.
   `~/.claude/skills`, `~/.codex/skills`, `~/.agents/skills`.
 - **Missing behavior:** it does not offer the preferences wizard on first
   install, only names `preferences configure`. The skill is copied, not linked:
-  a file that differs is left, so an update needs it removed first. The checkout setup script prints native MCP registration for fresh installs and Python registration for compatibility installs.
+  a file that differs is left, so an update needs it removed first. The checkout
+  setup script prints native MCP registration for fresh installs, switched
+  installs and native services, and Python registration for compatibility
+  installs.
 - **Smoke command:** with a temporary `agents.json`,
   `AGENT_RELAY_SOURCE=$PWD AGENT_RELAY_SKIP_SELF_TEST=1 bash skills/agent-relay/scripts/setup.sh`
   prints the MCP registration and installs no service (pinned).

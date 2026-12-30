@@ -36,11 +36,20 @@ case "$RUNTIME" in
 esac
 # Match the service installer's runtime selection, including existing wrappers.
 case "$(uname -s)" in
-  Linux) legacy_unit="$HOME/.config/systemd/user/agent-relay.service"; native_unit="$HOME/.config/systemd/user/agent-relay-native.service" ;;
-  Darwin) legacy_unit="$HOME/Library/LaunchAgents/com.agent-relay.plist"; native_unit="$HOME/Library/LaunchAgents/com.agent-relay.native.plist" ;;
-  *) legacy_unit=; native_unit= ;;
+  Linux)
+    legacy_unit="$HOME/.config/systemd/user/agent-relay.service"
+    native_unit="$HOME/.config/systemd/user/agent-relay-native.service"
+    switched_unit="$HOME/.config/systemd/user/agent-relay-native-switched.service" ;;
+  Darwin)
+    legacy_unit="$HOME/Library/LaunchAgents/com.agent-relay.plist"
+    native_unit="$HOME/Library/LaunchAgents/com.agent-relay.native.plist"
+    switched_unit="$HOME/Library/LaunchAgents/com.agent-relay.native.switched.plist" ;;
+  *) legacy_unit=; native_unit=; switched_unit= ;;
 esac
+switch_record="$HOME/.local/state/agent-relay-switch/record.json"
 if [ -n "$native_unit" ] && { [ -e "$native_unit" ] || [ -L "$native_unit" ]; }; then
+  RUNTIME=native
+elif [ -n "$switched_unit" ] && { [ -e "$switched_unit" ] || [ -L "$switched_unit" ] || [ -e "$switch_record" ] || [ -L "$switch_record" ]; }; then
   RUNTIME=native
 elif [ -z "$RUNTIME" ] || [ "$RUNTIME" = auto ]; then
   if { [ -n "$legacy_unit" ] && { [ -e "$legacy_unit" ] || [ -L "$legacy_unit" ]; }; } || [ -e "$HOME/.local/bin/agent-relay" ] || [ -L "$HOME/.local/bin/agent-relay" ]; then
