@@ -70,6 +70,11 @@ moves without this document changing with it.
   tries the binary first, copies the SQLite files to
   `~/.local/state/agent-relay-switch`, turns off the Python service and release
   check timer, and goes back by itself if the native relay does not answer.
+  After an authenticated health check, the installer switches its own CLI
+  wrapper to the native package or creates a command if one was absent.
+  Custom commands and symlinks stay untouched. Switch-back restores the
+  prior wrapper and mode or removes a command created during the switch.
+  If the switched command has been edited, reconcile it before retrying.
   `switch-back` stops on running work too, unless the native relay is silent.
   Quit the clients of the Python MCP server first: when nothing answers on the
   port, it starts `server.py`. A task submitted during the switch is cut off.
@@ -118,7 +123,8 @@ moves without this document changing with it.
   `AGENT_RELAY_TOKEN_FILE`); ledger
   `~/.local/state/agent-relay/executions.sqlite3`.
 - **Missing behavior:** `setup` leaves an existing command, the Python
-  wrapper included, so switching means removing it first. The Rust client refuses any non-loopback relay URL,
+  wrapper included. Use the service switch in section 2 for an existing
+  Python installation. The Rust client refuses any non-loopback relay URL,
   and connects to 127.0.0.1 for `localhost` without resolving it. `info` prints
   `checkout: none` with the binary path. Output was not compared flag by flag
   for this inventory.
@@ -248,7 +254,7 @@ moves without this document changing with it.
 
 The list is in the order the work should be done.
 
-1. `install-native-service.sh switch`: prove that both relays can use team worktrees and `team-history`, so it need not refuse them; replace the `agent-relay` command too; let the native `release` commands update a switched service (#698).
+1. `install-native-service.sh switch`: prove that both relays can use team worktrees and `team-history`, so it need not refuse them; let the native `release` commands update a switched service (#698).
 2. `scripts/package-native.sh` and releases: provision the production signing key and publish a signed release that carries native archives (#751).
 3. `scripts/update.sh` and the update timer: replace pull and restart with the release flow (#698, #751).
 4. `funnel_doorway` and `doorway_edge`: port them or decide that they stay in Python (#698, #544).
