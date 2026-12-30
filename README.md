@@ -132,8 +132,8 @@ The local stdio MCP server also serves the bundled Relay playbook to compatible 
 To keep the HTTP services up across reboots, install them as per-user services:
 
 ```bash
-bash scripts/install-service.sh          # launchd on macOS, systemd --user on Linux; installs the relay and artifact services and the metadata-only release-check timer
-bash scripts/install-service.sh --no-update-timer   # the services only, no scheduled release check
+bash scripts/install-service.sh          # install native relay and artifact services
+bash scripts/install-service.sh --no-update-timer   # do not create a separate release-check timer
 bash scripts/install-service.sh --update-timer-only  # replace the release check without restarting the services
 bash scripts/install-service.sh --doctor  # report whether the artifact ports (43126/43127) answer
 bash scripts/install-service.sh --uninstall
@@ -154,7 +154,7 @@ Agents can propose changes but cannot apply them. Review pending suggestions wit
 `agent-relay preferences approve ID` from an interactive owner terminal. See
 [Delegation preferences](docs/delegation-preferences.md) for profiles, scopes, and limits.
 
-The default install schedules a release check that runs the checkout's
+The Python compatibility install (`--python`) schedules a release check that runs the checkout's
 `src/release_discovery.py`, so a checkout missing that file is rejected before
 anything is created or scheduled. When the checkout contains `scripts/update.sh`
 and a `.git` directory, the error prints a command in this template:
@@ -773,6 +773,12 @@ Resource limits can be changed with `AGENT_RELAY_TASK_RETENTION_MS` (`0`, the de
 
 Manual updating with `bash scripts/update.sh` fast-forwards the source checkout at `~/.local/share/agent-relay` to `main` and restarts the service only when code changed, then verifies `/healthz`. Tasks and sessions live in memory, so the first restart is skipped while tasks are in flight; the deferral is recorded and the next run escalates unless tasks are visibly busy. `--force` restarts immediately and `--no-restart` records a deferral without restarting. Every run that reaches the checkout records what it did — the outcome, the commits it moved between, and whether a restart is still pending — in `.git/agent-relay-update-status.json` inside the checkout, renamed into place so a reader never sees a half-written record; `GET /healthz` reports it as `update`, including a `reason` on failed fetches, fast-forwards, or diverged history, and `null` means no attempt is recorded for this checkout (the script has never run here, or its record could not be read), so a deferred restart or a failed pull is visible without a dive into the log.
 
+The native daemon performs its own signed release checks while running. The installer
+preserves the existing native check preference; `--no-update-timer` does not disable
+those checks. Use `agent-relay release updates-disable` or `updates-enable` to change
+that preference. The legacy `update.sh` refuses to pull or restart when a native
+service or switch record exists; use the native `agent-relay release` commands.
+
 ### Migrate an existing automatic update job to notifications
 
 Run this from a version of Agent Relay that already includes
@@ -782,8 +788,14 @@ Run this from a version of Agent Relay that already includes
 AGENT_RELAY_DIR=/absolute/path/to/agent-relay bash scripts/install-service.sh --update-timer-only
 ```
 
-This replaces only the existing per-user update job with
-`release_discovery.py --cache-offer`. It does not run the old updater, pull or
+For a Python service, this replaces only the existing per-user update job with
+`release_discovery.py --cache-offer`. For a native default install it retires an
+unchanged installer-owned timer after checking the service manager, and refuses
+custom or modified definitions for manual review. For a switched installation it
+pauses the legacy job and retains its definition and enablement for switch-back.
+Neither native path changes the native update-check preference.
+
+The Python migration does not run the old updater, pull or
 download code, activate a version, change the command wrapper, or operate on the
 Relay and artifact services. The job may run once when scheduled, but it only
 checks release metadata and writes a local offer. No Git checkout metadata is
@@ -823,10 +835,11 @@ not `scripts/update.sh`. The job only caches release metadata: nothing reports i
 on its own, and MCP `initialize` never mentions a release. Use `check_updates` or
 `python3 src/release_discovery.py` to ask.
 
-Normal install still installs the Relay/artifact services and the checker.
-`--no-update-timer` installs the services and removes a timer left by an earlier
-install. `--with-update-timer` remains accepted because the timer is the default.
-`--uninstall` removes the services and their timer. An older job can still
+A Python compatibility install installs the Relay/artifact services and checker.
+Its `--no-update-timer` option removes a timer left by an earlier install.
+`--with-update-timer` remains accepted for compatibility. Native installs use
+the daemon's check instead of creating another timer. `--uninstall` removes the
+services and an installer-owned timer. An older job can still
 run the legacy updater until it is replaced or removed; this command does not
 migrate other devices.
 

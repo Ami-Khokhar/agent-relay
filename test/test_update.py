@@ -709,6 +709,7 @@ esac
 case "$1:$2" in
   print:*/com.agent-relay.update)
     if [ "${{UPDATE_JOB_STATE:-inactive}}" = absent ]; then exit 1; fi
+    printf 'path = %s/Library/LaunchAgents/com.agent-relay.update.plist\\n' "$HOME"
     if [ "${{UPDATE_JOB_STATE:-inactive}}" = active ]; then
       printf 'active count = 1\\nstate = running\\npid = 77\\n'
     else
@@ -789,6 +790,23 @@ esac
                         self.assertIn(f'ExecStart="{PYTHON}" "{checkout}/src/release_discovery.py" --cache-offer', body)
                         self.assertIn("OnUnitActiveSec=3600", updates[1].read_text(encoding="utf-8"))
                     self.assertTrue(all("scripts/update.sh" not in p.read_text() for p in updates))
+
+    def test_switched_timer_only_pauses_and_preserves_rollback_definitions(self):
+        for system in ("Darwin", "Linux"):
+            with self.subTest(system=system), tempfile.TemporaryDirectory() as tmp:
+                checkout, env, updates, preserved = self._migration_fixture(tmp, system)
+                record = Path(tmp, ".local/state/agent-relay-switch/record.json")
+                record.parent.mkdir(parents=True)
+                record.write_text('{"timer_was_on": true}', encoding="utf-8")
+                before = [path.read_bytes() for path in updates]
+                result = self._install(env, "--update-timer-only")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("retained for switch-back", result.stdout)
+                self.assertEqual(before, [path.read_bytes() for path in updates])
+                self.assert_migration_preserved(preserved)
+                calls = Path(tmp, "service-manager.log").read_text()
+                self.assertNotIn("disable", calls)
+                self.assertNotIn("enable", calls)
 
     def test_update_timer_only_refuses_running_legacy_job_without_rewriting(self):
         for system in ("Darwin", "Linux"):

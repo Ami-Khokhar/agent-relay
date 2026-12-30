@@ -110,6 +110,78 @@ rm -rf "$p"
         self.assertEqual(subprocess.check_output(
             [str(self.home / '.local/bin/agent-relay'), 'mcp'], text=True, env=self.env), 'mcp\n')
 
+    def test_token_generator_failure_does_not_leave_empty_token(self):
+        self.executable(self.bin / 'openssl', '#!/bin/sh\nprintf partial\nexit 1\n')
+        result = self.run_install('--no-update-timer')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.home / '.config/agent-relay/token').exists())
+        self.assertEqual(list((self.home / '.config/agent-relay').glob('.token.*')), [])
+
+    def test_existing_native_wrapper_is_reused_when_unit_is_missing(self):
+        self.assertEqual(self.run_install('--no-update-timer').returncode, 0)
+        (self.home / '.config/systemd/user/agent-relay-native.service').unlink()
+        result = self.run_install('--no-update-timer')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_owned_native_timer_is_retired_without_restarting_service(self):
+        self.assertEqual(self.run_install('--no-update-timer').returncode, 0)
+        units = self.home / '.config/systemd/user'
+        timer = units / 'agent-relay-update.timer'
+        job = units / 'agent-relay-update.service'
+        timer.write_text('# installed by agent-relay native default timer v1\n[Unit]\nDescription=Run the agent-relay release check periodically\n\n[Timer]\nOnBootSec=10min\nOnUnitActiveSec=21600\n\n[Install]\nWantedBy=timers.target\n')
+        job.write_text('# installed by agent-relay native default timer v1\n[Unit]\nDescription=agent-relay metadata-only release check\n\n[Service]\nType=oneshot\nEnvironment="PATH=/usr/bin"\nExecStart="/usr/bin/python3" "/tmp/checkout/src/release_discovery.py" --cache-offer\n')
+        service = units / 'agent-relay-native.service'
+        before = service.read_bytes()
+        result = self.run_install('--update-timer-only')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(timer.exists())
+        self.assertFalse(job.exists())
+        self.assertEqual(before, service.read_bytes())
+
+    def test_macos_owned_native_timer_is_retired(self):
+        env = dict(self.env, TEST_PLATFORM='Darwin')
+        self.assertEqual(self.run_install('--no-update-timer', env=env).returncode, 0)
+        timer = self.home / 'Library/LaunchAgents/com.agent-relay.update.plist'
+        timer.write_text('''<?xml version="1.0" encoding="UTF-8"?>
+<!-- installed by agent-relay native default timer v1 -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.agent-relay.update</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>/tmp/checkout/src/release_discovery.py</string>
+    <string>--cache-offer</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/usr/bin</string>
+  </dict>
+  <key>StartInterval</key><integer>21600</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>/tmp/update.log</string>
+  <key>StandardErrorPath</key><string>/tmp/update.log</string>
+</dict>
+</plist>
+''')
+        result = self.run_install('--update-timer-only', env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(timer.exists())
+
+    def test_modified_owned_timer_is_preserved(self):
+        self.assertEqual(self.run_install('--no-update-timer').returncode, 0)
+        units = self.home / '.config/systemd/user'
+        timer = units / 'agent-relay-update.timer'
+        job = units / 'agent-relay-update.service'
+        timer.write_text('# installed by agent-relay native default timer v1\ncustom\n')
+        job.write_text('# installed by agent-relay native default timer v1\ncustom\n')
+        result = self.run_install('--update-timer-only')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('modified', result.stderr)
+        self.assertIn('custom', timer.read_text())
+        self.assertIn('custom', job.read_text())
+
     def test_default_install_uses_native_checks_without_creating_timer(self):
         result = self.run_install()
         self.assertEqual(result.returncode, 0, result.stderr)

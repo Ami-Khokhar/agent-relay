@@ -17,10 +17,7 @@ if [ "$action" = doctor ]; then
   done
   exit 0
 fi
-if [ "$action" = uninstall ]; then
-  [ -d "$package" ] && [ ! -L "$package" ] && [ -f "$package/.default-install" ] && [ ! -L "$package/.default-install" ] && [ -f "$installer" ] && [ ! -L "$installer" ] && [ -x "$installer" ] || { echo "error: owned native package missing at $package; cannot safely uninstall" >&2; exit 1; }
-  "$installer" uninstall
-  if [ ! -L "$command" ] && [ -f "$command" ] && [ "$(sed -n '2p' "$command")" = "$marker" ]; then rm "$command"; fi
+if [ "$action" = retire-timer ]; then
   timer_marker='installed by agent-relay native default timer v1'
   case "$(uname -s)" in
     Linux)
@@ -29,6 +26,21 @@ if [ "$action" = uninstall ]; then
       job="$timer_dir/agent-relay-update.service"
       if [ -f "$timer" ] && [ ! -L "$timer" ] && [ -f "$job" ] && [ ! -L "$job" ] &&
          grep -q "$timer_marker" "$timer" && grep -q "$timer_marker" "$job"; then
+        # Refuse even marked units if their installer-generated shape changed.
+        if ! awk 'NR==1 {ok=($0=="# installed by agent-relay native default timer v1")}
+          NR==2 {ok=ok && $0=="[Unit]"} NR==3 {ok=ok && $0=="Description=Run the agent-relay release check periodically"}
+          NR==4 || NR==8 {ok=ok && $0==""} NR==5 {ok=ok && $0=="[Timer]"}
+          NR==6 {ok=ok && $0=="OnBootSec=10min"} NR==7 {ok=ok && $0 ~ /^OnUnitActiveSec=[1-9][0-9]*$/}
+          NR==9 {ok=ok && $0=="[Install]"} NR==10 {ok=ok && $0=="WantedBy=timers.target"}
+          END {exit !(ok && NR==10)}' "$timer" ||
+           ! awk 'NR==1 {ok=($0=="# installed by agent-relay native default timer v1")}
+          NR==2 {ok=ok && $0=="[Unit]"} NR==3 {ok=ok && $0=="Description=agent-relay metadata-only release check"}
+          NR==4 {ok=ok && $0==""} NR==5 {ok=ok && $0=="[Service]"} NR==6 {ok=ok && $0=="Type=oneshot"}
+          NR==7 {ok=ok && $0 ~ /^Environment="PATH=.*"$/}
+          NR==8 {ok=ok && $0 ~ /^ExecStart="[^"[:cntrl:]]+" "[^"[:cntrl:]]*\/src\/release_discovery.py" --cache-offer$/}
+          END {exit !(ok && NR==8)}' "$job"; then
+          echo "error: marked release timer was modified; review it manually" >&2; exit 1
+        fi
         safe=1
         for name in agent-relay-update.timer agent-relay-update.service; do
           load=$(systemctl --user show -p LoadState --value "$name") || safe=0
@@ -36,6 +48,9 @@ if [ "$action" = uninstall ]; then
           dropins=$(systemctl --user show -p DropInPaths --value "$name") || safe=0
           [ "$load" = loaded ] && [ "$fragment" = "$timer_dir/$name" ] && [ -z "$dropins" ] || safe=0
         done
+        if [ "$safe" = 1 ]; then
+          systemctl --user stop agent-relay-update.timer || safe=0
+        fi
         state=$(systemctl --user show -p ActiveState --value agent-relay-update.service) || safe=0
         case "$state" in inactive|failed) ;; *) safe=0 ;; esac
         if [ "$safe" = 1 ]; then
@@ -43,13 +58,32 @@ if [ "$action" = uninstall ]; then
           rm -f "$timer" "$job"
           systemctl --user daemon-reload
           echo "removed native release timer"
-        else echo "release timer left unchanged: could not verify its manager state"; fi
+        else echo "error: release timer needs review; it may be paused for this session" >&2; exit 1; fi
       elif [ -e "$timer" ] || [ -L "$timer" ] || [ -e "$job" ] || [ -L "$job" ]; then
-        echo "release timer left unchanged: definitions are not owned by this installer"
+        echo "error: release timer definitions are not owned by this installer; review them manually" >&2; exit 1
       fi ;;
     Darwin)
       timer="$HOME/Library/LaunchAgents/com.agent-relay.update.plist"
       if [ -f "$timer" ] && [ ! -L "$timer" ] && grep -q "$timer_marker" "$timer"; then
+        if ! awk '
+          NR==1 {ok=($0=="<?xml version=\"1.0\" encoding=\"UTF-8\"?>")}
+          NR==2 {ok=ok && $0=="<!-- installed by agent-relay native default timer v1 -->"}
+          NR==3 {ok=ok && $0 ~ /^<!DOCTYPE plist PUBLIC /} NR==4 {ok=ok && $0=="<plist version=\"1.0\">"}
+          NR==5 {ok=ok && $0=="<dict>"} NR==6 {ok=ok && $0=="  <key>Label</key><string>com.agent-relay.update</string>"}
+          NR==7 {ok=ok && $0=="  <key>ProgramArguments</key>"} NR==8 {ok=ok && $0=="  <array>"}
+          NR==9 {ok=ok && $0 ~ /^    <string>[^<]+<\/string>$/}
+          NR==10 {ok=ok && $0 ~ /^    <string>[^<]+\/src\/release_discovery.py<\/string>$/}
+          NR==11 {ok=ok && $0=="    <string>--cache-offer</string>"} NR==12 {ok=ok && $0=="  </array>"}
+          NR==13 {ok=ok && $0=="  <key>EnvironmentVariables</key>"} NR==14 {ok=ok && $0=="  <dict>"}
+          NR==15 {ok=ok && $0 ~ /^    <key>PATH<\/key><string>[^<]*<\/string>$/} NR==16 {ok=ok && $0=="  </dict>"}
+          NR==17 {ok=ok && $0 ~ /^  <key>StartInterval<\/key><integer>[1-9][0-9]*<\/integer>$/}
+          NR==18 {ok=ok && $0=="  <key>RunAtLoad</key><true/>"}
+          NR==19 {ok=ok && $0 ~ /^  <key>StandardOutPath<\/key><string>[^<]*<\/string>$/}
+          NR==20 {ok=ok && $0 ~ /^  <key>StandardErrorPath<\/key><string>[^<]*<\/string>$/}
+          NR==21 {ok=ok && $0=="</dict>"} NR==22 {ok=ok && $0=="</plist>"}
+          END {exit !(ok && NR==22)}' "$timer"; then
+          echo "error: marked release timer was modified; review it manually" >&2; exit 1
+        fi
         domain="gui/$(id -u)"
         timer_id="$domain/com.agent-relay.update"
         if details=$(launchctl print "$timer_id" 2>/dev/null); then
@@ -61,15 +95,22 @@ if [ "$action" = uninstall ]; then
           ' && printf '%s\n' "$details" | grep -Fq "$timer" && launchctl bootout "$timer_id"; then
             rm -f "$timer"
             echo "removed native release timer"
-          else echo "release timer left unchanged: could not verify its manager state"; fi
+          else echo "error: release timer needs review; could not verify its manager state" >&2; exit 1; fi
         elif launchctl print "$domain" >/dev/null 2>&1; then
           rm -f "$timer"
           echo "removed native release timer"
-        else echo "release timer left unchanged: could not access launchd"; fi
+        else echo "error: could not access launchd to retire the release timer" >&2; exit 1; fi
       elif [ -e "$timer" ] || [ -L "$timer" ]; then
-        echo "release timer left unchanged: definition is not owned by this installer"
+        echo "error: release timer definition is not owned by this installer; review it manually" >&2; exit 1
       fi ;;
   esac
+  exit 0
+fi
+if [ "$action" = uninstall ]; then
+  [ -d "$package" ] && [ ! -L "$package" ] && [ -f "$package/.default-install" ] && [ ! -L "$package/.default-install" ] && [ -f "$installer" ] && [ ! -L "$installer" ] && [ -x "$installer" ] || { echo "error: owned native package missing at $package; cannot safely uninstall" >&2; exit 1; }
+  "$installer" uninstall
+  if [ ! -L "$command" ] && [ -f "$command" ] && [ "$(sed -n '2p' "$command")" = "$marker" ]; then rm "$command"; fi
+  "$0" retire-timer "$checkout" "$port" || echo "release timer left unchanged; review it manually" >&2
   echo "Native package and configuration retained at $package"
   exit 0
 fi
@@ -109,7 +150,12 @@ fi
 if [ ! -e "$token" ] && [ ! -L "$token" ]; then
   [ "$token" = "$config/token" ] || { echo "error: token does not exist: $token" >&2; exit 1; }
   command -v openssl >/dev/null || { echo 'error: openssl is required to create a token' >&2; exit 1; }
-  (set -o noclobber; openssl rand -hex 32 > "$token") || { echo "error: could not create token at $token" >&2; exit 1; }
+  token_tmp=$(mktemp "$config/.token.XXXXXXXX")
+  if ! openssl rand -hex 32 > "$token_tmp" || ! ln "$token_tmp" "$token"; then
+    rm -f "$token_tmp"
+    echo "error: could not create token at $token" >&2; exit 1
+  fi
+  rm -f "$token_tmp"
 fi
 case "$(uname -s)" in
   Linux) unit="$HOME/.config/systemd/user/agent-relay-native.service" ;;
