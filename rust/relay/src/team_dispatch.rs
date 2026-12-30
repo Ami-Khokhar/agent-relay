@@ -75,7 +75,9 @@ pub(crate) fn persist_with_generation(
     let outcome = crate::team_db::outcome_for_status(status);
     let changed = tx.execute("UPDATE attempts SET task_id=COALESCE(?1,task_id),status=?2,result=?3,updated=?4,outcome=?7 WHERE id=?5 AND run_id=?6 AND superseded_at IS NULL AND (?8 IS NULL OR authorization_generation=?8) AND NOT EXISTS(SELECT 1 FROM attempts succ WHERE succ.replaces_attempt_id=attempts.id) AND status IN ('preparing','queued','running','submission_unknown') AND NOT (status='running' AND ?2='queued') AND (status != ?2 OR (task_id IS NULL AND ?1 IS NOT NULL))", params![task,status,serialized,now,attempt,run,outcome,generation]).map_err(|e| e.to_string())?;
     if changed == 0 {
-        return tx.commit().map_err(|e| e.to_string());
+        tx.commit().map_err(|e| e.to_string())?;
+        ensure_offer_for_settled_attempt(state, run, attempt, now);
+        return Ok(());
     }
     let (assignment, request, actual_task): (String, String, Option<String>) = tx
         .query_row(
@@ -121,6 +123,23 @@ pub(crate) fn persist_with_generation(
         crate::team_recovery::on_attempt_settled(state, run, &assignment, attempt, status, now);
     }
     Ok(())
+}
+fn ensure_offer_for_settled_attempt(state: &Path, run: &str, attempt: &str, now: f64) {
+    let Ok(db) = crate::team_db::open_read(state.join("teams.sqlite3")) else { return };
+    let row: Option<(String, String, Option<f64>)> = db.query_row(
+        "SELECT assignment_id,status,superseded_at FROM attempts WHERE id=? AND run_id=?",
+        params![attempt, run],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).ok();
+    let Some((assignment, status, superseded)) = row else { return };
+    if superseded.is_some() { return; }
+    let successor: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM attempts WHERE replaces_attempt_id=?)",
+        [attempt],
+        |r| r.get(0),
+    ).unwrap_or(true);
+    if successor { return; }
+    crate::team_recovery::on_attempt_settled(state, run, &assignment, attempt, &status, now);
 }
 fn record_provenance(state: &Path, run: &str, assignment: &str, revision: i64, after_seq: i64) -> Result<(), String> {
     let mut db = crate::team_db::open_write(state.join("teams.sqlite3")).map_err(|e| e.to_string())?;
@@ -518,6 +537,13 @@ mod tests {
         persist(&dir, "run", "old", None, "failed", Some(&json!({"output":"late"}))).unwrap();
         let old_offers: i64 = db.query_row("SELECT count(*) FROM team_recovery_offers WHERE attempt_id='old'", [], |r| r.get(0)).unwrap();
         assert_eq!(old_offers, 0);
+        // A retry after a missed hook recreates the offer for an already-failed attempt.
+        persist(&dir, "run", "attempt", None, "failed", Some(&json!({"output":"retry"}))).unwrap();
+        db.execute("DELETE FROM team_recovery_notices WHERE attempt_id='attempt'", []).unwrap();
+        db.execute("DELETE FROM team_recovery_offers WHERE attempt_id='attempt'", []).unwrap();
+        persist(&dir, "run", "attempt", None, "failed", Some(&json!({"output":"retry"}))).unwrap();
+        let restored: i64 = db.query_row("SELECT count(*) FROM team_recovery_offers WHERE attempt_id='attempt'", [], |r| r.get(0)).unwrap();
+        assert_eq!(restored, 1, "persist retry must restore a missing offer");
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }

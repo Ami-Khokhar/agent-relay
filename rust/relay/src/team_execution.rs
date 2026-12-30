@@ -41,6 +41,9 @@ pub fn record_spawn(
     let db = crate::team_db::open_write(state.join("teams.sqlite3"))
         .map_err(|e| format!("open teams database: {e}"))?;
     ensure_schema(&db)?;
+    if pid <= 1 {
+        return Err(format!("refusing to record invalid process id {pid}"));
+    }
     db.execute(
         "INSERT INTO team_execution_processes(attempt_id,run_id,assignment_id,pid,pgid,started_at)
          VALUES(?1,?2,?3,?4,?5,?6)
@@ -95,7 +98,7 @@ pub fn process_record(state: &Path, attempt: &str) -> Option<Value> {
 }
 
 /// Alive when kill(0) succeeds or reports EPERM; dead only for ESRCH.
-/// Invalid pgids <= 1 are never treated as live evidence.
+/// Invalid pgids <= 1 are unverified: they are neither live nor stopped.
 pub fn process_group_alive(pgid: i32) -> bool {
     if pgid <= 1 {
         return false;
@@ -136,7 +139,17 @@ pub fn stop_evidence(state: &Path, attempt: &str, now: f64) -> Value {
     };
     let pgid = record["pgid"].as_i64().unwrap_or(0) as i32;
     let pid = record["pid"].as_i64().unwrap_or(0);
-    if process_group_alive(pgid) {
+    if pgid <= 1 {
+        json!({
+            "attemptId": attempt,
+            "status": "unknown",
+            "evidence": "invalid_process_evidence",
+            "pgid": pgid,
+            "pid": pid,
+            "checkedAt": now,
+            "explanation": "Recorded process group id is invalid; only ESRCH from kill(-pgid, 0) proves the writer stopped.",
+        })
+    } else if process_group_alive(pgid) {
         json!({
             "attemptId": attempt,
             "status": "unknown",
@@ -351,5 +364,24 @@ mod tests {
         assert!(kill_result_alive(-1, libc::EPERM));
         assert!(!kill_result_alive(-1, libc::ESRCH));
         assert!(kill_result_alive(-1, libc::EINVAL));
+    }
+
+    #[test]
+    fn invalid_recorded_pgid_is_not_confirmed_stopped() {
+        let dir = state_dir();
+        empty_team_db(&dir);
+        let db = rusqlite::Connection::open(dir.join("teams.sqlite3")).unwrap();
+        ensure_schema(&db).unwrap();
+        db.execute(
+            "INSERT INTO team_execution_processes VALUES('attempt','run','assignment',0,0,1.0)",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        let evidence = stop_evidence(&dir, "attempt", 4000.0);
+        assert_eq!(evidence["status"], json!("unknown"));
+        assert_eq!(evidence["evidence"], json!("invalid_process_evidence"));
+        assert_ne!(evidence["status"], json!("confirmed_stopped"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

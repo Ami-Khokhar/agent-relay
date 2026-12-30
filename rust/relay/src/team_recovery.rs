@@ -86,6 +86,22 @@ pub fn recover(state: &Path) -> Result<(), String> {
         let state_name = if status == "cancelled" { "cancelled" } else { "needs_owner" };
         let side_effect = if status == "submission_unknown" { "ambiguous" } else { "none" };
         let side_kind = if status == "submission_unknown" { Some("submission_unknown") } else { None };
+        if status != "completed" {
+            let view = crate::teams::snapshot(&tx, &run, true).ok().flatten().unwrap_or_else(|| json!({}));
+            insert_offer_and_notify(&tx, &view, &run, &assignment, &id, state_name, side_effect, side_kind, (generation - 1).max(0), &outcome, &status, now)?;
+        }
+    }
+    // A terminal commit can land without the persist hook recording an offer.
+    // Sweep those native attempts so restart still saves the offer and notice.
+    let missing: Vec<(String, String, String, String, String, i64)> = {
+        let mut stmt = tx.prepare("SELECT a.id,a.run_id,a.assignment_id,a.status,a.outcome,a.authorization_generation FROM attempts a JOIN native_attempt_owners n ON n.attempt_id=a.id WHERE a.superseded_at IS NULL AND a.status IN ('failed','cancelled','interrupted','timed_out','submission_unknown') AND NOT EXISTS(SELECT 1 FROM attempts s WHERE s.replaces_attempt_id=a.id)").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get::<_, Option<String>>(4)?.unwrap_or_else(|| "uncertain".to_string()), r.get::<_, i64>(5).unwrap_or(1)))).map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+    };
+    for (id, run, assignment, status, outcome, generation) in missing {
+        let state_name = if status == "cancelled" { "cancelled" } else { "needs_owner" };
+        let side_effect = if status == "submission_unknown" { "ambiguous" } else { "none" };
+        let side_kind = if status == "submission_unknown" { Some("submission_unknown") } else { None };
         let view = crate::teams::snapshot(&tx, &run, true).ok().flatten().unwrap_or_else(|| json!({}));
         insert_offer_and_notify(&tx, &view, &run, &assignment, &id, state_name, side_effect, side_kind, (generation - 1).max(0), &outcome, &status, now)?;
     }
@@ -423,6 +439,52 @@ pub(crate) fn ensure_schema_tx(db: &rusqlite::Connection) -> Result<(), String> 
             db.execute(&format!("ALTER TABLE team_recovery_offers ADD COLUMN {col} TEXT"), []).map_err(|e| e.to_string())?;
         }
     }
+    backfill_offer_metadata(db)?;
+    Ok(())
+}
+fn backfill_offer_metadata(db: &rusqlite::Connection) -> Result<(), String> {
+    db.execute(
+        "UPDATE team_recovery_offers SET failure_reason=(
+            SELECT CASE
+              WHEN a.status='cancelled' OR a.outcome='cancelled' THEN 'cancelled'
+              WHEN a.status='failed' OR a.outcome='confirmed_failure' THEN 'confirmed_failure'
+              ELSE 'lost_contact' END
+            FROM attempts a WHERE a.id=team_recovery_offers.attempt_id)
+         WHERE failure_reason IS NULL",
+        [],
+    ).map_err(|e| e.to_string())?;
+    db.execute(
+        "UPDATE team_recovery_offers SET workspace=(
+            SELECT p.worktree FROM dispatch_provenance p
+            JOIN attempts a ON a.id=team_recovery_offers.attempt_id
+            WHERE p.run_id=a.run_id AND p.assignment_id=a.assignment_id AND p.assignment_revision=a.assignment_revision
+              AND p.worktree IS NOT NULL AND p.worktree != '')
+         WHERE workspace IS NULL",
+        [],
+    ).map_err(|e| e.to_string())?;
+    db.execute(
+        "UPDATE team_recovery_offers SET
+           proposed_participant=COALESCE(proposed_participant, (
+             SELECT COALESCE(a.worker, s.participant_id) FROM attempts a
+             JOIN assignments s ON s.id=a.assignment_id WHERE a.id=team_recovery_offers.attempt_id)),
+           proposed_agent=COALESCE(proposed_agent, (
+             SELECT p.agent_id FROM attempts a
+             JOIN assignments s ON s.id=a.assignment_id
+             JOIN participants p ON p.run_id=a.run_id AND p.id=COALESCE(a.worker, s.participant_id)
+             WHERE a.id=team_recovery_offers.attempt_id)),
+           proposed_harness=COALESCE(proposed_harness, (
+             SELECT p.harness FROM attempts a
+             JOIN assignments s ON s.id=a.assignment_id
+             JOIN participants p ON p.run_id=a.run_id AND p.id=COALESCE(a.worker, s.participant_id)
+             WHERE a.id=team_recovery_offers.attempt_id)),
+           proposed_model=COALESCE(proposed_model, (
+             SELECT p.model FROM attempts a
+             JOIN assignments s ON s.id=a.assignment_id
+             JOIN participants p ON p.run_id=a.run_id AND p.id=COALESCE(a.worker, s.participant_id)
+             WHERE a.id=team_recovery_offers.attempt_id))
+         WHERE proposed_participant IS NULL OR proposed_agent IS NULL OR proposed_harness IS NULL OR proposed_model IS NULL",
+        [],
+    ).map_err(|e| e.to_string())?;
     Ok(())
 }
 fn now_sys() -> f64 {
@@ -518,8 +580,8 @@ fn lead_recipient(db: &rusqlite::Connection, view: &Value, run: &str) -> Option<
     Some(lead_id)
 }
 fn notify_once(db: &rusqlite::Connection, run: &str, assignment: &str, attempt: &str, status: &str, outcome: &str, meta: &OfferMeta, channel: &str, recipient: &str, now: f64) -> Result<bool, String> {
-    let inserted = db.execute("INSERT OR IGNORE INTO team_recovery_notices(attempt_id,run_id,channel,notified_at) VALUES(?,?,?,?)", params![attempt, run, channel, now]).map_err(|e| e.to_string())?;
-    if inserted == 0 { return Ok(false); }
+    let already: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM team_recovery_notices WHERE attempt_id=?)", [attempt], |r| r.get(0)).map_err(|e| e.to_string())?;
+    if already { return Ok(false); }
     let kind = if channel == "lead" { "recovery_offer" } else { "owner_notice" };
     let body = json!({
         "runId": run, "kind": kind, "assignmentId": assignment, "attemptId": attempt,
@@ -530,20 +592,24 @@ fn notify_once(db: &rusqlite::Connection, run: &str, assignment: &str, attempt: 
     let event_id = uuid::Uuid::new_v4().to_string();
     db.execute("INSERT INTO events(id,run_id,kind,actor,recipient,assignment_id,body,created) VALUES(?,?,?,'relay',?,?,?,?)", params![event_id, run, kind, recipient, assignment, body, now]).map_err(|e| e.to_string())?;
     db.execute("INSERT OR IGNORE INTO deliveries(event_id,recipient) VALUES(?,?)", params![event_id, recipient]).map_err(|e| e.to_string())?;
+    db.execute("INSERT OR IGNORE INTO team_recovery_notices(attempt_id,run_id,channel,notified_at) VALUES(?,?,?,?)", params![attempt, run, channel, now]).map_err(|e| e.to_string())?;
     Ok(true)
 }
 fn insert_offer_and_notify(db: &rusqlite::Connection, view: &Value, run: &str, assignment: &str, prior: &str, state_name: &str, side: &str, side_kind: Option<&str>, retries: i64, outcome: &str, status: &str, now: f64) -> Result<bool, String> {
+    if status == "completed" || outcome == "succeeded" { return Ok(false); }
     let prior_obj = view["attempts"].as_array().and_then(|xs| xs.iter().find(|a| a["id"] == prior)).cloned().unwrap_or_else(|| json!({}));
     let meta = compute_meta(view, assignment, &prior_obj, status, outcome, retries);
     let inserted = db.execute("INSERT OR IGNORE INTO team_recovery_offers(attempt_id,run_id,assignment_id,state,stop_status,side_effect_status,side_effect_kind,retries_used,outcome,failure_reason,workspace,proposed_participant,proposed_agent,proposed_harness,proposed_model,created,updated) VALUES(?,?,?,?,'unknown',?,?,?,?,?,?,?,?,?,?,?,?)",
         params![prior, run, assignment, state_name, side, side_kind, retries, outcome, meta.failure_reason, meta.workspace, meta.proposal_participant, meta.proposal_agent, meta.proposal_harness, meta.proposal_model, now, now]).map_err(|e| e.to_string())?;
-    if inserted > 0 {
+    backfill_offer_metadata(db)?;
+    let noticed: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM team_recovery_notices WHERE attempt_id=?)", [prior], |r| r.get(0)).unwrap_or(false);
+    if !noticed {
         let (channel, recipient) = match lead_recipient(db, view, run) {
             Some(id) => ("lead", id),
             None => ("owner", "owner".to_string()),
         };
         notify_once(db, run, assignment, prior, status, outcome, &meta, channel, &recipient, now)?;
-        db.execute("UPDATE team_recovery_offers SET notification_channel=? WHERE attempt_id=?", params![channel, prior]).map_err(|e| e.to_string())?;
+        db.execute("UPDATE team_recovery_offers SET notification_channel=? WHERE attempt_id=? AND notification_channel IS NULL", params![channel, prior]).map_err(|e| e.to_string())?;
     }
     Ok(inserted > 0)
 }
@@ -558,7 +624,9 @@ fn check_process_stop(db: &rusqlite::Connection, attempt: &str) -> StopCheck {
         None => StopCheck::NoEvidence,
         Some((_pid, pgid)) => {
             let pgid = pgid as i32;
-            if crate::team_execution::process_group_alive(pgid) { StopCheck::Alive(pgid) } else { StopCheck::Dead }
+            if pgid <= 1 { StopCheck::NoEvidence }
+            else if crate::team_execution::process_group_alive(pgid) { StopCheck::Alive(pgid) }
+            else { StopCheck::Dead }
         }
     }
 }
@@ -593,7 +661,9 @@ pub fn verify_editing_stop(state: &Path, run: &str, assignment: &str, prior: &st
 /// commit lands. Records the recovery offer and notifies exactly once.
 pub fn on_attempt_settled(state: &Path, run: &str, assignment: &str, attempt: &str, status: &str, now: f64) {
     if !["failed", "cancelled", "timed_out", "submission_unknown", "interrupted"].contains(&status) { return; }
-    let _ = record_offer(state, run, assignment, attempt, now);
+    if let Err(error) = record_offer(state, run, assignment, attempt, now) {
+        eprintln!("relay: failed to record recovery offer for team attempt {attempt}: {error}");
+    }
 }
 /// Record (idempotently) a needs-owner offer for a prior attempt. A
 /// succeeded attempt gets no offer; a cancelled attempt's offer stays
@@ -601,9 +671,10 @@ pub fn on_attempt_settled(state: &Path, run: &str, assignment: &str, attempt: &s
 pub fn record_offer(state: &Path, run: &str, assignment: &str, prior: &str, now: f64) -> Result<Option<Value>, String> {
     let path = state.join("teams.sqlite3");
     if !path.exists() { return Ok(None); }
-    let db = crate::team_db::open_write(&path).map_err(|e| e.to_string())?;
+    let mut db = crate::team_db::open_write(&path).map_err(|e| e.to_string())?;
     ensure_schema_tx(&db)?;
-    let view = crate::teams::snapshot(&db, run, true).map_err(|e| e.to_string())?.ok_or_else(|| "run not found".to_string())?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+    let view = crate::teams::snapshot(&tx, run, true).map_err(|e| e.to_string())?.ok_or_else(|| "run not found".to_string())?;
     let Some(attempt) = view["attempts"].as_array().and_then(|xs| xs.iter().find(|a| a["id"] == prior && a["assignment_id"] == assignment)) else { return Ok(None); };
     if attempt["outcome"] == "succeeded" || attempt["status"] == "completed" { return Ok(None); }
     let generation = attempt["authorization_generation"].as_i64().unwrap_or(1);
@@ -611,11 +682,13 @@ pub fn record_offer(state: &Path, run: &str, assignment: &str, prior: &str, now:
     let state_name = if attempt["status"] == "cancelled" { "cancelled" } else { "needs_owner" };
     let status_str = attempt["status"].as_str().unwrap_or("").to_string();
     let (side, kind) = if attempt["status"] == "submission_unknown" { ("ambiguous", Some("submission_unknown")) } else { ("none", None) };
-    insert_offer_and_notify(&db, &view, run, assignment, prior, state_name, side, kind, (generation - 1).max(0), &outcome, &status_str, now)?;
+    insert_offer_and_notify(&tx, &view, run, assignment, prior, state_name, side, kind, (generation - 1).max(0), &outcome, &status_str, now)?;
     if state_name == "cancelled" {
-        db.execute("UPDATE team_recovery_offers SET state='cancelled',updated=? WHERE attempt_id=? AND state!='successor_created'", params![now, prior]).map_err(|e| e.to_string())?;
+        tx.execute("UPDATE team_recovery_offers SET state='cancelled',updated=? WHERE attempt_id=? AND state!='successor_created'", params![now, prior]).map_err(|e| e.to_string())?;
     }
-    Ok(fetch_offer(&db, prior))
+    let offer = fetch_offer(&tx, prior);
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(offer)
 }
 pub fn mark_side_effect(state: &Path, run: &str, assignment: &str, prior: &str, kind: &str, now: f64) -> Result<Option<Value>, String> {
     record_offer(state, run, assignment, prior, now)?;
@@ -1927,6 +2000,93 @@ mod tests {
         assert_eq!(attempt_count(&db), 1);
         drop(db);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn recover_completed_ledger_creates_no_offer_or_notice() {
+        let dir = std::env::temp_dir().join(format!("team-recovery-complete-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let db = rusqlite::Connection::open(dir.join("teams.sqlite3")).unwrap();
+        db.execute_batch(include_str!("team_schema.sql")).unwrap();
+        db.execute_batch("CREATE TABLE native_attempt_owners(attempt_id TEXT PRIMARY KEY); INSERT INTO native_attempt_owners VALUES('native'); INSERT INTO runs VALUES('run','objective','lead','build',NULL,1,0,'{}',0,0,NULL); INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,task_id,created,updated) VALUES('native','run','assignment',1,'req','prompt','research','running','task',0,0);").unwrap();
+        let ledger = rusqlite::Connection::open(dir.join("executions.sqlite3")).unwrap();
+        ledger.execute_batch("CREATE TABLE tasks(id TEXT, teamId TEXT, assignmentId TEXT, status TEXT); INSERT INTO tasks VALUES('task','run','assignment','completed');").unwrap();
+        recover(&dir).unwrap();
+        let status: String = db.query_row("SELECT status FROM attempts WHERE id='native'", [], |r| r.get(0)).unwrap();
+        assert_eq!(status, "completed");
+        let offers: i64 = db.query_row("SELECT count(*) FROM team_recovery_offers", [], |r| r.get(0)).unwrap_or(0);
+        let notices: i64 = db.query_row("SELECT count(*) FROM events WHERE kind='owner_notice'", [], |r| r.get(0)).unwrap();
+        assert_eq!(offers, 0, "completed work must not open a recovery offer");
+        assert_eq!(notices, 0, "completed work must not notify the owner");
+        drop(ledger);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recover_records_offer_for_failed_attempt_missing_hook() {
+        let (dir, db) = recovery_fixture();
+        native_prior(&db);
+        db.execute("UPDATE attempts SET status='failed',outcome='confirmed_failure' WHERE id='prior'", []).unwrap();
+        let ledger = rusqlite::Connection::open(dir.join("executions.sqlite3")).unwrap();
+        ledger.execute_batch("CREATE TABLE IF NOT EXISTS tasks(id TEXT, teamId TEXT, assignmentId TEXT, status TEXT);").unwrap();
+        recover(&dir).unwrap();
+        recover(&dir).unwrap();
+        let offer = fetch_offer(&db, "prior").expect("restart recreates the missing offer");
+        assert_eq!(offer["state"], "needs_owner");
+        assert_eq!(offer["failureReason"], "confirmed_failure");
+        let notices: i64 = db.query_row("SELECT count(*) FROM team_recovery_notices WHERE attempt_id='prior'", [], |r| r.get(0)).unwrap();
+        assert_eq!(notices, 1);
+        drop(ledger);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn record_offer_notifies_when_offer_exists_without_notice() {
+        let (dir, db) = recovery_fixture();
+        db.execute("UPDATE attempts SET status='failed',outcome='confirmed_failure' WHERE id='prior'", []).unwrap();
+        ensure_schema_tx(&db).unwrap();
+        db.execute("INSERT INTO team_recovery_offers(attempt_id,run_id,assignment_id,state,stop_status,side_effect_status,retries_used,outcome,created,updated) VALUES('prior','run','assignment','needs_owner','unknown','none',0,'confirmed_failure',1,1)", []).unwrap();
+        let offer = record_offer(&dir, "run", "assignment", "prior", 2000.0).unwrap().unwrap();
+        assert_eq!(offer["failureReason"], "confirmed_failure");
+        assert_eq!(offer["workspace"], worktree_str(&dir));
+        let _ = record_offer(&dir, "run", "assignment", "prior", 2001.0).unwrap();
+        let notices: i64 = db.query_row("SELECT count(*) FROM team_recovery_notices WHERE attempt_id='prior'", [], |r| r.get(0)).unwrap();
+        let deliveries: i64 = db.query_row("SELECT count(*) FROM deliveries d JOIN events e ON e.id=d.event_id WHERE e.kind IN ('owner_notice','recovery_offer')", [], |r| r.get(0)).unwrap();
+        assert_eq!(notices, 1);
+        assert_eq!(deliveries, 1);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_offer_row_is_backfilled_without_rewriting_state() {
+        let (dir, db) = recovery_fixture();
+        db.execute_batch("DROP TABLE IF EXISTS team_recovery_offers; CREATE TABLE team_recovery_offers(attempt_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, assignment_id TEXT NOT NULL, state TEXT NOT NULL, stop_status TEXT NOT NULL DEFAULT 'unknown', stop_evidence TEXT, side_effect_status TEXT NOT NULL DEFAULT 'none', side_effect_kind TEXT, retries_used INTEGER NOT NULL DEFAULT 0, successor_attempt_id TEXT, chosen_participant TEXT, chosen_agent TEXT, chosen_provider TEXT, chosen_model TEXT, session_id TEXT, authorization_generation INTEGER, outcome TEXT, created REAL NOT NULL, updated REAL NOT NULL); INSERT INTO team_recovery_offers(attempt_id,run_id,assignment_id,state,stop_status,side_effect_status,retries_used,outcome,created,updated) VALUES('prior','run','assignment','needs_owner','unknown','none',0,'uncertain',1,1);").unwrap();
+        let (status, body) = list_offers(&dir, "run");
+        assert_eq!(status, 200, "{body}");
+        let offer = &body["offers"][0];
+        assert_eq!(offer["state"], "needs_owner");
+        assert_eq!(offer["stopStatus"], "unknown");
+        assert_eq!(offer["failureReason"], "lost_contact");
+        assert_eq!(offer["workspace"], worktree_str(&dir));
+        assert_eq!(offer["proposal"]["participantId"], "worker");
+        assert_eq!(offer["proposal"]["agentId"], "agent-a");
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_pgid_does_not_unlock_editing_successor() {
+        let (dir, db) = recovery_fixture();
+        insert_process_row(&db, "prior", 0);
+        let (status, body) = decide_with_policy(&dir, &registry_e8(), "run", &json!({"assignmentId":"assignment","attemptId":"prior","action":"continue_once"}), &policy_e8("ask", 2, json!([])), 2000.0);
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(body["error"], "recovery_stop_unverified");
+        assert_eq!(attempt_count(&db), 1);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
 }

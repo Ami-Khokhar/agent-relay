@@ -273,9 +273,13 @@ When an offer is first recorded -- at startup recovery or live via
 `team_recovery::on_attempt_settled` after a terminal
 failed/cancelled/timed_out/submission_unknown/interrupted commit -- the
 owner (or the lead, when a lead participant with an agent exists and is not
-disconnected/failed) is notified exactly once. The notice is an event
-(`recovery_offer` to the lead, `owner_notice` to `owner` in the owner inbox)
-plus a delivery row, deduplicated by a lazy `team_recovery_notices` table so
+disconnected/failed) is notified exactly once. Startup recovery also
+records offers for native attempts that already settled without a hook, and
+does not open an offer for a completed attempt. Existing pre-#895 offer
+rows are backfilled with failure reason, workspace and proposal. The notice
+is an event (`recovery_offer` to the lead, `owner_notice` to `owner` in the
+owner inbox) plus a delivery row, written with the offer in one
+transaction and deduplicated by a lazy `team_recovery_notices` table so
 restarts never re-notify. Bodies carry only run/assignment/attempt ids, the
 failure reason/outcome/status, the proposal, workspace, and the options
 `continue_once`, `remember_fallback`, `pause` -- never prompts or results.
@@ -337,8 +341,8 @@ writer's local process group must be verified stopped using the shared
 `team_execution_processes` evidence (`kill(-pgid, 0)`: alive on success or
 EPERM, dead only on ESRCH): dead persists `confirmed_stopped` with
 `process_group_absent:<pgid>` evidence; alive returns
-`409 recovery_writer_alive`; no evidence returns
-`409 recovery_stop_unverified`. Owner-asserted `stopStatus`, `isolate`,
+`409 recovery_writer_alive`; no evidence or an invalid recorded pgid
+(`<= 1`) returns `409 recovery_stop_unverified`. Owner-asserted `stopStatus`, `isolate`,
 and a `confirmed_failure` outcome alone are never sufficient for editing;
 `confirm_stop` runs the same verification (200 when verified, else the
 409s above). Read-only assignments keep the legacy owner-asserted stop.
