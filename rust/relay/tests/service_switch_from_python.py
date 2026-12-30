@@ -273,7 +273,6 @@ class SwitchFromPython(unittest.TestCase):
         teams.record_dispatch_provenance(team_run['id'], assignment, 1, str(source), base,
                                          branch=worktree['branch'], worktree=worktree['cwd'])
         carry = Path(worktree['cwd']) / 'owner-edit.txt'
-        carry.write_text('preserve this local edit\n')
         history_export = export_run_history(teams, team_run['id'], state / 'team-history', git)
 
         history_repo = state / 'team-history'
@@ -284,6 +283,7 @@ class SwitchFromPython(unittest.TestCase):
         refused('dedicated history repository')
         subprocess.run([git, '-C', str(history_repo), 'remote', 'remove', 'origin'], check=True)
 
+        carry.write_text('preserve this local edit\n')
         refused('clean managed worktree layout')
         subprocess.run([git, '-C', worktree['cwd'], 'add', 'owner-edit.txt'], check=True)
         subprocess.run([git, '-C', worktree['cwd'], '-c', 'user.name=Switch Test',
