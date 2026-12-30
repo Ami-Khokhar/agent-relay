@@ -1820,6 +1820,21 @@ fn attach_wake(
     result
 }
 
+fn lead_handoff_response(status: u16, result: &Value) -> Value {
+    let mut safe = serde_json::Map::new();
+    let fields: &[&str] = if status < 300 {
+        &["requestId", "state", "assignmentId", "attemptId", "agentId", "checkpointId", "successorId", "duplicate", "checkpoint", "warning"]
+    } else {
+        &["error"]
+    };
+    for field in fields {
+        if let Some(value) = result.get(*field) {
+            safe.insert((*field).into(), value.clone());
+        }
+    }
+    Value::Object(safe)
+}
+
 fn route_team_participant(
     method: &str,
     path: &str,
@@ -1845,12 +1860,17 @@ fn route_team_participant(
                 || (method == "GET" && path == format!("/v1/teams/{run}/checkpoints")) =>
         {
             let is_lead = crate::team_db::open_read(team_state.join("teams.sqlite3"))
-                .ok().and_then(|db| db.query_row(
-                    "SELECT lead FROM runs WHERE id=? AND closed=0", [&run], |r| r.get::<_, String>(0)
-                ).ok()).is_some_and(|lead| lead == participant);
+                .ok().and_then(|db| {
+                    let has_state: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='e9_lead_state')", [], |r| r.get(0)).ok()?;
+                    let sql = if has_state {
+                        "SELECT COALESCE(s.lead,r.lead) FROM runs r LEFT JOIN e9_lead_state s ON s.run_id=r.id WHERE r.id=? AND r.closed=0 AND COALESCE(s.status,'active')='active'"
+                    } else { "SELECT lead FROM runs WHERE id=? AND closed=0" };
+                    db.query_row(sql, [&run], |r| r.get::<_, String>(0)).ok()
+                }).is_some_and(|lead| lead == participant);
             if !is_lead { return (403, json!({"error":"forbidden"})); }
             if method == "POST" {
-                crate::team_handoff::request(engine, team_state, context.team_registry, &run, body)
+                let (status, result) = crate::team_handoff::request(engine, team_state, context.team_registry, &run, body);
+                (status, lead_handoff_response(status, &result))
             } else {
                 crate::team_checkpoint::list_checkpoints(team_state, &run,
                     query.get("assignmentId").map(String::as_str),
@@ -2634,6 +2654,14 @@ pub fn run() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lead_handoff_redacts_dispatch_and_workspace() {
+        let safe = super::lead_handoff_response(202, &serde_json::json!({"requestId":"r","successorId":"s","worktree":"/private","dispatch":{"output":"secret"}}));
+        assert_eq!(safe, serde_json::json!({"requestId":"r","successorId":"s"}));
+        let error = super::lead_handoff_response(409, &serde_json::json!({"error":"blocked","message":"/private"}));
+        assert_eq!(error, serde_json::json!({"error":"blocked"}));
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     #[cfg(unix)]

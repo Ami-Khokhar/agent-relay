@@ -620,7 +620,7 @@ sys.exit(1)
                 .and_then(|p| p["worktree"].as_str())
             {
                 worktree = PathBuf::from(wt);
-                return worktree.join("slow.started").exists();
+                return fs::read_to_string(worktree.join("slow.started")).ok().and_then(|s| s.parse::<i32>().ok()).is_some_and(|pid| pid > 1);
             }
             false
         },
@@ -746,7 +746,7 @@ time.sleep(60)
             {
                 worktree = PathBuf::from(wt);
                 return worktree.join("child.started").exists()
-                    && worktree.join("child.pid").exists();
+                    && fs::read_to_string(worktree.join("child.pid")).ok().and_then(|s| s.parse::<i32>().ok()).is_some_and(|pid| pid > 1);
             }
             false
         },
