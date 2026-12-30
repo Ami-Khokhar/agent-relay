@@ -718,9 +718,9 @@ fn available(db: &Connection, row: &Row) -> bool {
 }
 
 pub(crate) fn attempt_workspace(db: &Connection, run: &str, assignment: &str, attempt: &str) -> Result<(String, String, String), (u16, Value)> {
-    let replacement: Option<String> = db.query_row("SELECT replaces_attempt_id FROM attempts WHERE run_id=?1 AND assignment_id=?2 AND id=?3", params![run, assignment, attempt], |r| r.get(0))
+    let request: String = db.query_row("SELECT request_id FROM attempts WHERE run_id=?1 AND assignment_id=?2 AND id=?3", params![run, assignment, attempt], |r| r.get(0))
         .map_err(|_| err(409, "snapshot_provenance_missing", "attempt is unavailable"))?;
-    if replacement.is_some() {
+    if request.starts_with("handoff:") {
         db.query_row("SELECT worktree,source_repo,branch FROM team_handoff_workspaces WHERE attempt_id=?1", [attempt], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
     } else {
         db.query_row("SELECT p.worktree,p.source_repo,p.branch FROM attempts a JOIN dispatch_provenance p ON p.run_id=a.run_id AND p.assignment_id=a.assignment_id AND p.assignment_revision=a.assignment_revision WHERE a.run_id=?1 AND a.assignment_id=?2 AND a.id=?3", params![run, assignment, attempt], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
@@ -1067,7 +1067,7 @@ mod tests {
         fs::write(target.join("a.txt"), "successor edit").unwrap();
         let db = Connection::open(f.state.join("teams.sqlite3")).unwrap();
         db.execute_batch("CREATE TABLE team_handoff_workspaces(attempt_id TEXT PRIMARY KEY,snapshot_id TEXT NOT NULL,worktree TEXT NOT NULL,source_repo TEXT NOT NULL,branch TEXT NOT NULL)").unwrap();
-        db.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,created,updated,replaces_attempt_id) VALUES('next','run-1','asg',1,'next','p','implementation','running',1,1,'prior')", []).unwrap();
+        db.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,created,updated,replaces_attempt_id) VALUES('next','run-1','asg',1,'handoff:next','p','implementation','running',1,1,'prior')", []).unwrap();
         db.execute("INSERT INTO team_handoff_workspaces VALUES('next',?1,?2,?3,?4)", params![first["id"].as_str(), target.to_string_lossy(), f.source.to_string_lossy(), restored["branch"].as_str()]).unwrap();
         drop(db);
         let snap = capture_for_event(&f.state, "run-1", None, Some("asg"), Some("next"), "periodic", None, 3000.0, true).unwrap().unwrap();
