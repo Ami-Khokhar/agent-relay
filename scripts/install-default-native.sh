@@ -18,6 +18,19 @@ if [ "$action" = doctor ]; then
   exit 0
 fi
 if [ "$action" = retire-timer ]; then
+  save_timer_definitions() {
+    local backup_root="$HOME/.local/state/agent-relay/retired-timers" backup file
+    (umask 077; mkdir -p "$backup_root") || return 1
+    [ -d "$backup_root" ] && [ ! -L "$backup_root" ] || return 1
+    backup=$(mktemp -d "$backup_root/timer.XXXXXXXX") || return 1
+    for file in "$@"; do
+      if ! cp -p "$file" "$backup/"; then
+        echo "error: could not save timer definitions in $backup" >&2
+        return 1
+      fi
+    done
+    echo "saved retired timer definitions in $backup"
+  }
   timer_marker='installed by agent-relay native default timer v1'
   case "$(uname -s)" in
     Linux)
@@ -49,6 +62,7 @@ if [ "$action" = retire-timer ]; then
           [ "$load" = loaded ] && [ "$fragment" = "$timer_dir/$name" ] && [ -z "$dropins" ] || safe=0
         done
         if [ "$safe" = 1 ]; then
+          save_timer_definitions "$timer" "$job" || exit 1
           systemctl --user stop agent-relay-update.timer || safe=0
         fi
         state=$(systemctl --user show -p ActiveState --value agent-relay-update.service) || safe=0
@@ -84,6 +98,7 @@ if [ "$action" = retire-timer ]; then
           END {exit !(ok && NR==22)}' "$timer"; then
           echo "error: marked release timer was modified; review it manually" >&2; exit 1
         fi
+        save_timer_definitions "$timer" || exit 1
         domain="gui/$(id -u)"
         timer_id="$domain/com.agent-relay.update"
         if details=$(launchctl print "$timer_id" 2>/dev/null); then
@@ -174,15 +189,19 @@ fi
 mkdir -p "$(dirname "$command")"
 if [ ! -e "$command" ]; then
   # Bash's %q keeps configured paths literal in the generated wrapper.
-  ( set -o noclobber
+  wrapper_tmp=$(mktemp "$(dirname "$command")/.agent-relay.XXXXXXXX")
+  if ! {
     printf '#!/bin/bash\n%s\nexec env' "$marker"
     printf ' %q' "AGENT_RELAY_PORT=$port" "AGENT_RELAY_TOKEN_FILE=$token" \
       "AGENT_RELAY_AGENTS_FILE=$registry" \
       "AGENT_RELAY_STATE_DIR=$HOME/.local/state/agent-relay-native-service" \
       "XDG_STATE_HOME=$HOME/.local/state/agent-relay-native-service/xdg" "$package/agent-relay"
     printf ' "$@"\n'
-  ) > "$command" || { echo "error: could not create command at $command" >&2; exit 1; }
-  chmod 755 "$command"
+  } > "$wrapper_tmp" || ! chmod 755 "$wrapper_tmp" || ! ln "$wrapper_tmp" "$command"; then
+    rm -f "$wrapper_tmp"
+    echo "error: could not create command at $command" >&2; exit 1
+  fi
+  rm -f "$wrapper_tmp"
 fi
 echo "command installed: $command (MCP: agent-relay mcp)"
 [ "${status:-0}" = 0 ] || exit "$status"

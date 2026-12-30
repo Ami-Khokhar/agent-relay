@@ -791,7 +791,8 @@ AGENT_RELAY_DIR=/absolute/path/to/agent-relay bash scripts/install-service.sh --
 For a Python service, this replaces only the existing per-user update job with
 `release_discovery.py --cache-offer`. For a native default install it retires an
 unchanged installer-owned timer after checking the service manager, and refuses
-custom or modified definitions for manual review. For a switched installation it
+custom or modified definitions for manual review. It saves retired definitions under
+`~/.local/state/agent-relay/retired-timers` and prints their location. For a switched installation it
 pauses the legacy job and retains its definition and enablement for switch-back.
 Neither native path changes the native update-check preference.
 

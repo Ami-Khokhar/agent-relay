@@ -60,7 +60,6 @@ UPDATE_TIMER_ONLY=0
 UNINSTALL=0
 DOCTOR=0
 RUNTIME="${AGENT_RELAY_RUNTIME:-auto}"
-NATIVE_HANDLED=0
 for arg in "$@"; do
   case "$arg" in
     --with-update-timer) ;;
@@ -296,7 +295,7 @@ fi
 # Install and uninstall apply one ownership rule: a file this installer did
 # not write is never replaced or removed. Refuse before touching the service,
 # so a foreign agent-relay program is neither destroyed nor reported installed.
-if [ "$UNINSTALL" = "0" ] && [ "$UPDATE_TIMER_ONLY" = "0" ] && [ "$NATIVE_HANDLED" = "0" ]; then
+if [ "$UNINSTALL" = "0" ] && [ "$UPDATE_TIMER_ONLY" = "0" ]; then
   if [ -L "$COMMAND" ]; then
     echo "error: $COMMAND is a symlink, not the installer's wrapper; refusing to replace it" >&2
     exit 1
@@ -444,7 +443,7 @@ if [ -n "${AGENT_RELAY_PATH:-}" ]; then
 fi
 
 # Timer-only migration never enters the full service install.
-if [ "$UPDATE_TIMER_ONLY" = "0" ] && [ "$NATIVE_HANDLED" = "0" ]; then
+if [ "$UPDATE_TIMER_ONLY" = "0" ]; then
 mkdir -p "$LOG_DIR"
 
 if [ "$(uname -s)" = "Darwin" ]; then
@@ -689,11 +688,8 @@ install_release_check_timer() {
     fi
     UPDATE_PLIST="$HOME/Library/LaunchAgents/$UPDATE_LABEL.plist"
     mkdir -p "$(dirname "$UPDATE_PLIST")" "$HOME/Library/Logs/agent-relay"
-    local timer_comment=''
-    [ "$NATIVE_HANDLED" = 0 ] || timer_comment='<!-- installed by agent-relay native default timer v1 -->'
     write_timer_unit "$UPDATE_PLIST" <<PLIST_EOF
 <?xml version="1.0" encoding="UTF-8"?>
-$timer_comment
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -734,10 +730,7 @@ PLIST_EOF
     UPDATE_SERVICE="$HOME/.config/systemd/user/agent-relay-update.service"
     UPDATE_TIMER="$HOME/.config/systemd/user/agent-relay-update.timer"
     mkdir -p "$(dirname "$UPDATE_SERVICE")"
-    local timer_comment=''
-    [ "$NATIVE_HANDLED" = 0 ] || timer_comment='# installed by agent-relay native default timer v1'
     write_timer_unit "$UPDATE_SERVICE" <<UNIT_EOF
-$timer_comment
 [Unit]
 Description=agent-relay metadata-only release check
 
@@ -747,7 +740,6 @@ Environment=$path_arg
 ExecStart=$python_arg $checker_arg --cache-offer
 UNIT_EOF
     write_timer_unit "$UPDATE_TIMER" <<UNIT_EOF
-$timer_comment
 [Unit]
 Description=Run the agent-relay release check periodically
 
@@ -814,10 +806,6 @@ if [ "$WITH_UPDATE_TIMER" = "1" ]; then
   fi
   install_release_check_timer
   if [ "$UPDATE_TIMER_ONLY" = "1" ]; then
-    if [ "$NATIVE_HANDLED" = 0 ]; then
-      echo "notification-only release check installed; Relay and artifact services were not restarted"
-    else
-      echo "notification-only release check installed alongside the native services"
-    fi
+    echo "notification-only release check installed; Relay and artifact services were not restarted"
   fi
 fi

@@ -117,6 +117,19 @@ rm -rf "$p"
         self.assertFalse((self.home / '.config/agent-relay/token').exists())
         self.assertEqual(list((self.home / '.config/agent-relay').glob('.token.*')), [])
 
+    def test_wrapper_creation_does_not_overwrite_a_competing_file(self):
+        self.executable(self.bin / 'ln', '''#!/bin/sh
+case "$2" in
+  */.local/bin/agent-relay) printf 'other owner\n' > "$2" ;;
+esac
+exec /bin/ln "$@"
+''')
+        result = self.run_install('--no-update-timer')
+        self.assertNotEqual(result.returncode, 0)
+        command = self.home / '.local/bin/agent-relay'
+        self.assertEqual(command.read_text(), 'other owner\n')
+        self.assertEqual(list(command.parent.glob('.agent-relay.*')), [])
+
     def test_existing_native_wrapper_is_reused_when_unit_is_missing(self):
         self.assertEqual(self.run_install('--no-update-timer').returncode, 0)
         (self.home / '.config/systemd/user/agent-relay-native.service').unlink()
@@ -132,10 +145,16 @@ rm -rf "$p"
         job.write_text('# installed by agent-relay native default timer v1\n[Unit]\nDescription=agent-relay metadata-only release check\n\n[Service]\nType=oneshot\nEnvironment="PATH=/usr/bin"\nExecStart="/usr/bin/python3" "/tmp/checkout/src/release_discovery.py" --cache-offer\n')
         service = units / 'agent-relay-native.service'
         before = service.read_bytes()
+        original_timer, original_job = timer.read_bytes(), job.read_bytes()
         result = self.run_install('--update-timer-only')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(timer.exists())
         self.assertFalse(job.exists())
+        backups = list((self.home / '.local/state/agent-relay/retired-timers').iterdir())
+        self.assertEqual(len(backups), 1)
+        self.assertEqual((backups[0] / timer.name).read_bytes(), original_timer)
+        self.assertEqual((backups[0] / job.name).read_bytes(), original_job)
+        self.assertIn(str(backups[0]), result.stdout)
         self.assertEqual(before, service.read_bytes())
 
     def test_macos_owned_native_timer_is_retired(self):
