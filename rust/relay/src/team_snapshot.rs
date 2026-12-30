@@ -385,10 +385,19 @@ pub fn capture_for_event(
     if !explicit_opt_in && !pref {
         return Ok(None);
     }
-    let target = match worktree {
-        Some(p) => p.to_path_buf(),
-        None => provenance_worktree(state, run_id, assignment_id)
-            .ok_or_else(|| err(400, "snapshot_worktree_missing", "no dedicated worktree recorded for assignment"))?,
+    let target = if let (Some(assignment), Some(attempt)) = (assignment_id, attempt_id) {
+        let db = crate::team_db::open_read(state.join("teams.sqlite3"))
+            .map_err(|e| err(500, "snapshot_db_error", e.to_string()))?;
+        let (recorded, _, _) = attempt_workspace(&db, run_id, assignment, attempt)?;
+        if let Some(requested) = worktree {
+            if fs::canonicalize(requested).ok() != fs::canonicalize(&recorded).ok() {
+                return Err(err(409, "snapshot_worktree_mismatch", "workspace does not match attempt"));
+            }
+        }
+        PathBuf::from(recorded)
+    } else {
+        worktree.map(Path::to_path_buf).or_else(|| provenance_worktree(state, run_id, assignment_id))
+            .ok_or_else(|| err(400, "snapshot_worktree_missing", "no dedicated worktree recorded for assignment"))?
     };
     let mut opts = CaptureOpts {
         assignment_id: assignment_id.map(str::to_owned),
@@ -708,18 +717,27 @@ fn available(db: &Connection, row: &Row) -> bool {
     }
 }
 
+fn attempt_workspace(db: &Connection, run: &str, assignment: &str, attempt: &str) -> Result<(String, String, String), (u16, Value)> {
+    let replacement: Option<String> = db.query_row("SELECT replaces_attempt_id FROM attempts WHERE run_id=?1 AND assignment_id=?2 AND id=?3", params![run, assignment, attempt], |r| r.get(0))
+        .map_err(|_| err(409, "snapshot_provenance_missing", "attempt is unavailable"))?;
+    if replacement.is_some() {
+        db.query_row("SELECT worktree,source_repo,branch FROM team_handoff_workspaces WHERE attempt_id=?1", [attempt], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    } else {
+        db.query_row("SELECT p.worktree,p.source_repo,p.branch FROM attempts a JOIN dispatch_provenance p ON p.run_id=a.run_id AND p.assignment_id=a.assignment_id AND p.assignment_revision=a.assignment_revision WHERE a.run_id=?1 AND a.assignment_id=?2 AND a.id=?3", params![run, assignment, attempt], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    }.map_err(|_| err(409, "snapshot_provenance_missing", "attempt workspace provenance is unavailable"))
+}
+
 /// Saved points whose immutable ref and index tree are still available.
 pub fn restorable(state: &Path, run: &str, assignment: Option<&str>) -> Result<Vec<Value>, (u16, Value)> {
     let _lock = snapshot_lock(state)?;
     let db = open(state)?;
     let now = now_secs();
     let Some(assignment) = assignment else { return Ok(Vec::new()) };
-    let current: Option<(String, String, String, String)> = {
-        use rusqlite::OptionalExtension;
-        db.query_row("SELECT a.id,p.worktree,p.source_repo,p.branch FROM attempts a JOIN dispatch_provenance p ON p.run_id=a.run_id AND p.assignment_id=a.assignment_id AND p.assignment_revision=a.assignment_revision WHERE a.run_id=?1 AND a.assignment_id=?2 ORDER BY a.created DESC,a.rowid DESC LIMIT 1", params![run, assignment], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-            .optional().map_err(|e| err(500, "snapshot_db_error", e.to_string()))?
-    };
-    let Some((attempt, worktree, source, branch)) = current else { return Ok(Vec::new()) };
+    use rusqlite::OptionalExtension;
+    let attempt: Option<String> = db.query_row("SELECT id FROM attempts WHERE run_id=?1 AND assignment_id=?2 ORDER BY created DESC,rowid DESC LIMIT 1", params![run, assignment], |r| r.get(0))
+        .optional().map_err(|e| err(500, "snapshot_db_error", e.to_string()))?;
+    let Some(attempt) = attempt else { return Ok(Vec::new()) };
+    let (worktree, source, branch) = attempt_workspace(&db, run, assignment, &attempt)?;
     let same_path = |a: &str, b: &str| match (fs::canonicalize(a), fs::canonicalize(b)) { (Ok(a), Ok(b)) => a == b, _ => false };
     let mut points = Vec::new();
     for row in load_all(&db, true)?.into_iter().rev() {
@@ -738,10 +756,7 @@ pub fn restorable(state: &Path, run: &str, assignment: Option<&str>) -> Result<V
 pub fn resolve_for_attempt(state: &Path, run: &str, assignment: &str, attempt: &str, id: Option<&str>) -> Result<Value, (u16, Value)> {
     let _lock = snapshot_lock(state)?;
     let db = open(state)?;
-    let provenance: (String, String, String) = db.query_row(
-        "SELECT p.worktree,p.source_repo,p.branch FROM attempts a JOIN dispatch_provenance p ON p.run_id=a.run_id AND p.assignment_id=a.assignment_id AND p.assignment_revision=a.assignment_revision WHERE a.run_id=?1 AND a.assignment_id=?2 AND a.id=?3",
-        params![run, assignment, attempt], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .map_err(|_| err(409, "snapshot_provenance_missing", "attempt workspace provenance is unavailable"))?;
+    let provenance = attempt_workspace(&db, run, assignment, attempt)?;
     let same_path = |a: &str, b: &str| match (fs::canonicalize(a), fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
@@ -1030,6 +1045,30 @@ mod tests {
         assert!(restorable(&f.state, "run-1", Some("asg")).unwrap().is_empty());
         assert_eq!(restore_into_isolated(&f.state, "run-1", id).unwrap_err().0, 409);
         assert_eq!(fs::read_to_string(f.target.join("a.txt")).unwrap(), "later");
+        fs::remove_dir_all(&f.root).unwrap();
+    }
+
+    #[test]
+    fn successor_checkpoints_use_its_recorded_worktree() {
+        let f = fixture();
+        fs::write(f.target.join("a.txt"), "first").unwrap();
+        let first = capture(&f.state, "run-1", &f.target, "checkpoint", &opts(2000.0)).unwrap();
+        let restored = restore_into_isolated(&f.state, "run-1", first["id"].as_str().unwrap()).unwrap();
+        let target = PathBuf::from(restored["worktree"].as_str().unwrap());
+        fs::write(f.target.join("a.txt"), "original later").unwrap();
+        fs::write(target.join("a.txt"), "successor edit").unwrap();
+        let db = Connection::open(f.state.join("teams.sqlite3")).unwrap();
+        db.execute_batch("CREATE TABLE team_handoff_workspaces(attempt_id TEXT PRIMARY KEY,snapshot_id TEXT NOT NULL,worktree TEXT NOT NULL,source_repo TEXT NOT NULL,branch TEXT NOT NULL)").unwrap();
+        db.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,created,updated,replaces_attempt_id) VALUES('next','run-1','asg',1,'next','p','implementation','running',1,1,'prior')", []).unwrap();
+        db.execute("INSERT INTO team_handoff_workspaces VALUES('next',?1,?2,?3,?4)", params![first["id"].as_str(), target.to_string_lossy(), f.source.to_string_lossy(), restored["branch"].as_str()]).unwrap();
+        drop(db);
+        let snap = capture_for_event(&f.state, "run-1", None, Some("asg"), Some("next"), "periodic", None, 3000.0, true).unwrap().unwrap();
+        let commit = snap["snapshotCommit"].as_str().unwrap();
+        assert_eq!(sh(&target, &["show", &format!("{commit}:a.txt")]), "successor edit");
+        assert_eq!(fs::read_to_string(f.target.join("a.txt")).unwrap(), "original later");
+        assert_eq!(restorable(&f.state, "run-1", Some("asg")).unwrap()[0]["id"], snap["id"]);
+        assert!(resolve_for_attempt(&f.state, "run-1", "asg", "next", snap["id"].as_str()).is_ok());
+        assert!(capture_for_event(&f.state, "run-1", Some(&f.target), Some("asg"), Some("next"), "periodic", None, 3001.0, true).is_err());
         fs::remove_dir_all(&f.root).unwrap();
     }
 
