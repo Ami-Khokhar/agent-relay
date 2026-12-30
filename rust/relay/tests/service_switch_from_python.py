@@ -212,6 +212,16 @@ class SwitchFromPython(unittest.TestCase):
 
         wait(lambda: not native())
         first = done(submit('python-task'))
+        command = home / '.local/bin/agent-relay'
+        python_command = command.read_bytes()
+        self.assertIn(b'src/cli.py', python_command)
+
+        def cli(*args):
+            return subprocess.run([str(command), *args], env=env, capture_output=True, text=True, timeout=15)
+
+        python_info = cli('info')
+        self.assertEqual(python_info.returncode, 0, python_info.stderr)
+        self.assertIn(f'checkout: {ROOT}', python_info.stdout)
 
         # Refusals: each leaves the Python service as it was.
         other = services.definition('com.agent-relay.native' if platform == 'Darwin' else 'agent-relay-native.service')
@@ -236,6 +246,15 @@ class SwitchFromPython(unittest.TestCase):
         shutil.rmtree(state / 'worktrees')
         registry.write_text(json.dumps(dict(agents, unknownField=True))), refused('does not accept this setup')
         registry.write_text(json.dumps(agents))
+        command.write_text('#!/bin/sh\necho foreign\n')
+        command.chmod(0o755)
+        refused('belongs to another installation')
+        command.unlink()
+        command.symlink_to('/bin/true')
+        refused('is a symlink')
+        command.unlink()
+        command.write_bytes(python_command)
+        command.chmod(0o755)
 
         # A native service that never answers is removed again.
         services.broken = True
@@ -257,6 +276,7 @@ class SwitchFromPython(unittest.TestCase):
         result = run('switch-back')
         self.assertEqual(result.returncode, 0, result.stderr)
         python_restored()
+        self.assertEqual(command.read_bytes(), python_command)
 
         # A closed terminal: Python comes back, and a timer that its owner had turned off stays off.
         services.stop(timer_id)
@@ -280,6 +300,18 @@ class SwitchFromPython(unittest.TestCase):
         self.assertNotIn(python_id, services.running)
         self.assertNotIn(timer_id, services.running)
         self.assertEqual(before, history())
+        native_command = command.read_text()
+        self.assertNotIn('src/cli.py', native_command)
+        self.assertIn(str(package / 'agent-relay'), native_command)
+        native_info = cli('info')
+        self.assertEqual(native_info.returncode, 0, native_info.stderr)
+        self.assertIn('checkout: none', native_info.stdout)
+        self.assertIn(f'relay: http://127.0.0.1:{port}', native_info.stdout)
+        mcp = subprocess.run([str(command), 'mcp'], env=dict(env, A2A_RELAY_AUTOSTART='0'),
+                             input='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n',
+                             capture_output=True, text=True, timeout=15)
+        self.assertEqual(mcp.returncode, 0, mcp.stderr)
+        self.assertIn('"protocolVersion"', mcp.stdout)
         second = done(submit('native-task'))  # admission is open, not only /healthz
         backups = list((home / '.local/state/agent-relay-switch').glob('backup-*/executions.sqlite3'))
         self.assertTrue(backups)
@@ -302,6 +334,10 @@ class SwitchFromPython(unittest.TestCase):
         result = run('switch-back')
         self.assertEqual(result.returncode, 0, result.stderr)
         python_restored()
+        self.assertEqual(command.read_bytes(), python_command)
+        restored_info = cli('info')
+        self.assertEqual(restored_info.returncode, 0, restored_info.stderr)
+        self.assertIn(f'checkout: {ROOT}', restored_info.stdout)
         self.assertEqual(history(), before | {second, third})
         self.assertIn('nothing to do', run('switch-back').stdout)
 

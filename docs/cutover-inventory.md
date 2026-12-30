@@ -65,17 +65,20 @@ moves without this document changing with it.
   `HOME` and a fake service manager).
 - **Switch from section 1:** `./install-native-service.sh switch` serves the same
   port, token, registry and state folder (made 0700) with the native relay, under
-  `com.agent-relay.native.switched`, and `switch-back` restores Python. It stops
-  on running tasks, team worktrees, `team-history` or an admission barrier. It
-  tries the binary first, copies the SQLite files to
+  `com.agent-relay.native.switched`, replaces the installer-owned
+  `~/.local/bin/agent-relay` wrapper with one that runs the native binary against
+  that same state, and `switch-back` restores Python and the previous wrapper. It
+  stops on running tasks, team worktrees, `team-history` or an admission barrier,
+  and refuses a foreign or symlinked `agent-relay` command. It tries the binary
+  first, copies the SQLite files and the previous command to
   `~/.local/state/agent-relay-switch`, turns off the Python service and release
   check timer, and goes back by itself if the native relay does not answer.
   `switch-back` stops on running work too, unless the native relay is silent.
-  Quit the clients of the Python MCP server first: when nothing answers on the
-  port, it starts `server.py`. A task submitted during the switch is cut off.
-  While switched, do not run `update.sh` or `install-service.sh`; the native
-  `release` commands and section 1 gaps still apply. Only fake service managers
-  have run the switch so far.
+  Quit leftover Python MCP clients first: a Python MCP process still registered
+  with a client starts `server.py` when nothing answers on the port. A task
+  submitted during the switch is cut off. While switched, do not run `update.sh`
+  or `install-service.sh`; the native `release` commands and section 1 gaps still
+  apply. Only fake service managers have run the switch so far.
 
 ## 3. scripts/update.sh (and the safe updater)
 
@@ -118,10 +121,11 @@ moves without this document changing with it.
   `AGENT_RELAY_TOKEN_FILE`); ledger
   `~/.local/state/agent-relay/executions.sqlite3`.
 - **Missing behavior:** `setup` leaves an existing command, the Python
-  wrapper included, so switching means removing it first. The Rust client refuses any non-loopback relay URL,
-  and connects to 127.0.0.1 for `localhost` without resolving it. `info` prints
-  `checkout: none` with the binary path. Output was not compared flag by flag
-  for this inventory.
+  wrapper included. `install-native-service.sh switch` replaces that installer
+  wrapper and `switch-back` restores it. The Rust client refuses any non-loopback
+  relay URL, and connects to 127.0.0.1 for `localhost` without resolving it.
+  `info` prints `checkout: none` with the binary path. Output was not compared
+  flag by flag for this inventory.
 - **Smoke command:** `HOME=$(mktemp -d) AGENT_RELAY_PORT=43199 python3 src/cli.py info`
   (pinned), and the same with the built binary.
 
@@ -252,6 +256,6 @@ moves without this document changing with it.
 
 The list is in the order the work should be done.
 
-1. `install-native-service.sh switch`: prove that both relays can use team worktrees and `team-history`, so it need not refuse them; replace the `agent-relay` command too; let the native `release` commands update a switched service (#698).
+1. `install-native-service.sh switch`: prove that both relays can use team worktrees and `team-history`, so it need not refuse them; let the native `release` commands update a switched service (#698).
 2. `scripts/package-native.sh` and releases: provision the production signing key and publish a signed release that carries native archives (#751).
 3. `funnel_doorway` and `doorway_edge`: port them or decide that they stay in Python (#698, #544).

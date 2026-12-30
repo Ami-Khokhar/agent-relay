@@ -75,8 +75,9 @@ service to an existing install, run `uninstall` and install again. `uninstall`
 removes both services.
 
 `./install-native-service.sh switch` moves the `scripts/install-service.sh`
-service to this binary and `switch-back` restores it; after an interrupted run,
-use `switch-back`. Section 2 of `docs/cutover-inventory.md` has the details.
+service to this binary, points `~/.local/bin/agent-relay` at it, and
+`switch-back` restores both; after an interrupted run, use `switch-back`.
+Section 2 of `docs/cutover-inventory.md` has the details.
 
 For a manual switch, retain the old extracted package, token file, registry,
 port, and native state; back up the state before changing binaries. Stop and

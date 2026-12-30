@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Opt-in per-user native service. Does not modify Python services or state.
+# Opt-in per-user native service. Fresh install does not modify Python services or state.
 set -euo pipefail
 usage() { printf 'Usage: %s install --token-file PATH --agents-file PATH [--port PORT] [--artifacts] | uninstall | switch | switch-back\nExit 3: installed, but a service does not answer /healthz.\n' "${0##*/}"; }
 for key in AGENT_RELAY_WORKER_TOKEN AGENT_RELAY_TEAM_TOKEN AGENT_RELAY_PARENT_TASK_ID; do
@@ -29,7 +29,7 @@ if [ "$operation" = switch ] || [ "$operation" = switch-back ]; then
   command -v python3 >/dev/null 2>&1 || { printf 'python3 is required to switch services\n' >&2; exit 1; }
   package=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
   exec python3 -I - "$operation" "$platform" "$package/agent-relay" <<'PY'
-import contextlib, datetime, fcntl, json, os, plistlib, re, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.request
+import contextlib, datetime, fcntl, json, os, plistlib, re, shlex, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.request
 from pathlib import Path
 
 operation, platform, binary = sys.argv[1:]
@@ -44,7 +44,10 @@ PYTHON_ID, TIMER_ID, NATIVE_ID = (('com.agent-relay', 'com.agent-relay.update', 
     ('agent-relay.service', 'agent-relay-update.timer', 'agent-relay-native-switched.service'))
 suffix = '.plist' if mac else ''
 python_unit, timer_unit, native_unit = (units / (name + suffix) for name in (PYTHON_ID, TIMER_ID, NATIVE_ID))
+command = home / '.local/bin/agent-relay'
+saved_command = work / 'command'
 MARKER = 'switched from the Python service by the agent-relay native installer v1'
+PYTHON_COMMAND = '# installed by agent-relay scripts/install-service.sh'
 BACK = 'Run "install-native-service.sh switch-back" to restore the Python service.'
 
 class Refused(Exception):
@@ -213,14 +216,57 @@ def native_definition(definition, registry):
             'AGENT_RELAY_TEAM_TOKEN AGENT_RELAY_PARENT_TASK_ID\nRestart=on-failure\n[Install]\n'
             'WantedBy=default.target\n').encode()
 
-def write(path, data):
+def write(path, data, mode=0o600):
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_name('.' + path.name + '.tmp')
     partial.unlink(missing_ok=True)
-    with open(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as handle:
+    with open(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), 'wb') as handle:
         handle.write(data)
         handle.flush(), os.fsync(handle.fileno())
+    os.chmod(partial, mode)
     os.replace(partial, path)
+
+def owned_python_command():
+    """The wrapper scripts/install-service.sh writes, or None when the command is absent."""
+    if command.is_symlink():
+        raise Refused(f'{command} is a symlink, not the installer wrapper; nothing was changed.')
+    if not command.exists():
+        return None
+    if not command.is_file():
+        raise Refused(f'{command} belongs to another installation; nothing was changed.')
+    lines = command.read_text().splitlines()
+    owned = len(lines) >= 2 and lines[0] == '#!/bin/sh' and (
+        lines[1] == PYTHON_COMMAND or (lines[-1].startswith('exec ') and 'src/cli.py' in lines[-1]))
+    if not owned:
+        raise Refused(f'{command} belongs to another installation; nothing was changed.')
+    return command.read_bytes(), command.stat().st_mode
+
+def native_command(port, registry):
+    values = (f'AGENT_RELAY_PORT={port}', f'AGENT_RELAY_TOKEN_FILE={token_file}',
+              f'AGENT_RELAY_AGENTS_FILE={registry}', f'AGENT_RELAY_STATE_DIR={state}',
+              f'XDG_STATE_HOME={home / ".local/state"}', binary)
+    return ('#!/bin/bash\n# ' + MARKER + '\nexec env' + ''.join(' ' + shlex.quote(value) for value in values) +
+            ' "$@"\n').encode()
+
+def save_command():
+    current = owned_python_command()
+    if current is None:
+        return {'command': 'missing'}
+    data, mode = current
+    write(saved_command, data)
+    return {'command': 'saved', 'command_mode': mode}
+
+def install_native_command(port, registry):
+    write(command, native_command(port, registry), 0o755)
+
+def restore_command(record):
+    kind = record.get('command')
+    if kind == 'saved':
+        if saved_command.is_symlink() or not saved_command.is_file():
+            raise Refused(f'The saved Python command {saved_command} is missing; restore {command} yourself.')
+        write(command, saved_command.read_bytes(), record.get('command_mode', 0o755) & 0o777)
+    elif kind == 'missing' and command.is_file() and not command.is_symlink() and MARKER in command.read_text():
+        command.unlink()
 
 def backup():
     """Copies the SQLite files once the stopped Python service has let go of them."""
@@ -258,6 +304,7 @@ def restore(record):
             start(TIMER_ID, timer_unit)
     if not healthy(port, native=False):
         raise Refused('The Python service was started but does not answer. Check its log, then run switch-back again.')
+    restore_command(record)
     record_file.unlink(missing_ok=True)
 
 def switch():
@@ -279,12 +326,14 @@ def switch():
         lock.close()
         raise Refused(f'The Python relay does not hold {state}: it uses another state folder. Nothing was changed.')
     check_state()
+    owned_python_command()
     probe(definition, registry)
     idle(port)
     timer_on = timer_unit.exists() and (loaded(TIMER_ID) or (not mac and manager('is-enabled', '--quiet', TIMER_ID, check=False)))
     record = {'port': port, 'timer_was_on': timer_on,
               'timer_disabled': timer_unit.exists() and not (mac and turned_off(TIMER_ID))}
     work.mkdir(mode=0o700, parents=True, exist_ok=True)
+    record.update(save_command())
     write(record_file, json.dumps(record).encode())
 
     def interrupted(number, _):
@@ -302,6 +351,7 @@ def switch():
         start(NATIVE_ID, native_unit)
         if not healthy(port, native=True):
             raise Refused('The native relay did not give a healthy, authenticated answer.')
+        install_native_command(port, registry)
         write(record_file, json.dumps(dict(record, done=True)).encode())
     except BaseException as failure:
         # Report last: after a closed terminal, printing fails too.
@@ -314,7 +364,7 @@ def switch():
             raise Refused(f'{failed}Restoring also failed: {again} Neither service is confirmed running. ' + BACK) from None
         raise Refused(failed + 'The Python service is running again; the native service was removed.') from None
     print(f'The native relay now serves port {port}; the Python service and its timer are off.')
-    print(f'SQLite files were copied to {copied}. {BACK}')
+    print(f'The agent-relay command now runs the native binary. SQLite files were copied to {copied}. {BACK}')
     print('Do not run scripts/update.sh or scripts/install-service.sh while switched: they start the Python service.')
 
 try:
@@ -331,7 +381,7 @@ try:
                 except Refused as busy:
                     raise Refused(f'{busy} To go back without them, stop {NATIVE_ID} first.') from None
         restore(record)
-        print('The Python service is running again. The backup was not restored; current state is kept.')
+        print('The Python service is running again. The agent-relay command is the Python wrapper again. The backup was not restored; current state is kept.')
     else:
         print('Not switched; nothing to do.')
 except (Refused, OSError, ValueError, subprocess.SubprocessError) as error:
