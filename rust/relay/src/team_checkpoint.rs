@@ -763,11 +763,11 @@ mod tests {
         let db = rusqlite::Connection::open(dir.join("teams.sqlite3")).unwrap();
         db.execute_batch(
             "CREATE TABLE assignments(id TEXT PRIMARY KEY,run_id TEXT NOT NULL,participant_id TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 1,updated REAL NOT NULL);
-             CREATE TABLE attempts(id TEXT PRIMARY KEY,run_id TEXT NOT NULL,assignment_id TEXT NOT NULL,status TEXT NOT NULL,worker TEXT,authorization_generation INTEGER NOT NULL DEFAULT 1,outcome TEXT NOT NULL DEFAULT 'pending',created REAL NOT NULL,updated REAL NOT NULL);
+             CREATE TABLE attempts(id TEXT PRIMARY KEY,run_id TEXT NOT NULL,assignment_id TEXT NOT NULL,status TEXT NOT NULL,worker TEXT,assignment_revision INTEGER NOT NULL DEFAULT 1,replaces_attempt_id TEXT,authorization_generation INTEGER NOT NULL DEFAULT 1,outcome TEXT NOT NULL DEFAULT 'pending',created REAL NOT NULL,updated REAL NOT NULL);
              CREATE TABLE participants(run_id TEXT NOT NULL,id TEXT NOT NULL,role TEXT NOT NULL);
              CREATE TABLE dispatch_provenance(run_id TEXT NOT NULL,assignment_id TEXT NOT NULL,assignment_revision INTEGER NOT NULL,source_repo TEXT,base_commit TEXT,branch TEXT,worktree TEXT);
              INSERT INTO assignments VALUES('a1','run1','w1',1,1000);
-             INSERT INTO attempts VALUES('at1','run1','a1','running','w1',1,'pending',1000,1000);
+             INSERT INTO attempts(id,run_id,assignment_id,status,worker,authorization_generation,outcome,created,updated) VALUES('at1','run1','a1','running','w1',1,'pending',1000,1000);
              INSERT INTO dispatch_provenance VALUES('run1','a1',1,'/srv/repos/demo','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','relay/team/x/y','/srv/worktrees/y');",
         )
         .unwrap();
@@ -834,9 +834,9 @@ mod tests {
         git_ok(&source, &["add", "."]);
         git_ok(&source, &["commit", "-qm", "base"]);
         let base = git_ok(&source, &["rev-parse", "HEAD"]);
-        let (target, _) = crate::team_worktree::provision(&state, "run1", "w1", &json!({"cwd": source}), source.to_str().unwrap(), &base, 1, false).unwrap();
+        let (target, branch) = crate::team_worktree::provision(&state, "run1", "w1", &json!({"cwd": source}), source.to_str().unwrap(), &base, 1, false).unwrap();
         let db = rusqlite::Connection::open(state.join("teams.sqlite3")).unwrap();
-        db.execute("UPDATE dispatch_provenance SET worktree=?1 WHERE assignment_id='a1'", [target.to_str().unwrap()]).unwrap();
+        db.execute("UPDATE dispatch_provenance SET worktree=?1,source_repo=?2,branch=?3 WHERE assignment_id='a1'", rusqlite::params![target.to_str().unwrap(), source.to_str().unwrap(), branch]).unwrap();
         drop(db);
         fs::write(target.join("file"), "first").unwrap();
         assert_eq!(capture_due_interval_inner(&state, 60, 1060.0, true).unwrap(), 1);

@@ -717,7 +717,7 @@ fn available(db: &Connection, row: &Row) -> bool {
     }
 }
 
-fn attempt_workspace(db: &Connection, run: &str, assignment: &str, attempt: &str) -> Result<(String, String, String), (u16, Value)> {
+pub(crate) fn attempt_workspace(db: &Connection, run: &str, assignment: &str, attempt: &str) -> Result<(String, String, String), (u16, Value)> {
     let replacement: Option<String> = db.query_row("SELECT replaces_attempt_id FROM attempts WHERE run_id=?1 AND assignment_id=?2 AND id=?3", params![run, assignment, attempt], |r| r.get(0))
         .map_err(|_| err(409, "snapshot_provenance_missing", "attempt is unavailable"))?;
     if replacement.is_some() {
@@ -729,10 +729,18 @@ fn attempt_workspace(db: &Connection, run: &str, assignment: &str, attempt: &str
 
 /// Saved points whose immutable ref and index tree are still available.
 pub fn restorable(state: &Path, run: &str, assignment: Option<&str>) -> Result<Vec<Value>, (u16, Value)> {
-    let _lock = snapshot_lock(state)?;
-    let db = open(state)?;
+    let path = state.join("teams.sqlite3");
+    if !path.exists() { return Ok(Vec::new()); }
+    let db = crate::team_db::open_read(&path).map_err(|e| err(500, "snapshot_db_error", e.to_string()))?;
+    let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='worktree_snapshots')", [], |r| r.get(0))
+        .map_err(|e| err(500, "snapshot_db_error", e.to_string()))?;
+    if !exists { return Ok(Vec::new()); }
     let now = now_secs();
     let Some(assignment) = assignment else { return Ok(Vec::new()) };
+    let rows = load_all(&db, true)?;
+    if !rows.iter().any(|row| row.run_id == run && row.assignment_id.as_deref() == Some(assignment)) {
+        return Ok(Vec::new());
+    }
     use rusqlite::OptionalExtension;
     let attempt: Option<String> = db.query_row("SELECT id FROM attempts WHERE run_id=?1 AND assignment_id=?2 ORDER BY created DESC,rowid DESC LIMIT 1", params![run, assignment], |r| r.get(0))
         .optional().map_err(|e| err(500, "snapshot_db_error", e.to_string()))?;
@@ -740,7 +748,7 @@ pub fn restorable(state: &Path, run: &str, assignment: Option<&str>) -> Result<V
     let (worktree, source, branch) = attempt_workspace(&db, run, assignment, &attempt)?;
     let same_path = |a: &str, b: &str| match (fs::canonicalize(a), fs::canonicalize(b)) { (Ok(a), Ok(b)) => a == b, _ => false };
     let mut points = Vec::new();
-    for row in load_all(&db, true)?.into_iter().rev() {
+    for row in rows.into_iter().rev() {
         if row.run_id == run && row.assignment_id.as_deref() == Some(assignment)
             && row.attempt_id.as_deref() == Some(&attempt) && row.branch == branch
             && same_path(&row.worktree_path, &worktree) && same_path(&row.source_repo, &source) && available(&db, &row) {
