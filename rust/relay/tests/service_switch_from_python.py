@@ -288,6 +288,9 @@ class SwitchFromPython(unittest.TestCase):
         subprocess.run([git, '-C', worktree['cwd'], 'add', 'owner-edit.txt'], check=True)
         subprocess.run([git, '-C', worktree['cwd'], '-c', 'user.name=Switch Test',
                         '-c', 'user.email=switch@test.invalid', 'commit', '-qm', 'owner edit'], check=True)
+        worktree_head = subprocess.check_output(
+            [git, '-C', str(worktree['cwd']), 'rev-parse', 'HEAD'], text=True
+        ).strip()
 
         switched = run('switch')
         self.assertEqual(switched.returncode, 0, switched.stdout + switched.stderr)
@@ -298,7 +301,7 @@ class SwitchFromPython(unittest.TestCase):
         self.assertEqual(carry.read_text(), 'preserve this local edit\n')
         self.assertEqual(subprocess.check_output(
             [git, '-C', str(worktree['cwd']), 'rev-parse', 'HEAD'], text=True
-        ).strip(), base)
+        ).strip(), worktree_head)
         self.assertEqual(subprocess.check_output(
             [git, '-C', str(state / 'team-history'), 'rev-parse', 'HEAD'], text=True
         ).strip(), history_export['commit'])
