@@ -344,6 +344,15 @@ class SetupPrintsArtifactsTests(unittest.TestCase):
             self.assertIn(f'args = ["{checkout}/src/mcp_server.py"]', legacy.stdout)
             env["AGENT_RELAY_RUNTIME"] = "native"
             self.assertIn('args = ["mcp"]', run().stdout)
+            env.pop("AGENT_RELAY_RUNTIME", None)
+            switched = os.path.join(tmp, ".config/systemd/user/agent-relay-native-switched.service")
+            open(switched, "w").close()
+            self.assertIn('args = ["mcp"]', run().stdout)
+            os.unlink(switched)
+            record = os.path.join(tmp, ".local/state/agent-relay-switch/record.json")
+            os.makedirs(os.path.dirname(record))
+            open(record, "w").close()
+            self.assertIn('args = ["mcp"]', run().stdout)
 
     def test_setup_runs_the_self_test_when_the_variable_is_unset(self):
         with tempfile.TemporaryDirectory() as tmp:
