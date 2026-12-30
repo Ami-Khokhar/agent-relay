@@ -101,15 +101,15 @@ impl NativeService {
             return Err("per-user service requires a non-root owner".into());
         }
         let args = match self.receipt["kind"].as_str() {
-            Some("systemd") if self.receipt["label"] == "agent-relay-native.service" => vec![
+            Some("systemd") if matches!(self.receipt["label"].as_str(), Some("agent-relay-native.service" | "agent-relay-native-switched.service")) => vec![
                 "--user".into(),
                 "restart".into(),
-                "agent-relay-native.service".into(),
+                self.receipt["label"].as_str().unwrap().into(),
             ],
-            Some("launchd") if self.receipt["label"] == "com.agent-relay.native" => vec![
+            Some("launchd") if matches!(self.receipt["label"].as_str(), Some("com.agent-relay.native" | "com.agent-relay.native.switched")) => vec![
                 "kickstart".into(),
                 "-k".into(),
-                format!("gui/{uid}/com.agent-relay.native"),
+                format!("gui/{uid}/{}", self.receipt["label"].as_str().unwrap()),
             ],
             _ => return Err("invalid native service receipt".into()),
         };

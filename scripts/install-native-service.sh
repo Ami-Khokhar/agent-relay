@@ -29,7 +29,7 @@ if [ "$operation" = switch ] || [ "$operation" = switch-back ]; then
   command -v python3 >/dev/null 2>&1 || { printf 'python3 is required to switch services\n' >&2; exit 1; }
   package=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
   exec python3 -I - "$operation" "$platform" "$package/agent-relay" <<'PY'
-import contextlib, datetime, fcntl, json, os, plistlib, re, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.request
+import base64, contextlib, datetime, fcntl, hashlib, json, os, plistlib, re, shlex, shutil, signal, socket, sqlite3, stat, subprocess, sys, tempfile, time, urllib.request
 from pathlib import Path
 
 operation, platform, binary = sys.argv[1:]
@@ -39,6 +39,7 @@ state = home / '.local/state/agent-relay'
 token_file = home / '.config/agent-relay/token'
 work = home / '.local/state/agent-relay-switch'
 record_file = work / 'record.json'
+cli = home / '.local/bin/agent-relay'
 units = home / ('Library/LaunchAgents' if mac else '.config/systemd/user')
 PYTHON_ID, TIMER_ID, NATIVE_ID = (('com.agent-relay', 'com.agent-relay.update', 'com.agent-relay.native.switched') if mac else
     ('agent-relay.service', 'agent-relay-update.timer', 'agent-relay-native-switched.service'))
@@ -155,12 +156,155 @@ def idle(port):
     except (OSError, ValueError, KeyError) as exc:
         raise Refused(f'The Python relay on port {port} did not answer with its token ({exc}). Start it first.') from None
 
+def _git(path, *args):
+    git = shutil.which('git')
+    if not git:
+        return None
+    try:
+        result = subprocess.run([git, '-C', str(path), *args], capture_output=True,
+                                text=True, timeout=5, env={'PATH': os.environ.get('PATH', '/usr/bin:/bin'),
+                                                            'HOME': str(home), 'GIT_CONFIG_NOSYSTEM': '1',
+                                                            'GIT_CONFIG_GLOBAL': os.devnull,
+                                                            'GIT_TERMINAL_PROMPT': '0'})
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout.strip() if result.returncode == 0 else None
+
+def _managed_worktrees(path):
+    if path.is_symlink() or not path.is_dir():
+        return False
+    try:
+        children = list(path.iterdir())
+    except OSError:
+        return False
+    if not children:
+        return True
+    db_path = state / 'teams.sqlite3'
+    if db_path.is_symlink() or not db_path.is_file():
+        return False
+    try:
+        uri = 'file:' + str(db_path.resolve()) + '?mode=ro'
+        with sqlite3.connect(uri, uri=True, timeout=2) as db:
+            rows = db.execute('SELECT p.run_id, a.participant_id, p.assignment_revision, '
+                              'p.source_repo, p.base_commit, p.branch, p.worktree '
+                              'FROM dispatch_provenance p JOIN assignments a '
+                              'ON a.run_id=p.run_id AND a.id=p.assignment_id').fetchall()
+    except (OSError, sqlite3.Error, ValueError):
+        return False
+    expected = {}
+    for run_id, participant, revision, source_value, base, branch, worktree in rows:
+        if worktree is None and branch is None:
+            continue
+        if (not isinstance(run_id, str) or not isinstance(participant, str)
+                or not isinstance(revision, int) or revision < 1
+                or not isinstance(source_value, str) or not Path(source_value).is_absolute()
+                or not isinstance(base, str) or len(base) not in (40, 64)
+                or not re.fullmatch(r'[0-9a-fA-F]+', base)
+                or not isinstance(branch, str) or not isinstance(worktree, str)):
+            return False
+        run_key = hashlib.sha256(run_id.encode()).hexdigest()[:20]
+        participant_key = hashlib.sha256(participant.encode()).hexdigest()[:20]
+        suffix = '' if revision == 1 else f'-r{revision}'
+        target = path / run_key / (participant_key + suffix)
+        if Path(worktree) != target or target.is_symlink() or not target.is_dir():
+            return False
+        expected[str(target)] = (source_value, base, branch)
+    actual = set()
+    for run_dir in children:
+        if run_dir.is_symlink() or not run_dir.is_dir() or not re.fullmatch(r'[0-9a-f]{20}', run_dir.name):
+            return False
+        try:
+            leaves = list(run_dir.iterdir())
+        except OSError:
+            return False
+        for target in leaves:
+            if target.is_symlink() or not target.is_dir() or not re.fullmatch(r'[0-9a-f]{20}(?:-r(?:[2-9]|[1-9][0-9]+))?', target.name):
+                return False
+            key = str(target)
+            record = expected.get(key)
+            if record is None:
+                return False
+            source_value, base, branch = record
+            if (target / '.git').is_symlink() or not (target / '.git').is_file():
+                return False
+            top = _git(target, 'rev-parse', '--show-toplevel')
+            common = _git(target, 'rev-parse', '--git-common-dir')
+            current_branch = _git(target, 'symbolic-ref', '--quiet', '--short', 'HEAD')
+            source = Path(source_value)
+            source_top = _git(source, 'rev-parse', '--show-toplevel')
+            source_common = _git(source, 'rev-parse', '--git-common-dir')
+            try:
+                canonical_target = target.resolve(strict=True)
+                canonical_source = source.resolve(strict=True)
+                common_path = Path(common) if common and Path(common).is_absolute() else target / (common or '')
+                source_common_path = Path(source_common) if source_common and Path(source_common).is_absolute() else source / (source_common or '')
+                canonical_common = common_path.resolve(strict=True)
+                canonical_source_common = source_common_path.resolve(strict=True)
+            except (OSError, TypeError, ValueError):
+                return False
+            if (top is None or Path(top).resolve() != canonical_target or source_top is None
+                    or Path(source_top).resolve() != canonical_source or current_branch != branch
+                    or canonical_common != canonical_source_common):
+                return False
+            resolved_base = _git(target, 'rev-parse', '--verify', base + '^{commit}')
+            head = _git(target, 'rev-parse', '--verify', 'HEAD^{commit}')
+            ancestor = _git(target, 'merge-base', '--is-ancestor', base, 'HEAD')
+            status = _git(target, 'status', '--porcelain', '--untracked-files=all')
+            if (not resolved_base or resolved_base.lower() != base.lower() or not head
+                    or ancestor is None or status is None or status):
+                return False
+            actual.add(key)
+    return actual == set(expected)
+
+def _dedicated_history(path):
+    if path.is_symlink() or not path.is_dir():
+        return False
+    if not any(path.iterdir()):
+        return True
+    git_dir = path / '.git'
+    if git_dir.is_symlink() or not git_dir.is_dir():
+        return False
+    top = _git(path, 'rev-parse', '--show-toplevel')
+    remotes = _git(path, 'remote')
+    status = _git(path, 'status', '--porcelain', '--untracked-files=all')
+    tracked = _git(path, 'ls-tree', '-r', '-z', 'HEAD')
+    try:
+        canonical = path.resolve(strict=True)
+    except OSError:
+        return False
+    if top is None or Path(top).resolve() != canonical or remotes is None or remotes or status is None or status:
+        return False
+    if tracked is None:
+        return False
+    for entry in tracked.split('\0'):
+        if not entry:
+            continue
+        metadata, separator, name = entry.partition('\t')
+        fields = metadata.split()
+        parts = name.split('/')
+        if (not separator or len(fields) != 3 or fields[0] == '120000'
+                or len(parts) != 3 or parts[0] != 'runs'
+                or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', parts[1])
+                or parts[2] not in ('run.json', 'specification.md', 'decisions.json',
+                                    'milestones.json', 'artifacts.json')):
+            return False
+    for root, dirs, files in os.walk(path, followlinks=False):
+        if Path(root) == path:
+            dirs.remove('.git')
+        if any((Path(root) / name).is_symlink() for name in dirs + files):
+            return False
+    return True
+
 def check_state():
-    # Stores that rust/relay/tests/service.py does not carry from Python to native and back.
-    for name in ('worktrees', 'team-history', 'update/admission-barrier.json'):
-        path = state / name
-        if path.is_file() or (path.is_dir() and any(path.iterdir())):
-            raise Refused(f'{path} exists: it is not proven that both relays can use it, so nothing was changed.')
+    worktrees = state / 'worktrees'
+    if worktrees.is_symlink() or (worktrees.exists() and not _managed_worktrees(worktrees)):
+        raise Refused(f'{worktrees} exists: it is not proven to be a clean managed worktree layout, so nothing was changed.')
+    history = state / 'team-history'
+    if history.is_symlink() or (history.exists() and not _dedicated_history(history)):
+        raise Refused(f'{history} exists: it is not a clean dedicated history repository, so nothing was changed.')
+    barrier = state / 'update/admission-barrier.json'
+    if barrier.is_file() or (barrier.is_dir() and any(barrier.iterdir())):
+        raise Refused(f'{barrier} exists: it is not proven that both relays can use it, so nothing was changed.')
 
 def state_lock():
     """The lock a running relay of either kind holds on its state folder."""
@@ -239,14 +383,83 @@ def backup():
             os.chmod(target / source.name, 0o600)
     return target
 
+def cli_plan(definition, registry):
+    """Replace only the compatibility installer's wrapper, or an absent command."""
+    if cli.is_symlink() or (cli.exists() and not cli.is_file()):
+        return None
+    original = cli.read_bytes() if cli.exists() else None
+    if original is not None:
+        lines = original.splitlines()
+        try:
+            args = shlex.split(lines[2].decode())
+        except (IndexError, UnicodeError, ValueError):
+            return None
+        if (len(lines) != 3 or lines[:2] != [b'#!/bin/sh', b'# installed by agent-relay scripts/install-service.sh']
+                or len(args) != 6 or args[:2] != ['exec', 'env']
+                or args[2] != f"AGENT_RELAY_PORT={definition['port']}"
+                or args[4] != definition['checkout'] + '/src/cli.py' or args[5] != '$@'):
+            return None
+    env = environment(definition['port'], registry, definition['search'], state, home / '.local/state')
+    assignments = ' '.join(f'{key}={shlex.quote(value)}' for key, value in env.items())
+    native = (f'#!/bin/sh\n# switched by agent-relay native installer\n'
+              f'exec env {assignments} {shlex.quote(binary)} "$@"\n').encode()
+    return {'original': base64.b64encode(original).decode() if original is not None else None,
+            'mode': stat.S_IMODE(cli.stat().st_mode) if original is not None else None,
+            'native': base64.b64encode(native).decode()}
+
+def set_cli(plan, forward):
+    if plan is None:
+        return
+    original = base64.b64decode(plan['original']) if plan['original'] is not None else None
+    native = base64.b64decode(plan['native'])
+    expected, target = (original, native) if forward else (native, original)
+    if cli.is_symlink() or (cli.exists() and not cli.is_file()):
+        raise Refused(f'{cli} changed during the switch; leave it alone and restore it yourself.')
+    current = cli.read_bytes() if cli.exists() else None
+    if current == target:
+        return
+    if current != expected:
+        raise Refused(f'{cli} changed during the switch; leave it alone and restore it yourself.')
+    if target is None:
+        cli.unlink(missing_ok=True)
+    else:
+        write(cli, target)
+        cli.chmod(0o755 if forward else plan['mode'])
+
+@contextlib.contextmanager
+def update_exclusion():
+    """Keep native release transactions out until Python is running again."""
+    update = state / 'update'
+    if update.is_symlink():
+        raise Refused(f'{update} is a symlink; inspect update state before switching back.')
+    update.mkdir(mode=0o700, exist_ok=True)
+    meta = update.stat()
+    if not stat.S_ISDIR(meta.st_mode) or meta.st_uid != uid or meta.st_mode & 0o077:
+        raise Refused(f'{update} is not a private owner directory; inspect update state before switching back.')
+    fd = os.open(update / 'transaction.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, 'a+b') as lock:
+        meta = os.fstat(lock.fileno())
+        if not stat.S_ISREG(meta.st_mode) or meta.st_uid != uid or meta.st_mode & 0o077:
+            raise Refused('Unsafe native update lock; inspect update state before switching back.')
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise Refused('A native update is active; finish it before switching back.') from None
+        for name in ('transaction.json', 'acquisition-intent.json', 'admission-barrier.json'):
+            path = update / name
+            if path.exists() or path.is_symlink():
+                raise Refused(f'{path} exists; finish or recover the native update before switching back.')
+        yield
+
 def restore(record):
     """Puts the Python service and its timer back. Safe to repeat from any point."""
     if python_unit.is_symlink() or not python_unit.is_file():
         raise Refused(f'The Python service definition {python_unit} is missing; restore it with scripts/install-service.sh.')
     port = record.get('port') or python_definition()['port']
+    if native_unit.exists() and MARKER not in native_unit.read_text():
+        raise Refused(f'{native_unit} is not ours; remove it yourself.')
+    set_cli(record.get('cli'), False)
     if native_unit.exists():
-        if MARKER not in native_unit.read_text():
-            raise Refused(f'{native_unit} is not ours; remove it yourself.')
         stop(NATIVE_ID)
         native_unit.unlink()
         mac or manager('daemon-reload')
@@ -282,8 +495,12 @@ def switch():
     probe(definition, registry)
     idle(port)
     timer_on = timer_unit.exists() and (loaded(TIMER_ID) or (not mac and manager('is-enabled', '--quiet', TIMER_ID, check=False)))
+    native_bytes = native_definition(definition, registry)
     record = {'port': port, 'timer_was_on': timer_on,
-              'timer_disabled': timer_unit.exists() and not (mac and turned_off(TIMER_ID))}
+              'timer_disabled': timer_unit.exists() and not (mac and turned_off(TIMER_ID)),
+              'cli': cli_plan(definition, registry),
+              'native': {'binary': binary, 'checkout': definition['checkout'], 'search': definition['search'],
+                         'registry': registry, 'sha256': hashlib.sha256(native_bytes).hexdigest()}}
     work.mkdir(mode=0o700, parents=True, exist_ok=True)
     write(record_file, json.dumps(record).encode())
 
@@ -298,10 +515,11 @@ def switch():
         copied = backup()
         # The native relay refuses all work unless its state folder is private.
         state.chmod(0o700)
-        write(native_unit, native_definition(definition, registry))
+        write(native_unit, native_bytes)
         start(NATIVE_ID, native_unit)
         if not healthy(port, native=True):
             raise Refused('The native relay did not give a healthy, authenticated answer.')
+        set_cli(record['cli'], True)
         write(record_file, json.dumps(dict(record, done=True)).encode())
     except BaseException as failure:
         # Report last: after a closed terminal, printing fails too.
@@ -309,13 +527,16 @@ def switch():
             signal.signal(number, signal.SIG_IGN)
         failed = f'Switch failed: {failure or type(failure).__name__}\n'
         try:
-            restore(record)
+            with update_exclusion():
+                restore(record)
         except BaseException as again:
             raise Refused(f'{failed}Restoring also failed: {again} Neither service is confirmed running. ' + BACK) from None
         raise Refused(failed + 'The Python service is running again; the native service was removed.') from None
     print(f'The native relay now serves port {port}; the Python service and its timer are off.')
+    if record['cli'] is None:
+        print(f'Left {cli} unchanged because it is not the compatibility installer wrapper.')
     print(f'SQLite files were copied to {copied}. {BACK}')
-    print('Do not run scripts/update.sh or scripts/install-service.sh while switched: they start the Python service.')
+    print('Use agent-relay release for native updates. Switch back before using the Python installer.')
 
 try:
     if operation == 'switch':
@@ -330,7 +551,8 @@ try:
                     refuse_work(port)
                 except Refused as busy:
                     raise Refused(f'{busy} To go back without them, stop {NATIVE_ID} first.') from None
-        restore(record)
+        with update_exclusion():
+            restore(record)
         print('The Python service is running again. The backup was not restored; current state is kept.')
     else:
         print('Not switched; nothing to do.')

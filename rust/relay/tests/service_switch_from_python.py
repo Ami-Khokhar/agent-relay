@@ -1,5 +1,7 @@
 """Switch a real Python relay to a real native relay and back, under fake managers."""
 import contextlib
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,6 +20,11 @@ import unittest
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / 'src'))
+from team_history import export_run_history
+from team_worktrees import provision_edit_worktree
+from teams import TeamStore
+
 BINARY = Path(os.environ.get('RELAY_NATIVE_BINARY', ROOT / 'rust/relay/target/debug/agent-relay'))
 
 class Services:
@@ -159,6 +166,8 @@ class SwitchFromPython(unittest.TestCase):
         self.assertIn(timer_id, services.running)
         unit, native_unit = services.definition(python_id), services.definition(native_id)
         original, state = unit.read_bytes(), home / '.local/state/agent-relay'
+        cli = home / '.local/bin/agent-relay'
+        old_cli, old_mode = cli.read_bytes(), cli.stat().st_mode & 0o777
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
         def request(path, body=None):
@@ -209,6 +218,8 @@ class SwitchFromPython(unittest.TestCase):
             self.assertEqual((native_unit.exists(), native(), unit.read_bytes()), (False, False, original))
             self.assertLessEqual({python_id, timer_id}, set(services.running))
             self.assertNotIn(python_id, services.disabled)
+            self.assertEqual(cli.read_bytes(), old_cli)
+            self.assertEqual(cli.stat().st_mode & 0o777, old_mode)
 
         wait(lambda: not native())
         first = done(submit('python-task'))
@@ -236,6 +247,66 @@ class SwitchFromPython(unittest.TestCase):
         shutil.rmtree(state / 'worktrees')
         registry.write_text(json.dumps(dict(agents, unknownField=True))), refused('does not accept this setup')
         registry.write_text(json.dumps(agents))
+
+        # A worktree is carried only when the legacy dispatch provenance identifies
+        # its run, participant, branch, base and exact managed path.
+        git = shutil.which('git')
+        self.assertIsNotNone(git)
+        source = root / 'source-repo'
+        source.mkdir()
+        subprocess.run([git, '-C', str(source), 'init', '--quiet'], check=True)
+        (source / 'base.txt').write_text('base\n')
+        subprocess.run([git, '-C', str(source), 'add', 'base.txt'], check=True)
+        subprocess.run([git, '-C', str(source), '-c', 'user.name=Switch Test',
+                        '-c', 'user.email=switch@test.invalid', 'commit', '-qm', 'base'], check=True)
+        base = subprocess.check_output([git, '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
+        teams = TeamStore(state / 'teams.sqlite3')
+        team_run = teams.create_run('Switch compatibility', 'lead', [{'id': 'worker'}])
+        teams.set_phase(team_run['id'], 'lead', 'specification', 'Approved switch spec', approved=True)
+        teams.set_phase(team_run['id'], 'lead', 'build')
+        assignment = teams.assign(team_run['id'], 'lead', 'worker', 'edit source')
+        attempt = teams.prepare_attempt(team_run['id'], assignment, 'switch-proof', 'edit source', 1,
+                                        purpose='implementation')
+        teams.record_attempt_submission(team_run['id'], attempt['id'], 'switch-proof-task', 'queued')
+        teams.record_attempt_result(team_run['id'], attempt['id'], 'completed', {'output': 'complete'})
+        worktree = provision_edit_worktree(str(source), state, team_run['id'], 'worker', base, git)
+        teams.record_dispatch_provenance(team_run['id'], assignment, 1, str(source), base,
+                                         branch=worktree['branch'], worktree=worktree['cwd'])
+        carry = Path(worktree['cwd']) / 'owner-edit.txt'
+        history_export = export_run_history(teams, team_run['id'], state / 'team-history', git)
+
+        history_repo = state / 'team-history'
+        remote_repo = root / 'history-remote'
+        remote_repo.mkdir()
+        subprocess.run([git, '-C', str(remote_repo), 'init', '--bare', '--quiet'], check=True)
+        subprocess.run([git, '-C', str(history_repo), 'remote', 'add', 'origin', str(remote_repo)], check=True)
+        refused('dedicated history repository')
+        subprocess.run([git, '-C', str(history_repo), 'remote', 'remove', 'origin'], check=True)
+
+        carry.write_text('preserve this local edit\n')
+        refused('clean managed worktree layout')
+        subprocess.run([git, '-C', worktree['cwd'], 'add', 'owner-edit.txt'], check=True)
+        subprocess.run([git, '-C', worktree['cwd'], '-c', 'user.name=Switch Test',
+                        '-c', 'user.email=switch@test.invalid', 'commit', '-qm', 'owner edit'], check=True)
+        worktree_head = subprocess.check_output(
+            [git, '-C', str(worktree['cwd']), 'rev-parse', 'HEAD'], text=True
+        ).strip()
+
+        switched = run('switch')
+        self.assertEqual(switched.returncode, 0, switched.stdout + switched.stderr)
+        self.assertTrue(native())
+        restored = run('switch-back')
+        self.assertEqual(restored.returncode, 0, restored.stdout + restored.stderr)
+        python_restored()
+        self.assertEqual(carry.read_text(), 'preserve this local edit\n')
+        self.assertEqual(subprocess.check_output(
+            [git, '-C', str(worktree['cwd']), 'rev-parse', 'HEAD'], text=True
+        ).strip(), worktree_head)
+        self.assertEqual(subprocess.check_output(
+            [git, '-C', str(state / 'team-history'), 'rev-parse', 'HEAD'], text=True
+        ).strip(), history_export['commit'])
+        self.assertEqual(teams.get_run(team_run['id'])['objective'], 'Switch compatibility')
+
 
         # A native service that never answers is removed again.
         services.broken = True
@@ -277,6 +348,14 @@ class SwitchFromPython(unittest.TestCase):
         result = run('switch')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(native())
+        record = json.loads((home / '.local/state/agent-relay-switch/record.json').read_text())
+        self.assertEqual(record['native']['sha256'], hashlib.sha256(native_unit.read_bytes()).hexdigest())
+        self.assertEqual(record['native']['registry'], str(registry))
+        self.assertEqual(record['native']['binary'], str(package / 'agent-relay'))
+        self.assertIn(b'switched by agent-relay native installer', cli.read_bytes())
+        info = subprocess.run([str(cli), 'info'], env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(info.returncode, 0, info.stderr)
+        self.assertIn(str(port), info.stdout)
         self.assertNotIn(python_id, services.running)
         self.assertNotIn(timer_id, services.running)
         self.assertEqual(before, history())
@@ -289,6 +368,25 @@ class SwitchFromPython(unittest.TestCase):
         self.assertIn('Already switched', run('switch').stdout)
         for args in (['uninstall'], ['install', '--token-file', str(config / 'token'), '--agents-file', str(registry)]):
             self.assertIn('switch-back', run(*args).stderr)
+
+        # Native release transactions must finish before Python takes the state back.
+        update = state / 'update'
+        update.mkdir(mode=0o700, exist_ok=True)
+        for name in ('transaction.json', 'acquisition-intent.json', 'admission-barrier.json'):
+            marker = update / name
+            marker.write_text('{}')
+            blocked = run('switch-back')
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn('recover the native update', blocked.stderr)
+            self.assertTrue(native())
+            marker.unlink()
+        with (update / 'transaction.lock').open('a+b') as lock:
+            os.chmod(lock.name, 0o600)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            blocked = run('switch-back')
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn('native update is active', blocked.stderr)
+            self.assertTrue(native())
 
         gate.unlink()
         third = submit('wait')
@@ -304,6 +402,33 @@ class SwitchFromPython(unittest.TestCase):
         python_restored()
         self.assertEqual(history(), before | {second, third})
         self.assertIn('nothing to do', run('switch-back').stdout)
+
+        # An absent command is created for the switch, then removed again.
+        cli.unlink()
+        self.assertEqual(run('switch').returncode, 0)
+        self.assertTrue(cli.is_file())
+        self.assertEqual(run('switch-back').returncode, 0)
+        self.assertFalse(cli.exists())
+
+        # User commands are left alone, including edits made while switched.
+        cli.write_text('#!/bin/sh\nexec echo src/cli.py custom\n')
+        cli.chmod(0o700)
+        self.assertEqual(run('switch').returncode, 0)
+        self.assertEqual(cli.read_text(), '#!/bin/sh\nexec echo src/cli.py custom\n')
+        self.assertEqual(run('switch-back').returncode, 0)
+        self.assertEqual(cli.read_text(), '#!/bin/sh\nexec echo src/cli.py custom\n')
+        cli.write_bytes(old_cli)
+        cli.chmod(old_mode)
+        self.assertEqual(run('switch').returncode, 0)
+        cli.write_text('user changed this\n')
+        result = run('switch-back')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('changed during the switch', result.stderr)
+        self.assertEqual(cli.read_text(), 'user changed this\n')
+        cli.write_bytes(old_cli)
+        cli.chmod(old_mode)
+        self.assertEqual(run('switch-back').returncode, 0)
+        python_restored()
 
 if __name__ == '__main__':
     unittest.main()

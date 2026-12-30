@@ -55,6 +55,9 @@ fn native_kind() -> Result<&'static str, String> {
     else if cfg!(target_os = "macos") { Ok("launchd") }
     else { Err("unsupported platform".into()) }
 }
+fn switched_schema_allowed(verified: bool, candidate: u32, reads: &[u32], current: u32) -> bool {
+    verified && candidate == current && reads.contains(&current)
+}
 fn inspect_service() -> Result<(PathBuf, PathBuf, Value, NativeConfig), String> {
     let home = std::env::var_os("HOME").map(PathBuf::from).ok_or("home unavailable")?;
     let installed = std::env::current_exe().and_then(|p| p.canonicalize()).map_err(|_| "current executable unavailable")?;
@@ -477,6 +480,11 @@ impl Operations for PackageOperations {
             .map(|values| values.iter().filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok())).collect())
             .or_else(|| approved.as_ref().map(|c| c.reads_data_schemas.clone()))
             .unwrap_or_else(|| vec![candidate_schema]);
+        if matches!(self.config.label.as_str(), "agent-relay-native-switched.service" | "com.agent-relay.native.switched") {
+            if !switched_schema_allowed(approved.is_some(), candidate_schema, &candidate_reads, current) {
+                return Err("switched service requires a verified same-schema update".into());
+            }
+        }
         let snapshot_required = crate::release_schema::requires_snapshot(candidate_schema, &candidate_reads, current);
         let agents_json = self.config.agents.clone();
         crate::release_snapshot::create_snapshot_at(
@@ -1088,6 +1096,13 @@ mod tests {
         db.execute_batch(sql).unwrap(); db
     }
     /// Approve a release that writes schema 2, so activation needs a snapshot.
+    #[test]
+    fn switched_schema_requires_verified_same_schema_reader_and_writer() {
+        assert!(switched_schema_allowed(true, 1, &[1, 2], 1));
+        assert!(!switched_schema_allowed(false, 1, &[1], 1));
+        assert!(!switched_schema_allowed(true, 2, &[1, 2], 1));
+        assert!(!switched_schema_allowed(true, 1, &[2], 1));
+    }
     fn approve_new_schema(f: &F) {
         fs::remove_file(crate::release_notices::store_path(&f.state)).unwrap();
         approve(f, 2, vec![1, 2]);
