@@ -77,7 +77,9 @@ const loopback=location.protocol==='http:' && ['127.0.0.1','[::1]','localhost'].
 let page='board', session=null, snapshot=null, selectedTeam=null, selectedThread=null, selectedThreadTeam=null, selectedRun=null, selectedTask=null;
 let loading=false, connectionError='', notice='', action=null, busy=false;
 let threadLoad=null, threadGeneration=0, sessionGeneration=0;
+let traceLoad=null, traceGeneration=0, selectedEvent=null, traceQuery='';
 function clearThread(){threadLoad=null;threadGeneration++;}
+function clearTrace(){traceLoad=null;traceGeneration++;selectedEvent=null;}
 const esc=value=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const btn=(label,id,kind='',extra='')=>'<button type="button" class="btn '+kind+'" data-act="'+id+'" '+extra+'>'+label+'</button>';
 const state=(label,important=false)=>'<span class="state '+(important?'actionable':'')+'">'+esc(String(label).replaceAll('_',' '))+'</span>';
@@ -99,7 +101,7 @@ function clearDialog(){
 }
 function signedOut(){
   sessionGeneration++;busy=false;loading=false;
-  session=null; snapshot=null; selectedTeam=null; selectedThread=null; selectedThreadTeam=null; selectedRun=null; selectedTask=null; clearDialog();clearThread();
+  session=null; snapshot=null; selectedTeam=null; selectedThread=null; selectedThreadTeam=null; selectedRun=null; selectedTask=null; traceQuery=''; clearDialog();clearThread();clearTrace();
 }
 function publishNotice(s){
   notice=s; document.querySelector('#toast').textContent=s;
@@ -154,6 +156,30 @@ async function refresh({quiet=false}={}){
     else connectionError='Current Relay state could not be read. No changes are available until you reconnect.';
   } finally{if(generation===sessionGeneration){loading=false;render();}}
   if(!session && connectionError) render();
+  if(session && snapshot && page==='trace') await readTrace();
+}
+function parseTrace(data){
+  const named=value=>typeof value==='string' && value.length>0;
+  if(!data || typeof data!=='object' || !named(data.runId) || !named(data.name) || !named(data.status) || data.source!=='team' || typeof data.truncated!=='boolean' || !Array.isArray(data.tasks) || !Array.isArray(data.events)) throw new Error('bad-trace');
+  if(!data.tasks.every(t=>named(t.id)&&named(t.teamId)&&named(t.participant)&&named(t.status)&&Number.isFinite(t.updatedAt)&&Array.isArray(t.dependencies)&&t.dependencies.every(d=>typeof d==='string'))) throw new Error('bad-trace');
+  if(!data.events.every(e=>named(e.id)&&Number.isSafeInteger(e.seq)&&named(e.kind)&&named(e.actor)&&e.source==='team'&&Number.isFinite(e.createdAt)&&(e.recipient===null||named(e.recipient))&&(e.threadId===null||named(e.threadId))&&(e.assignmentId===null||named(e.assignmentId))&&e.body===undefined)) throw new Error('bad-trace');
+  return data;
+}
+async function readTrace(){
+  if(!session||!snapshot||page!=='trace') return;
+  const run=snapshot.teams.find(t=>t.id===selectedRun)||snapshot.teams[0];
+  if(!run){clearTrace();return;}
+  const generation=++traceGeneration;
+  try{
+    const data=parseTrace(await api('trace/'+run.id));
+    if(generation!==traceGeneration) return;
+    traceLoad={runId:run.id,data,error:''};
+    if(selectedEvent && !data.events.some(event=>event.id===selectedEvent)) selectedEvent=null;
+  }catch(e){
+    if(generation!==traceGeneration) return;
+    traceLoad={runId:run.id,data:null,error:e.status===404?'Run events are not available in this Relay runtime.':'Run events could not be read.'};
+  }
+  render();
 }
 function connect(){
   if(!loopback) return title('Local console')+line('Open this console from the local Relay service. This page never connects to a remote host.');
@@ -190,16 +216,33 @@ function board(){
     '</section><section aria-label="Relay teams"><h2>Teams</h2>'+teams+'</section></div><section class="activity"><h2>Conversations</h2>'+
     (snapshot.capabilities.conversations?line(snapshot.conversations.length?'Browse the recorded thread status by team.':'No thread activity is recorded.')+btn('Open conversations','nav','','data-page="threads"'):line('Thread metadata is unavailable.'))+'</section></div>'+releaseSection()+wave;
 }
+function matchesTrace(value){
+  return !traceQuery || String(value||'').toLowerCase().includes(traceQuery);
+}
 function trace(){
   if(!snapshot.capabilities.teamBoard || !snapshot.tasks) return title('Run Trace')+line('Run metadata is not available in this Relay runtime.');
   const run=snapshot.teams.find(t=>t.id===selectedRun)||snapshot.teams[0];
   if(!run) return title('Run Trace')+line('No runs are recorded.');
-  const tasks=snapshot.tasks.filter(t=>t.teamId===run.id);
+  const loaded=traceLoad && traceLoad.runId===run.id ? traceLoad : null;
+  const sourceTasks=loaded?.data?.tasks || snapshot.tasks.filter(t=>t.teamId===run.id);
+  const tasks=sourceTasks.filter(t=>matchesTrace(t.id)||matchesTrace(t.participant)||matchesTrace(t.status));
   const task=tasks.find(t=>t.id===selectedTask)||tasks[0];
+  const events=loaded?.data?.events || [];
+  const latest=events.at(-1);
+  const chosen=events.find(event=>event.id===selectedEvent)||latest;
+  const inspecting=!!(chosen && latest && chosen.id!==latest.id);
+  const visible=events.filter(event=>(!inspecting || event.seq<=chosen.seq) && (matchesTrace(event.id)||matchesTrace(event.kind)||matchesTrace(event.actor)||matchesTrace(event.assignmentId)||matchesTrace(event.threadId)));
+  const current=visible.find(event=>event.id===chosen?.id)||visible.at(-1);
   const picker='<label class="field selectfield">Run<select id="run-picker">'+snapshot.teams.map((t,i)=>'<option value="'+i+'" '+(t===run?'selected':'')+'>'+esc(t.name)+' · '+esc(t.id)+'</option>').join('')+'</select></label>';
+  const search='<label class="field selectfield">Search<input id="trace-search" type="search" value="'+esc(traceQuery)+'" autocomplete="off" spellcheck="false"></label>';
   const list=tasks.map((t,i)=>'<button type="button" class="trace-task" data-act="trace-task" data-row="'+i+'" aria-pressed="'+(t===task)+'"><strong>'+esc(t.participant)+'</strong>'+state(t.status)+'</button>').join('');
   const detail=task?'<section class="trace-detail" aria-label="Selected task"><h2>Selected task</h2>'+pairs([['Assignment',task.id],['Participant',task.participant],['Status',task.status.replaceAll('_',' ')],['Updated',new Date(task.updatedAt*1000).toLocaleString()],['Depends on',task.dependencies.join(', ')||'None recorded']])+'</section>':'';
-  return title('Run Trace')+picker+'<p class="trace-run">'+esc(run.name)+' '+state(run.status)+'</p><div class="trace-layout"><section aria-label="Run tasks"><h2>Tasks</h2>'+(list||line(snapshot.tasks.length>=200?'No tasks for this run are in the displayed records.':'No tasks are recorded for this run.'))+(snapshot.tasks.length>=200?line('Only the 200 most recently updated assignments are shown across runs.'): '')+'</section>'+detail+'</div>';
+  const activity=visible.map(event=>'<button type="button" class="trace-event" data-act="trace-event" data-id="'+esc(event.id)+'" aria-pressed="'+(current && event.id===current.id)+'"><strong>'+esc(event.kind)+'</strong><span>'+esc(event.actor)+'</span></button>').join('');
+  const inspector=current?'<section class="trace-detail" aria-label="Selected event"><h2>Selected event</h2>'+pairs([['Event',current.id],['Sequence',String(current.seq)],['Kind',current.kind],['Actor',current.actor],['Recipient',current.recipient||'None recorded'],['Thread',current.threadId||'None recorded'],['Assignment',current.assignmentId||'None recorded'],['Created',new Date(current.createdAt*1000).toLocaleString()],['Source',current.source]])+'</section>':line(loaded?.error|| (traceQuery?'No matching events.':loaded?'No events are recorded for this run.':'Loading run events…'));
+  const history=inspecting?'<p class="trace-history" role="status">Inspecting history. Later events stay hidden until you return to Latest.</p>'+btn('Latest','trace-latest','quiet'):'';
+  const truncated=loaded?.data?.truncated?line('Only the 200 most recent events are shown for this run.'):'';
+  const emptyTasks=traceQuery?'No matching tasks.':snapshot.tasks.length>=200?'No tasks for this run are in the displayed records.':'No tasks are recorded for this run.';
+  return title('Run Trace')+picker+search+'<p class="trace-run">'+esc(run.name)+' '+state(run.status)+'</p>'+history+'<div class="trace-layout"><section aria-label="Run tasks"><h2>Tasks</h2>'+(list||line(emptyTasks))+(snapshot.tasks.length>=200?line('Only the 200 most recently updated assignments are shown across runs.'): '')+'</section>'+detail+'</div><div class="trace-layout"><section aria-label="Run activity"><h2>Activity</h2>'+(activity||line(loaded?.error|| (traceQuery?'No matching events.':'No events are recorded for this run.')))+truncated+'</section>'+inspector+'</div>';
 }
 function conversations(){
   if(!snapshot.capabilities.conversations) return title('Conversations')+line('Thread metadata is not available in this Relay runtime.');
@@ -366,7 +409,7 @@ document.addEventListener('click',async ev=>{
   const {act,page:p,row:r}=b.dataset;
   if(act==='close'){clearDialog();return;}
   if(!session || busy || dialog.open) return;
-  if(act==='nav' && Object.hasOwn(views,p)){clearThread();page=p;if(p==='threads'){selectedTeam=null;selectedThread=null;selectedThreadTeam=null;}render();nav.querySelector('[aria-current=page]')?.focus();return;}
+  if(act==='nav' && Object.hasOwn(views,p)){clearThread();page=p;if(p==='threads'){selectedTeam=null;selectedThread=null;selectedThreadTeam=null;}if(p==='trace'){clearTrace();render();await readTrace();}else render();nav.querySelector('[aria-current=page]')?.focus();return;}
   if(act==='refresh'){publishNotice('');await refresh();return;}
   if(act==='disconnect'){
     const generation=sessionGeneration;
@@ -376,7 +419,9 @@ document.addEventListener('click',async ev=>{
     publishNotice('');render();
     return;
   }
-  if(act==='trace-task'){const run=snapshot.teams.find(t=>t.id===selectedRun)||snapshot.teams[0];selectedTask=snapshot.tasks.filter(t=>t.teamId===run?.id)[Number(r)]?.id||null;render();out.querySelector('.trace-task[aria-pressed=true]')?.focus();return;}
+  if(act==='trace-task'){const run=snapshot.teams.find(t=>t.id===selectedRun)||snapshot.teams[0];const tasks=(traceLoad?.data?.tasks||snapshot.tasks.filter(t=>t.teamId===run?.id)).filter(t=>matchesTrace(t.id)||matchesTrace(t.participant)||matchesTrace(t.status));selectedTask=tasks[Number(r)]?.id||null;render();out.querySelector('.trace-task[aria-pressed=true]')?.focus();return;}
+  if(act==='trace-event'){selectedEvent=b.dataset.id||null;render();out.querySelector('.trace-event[aria-pressed=true]')?.focus();return;}
+  if(act==='trace-latest'){selectedEvent=null;render();out.querySelector('[data-act=trace-latest]')?.focus();return;}
   if(act==='load-text'){await readThread();return;}
   if(act==='all-threads'){clearThread();selectedTeam=null;selectedThread=null;selectedThreadTeam=null;render();out.querySelector('#thread-picker')?.focus();return;}
   if(act==='team-threads' && snapshot?.capabilities.conversations){selectedTeam=snapshot.teams[Number(r)]?.id||null;selectedThread=null;selectedThreadTeam=null;page='threads';render();out.querySelector('#thread-picker')?.focus();return;}
@@ -398,7 +443,7 @@ document.addEventListener('click',async ev=>{
 });
 document.addEventListener('change',e=>{
   if(!snapshot) return;
-  if(e.target.id==='run-picker'){selectedRun=snapshot.teams[Number(e.target.value)]?.id||null;selectedTask=null;render();out.querySelector('#run-picker')?.focus();return;}
+  if(e.target.id==='run-picker'){selectedRun=snapshot.teams[Number(e.target.value)]?.id||null;selectedTask=null;clearTrace();render();readTrace();out.querySelector('#run-picker')?.focus();return;}
   if(e.target.id!=='thread-picker') return;
   const item=snapshot.conversations.filter(c=>!selectedTeam||c.teamId===selectedTeam)[Number(e.target.value)];
   if(!item) return;
@@ -419,6 +464,27 @@ document.addEventListener('submit',async ev=>{
   catch(e){if(generation!==sessionGeneration)return;connectionError=e.status===401?'Launch code not accepted. Generate a new one in the local terminal.':'Could not connect to the local Relay console.';}
   finally{data.delete('code');if(generation===sessionGeneration)loading=false;}
   if(session) await refresh(); else render();
+});
+document.addEventListener('input',e=>{
+  if(e.target.id!=='trace-search') return;
+  traceQuery=e.target.value.trim().toLowerCase();
+  render();
+  const field=out.querySelector('#trace-search');
+  if(field){field.focus();field.setSelectionRange(field.value.length,field.value.length);}
+});
+document.addEventListener('keydown',ev=>{
+  if(page!=='trace'||!traceLoad?.data||ev.target.closest('input,select,textarea')) return;
+  const events=traceLoad.data.events;
+  if(!events.length) return;
+  const latest=events.at(-1);
+  const index=Math.max(0, events.findIndex(event=>event.id===(selectedEvent||latest.id)));
+  if(ev.key==='ArrowLeft'||ev.key==='ArrowRight'){
+    ev.preventDefault();
+    const next=ev.key==='ArrowLeft'?Math.max(0,index-1):Math.min(events.length-1,index+1);
+    selectedEvent=next===events.length-1?null:events[next].id;
+    render();
+  }
+  if(ev.key==='End'){selectedEvent=null;render();}
 });
 dialog.addEventListener('cancel',ev=>{ev.preventDefault();if(!busy)clearDialog();});
 addEventListener('pagehide',()=>{

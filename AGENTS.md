@@ -19,7 +19,7 @@ substitute for a type, test, or lint.
 | Teams, worktrees, wake | `src/teams.py`, `src/team_*.py` | `python3 scripts/verify.py teams` |
 | Inbox / delivery | `src/delivery.py`, `src/inbox_cli.py` | `python3 scripts/verify.py delivery` |
 | Artifacts | `src/artifact_*.py`, `rust/` | `python3 scripts/verify.py artifacts` and `cargo test --locked --manifest-path rust/Cargo.toml` |
-| Console | `src/owner_console.py`, `src/console/` | `python3 scripts/verify.py doorway` and `node test/overlay.test.cjs` |
+| Console | `src/owner_console.py`, `src/console/` | `python3 scripts/verify.py doorway`, `node test/overlay.test.cjs` and `node test/console-trace.test.cjs` |
 | Doorway | `src/funnel_doorway.py`, `src/doorway_*.py` | `python3 scripts/verify.py doorway` |
 | Updater | `src/safe_update.py`, `src/update_*.py` | `python3 scripts/verify.py updates` |
 | Native relay | `rust/relay/` | `python3 scripts/verify.py native` after `cargo build --locked --manifest-path rust/relay/Cargo.toml` |
