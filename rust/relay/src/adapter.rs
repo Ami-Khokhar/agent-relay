@@ -174,6 +174,18 @@ pub(crate) fn composed_input(role: Option<&Value>, input: &str) -> String {
     )
 }
 pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool) -> Value {
+    run_observed(agent, task, worker_token, cancel, |_| {})
+}
+
+/// Same as [`run`], but reports the spawned adapter child PID immediately after
+/// `cmd.spawn()` and before any I/O. HTTP and early-refusal paths never call it.
+pub fn run_observed<F: FnOnce(u32)>(
+    agent: &Value,
+    task: &Value,
+    worker_token: &str,
+    cancel: &AtomicBool,
+    on_spawn: F,
+) -> Value {
     let kind = agent["type"].as_str().unwrap_or("command");
     let role = task.get("_team_role").or_else(|| agent.get("_role"));
     let precomposed = task["_team_role_precomposed"].as_bool().unwrap_or(false);
@@ -348,6 +360,7 @@ pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool)
         Ok(x) => x,
         Err(e) => return failed(&format!("Could not start adapter: {e}")),
     };
+    on_spawn(child.id());
     if let Some(mut stdin) = child.stdin.take() {
         let mut req = json!({"protocolVersion":"relay.adapter/v1","task":{"id":task["id"],"sessionId":task["sessionId"],"input":input,"timeoutMs":task["timeoutMs"]}});
         if let Some(r) = role {
@@ -474,6 +487,22 @@ POSIX::setsid(); close W; sleep 2"#;
             assert_eq!(result["output"], "answer");
             assert_eq!(result["error"], error);
         }
+    }
+    #[test]
+    fn run_observed_reports_real_child_pid() {
+        let pid = std::sync::Arc::new(std::sync::Mutex::new(None::<u32>));
+        let slot = pid.clone();
+        let result = run_observed(
+            &json!({"type":"command","command":"/bin/sh","args":["-c","echo $$"]}),
+            &json!({"input":"", "timeoutMs":2000}),
+            "",
+            &AtomicBool::new(false),
+            move |child| *slot.lock().unwrap() = Some(child),
+        );
+        assert_eq!(result["status"], "completed");
+        let observed = pid.lock().unwrap().expect("observer called");
+        assert!(observed > 1);
+        assert_eq!(result["output"].as_str().unwrap().trim(), observed.to_string());
     }
     #[test]
     fn read_only_fails_closed() {
