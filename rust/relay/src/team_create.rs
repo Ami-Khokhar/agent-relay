@@ -138,7 +138,8 @@ pub fn create(body: &Value, registry: &[Value], state: &Path) -> (u16, Value) {
         if let Err((code, message)) = role_for(agent, role, allow_unresolved) {
             return error(code, &message);
         }
-        roster.push(json!({"run_id":"", "id":id,"role":role,"harness":agent.get("type"),"model":agent.get("model"),"agentId":agent_id}));
+        let harness = agent.get("harness").filter(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())).or_else(|| agent.get("type")).cloned().unwrap_or(Value::Null);
+        roster.push(json!({"run_id":"", "id":id,"role":role,"harness":harness,"model":agent.get("model"),"agentId":agent_id}));
     }
     let mut limits = json!({"max_messages":100,"max_concurrency":4,"max_elapsed_seconds":3600});
     if let Some(v) = body.get("limits").filter(|v| !v.is_null()) {

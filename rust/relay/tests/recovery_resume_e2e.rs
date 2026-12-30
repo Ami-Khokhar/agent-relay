@@ -456,7 +456,7 @@ print("B_FINISHED_BOTH_EDITS")
     assert_eq!(offer["workspace"], worktree.to_string_lossy().as_ref());
     assert_eq!(offer["notificationChannel"], "owner");
     assert_eq!(offer["proposal"]["model"], "model-a");
-    assert_eq!(offer["proposal"]["harness"], "command");
+    assert_eq!(offer["proposal"]["harness"], "harness-a");
 
     // Owner inbox receives the same decision once, with failure, proposal and workspace.
     let notices = owner_notifications(&server);
