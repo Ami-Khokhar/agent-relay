@@ -720,7 +720,12 @@ fn live_recorded_group_blocks_confirm_stop_and_replacement() {
     let python = python3();
     let slow = root.script(
         "worker_slow.py",
-        "import os, pathlib, time\npathlib.Path(os.getcwd(), 'started').write_text(str(os.getpid()))\ntime.sleep(60)\n",
+        r#"import os, pathlib, subprocess, sys, time
+wt = pathlib.Path(os.getcwd())
+child = subprocess.Popen([sys.executable, "-c", "import pathlib,sys,time,os; p=pathlib.Path(sys.argv[1]); (p/'child.started').write_text(str(os.getpid())); time.sleep(60)", str(wt)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+(wt / "child.pid").write_text(str(child.pid))
+time.sleep(60)
+"#,
     );
     let registry = root.path().join("agents.json");
     fs::write(
@@ -730,14 +735,31 @@ fn live_recorded_group_blocks_confirm_stop_and_replacement() {
     let mut server = Server::start(root.path(), &registry);
     let run = create_build_run(&server, json!([{"id": "a", "agentId": "a-agent"}]));
     let (assignment, prior) = assign_and_dispatch(&server, &root, &run, "a", "req-live");
-    let mut pgid = 0;
+    let mut worktree = PathBuf::new();
     wait_until(
         || {
-            pgid = process_pgid(&root, &prior).unwrap_or(0);
-            pgid > 1 && group_alive(pgid)
+            let view = team_view(&server, &run);
+            if let Some(wt) = view["provenance"]
+                .as_array()
+                .and_then(|xs| xs.first())
+                .and_then(|p| p["worktree"].as_str())
+            {
+                worktree = PathBuf::from(wt);
+                return worktree.join("child.started").exists()
+                    && worktree.join("child.pid").exists();
+            }
+            false
         },
-        "recorded live process group",
+        "detached child to start",
     );
+    let child_pid: i32 = fs::read_to_string(worktree.join("child.pid"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(child_pid > 1);
+    let pgid = process_pgid(&root, &prior).expect("recorded process group");
+    assert!(group_alive(pgid), "worker group is live before relay restart");
+    assert_eq!(unsafe { libc::getpgid(child_pid) }, pgid);
     struct Cleanup(i32);
     impl Drop for Cleanup {
         fn drop(&mut self) { unsafe { libc::kill(-self.0, libc::SIGKILL); } }
@@ -746,6 +768,8 @@ fn live_recorded_group_blocks_confirm_stop_and_replacement() {
     server.restart();
     let offer = wait_offer(&server, &run, &prior);
     assert_eq!(offer["failureReason"], "lost_contact");
+    assert!(unsafe { libc::kill(child_pid, 0) == 0 }, "child survives relay restart");
+    assert!(group_alive(pgid), "worker group remains live after relay restart");
     for action in ["confirm_stop", "continue_once"] {
         let (status, refused) = post(
             server.port(),
