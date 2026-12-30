@@ -113,6 +113,13 @@ pub(crate) fn persist_with_generation(
             state, run, &assignment, Some(attempt), trigger, now, &extra,
         );
     }
+    // #895 recovery hook: after the terminal commit above (this attempt's
+    // transaction is already committed, so recording the offer cannot
+    // deadlock or recurse into this CAS). Completed and CAS-rejected
+    // outcomes never reach here as fresh terminal commits to hook.
+    if ["failed", "cancelled", "timed_out", "submission_unknown", "interrupted"].contains(&status) {
+        crate::team_recovery::on_attempt_settled(state, run, &assignment, attempt, status, now);
+    }
     Ok(())
 }
 fn record_provenance(state: &Path, run: &str, assignment: &str, revision: i64, after_seq: i64) -> Result<(), String> {
@@ -484,5 +491,34 @@ mod tests {
             drop(db);
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn terminal_persist_records_offer_once_completed_and_cas_reject_do_not() {
+        let (dir, db) = state();
+        // Terminal failure commit records one offer and one notice.
+        persist(&dir, "run", "attempt", None, "failed", Some(&json!({"output":"x"}))).unwrap();
+        let offer: Value = db.query_row("SELECT state,failure_reason FROM team_recovery_offers WHERE attempt_id='attempt'", [], |r| Ok(json!({"state":r.get::<_,String>(0)?,"failureReason":r.get::<_,String>(1)?}))).unwrap();
+        assert_eq!(offer["state"], "needs_owner");
+        assert_eq!(offer["failureReason"], "confirmed_failure");
+        let notices: i64 = db.query_row("SELECT count(*) FROM team_recovery_notices WHERE attempt_id='attempt'", [], |r| r.get(0)).unwrap();
+        assert_eq!(notices, 1);
+        // Re-persisting the settled attempt changes nothing and hooks nothing.
+        persist(&dir, "run", "attempt", None, "failed", Some(&json!({"output":"y"}))).unwrap();
+        let notices: i64 = db.query_row("SELECT count(*) FROM team_recovery_notices WHERE attempt_id='attempt'", [], |r| r.get(0)).unwrap();
+        assert_eq!(notices, 1);
+        // Completed commits record no offer.
+        db.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,created,updated) VALUES('done','run','assignment',1,'request-done','prompt','research','preparing',0,0)", []).unwrap();
+        persist(&dir, "run", "done", None, "completed", Some(&json!({"output":"ok"}))).unwrap();
+        let done_offers: i64 = db.query_row("SELECT count(*) FROM team_recovery_offers WHERE attempt_id='done'", [], |r| r.get(0)).unwrap();
+        assert_eq!(done_offers, 0);
+        // A CAS-rejected late write (successor already exists) hooks nothing.
+        db.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,created,updated) VALUES('old','run','assignment',1,'request-old','prompt','research','preparing',0,0)", []).unwrap();
+        db.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,created,updated,replaces_attempt_id) VALUES('succ','run','assignment',1,'request-succ','prompt','research','preparing',0,0,'old')", []).unwrap();
+        persist(&dir, "run", "old", None, "failed", Some(&json!({"output":"late"}))).unwrap();
+        let old_offers: i64 = db.query_row("SELECT count(*) FROM team_recovery_offers WHERE attempt_id='old'", [], |r| r.get(0)).unwrap();
+        assert_eq!(old_offers, 0);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

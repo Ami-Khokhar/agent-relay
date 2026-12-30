@@ -251,15 +251,34 @@ next action (`#737` workspace-inbox contract), never prompts or results.
 `team_recovery` adds a lazy ledger table `team_recovery_offers` (created
 idempotently by the recovery module, not in `team_schema.sql`) keyed by the
 prior attempt id. Each row records `state`
-(`needs_owner`, `successor_created`, `cancelled`, `declined`, `exhausted`,
+(`needs_owner`, `paused`, `successor_created`, `cancelled`, `declined`, `exhausted`,
 `reconciled_completed`), `stop_status` (`unknown`, `confirmed_stopped`,
 `isolated`), `side_effect_status` (`none`, `ambiguous`,
 `reconciled_not_performed`, `reconciled_completed`) plus kind,
 `retries_used`, the successor id, chosen participant/agent/provider/model,
-session id and authorization generation. `recover()` records offers for
+session id and authorization generation. #895 adds `failure_reason`
+(`confirmed_failure` for failed attempts, `lost_contact` for
+interrupted/timed_out/submission_unknown/uncertain, `cancelled`), `workspace`
+(the provenance worktree, when present), a proposal
+(participant/agent/harness/model, defaulting to the prior worker or the next
+policy fallback), `pause_reason`, and `notification_channel`. Offers are
+exposed with those fields as `failureReason`, `workspace`, `proposal`,
+`pauseReason`, and `notificationChannel`. `recover()` records offers for
 settled native attempts without dispatching; `submission_unknown` attempts
 start `ambiguous`. A cancelled attempt's offer stays `cancelled` across
 restarts.
+
+When an offer is first recorded -- at startup recovery or live via
+`team_dispatch::persist_with_generation` calling
+`team_recovery::on_attempt_settled` after a terminal
+failed/cancelled/timed_out/submission_unknown/interrupted commit -- the
+owner (or the lead, when a lead participant with an agent exists and is not
+disconnected/failed) is notified exactly once. The notice is an event
+(`recovery_offer` to the lead, `owner_notice` to `owner` in the owner inbox)
+plus a delivery row, deduplicated by a lazy `team_recovery_notices` table so
+restarts never re-notify. Bodies carry only run/assignment/attempt ids, the
+failure reason/outcome/status, the proposal, workspace, and the options
+`continue_once`, `remember_fallback`, `pause` -- never prompts or results.
 
 Owner policy is the native-only `recovery` preference
 (see `docs/delegation-preferences.md`): default `ask`. `auto_resume` under
@@ -271,8 +290,10 @@ Owner-only endpoints: `GET /v1/teams/{run}/recovery` lists offers and the
 effective policy; `POST /v1/teams/{run}/recovery` takes
 `{assignmentId, attemptId?, action, ...}` with actions `retry_same`,
 `fallback`, `handoff`, `confirm_stop`, `isolate`, `record_side_effect`,
-`reconcile`, `cancel`, `decline`. A successor request may carry
-`stopStatus` (`confirmed_stopped`/`isolated`) and `stopEvidence`.
+`reconcile`, `cancel`, `decline`, `continue_once`, `remember_fallback`, and
+`pause`. A successor request may carry
+`stopStatus` (`confirmed_stopped`/`isolated`) and `stopEvidence` (read-only
+assignments only; see the editing gate below).
 `fallback` uses the next entry of the ordered `fallbackAgents` policy at
 index `retriesUsed`; if that candidate is no longer an authorized
 participant/agent the request fails `fallback_not_authorized` and nothing
@@ -295,21 +316,71 @@ the E5 commit CAS. Target revalidation covers participant/registry
 presence, role support, editing communication, owner-token exposure,
 workspace `allowedRoots`/`cwd`, and read-only profiles where applicable.
 
+`continue_once` is a one-time successor (same assignment participant, or an
+explicit validated `participantId`/`agentId`); it never saves a rule.
+`remember_fallback` requires the owner to echo the exact computed scope
+`{workspace, sourceAgent, failureReason, replacementAgent}` in the body;
+a missing or mismatched scope returns `400 scope_confirmation_required`
+with the expected scope, saves no rule, and creates no successor. On a
+match, after the target validates and the successor is created, a rule is
+upserted into the lazy `team_recovery_rules` table (`created_by='owner'`)
+and returned in the response as `rule`. `pause` sets the offer to `paused`
+with `pause_reason='owner_paused'`: no successor, not a final cancellation,
+and automatic recovery never acts on it, but the owner may still
+`continue_once`/`remember_fallback` from paused. `cancel`/`decline` stay
+final across restarts.
+
+Editing assignments (`prototype`, `implementation`) are supported on the
+same assignment id, revision, provenance, and worktree -- never a new
+branch, never a reset or rewind. Before any writable successor, the prior
+writer's local process group must be verified stopped using the shared
+`team_execution_processes` evidence (`kill(-pgid, 0)`: alive on success or
+EPERM, dead only on ESRCH): dead persists `confirmed_stopped` with
+`process_group_absent:<pgid>` evidence; alive returns
+`409 recovery_writer_alive`; no evidence returns
+`409 recovery_stop_unverified`. Owner-asserted `stopStatus`, `isolate`,
+and a `confirmed_failure` outcome alone are never sufficient for editing;
+`confirm_stop` runs the same verification (200 when verified, else the
+409s above). Read-only assignments keep the legacy owner-asserted stop.
+The successor prompt is the normal task build plus a bounded handoff note
+(branch, worktree, latest structured checkpoint seq/digest when present).
+`sessionId` continuation stays refused for recovery launches.
+
+Remembered rules apply at startup (`auto_resume`): for each open run, a
+`needs_owner` offer whose exact `(workspace, source_agent, failure_reason)`
+matches a rule is revalidated (participant, registry, role, communication,
+token exposure, workspace roots, retry budget, side effects, cancellation,
+and verified stop for editing). All checks pass -> the same-workspace
+successor is created and submitted once. Any failure pauses the offer with
+a specific `pause_reason` (for example `rule_target_unavailable:<code>`,
+`workspace_not_allowed`, `recovery_writer_alive`) and dispatches nothing;
+no substitute target is ever used. No rule leaves the offer asking the
+owner. The legacy `auto_resume` limit/policy behavior is unchanged.
+
 The legacy `POST /v1/teams/{run}/resume` route keeps its behavior when no
 recovery offer exists, and is gated by `team_recovery::resume_gate` when
-one does. Helpers for downstream work (#882): `eligibility`,
-`resume_gate`, `record_offer`, `mark_side_effect`, `apply_stop_status`,
-`decide_with_policy`, and the `recovery` preference accessors
-`recovery_policy` / `default_recovery` / `recovery_loosens`.
+one does. With an existing offer for an editing attempt, resume instead
+verifies the writer stopped and continues the same workspace through the
+recovery path (no checkpoint rewind); without an offer it keeps the
+checkpoint-based flow exactly as before. Helpers for downstream work
+(#882): `eligibility`, `resume_gate`, `record_offer`,
+`on_attempt_settled`, `verify_editing_stop`, `mark_side_effect`,
+`apply_stop_status`, `decide_with_policy`, and the `recovery` preference
+accessors `recovery_policy` / `default_recovery` / `recovery_loosens`.
 
 ## Owner recovery execution scope
 
-Owner retry, fallback and handoff submit the newly authorized read-only
-successor to its chosen participant. Repeated decisions return the existing
-successor. Session continuation and editing successors are refused before
-creation; editing recovery remains available through the checkpoint-based
-legacy resume path. Automatic fallback is not implemented: startup skips
-fallback mode and requires a separate owner decision.
+Owner retry, fallback, handoff, `continue_once`, and `remember_fallback`
+submit the newly authorized successor (read-only or editing) to its chosen
+participant through the existing prepared-dispatch path. Repeated decisions
+return the existing successor. Session continuation is refused before
+creation (`session_unavailable`). Editing successors keep the same
+assignment revision, provenance, and worktree and require verified-local
+process evidence that the prior writer stopped (#895). Automatic fallback
+from policy alone is still not implemented: startup skips fallback mode
+and requires a separate owner decision, except that an owner-saved
+remembered rule (exact workspace/source/failure match) revalidates and
+applies automatically on restart.
 
 Owner lead cancellation closes the run, revokes team access, and requests
 cancellation of active linked tasks and their descendants. Its response reports
