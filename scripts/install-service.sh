@@ -83,7 +83,7 @@ fi
 for key in AGENT_RELAY_WORKER_TOKEN AGENT_RELAY_TEAM_TOKEN AGENT_RELAY_PARENT_TASK_ID; do
   if [ "${!key+x}" ]; then echo "error: owner context required" >&2; exit 1; fi
 done
-if [ "$UPDATE_TIMER_ONLY" = 0 ] && [ "$DOCTOR" = 0 ]; then
+if [ "$UPDATE_TIMER_ONLY" = 0 ]; then
   for switched in "$HOME/.local/state/agent-relay-switch/record.json" "$HOME/.config/systemd/user/agent-relay-native-switched.service" "$HOME/Library/LaunchAgents/com.agent-relay.native.switched.plist"; do
     if [ -e "$switched" ] || [ -L "$switched" ]; then
       echo 'error: switched service exists; use the native installer switch-back first' >&2; exit 1
@@ -127,9 +127,7 @@ if [ "$UPDATE_TIMER_ONLY" = 0 ]; then
     if [ "$DOCTOR" = 0 ] && [ "$UNINSTALL" = 0 ]; then
       for timer in "$HOME/.config/systemd/user/agent-relay-update.timer" "$HOME/.config/systemd/user/agent-relay-update.service" "$HOME/Library/LaunchAgents/com.agent-relay.update.plist"; do
         if [ -e "$timer" ] || [ -L "$timer" ]; then
-          if [ "$WITH_UPDATE_TIMER" = 0 ] || [ -L "$timer" ] || ! grep -q 'installed by agent-relay native default timer v1' "$timer"; then
-            echo 'error: existing release timer needs review; no service was changed' >&2; exit 1
-          fi
+          echo 'error: existing release timer needs review; no service was changed' >&2; exit 1
         fi
       done
     fi
@@ -138,13 +136,13 @@ if [ "$UPDATE_TIMER_ONLY" = 0 ]; then
     [ "$UNINSTALL" = 0 ] || action=uninstall
     "$(dirname "${BASH_SOURCE[0]}")/install-default-native.sh" "$action" "$TARGET_DIR" "$PORT"
     [ "$action" = install ] || exit 0
-    NATIVE_HANDLED=1
-    if [ "$WITH_UPDATE_TIMER" = 1 ]; then
-      UPDATE_TIMER_ONLY=1
+    if [ "$WITH_UPDATE_TIMER" = 0 ]; then
+      echo "no release-check timer installed (--no-update-timer); native checks keep their existing preference"
+      echo "To disable native checks, run: agent-relay release updates-disable"
     else
-      echo "no release-check timer installed (--no-update-timer)"
-      exit 0
+      echo "native service handles signed release checks; existing update preferences were preserved"
     fi
+    exit 0
   fi
 fi
 

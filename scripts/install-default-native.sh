@@ -108,12 +108,8 @@ if [ ! -e "$registry" ] && [ ! -L "$registry" ]; then
 fi
 if [ ! -e "$token" ] && [ ! -L "$token" ]; then
   [ "$token" = "$config/token" ] || { echo "error: token does not exist: $token" >&2; exit 1; }
-  python3 - "$token" <<'PY'
-import os, secrets, sys
-fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-with os.fdopen(fd, 'w') as f:
-    f.write(secrets.token_hex(32) + '\n')
-PY
+  command -v openssl >/dev/null || { echo 'error: openssl is required to create a token' >&2; exit 1; }
+  (set -o noclobber; openssl rand -hex 32 > "$token") || { echo "error: could not create token at $token" >&2; exit 1; }
 fi
 case "$(uname -s)" in
   Linux) unit="$HOME/.config/systemd/user/agent-relay-native.service" ;;
@@ -131,17 +127,15 @@ else
 fi
 mkdir -p "$(dirname "$command")"
 if [ ! -e "$command" ]; then
-  python3 - "$command" "$marker" "$package/agent-relay" "$port" "$token" "$registry" <<'PY_WRAPPER'
-import os, shlex, sys
-path, marker, binary, port, token, registry = sys.argv[1:]
-words = ['env', 'AGENT_RELAY_PORT=' + port, 'AGENT_RELAY_TOKEN_FILE=' + token,
-         'AGENT_RELAY_AGENTS_FILE=' + registry,
-         'AGENT_RELAY_STATE_DIR=' + os.path.join(os.environ['HOME'], '.local/state/agent-relay-native-service'),
-         'XDG_STATE_HOME=' + os.path.join(os.environ['HOME'], '.local/state/agent-relay-native-service/xdg'), binary]
-fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o755)
-with os.fdopen(fd, 'w') as f:
-    f.write('#!/bin/sh\n' + marker + '\nexec ' + ' '.join(map(shlex.quote, words)) + ' "$@"\n')
-PY_WRAPPER
+  # Bash's %q keeps configured paths literal in the generated wrapper.
+  ( set -o noclobber
+    printf '#!/bin/bash\n%s\nexec env' "$marker"
+    printf ' %q' "AGENT_RELAY_PORT=$port" "AGENT_RELAY_TOKEN_FILE=$token" \
+      "AGENT_RELAY_AGENTS_FILE=$registry" \
+      "AGENT_RELAY_STATE_DIR=$HOME/.local/state/agent-relay-native-service" \
+      "XDG_STATE_HOME=$HOME/.local/state/agent-relay-native-service/xdg" "$package/agent-relay"
+    printf ' "$@"\n'
+  ) > "$command" || { echo "error: could not create command at $command" >&2; exit 1; }
   chmod 755 "$command"
 fi
 echo "command installed: $command (MCP: agent-relay mcp)"

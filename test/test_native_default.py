@@ -102,22 +102,23 @@ rm -rf "$p"
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertEqual(token.read_text(), original)
 
-    def test_default_install_creates_and_uninstall_removes_owned_timer(self):
+    def test_native_default_installer_does_not_invoke_python(self):
+        self.executable(self.bin / 'python3', '#!/bin/sh\nexit 99\n')
+        result = self.run_install('--no-update-timer')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.home / '.config/agent-relay/token').is_file())
+        self.assertEqual(subprocess.check_output(
+            [str(self.home / '.local/bin/agent-relay'), 'mcp'], text=True, env=self.env), 'mcp\n')
+
+    def test_default_install_uses_native_checks_without_creating_timer(self):
         result = self.run_install()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('alongside the native services', result.stdout)
-        self.assertNotIn('services were not restarted', result.stdout)
+        self.assertIn('native service handles signed release checks', result.stdout)
         units = self.home / '.config/systemd/user'
-        timer = units / 'agent-relay-update.timer'
-        job = units / 'agent-relay-update.service'
-        self.assertIn('installed by agent-relay native default timer v1', timer.read_text())
-        self.assertIn('release_discovery.py', job.read_text())
+        self.assertFalse((units / 'agent-relay-update.timer').exists())
+        self.assertFalse((units / 'agent-relay-update.service').exists())
         again = self.run_install()
         self.assertEqual(again.returncode, 0, again.stderr)
-        result = self.run_install('--uninstall')
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(timer.exists())
-        self.assertFalse(job.exists())
 
     def test_uninstall_preserves_foreign_timer(self):
         result = self.run_install('--no-update-timer')
@@ -144,8 +145,7 @@ rm -rf "$p"
         units = self.home / 'Library/LaunchAgents'
         self.assertTrue((units / 'com.agent-relay.native.plist').is_file())
         timer = units / 'com.agent-relay.update.plist'
-        self.assertIn('installed by agent-relay native default timer v1', timer.read_text())
-        self.assertIn('bootstrap', (self.home / 'launchctl-calls').read_text())
+        self.assertFalse(timer.exists())
         result = self.run_install('--uninstall', env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(timer.exists())

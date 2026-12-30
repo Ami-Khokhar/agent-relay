@@ -77,6 +77,46 @@ class UpdateScriptTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertIn("usage", result.stderr)
 
+    def test_native_service_blocks_legacy_update_before_checkout_changes(self):
+        markers = (
+            ".local/state/agent-relay-switch/record.json",
+            ".config/systemd/user/agent-relay-native-switched.service",
+            "Library/LaunchAgents/com.agent-relay.native.switched.plist",
+            ".config/systemd/user/agent-relay-native.service",
+            "Library/LaunchAgents/com.agent-relay.native.plist",
+        )
+        for marker in markers:
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as tmp:
+                seed = init_repo(os.path.join(tmp, "seed"))
+                checkout = clone_repo(seed, os.path.join(tmp, "checkout"))
+                advance_repo(seed, "remote")
+                before = subprocess.check_output(["git", "-C", checkout, "rev-parse", "HEAD"])
+                home = Path(tmp) / "home"
+                path = home / marker
+                path.parent.mkdir(parents=True)
+                path.write_text("native", encoding="utf-8")
+                env = {**os.environ, "HOME": str(home), "AGENT_RELAY_DIR": checkout}
+                result = subprocess.run(["bash", UPDATE, "--force"], env=env,
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("native service or switch record", result.stderr)
+                self.assertIn("--update-timer-only", result.stderr)
+                self.assertEqual(before, subprocess.check_output(
+                    ["git", "-C", checkout, "rev-parse", "HEAD"]))
+                self.assertFalse((Path(checkout) / ".git/agent-relay-pending-restart").exists())
+                self.assertFalse((Path(checkout) / ".git/agent-relay-update-status.json").exists())
+
+    def test_installer_doctor_refuses_switched_service(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            record = Path(tmp) / ".local/state/agent-relay-switch/record.json"
+            record.parent.mkdir(parents=True)
+            record.write_text("{}", encoding="utf-8")
+            env = {**os.environ, "HOME": tmp}
+            result = subprocess.run(["bash", INSTALL_SERVICE, "--doctor"], env=env,
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("switched service exists", result.stderr)
+
     @staticmethod
     def _status(checkout):
         """The record scripts/update.sh leaves for this checkout."""
