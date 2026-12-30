@@ -284,6 +284,11 @@ class SwitchFromPython(unittest.TestCase):
         refused('dedicated history repository')
         subprocess.run([git, '-C', str(history_repo), 'remote', 'remove', 'origin'], check=True)
 
+        refused('clean managed worktree layout')
+        subprocess.run([git, '-C', worktree['cwd'], 'add', 'owner-edit.txt'], check=True)
+        subprocess.run([git, '-C', worktree['cwd'], '-c', 'user.name=Switch Test',
+                        '-c', 'user.email=switch@test.invalid', 'commit', '-qm', 'owner edit'], check=True)
+
         switched = run('switch')
         self.assertEqual(switched.returncode, 0, switched.stdout + switched.stderr)
         self.assertTrue(native())

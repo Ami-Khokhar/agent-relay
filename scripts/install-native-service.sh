@@ -218,7 +218,7 @@ def _managed_worktrees(path):
         except OSError:
             return False
         for target in leaves:
-            if target.is_symlink() or not target.is_dir() or not re.fullmatch(r'[0-9a-f]{20}(?:-r[2-9][0-9]*)?', target.name):
+            if target.is_symlink() or not target.is_dir() or not re.fullmatch(r'[0-9a-f]{20}(?:-r(?:[2-9]|[1-9][0-9]+))?', target.name):
                 return False
             key = str(target)
             record = expected.get(key)
@@ -249,7 +249,9 @@ def _managed_worktrees(path):
             resolved_base = _git(target, 'rev-parse', '--verify', base + '^{commit}')
             head = _git(target, 'rev-parse', '--verify', 'HEAD^{commit}')
             ancestor = _git(target, 'merge-base', '--is-ancestor', base, 'HEAD')
-            if not resolved_base or resolved_base.lower() != base.lower() or not head or ancestor is None:
+            status = _git(target, 'status', '--porcelain', '--untracked-files=all')
+            if (not resolved_base or resolved_base.lower() != base.lower() or not head
+                    or ancestor is None or status is None or status):
                 return False
             actual.add(key)
     return actual == set(expected)
