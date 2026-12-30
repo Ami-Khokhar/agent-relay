@@ -204,6 +204,15 @@ fn load_all(db: &Connection, valid_only: bool) -> Result<Vec<Row>, (u16, Value)>
     ids.iter().map(|id| Ok(load(db, id)?.unwrap())).collect()
 }
 
+fn candidates(db: &Connection, run: &str, assignment: &str, attempt: &str, id: Option<&str>) -> Result<Vec<Row>, (u16, Value)> {
+    let poison = || err(500, "snapshot_db_error", "snapshot query failed");
+    let mut stmt = db.prepare("SELECT id FROM worktree_snapshots WHERE status='valid' AND run_id=?1 AND assignment_id=?2 AND attempt_id=?3 AND (?4 IS NULL OR id=?4) ORDER BY created DESC,rowid DESC").map_err(|_| poison())?;
+    let ids = stmt.query_map(params![run, assignment, attempt, id], |r| r.get::<_, String>(0))
+        .map_err(|_| poison())?.collect::<Result<Vec<_>, _>>().map_err(|_| poison())?;
+    drop(stmt);
+    ids.iter().map(|id| load(db, id)?.ok_or_else(poison)).collect()
+}
+
 /// Same secret-path guard as checkpoint inspection, plus generated dirs.
 pub fn excluded(p: &str) -> Option<&'static str> {
     let p = p.replace('\\', "/");
@@ -737,18 +746,16 @@ pub fn restorable(state: &Path, run: &str, assignment: Option<&str>) -> Result<V
     if !exists { return Ok(Vec::new()); }
     let now = now_secs();
     let Some(assignment) = assignment else { return Ok(Vec::new()) };
-    let rows = load_all(&db, true)?;
-    if !rows.iter().any(|row| row.run_id == run && row.assignment_id.as_deref() == Some(assignment)) {
-        return Ok(Vec::new());
-    }
     use rusqlite::OptionalExtension;
     let attempt: Option<String> = db.query_row("SELECT id FROM attempts WHERE run_id=?1 AND assignment_id=?2 ORDER BY created DESC,rowid DESC LIMIT 1", params![run, assignment], |r| r.get(0))
         .optional().map_err(|e| err(500, "snapshot_db_error", e.to_string()))?;
     let Some(attempt) = attempt else { return Ok(Vec::new()) };
+    let rows = candidates(&db, run, assignment, &attempt, None)?;
+    if rows.is_empty() { return Ok(Vec::new()); }
     let (worktree, source, branch) = attempt_workspace(&db, run, assignment, &attempt)?;
     let same_path = |a: &str, b: &str| match (fs::canonicalize(a), fs::canonicalize(b)) { (Ok(a), Ok(b)) => a == b, _ => false };
     let mut points = Vec::new();
-    for row in rows.into_iter().rev() {
+    for row in rows {
         if row.run_id == run && row.assignment_id.as_deref() == Some(assignment)
             && row.attempt_id.as_deref() == Some(&attempt) && row.branch == branch
             && same_path(&row.worktree_path, &worktree) && same_path(&row.source_repo, &source) && available(&db, &row) {
@@ -769,7 +776,7 @@ pub fn resolve_for_attempt(state: &Path, run: &str, assignment: &str, attempt: &
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     };
-    for row in load_all(&db, true)?.into_iter().rev() {
+    for row in candidates(&db, run, assignment, attempt, id)? {
         if row.run_id == run && row.assignment_id.as_deref() == Some(assignment)
             && row.attempt_id.as_deref() == Some(attempt) && id.map_or(true, |id| row.id == id)
             && row.branch == provenance.2 && same_path(&row.worktree_path, &provenance.0)
@@ -1077,6 +1084,17 @@ mod tests {
         assert_eq!(restorable(&f.state, "run-1", Some("asg")).unwrap()[0]["id"], snap["id"]);
         assert!(resolve_for_attempt(&f.state, "run-1", "asg", "next", snap["id"].as_str()).is_ok());
         assert!(capture_for_event(&f.state, "run-1", Some(&f.target), Some("asg"), Some("next"), "periodic", None, 3001.0, true).is_err());
+        fs::remove_dir_all(&f.root).unwrap();
+    }
+
+    #[test]
+    fn discovery_ignores_historical_points_without_current_workspace() {
+        let f = fixture();
+        insert_row(&f, "old", "periodic", Some("old-attempt"), None, None, &[], false, 1000.0);
+        let db = Connection::open(f.state.join("teams.sqlite3")).unwrap();
+        db.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,created,updated) VALUES('current','run-1','asg',1,'req','p','research','running',2,2)", []).unwrap();
+        drop(db);
+        assert!(restorable(&f.state, "run-1", Some("asg")).unwrap().is_empty());
         fs::remove_dir_all(&f.root).unwrap();
     }
 
