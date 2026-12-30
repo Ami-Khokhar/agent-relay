@@ -321,7 +321,7 @@ fn apply_remembered_rules(
             }
             if editing {
                 match check_process_stop(&db, &attempt_id) {
-                    StopCheck::Dead(_) => {
+                    StopCheck::Dead => {
                         if verify_editing_stop(state, &run, &assignment, &attempt_id, now).is_err() {
                             pause("recovery_stop_unverified");
                             continue;
@@ -547,15 +547,9 @@ fn insert_offer_and_notify(db: &rusqlite::Connection, view: &Value, run: &str, a
     }
     Ok(inserted > 0)
 }
-/// Immutable local process-group evidence (shared frozen schema with the
-/// process-evidence worker; this module never kills anything).
-pub(crate) fn process_group_alive(pgid: i32) -> bool {
-    if pgid <= 1 { return false; }
-    let rc = unsafe { libc::kill(-pgid, 0) };
-    if rc == 0 { return true; }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-enum StopCheck { Dead(i32), Alive(i32), NoEvidence }
+/// Process-group evidence is owned by `team_execution`; this module only
+/// consumes it and never kills anything.
+enum StopCheck { Dead, Alive(i32), NoEvidence }
 fn check_process_stop(db: &rusqlite::Connection, attempt: &str) -> StopCheck {
     let has: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_execution_processes')", [], |r| r.get(0)).unwrap_or(false);
     if !has { return StopCheck::NoEvidence; }
@@ -564,13 +558,13 @@ fn check_process_stop(db: &rusqlite::Connection, attempt: &str) -> StopCheck {
         None => StopCheck::NoEvidence,
         Some((_pid, pgid)) => {
             let pgid = pgid as i32;
-            if process_group_alive(pgid) { StopCheck::Alive(pgid) } else { StopCheck::Dead(pgid) }
+            if crate::team_execution::process_group_alive(pgid) { StopCheck::Alive(pgid) } else { StopCheck::Dead }
         }
     }
 }
 fn editing_stop_error(db: &rusqlite::Connection, attempt: &str) -> Option<(u16, Value)> {
     match check_process_stop(db, attempt) {
-        StopCheck::Dead(_) => None,
+        StopCheck::Dead => None,
         StopCheck::Alive(pgid) => Some((409, json!({"error":"recovery_writer_alive","message":"A process from the prior writer's local process group is still alive; stop is not proven.","pgid":pgid}))),
         StopCheck::NoEvidence => Some((409, json!({"error":"recovery_stop_unverified","message":"No local execution evidence exists for this attempt; a writable successor requires a verified stopped process group."}))),
     }
@@ -579,24 +573,20 @@ fn editing_stop_error(db: &rusqlite::Connection, attempt: &str) -> Option<(u16, 
 /// the only accepted evidence. On success persists `confirmed_stopped`.
 pub fn verify_editing_stop(state: &Path, run: &str, assignment: &str, prior: &str, now: f64) -> Result<String, (u16, Value)> {
     let path = state.join("teams.sqlite3");
-    let db = crate::team_db::open_read(&path).map_err(|e| (500, json!({"error":"internal_error","message":e.to_string()})))?;
-    match check_process_stop(&db, prior) {
-        StopCheck::Dead(pgid) => {
-            let evidence = format!("process_group_absent:{pgid}");
+    let evidence = crate::team_execution::stop_evidence(state, prior, now);
+    match (evidence["status"].as_str(), evidence["evidence"].as_str()) {
+        (Some("confirmed_stopped"), Some("process_group_absent")) => {
+            let pgid = evidence["pgid"].as_i64().unwrap_or(0);
+            let label = format!("process_group_absent:{pgid}");
             if let Ok(w) = crate::team_db::open_write(&path) {
                 let _ = ensure_schema_tx(&w);
-                let _ = w.execute("UPDATE team_recovery_offers SET stop_status='confirmed_stopped',stop_evidence=?,updated=? WHERE attempt_id=?", params![evidence, now, prior]);
+                let _ = w.execute("UPDATE team_recovery_offers SET stop_status='confirmed_stopped',stop_evidence=?,updated=? WHERE attempt_id=?", params![label, now, prior]);
             }
             let _ = (run, assignment);
-            Ok(evidence)
+            Ok(label)
         }
-        check => Err(editing_stop_error_from(check)),
-    }
-}
-fn editing_stop_error_from(check: StopCheck) -> (u16, Value) {
-    match check {
-        StopCheck::Alive(pgid) => (409, json!({"error":"recovery_writer_alive","message":"A process from the prior writer's local process group is still alive; stop is not proven.","pgid":pgid})),
-        _ => (409, json!({"error":"recovery_stop_unverified","message":"No local execution evidence exists for this attempt; a writable successor requires a verified stopped process group."})),
+        (_, Some("writer_alive")) => Err((409, json!({"error":"recovery_writer_alive","message":"A process from the prior writer's local process group is still alive; stop is not proven.","pgid":evidence["pgid"]}))),
+        _ => Err((409, json!({"error":"recovery_stop_unverified","message":"No local execution evidence exists for this attempt; a writable successor requires a verified stopped process group."}))),
     }
 }
 /// Hook called by `team_dispatch::persist_with_generation` after a terminal
