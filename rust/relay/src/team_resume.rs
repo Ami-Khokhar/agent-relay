@@ -238,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn resume_with_offer_and_dead_writer_continues_same_workspace() {
+    fn resume_with_offer_and_dead_writer_remains_blocked() {
         let (dir, db) = offered_editing_fixture();
         let (pgid, mut child) = spawned_sleep();
         unsafe { libc::kill(-pgid, libc::SIGKILL) };
@@ -255,21 +255,10 @@ mod tests {
             &json!({"assignmentId":"assignment","stopStatus":"confirmed_stopped"}),
             None,
         );
-        assert_eq!(status, 202, "{body}");
-        assert_eq!(body["priorAttempt"], "prior");
-        assert_eq!(body["revision"], 1);
-        let successors: i64 = db.query_row("SELECT count(*) FROM attempts WHERE replaces_attempt_id='prior' AND assignment_revision=1", [], |r| r.get(0)).unwrap();
-        assert_eq!(successors, 1, "same revision successor, no rewind or new worktree");
-        let successor = body["attempt"]["id"].as_str().unwrap().to_string();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let settled: String = db.query_row("SELECT status FROM attempts WHERE id=?", [&successor], |r| r.get(0)).unwrap();
-            if ["completed", "failed", "timed_out", "cancelled"].contains(&settled.as_str()) {
-                break;
-            }
-            assert!(std::time::Instant::now() < deadline, "successor did not settle: {settled}");
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(body["error"], "recovery_stop_unverified");
+        let successors: i64 = db.query_row("SELECT count(*) FROM attempts WHERE replaces_attempt_id='prior'", [], |r| r.get(0)).unwrap();
+        assert_eq!(successors, 0);
         drop(engine);
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();

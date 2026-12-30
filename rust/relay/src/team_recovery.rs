@@ -654,7 +654,7 @@ fn recorded_editing_stop_error(db: &rusqlite::Connection, attempt: &str) -> Opti
 }
 /// A process group cannot account for descendants that detached from it.
 /// Only an attempt known never to have started can currently be verified.
-pub fn verify_editing_stop(state: &Path, run: &str, assignment: &str, prior: &str, now: f64) -> Result<String, (u16, Value)> {
+pub fn verify_editing_stop(state: &Path, _run: &str, _assignment: &str, prior: &str, now: f64) -> Result<String, (u16, Value)> {
     let path = state.join("teams.sqlite3");
     let evidence = crate::team_execution::stop_evidence(state, prior, now);
     match (evidence["status"].as_str(), evidence["evidence"].as_str()) {
@@ -753,7 +753,8 @@ pub fn is_cancelled(state: &Path, run: &str, assignment: &str) -> bool {
 pub fn resume_gate(state: &Path, run: &str, assignment: &str, prior: &str, automatic: bool) -> Option<(u16, Value)> {
     let path = state.join("teams.sqlite3");
     if let Ok(db) = crate::team_db::open_read(&path) {
-        if let Some(e) = recorded_editing_stop_error(&db, prior) { return Some(e); }
+        let has_offer = fetch_offer(&db, prior).is_some();
+        if !has_offer { if let Some(e) = recorded_editing_stop_error(&db, prior) { return Some(e); } }
     } else {
         return Some((409, json!({"error":"recovery_stop_unverified","message":"Cannot verify the prior writer's stop."})));
     }
@@ -792,10 +793,9 @@ pub fn resume_gate(state: &Path, run: &str, assignment: &str, prior: &str, autom
     None
 }
 pub fn resume_gate_transaction(db: &rusqlite::Connection, prior: &str) -> Option<(u16, Value)> {
-    if let Some(e) = recorded_editing_stop_error(db, prior) { return Some(e); }
     let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_recovery_offers')", [], |r| r.get(0)).unwrap_or(false);
-    if !exists { return None; }
-    let offer = fetch_offer(db, prior)?;
+    if !exists { return recorded_editing_stop_error(db, prior); }
+    let Some(offer) = fetch_offer(db, prior) else { return recorded_editing_stop_error(db, prior); };
     let refuse = |code: &str, msg: &str| Some((409, json!({"error":code,"message":msg})));
     match offer["state"].as_str().unwrap_or("") {
         "cancelled" => return refuse("recovery_cancelled", "Recovery was cancelled by the owner"),
@@ -1405,6 +1405,10 @@ mod tests {
         db.execute_batch("CREATE TABLE IF NOT EXISTS team_execution_processes(attempt_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, assignment_id TEXT NOT NULL, pid INTEGER NOT NULL, pgid INTEGER NOT NULL, started_at REAL NOT NULL);").unwrap();
         db.execute("INSERT OR REPLACE INTO team_execution_processes VALUES(?,?,?,?,?,1500.0)", params![attempt, "run", "assignment", pgid, pgid]).unwrap();
     }
+    fn never_started(db: &rusqlite::Connection, attempt: &str) {
+        db.execute("DELETE FROM team_execution_processes WHERE attempt_id=?", [attempt]).unwrap();
+        db.execute("UPDATE attempts SET status='failed',task_id=NULL WHERE id=?", [attempt]).unwrap();
+    }
     fn recovery_fixture() -> (std::path::PathBuf, rusqlite::Connection) {
         let dir = std::env::temp_dir().join(format!("team-recovery-e8-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
@@ -1488,8 +1492,8 @@ mod tests {
         assert_eq!(status, 409);
         assert_eq!(body["error"], "recovery_stop_unverified");
         assert_eq!(attempt_count(&db), 1, "no successor while stop unverified");
-        // A verified dead process group is sufficient evidence.
-        insert_process_row(&db, "prior", dead_pgid());
+        // A failed attempt known never to have started can be continued.
+        never_started(&db, "prior");
         let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","action":"retry_same","stopStatus":"confirmed_stopped"}), &pol, 2003.0);
         assert_eq!(status, 202, "{body}");
         assert_eq!(body["attempt"]["replaces_attempt_id"], "prior");
@@ -1503,7 +1507,7 @@ mod tests {
         // Old attempt write-back after successor exists is rejected by E5 CAS.
         crate::team_dispatch::persist_with_generation(&dir, "run", "prior", Some(1), None, "completed", Some(&json!({"output":"late"})), std::time::Duration::from_secs(10)).unwrap();
         let (status, result): (String, Option<String>) = db.query_row("SELECT status,result FROM attempts WHERE id='prior'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-        assert_eq!(status, "interrupted");
+        assert_eq!(status, "failed");
         assert_eq!(result, None);
         // No prompt leakage into offers/events from recovery.
         let offers = db.query_row("SELECT count(*) FROM events WHERE body LIKE '%secret prompt%'", [], |r| r.get::<_, i64>(0)).unwrap();
@@ -1543,6 +1547,7 @@ mod tests {
     #[test]
     fn ordered_fallback_uses_explicit_authorized_alternative() {
         let (dir, db) = recovery_fixture();
+        never_started(&db, "prior");
         let reg = registry_e8();
         let pol = policy_e8("fallback", 2, json!(["alt"]));
         let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","action":"fallback","stopStatus":"isolated"}), &pol, 2000.0);
@@ -1559,6 +1564,7 @@ mod tests {
     #[test]
     fn manual_handoff_cross_participant_same_task() {
         let (dir, db) = recovery_fixture();
+        never_started(&db, "prior");
         let reg = registry_e8();
         let pol = policy_e8("ask", 1, json!([]));
         // Provider/model must match the target's declared identity.
@@ -1584,6 +1590,7 @@ mod tests {
     #[test]
     fn unavailable_session_blocks_handoff() {
         let (dir, db) = recovery_fixture();
+        never_started(&db, "prior");
         let reg = registry_e8();
         let pol = policy_e8("ask", 1, json!([]));
         let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","action":"handoff","participantId":"alt","sessionId":"sess-does-not-exist-e8","stopStatus":"isolated"}), &pol, 2000.0);
@@ -1619,6 +1626,7 @@ mod tests {
     #[test]
     fn reconcile_not_performed_allows_retry() {
         let (dir, db) = recovery_fixture();
+        never_started(&db, "prior");
         let reg = registry_e8();
         let pol = policy_e8("ask", 1, json!([]));
         mark_side_effect(&dir, "run", "assignment", "prior", "external_action_lost_ack", 2000.0).unwrap();
@@ -1634,6 +1642,7 @@ mod tests {
     #[test]
     fn replay_without_prior_targets_active_successors_offer() {
         let (dir, db) = recovery_fixture();
+        never_started(&db, "prior");
         let body = json!({"assignmentId":"assignment","action":"retry_same","stopStatus":"isolated"});
         let policy = policy_e8("ask", 3, json!([]));
         let first = decide_with_policy(&dir, &registry_e8(), "run", &body, &policy, 2000.0);
@@ -1643,7 +1652,7 @@ mod tests {
         assert_eq!(attempt_count(&db), 2);
         let successor = first.1["attempt"]["id"].as_str().unwrap();
         db.execute("UPDATE attempts SET status='failed',outcome='confirmed_failure' WHERE id=?", [successor]).unwrap();
-        insert_process_row(&db, successor, dead_pgid());
+        never_started(&db, successor);
         let third = decide_with_policy(&dir, &registry_e8(), "run", &body, &policy, 2002.0);
         assert_eq!(third.0, 202, "{third:?}");
         assert_eq!(third.1["attempt"]["replaces_attempt_id"], successor);
@@ -1655,6 +1664,7 @@ mod tests {
     #[test]
     fn concurrent_recovery_decisions_create_single_successor() {
         let (dir, db) = recovery_fixture();
+        never_started(&db, "prior");
         drop(db);
         let mut handles = Vec::new();
         for _ in 0..2 {
@@ -1781,6 +1791,7 @@ mod tests {
     #[test]
     fn editing_continue_once_same_workspace_with_checkpoint_handoff() {
         let (dir, db) = recovery_fixture();
+        never_started(&db, "prior");
         db.execute_batch("CREATE TABLE IF NOT EXISTS structured_checkpoints(run_id TEXT, assignment_id TEXT, attempt_id TEXT, seq INTEGER, trigger TEXT, created REAL, digest TEXT, evidence TEXT, PRIMARY KEY(run_id, assignment_id, seq)); INSERT INTO structured_checkpoints VALUES('run','assignment','prior',7,'failed',1500.0,'digest42','{}');").unwrap();
         let reg = registry_e8();
         let pol = policy_e8("ask", 2, json!([]));
@@ -1839,6 +1850,7 @@ mod tests {
     #[test]
     fn remember_fallback_requires_exact_scope_then_saves_rule() {
         let (dir, db) = recovery_fixture();
+        never_started(&db, "prior");
         db.execute("UPDATE attempts SET status='failed',outcome='confirmed_failure' WHERE id='prior'", []).unwrap();
         let reg = registry_e8();
         let pol = policy_e8("ask", 2, json!([]));
@@ -1870,6 +1882,7 @@ mod tests {
     #[test]
     fn pause_blocks_remembered_auto_and_owner_may_continue_from_pause() {
         let (dir, db) = recovery_fixture();
+        never_started(&db, "prior");
         native_prior(&db);
         let _ = record_offer(&dir, "run", "assignment", "prior", 1500.0).unwrap();
         insert_rule(&db, &worktree_str(&dir), "agent-a", "lost_contact", "agent-b", Some("alt"));
@@ -1897,9 +1910,10 @@ mod tests {
         // Exact match dispatches once at startup.
         {
             let (dir, db) = recovery_fixture();
+            never_started(&db, "prior");
             native_prior(&db);
             let _ = record_offer(&dir, "run", "assignment", "prior", 1500.0).unwrap();
-            insert_rule(&db, &worktree_str(&dir), "agent-a", "lost_contact", "agent-b", Some("alt"));
+            insert_rule(&db, &worktree_str(&dir), "agent-a", "confirmed_failure", "agent-b", Some("alt"));
             let engine = empty_engine(&dir);
             auto_resume(&engine, &dir, &registry_e8()).unwrap();
             drop(engine);
@@ -1992,6 +2006,7 @@ mod tests {
     #[test]
     fn duplicate_continue_once_creates_single_successor() {
         let (dir, db) = recovery_fixture();
+        never_started(&db, "prior");
         let reg = registry_e8();
         let pol = policy_e8("ask", 2, json!([]));
         let body = json!({"assignmentId":"assignment","attemptId":"prior","action":"continue_once"});
@@ -2141,6 +2156,7 @@ mod tests {
     #[test]
     fn managed_worktree_is_allowed_when_source_repo_is_allowed() {
         let (dir, db) = recovery_fixture();
+        never_started(&db, "prior");
         let source = dir.join("source");
         let reg = vec![json!({"id":"agent-a","type":"command","command":"/bin/true","communication":"poll","allowedRoots":[source.to_str().unwrap()]})];
         let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","attemptId":"prior","action":"continue_once"}), &policy_e8("ask", 2, json!([])), 2000.0);
@@ -2153,6 +2169,7 @@ mod tests {
     #[test]
     fn recovery_refuses_source_outside_allowed_roots() {
         let (dir, db) = recovery_fixture();
+        never_started(&db, "prior");
         let outside = dir.join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         let reg = vec![json!({"id":"agent-a","type":"command","command":"/bin/true","communication":"poll","allowedRoots":[outside.to_str().unwrap()]})];
