@@ -2,7 +2,7 @@
 
 New service installs on Linux and macOS use Rust. Existing Python services stay on Python until an owner explicitly switches them. The sections below describe the Python compatibility paths alongside their native equivalents.
 
-Run `bash scripts/install-service.sh` from the checkout. The installer builds `agent-relay` and `artifactd`, keeps the package in `~/.local/share/agent-relay-native`, and installs a CLI wrapper in `~/.local/bin`. The default service port is 43124. The MCP command is `agent-relay mcp`. Choose `--python` for a fresh compatibility installation.
+Run `bash scripts/install-service.sh` from the checkout. The installer builds `agent-relay` and `artifactd`, keeps the package in `~/.local/share/agent-relay-native`, and installs a CLI wrapper in `~/.local/bin`. The default service port is 43124. The MCP command is `agent-relay mcp`. Choose `--python` for a fresh compatibility installation. Fresh native installs use OpenSSL to generate a private owner token when one is missing. The installer and CLI wrapper do not need Python.
 
 "Missing" means: not found in `rust/` and the native scripts, or not listed by
 the built program's `--help`. `test/test_cutover_inventory.py` pins behaviour in
@@ -186,8 +186,12 @@ moves without this document changing with it.
   `${XDG_CACHE_HOME:-~/.cache}/agent-relay/release-notices.json`. The Rust
   check writes `release-notices.sqlite3` (section 3).
 - **Missing behavior:** with the compiled keys empty, a normal Rust install
-  never checks for updates. Only `switch` (section 2) turns the Python timer
-  off. The native check also stops when the daemon is stopped.
+  never checks for updates. The native check also stops when the daemon is stopped.
+- **Migration:** on a native install, `bash scripts/install-service.sh --update-timer-only`
+  checks ownership and manager state, then backs up and retires the old installer timer.
+  A switched installation keeps the paused Python job for switch-back. Native release
+  preferences are independent of the timer. Use `agent-relay release updates-disable`
+  to disable native checks. The checkout updater refuses to pull or restart a native service.
 - **Smoke command:** `HOME=$(mktemp -d) agent-relay release updates` for the
   Rust notice view. The Python timer defaults are pinned by
   `test_python_installer_defaults_are_unchanged`.
@@ -250,5 +254,4 @@ The list is in the order the work should be done.
 
 1. `install-native-service.sh switch`: prove that both relays can use team worktrees and `team-history`, so it need not refuse them; replace the `agent-relay` command too; let the native `release` commands update a switched service (#698).
 2. `scripts/package-native.sh` and releases: provision the production signing key and publish a signed release that carries native archives (#751).
-3. `scripts/update.sh` and the update timer: replace pull and restart with the release flow (#698, #751).
-4. `funnel_doorway` and `doorway_edge`: port them or decide that they stay in Python (#698, #544).
+3. `funnel_doorway` and `doorway_edge`: port them or decide that they stay in Python (#698, #544).
