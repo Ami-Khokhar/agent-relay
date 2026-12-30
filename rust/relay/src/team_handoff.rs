@@ -85,7 +85,7 @@ fn run_request(
     }
     let prior = view["attempts"]
         .as_array()
-        .and_then(|v| v.iter().rev().find(|a| a["assignment_id"] == assignment))
+        .and_then(|v| v.iter().rev().find(|a| a["assignment_id"] == assignment && a["superseded_at"].is_null()))
         .ok_or_else(|| error(404, "attempt_not_found", "Attempt not found"))?;
     let prior_id = prior["id"].as_str().unwrap_or("");
     let native: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_attempt_owners')", [], |r| r.get(0)).map_err(internal)?;

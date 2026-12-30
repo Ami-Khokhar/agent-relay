@@ -747,7 +747,7 @@ pub fn restorable(state: &Path, run: &str, assignment: Option<&str>) -> Result<V
     let now = now_secs();
     let Some(assignment) = assignment else { return Ok(Vec::new()) };
     use rusqlite::OptionalExtension;
-    let attempt: Option<String> = db.query_row("SELECT id FROM attempts WHERE run_id=?1 AND assignment_id=?2 ORDER BY created DESC,rowid DESC LIMIT 1", params![run, assignment], |r| r.get(0))
+    let attempt: Option<String> = db.query_row("SELECT id FROM attempts WHERE run_id=?1 AND assignment_id=?2 AND superseded_at IS NULL ORDER BY created DESC,rowid DESC LIMIT 1", params![run, assignment], |r| r.get(0))
         .optional().map_err(|e| err(500, "snapshot_db_error", e.to_string()))?;
     let Some(attempt) = attempt else { return Ok(Vec::new()) };
     let rows = candidates(&db, run, assignment, &attempt, None)?;
