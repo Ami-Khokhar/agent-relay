@@ -86,7 +86,8 @@ pub fn recover(state: &Path) -> Result<(), String> {
         let state_name = if status == "cancelled" { "cancelled" } else { "needs_owner" };
         let side_effect = if status == "submission_unknown" { "ambiguous" } else { "none" };
         let side_kind = if status == "submission_unknown" { Some("submission_unknown") } else { None };
-        tx.execute("INSERT OR IGNORE INTO team_recovery_offers(attempt_id,run_id,assignment_id,state,stop_status,side_effect_status,side_effect_kind,retries_used,outcome,created,updated) VALUES(?,?,?,?,'unknown',?,?,?,?,?,?)", params![id,run,assignment,state_name,side_effect,side_kind,(generation-1).max(0),outcome,now,now]).map_err(|e| e.to_string())?;
+        let view = crate::teams::snapshot(&tx, &run, true).ok().flatten().unwrap_or_else(|| json!({}));
+        insert_offer_and_notify(&tx, &view, &run, &assignment, &id, state_name, side_effect, side_kind, (generation - 1).max(0), &outcome, &status, now)?;
     }
     tx.commit().map_err(|e| e.to_string())
 }
@@ -210,6 +211,157 @@ pub fn auto_resume(
             }
         }
     }
+    // #895: remembered owner fallback rules apply on restart for
+    // still-open `needs_owner` offers, independent of the legacy
+    // auto_resume limit/policy gates above.
+    apply_remembered_rules(engine, state, registry)?;
+    Ok(())
+}
+
+/// Apply exact-match remembered fallback rules (#895) at startup. Only
+/// `needs_owner` offers are eligible; never paused, cancelled, declined,
+/// successor-created or reconciled-completed offers. A rule whose target
+/// or workspace no longer revalidates pauses the offer with a specific
+/// reason; no substitute target is ever dispatched.
+fn apply_remembered_rules(
+    engine: &std::sync::Arc<crate::engine::Engine>,
+    state: &Path,
+    registry: &[Value],
+) -> Result<(), String> {
+    let path = state.join("teams.sqlite3");
+    if !path.exists() {
+        return Ok(());
+    }
+    let db = crate::team_db::open_write(&path).map_err(|e| e.to_string())?;
+    ensure_schema_tx(&db)?;
+    let has_offers: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_recovery_offers')", [], |r| r.get(0)).unwrap_or(false);
+    if !has_offers {
+        return Ok(());
+    }
+    let runs: Vec<String> = {
+        let mut stmt = db.prepare("SELECT id FROM runs WHERE closed=0").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |r| r.get(0)).map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+    };
+    let policy = crate::preferences::recovery_policy(None, None, None).unwrap_or_else(|_| crate::preferences::default_recovery());
+    let max_retries = policy["maxRetries"].as_i64().unwrap_or(1);
+    for run in runs {
+        let Some(view) = crate::teams::snapshot(&db, &run, true)? else {
+            continue;
+        };
+        let offers: Vec<Value> = {
+            let mut stmt = db.prepare(&format!("SELECT {OFFER_COLS} FROM team_recovery_offers WHERE run_id=? AND state='needs_owner' ORDER BY created,attempt_id")).map_err(|e| e.to_string())?;
+            let rows = stmt.query_map([&run], offer_json).map_err(|e| e.to_string())?;
+            rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
+        };
+        for offer in offers {
+            let attempt_id = offer["attemptId"].as_str().unwrap_or("").to_string();
+            let assignment = offer["assignmentId"].as_str().unwrap_or("").to_string();
+            if attempt_id.is_empty() || assignment.is_empty() {
+                continue;
+            }
+            let Some(attempt) = view["attempts"].as_array().and_then(|xs| xs.iter().find(|a| a["id"] == attempt_id && a["assignment_id"] == assignment)).cloned() else {
+                continue;
+            };
+            if !["failed", "interrupted", "timed_out", "submission_unknown"].contains(&attempt["status"].as_str().unwrap_or("")) {
+                continue;
+            }
+            let native: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM native_attempt_owners WHERE attempt_id=?)", [&attempt_id], |r| r.get(0)).unwrap_or(false);
+            if !native {
+                continue;
+            }
+            let assignment_obj = view["assignments"].as_array().and_then(|xs| xs.iter().find(|a| a["id"] == assignment));
+            let source_pid = attempt["worker"].as_str().or_else(|| assignment_obj.and_then(|a| a["participant_id"].as_str()));
+            let source_agent = resolve_participant(&view, source_pid, None).and_then(|p| p["agentId"].as_str().map(str::to_string)).unwrap_or_default();
+            let failure_reason = offer["failureReason"].as_str().map(str::to_string).unwrap_or_else(|| failure_reason_for(attempt["status"].as_str().unwrap_or(""), attempt["outcome"].as_str().unwrap_or("")));
+            let workspace_key = offer["workspace"].as_str().unwrap_or("").to_string();
+            let rule: Option<(String, Option<String>)> = db.query_row(
+                "SELECT replacement_agent,replacement_participant FROM team_recovery_rules WHERE workspace=? AND source_agent=? AND failure_reason=?",
+                params![workspace_key, source_agent, failure_reason],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional().map_err(|e| e.to_string())?;
+            let Some((replacement_agent, replacement_participant)) = rule else {
+                continue; // no remembered rule: leave the offer asking the owner
+            };
+            let now = now_sys();
+            let pause = |reason: &str| {
+                if let Ok(w) = crate::team_db::open_write(&path) {
+                    let _ = ensure_schema_tx(&w);
+                    let _ = w.execute("UPDATE team_recovery_offers SET state='paused',pause_reason=?,updated=? WHERE attempt_id=? AND state='needs_owner'", params![reason, now, attempt_id]);
+                }
+            };
+            let participant = replacement_participant.as_deref()
+                .and_then(|pid| resolve_participant(&view, Some(pid), None))
+                .or_else(|| resolve_participant(&view, None, Some(&replacement_agent)));
+            let Some(participant) = participant else {
+                pause("rule_target_unavailable:participant_missing");
+                continue;
+            };
+            let purpose = attempt["purpose"].as_str().or_else(|| assignment_obj.and_then(|a| a["purpose"].as_str())).unwrap_or("");
+            let editing = ["prototype", "implementation"].contains(&purpose);
+            let revision = attempt["assignment_revision"].as_i64().or_else(|| assignment_obj.and_then(|a| a["revision"].as_i64()));
+            let worktree = view["provenance"].as_array().and_then(|xs| xs.iter().find(|v| v["assignment_id"] == assignment && revision.is_some_and(|r| v["assignment_revision"] == r))).and_then(|v| v["worktree"].as_str());
+            if let Err((_code, err)) = validate_target(&view, registry, participant, purpose, None, None, worktree) {
+                let code = err["error"].as_str().unwrap_or("invalid_target");
+                let reason = if code == "workspace_not_allowed" { "workspace_not_allowed".to_string() } else { format!("rule_target_unavailable:{code}") };
+                pause(&reason);
+                continue;
+            }
+            if offer["sideEffectStatus"] == "ambiguous" {
+                pause("recovery_reconciliation_required");
+                continue;
+            }
+            if offer["sideEffectStatus"] == "reconciled_completed" {
+                pause("recovery_side_effect_completed");
+                continue;
+            }
+            if offer["retriesUsed"].as_i64().unwrap_or(0) >= max_retries {
+                pause("recovery_exhausted");
+                continue;
+            }
+            if editing {
+                match check_process_stop(&db, &attempt_id) {
+                    StopCheck::Dead(_) => {
+                        if verify_editing_stop(state, &run, &assignment, &attempt_id, now).is_err() {
+                            pause("recovery_stop_unverified");
+                            continue;
+                        }
+                    }
+                    StopCheck::Alive(_) => {
+                        pause("recovery_writer_alive");
+                        continue;
+                    }
+                    StopCheck::NoEvidence => {
+                        pause("recovery_stop_unverified");
+                        continue;
+                    }
+                }
+            } else {
+                let stop_ok = ["confirmed_stopped", "isolated"].contains(&offer["stopStatus"].as_str().unwrap_or("")) || attempt["outcome"] == "confirmed_failure";
+                if !stop_ok {
+                    pause("recovery_stop_unconfirmed");
+                    continue;
+                }
+            }
+            let participant_id = participant["id"].as_str().unwrap_or("").to_string();
+            let request_id = format!("recovery:{}:{}", attempt_id, uuid::Uuid::new_v4().simple());
+            match create_successor(state, &run, &assignment, &attempt_id, &participant_id, &request_id, registry, None, None, None, max_retries, now) {
+                Ok((successor, true)) => {
+                    let _ = crate::team_dispatch::submit_prepared(engine, state, registry, &run, &assignment, &request_id, successor, None, 0);
+                }
+                Ok((_, false)) => {}
+                Err((_code, err)) => {
+                    let code_s = err["error"].as_str().unwrap_or("internal_error").to_string();
+                    let reason = if ["workspace_not_allowed", "recovery_writer_alive", "recovery_stop_unverified"].contains(&code_s.as_str()) {
+                        code_s.clone()
+                    } else {
+                        format!("rule_target_unavailable:{code_s}")
+                    };
+                    pause(&reason);
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -242,15 +394,41 @@ pub(crate) fn ensure_schema_tx(db: &rusqlite::Connection) -> Result<(), String> 
          retries_used INTEGER NOT NULL DEFAULT 0, successor_attempt_id TEXT,\
          chosen_participant TEXT, chosen_agent TEXT, chosen_provider TEXT, chosen_model TEXT,\
          session_id TEXT, authorization_generation INTEGER, outcome TEXT,\
-         created REAL NOT NULL, updated REAL NOT NULL);\
-         CREATE INDEX IF NOT EXISTS team_recovery_offers_run ON team_recovery_offers(run_id,assignment_id,created);",
+         created REAL NOT NULL, updated REAL NOT NULL,\
+         failure_reason TEXT, pause_reason TEXT, workspace TEXT,\
+         proposed_participant TEXT, proposed_agent TEXT, proposed_harness TEXT, proposed_model TEXT,\
+         notification_channel TEXT);\
+         CREATE INDEX IF NOT EXISTS team_recovery_offers_run ON team_recovery_offers(run_id,assignment_id,created);\
+         CREATE TABLE IF NOT EXISTS team_recovery_rules(\
+           workspace TEXT NOT NULL, source_agent TEXT NOT NULL, failure_reason TEXT NOT NULL,\
+           replacement_agent TEXT NOT NULL, replacement_participant TEXT,\
+           created REAL NOT NULL, created_by TEXT NOT NULL,\
+           PRIMARY KEY(workspace, source_agent, failure_reason));\
+         CREATE TABLE IF NOT EXISTS team_recovery_notices(\
+           attempt_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, channel TEXT NOT NULL, notified_at REAL NOT NULL);\
+         CREATE TABLE IF NOT EXISTS team_execution_processes(\
+           attempt_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, assignment_id TEXT NOT NULL,\
+           pid INTEGER NOT NULL, pgid INTEGER NOT NULL, started_at REAL NOT NULL);",
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    // Additive migration for pre-#895 databases.
+    let mut existing: Vec<String> = Vec::new();
+    {
+        let mut stmt = db.prepare("PRAGMA table_info(team_recovery_offers)").map_err(|e| e.to_string())?;
+        let names = stmt.query_map([], |r| r.get::<_, String>(1)).map_err(|e| e.to_string())?;
+        for n in names { existing.push(n.map_err(|e| e.to_string())?); }
+    }
+    for col in ["failure_reason", "pause_reason", "workspace", "proposed_participant", "proposed_agent", "proposed_harness", "proposed_model", "notification_channel"] {
+        if !existing.iter().any(|c| c == col) {
+            db.execute(&format!("ALTER TABLE team_recovery_offers ADD COLUMN {col} TEXT"), []).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 fn now_sys() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
-const OFFER_COLS: &str = "attempt_id,run_id,assignment_id,state,stop_status,stop_evidence,side_effect_status,side_effect_kind,retries_used,successor_attempt_id,chosen_participant,chosen_agent,chosen_provider,chosen_model,session_id,authorization_generation,outcome,created,updated";
+const OFFER_COLS: &str = "attempt_id,run_id,assignment_id,state,stop_status,stop_evidence,side_effect_status,side_effect_kind,retries_used,successor_attempt_id,chosen_participant,chosen_agent,chosen_provider,chosen_model,session_id,authorization_generation,outcome,created,updated,failure_reason,pause_reason,workspace,proposed_participant,proposed_agent,proposed_harness,proposed_model,notification_channel";
 fn offer_json(row: &rusqlite::Row) -> rusqlite::Result<Value> {
     Ok(json!({
         "attemptId": row.get::<_, String>(0)?, "runId": row.get::<_, String>(1)?,
@@ -262,6 +440,10 @@ fn offer_json(row: &rusqlite::Row) -> rusqlite::Result<Value> {
         "chosenProvider": row.get::<_, Option<String>>(12)?, "chosenModel": row.get::<_, Option<String>>(13)?,
         "sessionId": row.get::<_, Option<String>>(14)?, "authorizationGeneration": row.get::<_, Option<i64>>(15)?,
         "outcome": row.get::<_, Option<String>>(16)?, "created": row.get::<_, f64>(17)?, "updated": row.get::<_, f64>(18)?,
+        "failureReason": row.get::<_, Option<String>>(19)?, "pauseReason": row.get::<_, Option<String>>(20)?,
+        "workspace": row.get::<_, Option<String>>(21)?,
+        "proposal": json!({"participantId": row.get::<_, Option<String>>(22)?, "agentId": row.get::<_, Option<String>>(23)?, "harness": row.get::<_, Option<String>>(24)?, "model": row.get::<_, Option<String>>(25)?}),
+        "notificationChannel": row.get::<_, Option<String>>(26)?,
     }))
 }
 fn fetch_offer(db: &rusqlite::Connection, attempt: &str) -> Option<Value> {
@@ -269,6 +451,159 @@ fn fetch_offer(db: &rusqlite::Connection, attempt: &str) -> Option<Value> {
 }
 fn fetch_latest_offer(db: &rusqlite::Connection, run: &str, assignment: &str) -> Option<Value> {
     db.query_row(&format!("SELECT {OFFER_COLS} FROM team_recovery_offers WHERE run_id=? AND assignment_id=? ORDER BY created DESC, attempt_id DESC LIMIT 1"), params![run, assignment], offer_json).ok()
+}
+fn failure_reason_for(status: &str, outcome: &str) -> String {
+    if status == "cancelled" || outcome == "cancelled" {
+        "cancelled".to_string()
+    } else if status == "failed" || outcome == "confirmed_failure" {
+        "confirmed_failure".to_string()
+    } else {
+        "lost_contact".to_string()
+    }
+}
+struct OfferMeta {
+    failure_reason: String,
+    workspace: Option<String>,
+    proposal_participant: Option<String>,
+    proposal_agent: Option<String>,
+    proposal_harness: Option<String>,
+    proposal_model: Option<String>,
+}
+fn participant_by_id(view: &Value, id: Option<&str>) -> Option<Value> {
+    let id = id?;
+    view["participants"].as_array()?.iter().find(|p| p["id"] == id).cloned()
+}
+fn proposal_json(meta: &OfferMeta) -> Value {
+    json!({"participantId": meta.proposal_participant, "agentId": meta.proposal_agent, "harness": meta.proposal_harness, "model": meta.proposal_model})
+}
+fn compute_meta(view: &Value, assignment: &str, prior: &Value, status: &str, outcome: &str, retries: i64) -> OfferMeta {
+    let assignment_obj = view["assignments"].as_array().and_then(|xs| xs.iter().find(|a| a["id"] == assignment));
+    let prior_pid = prior["worker"].as_str().or_else(|| assignment_obj.and_then(|a| a["participant_id"].as_str()));
+    let prior_participant = participant_by_id(view, prior_pid);
+    let revision = prior["assignment_revision"].as_i64().or_else(|| assignment_obj.and_then(|a| a["revision"].as_i64()));
+    let workspace = view["provenance"].as_array()
+        .and_then(|xs| xs.iter().find(|v| v["assignment_id"] == assignment && revision.is_some_and(|r| v["assignment_revision"] == r)))
+        .and_then(|v| v["worktree"].as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+    // Default proposal: the prior worker (or assignment participant). Under
+    // fallback policy, the next ordered candidate when it still resolves.
+    let mut proposal_participant = prior_participant.clone();
+    let policy = crate::preferences::recovery_policy(None, None, None).unwrap_or_else(|_| crate::preferences::default_recovery());
+    if policy["mode"].as_str() == Some("fallback") {
+        if let Some(candidate) = policy["fallbackAgents"].as_array().and_then(|xs| xs.get(retries.max(0) as usize)).and_then(Value::as_str) {
+            if let Some(p) = resolve_participant(view, Some(candidate), Some(candidate)) {
+                proposal_participant = Some(p.clone());
+            }
+        }
+    }
+    OfferMeta {
+        failure_reason: failure_reason_for(status, outcome),
+        workspace,
+        proposal_participant: proposal_participant.as_ref().and_then(|p| p["id"].as_str()).map(str::to_string),
+        proposal_agent: proposal_participant.as_ref().and_then(|p| p["agentId"].as_str()).filter(|s| !s.is_empty()).map(str::to_string),
+        proposal_harness: proposal_participant.as_ref().and_then(|p| p["harness"].as_str()).map(str::to_string),
+        proposal_model: proposal_participant.as_ref().and_then(|p| p["model"].as_str()).map(str::to_string),
+    }
+}
+fn lead_recipient(db: &rusqlite::Connection, view: &Value, run: &str) -> Option<String> {
+    let lead_id = view["lead"].as_str().map(str::to_string).or_else(|| {
+        db.query_row("SELECT lead FROM runs WHERE id=?", [run], |r| r.get::<_, String>(0)).ok()
+    })?;
+    let participant = participant_by_id(view, Some(&lead_id))?;
+    if participant["agentId"].as_str().filter(|s| !s.is_empty()).is_none() { return None; }
+    let has_e9: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='e9_lead_state')", [], |r| r.get(0)).unwrap_or(false);
+    if has_e9 {
+        let status: Option<String> = db.query_row("SELECT status FROM e9_lead_state WHERE run_id=?", [run], |r| r.get(0)).ok();
+        if let Some(s) = status { if s != "active" { return None; } }
+    }
+    Some(lead_id)
+}
+fn notify_once(db: &rusqlite::Connection, run: &str, assignment: &str, attempt: &str, status: &str, outcome: &str, meta: &OfferMeta, channel: &str, recipient: &str, now: f64) -> Result<bool, String> {
+    let inserted = db.execute("INSERT OR IGNORE INTO team_recovery_notices(attempt_id,run_id,channel,notified_at) VALUES(?,?,?,?)", params![attempt, run, channel, now]).map_err(|e| e.to_string())?;
+    if inserted == 0 { return Ok(false); }
+    let kind = if channel == "lead" { "recovery_offer" } else { "owner_notice" };
+    let body = json!({
+        "runId": run, "kind": kind, "assignmentId": assignment, "attemptId": attempt,
+        "failure": {"reason": meta.failure_reason, "outcome": outcome, "status": status},
+        "proposal": proposal_json(meta), "workspace": meta.workspace,
+        "options": ["continue_once", "remember_fallback", "pause"], "nextAction": "ask_owner",
+    }).to_string();
+    let event_id = uuid::Uuid::new_v4().to_string();
+    db.execute("INSERT INTO events(id,run_id,kind,actor,recipient,assignment_id,body,created) VALUES(?,?,?,'relay',?,?,?,?)", params![event_id, run, kind, recipient, assignment, body, now]).map_err(|e| e.to_string())?;
+    db.execute("INSERT OR IGNORE INTO deliveries(event_id,recipient) VALUES(?,?)", params![event_id, recipient]).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+fn insert_offer_and_notify(db: &rusqlite::Connection, view: &Value, run: &str, assignment: &str, prior: &str, state_name: &str, side: &str, side_kind: Option<&str>, retries: i64, outcome: &str, status: &str, now: f64) -> Result<bool, String> {
+    let prior_obj = view["attempts"].as_array().and_then(|xs| xs.iter().find(|a| a["id"] == prior)).cloned().unwrap_or_else(|| json!({}));
+    let meta = compute_meta(view, assignment, &prior_obj, status, outcome, retries);
+    let inserted = db.execute("INSERT OR IGNORE INTO team_recovery_offers(attempt_id,run_id,assignment_id,state,stop_status,side_effect_status,side_effect_kind,retries_used,outcome,failure_reason,workspace,proposed_participant,proposed_agent,proposed_harness,proposed_model,created,updated) VALUES(?,?,?,?,'unknown',?,?,?,?,?,?,?,?,?,?,?,?)",
+        params![prior, run, assignment, state_name, side, side_kind, retries, outcome, meta.failure_reason, meta.workspace, meta.proposal_participant, meta.proposal_agent, meta.proposal_harness, meta.proposal_model, now, now]).map_err(|e| e.to_string())?;
+    if inserted > 0 {
+        let (channel, recipient) = match lead_recipient(db, view, run) {
+            Some(id) => ("lead", id),
+            None => ("owner", "owner".to_string()),
+        };
+        notify_once(db, run, assignment, prior, status, outcome, &meta, channel, &recipient, now)?;
+        db.execute("UPDATE team_recovery_offers SET notification_channel=? WHERE attempt_id=?", params![channel, prior]).map_err(|e| e.to_string())?;
+    }
+    Ok(inserted > 0)
+}
+/// Immutable local process-group evidence (shared frozen schema with the
+/// process-evidence worker; this module never kills anything).
+pub(crate) fn process_group_alive(pgid: i32) -> bool {
+    if pgid <= 1 { return false; }
+    let rc = unsafe { libc::kill(-pgid, 0) };
+    if rc == 0 { return true; }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+enum StopCheck { Dead(i32), Alive(i32), NoEvidence }
+fn check_process_stop(db: &rusqlite::Connection, attempt: &str) -> StopCheck {
+    let has: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_execution_processes')", [], |r| r.get(0)).unwrap_or(false);
+    if !has { return StopCheck::NoEvidence; }
+    let row: Option<(i64, i64)> = db.query_row("SELECT pid,pgid FROM team_execution_processes WHERE attempt_id=?", [attempt], |r| Ok((r.get(0)?, r.get(1)?))).ok();
+    match row {
+        None => StopCheck::NoEvidence,
+        Some((_pid, pgid)) => {
+            let pgid = pgid as i32;
+            if process_group_alive(pgid) { StopCheck::Alive(pgid) } else { StopCheck::Dead(pgid) }
+        }
+    }
+}
+fn editing_stop_error(db: &rusqlite::Connection, attempt: &str) -> Option<(u16, Value)> {
+    match check_process_stop(db, attempt) {
+        StopCheck::Dead(_) => None,
+        StopCheck::Alive(pgid) => Some((409, json!({"error":"recovery_writer_alive","message":"A process from the prior writer's local process group is still alive; stop is not proven.","pgid":pgid}))),
+        StopCheck::NoEvidence => Some((409, json!({"error":"recovery_stop_unverified","message":"No local execution evidence exists for this attempt; a writable successor requires a verified stopped process group."}))),
+    }
+}
+/// Verified stop for editing assignments: a dead recorded process group is
+/// the only accepted evidence. On success persists `confirmed_stopped`.
+pub fn verify_editing_stop(state: &Path, run: &str, assignment: &str, prior: &str, now: f64) -> Result<String, (u16, Value)> {
+    let path = state.join("teams.sqlite3");
+    let db = crate::team_db::open_read(&path).map_err(|e| (500, json!({"error":"internal_error","message":e.to_string()})))?;
+    match check_process_stop(&db, prior) {
+        StopCheck::Dead(pgid) => {
+            let evidence = format!("process_group_absent:{pgid}");
+            if let Ok(w) = crate::team_db::open_write(&path) {
+                let _ = ensure_schema_tx(&w);
+                let _ = w.execute("UPDATE team_recovery_offers SET stop_status='confirmed_stopped',stop_evidence=?,updated=? WHERE attempt_id=?", params![evidence, now, prior]);
+            }
+            let _ = (run, assignment);
+            Ok(evidence)
+        }
+        check => Err(editing_stop_error_from(check)),
+    }
+}
+fn editing_stop_error_from(check: StopCheck) -> (u16, Value) {
+    match check {
+        StopCheck::Alive(pgid) => (409, json!({"error":"recovery_writer_alive","message":"A process from the prior writer's local process group is still alive; stop is not proven.","pgid":pgid})),
+        _ => (409, json!({"error":"recovery_stop_unverified","message":"No local execution evidence exists for this attempt; a writable successor requires a verified stopped process group."})),
+    }
+}
+/// Hook called by `team_dispatch::persist_with_generation` after a terminal
+/// commit lands. Records the recovery offer and notifies exactly once.
+pub fn on_attempt_settled(state: &Path, run: &str, assignment: &str, attempt: &str, status: &str, now: f64) {
+    if !["failed", "cancelled", "timed_out", "submission_unknown", "interrupted"].contains(&status) { return; }
+    let _ = record_offer(state, run, assignment, attempt, now);
 }
 /// Record (idempotently) a needs-owner offer for a prior attempt. A
 /// succeeded attempt gets no offer; a cancelled attempt's offer stays
@@ -284,8 +619,9 @@ pub fn record_offer(state: &Path, run: &str, assignment: &str, prior: &str, now:
     let generation = attempt["authorization_generation"].as_i64().unwrap_or(1);
     let outcome = attempt["outcome"].as_str().unwrap_or("uncertain").to_string();
     let state_name = if attempt["status"] == "cancelled" { "cancelled" } else { "needs_owner" };
+    let status_str = attempt["status"].as_str().unwrap_or("").to_string();
     let (side, kind) = if attempt["status"] == "submission_unknown" { ("ambiguous", Some("submission_unknown")) } else { ("none", None) };
-    db.execute("INSERT OR IGNORE INTO team_recovery_offers(attempt_id,run_id,assignment_id,state,stop_status,side_effect_status,side_effect_kind,retries_used,outcome,created,updated) VALUES(?,?,?,?,'unknown',?,?,?,?,?,?)", params![prior, run, assignment, state_name, side, kind, (generation - 1).max(0), outcome, now, now]).map_err(|e| e.to_string())?;
+    insert_offer_and_notify(&db, &view, run, assignment, prior, state_name, side, kind, (generation - 1).max(0), &outcome, &status_str, now)?;
     if state_name == "cancelled" {
         db.execute("UPDATE team_recovery_offers SET state='cancelled',updated=? WHERE attempt_id=? AND state!='successor_created'", params![now, prior]).map_err(|e| e.to_string())?;
     }
@@ -349,6 +685,21 @@ pub fn resume_gate(state: &Path, run: &str, assignment: &str, prior: &str, autom
     if elig["sideEffectStatus"] == "ambiguous" { return refuse("recovery_reconciliation_required", "Attempt may have performed an ambiguous side effect; reconcile before retry"); }
     if elig["sideEffectStatus"] == "reconciled_completed" || offer["state"] == "reconciled_completed" { return refuse("recovery_side_effect_completed", "Side effect already completed; a successor would duplicate it"); }
     if elig["retriesExhausted"] == true { return refuse("recovery_exhausted", "Recovery retry bound exhausted"); }
+    // Editing assignments (#895): only a verified dead local process group
+    // proves the prior writer stopped. Owner assertion and a
+    // confirmed_failure outcome alone are insufficient.
+    let editing = {
+        let purpose: Option<String> = crate::team_db::open_read(state.join("teams.sqlite3")).ok()
+            .and_then(|db| db.query_row("SELECT purpose FROM attempts WHERE id=?", [prior], |r| r.get(0)).ok());
+        purpose.is_some_and(|p| ["prototype", "implementation"].contains(&p.as_str()))
+    };
+    if editing {
+        let path = state.join("teams.sqlite3");
+        if let Ok(db) = crate::team_db::open_read(&path) {
+            if let Some(e) = editing_stop_error(&db, prior) { return Some(e); }
+        }
+        return None;
+    }
     let stop_ok = ["confirmed_stopped", "isolated"].contains(&offer["stopStatus"].as_str().unwrap_or(""));
     let confirmed_failure = offer["outcome"] == "confirmed_failure";
     if automatic && !stop_ok && !confirmed_failure { return refuse("recovery_stop_unconfirmed", "Confirm the prior attempt stopped or isolate it before a writable successor"); }
@@ -374,6 +725,11 @@ pub fn resume_gate_transaction(db: &rusqlite::Connection, prior: &str) -> Option
     if offer["sideEffectStatus"] == "reconciled_completed" { return refuse("recovery_side_effect_completed", "Side effect already completed"); }
     let policy = crate::preferences::recovery_policy(None, None, None).unwrap_or_else(|_| crate::preferences::default_recovery());
     if offer["retriesUsed"].as_i64().unwrap_or(0) >= policy["maxRetries"].as_i64().unwrap_or(1) { return refuse("recovery_exhausted", "Recovery retry bound exhausted"); }
+    let purpose: Option<String> = db.query_row("SELECT purpose FROM attempts WHERE id=?", [prior], |r| r.get(0)).ok();
+    if purpose.is_some_and(|p| ["prototype", "implementation"].contains(&p.as_str())) {
+        if let Some(e) = editing_stop_error(db, prior) { return Some(e); }
+        return None;
+    }
     if !["confirmed_stopped", "isolated"].contains(&offer["stopStatus"].as_str().unwrap_or("")) && offer["outcome"] != "confirmed_failure" { return refuse("recovery_stop_unconfirmed", "Confirm the prior attempt stopped or isolate it"); }
     None
 }
@@ -435,6 +791,11 @@ fn check_session(state: &Path, body: &Value, agent_id: &str, entry: &Value) -> O
         Err(_) => Some(err409("session_unavailable", "Session binding unavailable")),
     }
 }
+fn latest_checkpoint_ref(db: &rusqlite::Connection, run: &str, assignment: &str) -> Option<(i64, String)> {
+    let has: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='structured_checkpoints')", [], |r| r.get(0)).unwrap_or(false);
+    if !has { return None; }
+    db.query_row("SELECT seq,digest FROM structured_checkpoints WHERE run_id=? AND assignment_id=? ORDER BY seq DESC LIMIT 1", params![run, assignment], |r| Ok((r.get(0)?, r.get(1)?))).ok()
+}
 fn create_successor(state: &Path, run: &str, assignment: &str, prior_attempt: &str, participant_id: &str, request: &str, registry: &[Value], expected_provider: Option<&str>, expected_model: Option<&str>, session_id: Option<&str>, max_retries: i64, now: f64) -> Result<(Value, bool), (u16, Value)> {
     let path = state.join("teams.sqlite3");
     let mut db = crate::team_db::open_write(&path).map_err(|e| (500, json!({"error":"internal_error","message":e.to_string()})))?;
@@ -454,7 +815,12 @@ fn create_successor(state: &Path, run: &str, assignment: &str, prior_attempt: &s
     if offer["sideEffectStatus"] == "ambiguous" { return Err(err409("recovery_reconciliation_required", "Ambiguous side effect must be reconciled before retry")); }
     if offer["sideEffectStatus"] == "reconciled_completed" { return Err(err409("recovery_side_effect_completed", "Side effect already completed")); }
     if offer["retriesUsed"].as_i64().unwrap_or(0) >= max_retries { return Err(err409("recovery_exhausted", "Recovery retry bound exhausted")); }
-    if !["confirmed_stopped", "isolated"].contains(&offer["stopStatus"].as_str().unwrap_or("")) && prior["outcome"] != "confirmed_failure" { return Err(err409("recovery_stop_unconfirmed", "Confirm the prior attempt stopped or isolate it before a writable successor")); }
+    let editing_purpose = ["prototype", "implementation"].contains(&prior["purpose"].as_str().unwrap_or(""));
+    if editing_purpose {
+        // Editing (#895): verified dead process group only; a
+        // confirmed_failure outcome alone never proves the writer stopped.
+        if let Some(e) = editing_stop_error(&tx, prior_attempt) { return Err(e); }
+    } else if !["confirmed_stopped", "isolated"].contains(&offer["stopStatus"].as_str().unwrap_or("")) && prior["outcome"] != "confirmed_failure" { return Err(err409("recovery_stop_unconfirmed", "Confirm the prior attempt stopped or isolate it before a writable successor")); }
     if prior["outcome"] == "succeeded" || prior["status"] == "completed" { return Err(err409("attempt_already_succeeded", "A succeeded attempt cannot be superseded")); }
     if prior["status"] == "cancelled" { return Err(err409("recovery_cancelled", "Cancelled attempts cannot be recovered")); }
     if view["closed"] == true { return Err(err409("run_closed", "Closed team runs cannot create a successor attempt")); }
@@ -462,9 +828,26 @@ fn create_successor(state: &Path, run: &str, assignment: &str, prior_attempt: &s
     let p = view["participants"].as_array().and_then(|v| v.iter().find(|p| p["id"] == participant_id)).ok_or_else(|| err409("handoff_target_not_authorized", "Target participant is not in this run"))?.clone();
     let revision = prior["assignment_revision"].as_i64().unwrap_or_else(|| a["revision"].as_i64().unwrap_or(1));
     let provenance = view["provenance"].as_array().and_then(|xs| xs.iter().find(|v| v["assignment_id"] == assignment && v["assignment_revision"] == revision)).cloned();
+    if editing_purpose {
+        // Same-workspace handoff: existing provenance and worktree only.
+        // Never provision, reset, rewind, or create a new branch.
+        let Some(prov) = provenance.as_ref() else { return Err(err409("worktree_required", "Editing recovery requires existing dispatch provenance for this assignment revision")); };
+        let worktree = prov["worktree"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| err409("worktree_required", "Editing recovery requires the original worktree"))?;
+        if !Path::new(worktree).is_dir() { return Err(err409("workspace_missing", "The original worktree for this assignment no longer exists")); }
+    }
     let (entry, role, communication, provider, model) = validate_target(&view, registry, &p, prior["purpose"].as_str().unwrap_or(""), expected_provider, expected_model, provenance.as_ref().and_then(|v| v["worktree"].as_str()))?;
     let agent_id = entry["id"].as_str().or_else(|| entry["agentId"].as_str()).unwrap_or("").to_string();
     let prompt = crate::team_prompt::build(&view, &a, &p, &communication, role.as_ref()).map_err(|e| (500, json!({"error":"internal_error","message":e})))?;
+    let prompt = if editing_purpose {
+        let prov = provenance.as_ref().unwrap();
+        let branch = prov["branch"].as_str().filter(|s| !s.is_empty()).unwrap_or("(unknown branch)");
+        let worktree = prov["worktree"].as_str().unwrap_or("");
+        let checkpoint = latest_checkpoint_ref(&tx, run, assignment);
+        match checkpoint {
+            Some((seq, digest)) => format!("{prompt}\n\nRecovery handoff: continue the same assignment in the existing workspace (branch {branch}, worktree {worktree}). Do not restart from the base commit; picked-up work is already in that worktree. Latest structured checkpoint: seq {seq}, digest {digest}."),
+            None => format!("{prompt}\n\nRecovery handoff: continue the same assignment in the existing workspace (branch {branch}, worktree {worktree}). Do not restart from the base commit; picked-up work is already in that worktree. Latest structured checkpoint: none recorded."),
+        }
+    } else { prompt };
     let generation = prior["authorization_generation"].as_i64().unwrap_or(1) + 1;
     let id = uuid::Uuid::new_v4().to_string();
     tx.execute("UPDATE attempts SET superseded_at=?,updated=?,outcome=CASE WHEN outcome='pending' THEN 'uncertain' ELSE outcome END WHERE id=? AND run_id=? AND superseded_at IS NULL", params![now, now, prior_attempt, run]).map_err(|e| (500, json!({"error":"internal_error","message":e.to_string()})))?;
@@ -473,7 +856,7 @@ fn create_successor(state: &Path, run: &str, assignment: &str, prior_attempt: &s
     tx.execute("INSERT INTO native_attempt_owners(attempt_id) VALUES(?)", [&id]).map_err(|e| (500, json!({"error":"internal_error","message":e.to_string()})))?;
     let body = json!({"attemptId":id,"assignmentId":assignment,"requestId":request,"status":"preparing","taskId":null,"replacesAttemptId":prior_attempt,"authorizationGeneration":generation,"recovery":true,"participantId":participant_id,"agentId":agent_id,"provider":provider.clone(),"model":model.clone()}).to_string();
     tx.execute("INSERT INTO events(id,run_id,kind,actor,body,created) VALUES(?,?,'attempt','relay',?,?)", params![uuid::Uuid::new_v4().to_string(), run, body, now]).map_err(|e| (500, json!({"error":"internal_error","message":e.to_string()})))?;
-    tx.execute("UPDATE team_recovery_offers SET state='successor_created',successor_attempt_id=?,chosen_participant=?,chosen_agent=?,chosen_provider=?,chosen_model=?,session_id=?,authorization_generation=?,retries_used=retries_used+1,updated=? WHERE attempt_id=?", params![id, participant_id, agent_id, provider, model, session_id, generation, now, prior_attempt]).map_err(|e| (500, json!({"error":"internal_error","message":e.to_string()})))?;
+    tx.execute("UPDATE team_recovery_offers SET state='successor_created',pause_reason=NULL,successor_attempt_id=?,chosen_participant=?,chosen_agent=?,chosen_provider=?,chosen_model=?,session_id=?,authorization_generation=?,retries_used=retries_used+1,updated=? WHERE attempt_id=?", params![id, participant_id, agent_id, provider, model, session_id, generation, now, prior_attempt]).map_err(|e| (500, json!({"error":"internal_error","message":e.to_string()})))?;
     tx.execute("UPDATE runs SET updated=? WHERE id=?", params![now, run]).map_err(|e| (500, json!({"error":"internal_error","message":e.to_string()})))?;
     let result = crate::teams::snapshot(&tx, run, true).map_err(|e| (500, json!({"error":"internal_error","message":e})))?.unwrap()["attempts"].as_array().unwrap().iter().find(|v| v["id"] == id).unwrap().clone();
     tx.commit().map_err(|e| (500, json!({"error":"internal_error","message":e.to_string()})))?;
@@ -481,6 +864,27 @@ fn create_successor(state: &Path, run: &str, assignment: &str, prior_attempt: &s
         state, run, assignment, Some(&id), "handoff", now, &json!({}),
     );
     Ok((result, true))
+}
+/// Save (upsert) an owner-authorized remembered fallback rule. Called only
+/// after the target validated and a successor was created (#895).
+fn save_rule(state: &Path, scope: &Value, replacement_participant: &str, now: f64) -> Result<Value, String> {
+    let db = crate::team_db::open_write(state.join("teams.sqlite3")).map_err(|e| e.to_string())?;
+    ensure_schema_tx(&db)?;
+    let workspace = scope["workspace"].as_str().unwrap_or("").to_string();
+    let source_agent = scope["sourceAgent"].as_str().unwrap_or("").to_string();
+    let failure_reason = scope["failureReason"].as_str().unwrap_or("").to_string();
+    let replacement_agent = scope["replacementAgent"].as_str().unwrap_or("").to_string();
+    db.execute(
+        "INSERT INTO team_recovery_rules(workspace,source_agent,failure_reason,replacement_agent,replacement_participant,created,created_by) VALUES(?,?,?,?,?,?, 'owner') \
+         ON CONFLICT(workspace,source_agent,failure_reason) DO UPDATE SET replacement_agent=excluded.replacement_agent,replacement_participant=excluded.replacement_participant,created=excluded.created,created_by=excluded.created_by",
+        params![workspace, source_agent, failure_reason, replacement_agent, replacement_participant, now],
+    ).map_err(|e| e.to_string())?;
+    Ok(json!({
+        "workspace": scope["workspace"].clone(), "sourceAgent": scope["sourceAgent"].clone(),
+        "failureReason": scope["failureReason"].clone(), "replacementAgent": scope["replacementAgent"].clone(),
+        "replacementParticipant": replacement_participant, "createdBy": "owner",
+        "scope": scope.clone(),
+    }))
 }
 pub fn decide(state: &Path, registry: &[Value], run: &str, body: &Value) -> (u16, Value) {
     let policy = crate::preferences::recovery_policy(None, None, None).unwrap_or_else(|_| crate::preferences::default_recovery());
@@ -537,15 +941,28 @@ pub fn decide_with_policy(state: &Path, registry: &[Value], run: &str, body: &Va
         json!(null)
     };
     let fetch = |state: &Path| -> Option<Value> { crate::team_db::open_read(state.join("teams.sqlite3")).ok().and_then(|db| fetch_offer(&db, &prior_attempt)) };
+    let purpose_for_gate = view["assignments"].as_array().and_then(|xs| xs.iter().find(|v| v["id"] == assignment)).and_then(|a| a["purpose"].as_str()).or_else(|| prior_value["purpose"].as_str()).unwrap_or("");
+    let is_editing = ["prototype", "implementation"].contains(&purpose_for_gate);
     // Owner-asserted stop in any request body is recorded before gates.
+    // Editing assignments (#895) ignore it: only verified process evidence
+    // proves the prior writer stopped.
+    if !is_editing {
     if let Some(stop) = body.get("stopStatus").and_then(Value::as_str) {
         if !["confirmed_stopped", "isolated"].contains(&stop) { return (400, json!({"error":"invalid_stop_status","message":"stopStatus must be confirmed_stopped or isolated"})); }
         if let Err(e) = apply_stop_status(state, run, assignment, &prior_attempt, stop, body.get("stopEvidence").and_then(Value::as_str), now) { return (500, json!({"error":"internal_error","message":e})); }
+    }
     }
     let offer = fetch(state).unwrap_or_else(|| json!(null));
     if offer.is_null() { return (404, json!({"error":"recovery_offer_not_found"})); }
     match action {
         "confirm_stop" | "isolate" => {
+            if is_editing {
+                // Verified evidence only; neither action may be owner-asserted.
+                return match verify_editing_stop(state, run, assignment, &prior_attempt, now) {
+                    Ok(_) => (200, json!({"offer":fetch(state).unwrap_or_else(|| json!(null)),"action":action})),
+                    Err(e) => e,
+                };
+            }
             let stop = if action == "isolate" { "isolated" } else { body.get("stopStatus").and_then(Value::as_str).unwrap_or("confirmed_stopped") };
             if stop != "confirmed_stopped" && stop != "isolated" { return (400, json!({"error":"invalid_stop_status"})); }
             match apply_stop_status(state, run, assignment, &prior_attempt, stop, body.get("stopEvidence").and_then(Value::as_str), now) {
@@ -578,6 +995,13 @@ pub fn decide_with_policy(state: &Path, registry: &[Value], run: &str, body: &Va
                 _ => (400, json!({"error":"invalid_request","message":"sideEffectOutcome must be completed or not_performed"})),
             }
         }
+        "pause" => {
+            if offer["state"] == "successor_created" { return err409("recovery_already_resolved", "A successor already exists"); }
+            if offer["state"] == "cancelled" { return err409("recovery_cancelled", "Recovery was cancelled by the owner; pause cannot revive it"); }
+            let o = update_offer(&[("state", json!("paused")), ("pause_reason", json!("owner_paused"))]);
+            if o["state"] == "successor_created" { return err409("recovery_already_resolved", "A successor already exists"); }
+            (200, json!({"offer":o,"action":action}))
+        }
         "cancel" | "decline" => {
             if offer["state"] == "successor_created" { return err409("recovery_already_resolved", "A successor already exists; cancellation cannot remove it"); }
             let new_state = if action == "cancel" { "cancelled" } else { "declined" };
@@ -585,7 +1009,7 @@ pub fn decide_with_policy(state: &Path, registry: &[Value], run: &str, body: &Va
             if o["state"] == "successor_created" { return err409("recovery_already_resolved", "A successor already exists"); }
             (200, json!({"offer":o,"action":action}))
         }
-        "retry_same" | "same_agent_retry" | "fallback" | "handoff" | "manual_handoff" => {
+        "retry_same" | "same_agent_retry" | "fallback" | "handoff" | "manual_handoff" | "continue_once" | "remember_fallback" => {
             let is_handoff = action == "handoff" || action == "manual_handoff";
             // Terminal states first; an existing successor is idempotent.
             if offer["state"] == "successor_created" {
@@ -610,27 +1034,61 @@ pub fn decide_with_policy(state: &Path, registry: &[Value], run: &str, body: &Va
                 let _ = update_offer(&[("state", json!("exhausted"))]);
                 return err409("recovery_exhausted", "Recovery retry bound exhausted; no successor created");
             }
-            let stop_ok = ["confirmed_stopped", "isolated"].contains(&offer["stopStatus"].as_str().unwrap_or("")) || prior_value["outcome"] == "confirmed_failure";
-            if !stop_ok { return err409("recovery_stop_unconfirmed", "Confirm the prior attempt stopped or isolate it before a writable successor"); }
             // Resolve the target participant for this action.
-            let (participant, _via) = if is_handoff {
-                let pid = body.get("participantId").and_then(Value::as_str);
-                let aid = body.get("agentId").and_then(Value::as_str);
-                if pid.is_none() && aid.is_none() { return (400, json!({"error":"invalid_request","message":"handoff requires participantId or agentId"})); }
-                match resolve_participant(&view, pid, aid) { Some(p) => (p.clone(), "handoff"), None => return err409("handoff_target_not_authorized", "Handoff target is not an authorized participant in this run") }
-            } else if action == "fallback" {
+            let explicit_pid = body.get("participantId").and_then(Value::as_str);
+            let explicit_aid = body.get("agentId").and_then(Value::as_str);
+            let has_explicit = explicit_pid.is_some() || explicit_aid.is_some();
+            let fallback_candidate = |retries_used: i64, view: &Value, policy: &Value| -> Result<Value, (u16, Value)> {
                 let list: Vec<String> = policy["fallbackAgents"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
-                if list.is_empty() { return err409("fallback_not_authorized", "No owner-authorized fallback agents are configured"); }
+                if list.is_empty() { return Err(err409("fallback_not_authorized", "No owner-authorized fallback agents are configured")); }
                 let idx = retries_used.max(0) as usize;
-                let Some(candidate) = list.get(idx) else { return err409("fallback_exhausted", "Ordered fallback list exhausted"); };
-                match resolve_participant(&view, Some(candidate.as_str()), Some(candidate.as_str())) { Some(p) => (p.clone(), "fallback"), None => return err409("fallback_not_authorized", "Next ordered fallback is no longer authorized; no successor created") }
+                let Some(candidate) = list.get(idx) else { return Err(err409("fallback_exhausted", "Ordered fallback list exhausted")); };
+                match resolve_participant(view, Some(candidate.as_str()), Some(candidate.as_str())) { Some(p) => Ok(p.clone()), None => Err(err409("fallback_not_authorized", "Next ordered fallback is no longer authorized; no successor created")) }
+            };
+            let participant_resolved: Result<Value, (u16, Value)> = if action == "fallback" {
+                fallback_candidate(retries_used, &view, policy)
+            } else if action == "remember_fallback" && !has_explicit {
+                fallback_candidate(retries_used, &view, policy)
+            } else if is_handoff {
+                if !has_explicit { Err((400, json!({"error":"invalid_request","message":"handoff requires participantId or agentId"}))) }
+                else { match resolve_participant(&view, explicit_pid, explicit_aid) { Some(p) => Ok(p.clone()), None => Err(err409("handoff_target_not_authorized", "Handoff target is not an authorized participant in this run")) } }
+            } else if (action == "continue_once" || action == "remember_fallback") && has_explicit {
+                match resolve_participant(&view, explicit_pid, explicit_aid) { Some(p) => Ok(p.clone()), None => Err(err409("handoff_target_not_authorized", "Target is not an authorized participant in this run")) }
             } else {
                 let a = view["assignments"].as_array().and_then(|xs| xs.iter().find(|v| v["id"] == assignment));
                 let pid = a.and_then(|a| a["participant_id"].as_str()).unwrap_or("");
-                match resolve_participant(&view, Some(pid), None) { Some(p) => (p.clone(), "same_agent"), None => return err409("agent_not_configured", "Assignment participant has no configured agent") }
+                match resolve_participant(&view, Some(pid), None) { Some(p) => Ok(p.clone()), None => Err(err409("agent_not_configured", "Assignment participant has no configured agent")) }
             };
+            let participant = match participant_resolved { Ok(p) => p, Err(e) => return e };
             let participant_id = participant["id"].as_str().unwrap_or("").to_string();
             let agent_id = participant["agentId"].as_str().unwrap_or("").to_string();
+            // `remember_fallback` (#895): the owner must echo the exact
+            // computed scope before any rule is saved or successor created.
+            let computed_scope = if action == "remember_fallback" {
+                let fresh_offer = fetch(state).unwrap_or_else(|| offer.clone());
+                let source_pid = prior_value["worker"].as_str().or_else(|| view["assignments"].as_array().and_then(|xs| xs.iter().find(|v| v["id"] == assignment)).and_then(|a| a["participant_id"].as_str()));
+                let source_agent = resolve_participant(&view, source_pid, None).and_then(|p| p["agentId"].as_str()).map(str::to_string);
+                Some(json!({
+                    "workspace": fresh_offer.get("workspace").cloned().unwrap_or(Value::Null),
+                    "sourceAgent": source_agent,
+                    "failureReason": fresh_offer.get("failureReason").cloned().unwrap_or_else(|| json!(failure_reason_for(prior_value["status"].as_str().unwrap_or(""), prior_value["outcome"].as_str().unwrap_or("")))),
+                    "replacementAgent": participant["agentId"].clone(),
+                }))
+            } else { None };
+            if action == "remember_fallback" {
+                let scope = computed_scope.clone().unwrap();
+                if body.get("scope") != Some(&scope) {
+                    return (400, json!({"error":"scope_confirmation_required","message":"Echo the exact recovery scope to save this fallback rule.","scope":scope}));
+                }
+            }
+            // Stop gate: editing requires verified evidence (#895);
+            // read-only keeps the legacy owner assertion / confirmed_failure.
+            if is_editing {
+                if let Err(e) = verify_editing_stop(state, run, assignment, &prior_attempt, now) { return e; }
+            } else {
+                let stop_ok = ["confirmed_stopped", "isolated"].contains(&offer["stopStatus"].as_str().unwrap_or("")) || prior_value["outcome"] == "confirmed_failure";
+                if !stop_ok { return err409("recovery_stop_unconfirmed", "Confirm the prior attempt stopped or isolate it before a writable successor"); }
+            }
             if let Some(entry) = registry.iter().find(|v| v["id"] == agent_id || v["agentId"] == agent_id) {
                 if let Some(e) = check_session(state, body, &agent_id, entry) { return e; }
             }
@@ -642,7 +1100,16 @@ pub fn decide_with_policy(state: &Path, registry: &[Value], run: &str, body: &Va
                 Ok((attempt, is_new)) => {
                     let o = fetch(state).unwrap_or(offer.clone());
                     let status = if is_new { 202 } else { 200 };
-                    (status, json!({"offer":o,"attempt":attempt,"priorAttemptId":prior_attempt,"action":action,"duplicate":!is_new}))
+                    let mut result = json!({"offer":o,"attempt":attempt,"priorAttemptId":prior_attempt,"action":action,"duplicate":!is_new});
+                    if action == "remember_fallback" {
+                        // Target validated and successor committed: only now
+                        // may the owner rule be saved.
+                        match save_rule(state, computed_scope.as_ref().unwrap(), &participant_id, now) {
+                            Ok(rule) => { result["rule"] = rule.clone(); result["scope"] = rule["scope"].clone(); }
+                            Err(e) => return (500, json!({"error":"internal_error","message":e})),
+                        }
+                    }
+                    (status, result)
                 }
                 Err(e) => e,
             }
@@ -690,6 +1157,8 @@ pub fn route(
                 "fallback",
                 "handoff",
                 "manual_handoff",
+                "continue_once",
+                "remember_fallback",
             ]
             .contains(&action);
             if launching {
@@ -708,29 +1177,9 @@ pub fn route(
                 {
                     return response;
                 }
-                let view = match crate::team_db::open_read(state.join("teams.sqlite3"))
-                    .ok()
-                    .and_then(|db| crate::teams::snapshot(&db, run, true).ok().flatten())
-                {
-                    Some(view) => view,
-                    None => return (404, json!({"error":"run_not_found"})),
-                };
-                let assignment = body["assignmentId"].as_str().unwrap_or("");
-                if view["assignments"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|a| {
-                        a["id"] == assignment
-                            && ["prototype", "implementation"]
-                                .contains(&a["purpose"].as_str().unwrap_or(""))
-                    })
-                {
-                    return err409(
-                        "recovery_editing_unsupported",
-                        "Recovery of editing assignments is not supported",
-                    );
-                }
+                // Editing successors are supported (#895) on the same
+                // assignment revision/provenance/worktree through the
+                // verified-stop gate in `decide`; no route refusal here.
             }
             let (status, mut result) = decide(state, registry, run, body);
             if launching && status == 202 && result["duplicate"] == false {
@@ -830,13 +1279,16 @@ mod tests {
                 .unwrap();
             assert_eq!(status, expected);
         }
-        // Repeated recover() is a no-op: no duplicate events, and outcomes
-        // record uncertainty instead of confirmed failure for lost work.
+        // Repeated recover() is a no-op: no duplicate attempt events, and
+        // outcomes record uncertainty instead of confirmed failure for lost
+        // work. #895 adds exactly one owner notice per settled attempt.
         recover(&dir).unwrap();
         let count: i64 = db
-            .query_row("SELECT count(*) FROM events", [], |r| r.get(0))
+            .query_row("SELECT count(*) FROM events WHERE kind='attempt'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 2);
+        let notices: i64 = db.query_row("SELECT count(*) FROM events WHERE kind='owner_notice'", [], |r| r.get(0)).unwrap();
+        assert_eq!(notices, 2);
         let outcomes: Vec<(String, String)> = db.prepare("SELECT id,outcome FROM attempts WHERE id IN ('native','lost') ORDER BY id").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap();
         assert_eq!(outcomes, vec![("lost".to_string(), "uncertain".to_string()), ("native".to_string(), "uncertain".to_string())]);
         drop(ledger);
@@ -844,6 +1296,27 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    fn dead_pgid() -> i32 {
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("/bin/sleep").arg("30").process_group(0).spawn().unwrap();
+        let pgid = child.id() as i32;
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        let _ = child.wait();
+        pgid
+    }
+    fn live_pgid() -> (i32, std::process::Child) {
+        use std::os::unix::process::CommandExt;
+        let child = std::process::Command::new("/bin/sleep").arg("30").process_group(0).spawn().unwrap();
+        (child.id() as i32, child)
+    }
+    fn kill_pgid(pgid: i32, child: &mut std::process::Child) {
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        let _ = child.wait();
+    }
+    fn insert_process_row(db: &rusqlite::Connection, attempt: &str, pgid: i32) {
+        db.execute_batch("CREATE TABLE IF NOT EXISTS team_execution_processes(attempt_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, assignment_id TEXT NOT NULL, pid INTEGER NOT NULL, pgid INTEGER NOT NULL, started_at REAL NOT NULL);").unwrap();
+        db.execute("INSERT OR REPLACE INTO team_execution_processes VALUES(?,?,?,?,?,1500.0)", params![attempt, "run", "assignment", pgid, pgid]).unwrap();
+    }
     fn recovery_fixture() -> (std::path::PathBuf, rusqlite::Connection) {
         let dir = std::env::temp_dir().join(format!("team-recovery-e8-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
@@ -855,6 +1328,14 @@ mod tests {
         db.execute("INSERT INTO participants VALUES('run','alt','builder','stdio',NULL,'agent-b')", []).unwrap();
         db.execute("INSERT INTO assignments VALUES('assignment','run','worker','do work','[]',?,'implementation',1,'{}')", [now]).unwrap();
         db.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,task_id,created,updated,worker,authorization_generation,outcome) VALUES('prior','run','assignment',1,'req-prior','secret prompt','implementation','interrupted','task-prior',?,?,'worker',1,'uncertain')", params![now, now]).unwrap();
+        // Editing fixture (#895): real source/worktree dirs with provenance,
+        // and a dead local process-group row for the prior writer.
+        let source = dir.join("source");
+        let worktree = dir.join("worktree");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        db.execute("INSERT INTO dispatch_provenance VALUES('run','assignment',1,?,?,?,?,0,?)", params![source.to_str().unwrap(), "basecommit", "feat/test", worktree.to_str().unwrap(), now]).unwrap();
+        insert_process_row(&db, "prior", dead_pgid());
         (dir, db)
     }
     fn registry_e8() -> Vec<Value> {
@@ -894,7 +1375,8 @@ mod tests {
         let (dir, db) = recovery_fixture();
         record_offer(&dir, "run", "assignment", "prior", 2000.0).unwrap();
         db.execute("UPDATE team_recovery_offers SET state='exhausted' WHERE attempt_id='prior'", []).unwrap();
-        assert_eq!(resume_gate(&dir, "run", "assignment", "prior", false).unwrap().1["error"], "recovery_stop_unconfirmed");
+        db.execute("DELETE FROM team_execution_processes WHERE attempt_id='prior'", []).unwrap();
+        assert_eq!(resume_gate(&dir, "run", "assignment", "prior", false).unwrap().1["error"], "recovery_stop_unverified");
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -905,15 +1387,21 @@ mod tests {
         let offer = record_offer(&dir, "run", "assignment", "prior", 2000.0).unwrap().unwrap();
         assert_eq!(offer["state"], "needs_owner");
         assert_eq!(offer["stopStatus"], "unknown");
+        assert_eq!(offer["failureReason"], "lost_contact");
         // Idempotent: a second record does not duplicate or reset.
         let again = record_offer(&dir, "run", "assignment", "prior", 2001.0).unwrap().unwrap();
         assert_eq!(again["attemptId"], "prior");
         let reg = registry_e8();
         let pol = policy_e8("ask", 1, json!([]));
-        let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","action":"retry_same"}), &pol, 2002.0);
+        // #895 editing gate: owner assertion alone is not evidence. With no
+        // local process evidence the successor is refused as unverified.
+        db.execute("DELETE FROM team_execution_processes WHERE attempt_id='prior'", []).unwrap();
+        let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","action":"retry_same","stopStatus":"confirmed_stopped"}), &pol, 2002.0);
         assert_eq!(status, 409);
-        assert_eq!(body["error"], "recovery_stop_unconfirmed");
-        assert_eq!(attempt_count(&db), 1, "no successor while stop unconfirmed");
+        assert_eq!(body["error"], "recovery_stop_unverified");
+        assert_eq!(attempt_count(&db), 1, "no successor while stop unverified");
+        // A verified dead process group is sufficient evidence.
+        insert_process_row(&db, "prior", dead_pgid());
         let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","action":"retry_same","stopStatus":"confirmed_stopped"}), &pol, 2003.0);
         assert_eq!(status, 202, "{body}");
         assert_eq!(body["attempt"]["replaces_attempt_id"], "prior");
@@ -1067,6 +1555,7 @@ mod tests {
         assert_eq!(attempt_count(&db), 2);
         let successor = first.1["attempt"]["id"].as_str().unwrap();
         db.execute("UPDATE attempts SET status='failed',outcome='confirmed_failure' WHERE id=?", [successor]).unwrap();
+        insert_process_row(&db, successor, dead_pgid());
         let third = decide_with_policy(&dir, &registry_e8(), "run", &body, &policy, 2002.0);
         assert_eq!(third.0, 202, "{third:?}");
         assert_eq!(third.1["attempt"]["replaces_attempt_id"], successor);
@@ -1134,6 +1623,318 @@ mod tests {
         let offer = record_offer(&dir, "run", "assignment", "prior", 2000.0).unwrap().unwrap();
         assert_eq!(offer["sideEffectStatus"], "ambiguous");
         assert_eq!(offer["sideEffectKind"], "submission_unknown");
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn worktree_str(dir: &Path) -> String { dir.join("worktree").to_str().unwrap().to_string() }
+    fn insert_rule(db: &rusqlite::Connection, workspace: &str, source: &str, failure: &str, repl_agent: &str, repl_participant: Option<&str>) {
+        db.execute_batch("CREATE TABLE IF NOT EXISTS team_recovery_rules(workspace TEXT NOT NULL, source_agent TEXT NOT NULL, failure_reason TEXT NOT NULL, replacement_agent TEXT NOT NULL, replacement_participant TEXT, created REAL NOT NULL, created_by TEXT NOT NULL, PRIMARY KEY(workspace, source_agent, failure_reason));").unwrap();
+        db.execute("INSERT OR REPLACE INTO team_recovery_rules VALUES(?,?,?,?,?,1500.0,'owner')", params![workspace, source, failure, repl_agent, repl_participant]).unwrap();
+    }
+    fn rule_count(db: &rusqlite::Connection) -> i64 {
+        db.query_row("SELECT count(*) FROM team_recovery_rules", [], |r| r.get(0)).unwrap_or(0)
+    }
+    fn native_prior(db: &rusqlite::Connection) {
+        db.execute_batch("CREATE TABLE IF NOT EXISTS native_attempt_owners(attempt_id TEXT PRIMARY KEY); INSERT OR IGNORE INTO native_attempt_owners VALUES('prior');").unwrap();
+    }
+    fn empty_engine(dir: &Path) -> std::sync::Arc<crate::engine::Engine> {
+        let journal = crate::journal::Journal::open(dir).unwrap();
+        crate::engine::Engine::new(vec![], journal, dir).unwrap()
+    }
+
+    #[test]
+    fn failure_reason_split_and_notification_once_lead_owner_and_disconnected() {
+        // Lead available: notification goes to the lead exactly once.
+        let (dir, db) = recovery_fixture();
+        db.execute("INSERT INTO participants VALUES('run','lead','lead','command',NULL,'agent-a')", []).unwrap();
+        db.execute("UPDATE attempts SET status='failed',outcome='confirmed_failure' WHERE id='prior'", []).unwrap();
+        let offer = record_offer(&dir, "run", "assignment", "prior", 2000.0).unwrap().unwrap();
+        assert_eq!(offer["failureReason"], "confirmed_failure");
+        assert_eq!(offer["notificationChannel"], "lead");
+        assert_eq!(offer["workspace"], worktree_str(&dir));
+        assert_eq!(offer["proposal"]["participantId"], "worker");
+        assert_eq!(offer["proposal"]["agentId"], "agent-a");
+        let _ = record_offer(&dir, "run", "assignment", "prior", 2001.0).unwrap();
+        let (n, body): (i64, String) = db.query_row("SELECT count(*),body FROM events WHERE kind='recovery_offer' AND recipient='lead'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!(n, 1);
+        assert!(!body.contains("secret prompt"), "notice carries no prompt text: {body}");
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["failure"]["reason"], "confirmed_failure");
+        assert_eq!(parsed["failure"]["status"], "failed");
+        assert_eq!(parsed["options"], json!(["continue_once", "remember_fallback", "pause"]));
+        assert_eq!(parsed["nextAction"], "ask_owner");
+        let deliveries: i64 = db.query_row("SELECT count(*) FROM deliveries d JOIN events e ON e.id=d.event_id WHERE e.kind='recovery_offer' AND d.recipient='lead'", [], |r| r.get(0)).unwrap();
+        assert_eq!(deliveries, 1);
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+        // No lead participant: owner inbox fallback, still exactly once.
+        let (dir, db) = recovery_fixture();
+        let offer = record_offer(&dir, "run", "assignment", "prior", 2000.0).unwrap().unwrap();
+        assert_eq!(offer["failureReason"], "lost_contact");
+        assert_eq!(offer["notificationChannel"], "owner");
+        let _ = record_offer(&dir, "run", "assignment", "prior", 2001.0).unwrap();
+        let notices: i64 = db.query_row("SELECT count(*) FROM events WHERE kind='owner_notice' AND recipient='owner'", [], |r| r.get(0)).unwrap();
+        assert_eq!(notices, 1);
+        let deliveries: i64 = db.query_row("SELECT count(*) FROM deliveries d JOIN events e ON e.id=d.event_id WHERE e.kind='owner_notice' AND d.recipient='owner'", [], |r| r.get(0)).unwrap();
+        assert_eq!(deliveries, 1);
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+        // Lead disconnected (e9 state): owner fallback again.
+        let (dir, db) = recovery_fixture();
+        db.execute("INSERT INTO participants VALUES('run','lead','lead','command',NULL,'agent-a')", []).unwrap();
+        db.execute_batch("CREATE TABLE IF NOT EXISTS e9_lead_state(run_id TEXT PRIMARY KEY, lead TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'active', previous_lead TEXT, abandoned_expires_at REAL, updated REAL NOT NULL); INSERT INTO e9_lead_state VALUES('run','lead',1,'disconnected',NULL,NULL,1000.0);").unwrap();
+        let offer = record_offer(&dir, "run", "assignment", "prior", 2000.0).unwrap().unwrap();
+        assert_eq!(offer["notificationChannel"], "owner");
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn editing_continue_once_same_workspace_with_checkpoint_handoff() {
+        let (dir, db) = recovery_fixture();
+        db.execute_batch("CREATE TABLE IF NOT EXISTS structured_checkpoints(run_id TEXT, assignment_id TEXT, attempt_id TEXT, seq INTEGER, trigger TEXT, created REAL, digest TEXT, evidence TEXT, PRIMARY KEY(run_id, assignment_id, seq)); INSERT INTO structured_checkpoints VALUES('run','assignment','prior',7,'failed',1500.0,'digest42','{}');").unwrap();
+        let reg = registry_e8();
+        let pol = policy_e8("ask", 2, json!([]));
+        let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","attemptId":"prior","action":"continue_once"}), &pol, 2000.0);
+        assert_eq!(status, 202, "{body}");
+        let succ = body["attempt"]["id"].as_str().unwrap().to_string();
+        assert_eq!(body["attempt"]["assignment_revision"], 1);
+        assert_eq!(body["attempt"]["worker"], "worker");
+        assert_eq!(rule_count(&db), 0, "continue_once never saves a rule");
+        let prompt: String = db.query_row("SELECT prompt FROM attempts WHERE id=?", [&succ], |r| r.get(0)).unwrap();
+        assert!(prompt.contains("Recovery handoff"), "{prompt}");
+        assert!(prompt.contains("feat/test"), "{prompt}");
+        assert!(prompt.contains(&worktree_str(&dir)), "{prompt}");
+        assert!(prompt.contains("seq 7"), "{prompt}");
+        assert!(prompt.contains("digest42"), "{prompt}");
+        let (prov_count, revision): (i64, i64) = db.query_row("SELECT (SELECT count(*) FROM dispatch_provenance),(SELECT revision FROM assignments WHERE id='assignment')", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((prov_count, revision), (1, 1), "same provenance and revision, no new worktree/branch");
+        // A late result from the prior attempt is rejected by the CAS.
+        crate::team_dispatch::persist_with_generation(&dir, "run", "prior", Some(1), None, "completed", Some(&json!("late")), std::time::Duration::from_secs(10)).unwrap();
+        let prior_status: String = db.query_row("SELECT status FROM attempts WHERE id='prior'", [], |r| r.get(0)).unwrap();
+        assert_eq!(prior_status, "interrupted");
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn editing_writer_alive_no_evidence_and_confirm_stop() {
+        let (dir, db) = recovery_fixture();
+        db.execute("UPDATE attempts SET status='failed',outcome='confirmed_failure' WHERE id='prior'", []).unwrap();
+        let (pgid, mut child) = live_pgid();
+        insert_process_row(&db, "prior", pgid);
+        let reg = registry_e8();
+        let pol = policy_e8("ask", 2, json!([]));
+        // Owner assertion cannot override a live writer.
+        let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","attemptId":"prior","action":"continue_once","stopStatus":"confirmed_stopped"}), &pol, 2000.0);
+        assert_eq!(status, 409);
+        assert_eq!(body["error"], "recovery_writer_alive");
+        assert_eq!(attempt_count(&db), 1);
+        let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","attemptId":"prior","action":"confirm_stop"}), &pol, 2001.0);
+        assert_eq!(status, 409);
+        assert_eq!(body["error"], "recovery_writer_alive");
+        kill_pgid(pgid, &mut child);
+        let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","attemptId":"prior","action":"confirm_stop"}), &pol, 2002.0);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["offer"]["stopStatus"], "confirmed_stopped");
+        assert_eq!(body["offer"]["stopEvidence"], format!("process_group_absent:{pgid}"));
+        // Confirmed failure alone is insufficient without process evidence.
+        db.execute("DELETE FROM team_execution_processes WHERE attempt_id='prior'", []).unwrap();
+        let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","attemptId":"prior","action":"continue_once"}), &pol, 2003.0);
+        assert_eq!(status, 409);
+        assert_eq!(body["error"], "recovery_stop_unverified");
+        assert_eq!(attempt_count(&db), 1);
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn remember_fallback_requires_exact_scope_then_saves_rule() {
+        let (dir, db) = recovery_fixture();
+        db.execute("UPDATE attempts SET status='failed',outcome='confirmed_failure' WHERE id='prior'", []).unwrap();
+        let reg = registry_e8();
+        let pol = policy_e8("ask", 2, json!([]));
+        let expected = json!({"workspace": worktree_str(&dir), "sourceAgent": "agent-a", "failureReason": "confirmed_failure", "replacementAgent": "agent-b"});
+        let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","attemptId":"prior","action":"remember_fallback","participantId":"alt","agentId":"agent-b"}), &pol, 2000.0);
+        assert_eq!(status, 400);
+        assert_eq!(body["error"], "scope_confirmation_required");
+        assert_eq!(body["scope"], expected);
+        assert_eq!(rule_count(&db), 0);
+        assert_eq!(attempt_count(&db), 1);
+        let mut wrong = expected.clone();
+        wrong["workspace"] = json!("/somewhere/else");
+        let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","attemptId":"prior","action":"remember_fallback","participantId":"alt","agentId":"agent-b","scope":wrong}), &pol, 2001.0);
+        assert_eq!(status, 400);
+        assert_eq!(body["error"], "scope_confirmation_required");
+        assert_eq!(rule_count(&db), 0);
+        assert_eq!(attempt_count(&db), 1);
+        let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","attemptId":"prior","action":"remember_fallback","participantId":"alt","agentId":"agent-b","scope":expected}), &pol, 2002.0);
+        assert_eq!(status, 202, "{body}");
+        assert_eq!(body["attempt"]["worker"], "alt");
+        assert_eq!(body["rule"]["replacementAgent"], "agent-b");
+        assert_eq!(body["rule"]["sourceAgent"], "agent-a");
+        let (repl_agent, repl_participant, created_by): (String, Option<String>, String) = db.query_row("SELECT replacement_agent,replacement_participant,created_by FROM team_recovery_rules", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!((repl_agent.as_str(), repl_participant.as_deref(), created_by.as_str()), ("agent-b", Some("alt"), "owner"));
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pause_blocks_remembered_auto_and_owner_may_continue_from_pause() {
+        let (dir, db) = recovery_fixture();
+        native_prior(&db);
+        let _ = record_offer(&dir, "run", "assignment", "prior", 1500.0).unwrap();
+        insert_rule(&db, &worktree_str(&dir), "agent-a", "lost_contact", "agent-b", Some("alt"));
+        let reg = registry_e8();
+        let pol = policy_e8("ask", 2, json!([]));
+        let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","attemptId":"prior","action":"pause"}), &pol, 2000.0);
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["offer"]["state"], "paused");
+        assert_eq!(body["offer"]["pauseReason"], "owner_paused");
+        let engine = empty_engine(&dir);
+        auto_resume(&engine, &dir, &reg).unwrap();
+        drop(engine);
+        assert_eq!(attempt_count(&db), 1, "paused offers never auto-dispatch");
+        let paused: String = db.query_row("SELECT state FROM team_recovery_offers WHERE attempt_id='prior'", [], |r| r.get(0)).unwrap();
+        assert_eq!(paused, "paused");
+        let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","attemptId":"prior","action":"continue_once"}), &pol, 2100.0);
+        assert_eq!(status, 202, "{body}");
+        assert_eq!(attempt_count(&db), 2);
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn remembered_rule_auto_dispatch_exact_match_only() {
+        // Exact match dispatches once at startup.
+        {
+            let (dir, db) = recovery_fixture();
+            native_prior(&db);
+            let _ = record_offer(&dir, "run", "assignment", "prior", 1500.0).unwrap();
+            insert_rule(&db, &worktree_str(&dir), "agent-a", "lost_contact", "agent-b", Some("alt"));
+            let engine = empty_engine(&dir);
+            auto_resume(&engine, &dir, &registry_e8()).unwrap();
+            drop(engine);
+            assert_eq!(attempt_count(&db), 2);
+            let succ: i64 = db.query_row("SELECT count(*) FROM attempts WHERE replaces_attempt_id='prior' AND worker='alt'", [], |r| r.get(0)).unwrap();
+            assert_eq!(succ, 1);
+            let state: String = db.query_row("SELECT state FROM team_recovery_offers WHERE attempt_id='prior'", [], |r| r.get(0)).unwrap();
+            assert_eq!(state, "successor_created");
+            drop(db);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        // Workspace, source, and failure mismatches never match.
+        for (workspace, source, failure) in [
+            ("/elsewhere".to_string(), "agent-a".to_string(), "lost_contact".to_string()),
+            ("WORKTREE".to_string(), "agent-b".to_string(), "lost_contact".to_string()),
+            ("WORKTREE".to_string(), "agent-a".to_string(), "confirmed_failure".to_string()),
+        ] {
+            let (dir, db) = recovery_fixture();
+            native_prior(&db);
+            let _ = record_offer(&dir, "run", "assignment", "prior", 1500.0).unwrap();
+            let ws = if workspace == "WORKTREE" { worktree_str(&dir) } else { workspace };
+            insert_rule(&db, &ws, &source, &failure, "agent-b", Some("alt"));
+            let engine = empty_engine(&dir);
+            auto_resume(&engine, &dir, &registry_e8()).unwrap();
+            drop(engine);
+            assert_eq!(attempt_count(&db), 1, "mismatched rule {ws} {source} {failure} must not dispatch");
+            let state: String = db.query_row("SELECT state FROM team_recovery_offers WHERE attempt_id='prior'", [], |r| r.get(0)).unwrap();
+            assert_eq!(state, "needs_owner");
+            drop(db);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        // Revoked target: pause with a specific reason, never substitute.
+        {
+            let (dir, db) = recovery_fixture();
+            native_prior(&db);
+            let _ = record_offer(&dir, "run", "assignment", "prior", 1500.0).unwrap();
+            insert_rule(&db, &worktree_str(&dir), "agent-a", "lost_contact", "ghost-agent", None);
+            let engine = empty_engine(&dir);
+            auto_resume(&engine, &dir, &registry_e8()).unwrap();
+            drop(engine);
+            assert_eq!(attempt_count(&db), 1);
+            let (state, reason): (String, Option<String>) = db.query_row("SELECT state,pause_reason FROM team_recovery_offers WHERE attempt_id='prior'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            assert_eq!(state, "paused");
+            assert!(reason.unwrap_or_default().starts_with("rule_target_unavailable"), "specific pause reason recorded");
+            drop(db);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        // Live writer at startup: pause as recovery_writer_alive, no dispatch.
+        {
+            let (dir, db) = recovery_fixture();
+            native_prior(&db);
+            let _ = record_offer(&dir, "run", "assignment", "prior", 1500.0).unwrap();
+            insert_rule(&db, &worktree_str(&dir), "agent-a", "lost_contact", "agent-b", Some("alt"));
+            let (pgid, mut child) = live_pgid();
+            insert_process_row(&db, "prior", pgid);
+            let engine = empty_engine(&dir);
+            auto_resume(&engine, &dir, &registry_e8()).unwrap();
+            drop(engine);
+            kill_pgid(pgid, &mut child);
+            assert_eq!(attempt_count(&db), 1);
+            let (state, reason): (String, Option<String>) = db.query_row("SELECT state,pause_reason FROM team_recovery_offers WHERE attempt_id='prior'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            assert_eq!((state.as_str(), reason.as_deref()), ("paused", Some("recovery_writer_alive")));
+            drop(db);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn read_only_legacy_owner_stop_assertion_still_works() {
+        let dir = std::env::temp_dir().join(format!("team-recovery-ro-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let db = rusqlite::Connection::open(dir.join("teams.sqlite3")).unwrap();
+        db.execute_batch(include_str!("team_schema.sql")).unwrap();
+        let now = 1000.0f64;
+        db.execute("INSERT INTO runs VALUES('run','objective','lead','build',NULL,1,0,'{}',?,?,NULL)", params![now, now]).unwrap();
+        db.execute("INSERT INTO participants VALUES('run','worker','builder','command',NULL,'agent-a')", []).unwrap();
+        db.execute("INSERT INTO assignments VALUES('assignment','run','worker','read things','[]',?,'research',1,'{}')", [now]).unwrap();
+        db.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,task_id,created,updated,worker,authorization_generation,outcome) VALUES('prior','run','assignment',1,'req-prior','prompt','research','interrupted','task-prior',?,?,'worker',1,'uncertain')", params![now, now]).unwrap();
+        // No team_execution_processes row at all: read-only keeps the legacy
+        // owner-asserted stop behavior and must not require process evidence.
+        let reg = vec![json!({"id":"agent-a","type":"command","command":"/bin/true","communication":"poll","readOnly":{"args":["-s"]}})];
+        let pol = policy_e8("ask", 1, json!([]));
+        let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","attemptId":"prior","action":"continue_once","stopStatus":"confirmed_stopped"}), &pol, 2000.0);
+        assert_eq!(status, 202, "{body}");
+        assert_eq!(body["attempt"]["worker"], "worker");
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn duplicate_continue_once_creates_single_successor() {
+        let (dir, db) = recovery_fixture();
+        let reg = registry_e8();
+        let pol = policy_e8("ask", 2, json!([]));
+        let body = json!({"assignmentId":"assignment","attemptId":"prior","action":"continue_once"});
+        let (s1, b1) = decide_with_policy(&dir, &reg, "run", &body, &pol, 2000.0);
+        let (s2, b2) = decide_with_policy(&dir, &reg, "run", &body, &pol, 2001.0);
+        assert_eq!((s1, s2), (202, 200), "{b1} {b2}");
+        assert_eq!(b1["attempt"]["id"], b2["attempt"]["id"]);
+        assert_eq!(b2["duplicate"], true);
+        let successors: i64 = db.query_row("SELECT count(*) FROM attempts WHERE replaces_attempt_id='prior'", [], |r| r.get(0)).unwrap();
+        assert_eq!(successors, 1);
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cancelled_offer_is_final_with_cancelled_failure_reason() {
+        let (dir, db) = recovery_fixture();
+        db.execute("UPDATE attempts SET status='cancelled',outcome='cancelled' WHERE id='prior'", []).unwrap();
+        let offer = record_offer(&dir, "run", "assignment", "prior", 2000.0).unwrap().unwrap();
+        assert_eq!(offer["state"], "cancelled");
+        assert_eq!(offer["failureReason"], "cancelled");
+        let reg = registry_e8();
+        let pol = policy_e8("ask", 2, json!([]));
+        let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","attemptId":"prior","action":"continue_once"}), &pol, 2001.0);
+        assert_eq!(status, 409);
+        assert_eq!(body["error"], "recovery_cancelled");
+        let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","attemptId":"prior","action":"pause"}), &pol, 2002.0);
+        assert_eq!(status, 409);
+        assert_eq!(body["error"], "recovery_cancelled");
+        assert_eq!(attempt_count(&db), 1);
         drop(db);
         std::fs::remove_dir_all(&dir).unwrap();
     }
