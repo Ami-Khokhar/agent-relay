@@ -376,7 +376,7 @@ fn attempt_count(root: &Root, run: &str) -> i64 {
 }
 
 #[test]
-fn approved_successor_continues_same_workspace_after_verified_stop() {
+fn started_failed_command_cannot_be_replaced_without_stop_evidence() {
     let root = Root::new("happy");
     let python = python3();
     let a_script = root.script(
@@ -417,7 +417,7 @@ print("B_FINISHED_BOTH_EDITS")
         .to_string(),
     )
     .unwrap();
-    let mut server = Server::start(root.path(), &registry);
+    let server = Server::start(root.path(), &registry);
     let run = create_build_run(
         &server,
         json!([{"id": "a", "agentId": "a-agent"}, {"id": "b", "agentId": "b-agent"}]),
@@ -499,7 +499,7 @@ print("B_FINISHED_BOTH_EDITS")
 }
 
 #[test]
-fn remembered_fallback_rule_applies_to_exact_workspace_only_after_restart() {
+fn remembered_fallback_requires_verified_stop() {
     let root = Root::new("rule");
     let python = python3();
     let a_script = root.script(
@@ -542,7 +542,7 @@ print("B_AUTO_FINISHED")
         json!({"version": 1, "policies": {"global": {"changes": {"recovery": {"mode": "ask", "maxRetries": 3, "fallbackAgents": []}}, "expiresAt": null}}, "proposals": []}).to_string(),
     )
     .unwrap();
-    let mut server = Server::start(root.path(), &registry);
+    let server = Server::start(root.path(), &registry);
     let people = json!([{"id": "a", "agentId": "a-agent"}, {"id": "b", "agentId": "b-agent"}]);
     let run1 = create_build_run(&server, people.clone());
     let (assignment1, a1) = assign_and_dispatch(&server, &root, &run1, "a", "req-a1");
@@ -583,7 +583,6 @@ print("B_AUTO_FINISHED")
     assert_eq!(rules, 0, "unverified stop must not persist a fallback rule");
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn detached_live_writer_blocks_recovery_when_recorded_group_is_absent() {
     let root = Root::new("live");
@@ -596,7 +595,7 @@ with (wt / "work.txt").open("a") as f:
     f.write("slow-edit\n")
 child = subprocess.Popen([sys.executable, "-c", "import pathlib,sys,time,os; p=pathlib.Path(sys.argv[1]); (p/'detached.pid').write_text(str(os.getpid())); deadline=time.time()+90\nwhile time.time()<deadline:\n with (p/'detached.writes').open('a') as f: f.write('x'); f.flush()\n time.sleep(.05)", str(wt)], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 (wt / "slow.started").write_text(str(child.pid))
-time.sleep(60)
+sys.exit(1)
 "#,
     );
     let registry = root.path().join("agents.json");
@@ -631,16 +630,15 @@ time.sleep(60)
     wait_until(
         || {
             pgid = process_pgid(&root, &prior).unwrap_or(0);
-            pgid > 1 && group_alive(pgid)
+            pgid > 1
         },
-        "recorded live process group",
+        "recorded process group",
     );
-    struct Cleanup(i32, i32);
+    struct Cleanup(i32);
     impl Drop for Cleanup {
         fn drop(&mut self) {
             unsafe {
-                libc::kill(-self.0, libc::SIGKILL);
-                libc::kill(self.1, libc::SIGKILL);
+                libc::kill(self.0, libc::SIGKILL);
             }
         }
     }
@@ -648,31 +646,18 @@ time.sleep(60)
         .unwrap()
         .parse()
         .unwrap();
-    let _cleanup = Cleanup(pgid, descendant);
+    assert!(descendant > 1);
+    let _cleanup = Cleanup(descendant);
     wait_until(
         || unsafe { libc::kill(descendant, 0) == 0 },
         "detached writer to start",
     );
-    // Relay loses contact while the local writer is still alive.
-    server.restart();
+    wait_attempt_status(&server, &run, &prior, "failed");
     let offer = wait_offer(&server, &run, &prior);
-    assert_eq!(offer["failureReason"], "lost_contact");
+    assert_eq!(offer["failureReason"], "confirmed_failure");
     assert_eq!(offer["notificationChannel"], "owner");
-    assert!(group_alive(pgid), "worker survived relay loss on macOS");
-    // While the recorded group is live, refuse both confirmation and replacement.
-    for action in ["confirm_stop", "continue_once"] {
-        let (status, refused) = post(
-            server.port(),
-            &format!("/v1/teams/{run}/recovery"),
-            json!({"assignmentId": assignment, "attemptId": prior, "action": action, "stopStatus": "confirmed_stopped"}),
-        );
-        assert_eq!(status, 409, "{action}: {refused}");
-        assert_eq!(refused["error"], "recovery_writer_alive", "{action}: {refused}");
-        assert_eq!(attempt_count(&root, &run), 1);
-    }
-    // The recorded group disappears while its detached descendant keeps writing.
-    unsafe { libc::kill(-pgid, libc::SIGKILL); }
-    wait_until(|| !group_alive(pgid), "recorded worker group to disappear");
+    assert!(!group_alive(pgid), "completed worker group should be reaped");
+    // The command's process group is gone, but its detached descendant keeps writing.
     wait_until(
         || fs::metadata(worktree.join("detached.writes")).is_ok(),
         "detached writer to write",
@@ -726,6 +711,51 @@ time.sleep(60)
     assert_eq!(status, 409, "{refused}");
     assert_eq!(refused["error"], "recovery_cancelled");
     assert_eq!(attempt_count(&root, &run), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn live_recorded_group_blocks_confirm_stop_and_replacement() {
+    let root = Root::new("live-group");
+    let python = python3();
+    let slow = root.script(
+        "worker_slow.py",
+        "import os, pathlib, time\npathlib.Path(os.getcwd(), 'started').write_text(str(os.getpid()))\ntime.sleep(60)\n",
+    );
+    let registry = root.path().join("agents.json");
+    fs::write(
+        &registry,
+        json!({"agents": [{"id": "a-agent", "type": "command", "command": python, "args": [slow.to_string_lossy()], "cwd": root.path().to_string_lossy(), "allowedRoots": [root.path().to_string_lossy()], "communication": "poll", "harness": "harness-a", "provider": "local", "model": "model-a"}]}).to_string(),
+    ).unwrap();
+    let mut server = Server::start(root.path(), &registry);
+    let run = create_build_run(&server, json!([{"id": "a", "agentId": "a-agent"}]));
+    let (assignment, prior) = assign_and_dispatch(&server, &root, &run, "a", "req-live");
+    let mut pgid = 0;
+    wait_until(
+        || {
+            pgid = process_pgid(&root, &prior).unwrap_or(0);
+            pgid > 1 && group_alive(pgid)
+        },
+        "recorded live process group",
+    );
+    struct Cleanup(i32);
+    impl Drop for Cleanup {
+        fn drop(&mut self) { unsafe { libc::kill(-self.0, libc::SIGKILL); } }
+    }
+    let _cleanup = Cleanup(pgid);
+    server.restart();
+    let offer = wait_offer(&server, &run, &prior);
+    assert_eq!(offer["failureReason"], "lost_contact");
+    for action in ["confirm_stop", "continue_once"] {
+        let (status, refused) = post(
+            server.port(),
+            &format!("/v1/teams/{run}/recovery"),
+            json!({"assignmentId": assignment, "attemptId": prior, "action": action}),
+        );
+        assert_eq!(status, 409, "{action}: {refused}");
+        assert_eq!(refused["error"], "recovery_writer_alive", "{action}: {refused}");
+        assert_eq!(attempt_count(&root, &run), 1);
+    }
 }
 
 #[test]
