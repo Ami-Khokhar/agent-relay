@@ -342,7 +342,11 @@ writer's local process group must be verified stopped using the shared
 EPERM, dead only on ESRCH): dead persists `confirmed_stopped` with
 `process_group_absent:<pgid>` evidence; alive returns
 `409 recovery_writer_alive`; no evidence or an invalid recorded pgid
-(`<= 1`) returns `409 recovery_stop_unverified`. Owner-asserted `stopStatus`, `isolate`,
+(`<= 1`) returns `409 recovery_stop_unverified`, except a failed attempt
+that never received a task id and never recorded a process, which is
+treated as never started. Workspace revalidation uses the provenance
+source checkout, because managed worktrees live under relay state rather
+than `allowedRoots`. Owner-asserted `stopStatus`, `isolate`,
 and a `confirmed_failure` outcome alone are never sufficient for editing;
 `confirm_stop` runs the same verification (200 when verified, else the
 409s above). Read-only assignments keep the legacy owner-asserted stop.

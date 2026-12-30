@@ -316,8 +316,8 @@ fn apply_remembered_rules(
             let purpose = attempt["purpose"].as_str().or_else(|| assignment_obj.and_then(|a| a["purpose"].as_str())).unwrap_or("");
             let editing = ["prototype", "implementation"].contains(&purpose);
             let revision = attempt["assignment_revision"].as_i64().or_else(|| assignment_obj.and_then(|a| a["revision"].as_i64()));
-            let worktree = view["provenance"].as_array().and_then(|xs| xs.iter().find(|v| v["assignment_id"] == assignment && revision.is_some_and(|r| v["assignment_revision"] == r))).and_then(|v| v["worktree"].as_str());
-            if let Err((_code, err)) = validate_target(&view, registry, participant, purpose, None, None, worktree) {
+            let (worktree, source_repo) = provenance_paths(&view, &assignment, revision);
+            if let Err((_code, err)) = validate_target(&view, registry, participant, purpose, None, None, worktree, source_repo) {
                 let code = err["error"].as_str().unwrap_or("invalid_target");
                 let reason = if code == "workspace_not_allowed" { "workspace_not_allowed".to_string() } else { format!("rule_target_unavailable:{code}") };
                 pause(&reason);
@@ -336,21 +336,13 @@ fn apply_remembered_rules(
                 continue;
             }
             if editing {
-                match check_process_stop(&db, &attempt_id) {
-                    StopCheck::Dead => {
-                        if verify_editing_stop(state, &run, &assignment, &attempt_id, now).is_err() {
-                            pause("recovery_stop_unverified");
-                            continue;
-                        }
-                    }
-                    StopCheck::Alive(_) => {
-                        pause("recovery_writer_alive");
-                        continue;
-                    }
-                    StopCheck::NoEvidence => {
-                        pause("recovery_stop_unverified");
-                        continue;
-                    }
+                if let Some((_, err)) = editing_stop_error(&db, &attempt_id) {
+                    pause(err["error"].as_str().unwrap_or("recovery_stop_unverified"));
+                    continue;
+                }
+                if verify_editing_stop(state, &run, &assignment, &attempt_id, now).is_err() {
+                    pause("recovery_stop_unverified");
+                    continue;
                 }
             } else {
                 let stop_ok = ["confirmed_stopped", "isolated"].contains(&offer["stopStatus"].as_str().unwrap_or("")) || attempt["outcome"] == "confirmed_failure";
@@ -630,10 +622,18 @@ fn check_process_stop(db: &rusqlite::Connection, attempt: &str) -> StopCheck {
         }
     }
 }
+fn never_started_db(db: &rusqlite::Connection, attempt: &str) -> bool {
+    db.query_row(
+        "SELECT status, task_id FROM attempts WHERE id=?",
+        [attempt],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+    ).ok().is_some_and(|(status, task)| task.is_none() && status == "failed")
+}
 fn editing_stop_error(db: &rusqlite::Connection, attempt: &str) -> Option<(u16, Value)> {
     match check_process_stop(db, attempt) {
         StopCheck::Dead => None,
         StopCheck::Alive(pgid) => Some((409, json!({"error":"recovery_writer_alive","message":"A process from the prior writer's local process group is still alive; stop is not proven.","pgid":pgid}))),
+        StopCheck::NoEvidence if never_started_db(db, attempt) => None,
         StopCheck::NoEvidence => Some((409, json!({"error":"recovery_stop_unverified","message":"No local execution evidence exists for this attempt; a writable successor requires a verified stopped process group."}))),
     }
 }
@@ -654,6 +654,14 @@ pub fn verify_editing_stop(state: &Path, run: &str, assignment: &str, prior: &st
             Ok(label)
         }
         (_, Some("writer_alive")) => Err((409, json!({"error":"recovery_writer_alive","message":"A process from the prior writer's local process group is still alive; stop is not proven.","pgid":evidence["pgid"]}))),
+        (_, Some("no_process_evidence")) if crate::team_db::open_read(&path).ok().is_some_and(|db| never_started_db(&db, prior)) => {
+            let label = "never_started".to_string();
+            if let Ok(w) = crate::team_db::open_write(&path) {
+                let _ = ensure_schema_tx(&w);
+                let _ = w.execute("UPDATE team_recovery_offers SET stop_status='confirmed_stopped',stop_evidence=?,updated=? WHERE attempt_id=?", params![label, now, prior]);
+            }
+            Ok(label)
+        }
         _ => Err((409, json!({"error":"recovery_stop_unverified","message":"No local execution evidence exists for this attempt; a writable successor requires a verified stopped process group."}))),
     }
 }
@@ -803,9 +811,12 @@ fn resolve_participant<'a>(view: &'a Value, participant_id: Option<&str>, agent_
     if let Some(aid) = agent_id { return parts.iter().find(|p| p["agentId"] == aid); }
     None
 }
-fn workspace_allowed(entry: &Value, worktree: Option<&str>) -> bool {
-    let Some(wt) = worktree else { return true };
-    let w = Path::new(wt);
+fn workspace_allowed(entry: &Value, worktree: Option<&str>, source_repo: Option<&str>) -> bool {
+    // Managed worktrees live under relay state, not allowedRoots. Dispatch already
+    // authorized the source checkout, so recovery revalidates that source.
+    let target = source_repo.filter(|s| !s.is_empty()).or(worktree);
+    let Some(path) = target else { return true };
+    let w = Path::new(path);
     if !w.is_absolute() { return false; }
     let roots: Vec<String> = entry["allowedRoots"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
     let check = |root: &str| -> bool {
@@ -816,7 +827,11 @@ fn workspace_allowed(entry: &Value, worktree: Option<&str>) -> bool {
     if let Some(cwd) = entry["cwd"].as_str() { return check(cwd); }
     true
 }
-fn validate_target(view: &Value, registry: &[Value], participant: &Value, purpose: &str, expected_provider: Option<&str>, expected_model: Option<&str>, provenance_worktree: Option<&str>) -> Result<(Value, Option<Value>, String, Option<String>, Option<String>), (u16, Value)> {
+fn provenance_paths<'a>(view: &'a Value, assignment: &str, revision: Option<i64>) -> (Option<&'a str>, Option<&'a str>) {
+    let prov = view["provenance"].as_array().and_then(|xs| xs.iter().find(|v| v["assignment_id"] == assignment && revision.is_some_and(|r| v["assignment_revision"] == r)));
+    (prov.and_then(|v| v["worktree"].as_str()), prov.and_then(|v| v["source_repo"].as_str()))
+}
+fn validate_target(view: &Value, registry: &[Value], participant: &Value, purpose: &str, expected_provider: Option<&str>, expected_model: Option<&str>, provenance_worktree: Option<&str>, provenance_source: Option<&str>) -> Result<(Value, Option<Value>, String, Option<String>, Option<String>), (u16, Value)> {
     let pid = participant["id"].as_str().unwrap_or("");
     let agent_id = participant["agentId"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| err409("agent_not_configured", "Target participant has no configured agent"))?;
     let entry = registry.iter().find(|v| v["id"] == agent_id || v["agentId"] == agent_id).ok_or_else(|| err409("agent_not_configured", "Target agent is not in the registry"))?.clone();
@@ -833,7 +848,7 @@ fn validate_target(view: &Value, registry: &[Value], participant: &Value, purpos
         if let Some(m) = crate::engine::read_only_refusal(&entry) { return Err((400, json!({"error":"read_only_unsupported","message":m}))); }
         if let Some(m) = crate::engine::cwd_required(&entry, None) { return Err((400, json!({"error":"cwd_required","message":m}))); }
     }
-    if !workspace_allowed(&entry, provenance_worktree) { return Err(err409("workspace_not_allowed", "Successor workspace is outside the target agent's allowed roots")); }
+    if !workspace_allowed(&entry, provenance_worktree, provenance_source) { return Err(err409("workspace_not_allowed", "Successor workspace is outside the target agent's allowed roots")); }
     let provider = entry["provider"].as_str().or_else(|| entry["providerId"].as_str()).map(str::to_string);
     let model = participant["model"].as_str().or_else(|| entry["model"].as_str()).map(str::to_string);
     if let Some(ep) = expected_provider { if provider.as_deref() != Some(ep) { return Err(err409("provider_mismatch", "Requested provider is not the target participant's declared provider")); } }
@@ -898,7 +913,7 @@ fn create_successor(state: &Path, run: &str, assignment: &str, prior_attempt: &s
         let worktree = prov["worktree"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| err409("worktree_required", "Editing recovery requires the original worktree"))?;
         if !Path::new(worktree).is_dir() { return Err(err409("workspace_missing", "The original worktree for this assignment no longer exists")); }
     }
-    let (entry, role, communication, provider, model) = validate_target(&view, registry, &p, prior["purpose"].as_str().unwrap_or(""), expected_provider, expected_model, provenance.as_ref().and_then(|v| v["worktree"].as_str()))?;
+    let (entry, role, communication, provider, model) = validate_target(&view, registry, &p, prior["purpose"].as_str().unwrap_or(""), expected_provider, expected_model, provenance.as_ref().and_then(|v| v["worktree"].as_str()), provenance.as_ref().and_then(|v| v["source_repo"].as_str()))?;
     let agent_id = entry["id"].as_str().or_else(|| entry["agentId"].as_str()).unwrap_or("").to_string();
     let prompt = crate::team_prompt::build(&view, &a, &p, &communication, role.as_ref()).map_err(|e| (500, json!({"error":"internal_error","message":e})))?;
     let prompt = if editing_purpose {
@@ -2085,6 +2100,29 @@ mod tests {
         assert_eq!(status, 409, "{body}");
         assert_eq!(body["error"], "recovery_stop_unverified");
         assert_eq!(attempt_count(&db), 1);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn never_started_failed_attempt_can_continue_without_process_row() {
+        let (dir, db) = recovery_fixture();
+        db.execute("DELETE FROM team_execution_processes WHERE attempt_id='prior'", []).unwrap();
+        db.execute("UPDATE attempts SET status='failed',outcome='confirmed_failure',task_id=NULL WHERE id='prior'", []).unwrap();
+        let (status, body) = decide_with_policy(&dir, &registry_e8(), "run", &json!({"assignmentId":"assignment","attemptId":"prior","action":"continue_once"}), &policy_e8("ask", 2, json!([])), 2000.0);
+        assert_eq!(status, 202, "{body}");
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn managed_worktree_is_allowed_when_source_repo_is_allowed() {
+        let (dir, db) = recovery_fixture();
+        let source = dir.join("source");
+        let reg = vec![json!({"id":"agent-a","type":"command","command":"/bin/true","communication":"poll","allowedRoots":[source.to_str().unwrap()]})];
+        let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","attemptId":"prior","action":"continue_once"}), &policy_e8("ask", 2, json!([])), 2000.0);
+        assert_eq!(status, 202, "{body}");
+        assert_eq!(body["attempt"]["assignment_revision"], 1);
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }
