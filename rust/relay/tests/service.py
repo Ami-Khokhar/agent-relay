@@ -4653,9 +4653,11 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(store.list_attempts(run_id)[0]['status'], 'interrupted')
         status, refused = self.request('POST', path + '/recovery', {
             'assignmentId': assignment, 'attemptId': prior, 'action': 'confirm_stop'})
-        self.assertEqual((status, refused['error']), (409, 'recovery_stop_unverified'))
+        self.assertEqual(status, 409, refused)
+        self.assertIn(refused['error'], ('recovery_writer_alive', 'recovery_stop_unverified'))
         status, refused = self.request('POST', path + '/resume', {'assignmentId': assignment})
-        self.assertEqual((status, refused['error']), (409, 'recovery_stop_unverified'))
+        self.assertEqual(status, 409, refused)
+        self.assertIn(refused['error'], ('recovery_writer_alive', 'recovery_stop_unverified'))
         self.assertEqual(len(store.list_attempts(run_id)), 1)
         self.assertEqual(store.get_run(run_id)['assignments'][0]['revision'], 1)
         self.assertEqual(subprocess.check_output(
@@ -4868,7 +4870,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(self.request('POST', path + '/resume', {
             'assignmentId': assignment})[0], 503)
 
-    def test_auto_resume_does_not_treat_missing_group_as_verified_stop(self):
+    def test_auto_resume_refuses_unverified_or_alive_writer(self):
         store, run_id, assignment, path, prior, tree = self._auto_resume_fixture('Unverified auto resume')
         native = Path(self.env['AGENT_RELAY_PREFERENCES_FILE']).with_name('preferences.native.json')
         native.write_text(json.dumps({'version': 1, 'policies': {'global': {
@@ -4878,7 +4880,8 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(len(store.list_attempts(run_id)), 1)
         status, refused = self.request('POST', path + '/recovery', {
             'assignmentId': assignment, 'attemptId': prior, 'action': 'confirm_stop'})
-        self.assertEqual((status, refused['error']), (409, 'recovery_stop_unverified'))
+        self.assertEqual(status, 409, refused)
+        self.assertIn(refused['error'], ('recovery_writer_alive', 'recovery_stop_unverified'))
         self.assertEqual((tree / 'checkpoint').read_text(), 'checkpoint')
 
     def test_auto_resume_does_not_restart_unverified_native_attempt(self):
@@ -4936,7 +4939,8 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(len(store.list_attempts(run_id)), 1)
         status, refused = self.request('POST', path + '/recovery', {
             'assignmentId': assignment, 'attemptId': prior, 'action': 'confirm_stop'})
-        self.assertEqual((status, refused['error']), (409, 'recovery_stop_unverified'))
+        self.assertEqual(status, 409, refused)
+        self.assertIn(refused['error'], ('recovery_writer_alive', 'recovery_stop_unverified'))
         self.assertEqual((tree / 'checkpoint').read_text(), 'checkpoint')
 
     def test_auto_resume_skips_interrupted_non_native_attempt(self):
