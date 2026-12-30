@@ -129,7 +129,7 @@ fn ensure_offer_for_settled_attempt(state: &Path, run: &str, attempt: &str, now:
     let row: Option<(String, String, Option<f64>)> = db.query_row(
         "SELECT assignment_id,status,superseded_at FROM attempts WHERE id=? AND run_id=?",
         params![attempt, run],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     ).ok();
     let Some((assignment, status, superseded)) = row else { return };
     if superseded.is_some() { return; }
@@ -372,19 +372,20 @@ pub fn submit_prepared(engine: &Arc<Engine>, state: &Path, registry: &[Value], r
                         && v["assignment_revision"] == attempt["assignment_revision"]
                 })
             });
-            let handoff_workspace: Option<(String, String, String)> = crate::team_db::open_read(state.join("teams.sqlite3")).ok().and_then(|db| db.query_row(
-                "SELECT w.worktree,w.source_repo,w.branch FROM team_handoff_workspaces w JOIN team_handoff_requests h ON h.successor_id=w.attempt_id AND h.snapshot_id=w.snapshot_id JOIN attempts a ON a.id=w.attempt_id AND a.run_id=h.run_id AND a.assignment_id=h.assignment_id AND a.replaces_attempt_id=h.prior_id WHERE w.attempt_id=? AND h.state='successor_created' AND a.status='preparing' AND EXISTS(SELECT 1 FROM attempts prior JOIN team_recovery_offers o ON o.attempt_id=prior.id WHERE prior.id=h.prior_id AND prior.status NOT IN ('cancelled','completed') AND o.state='successor_created' AND o.side_effect_status IN ('none','reconciled_not_performed'))", [id],
+            let handoff_workspace: Option<(String, String, String, String)> = crate::team_db::open_read(state.join("teams.sqlite3")).ok().and_then(|db| db.query_row(
+                "SELECT w.worktree,w.source_repo,w.branch,h.prior_id FROM team_handoff_workspaces w JOIN team_handoff_requests h ON h.successor_id=w.attempt_id AND h.snapshot_id=w.snapshot_id JOIN attempts a ON a.id=w.attempt_id AND a.run_id=h.run_id AND a.assignment_id=h.assignment_id AND a.replaces_attempt_id=h.prior_id WHERE w.attempt_id=? AND h.state='successor_created' AND a.status='preparing' AND EXISTS(SELECT 1 FROM attempts prior JOIN team_recovery_offers o ON o.attempt_id=prior.id WHERE prior.id=h.prior_id AND prior.status NOT IN ('cancelled','completed') AND o.state='successor_created' AND o.side_effect_status IN ('none','reconciled_not_performed'))", [id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             ).ok());
             if request.starts_with("handoff:") {
-                let Some((tree, source, branch)) = handoff_workspace.as_ref() else {
+                let Some((tree, source, branch, prior_id)) = handoff_workspace.as_ref() else {
                     return fail(409, "handoff_workspace_missing", "The authorized handoff workspace is unavailable");
                 };
                 let managed = std::fs::canonicalize(state.join("worktrees"));
                 let canonical_tree = std::fs::canonicalize(tree);
                 let canonical_source = std::fs::canonicalize(source);
-                let original_source = provenance.and_then(|v| v["source_repo"].as_str()).and_then(|p| std::fs::canonicalize(p).ok());
-                let original_tree = provenance.and_then(|v| v["worktree"].as_str()).and_then(|p| std::fs::canonicalize(p).ok());
+                let prior_workspace = crate::team_db::open_read(state.join("teams.sqlite3")).ok().and_then(|db| crate::team_snapshot::attempt_workspace(&db, run, assignment, prior_id).ok());
+                let original_source = prior_workspace.as_ref().and_then(|v| std::fs::canonicalize(&v.1).ok());
+                let original_tree = prior_workspace.as_ref().and_then(|v| std::fs::canonicalize(&v.0).ok());
                 let branch_ok = std::process::Command::new("git").args(["-C", tree, "symbolic-ref", "--quiet", "--short", "HEAD"]).output().ok().is_some_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == branch);
                 if !branch_ok || !matches!((&managed, &canonical_tree, &canonical_source), (Ok(root), Ok(tree), Ok(source)) if tree.starts_with(root) && tree != source && Some(tree) != original_tree.as_ref() && Some(source) == original_source.as_ref() && tree.is_dir() && source.is_dir()) {
                     return fail(409, "handoff_workspace_invalid", "The authorized handoff workspace is invalid");

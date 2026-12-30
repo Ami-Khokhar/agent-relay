@@ -22,12 +22,40 @@ fn internal(e: impl ToString) -> (u16, Value) {
         json!({"error":"internal_error","message":e.to_string()}),
     )
 }
+struct RestoredWorktree<'a> {
+    source: &'a str,
+    tree: &'a str,
+    branch: &'a str,
+    committed: bool,
+}
+impl Drop for RestoredWorktree<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let removed = std::process::Command::new("git")
+                .args([
+                    "-C",
+                    self.source,
+                    "worktree",
+                    "remove",
+                    "--force",
+                    self.tree,
+                ])
+                .status();
+            if removed.is_ok_and(|s| s.success()) {
+                let _ = std::process::Command::new("git")
+                    .args(["-C", self.source, "branch", "-D", self.branch])
+                    .status();
+            }
+        }
+    }
+}
 fn run_request(
     state: &Path,
     registry: &[Value],
     run: &str,
     body: &Value,
 ) -> Result<(u16, Value), (u16, Value)> {
+    crate::team_lead_loss::check_dispatch_allowed(state, run, body, now())?;
     let assignment = body["assignmentId"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -92,21 +120,8 @@ fn run_request(
             )
         })?;
     let pid = p["id"].as_str().unwrap_or("");
-    let prov = view["provenance"]
-        .as_array()
-        .and_then(|v| {
-            v.iter().find(|p| {
-                p["assignment_id"] == assignment
-                    && p["assignment_revision"] == prior["assignment_revision"]
-            })
-        })
-        .ok_or_else(|| {
-            error(
-                409,
-                "worktree_required",
-                "Original workspace provenance is missing",
-            )
-        })?;
+    let (prior_tree, prior_source, prior_branch) =
+        crate::team_snapshot::attempt_workspace(&db, run, assignment, prior_id)?;
     let (target_entry, _, _, provider, model) = crate::team_recovery::validate_target(
         &view,
         registry,
@@ -114,8 +129,8 @@ fn run_request(
         a["purpose"].as_str().unwrap_or(""),
         None,
         None,
-        prov["worktree"].as_str(),
-        prov["source_repo"].as_str(),
+        Some(&prior_tree),
+        Some(&prior_source),
     )?;
     if !body["checkpointId"].is_null()
         && body["checkpointId"]
@@ -163,7 +178,7 @@ fn run_request(
         .or_else(|| target_entry["harness"].as_str())
         .or_else(|| target_entry["type"].as_str())
         .unwrap_or("command");
-    let scope = json!({"sourceAgent":source_agent,"replacementAgent":agent,"harness":harness,"provider":provider,"model":model,"reason":"handoff","location":"isolated_snapshot","sourceRepo":prov["source_repo"],"worktree":prov["worktree"],"targetFingerprint":target_json});
+    let scope = json!({"sourceAgent":source_agent,"replacementAgent":agent,"harness":harness,"provider":provider,"model":model,"reason":"handoff","location":"isolated_snapshot","sourceRepo":prior_source,"worktree":prior_tree,"branch":prior_branch,"targetFingerprint":target_json});
     let t = now();
     crate::team_recovery::record_offer(state, run, assignment, prior_id, t)
         .map_err(internal)?
@@ -187,7 +202,7 @@ fn run_request(
     }
     let id = uuid::Uuid::new_v4().to_string();
     tx.execute("INSERT INTO team_handoff_requests(id,run_id,assignment_id,prior_id,participant_id,agent_id,snapshot_id,target_json,scope_json,snapshot_commit,state,created) VALUES(?,?,?,?,?,?,?,?,?,?,'needs_owner',?)",params![id,run,assignment,prior_id,pid,agent,snapshot,target_json,scope.to_string(),snapshot_commit,t]).map_err(internal)?;
-    let notice = json!({"kind":"handoff_request","requestId":id,"assignmentId":assignment,"attemptId":prior_id,"agentId":agent,"checkpointId":snapshot,"snapshotCommit":snapshot_commit,"location":"isolated_snapshot","originalWorktree":prov["worktree"],"warning":"Later edits may exist in the original workspace.","options":["continue_once","remember_fallback","pause"]}).to_string();
+    let notice = json!({"kind":"handoff_request","requestId":id,"assignmentId":assignment,"attemptId":prior_id,"agentId":agent,"checkpointId":snapshot,"snapshotCommit":snapshot_commit,"location":"isolated_snapshot","originalWorktree":prior_tree,"warning":"Later edits may exist in the original workspace.","options":["continue_once","remember_fallback","pause"]}).to_string();
     let event_id = uuid::Uuid::new_v4().to_string();
     tx.execute("INSERT INTO events(id,run_id,kind,actor,recipient,assignment_id,body,created) VALUES(?,?,'owner_notice','relay','owner',?,?,?)",params![event_id,run,assignment,notice,t]).map_err(internal)?;
     tx.execute(
@@ -361,18 +376,20 @@ fn run_decide(
                 "Target authorization changed",
             )
         })?;
-    let prov = view["provenance"]
-        .as_array()
-        .and_then(|v| {
-            v.iter().find(|p| {
-                p["assignment_id"] == assignment
-                    && p["assignment_revision"] == prior["assignment_revision"]
-            })
-        })
-        .ok_or_else(|| error(409, "worktree_required", "Workspace provenance missing"))?;
-    let source = prov["source_repo"]
-        .as_str()
-        .ok_or_else(|| error(409, "worktree_required", "Source repository missing"))?;
+    let (prior_tree, prior_source, prior_branch) =
+        crate::team_snapshot::attempt_workspace(&db, run, &assignment, &prior_id)?;
+    let source = prior_source.as_str();
+    let scope: Value = serde_json::from_str(&scope_json).map_err(internal)?;
+    if scope["worktree"] != prior_tree
+        || scope["sourceRepo"] != prior_source
+        || scope["branch"] != prior_branch
+    {
+        return Err(error(
+            409,
+            "handoff_scope_changed",
+            "Prior workspace changed since the request",
+        ));
+    }
     let (entry, role, communication, provider, model) = crate::team_recovery::validate_target(
         &view,
         registry,
@@ -380,7 +397,7 @@ fn run_decide(
         a["purpose"].as_str().unwrap_or(""),
         None,
         None,
-        prov["worktree"].as_str(),
+        Some(&prior_tree),
         Some(source),
     )?;
     if format!(
@@ -398,6 +415,29 @@ fn run_decide(
             "Target configuration changed since approval was requested",
         ));
     }
+    let source_agent = view["participants"]
+        .as_array()
+        .and_then(|ps| {
+            ps.iter().find(|p| {
+                p["id"] == prior["worker"]
+                    || (prior["worker"].is_null() && p["id"] == a["participant_id"])
+            })
+        })
+        .and_then(|p| p["agentId"].as_str())
+        .unwrap_or("");
+    let harness = p["harness"]
+        .as_str()
+        .or_else(|| entry["harness"].as_str())
+        .or_else(|| entry["type"].as_str())
+        .unwrap_or("command");
+    let expected_scope = json!({"sourceAgent":source_agent,"replacementAgent":agent,"harness":harness,"provider":provider,"model":model,"reason":"handoff","location":"isolated_snapshot","sourceRepo":prior_source,"worktree":prior_tree,"branch":prior_branch,"targetFingerprint":target_json});
+    if scope != expected_scope {
+        return Err(error(
+            409,
+            "handoff_scope_changed",
+            "Handoff authorization scope changed",
+        ));
+    }
     let point = crate::team_snapshot::resolve_for_attempt(
         state,
         run,
@@ -413,6 +453,12 @@ fn run_decide(
         .as_str()
         .ok_or_else(|| error(500, "internal_error", "Restored workspace missing"))?;
     let branch = restored["branch"].as_str().unwrap_or("");
+    let mut cleanup = RestoredWorktree {
+        source,
+        tree,
+        branch,
+        committed: false,
+    };
     let prompt =
         crate::team_prompt::build(&view, a, p, &communication, role.as_ref()).map_err(internal)?;
     let prompt = format!("{prompt}\n\nContinue from saved snapshot {snapshot} in {tree}. Later edits may exist in the original workspace; do not overwrite or merge them automatically.");
@@ -422,6 +468,14 @@ fn run_decide(
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(internal)?;
+    let generation_arg =
+        match body.get("leadGeneration") {
+            Some(v) => Some(v.as_i64().ok_or_else(|| {
+                error(400, "invalid_request", "leadGeneration must be an integer")
+            })?),
+            None => None,
+        };
+    crate::team_lead_loss::check_new_work(&tx, run, generation_arg, now())?;
     let current: Option<(String, Option<String>)> = tx
         .query_row(
             "SELECT state,successor_id FROM team_handoff_requests WHERE id=? AND run_id=?",
@@ -492,6 +546,7 @@ fn run_decide(
         crate::team_handoff_rules::remember(&tx, &scope, now()).map_err(internal)?;
     }
     tx.commit().map_err(internal)?;
+    cleanup.committed = true;
     let (code, submitted) = crate::team_dispatch::submit_prepared(
         engine,
         state,

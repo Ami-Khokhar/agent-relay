@@ -14,6 +14,7 @@ fn key(scope: &Value) -> Result<String, String> {
         "location",
         "sourceRepo",
         "worktree",
+        "branch",
         "targetFingerprint",
     ] {
         let value = object
@@ -68,7 +69,7 @@ mod tests {
     #[test]
     fn rules_require_every_exact_scope_field() {
         let db = Connection::open_in_memory().unwrap();
-        let scope = json!({"sourceAgent":"a","replacementAgent":"b","harness":"h","provider":null,"model":null,"reason":"handoff","location":"isolated_snapshot","sourceRepo":"/repo","worktree":"/tree","targetFingerprint":"fingerprint"});
+        let scope = json!({"sourceAgent":"a","replacementAgent":"b","harness":"h","provider":null,"model":null,"reason":"handoff","location":"isolated_snapshot","sourceRepo":"/repo","worktree":"/tree","branch":"relay/test","targetFingerprint":"fingerprint"});
         assert!(!matches(&db, &scope).unwrap());
         remember(&db, &scope, 1.0).unwrap();
         assert!(matches(&db, &scope).unwrap());
@@ -82,6 +83,7 @@ mod tests {
             "location",
             "sourceRepo",
             "worktree",
+            "branch",
             "targetFingerprint",
         ] {
             let mut changed = scope.clone();
