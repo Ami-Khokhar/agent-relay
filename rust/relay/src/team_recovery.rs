@@ -505,7 +505,7 @@ fn offer_json(row: &rusqlite::Row) -> rusqlite::Result<Value> {
         "notificationChannel": row.get::<_, Option<String>>(26)?,
     }))
 }
-fn fetch_offer(db: &rusqlite::Connection, attempt: &str) -> Option<Value> {
+pub(crate) fn fetch_offer(db: &rusqlite::Connection, attempt: &str) -> Option<Value> {
     db.query_row(&format!("SELECT {OFFER_COLS} FROM team_recovery_offers WHERE attempt_id=?"), [attempt], offer_json).ok()
 }
 fn fetch_latest_offer(db: &rusqlite::Connection, run: &str, assignment: &str) -> Option<Value> {
@@ -842,7 +842,7 @@ fn provenance_paths<'a>(view: &'a Value, assignment: &str, revision: Option<i64>
     let prov = view["provenance"].as_array().and_then(|xs| xs.iter().find(|v| v["assignment_id"] == assignment && revision.is_some_and(|r| v["assignment_revision"] == r)));
     (prov.and_then(|v| v["worktree"].as_str()), prov.and_then(|v| v["source_repo"].as_str()))
 }
-fn validate_target(view: &Value, registry: &[Value], participant: &Value, purpose: &str, expected_provider: Option<&str>, expected_model: Option<&str>, provenance_worktree: Option<&str>, provenance_source: Option<&str>) -> Result<(Value, Option<Value>, String, Option<String>, Option<String>), (u16, Value)> {
+pub(crate) fn validate_target(view: &Value, registry: &[Value], participant: &Value, purpose: &str, expected_provider: Option<&str>, expected_model: Option<&str>, provenance_worktree: Option<&str>, provenance_source: Option<&str>) -> Result<(Value, Option<Value>, String, Option<String>, Option<String>), (u16, Value)> {
     let pid = participant["id"].as_str().unwrap_or("");
     let agent_id = participant["agentId"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| err409("agent_not_configured", "Target participant has no configured agent"))?;
     let entry = registry.iter().find(|v| v["id"] == agent_id || v["agentId"] == agent_id).ok_or_else(|| err409("agent_not_configured", "Target agent is not in the registry"))?.clone();
@@ -894,6 +894,11 @@ fn create_successor(state: &Path, run: &str, assignment: &str, prior_attempt: &s
     let attempts = view["attempts"].as_array().ok_or_else(|| (500, json!({"error":"internal_error"})))?;
     if let Some(succ) = attempts.iter().find(|v| v["replaces_attempt_id"] == prior_attempt) { return Ok((succ.clone(), false)); }
     let prior = attempts.iter().find(|v| v["id"] == prior_attempt && v["assignment_id"] == assignment).ok_or_else(|| (404, json!({"error":"attempt_not_found"})))?.clone();
+    let pending_handoff: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_handoff_requests')", [], |r| r.get(0)).map_err(|e| (500,json!({"error":"internal_error","message":e.to_string()})))?;
+    if pending_handoff {
+        let pending: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM team_handoff_requests WHERE prior_id=? AND state IN ('needs_owner','paused'))", [prior_attempt], |r| r.get(0)).map_err(|e| (500,json!({"error":"internal_error","message":e.to_string()})))?;
+        if pending { return Err(err409("handoff_pending", "Resolve the pending snapshot handoff first")); }
+    }
     let offer = fetch_offer(&tx, prior_attempt).ok_or_else(|| err409("recovery_offer_not_found", "Recovery offer no longer exists"))?;
     match offer["state"].as_str().unwrap_or("") {
         "cancelled" => return Err(err409("recovery_cancelled", "Recovery was cancelled by the owner")),
