@@ -43,6 +43,7 @@ NATIVE_SMOKE = (
     ("rust/relay/tests/service.py", "auth_and_public_status"),
     ("rust/relay/tests/service.py", "echo_and_idempotency"),
     ("rust/relay/tests/service.py", "named_sessions"),
+    ("rust/relay/tests/compat_698.py", "team_compat_698"),
 )
 
 
