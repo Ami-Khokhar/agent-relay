@@ -159,6 +159,8 @@ class SwitchFromPython(unittest.TestCase):
         self.assertIn(timer_id, services.running)
         unit, native_unit = services.definition(python_id), services.definition(native_id)
         original, state = unit.read_bytes(), home / '.local/state/agent-relay'
+        cli = home / '.local/bin/agent-relay'
+        old_cli, old_mode = cli.read_bytes(), cli.stat().st_mode & 0o777
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
         def request(path, body=None):
@@ -209,6 +211,8 @@ class SwitchFromPython(unittest.TestCase):
             self.assertEqual((native_unit.exists(), native(), unit.read_bytes()), (False, False, original))
             self.assertLessEqual({python_id, timer_id}, set(services.running))
             self.assertNotIn(python_id, services.disabled)
+            self.assertEqual(cli.read_bytes(), old_cli)
+            self.assertEqual(cli.stat().st_mode & 0o777, old_mode)
 
         wait(lambda: not native())
         first = done(submit('python-task'))
@@ -277,6 +281,10 @@ class SwitchFromPython(unittest.TestCase):
         result = run('switch')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(native())
+        self.assertIn(b'switched by agent-relay native installer', cli.read_bytes())
+        info = subprocess.run([str(cli), 'info'], env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(info.returncode, 0, info.stderr)
+        self.assertIn(str(port), info.stdout)
         self.assertNotIn(python_id, services.running)
         self.assertNotIn(timer_id, services.running)
         self.assertEqual(before, history())
@@ -304,6 +312,33 @@ class SwitchFromPython(unittest.TestCase):
         python_restored()
         self.assertEqual(history(), before | {second, third})
         self.assertIn('nothing to do', run('switch-back').stdout)
+
+        # An absent command is created for the switch, then removed again.
+        cli.unlink()
+        self.assertEqual(run('switch').returncode, 0)
+        self.assertTrue(cli.is_file())
+        self.assertEqual(run('switch-back').returncode, 0)
+        self.assertFalse(cli.exists())
+
+        # User commands are left alone, including edits made while switched.
+        cli.write_text('#!/bin/sh\nexec echo src/cli.py custom\n')
+        cli.chmod(0o700)
+        self.assertEqual(run('switch').returncode, 0)
+        self.assertEqual(cli.read_text(), '#!/bin/sh\nexec echo src/cli.py custom\n')
+        self.assertEqual(run('switch-back').returncode, 0)
+        self.assertEqual(cli.read_text(), '#!/bin/sh\nexec echo src/cli.py custom\n')
+        cli.write_bytes(old_cli)
+        cli.chmod(old_mode)
+        self.assertEqual(run('switch').returncode, 0)
+        cli.write_text('user changed this\n')
+        result = run('switch-back')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('changed during the switch', result.stderr)
+        self.assertEqual(cli.read_text(), 'user changed this\n')
+        cli.write_bytes(old_cli)
+        cli.chmod(old_mode)
+        self.assertEqual(run('switch-back').returncode, 0)
+        python_restored()
 
 if __name__ == '__main__':
     unittest.main()

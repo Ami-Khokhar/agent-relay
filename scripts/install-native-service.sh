@@ -29,7 +29,7 @@ if [ "$operation" = switch ] || [ "$operation" = switch-back ]; then
   command -v python3 >/dev/null 2>&1 || { printf 'python3 is required to switch services\n' >&2; exit 1; }
   package=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
   exec python3 -I - "$operation" "$platform" "$package/agent-relay" <<'PY'
-import contextlib, datetime, fcntl, json, os, plistlib, re, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.request
+import base64, contextlib, datetime, fcntl, json, os, plistlib, re, shlex, shutil, signal, socket, stat, subprocess, sys, tempfile, time, urllib.request
 from pathlib import Path
 
 operation, platform, binary = sys.argv[1:]
@@ -39,6 +39,7 @@ state = home / '.local/state/agent-relay'
 token_file = home / '.config/agent-relay/token'
 work = home / '.local/state/agent-relay-switch'
 record_file = work / 'record.json'
+cli = home / '.local/bin/agent-relay'
 units = home / ('Library/LaunchAgents' if mac else '.config/systemd/user')
 PYTHON_ID, TIMER_ID, NATIVE_ID = (('com.agent-relay', 'com.agent-relay.update', 'com.agent-relay.native.switched') if mac else
     ('agent-relay.service', 'agent-relay-update.timer', 'agent-relay-native-switched.service'))
@@ -239,14 +240,58 @@ def backup():
             os.chmod(target / source.name, 0o600)
     return target
 
+def cli_plan(definition, registry):
+    """Replace only the compatibility installer's wrapper, or an absent command."""
+    if cli.is_symlink() or (cli.exists() and not cli.is_file()):
+        return None
+    original = cli.read_bytes() if cli.exists() else None
+    if original is not None:
+        lines = original.splitlines()
+        try:
+            args = shlex.split(lines[2].decode())
+        except (IndexError, UnicodeError, ValueError):
+            return None
+        if (len(lines) != 3 or lines[:2] != [b'#!/bin/sh', b'# installed by agent-relay scripts/install-service.sh']
+                or len(args) != 6 or args[:2] != ['exec', 'env']
+                or args[2] != f"AGENT_RELAY_PORT={definition['port']}"
+                or args[4] != definition['checkout'] + '/src/cli.py' or args[5] != '$@'):
+            return None
+    env = environment(definition['port'], registry, definition['search'], state, home / '.local/state')
+    assignments = ' '.join(f'{key}={shlex.quote(value)}' for key, value in env.items())
+    native = (f'#!/bin/sh\n# switched by agent-relay native installer\n'
+              f'exec env {assignments} {shlex.quote(binary)} "$@"\n').encode()
+    return {'original': base64.b64encode(original).decode() if original is not None else None,
+            'mode': stat.S_IMODE(cli.stat().st_mode) if original is not None else None,
+            'native': base64.b64encode(native).decode()}
+
+def set_cli(plan, forward):
+    if plan is None:
+        return
+    original = base64.b64decode(plan['original']) if plan['original'] is not None else None
+    native = base64.b64decode(plan['native'])
+    expected, target = (original, native) if forward else (native, original)
+    if cli.is_symlink() or (cli.exists() and not cli.is_file()):
+        raise Refused(f'{cli} changed during the switch; leave it alone and restore it yourself.')
+    current = cli.read_bytes() if cli.exists() else None
+    if current == target:
+        return
+    if current != expected:
+        raise Refused(f'{cli} changed during the switch; leave it alone and restore it yourself.')
+    if target is None:
+        cli.unlink(missing_ok=True)
+    else:
+        write(cli, target)
+        cli.chmod(0o755 if forward else plan['mode'])
+
 def restore(record):
     """Puts the Python service and its timer back. Safe to repeat from any point."""
     if python_unit.is_symlink() or not python_unit.is_file():
         raise Refused(f'The Python service definition {python_unit} is missing; restore it with scripts/install-service.sh.')
     port = record.get('port') or python_definition()['port']
+    if native_unit.exists() and MARKER not in native_unit.read_text():
+        raise Refused(f'{native_unit} is not ours; remove it yourself.')
+    set_cli(record.get('cli'), False)
     if native_unit.exists():
-        if MARKER not in native_unit.read_text():
-            raise Refused(f'{native_unit} is not ours; remove it yourself.')
         stop(NATIVE_ID)
         native_unit.unlink()
         mac or manager('daemon-reload')
@@ -283,7 +328,8 @@ def switch():
     idle(port)
     timer_on = timer_unit.exists() and (loaded(TIMER_ID) or (not mac and manager('is-enabled', '--quiet', TIMER_ID, check=False)))
     record = {'port': port, 'timer_was_on': timer_on,
-              'timer_disabled': timer_unit.exists() and not (mac and turned_off(TIMER_ID))}
+              'timer_disabled': timer_unit.exists() and not (mac and turned_off(TIMER_ID)),
+              'cli': cli_plan(definition, registry)}
     work.mkdir(mode=0o700, parents=True, exist_ok=True)
     write(record_file, json.dumps(record).encode())
 
@@ -302,6 +348,7 @@ def switch():
         start(NATIVE_ID, native_unit)
         if not healthy(port, native=True):
             raise Refused('The native relay did not give a healthy, authenticated answer.')
+        set_cli(record['cli'], True)
         write(record_file, json.dumps(dict(record, done=True)).encode())
     except BaseException as failure:
         # Report last: after a closed terminal, printing fails too.
@@ -314,6 +361,8 @@ def switch():
             raise Refused(f'{failed}Restoring also failed: {again} Neither service is confirmed running. ' + BACK) from None
         raise Refused(failed + 'The Python service is running again; the native service was removed.') from None
     print(f'The native relay now serves port {port}; the Python service and its timer are off.')
+    if record['cli'] is None:
+        print(f'Left {cli} unchanged because it is not the compatibility installer wrapper.')
     print(f'SQLite files were copied to {copied}. {BACK}')
     print('Do not run scripts/update.sh or scripts/install-service.sh while switched: they start the Python service.')
 
