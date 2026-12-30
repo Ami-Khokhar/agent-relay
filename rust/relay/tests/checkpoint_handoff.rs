@@ -170,6 +170,9 @@ struct Server {
 }
 impl Server {
     fn start(root: &Path, registry: &Path) -> Server {
+        Self::start_with_limit(root, registry, None)
+    }
+    fn start_with_limit(root: &Path, registry: &Path, max_tasks: Option<&str>) -> Server {
         let port = TcpListener::bind(("127.0.0.1", 0))
             .unwrap()
             .local_addr()
@@ -182,7 +185,13 @@ impl Server {
             .open(&log)
             .unwrap();
         let log_err = log_out.try_clone().unwrap();
-        let child = Command::new(BIN)
+        let mut command = Command::new(BIN);
+        if let Some(limit) = max_tasks {
+            command.env("AGENT_RELAY_MAX_TASKS", limit);
+        } else {
+            command.env_remove("AGENT_RELAY_MAX_TASKS");
+        }
+        let child = command
             .arg("serve")
             .env("AGENT_RELAY_AGENTS_FILE", registry)
             .env("AGENT_RELAY_STATE_DIR", root.join("state"))
@@ -316,7 +325,7 @@ fn team_view(server: &Server, run: &str) -> Value {
     body["team"].clone()
 }
 
-fn handoff_case(pause_and_cancel: bool, remember: bool) {
+fn handoff_case(pause_and_cancel: bool, remember: bool, queue_full: bool) {
     let root = Root::new("handoff");
     let python = python3();
     let a = root.script(
@@ -347,7 +356,7 @@ assert (p / "work.txt").read_text() == "edit1\n"
         {"id":"a-agent","type":"command","command":python,"args":[a.to_string_lossy()],"cwd":root.path().to_string_lossy(),"allowedRoots":[root.path().to_string_lossy()],"communication":"poll","harness":"a","provider":"local","model":"a"},
         {"id":"b-agent","type":"command","command":python,"args":[b.to_string_lossy()],"cwd":root.path().to_string_lossy(),"allowedRoots":[root.path().to_string_lossy()],"communication":"poll","harness":"b","provider":"local","model":"b"}
     ]}).to_string()).unwrap();
-    let mut server = Server::start(root.path(), &registry);
+    let mut server = Server::start_with_limit(root.path(), &registry, queue_full.then_some("1"));
     let run = create_build_run(
         &server,
         json!([{"id":"a","agentId":"a-agent"},{"id":"b","agentId":"b-agent"}]),
@@ -456,6 +465,30 @@ assert (p / "work.txt").read_text() == "edit1\n"
         fs::write(worktree.join("stop"), "1").unwrap();
         return;
     }
+    if queue_full {
+        let path = format!("/v1/teams/{run}/handoff/decision");
+        let decision = json!({"requestId":request["requestId"],"action":"continue_once"});
+        let (status, refusal) = post(server.port(), &path, decision.clone());
+        assert_eq!(status, 429, "{refusal}");
+        let view = team_view(&server, &run);
+        let attempts = view["attempts"].as_array().unwrap();
+        let original = attempts.iter().find(|a| a["id"] == prior).unwrap();
+        assert!(original["superseded_at"].is_null(), "{view}");
+        assert_eq!(attempts.len(), 2, "{view}");
+        let (status, retry) = post(server.port(), &path, decision);
+        assert_eq!(status, 200, "{retry}");
+        assert_eq!(retry["state"], "admission_refused", "{retry}");
+        assert_eq!(retry["successorStatus"], "failed", "{retry}");
+        assert_eq!(
+            team_view(&server, &run)["attempts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        fs::write(worktree.join("stop"), "1").unwrap();
+        return;
+    }
     let (status, decision) = post(
         server.port(),
         &format!("/v1/teams/{run}/handoff/decision"),
@@ -535,15 +568,20 @@ assert (p / "work.txt").read_text() == "edit1\n"
 
 #[test]
 fn live_worker_handoff_restores_saved_edit_in_separate_worktree() {
-    handoff_case(false, false);
+    handoff_case(false, false, false);
 }
 
 #[test]
 fn paused_request_survives_restart_and_cancel_prevents_dispatch() {
-    handoff_case(true, false);
+    handoff_case(true, false, false);
 }
 
 #[test]
 fn remembered_handoff_saves_exact_scope_after_owner_decision() {
-    handoff_case(false, true);
+    handoff_case(false, true, false);
+}
+
+#[test]
+fn queue_full_preserves_prior_attempt_and_retry_does_not_claim_success() {
+    handoff_case(false, false, true);
 }
