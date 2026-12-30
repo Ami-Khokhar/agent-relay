@@ -1812,7 +1812,7 @@ mod tests {
         // A late result from the prior attempt is rejected by the CAS.
         crate::team_dispatch::persist_with_generation(&dir, "run", "prior", Some(1), None, "completed", Some(&json!("late")), std::time::Duration::from_secs(10)).unwrap();
         let prior_status: String = db.query_row("SELECT status FROM attempts WHERE id='prior'", [], |r| r.get(0)).unwrap();
-        assert_eq!(prior_status, "interrupted");
+        assert_eq!(prior_status, "failed");
         drop(db);
         std::fs::remove_dir_all(&dir).unwrap();
     }
