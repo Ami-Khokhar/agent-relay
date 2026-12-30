@@ -481,6 +481,16 @@ has `waitMs` (the wait used) and `waitClamped: true`. Over HTTP a `waitMs` outsi
 `POST /v1/tasks` too: the relay checks `waitMs` before it creates the task, so a refused
 submission leaves no task behind.
 
+## Continue an edit from a checkpoint
+
+When the user wants a different worker or an earlier save, use
+`list_team_checkpoints` if available. Choose a restorable snapshot and
+call `request_task_handoff` with the team, assignment and target agent.
+Explain that later edits stay in the original worktree. Ask before approving
+or remembering a fallback. Never use silence as proof that a writer stopped.
+If files are unavailable or an external action is uncertain, pause and
+report the blocker. Review both worktrees before integrating changes.
+
 ## Reporting an agent-relay problem
 
 Stay quiet about feedback unless agent-relay itself genuinely blocks a concrete action. Normal
