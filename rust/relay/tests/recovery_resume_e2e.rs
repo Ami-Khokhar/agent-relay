@@ -705,16 +705,17 @@ print("B_AUTO_FINISHED")
 
 #[cfg(target_os = "macos")]
 #[test]
-fn disconnected_live_writer_blocks_confirm_stop_pause_persists_and_cancel_is_final() {
+fn detached_live_writer_blocks_recovery_when_recorded_group_is_absent() {
     let root = Root::new("live");
     let python = python3();
     let slow = root.script(
         "worker_slow.py",
-        r#"import os, pathlib, sys, time
+        r#"import os, pathlib, subprocess, sys, time
 wt = pathlib.Path(os.getcwd())
 with (wt / "work.txt").open("a") as f:
     f.write("slow-edit\n")
-(wt / "slow.started").write_text(str(os.getpid()))
+child = subprocess.Popen([sys.executable, "-c", "import pathlib,sys,time,os; p=pathlib.Path(sys.argv[1]); (p/'detached.pid').write_text(str(os.getpid())); deadline=time.time()+90\nwhile time.time()<deadline:\n with (p/'detached.writes').open('a') as f: f.write('x'); f.flush()\n time.sleep(.05)", str(wt)], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+(wt / "slow.started").write_text(str(child.pid))
 time.sleep(60)
 "#,
     );
@@ -754,22 +755,44 @@ time.sleep(60)
         },
         "recorded live process group",
     );
-    struct Cleanup(i32);
+    struct Cleanup(i32, i32);
     impl Drop for Cleanup {
         fn drop(&mut self) {
             unsafe {
                 libc::kill(-self.0, libc::SIGKILL);
+                libc::kill(self.1, libc::SIGKILL);
             }
         }
     }
-    let _cleanup = Cleanup(pgid);
+    let descendant: i32 = fs::read_to_string(worktree.join("slow.started"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let _cleanup = Cleanup(pgid, descendant);
+    wait_until(
+        || unsafe { libc::kill(descendant, 0) == 0 },
+        "detached writer to start",
+    );
     // Relay loses contact while the local writer is still alive.
     server.restart();
     let offer = wait_offer(&server, &run, &prior);
     assert_eq!(offer["failureReason"], "lost_contact");
     assert_eq!(offer["notificationChannel"], "owner");
     assert!(group_alive(pgid), "worker survived relay loss on macOS");
-    // Neither owner assertion nor confirmation can prove stop while the group is alive.
+    // The recorded group disappears while its detached descendant keeps writing.
+    unsafe { libc::kill(-pgid, libc::SIGKILL); }
+    wait_until(|| !group_alive(pgid), "recorded worker group to disappear");
+    wait_until(
+        || fs::metadata(worktree.join("detached.writes")).is_ok(),
+        "detached writer to write",
+    );
+    let first_len = fs::metadata(worktree.join("detached.writes")).unwrap().len();
+    wait_until(
+        || fs::metadata(worktree.join("detached.writes")).unwrap().len() > first_len,
+        "detached writer to keep writing",
+    );
+    assert!(unsafe { libc::kill(descendant, 0) == 0 });
+    // An absent recorded group cannot prove the workspace is safe to replace.
     for action in ["confirm_stop", "continue_once"] {
         let (status, refused) = post(
             server.port(),
@@ -780,21 +803,9 @@ time.sleep(60)
         assert_eq!(refused["error"], "recovery_writer_alive", "{action}: {refused}");
         assert_eq!(attempt_count(&root, &run), 1);
     }
-    // Work is preserved untouched; relay never killed the unrelated writer.
+    // Work remains available while the detached writer remains active.
     assert!(fs::read_to_string(worktree.join("work.txt")).unwrap().contains("slow-edit"));
-    // Owner decides outside Relay to stop the recorded group; now evidence proves stop.
-    unsafe {
-        libc::kill(-pgid, libc::SIGKILL);
-    }
-    wait_until(|| !group_alive(pgid), "writer group to stop");
-    let (status, confirmed) = post(
-        server.port(),
-        &format!("/v1/teams/{run}/recovery"),
-        json!({"assignmentId": assignment, "attemptId": prior, "action": "confirm_stop"}),
-    );
-    assert_eq!(status, 200, "{confirmed}");
-    assert_eq!(confirmed["offer"]["stopStatus"], "confirmed_stopped");
-    // Pause holds: no successor now or after restart.
+    // Pausing and cancellation remain durable across restart.
     let (status, paused) = post(
         server.port(),
         &format!("/v1/teams/{run}/recovery"),
@@ -803,10 +814,9 @@ time.sleep(60)
     assert_eq!(status, 200, "{paused}");
     assert_eq!(paused["offer"]["state"], "paused");
     server.restart();
-    let after_restart = wait_offer(&server, &run, &prior);
-    assert_eq!(after_restart["state"], "paused");
+    let after_pause = wait_offer(&server, &run, &prior);
+    assert_eq!(after_pause["state"], "paused");
     assert_eq!(attempt_count(&root, &run), 1);
-    // Cancellation is final across restart.
     let (status, cancelled) = post(
         server.port(),
         &format!("/v1/teams/{run}/recovery"),
