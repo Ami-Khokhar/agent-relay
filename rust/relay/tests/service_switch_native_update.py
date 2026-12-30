@@ -17,6 +17,7 @@ from native_update import NativeFixture, NativeUpdateRegressions
 from service_switch_from_python import BINARY, ROOT, Services
 
 
+@unittest.skipUnless(sys.platform.startswith('linux'), 'fixture provides only a Linux service manager')
 class SwitchedNativeUpdate(unittest.TestCase):
     def test_update_and_switch_back(self):
         # The switch installer and manager execute real processes, confined to this HOME.
