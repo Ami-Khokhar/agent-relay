@@ -177,7 +177,12 @@ pub fn auto_resume(
                 let mode = policy["mode"].as_str().unwrap_or("ask");
                 if mode == "ask" { continue; }
                 let elig = eligibility(state, &run, id);
-                if elig["cancelled"] == true || elig["sideEffectStatus"] == "ambiguous" || elig["sideEffectStatus"] == "reconciled_completed" || elig["stopStatus"] == "unknown" || elig["retriesExhausted"] == true {
+                if elig["cancelled"] == true || elig["sideEffectStatus"] == "ambiguous" || elig["sideEffectStatus"] == "reconciled_completed" || elig["retriesExhausted"] == true {
+                    continue;
+                }
+                // Restart leaves offer stopStatus unknown; editing auto-resume
+                // must re-check process evidence rather than wait for an owner assertion.
+                if verify_editing_stop(state, &run, id, prior, now).is_err() {
                     continue;
                 }
                 if mode == "fallback" { continue; }
@@ -2123,6 +2128,20 @@ mod tests {
         let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","attemptId":"prior","action":"continue_once"}), &policy_e8("ask", 2, json!([])), 2000.0);
         assert_eq!(status, 202, "{body}");
         assert_eq!(body["attempt"]["assignment_revision"], 1);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recovery_refuses_source_outside_allowed_roots() {
+        let (dir, db) = recovery_fixture();
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let reg = vec![json!({"id":"agent-a","type":"command","command":"/bin/true","communication":"poll","allowedRoots":[outside.to_str().unwrap()]})];
+        let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","attemptId":"prior","action":"continue_once"}), &policy_e8("ask", 2, json!([])), 2000.0);
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(body["error"], "workspace_not_allowed");
+        assert_eq!(attempt_count(&db), 1);
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -287,8 +287,9 @@ failure reason/outcome/status, the proposal, workspace, and the options
 Owner policy is the native-only `recovery` preference
 (see `docs/delegation-preferences.md`): default `ask`. `auto_resume` under
 `ask` records the offer and never dispatches. Under `same_agent_retry` it
-may still resume only when the safety gates pass; `fallback` never resumes
-the same participant automatically.
+may still resume only when the safety gates pass, including verified local
+process stop for editing attempts; `fallback` never resumes the same
+participant automatically.
 
 Owner-only endpoints: `GET /v1/teams/{run}/recovery` lists offers and the
 effective policy; `POST /v1/teams/{run}/recovery` takes

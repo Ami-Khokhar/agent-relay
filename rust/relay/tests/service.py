@@ -4907,6 +4907,25 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(self.request('POST', path + '/resume', {
             'assignmentId': assignment})[0], 503)
 
+    def test_auto_resume_same_agent_retry_uses_verified_stop_without_owner_confirm(self):
+        store, run_id, assignment, path, prior, tree = self._auto_resume_fixture('Verified auto resume')
+        native = Path(self.env['AGENT_RELAY_PREFERENCES_FILE']).with_name('preferences.native.json')
+        native.write_text(json.dumps({'version': 1, 'policies': {'global': {
+            'changes': {'recovery': {'mode': 'same_agent_retry', 'maxRetries': 3}},
+            'expiresAt': None}}, 'proposals': []}))
+        agents_path = Path(self.env['AGENT_RELAY_AGENTS_FILE'])
+        agents = json.loads(agents_path.read_text())
+        next(a for a in agents['agents'] if a['id'] == 'slow-team-worker')['args'] = [
+            '-c', 'echo resumed']
+        agents_path.write_text(json.dumps(agents))
+        self.start()
+        attempts = store.list_attempts(run_id)
+        self.assertEqual(len(attempts), 2, attempts)
+        resumed = next(a for a in attempts if a['id'] != prior)
+        self.assertEqual(resumed['assignment_revision'], 1)
+        self.assertEqual(resumed['replaces_attempt_id'], prior)
+        self.assertEqual((tree / 'checkpoint').read_text(), 'checkpoint')
+
     def test_auto_resume_restarts_interrupted_native_attempt(self):
         store, run_id, assignment, path, prior, tree = self._auto_resume_fixture('Auto resume')
         self._authorize_auto_resume(store, run_id, assignment, path)
