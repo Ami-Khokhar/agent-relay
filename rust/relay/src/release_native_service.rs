@@ -441,6 +441,23 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn switched_launchd_matches_python_installer_plist() {
+        let home = std::env::temp_dir().join(format!("switch-plist-{} & quote'\"", uuid::Uuid::new_v4()));
+        let dir = home.join(".local/state/agent-relay-switch"); fs::create_dir_all(&dir).unwrap(); fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let binary = home.join("relay"); let registry = home.join("agents"); let checkout = home.join("checkout");
+        let script = r#"import plistlib,sys
+from pathlib import Path
+h=Path(sys.argv[1]); b=sys.argv[2]; r=sys.argv[3]; c=sys.argv[4]
+env={'AGENT_RELAY_HOST':'127.0.0.1','AGENT_RELAY_PORT':'43125','AGENT_RELAY_STATE_DIR':str(h/'.local/state/agent-relay'),'XDG_STATE_HOME':str(h/'.local/state'),'AGENT_RELAY_AGENTS_FILE':r,'AGENT_RELAY_TOKEN_FILE':str(h/'.config/agent-relay/token'),'PATH':'/usr/bin'}
+data=plistlib.dumps({'Label':'com.agent-relay.native.switched','ProgramArguments':[b,'serve'],'WorkingDirectory':c,'EnvironmentVariables':env,'RunAtLoad':True,'KeepAlive':{'SuccessfulExit':False}})
+sys.stdout.buffer.write(data.replace(b'?>\n',b'?>\n<!-- switched from the Python service by the agent-relay native installer v1 -->\n',1))"#;
+        let output = Command::new("python3").arg("-c").arg(script).arg(&home).arg(&binary).arg(&registry).arg(&checkout).output().unwrap(); assert!(output.status.success());
+        let record = json!({"done":true,"port":43125,"timer_was_on":false,"timer_disabled":false,"cli":null,"native":{"binary":binary,"checkout":checkout,"search":"/usr/bin","registry":registry,"sha256":format!("{:x}", Sha256::digest(&output.stdout))}});
+        let path = dir.join("record.json"); fs::write(&path, record.to_string()).unwrap(); fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let (_, actual) = switched(&home, "launchd").unwrap(); assert_eq!(actual, output.stdout);
+        fs::remove_dir_all(home).unwrap();
+    }
+    #[test]
     fn validates_actual_installer_templates_and_rejects_tampering() {
         let root = std::env::temp_dir().join(format!("native-service-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
