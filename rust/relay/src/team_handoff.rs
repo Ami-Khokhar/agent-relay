@@ -294,10 +294,8 @@ fn run_decide(
         successor,
     ) = row.ok_or_else(|| error(404, "handoff_not_found", "Handoff request not found"))?;
     if let Some(succ) = successor {
-        return Ok((
-            200,
-            json!({"requestId":id,"successorId":succ,"duplicate":true}),
-        ));
+        let successor_status: Option<String> = db.query_row("SELECT status FROM attempts WHERE id=? AND run_id=?", params![succ,run], |r| r.get(0)).optional().map_err(internal)?;
+        return Ok((200,json!({"requestId":id,"state":status,"successorId":succ,"successorStatus":successor_status,"duplicate":true})));
     }
     if action == "cancel" {
         let changed = db.execute("UPDATE team_handoff_requests SET state='cancelled' WHERE id=? AND run_id=? AND state IN ('needs_owner','paused') AND successor_id IS NULL",params![id,run]).map_err(internal)?;
