@@ -60,7 +60,6 @@ UPDATE_TIMER_ONLY=0
 UNINSTALL=0
 DOCTOR=0
 RUNTIME="${AGENT_RELAY_RUNTIME:-auto}"
-NATIVE_HANDLED=0
 for arg in "$@"; do
   case "$arg" in
     --with-update-timer) ;;
@@ -83,12 +82,123 @@ fi
 for key in AGENT_RELAY_WORKER_TOKEN AGENT_RELAY_TEAM_TOKEN AGENT_RELAY_PARENT_TASK_ID; do
   if [ "${!key+x}" ]; then echo "error: owner context required" >&2; exit 1; fi
 done
-if [ "$UPDATE_TIMER_ONLY" = 0 ] && [ "$DOCTOR" = 0 ]; then
+# Return the load state only for a timer unit we can safely replace. An
+# active drop-in or a fragment elsewhere could keep the old updater running
+# even after the canonical installer files change.
+inspect_linux_update_unit() {
+  local unit="$1" allow_missing="$2" load fragment dropins
+  local expected="$HOME/.config/systemd/user/$unit"
+  if ! load="$(systemctl --user show -p LoadState --value "$unit")" && [ "$load" != "not-found" ]; then
+    load=unknown
+  fi
+  if [ "$load" = not-found ] && [ "$allow_missing" = "1" ]; then
+    printf '%s\n' "$load"
+    return 0
+  fi
+  if [ "$load" != loaded ] ||
+     ! fragment="$(systemctl --user show -p FragmentPath --value "$unit")" ||
+     ! dropins="$(systemctl --user show -p DropInPaths --value "$unit")"; then
+    echo "error: could not verify the effective definition of $unit" >&2
+    return 1
+  fi
+  if [ "$fragment" != "$expected" ] || [ -n "$dropins" ]; then
+    echo "error: $unit has a noncanonical fragment or drop-ins; review it with systemctl --user cat" >&2
+    return 1
+  fi
+  printf '%s\n' "$load"
+}
+
+
+pause_legacy_release_check() {
+  case "$(uname -s)" in
+    Darwin)
+      UPDATE_DOMAIN="gui/$(id -u)"
+      local update_job="$UPDATE_DOMAIN/$UPDATE_LABEL" details
+      if details="$(launchctl print "$update_job" 2>/dev/null)"; then
+        if ! printf '%s\n' "$details" | grep -Fq "$HOME/Library/LaunchAgents/$UPDATE_LABEL.plist"; then
+          echo "error: update job has a noncanonical definition; review it with launchctl print" >&2
+          return 1
+        fi
+        # launchd offers no atomic inspect-and-detach. Refuse visible in-flight
+        # work (including unknown state) rather than intentionally killing it.
+        if ! printf '%s\n' "$details" | awk -F= '
+          /^[[:space:]]*active count[[:space:]]*=/ && $2 ~ /^[[:space:]]*[0-9]+[[:space:]]*$/ { count = $2 + 0; seen = 1 }
+          /^[[:space:]]*pid[[:space:]]*=/ { pid = $2 + 0 }
+          /^[[:space:]]*state[[:space:]]*=/ && $2 ~ /running/ && $2 !~ /not running/ { running = 1 }
+          END { exit !(seen && count == 0 && !pid && !running) }
+        '; then
+          echo "error: the update job is running or its state is unknown; wait and rerun" >&2
+          return 1
+        fi
+        launchctl bootout "$update_job" || {
+          echo "error: could not detach the update job; timer migration stopped" >&2
+          return 1
+        }
+      elif ! launchctl print "$UPDATE_DOMAIN" >/dev/null 2>&1; then
+        echo "error: could not access the launchd GUI domain; timer migration stopped" >&2
+        return 1
+      fi
+      ;;
+    Linux)
+      local timer=agent-relay-update.timer unit=agent-relay-update.service timer_load unit_load state
+      # Validate both current definitions before pausing any job.
+      timer_load="$(inspect_linux_update_unit "$timer" 1)" || return 1
+      unit_load="$(inspect_linux_update_unit "$unit" 1)" || return 1
+      if [ "$timer_load" = loaded ]; then
+        systemctl --user stop "$timer" || {
+          echo "error: could not pause the update timer; timer migration stopped" >&2
+          return 1
+        }
+      fi
+      # Stopping a timer does not stop an already-triggered oneshot. Do not
+      # interrupt it: it could still be partway through an old checkout update.
+      case "$unit_load" in
+        not-found) state=inactive ;;
+        loaded) state="$(systemctl --user show -p ActiveState --value "$unit")" || state=unknown ;;
+      esac
+      case "$state" in
+        inactive|failed) ;;
+        *)
+          echo "error: update job is $state; the timer remains paused for this session" >&2
+          echo "       wait for the job to finish, then rerun --update-timer-only" >&2
+          return 1
+          ;;
+      esac
+      ;;
+    *) echo "error: timer-only migration supports macOS launchd and Linux systemd" >&2; return 1 ;;
+  esac
+}
+
+
+if [ "$UPDATE_TIMER_ONLY" = 0 ]; then
   for switched in "$HOME/.local/state/agent-relay-switch/record.json" "$HOME/.config/systemd/user/agent-relay-native-switched.service" "$HOME/Library/LaunchAgents/com.agent-relay.native.switched.plist"; do
     if [ -e "$switched" ] || [ -L "$switched" ]; then
       echo 'error: switched service exists; use the native installer switch-back first' >&2; exit 1
     fi
   done
+fi
+
+# While switched, retain timer definitions and enablement for switch-back.
+# Only stop the live job; switch-back owns its restoration.
+if [ "$UPDATE_TIMER_ONLY" = 1 ]; then
+  native_mode=0
+  switched_mode=0
+  for path in "$HOME/.local/state/agent-relay-switch/record.json" "$HOME/.config/systemd/user/agent-relay-native-switched.service" "$HOME/Library/LaunchAgents/com.agent-relay.native.switched.plist"; do
+    if [ -e "$path" ] || [ -L "$path" ]; then native_mode=1; switched_mode=1; fi
+  done
+  for path in "$HOME/.config/systemd/user/agent-relay-native.service" "$HOME/Library/LaunchAgents/com.agent-relay.native.plist"; do
+    if [ -e "$path" ] || [ -L "$path" ]; then native_mode=1; fi
+  done
+  if [ "$native_mode" = 1 ]; then
+    if [ "$switched_mode" = 1 ]; then
+      pause_legacy_release_check
+      echo "legacy timer paused and retained for switch-back; native checks keep their existing preference"
+    else
+      "$(dirname "${BASH_SOURCE[0]}")/install-default-native.sh" retire-timer "$TARGET_DIR" "$PORT"
+      echo "native service handles signed release checks; existing update preferences were preserved"
+    fi
+    exit 0
+  fi
 fi
 
 case "$RUNTIME" in auto|python|native) ;; *) echo "error: AGENT_RELAY_RUNTIME must be auto, native, or python" >&2; exit 1 ;; esac
@@ -106,7 +216,8 @@ if [ "$UPDATE_TIMER_ONLY" = 0 ]; then
   elif [ "$RUNTIME" = auto ]; then
     if [ -n "$legacy_unit" ] && { [ -e "$legacy_unit" ] || [ -L "$legacy_unit" ]; }; then RUNTIME=python
     elif [ -e "$COMMAND" ] || [ -L "$COMMAND" ]; then
-      if [ ! -L "$COMMAND" ] && [ "$(sed -n '1p' "$COMMAND")" = '#!/bin/sh' ] &&
+      if [ ! -L "$COMMAND" ] && [ "$(sed -n '2p' "$COMMAND")" = '# installed by agent-relay native default installer v1' ]; then RUNTIME=native
+      elif [ ! -L "$COMMAND" ] && [ "$(sed -n '1p' "$COMMAND")" = '#!/bin/sh' ] &&
          { [ "$(sed -n '2p' "$COMMAND")" = '# installed by agent-relay scripts/install-service.sh' ] || [[ "$(sed -n '2p' "$COMMAND")" = exec\ *src/cli.py* ]]; }; then RUNTIME=python
       else echo "error: $COMMAND belongs to another installation; refusing to replace it" >&2; exit 1; fi
     elif [ -n "$native_unit" ]; then RUNTIME=native
@@ -125,26 +236,20 @@ if [ "$UPDATE_TIMER_ONLY" = 0 ]; then
       echo "error: an existing Python service must be switched explicitly; no service was changed" >&2; exit 1
     fi
     if [ "$DOCTOR" = 0 ] && [ "$UNINSTALL" = 0 ]; then
-      for timer in "$HOME/.config/systemd/user/agent-relay-update.timer" "$HOME/.config/systemd/user/agent-relay-update.service" "$HOME/Library/LaunchAgents/com.agent-relay.update.plist"; do
-        if [ -e "$timer" ] || [ -L "$timer" ]; then
-          if [ "$WITH_UPDATE_TIMER" = 0 ] || [ -L "$timer" ] || ! grep -q 'installed by agent-relay native default timer v1' "$timer"; then
-            echo 'error: existing release timer needs review; no service was changed' >&2; exit 1
-          fi
-        fi
-      done
+      "$(dirname "${BASH_SOURCE[0]}")/install-default-native.sh" retire-timer "$TARGET_DIR" "$PORT"
     fi
     action=install
     [ "$DOCTOR" = 0 ] || action=doctor
     [ "$UNINSTALL" = 0 ] || action=uninstall
     "$(dirname "${BASH_SOURCE[0]}")/install-default-native.sh" "$action" "$TARGET_DIR" "$PORT"
     [ "$action" = install ] || exit 0
-    NATIVE_HANDLED=1
-    if [ "$WITH_UPDATE_TIMER" = 1 ]; then
-      UPDATE_TIMER_ONLY=1
+    if [ "$WITH_UPDATE_TIMER" = 0 ]; then
+      echo "no release-check timer installed (--no-update-timer); native checks keep their existing preference"
+      echo "To disable native checks, run: agent-relay release updates-disable"
     else
-      echo "no release-check timer installed (--no-update-timer)"
-      exit 0
+      echo "native service handles signed release checks; existing update preferences were preserved"
     fi
+    exit 0
   fi
 fi
 
@@ -190,7 +295,7 @@ fi
 # Install and uninstall apply one ownership rule: a file this installer did
 # not write is never replaced or removed. Refuse before touching the service,
 # so a foreign agent-relay program is neither destroyed nor reported installed.
-if [ "$UNINSTALL" = "0" ] && [ "$UPDATE_TIMER_ONLY" = "0" ] && [ "$NATIVE_HANDLED" = "0" ]; then
+if [ "$UNINSTALL" = "0" ] && [ "$UPDATE_TIMER_ONLY" = "0" ]; then
   if [ -L "$COMMAND" ]; then
     echo "error: $COMMAND is a symlink, not the installer's wrapper; refusing to replace it" >&2
     exit 1
@@ -338,7 +443,7 @@ if [ -n "${AGENT_RELAY_PATH:-}" ]; then
 fi
 
 # Timer-only migration never enters the full service install.
-if [ "$UPDATE_TIMER_ONLY" = "0" ] && [ "$NATIVE_HANDLED" = "0" ]; then
+if [ "$UPDATE_TIMER_ONLY" = "0" ]; then
 mkdir -p "$LOG_DIR"
 
 if [ "$(uname -s)" = "Darwin" ]; then
@@ -554,31 +659,6 @@ print(chr(34)+word+chr(34))
 ' "$1" "$2"
 }
 
-# Return the load state only for a timer unit we can safely replace. An
-# active drop-in or a fragment elsewhere could keep the old updater running
-# even after the canonical installer files change.
-inspect_linux_update_unit() {
-  local unit="$1" allow_missing="$2" load fragment dropins
-  local expected="$HOME/.config/systemd/user/$unit"
-  if ! load="$(systemctl --user show -p LoadState --value "$unit")" && [ "$load" != "not-found" ]; then
-    load=unknown
-  fi
-  if [ "$load" = not-found ] && [ "$allow_missing" = "1" ]; then
-    printf '%s\n' "$load"
-    return 0
-  fi
-  if [ "$load" != loaded ] ||
-     ! fragment="$(systemctl --user show -p FragmentPath --value "$unit")" ||
-     ! dropins="$(systemctl --user show -p DropInPaths --value "$unit")"; then
-    echo "error: could not verify the effective definition of $unit" >&2
-    return 1
-  fi
-  if [ "$fragment" != "$expected" ] || [ -n "$dropins" ]; then
-    echo "error: $unit has a noncanonical fragment or drop-ins; review it with systemctl --user cat" >&2
-    return 1
-  fi
-  printf '%s\n' "$load"
-}
 
 write_timer_unit() {
   local destination="$1" staged
@@ -608,11 +688,8 @@ install_release_check_timer() {
     fi
     UPDATE_PLIST="$HOME/Library/LaunchAgents/$UPDATE_LABEL.plist"
     mkdir -p "$(dirname "$UPDATE_PLIST")" "$HOME/Library/Logs/agent-relay"
-    local timer_comment=''
-    [ "$NATIVE_HANDLED" = 0 ] || timer_comment='<!-- installed by agent-relay native default timer v1 -->'
     write_timer_unit "$UPDATE_PLIST" <<PLIST_EOF
 <?xml version="1.0" encoding="UTF-8"?>
-$timer_comment
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -653,10 +730,7 @@ PLIST_EOF
     UPDATE_SERVICE="$HOME/.config/systemd/user/agent-relay-update.service"
     UPDATE_TIMER="$HOME/.config/systemd/user/agent-relay-update.timer"
     mkdir -p "$(dirname "$UPDATE_SERVICE")"
-    local timer_comment=''
-    [ "$NATIVE_HANDLED" = 0 ] || timer_comment='# installed by agent-relay native default timer v1'
     write_timer_unit "$UPDATE_SERVICE" <<UNIT_EOF
-$timer_comment
 [Unit]
 Description=agent-relay metadata-only release check
 
@@ -666,7 +740,6 @@ Environment=$path_arg
 ExecStart=$python_arg $checker_arg --cache-offer
 UNIT_EOF
     write_timer_unit "$UPDATE_TIMER" <<UNIT_EOF
-$timer_comment
 [Unit]
 Description=Run the agent-relay release check periodically
 
@@ -689,61 +762,6 @@ UNIT_EOF
   fi
 }
 
-pause_legacy_release_check() {
-  case "$(uname -s)" in
-    Darwin)
-      UPDATE_DOMAIN="gui/$(id -u)"
-      local update_job="$UPDATE_DOMAIN/$UPDATE_LABEL" details
-      if details="$(launchctl print "$update_job" 2>/dev/null)"; then
-        # launchd offers no atomic inspect-and-detach. Refuse visible in-flight
-        # work (including unknown state) rather than intentionally killing it.
-        if ! printf '%s\n' "$details" | awk -F= '
-          /^[[:space:]]*active count[[:space:]]*=/ && $2 ~ /^[[:space:]]*[0-9]+[[:space:]]*$/ { count = $2 + 0; seen = 1 }
-          /^[[:space:]]*pid[[:space:]]*=/ { pid = $2 + 0 }
-          /^[[:space:]]*state[[:space:]]*=/ && $2 ~ /running/ && $2 !~ /not running/ { running = 1 }
-          END { exit !(seen && count == 0 && !pid && !running) }
-        '; then
-          echo "error: the update job is running or its state is unknown; wait and rerun" >&2
-          return 1
-        fi
-        launchctl bootout "$update_job" || {
-          echo "error: could not detach the update job; timer migration stopped" >&2
-          return 1
-        }
-      elif ! launchctl print "$UPDATE_DOMAIN" >/dev/null 2>&1; then
-        echo "error: could not access the launchd GUI domain; timer migration stopped" >&2
-        return 1
-      fi
-      ;;
-    Linux)
-      local timer=agent-relay-update.timer unit=agent-relay-update.service timer_load unit_load state
-      # Validate both current definitions before pausing any job.
-      timer_load="$(inspect_linux_update_unit "$timer" 1)" || return 1
-      unit_load="$(inspect_linux_update_unit "$unit" 1)" || return 1
-      if [ "$timer_load" = loaded ]; then
-        systemctl --user stop "$timer" || {
-          echo "error: could not pause the update timer; timer migration stopped" >&2
-          return 1
-        }
-      fi
-      # Stopping a timer does not stop an already-triggered oneshot. Do not
-      # interrupt it: it could still be partway through an old checkout update.
-      case "$unit_load" in
-        not-found) state=inactive ;;
-        loaded) state="$(systemctl --user show -p ActiveState --value "$unit")" || state=unknown ;;
-      esac
-      case "$state" in
-        inactive|failed) ;;
-        *)
-          echo "error: update job is $state; the timer remains paused for this session" >&2
-          echo "       wait for the job to finish, then rerun --update-timer-only" >&2
-          return 1
-          ;;
-      esac
-      ;;
-    *) echo "error: timer-only migration supports macOS launchd and Linux systemd" >&2; return 1 ;;
-  esac
-}
 
 prepare_timer_migration() {
   # Validate all timer inputs before asking the manager to change anything.
@@ -788,10 +806,6 @@ if [ "$WITH_UPDATE_TIMER" = "1" ]; then
   fi
   install_release_check_timer
   if [ "$UPDATE_TIMER_ONLY" = "1" ]; then
-    if [ "$NATIVE_HANDLED" = 0 ]; then
-      echo "notification-only release check installed; Relay and artifact services were not restarted"
-    else
-      echo "notification-only release check installed alongside the native services"
-    fi
+    echo "notification-only release check installed; Relay and artifact services were not restarted"
   fi
 fi

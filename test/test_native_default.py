@@ -102,22 +102,114 @@ rm -rf "$p"
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertEqual(token.read_text(), original)
 
-    def test_default_install_creates_and_uninstall_removes_owned_timer(self):
-        result = self.run_install()
+    def test_native_default_installer_does_not_invoke_python(self):
+        self.executable(self.bin / 'python3', '#!/bin/sh\nexit 99\n')
+        result = self.run_install('--no-update-timer')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('alongside the native services', result.stdout)
-        self.assertNotIn('services were not restarted', result.stdout)
+        self.assertTrue((self.home / '.config/agent-relay/token').is_file())
+        self.assertEqual(subprocess.check_output(
+            [str(self.home / '.local/bin/agent-relay'), 'mcp'], text=True, env=self.env), 'mcp\n')
+
+    def test_token_generator_failure_does_not_leave_empty_token(self):
+        self.executable(self.bin / 'openssl', '#!/bin/sh\nprintf partial\nexit 1\n')
+        result = self.run_install('--no-update-timer')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.home / '.config/agent-relay/token').exists())
+        self.assertEqual(list((self.home / '.config/agent-relay').glob('.token.*')), [])
+
+    def test_wrapper_creation_does_not_overwrite_a_competing_file(self):
+        self.executable(self.bin / 'ln', '''#!/bin/sh
+case "$2" in
+  */.local/bin/agent-relay) printf 'other owner\n' > "$2" ;;
+esac
+exec /bin/ln "$@"
+''')
+        result = self.run_install('--no-update-timer')
+        self.assertNotEqual(result.returncode, 0)
+        command = self.home / '.local/bin/agent-relay'
+        self.assertEqual(command.read_text(), 'other owner\n')
+        self.assertEqual(list(command.parent.glob('.agent-relay.*')), [])
+
+    def test_existing_native_wrapper_is_reused_when_unit_is_missing(self):
+        self.assertEqual(self.run_install('--no-update-timer').returncode, 0)
+        (self.home / '.config/systemd/user/agent-relay-native.service').unlink()
+        result = self.run_install('--no-update-timer')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_owned_native_timer_is_retired_without_restarting_service(self):
+        self.assertEqual(self.run_install('--no-update-timer').returncode, 0)
         units = self.home / '.config/systemd/user'
         timer = units / 'agent-relay-update.timer'
         job = units / 'agent-relay-update.service'
-        self.assertIn('installed by agent-relay native default timer v1', timer.read_text())
-        self.assertIn('release_discovery.py', job.read_text())
-        again = self.run_install()
-        self.assertEqual(again.returncode, 0, again.stderr)
-        result = self.run_install('--uninstall')
+        timer.write_text('# installed by agent-relay native default timer v1\n[Unit]\nDescription=Run the agent-relay release check periodically\n\n[Timer]\nOnBootSec=10min\nOnUnitActiveSec=21600\n\n[Install]\nWantedBy=timers.target\n')
+        job.write_text('# installed by agent-relay native default timer v1\n[Unit]\nDescription=agent-relay metadata-only release check\n\n[Service]\nType=oneshot\nEnvironment="PATH=/usr/bin"\nExecStart="/usr/bin/python3" "/tmp/checkout/src/release_discovery.py" --cache-offer\n')
+        service = units / 'agent-relay-native.service'
+        before = service.read_bytes()
+        original_timer, original_job = timer.read_bytes(), job.read_bytes()
+        result = self.run_install('--update-timer-only')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(timer.exists())
         self.assertFalse(job.exists())
+        backups = list((self.home / '.local/state/agent-relay/retired-timers').iterdir())
+        self.assertEqual(len(backups), 1)
+        self.assertEqual((backups[0] / timer.name).read_bytes(), original_timer)
+        self.assertEqual((backups[0] / job.name).read_bytes(), original_job)
+        self.assertIn(str(backups[0]), result.stdout)
+        self.assertEqual(before, service.read_bytes())
+
+    def test_macos_owned_native_timer_is_retired(self):
+        env = dict(self.env, TEST_PLATFORM='Darwin')
+        self.assertEqual(self.run_install('--no-update-timer', env=env).returncode, 0)
+        timer = self.home / 'Library/LaunchAgents/com.agent-relay.update.plist'
+        timer.write_text('''<?xml version="1.0" encoding="UTF-8"?>
+<!-- installed by agent-relay native default timer v1 -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.agent-relay.update</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>/tmp/checkout/src/release_discovery.py</string>
+    <string>--cache-offer</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/usr/bin</string>
+  </dict>
+  <key>StartInterval</key><integer>21600</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>/tmp/update.log</string>
+  <key>StandardErrorPath</key><string>/tmp/update.log</string>
+</dict>
+</plist>
+''')
+        result = self.run_install('--update-timer-only', env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(timer.exists())
+
+    def test_modified_owned_timer_is_preserved(self):
+        self.assertEqual(self.run_install('--no-update-timer').returncode, 0)
+        units = self.home / '.config/systemd/user'
+        timer = units / 'agent-relay-update.timer'
+        job = units / 'agent-relay-update.service'
+        timer.write_text('# installed by agent-relay native default timer v1\ncustom\n')
+        job.write_text('# installed by agent-relay native default timer v1\ncustom\n')
+        result = self.run_install('--update-timer-only')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('modified', result.stderr)
+        self.assertIn('custom', timer.read_text())
+        self.assertIn('custom', job.read_text())
+
+    def test_default_install_uses_native_checks_without_creating_timer(self):
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('native service handles signed release checks', result.stdout)
+        units = self.home / '.config/systemd/user'
+        self.assertFalse((units / 'agent-relay-update.timer').exists())
+        self.assertFalse((units / 'agent-relay-update.service').exists())
+        again = self.run_install()
+        self.assertEqual(again.returncode, 0, again.stderr)
 
     def test_uninstall_preserves_foreign_timer(self):
         result = self.run_install('--no-update-timer')
@@ -144,8 +236,7 @@ rm -rf "$p"
         units = self.home / 'Library/LaunchAgents'
         self.assertTrue((units / 'com.agent-relay.native.plist').is_file())
         timer = units / 'com.agent-relay.update.plist'
-        self.assertIn('installed by agent-relay native default timer v1', timer.read_text())
-        self.assertIn('bootstrap', (self.home / 'launchctl-calls').read_text())
+        self.assertFalse(timer.exists())
         result = self.run_install('--uninstall', env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(timer.exists())
