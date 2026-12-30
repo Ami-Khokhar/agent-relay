@@ -763,7 +763,7 @@ mod tests {
         let db = rusqlite::Connection::open(dir.join("teams.sqlite3")).unwrap();
         db.execute_batch(
             "CREATE TABLE assignments(id TEXT PRIMARY KEY,run_id TEXT NOT NULL,participant_id TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 1,updated REAL NOT NULL);
-             CREATE TABLE attempts(id TEXT PRIMARY KEY,run_id TEXT NOT NULL,assignment_id TEXT NOT NULL,status TEXT NOT NULL,worker TEXT,assignment_revision INTEGER NOT NULL DEFAULT 1,replaces_attempt_id TEXT,authorization_generation INTEGER NOT NULL DEFAULT 1,outcome TEXT NOT NULL DEFAULT 'pending',created REAL NOT NULL,updated REAL NOT NULL);
+             CREATE TABLE attempts(id TEXT PRIMARY KEY,run_id TEXT NOT NULL,assignment_id TEXT NOT NULL,status TEXT NOT NULL,worker TEXT,request_id TEXT NOT NULL DEFAULT 'req',assignment_revision INTEGER NOT NULL DEFAULT 1,replaces_attempt_id TEXT,authorization_generation INTEGER NOT NULL DEFAULT 1,outcome TEXT NOT NULL DEFAULT 'pending',created REAL NOT NULL,updated REAL NOT NULL);
              CREATE TABLE participants(run_id TEXT NOT NULL,id TEXT NOT NULL,role TEXT NOT NULL);
              CREATE TABLE dispatch_provenance(run_id TEXT NOT NULL,assignment_id TEXT NOT NULL,assignment_revision INTEGER NOT NULL,source_repo TEXT,base_commit TEXT,branch TEXT,worktree TEXT);
              INSERT INTO assignments VALUES('a1','run1','w1',1,1000);
