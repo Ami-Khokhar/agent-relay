@@ -5228,13 +5228,42 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         tools = responses[1]['result']['tools']
         self.assertEqual({tool['name'] for tool in tools}, {
             'get_team', 'get_team_inbox', 'get_team_requests', 'post_team_message',
-            'ack_team_delivery',
+            'ack_team_delivery', 'list_team_checkpoints', 'request_task_handoff',
         })
         self.assertNotIn('error', responses[2], responses[2])
         self.assertIn(own['id'], json.dumps(responses[2]))
         self.assertTrue(responses[3].get('error') or responses[3].get('result', {}).get('isError'), responses[3])
         self.assertTrue(responses[4].get('error') or responses[4].get('result', {}).get('isError'), responses[4])
         self.assertTrue(responses[5].get('error') or responses[5].get('result', {}).get('isError'), responses[5])
+
+    def test_handoff_routes_require_scoped_lead_and_owner_decision(self):
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        run = store.create_run('Handoff auth', 'lead', [
+            {'id': 'candidate', 'agentId': 'echo'}, {'id': 'worker', 'agentId': 'echo'}])['id']
+        def mint(participant):
+            status, body = self.request('POST', f'/v1/teams/{run}/credentials', {'participantId': participant})
+            self.assertEqual(status, 201, body)
+            return body['token']
+        candidate, worker = mint('candidate'), mint('worker')
+        handoff = f'/v1/teams/{run}/handoff'
+        decision = handoff + '/decision'
+        body = {'assignmentId': 'missing', 'agentId': 'echo'}
+        self.assertEqual(self.request('POST', handoff, body, token=worker)[0], 403)
+        self.assertEqual(self.request('GET', f'/v1/teams/{run}/checkpoints', token=worker)[0], 403)
+        self.assertEqual(self.request('POST', decision, {'requestId': 'missing', 'action': 'pause'}, token=worker)[0], 403)
+        status, result = self.request('POST', f'/v1/teams/{run}/lead/disconnect', {})
+        self.assertEqual(status, 200, result)
+        status, result = self.request('POST', f'/v1/teams/{run}/lead/replace', {'newLeadId': 'candidate', 'ownerOptIn': True})
+        self.assertEqual(status, 200, result)
+        status, result = self.request('POST', handoff, body, token=candidate)
+        self.assertEqual(status, 404, result)
+        self.assertEqual(result['error'], 'assignment_not_found')
+        status, result = self.request('GET', f'/v1/teams/{run}/checkpoints', token=candidate)
+        self.assertEqual(status, 200, result)
+        self.assertNotIn('checkpoints', result)
+        self.assertEqual(self.request('POST', decision, {'requestId': 'missing', 'action': 'pause'}, token=candidate)[0], 403)
+        status, result = self.request('POST', decision, {'requestId': 'missing', 'action': 'pause'})
+        self.assertNotEqual(status, 403, result)
 
     def test_cross_runtime_conversation_history(self):
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')

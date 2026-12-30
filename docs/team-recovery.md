@@ -380,6 +380,41 @@ writer evidence before allowing legacy checkpoint recovery. Helpers for downstre
 `apply_stop_status`, `decide_with_policy`, and the `recovery` preference
 accessors `recovery_policy` / `default_recovery` / `recovery_loosens`.
 
+## Hand off an edit from saved files
+
+A lead can ask another team member to continue even while the original
+worker is connected. This path creates a separate Git worktree. It never
+rewinds the original or merges changes. The same-workspace restrictions
+above still apply to ordinary resume.
+
+1. Call `list_team_checkpoints` with `teamId` and `assignmentId`. Use
+   `latestRestorableSnapshot` or pick an ID from `restorableSnapshots`.
+   A timeline entry alone cannot restore files. File snapshots require
+   opt-in on a managed worktree. If none is available, pause.
+2. Call `request_task_handoff` with the same IDs and the authorized
+   participant's `agentId`. Omit `checkpointId` for the latest usable
+   snapshot. Relay fixes that choice when it records the request.
+   Tell the owner which agent and saved point will be used. Later edits
+   remain in the original worktree and may need review.
+3. The owner can use `list_task_handoffs` to find a request after a
+   restart. Use `decide_task_handoff` with `teamId`, `requestId` and
+   `action`. Choose `continue_once`, `pause`, `cancel` or
+   `remember_fallback`. Only save a preference at the owner's explicit
+   request. It applies to matching handoff requests in the same workspace
+   with the same source agent, replacement configuration and separate
+   worktree mode.
+4. Follow the successor attempt on the same assignment. Check its
+   changes against the original before accepting them. A separate
+   worktree shares Git history and cannot isolate external effects.
+   Reconcile any uncertain external action before continuing.
+
+The HTTP equivalents under `/v1/teams/{teamId}` are
+`GET /checkpoints?assignmentId=…`, `POST /handoff`, `GET /handoff`
+and `POST /handoff/decision`. The team ID comes from the URL.
+Only the owner can list and decide requests. A scoped lead may discover
+saved files and request a handoff. An owner credential carries owner
+authority even when an agent uses it.
+
 ## Owner recovery execution scope
 
 Owner retry, fallback, handoff, `continue_once`, and `remember_fallback`

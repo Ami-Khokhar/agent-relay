@@ -490,6 +490,8 @@ fn participant_tool(name: &str) -> bool {
             | "get_team_requests"
             | "post_team_message"
             | "ack_team_delivery"
+            | "list_team_checkpoints"
+            | "request_task_handoff"
     )
 }
 /// The reply to one request, and what has to follow it on stdout.
@@ -785,7 +787,7 @@ mod tests {
         assert_eq!(handle(&json!({"method":"tools/call","params":{"name":"get_inbox","arguments":{"recipient":"x","bad":1}}}), true).unwrap_err().0,-32602)
     }
     #[test]
-    fn participants_only_see_and_call_five_team_tools() {
+    fn participants_only_see_and_call_scoped_team_tools() {
         let listed = handle_context(&json!({"method":"tools/list"}), false, true).unwrap();
         let names: Vec<_> = listed["tools"]
             .as_array()
@@ -793,17 +795,19 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names.len(), 5);
+        assert_eq!(names.len(), 7);
         for name in [
             "get_team",
             "get_team_inbox",
             "get_team_requests",
             "post_team_message",
             "ack_team_delivery",
+            "list_team_checkpoints",
+            "request_task_handoff",
         ] {
             assert!(names.contains(&name));
         }
-        for name in ["delegate", "list_agents", "create_team", "get_team_summary"] {
+        for name in ["delegate", "list_agents", "create_team", "get_team_summary", "decide_task_handoff", "list_task_handoffs"] {
             assert_eq!(
                 handle_context(
                     &json!({"method":"tools/call","params":{"name":name}}),
