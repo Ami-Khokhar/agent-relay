@@ -612,19 +612,21 @@ fn insert_offer_and_notify(db: &rusqlite::Connection, view: &Value, run: &str, a
 }
 /// Process-group evidence is owned by `team_execution`; this module only
 /// consumes it and never kills anything.
-enum StopCheck { Dead, Alive(i32), NoEvidence }
+enum StopCheck { Alive(i32), Missing, Unverified }
 fn check_process_stop(db: &rusqlite::Connection, attempt: &str) -> StopCheck {
-    let has: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_execution_processes')", [], |r| r.get(0)).unwrap_or(false);
-    if !has { return StopCheck::NoEvidence; }
-    let row: Option<(i64, i64)> = db.query_row("SELECT pid,pgid FROM team_execution_processes WHERE attempt_id=?", [attempt], |r| Ok((r.get(0)?, r.get(1)?))).ok();
+    let has: bool = match db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_execution_processes')", [], |r| r.get(0)) {
+        Ok(has) => has,
+        Err(_) => return StopCheck::Unverified,
+    };
+    if !has { return StopCheck::Missing; }
+    let row = db.query_row("SELECT pgid FROM team_execution_processes WHERE attempt_id=?", [attempt], |r| r.get::<_, i64>(0));
     match row {
-        None => StopCheck::NoEvidence,
-        Some((_pid, pgid)) => {
-            let pgid = pgid as i32;
-            if pgid <= 1 { StopCheck::NoEvidence }
-            else if crate::team_execution::process_group_alive(pgid) { StopCheck::Alive(pgid) }
-            else { StopCheck::Dead }
-        }
+        Err(rusqlite::Error::QueryReturnedNoRows) => StopCheck::Missing,
+        Ok(raw) => match i32::try_from(raw) {
+            Ok(pgid) if pgid > 1 && crate::team_execution::process_group_alive(pgid) => StopCheck::Alive(pgid),
+            _ => StopCheck::Unverified,
+        },
+        Err(_) => StopCheck::Unverified,
     }
 }
 fn never_started_db(db: &rusqlite::Connection, attempt: &str) -> bool {
@@ -636,30 +638,28 @@ fn never_started_db(db: &rusqlite::Connection, attempt: &str) -> bool {
 }
 fn editing_stop_error(db: &rusqlite::Connection, attempt: &str) -> Option<(u16, Value)> {
     match check_process_stop(db, attempt) {
-        StopCheck::Dead => None,
         StopCheck::Alive(pgid) => Some((409, json!({"error":"recovery_writer_alive","message":"A process from the prior writer's local process group is still alive; stop is not proven.","pgid":pgid}))),
-        StopCheck::NoEvidence if never_started_db(db, attempt) => None,
-        StopCheck::NoEvidence => Some((409, json!({"error":"recovery_stop_unverified","message":"No local execution evidence exists for this attempt; a writable successor requires a verified stopped process group."}))),
+        StopCheck::Missing if never_started_db(db, attempt) => None,
+        StopCheck::Missing | StopCheck::Unverified => Some((409, json!({"error":"recovery_stop_unverified","message":"The prior writer's stop is unverified; a missing process group does not rule out detached descendants."}))),
     }
 }
-/// Verified stop for editing assignments: a dead recorded process group is
-/// the only accepted evidence. On success persists `confirmed_stopped`.
+// Legacy attempts without a process record retain their checkpoint flow. Once
+// a record exists, an absent group cannot establish that all writers stopped.
+fn recorded_editing_stop_error(db: &rusqlite::Connection, attempt: &str) -> Option<(u16, Value)> {
+    let purpose: Option<String> = db.query_row("SELECT purpose FROM attempts WHERE id=?", [attempt], |r| r.get(0)).ok();
+    if purpose.is_some_and(|p| ["prototype", "implementation"].contains(&p.as_str())) && !matches!(check_process_stop(db, attempt), StopCheck::Missing) {
+        return editing_stop_error(db, attempt);
+    }
+    None
+}
+/// A process group cannot account for descendants that detached from it.
+/// Only an attempt known never to have started can currently be verified.
 pub fn verify_editing_stop(state: &Path, run: &str, assignment: &str, prior: &str, now: f64) -> Result<String, (u16, Value)> {
     let path = state.join("teams.sqlite3");
     let evidence = crate::team_execution::stop_evidence(state, prior, now);
     match (evidence["status"].as_str(), evidence["evidence"].as_str()) {
-        (Some("confirmed_stopped"), Some("process_group_absent")) => {
-            let pgid = evidence["pgid"].as_i64().unwrap_or(0);
-            let label = format!("process_group_absent:{pgid}");
-            if let Ok(w) = crate::team_db::open_write(&path) {
-                let _ = ensure_schema_tx(&w);
-                let _ = w.execute("UPDATE team_recovery_offers SET stop_status='confirmed_stopped',stop_evidence=?,updated=? WHERE attempt_id=?", params![label, now, prior]);
-            }
-            let _ = (run, assignment);
-            Ok(label)
-        }
         (_, Some("writer_alive")) => Err((409, json!({"error":"recovery_writer_alive","message":"A process from the prior writer's local process group is still alive; stop is not proven.","pgid":evidence["pgid"]}))),
-        (_, Some("no_process_evidence")) if crate::team_db::open_read(&path).ok().is_some_and(|db| never_started_db(&db, prior)) => {
+        (_, Some("no_process_evidence")) if crate::team_db::open_read(&path).ok().is_some_and(|db| matches!(check_process_stop(&db, prior), StopCheck::Missing) && never_started_db(&db, prior)) => {
             let label = "never_started".to_string();
             if let Ok(w) = crate::team_db::open_write(&path) {
                 let _ = ensure_schema_tx(&w);
@@ -667,7 +667,7 @@ pub fn verify_editing_stop(state: &Path, run: &str, assignment: &str, prior: &st
             }
             Ok(label)
         }
-        _ => Err((409, json!({"error":"recovery_stop_unverified","message":"No local execution evidence exists for this attempt; a writable successor requires a verified stopped process group."}))),
+        _ => Err((409, json!({"error":"recovery_stop_unverified","message":"The prior writer's stop is unverified; a missing process group does not rule out detached descendants."}))),
     }
 }
 /// Hook called by `team_dispatch::persist_with_generation` after a terminal
@@ -751,6 +751,12 @@ pub fn is_cancelled(state: &Path, run: &str, assignment: &str) -> bool {
 /// confirmed stop; owner calls still require no cancellation, no
 /// ambiguous side effect and retry budget when an offer exists.
 pub fn resume_gate(state: &Path, run: &str, assignment: &str, prior: &str, automatic: bool) -> Option<(u16, Value)> {
+    let path = state.join("teams.sqlite3");
+    if let Ok(db) = crate::team_db::open_read(&path) {
+        if let Some(e) = recorded_editing_stop_error(&db, prior) { return Some(e); }
+    } else {
+        return Some((409, json!({"error":"recovery_stop_unverified","message":"Cannot verify the prior writer's stop."})));
+    }
     let elig = eligibility(state, run, assignment);
     if elig["exists"] != true { return None; }
     let offer = elig["offer"].clone();
@@ -761,9 +767,8 @@ pub fn resume_gate(state: &Path, run: &str, assignment: &str, prior: &str, autom
     if elig["sideEffectStatus"] == "ambiguous" { return refuse("recovery_reconciliation_required", "Attempt may have performed an ambiguous side effect; reconcile before retry"); }
     if elig["sideEffectStatus"] == "reconciled_completed" || offer["state"] == "reconciled_completed" { return refuse("recovery_side_effect_completed", "Side effect already completed; a successor would duplicate it"); }
     if elig["retriesExhausted"] == true { return refuse("recovery_exhausted", "Recovery retry bound exhausted"); }
-    // Editing assignments (#895): only a verified dead local process group
-    // proves the prior writer stopped. Owner assertion and a
-    // confirmed_failure outcome alone are insufficient.
+    // A process group does not contain detached descendants; owner assertion
+    // and a confirmed_failure outcome cannot prove that the writer stopped.
     let editing = {
         let purpose: Option<String> = crate::team_db::open_read(state.join("teams.sqlite3")).ok()
             .and_then(|db| db.query_row("SELECT purpose FROM attempts WHERE id=?", [prior], |r| r.get(0)).ok());
@@ -787,6 +792,7 @@ pub fn resume_gate(state: &Path, run: &str, assignment: &str, prior: &str, autom
     None
 }
 pub fn resume_gate_transaction(db: &rusqlite::Connection, prior: &str) -> Option<(u16, Value)> {
+    if let Some(e) = recorded_editing_stop_error(db, prior) { return Some(e); }
     let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_recovery_offers')", [], |r| r.get(0)).unwrap_or(false);
     if !exists { return None; }
     let offer = fetch_offer(db, prior)?;
@@ -900,8 +906,7 @@ fn create_successor(state: &Path, run: &str, assignment: &str, prior_attempt: &s
     if offer["retriesUsed"].as_i64().unwrap_or(0) >= max_retries { return Err(err409("recovery_exhausted", "Recovery retry bound exhausted")); }
     let editing_purpose = ["prototype", "implementation"].contains(&prior["purpose"].as_str().unwrap_or(""));
     if editing_purpose {
-        // Editing (#895): verified dead process group only; a
-        // confirmed_failure outcome alone never proves the writer stopped.
+        // A confirmed_failure outcome alone never proves the writer stopped.
         if let Some(e) = editing_stop_error(&tx, prior_attempt) { return Err(e); }
     } else if !["confirmed_stopped", "isolated"].contains(&offer["stopStatus"].as_str().unwrap_or("")) && prior["outcome"] != "confirmed_failure" { return Err(err409("recovery_stop_unconfirmed", "Confirm the prior attempt stopped or isolate it before a writable successor")); }
     if prior["outcome"] == "succeeded" || prior["status"] == "completed" { return Err(err409("attempt_already_succeeded", "A succeeded attempt cannot be superseded")); }
@@ -1819,9 +1824,8 @@ mod tests {
         assert_eq!(body["error"], "recovery_writer_alive");
         kill_pgid(pgid, &mut child);
         let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","attemptId":"prior","action":"confirm_stop"}), &pol, 2002.0);
-        assert_eq!(status, 200, "{body}");
-        assert_eq!(body["offer"]["stopStatus"], "confirmed_stopped");
-        assert_eq!(body["offer"]["stopEvidence"], format!("process_group_absent:{pgid}"));
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(body["error"], "recovery_stop_unverified");
         // Confirmed failure alone is insufficient without process evidence.
         db.execute("DELETE FROM team_execution_processes WHERE attempt_id='prior'", []).unwrap();
         let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","attemptId":"prior","action":"continue_once"}), &pol, 2003.0);
@@ -2093,6 +2097,20 @@ mod tests {
         assert_eq!(offer["workspace"], worktree_str(&dir));
         assert_eq!(offer["proposal"]["participantId"], "worker");
         assert_eq!(offer["proposal"]["agentId"], "agent-a");
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn persisted_absent_group_and_corrupt_pgid_do_not_unlock_resume() {
+        let (dir, db) = recovery_fixture();
+        ensure_schema_tx(&db).unwrap();
+        db.execute("INSERT INTO team_recovery_offers(attempt_id,run_id,assignment_id,state,stop_status,stop_evidence,side_effect_status,retries_used,outcome,created,updated) VALUES('prior','run','assignment','needs_owner','confirmed_stopped','process_group_absent:123','none',0,'confirmed_failure',1,1)", []).unwrap();
+        assert_eq!(resume_gate_transaction(&db, "prior").unwrap().1["error"], "recovery_stop_unverified");
+        db.execute("UPDATE team_execution_processes SET pgid=? WHERE attempt_id='prior'", [i64::from(i32::MAX) + 123]).unwrap();
+        assert_eq!(resume_gate_transaction(&db, "prior").unwrap().1["error"], "recovery_stop_unverified");
+        db.execute("DELETE FROM team_recovery_offers", []).unwrap();
+        assert_eq!(resume_gate_transaction(&db, "prior").unwrap().1["error"], "recovery_stop_unverified");
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }
