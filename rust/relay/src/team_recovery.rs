@@ -1032,8 +1032,8 @@ pub fn decide_with_policy(state: &Path, registry: &[Value], run: &str, body: &Va
     let purpose_for_gate = view["assignments"].as_array().and_then(|xs| xs.iter().find(|v| v["id"] == assignment)).and_then(|a| a["purpose"].as_str()).or_else(|| prior_value["purpose"].as_str()).unwrap_or("");
     let is_editing = ["prototype", "implementation"].contains(&purpose_for_gate);
     // Owner-asserted stop in any request body is recorded before gates.
-    // Editing assignments (#895) ignore it: only verified process evidence
-    // proves the prior writer stopped.
+    // Editing assignments ignore it: an assertion cannot establish that all
+    // descendants stopped.
     if !is_editing {
     if let Some(stop) = body.get("stopStatus").and_then(Value::as_str) {
         if !["confirmed_stopped", "isolated"].contains(&stop) { return (400, json!({"error":"invalid_stop_status","message":"stopStatus must be confirmed_stopped or isolated"})); }
@@ -1169,8 +1169,8 @@ pub fn decide_with_policy(state: &Path, registry: &[Value], run: &str, body: &Va
                     return (400, json!({"error":"scope_confirmation_required","message":"Echo the exact recovery scope to save this fallback rule.","scope":scope}));
                 }
             }
-            // Stop gate: editing requires verified evidence (#895);
-            // read-only keeps the legacy owner assertion / confirmed_failure.
+            // Read-only recovery keeps the legacy owner assertion /
+            // confirmed_failure gate.
             if is_editing {
                 if let Err(e) = verify_editing_stop(state, run, assignment, &prior_attempt, now) { return e; }
             } else {

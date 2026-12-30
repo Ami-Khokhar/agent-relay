@@ -130,7 +130,7 @@ pub fn stop_evidence(state: &Path, attempt: &str, now: f64) -> Value {
             "status": "unknown",
             "evidence": "no_process_evidence",
             "checkedAt": now,
-            "explanation": "No local execution evidence exists for this attempt; a writable successor requires a verified local process group.",
+            "explanation": "No local execution evidence exists for this attempt; writer stop is unverified.",
         });
     };
     let raw_pgid = record["pgid"].as_i64().unwrap_or(0);
@@ -329,7 +329,7 @@ mod tests {
         assert!(evidence.get("pid").is_none());
         assert_eq!(
             evidence["explanation"],
-            json!("No local execution evidence exists for this attempt; a writable successor requires a verified local process group.")
+            json!("No local execution evidence exists for this attempt; writer stop is unverified.")
         );
         // No database at all also reads as no evidence.
         let missing = dir.join("absent");
