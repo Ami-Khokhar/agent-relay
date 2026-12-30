@@ -4907,23 +4907,17 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(self.request('POST', path + '/resume', {
             'assignmentId': assignment})[0], 503)
 
-    def test_auto_resume_same_agent_retry_uses_verified_stop_without_owner_confirm(self):
-        store, run_id, assignment, path, prior, tree = self._auto_resume_fixture('Verified auto resume')
+    def test_auto_resume_does_not_treat_missing_group_as_verified_stop(self):
+        store, run_id, assignment, path, prior, tree = self._auto_resume_fixture('Unverified auto resume')
         native = Path(self.env['AGENT_RELAY_PREFERENCES_FILE']).with_name('preferences.native.json')
         native.write_text(json.dumps({'version': 1, 'policies': {'global': {
             'changes': {'recovery': {'mode': 'same_agent_retry', 'maxRetries': 3}},
             'expiresAt': None}}, 'proposals': []}))
-        agents_path = Path(self.env['AGENT_RELAY_AGENTS_FILE'])
-        agents = json.loads(agents_path.read_text())
-        next(a for a in agents['agents'] if a['id'] == 'slow-team-worker')['args'] = [
-            '-c', 'echo resumed']
-        agents_path.write_text(json.dumps(agents))
         self.start()
-        attempts = store.list_attempts(run_id)
-        self.assertEqual(len(attempts), 2, attempts)
-        resumed = next(a for a in attempts if a['id'] != prior)
-        self.assertEqual(resumed['assignment_revision'], 1)
-        self.assertEqual(resumed['replaces_attempt_id'], prior)
+        self.assertEqual(len(store.list_attempts(run_id)), 1)
+        status, refused = self.request('POST', path + '/recovery', {
+            'assignmentId': assignment, 'attemptId': prior, 'action': 'confirm_stop'})
+        self.assertEqual((status, refused['error']), (409, 'recovery_stop_unverified'))
         self.assertEqual((tree / 'checkpoint').read_text(), 'checkpoint')
 
     def test_auto_resume_restarts_interrupted_native_attempt(self):
@@ -4947,9 +4941,6 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
     def test_auto_resume_permanent_block_is_recorded_once_across_restarts(self):
         store, run_id, assignment, path, prior, tree = self._auto_resume_fixture('Blocked auto resume')
         self.start()
-        status, confirmed = self.request('POST', path + '/recovery', {
-            'assignmentId': assignment, 'attemptId': prior, 'action': 'confirm_stop'})
-        self.assertEqual(status, 200, confirmed)
         status, cancelled = self.request('POST', path + '/recovery', {
             'assignmentId': assignment, 'attemptId': prior, 'action': 'cancel'})
         self.assertEqual(status, 200, cancelled)
