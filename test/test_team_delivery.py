@@ -27,6 +27,17 @@ class TeamDeliveryTests(unittest.TestCase):
             self.assertTrue(store.finish_delivery(run, event, 'worker-b', receipt, 'ack'))
             self.assertEqual(store.delivery_items('worker-b'), [])
 
+    def test_pending_item_status_follows_thread_conclusion(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, 'team.db')
+            store, run = team(path)
+            opened = store.post_message(run, 'lead', 'worker-b', 'Review')
+            other = store.post_message(run, 'lead', 'worker-b', 'Unrelated')
+            store.conclude(run, 'lead', opened, 'Looks good', 'Checked the change')
+            items = {item['id']: item['status'] for item in store.delivery_items('worker-b')}
+            self.assertEqual(items[opened], 'concluded')
+            self.assertEqual(items[other], 'open')
+
     def test_migration_and_native_ack(self):
         with tempfile.TemporaryDirectory() as root:
             path = os.path.join(root, 'team.db')
