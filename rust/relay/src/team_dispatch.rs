@@ -192,11 +192,11 @@ fn rollback(
     }
 }
 
-fn rollback_refused_handoff(state: &Path, run: &str, id: &str) -> Result<(), String> {
+fn rollback_refused_handoff(state: &Path, run: &str, id: &str, result: &Value) -> Result<(), String> {
     let mut db = crate::team_db::open_write(state.join("teams.sqlite3")).map_err(|e| e.to_string())?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
-    let prior: String = tx.query_row("SELECT h.prior_id FROM team_handoff_requests h JOIN attempts a ON a.id=h.successor_id WHERE h.run_id=? AND h.successor_id=? AND h.state='successor_created' AND a.status='failed' AND a.task_id IS NULL AND a.replaces_attempt_id=h.prior_id AND NOT EXISTS(SELECT 1 FROM attempts x WHERE x.replaces_attempt_id=a.id) AND EXISTS(SELECT 1 FROM runs r WHERE r.id=h.run_id AND r.closed=0) AND EXISTS(SELECT 1 FROM team_recovery_offers o WHERE o.attempt_id=h.prior_id AND o.state='successor_created' AND o.side_effect_status IN ('none','reconciled_not_performed'))", params![run,id], |r| r.get(0)).map_err(|e| e.to_string())?;
-    if tx.execute("UPDATE attempts SET replaces_attempt_id=NULL,superseded_at=strftime('%s','now') WHERE id=? AND status='failed' AND task_id IS NULL", [id]).map_err(|e| e.to_string())? != 1 { return Err("refused successor changed".into()); }
+    let prior: String = tx.query_row("SELECT h.prior_id FROM team_handoff_requests h JOIN attempts a ON a.id=h.successor_id WHERE h.run_id=? AND h.successor_id=? AND h.state='successor_created' AND a.status='preparing' AND a.task_id IS NULL AND a.replaces_attempt_id=h.prior_id AND NOT EXISTS(SELECT 1 FROM attempts x WHERE x.replaces_attempt_id=a.id) AND EXISTS(SELECT 1 FROM runs r WHERE r.id=h.run_id AND r.closed=0) AND EXISTS(SELECT 1 FROM team_recovery_offers o WHERE o.attempt_id=h.prior_id AND o.state='successor_created' AND o.side_effect_status IN ('none','reconciled_not_performed'))", params![run,id], |r| r.get(0)).map_err(|e| e.to_string())?;
+    if tx.execute("UPDATE attempts SET status='failed',outcome='confirmed_failure',result=?,replaces_attempt_id=NULL,superseded_at=strftime('%s','now') WHERE id=? AND status='preparing' AND task_id IS NULL", params![result.to_string(),id]).map_err(|e| e.to_string())? != 1 { return Err("refused successor changed".into()); }
     if tx.execute("UPDATE attempts SET superseded_at=NULL WHERE id=? AND run_id=? AND superseded_at IS NOT NULL AND status NOT IN ('cancelled','completed') AND NOT EXISTS(SELECT 1 FROM attempts s WHERE s.replaces_attempt_id=attempts.id)", params![prior,run]).map_err(|e| e.to_string())? != 1 { return Err("prior attempt changed".into()); }
     tx.execute("UPDATE team_recovery_offers SET state='paused',pause_reason='admission_refused',successor_attempt_id=NULL WHERE attempt_id=? AND state='successor_created'", [&prior]).map_err(|e| e.to_string())?;
     tx.execute("UPDATE team_handoff_requests SET state='admission_refused' WHERE successor_id=? AND run_id=?", params![id,run]).map_err(|e| e.to_string())?;
@@ -460,13 +460,12 @@ pub fn submit_prepared(engine: &Arc<Engine>, state: &Path, registry: &[Value], r
             return record_submission_unknown(state, run, id, task_id, &task);
         }
         SubmissionResponse::Refused => {
-            if let Err(e) = persist(state, run, id, None, "failed", Some(&task)) {
-                return (500, json!({"error":"team_persistence_error","message":e}));
-            }
             if request.starts_with("handoff:") {
-                if let Err(e) = rollback_refused_handoff(state, run, id) {
+                if let Err(e) = rollback_refused_handoff(state, run, id, &task) {
                     return (500, json!({"error":"handoff_rollback_incomplete","message":e}));
                 }
+            } else if let Err(e) = persist(state, run, id, None, "failed", Some(&task)) {
+                return (500, json!({"error":"team_persistence_error","message":e}));
             }
             if let Some(resume) = resume {
                 if let Err(response) = rollback(
@@ -516,8 +515,8 @@ mod tests {
     fn refused_handoff_restores_prior_and_allows_new_successor() {
         let (dir, db) = state();
         crate::team_recovery::ensure_schema_tx(&db).unwrap();
-        db.execute_batch("CREATE TABLE team_handoff_requests(id TEXT PRIMARY KEY,run_id TEXT,prior_id TEXT,successor_id TEXT,state TEXT); INSERT INTO team_handoff_requests VALUES('request','run','attempt','successor','successor_created'); UPDATE attempts SET superseded_at=1 WHERE id='attempt'; INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,created,updated,replaces_attempt_id) VALUES('successor','run','assignment',1,'handoff:request','prompt','research','failed',0,0,'attempt'); INSERT INTO team_recovery_offers(attempt_id,run_id,assignment_id,state,stop_status,side_effect_status,retries_used,created,updated) VALUES('attempt','run','assignment','successor_created','unknown','none',0,0,0);").unwrap();
-        rollback_refused_handoff(&dir, "run", "successor").unwrap();
+        db.execute_batch("CREATE TABLE team_handoff_requests(id TEXT PRIMARY KEY,run_id TEXT,prior_id TEXT,successor_id TEXT,state TEXT); INSERT INTO team_handoff_requests VALUES('request','run','attempt','successor','successor_created'); UPDATE attempts SET superseded_at=1 WHERE id='attempt'; INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,created,updated,replaces_attempt_id) VALUES('successor','run','assignment',1,'handoff:request','prompt','research','preparing',0,0,'attempt'); INSERT INTO team_recovery_offers(attempt_id,run_id,assignment_id,state,stop_status,side_effect_status,retries_used,created,updated) VALUES('attempt','run','assignment','successor_created','unknown','none',0,0,0);").unwrap();
+        rollback_refused_handoff(&dir, "run", "successor", &json!({"error":"queue_full"})).unwrap();
         let superseded: Option<f64> = db.query_row("SELECT superseded_at FROM attempts WHERE id='attempt'", [], |r| r.get(0)).unwrap();
         assert!(superseded.is_none());
         let count: i64 = db.query_row("SELECT count(*) FROM attempts WHERE replaces_attempt_id='attempt'", [], |r| r.get(0)).unwrap();
@@ -525,7 +524,7 @@ mod tests {
         let state: String = db.query_row("SELECT state FROM team_handoff_requests WHERE id='request'", [], |r| r.get(0)).unwrap();
         assert_eq!(state, "admission_refused");
         db.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,created,updated,replaces_attempt_id) VALUES('retry','run','assignment',1,'retry','prompt','research','preparing',0,0,'attempt')", []).unwrap();
-        assert!(rollback_refused_handoff(&dir, "run", "successor").is_err());
+        assert!(rollback_refused_handoff(&dir, "run", "successor", &json!({"error":"queue_full"})).is_err());
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }
