@@ -41,6 +41,20 @@ for arg in "$@"; do
   esac
 done
 
+# A stale pre-migration timer may still call this script. A native service or
+# switch record makes pulling and restarting the Python service unsafe, even
+# when the caller names a checkout explicitly.
+for native in "$HOME/.local/state/agent-relay-switch/record.json" \
+  "$HOME/.config/systemd/user/agent-relay-native-switched.service" \
+  "$HOME/Library/LaunchAgents/com.agent-relay.native.switched.plist" \
+  "$HOME/.config/systemd/user/agent-relay-native.service" \
+  "$HOME/Library/LaunchAgents/com.agent-relay.native.plist"; do
+  if [ -e "$native" ] || [ -L "$native" ]; then
+    echo "error: native service or switch record exists at $native; use agent-relay release for native updates and scripts/install-service.sh --update-timer-only to migrate a legacy timer" >&2
+    exit 1
+  fi
+done
+
 health() { curl -sS --max-time 2 "http://127.0.0.1:$PORT/healthz" 2>/dev/null || true; }
 
 # busy() echoes one word:

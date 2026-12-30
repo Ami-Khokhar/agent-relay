@@ -77,6 +77,46 @@ class UpdateScriptTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertIn("usage", result.stderr)
 
+    def test_native_service_blocks_legacy_update_before_checkout_changes(self):
+        markers = (
+            ".local/state/agent-relay-switch/record.json",
+            ".config/systemd/user/agent-relay-native-switched.service",
+            "Library/LaunchAgents/com.agent-relay.native.switched.plist",
+            ".config/systemd/user/agent-relay-native.service",
+            "Library/LaunchAgents/com.agent-relay.native.plist",
+        )
+        for marker in markers:
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as tmp:
+                seed = init_repo(os.path.join(tmp, "seed"))
+                checkout = clone_repo(seed, os.path.join(tmp, "checkout"))
+                advance_repo(seed, "remote")
+                before = subprocess.check_output(["git", "-C", checkout, "rev-parse", "HEAD"])
+                home = Path(tmp) / "home"
+                path = home / marker
+                path.parent.mkdir(parents=True)
+                path.write_text("native", encoding="utf-8")
+                env = {**os.environ, "HOME": str(home), "AGENT_RELAY_DIR": checkout}
+                result = subprocess.run(["bash", UPDATE, "--force"], env=env,
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("native service or switch record", result.stderr)
+                self.assertIn("--update-timer-only", result.stderr)
+                self.assertEqual(before, subprocess.check_output(
+                    ["git", "-C", checkout, "rev-parse", "HEAD"]))
+                self.assertFalse((Path(checkout) / ".git/agent-relay-pending-restart").exists())
+                self.assertFalse((Path(checkout) / ".git/agent-relay-update-status.json").exists())
+
+    def test_installer_doctor_refuses_switched_service(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            record = Path(tmp) / ".local/state/agent-relay-switch/record.json"
+            record.parent.mkdir(parents=True)
+            record.write_text("{}", encoding="utf-8")
+            env = {**os.environ, "HOME": tmp}
+            result = subprocess.run(["bash", INSTALL_SERVICE, "--doctor"], env=env,
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("switched service exists", result.stderr)
+
     @staticmethod
     def _status(checkout):
         """The record scripts/update.sh leaves for this checkout."""
@@ -669,6 +709,7 @@ esac
 case "$1:$2" in
   print:*/com.agent-relay.update)
     if [ "${{UPDATE_JOB_STATE:-inactive}}" = absent ]; then exit 1; fi
+    printf 'path = %s/Library/LaunchAgents/com.agent-relay.update.plist\\n' "$HOME"
     if [ "${{UPDATE_JOB_STATE:-inactive}}" = active ]; then
       printf 'active count = 1\\nstate = running\\npid = 77\\n'
     else
@@ -749,6 +790,23 @@ esac
                         self.assertIn(f'ExecStart="{PYTHON}" "{checkout}/src/release_discovery.py" --cache-offer', body)
                         self.assertIn("OnUnitActiveSec=3600", updates[1].read_text(encoding="utf-8"))
                     self.assertTrue(all("scripts/update.sh" not in p.read_text() for p in updates))
+
+    def test_switched_timer_only_pauses_and_preserves_rollback_definitions(self):
+        for system in ("Darwin", "Linux"):
+            with self.subTest(system=system), tempfile.TemporaryDirectory() as tmp:
+                checkout, env, updates, preserved = self._migration_fixture(tmp, system)
+                record = Path(tmp, ".local/state/agent-relay-switch/record.json")
+                record.parent.mkdir(parents=True)
+                record.write_text('{"timer_was_on": true}', encoding="utf-8")
+                before = [path.read_bytes() for path in updates]
+                result = self._install(env, "--update-timer-only")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("retained for switch-back", result.stdout)
+                self.assertEqual(before, [path.read_bytes() for path in updates])
+                self.assert_migration_preserved(preserved)
+                calls = Path(tmp, "service-manager.log").read_text()
+                self.assertNotIn("disable", calls)
+                self.assertNotIn("enable", calls)
 
     def test_update_timer_only_refuses_running_legacy_job_without_rewriting(self):
         for system in ("Darwin", "Linux"):
