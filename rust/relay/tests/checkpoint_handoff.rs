@@ -316,7 +316,7 @@ fn team_view(server: &Server, run: &str) -> Value {
     body["team"].clone()
 }
 
-fn handoff_case(pause_and_cancel: bool) {
+fn handoff_case(pause_and_cancel: bool, remember: bool) {
     let root = Root::new("handoff");
     let python = python3();
     let a = root.script(
@@ -459,9 +459,40 @@ assert (p / "work.txt").read_text() == "edit1\n"
     let (status, decision) = post(
         server.port(),
         &format!("/v1/teams/{run}/handoff/decision"),
-        json!({"requestId":request["requestId"],"action":"continue_once"}),
+        json!({"requestId":request["requestId"],"action":if remember {"remember_fallback"} else {"continue_once"}}),
     );
     assert!(status == 200 || status == 202, "{decision}");
+    let db = rusqlite::Connection::open(root.path().join("state/teams.sqlite3")).unwrap();
+    let has_rules: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_handoff_rules')", [], |r| r.get(0)).unwrap();
+    if remember {
+        assert!(has_rules);
+        let stored: String = db
+            .query_row("SELECT scope FROM team_handoff_rules", [], |r| r.get(0))
+            .unwrap();
+        let (_, listed) = get(server.port(), &format!("/v1/teams/{run}/handoff"));
+        let scope = &listed["requests"][0]["scope"];
+        let expected = json!([
+            scope["sourceAgent"],
+            scope["replacementAgent"],
+            scope["harness"],
+            scope["provider"],
+            scope["model"],
+            scope["reason"],
+            scope["location"],
+            scope["sourceRepo"],
+            scope["worktree"],
+            scope["branch"],
+            scope["targetFingerprint"]
+        ]);
+        assert_eq!(serde_json::from_str::<Value>(&stored).unwrap(), expected);
+        assert_eq!(scope["location"], "isolated_snapshot");
+    } else if has_rules {
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM team_handoff_rules", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+    drop(db);
     wait_until(
         || {
             let view = team_view(&server, &run);
@@ -504,10 +535,15 @@ assert (p / "work.txt").read_text() == "edit1\n"
 
 #[test]
 fn live_worker_handoff_restores_saved_edit_in_separate_worktree() {
-    handoff_case(false);
+    handoff_case(false, false);
 }
 
 #[test]
 fn paused_request_survives_restart_and_cancel_prevents_dispatch() {
-    handoff_case(true);
+    handoff_case(true, false);
+}
+
+#[test]
+fn remembered_handoff_saves_exact_scope_after_owner_decision() {
+    handoff_case(false, true);
 }
