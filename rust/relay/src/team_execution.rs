@@ -41,7 +41,7 @@ pub fn record_spawn(
     let db = crate::team_db::open_write(state.join("teams.sqlite3"))
         .map_err(|e| format!("open teams database: {e}"))?;
     ensure_schema(&db)?;
-    if pid <= 1 {
+    if pid <= 1 || i32::try_from(pid).is_err() {
         return Err(format!("refusing to record invalid process id {pid}"));
     }
     let recorded = db.execute(
@@ -385,6 +385,7 @@ mod tests {
     fn duplicate_spawn_preserves_original_evidence_and_large_pgid_is_rejected() {
         let dir = state_dir();
         empty_team_db(&dir);
+        assert!(record_spawn(&dir, "run", "assignment", "invalid", u32::MAX).is_err());
         record_spawn(&dir, "run", "assignment", "attempt", 12345).unwrap();
         assert!(record_spawn(&dir, "run", "assignment", "attempt", 12346).is_err());
         assert_eq!(process_record(&dir, "attempt").unwrap()["pgid"], 12345);
