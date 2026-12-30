@@ -3027,7 +3027,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let stopped = crate::team_execution::stop_evidence(&dir, "attempt", 42.0);
-        assert_eq!(stopped["status"], json!("confirmed_stopped"));
+        assert_eq!(stopped["status"], json!("unknown"));
         assert_eq!(stopped["evidence"], json!("process_group_absent"));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while Arc::strong_count(&engine) > 1 {

@@ -4614,7 +4614,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(task['cancellation'], 'process_signal', task)
         self.assertEqual(store.list_attempts(run['id'])[0]['status'], 'cancelled')
 
-    def test_resume_after_restart_rolls_back_rejected_admission(self):
+    def test_resume_after_restart_preserves_checkpoint_when_stop_unverified(self):
         self.init_dispatch_repo()
         (self.source_repo / '.git' / 'info' / 'exclude').write_text('ignored\n')
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
@@ -4629,6 +4629,10 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             'baseCommit': self.source_commit})
         self.assertIn(status, (200, 202), result)
         prior = result['attempt']['id']
+        deadline = time.monotonic() + 5
+        while not self.team_token_file.exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertTrue(self.team_token_file.exists(), 'worker did not start')
         from team_worktrees import _owned_path
         tree = _owned_path(Path(self.tmp.name), run_id, 'codex')
         (tree / 'change').write_text('checkpoint')
@@ -4647,42 +4651,18 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             'expiresAt': None}}, 'proposals': []}))
         self.start()
         self.assertEqual(store.list_attempts(run_id)[0]['status'], 'interrupted')
-        status, confirmed = self.request('POST', path + '/recovery', {
+        status, refused = self.request('POST', path + '/recovery', {
             'assignmentId': assignment, 'attemptId': prior, 'action': 'confirm_stop'})
-        self.assertEqual(status, 200, confirmed)
-        self.assertEqual(confirmed['offer']['stopStatus'], 'confirmed_stopped')
-        occupying = self.submit('slow')
+        self.assertEqual(status, 409, refused)
+        self.assertIn(refused['error'], ('recovery_writer_alive', 'recovery_stop_unverified'))
         status, refused = self.request('POST', path + '/resume', {'assignmentId': assignment})
-        self.assertEqual((status, refused['error']), (429, 'queue_full'))
-        view = store.get_run(run_id)
-        self.assertEqual(view['assignments'][0]['revision'], 1)
-        failed = [a for a in store.list_attempts(run_id) if a['id'] != prior]
-        self.assertEqual(len(failed), 1, store.list_attempts(run_id))
-        self.assertEqual(failed[0]['status'], 'failed')
-        self.assertEqual(failed[0]['assignment_revision'], 1)
-        self.assertEqual(self.request('POST', '/v1/tasks/' + occupying['id'] + '/cancel', {})[0], 200)
-        self.wait(occupying)
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            _, health = self.request('GET', '/v1/status')
-            if health.get('active', 1) == 0:
-                break
-            time.sleep(.05)
-        self.assertEqual(self.request('GET', '/v1/status')[1].get('active'), 0)
-        self.team_token_file.unlink(missing_ok=True)  # left by the first attempt's worker
-        status, resumed = self.request('POST', path + '/recovery', {
-            'assignmentId': assignment, 'attemptId': failed[0]['id'], 'action': 'continue_once'})
-        self.assertEqual(status, 202, resumed)
-        self.assertEqual(resumed['priorAttemptId'], failed[0]['id'])
-        self.assertEqual(resumed['attempt']['assignment_revision'], 1)
-        self.assertNotEqual(resumed['attempt']['id'], prior)
-        self.assertEqual(len(store.list_attempts(run_id)), 3)
-        # The worker writes its token into self.tmp as it starts. Let it finish
-        # that before cleanup deletes the directory.
-        deadline = time.monotonic() + 5
-        while not self.team_token_file.exists() and time.monotonic() < deadline:
-            time.sleep(.05)
-        self.assertTrue(self.team_token_file.exists(), 'resumed worker did not start')
+        self.assertEqual(status, 409, refused)
+        self.assertIn(refused['error'], ('recovery_writer_alive', 'recovery_stop_unverified'))
+        self.assertEqual(len(store.list_attempts(run_id)), 1)
+        self.assertEqual(store.get_run(run_id)['assignments'][0]['revision'], 1)
+        self.assertEqual(subprocess.check_output(
+            ['git', '-C', str(tree), 'rev-parse', 'HEAD'], text=True).strip(), checkpoint)
+        self.assertEqual((tree / 'change').read_text(), 'checkpoint')
 
     def _auto_resume_fixture(self, objective):
         self.init_dispatch_repo()
@@ -4698,6 +4678,10 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             'assignmentId': assignment, 'sourceRepo': str(self.source_repo),
             'baseCommit': self.source_commit})
         self.assertEqual(status, 202, dispatched)
+        deadline = time.monotonic() + 5
+        while not self.team_token_file.exists() and time.monotonic() < deadline:
+            time.sleep(.05)
+        self.assertTrue(self.team_token_file.exists(), 'worker did not start')
         from team_worktrees import _owned_path
         tree = _owned_path(Path(self.tmp.name), run_id, 'codex')
         (tree / 'checkpoint').write_text('checkpoint')
@@ -4705,27 +4689,6 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         subprocess.run(['git', '-C', str(tree), 'commit', '-qm', 'checkpoint'], check=True)
         self.stop()
         return store, run_id, assignment, path, dispatched['attempt']['id'], tree
-
-    def _authorize_auto_resume(self, store, run_id, assignment, path):
-        self.start()
-        attempts = store.list_attempts(run_id)
-        self.assertEqual(len(attempts), 1, attempts)
-        self.assertEqual(attempts[0]['status'], 'interrupted')
-        status, view = self.request('GET', path + '/recovery')
-        self.assertEqual(status, 200, view)
-        offers = [o for o in view['offers'] if o['attemptId'] == attempts[0]['id']]
-        self.assertEqual(len(offers), 1, view)
-        self.assertEqual(offers[0]['state'], 'needs_owner')
-        self.assertEqual(offers[0]['stopStatus'], 'unknown')
-        status, isolated = self.request('POST', path + '/recovery', {
-            'assignmentId': assignment, 'action': 'confirm_stop'})
-        self.assertEqual(status, 200, isolated)
-        self.assertEqual(isolated['offer']['stopStatus'], 'confirmed_stopped')
-        self.stop()
-        native = Path(self.env['AGENT_RELAY_PREFERENCES_FILE']).with_name('preferences.native.json')
-        native.write_text(json.dumps({'version': 1, 'policies': {'global': {
-            'changes': {'recovery': {'mode': 'same_agent_retry', 'maxRetries': 3}},
-            'expiresAt': None}}, 'proposals': []}))
 
     def test_health_and_agents_report_the_same_build_revision(self):
         health_status, health = self.request('GET', '/healthz', token=None)
@@ -4907,49 +4870,38 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(self.request('POST', path + '/resume', {
             'assignmentId': assignment})[0], 503)
 
-    def test_auto_resume_same_agent_retry_uses_verified_stop_without_owner_confirm(self):
-        store, run_id, assignment, path, prior, tree = self._auto_resume_fixture('Verified auto resume')
+    def test_auto_resume_refuses_unverified_or_alive_writer(self):
+        store, run_id, assignment, path, prior, tree = self._auto_resume_fixture('Unverified auto resume')
         native = Path(self.env['AGENT_RELAY_PREFERENCES_FILE']).with_name('preferences.native.json')
         native.write_text(json.dumps({'version': 1, 'policies': {'global': {
             'changes': {'recovery': {'mode': 'same_agent_retry', 'maxRetries': 3}},
             'expiresAt': None}}, 'proposals': []}))
-        agents_path = Path(self.env['AGENT_RELAY_AGENTS_FILE'])
-        agents = json.loads(agents_path.read_text())
-        next(a for a in agents['agents'] if a['id'] == 'slow-team-worker')['args'] = [
-            '-c', 'echo resumed']
-        agents_path.write_text(json.dumps(agents))
         self.start()
-        attempts = store.list_attempts(run_id)
-        self.assertEqual(len(attempts), 2, attempts)
-        resumed = next(a for a in attempts if a['id'] != prior)
-        self.assertEqual(resumed['assignment_revision'], 1)
-        self.assertEqual(resumed['replaces_attempt_id'], prior)
+        self.assertEqual(len(store.list_attempts(run_id)), 1)
+        status, refused = self.request('POST', path + '/recovery', {
+            'assignmentId': assignment, 'attemptId': prior, 'action': 'confirm_stop'})
+        self.assertEqual(status, 409, refused)
+        self.assertIn(refused['error'], ('recovery_writer_alive', 'recovery_stop_unverified'))
         self.assertEqual((tree / 'checkpoint').read_text(), 'checkpoint')
 
-    def test_auto_resume_restarts_interrupted_native_attempt(self):
+    def test_auto_resume_does_not_restart_unverified_native_attempt(self):
         store, run_id, assignment, path, prior, tree = self._auto_resume_fixture('Auto resume')
-        self._authorize_auto_resume(store, run_id, assignment, path)
-        agents_path = Path(self.env['AGENT_RELAY_AGENTS_FILE'])
-        agents = json.loads(agents_path.read_text())
-        next(a for a in agents['agents'] if a['id'] == 'slow-team-worker')['args'] = [
-            '-c', 'echo resumed']
-        agents_path.write_text(json.dumps(agents))
-        self.start()
-        attempts = store.list_attempts(run_id)
-        self.assertEqual(len(attempts), 2, attempts)
-        resumed = next(a for a in attempts if a['id'] != prior)
-        original = next(a for a in attempts if a['id'] == prior)
-        self.assertEqual(resumed['assignment_revision'], 1)
-        self.assertEqual(resumed['replaces_attempt_id'], prior)
-        self.assertIsNotNone(resumed['task_id'], resumed)
-        self.assertEqual(original['status'], 'interrupted')
+        native = Path(self.env['AGENT_RELAY_PREFERENCES_FILE']).with_name('preferences.native.json')
+        native.write_text(json.dumps({'version': 1, 'policies': {'global': {
+            'changes': {'recovery': {'mode': 'same_agent_retry', 'maxRetries': 3}},
+            'expiresAt': None}}, 'proposals': []}))
+        for _ in range(2):
+            self.start()
+            attempts = store.list_attempts(run_id)
+            self.assertEqual(len(attempts), 1, attempts)
+            self.assertEqual(attempts[0]['id'], prior)
+            self.assertEqual(attempts[0]['status'], 'interrupted')
+            self.assertEqual((tree / 'checkpoint').read_text(), 'checkpoint')
+            self.stop()
 
     def test_auto_resume_permanent_block_is_recorded_once_across_restarts(self):
         store, run_id, assignment, path, prior, tree = self._auto_resume_fixture('Blocked auto resume')
         self.start()
-        status, confirmed = self.request('POST', path + '/recovery', {
-            'assignmentId': assignment, 'attemptId': prior, 'action': 'confirm_stop'})
-        self.assertEqual(status, 200, confirmed)
         status, cancelled = self.request('POST', path + '/recovery', {
             'assignmentId': assignment, 'attemptId': prior, 'action': 'cancel'})
         self.assertEqual(status, 200, cancelled)
@@ -4971,29 +4923,25 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             'assignmentId': assignment, 'attemptId': prior, 'action': 'continue_once'})
         self.assertEqual((status, refused['error']), (409, 'recovery_cancelled'))
 
-    def test_auto_resume_retries_after_missing_source_repository_returns(self):
+    def test_auto_resume_stays_blocked_when_source_repository_returns(self):
         store, run_id, assignment, path, prior, tree = self._auto_resume_fixture('Unmounted source')
-        self._authorize_auto_resume(store, run_id, assignment, path)
-        agents_path = Path(self.env['AGENT_RELAY_AGENTS_FILE'])
-        agents = json.loads(agents_path.read_text())
-        next(a for a in agents['agents'] if a['id'] == 'slow-team-worker')['args'] = [
-            '-c', 'echo resumed']
-        agents_path.write_text(json.dumps(agents))
+        native = Path(self.env['AGENT_RELAY_PREFERENCES_FILE']).with_name('preferences.native.json')
+        native.write_text(json.dumps({'version': 1, 'policies': {'global': {
+            'changes': {'recovery': {'mode': 'same_agent_retry', 'maxRetries': 3}},
+            'expiresAt': None}}, 'proposals': []}))
         away = self.source_repo.with_name('source-repo-away')
         self.source_repo.rename(away)
         self.start()
-        attempts = store.list_attempts(run_id)
-        failed = next(a for a in attempts if a.get('replaces_attempt_id') == prior)
-        self.assertEqual(failed['status'], 'failed', failed)
-        self.assertEqual(failed['result']['error'], 'worktree_required')
+        self.assertEqual(len(store.list_attempts(run_id)), 1)
         self.stop()
         away.rename(self.source_repo)
         self.start()
-        status, resumed = self.request('POST', path + '/recovery', {
-            'assignmentId': assignment, 'attemptId': failed['id'], 'action': 'continue_once'})
-        self.assertEqual(status, 202, resumed)
-        self.assertEqual(resumed['attempt']['assignment_revision'], 1)
-        self.assertEqual(resumed['attempt']['replaces_attempt_id'], failed['id'])
+        self.assertEqual(len(store.list_attempts(run_id)), 1)
+        status, refused = self.request('POST', path + '/recovery', {
+            'assignmentId': assignment, 'attemptId': prior, 'action': 'confirm_stop'})
+        self.assertEqual(status, 409, refused)
+        self.assertIn(refused['error'], ('recovery_writer_alive', 'recovery_stop_unverified'))
+        self.assertEqual((tree / 'checkpoint').read_text(), 'checkpoint')
 
     def test_auto_resume_skips_interrupted_non_native_attempt(self):
         store, run_id, assignment, path, prior, tree = self._auto_resume_fixture('Non-native auto resume')

@@ -312,8 +312,8 @@ Safety gates before any writable successor: owner cancellation wins;
 `ambiguous` side effects require `reconcile` with `sideEffectOutcome`
 `completed` (no successor ever, so a possibly published action is never
 duplicated) or `not_performed`; `retriesUsed >= maxRetries` exhausts;
-stop must be `confirmed_stopped`/`isolated` unless the prior outcome is
-`confirmed_failure`. A successor keeps the same assignment id and revision
+read-only recovery requires `confirmed_stopped` or `isolated` unless the prior
+outcome is `confirmed_failure`. Editing uses the stricter checks below. A successor keeps the same assignment id and revision
 (checkpoint/provenance untouched), generation + 1, `replaces_attempt_id`
 set, and is a single row even under concurrent decisions (unique index +
 IMMEDIATE transaction); late writes from the prior attempt are rejected by
@@ -337,15 +337,18 @@ final across restarts.
 
 Editing assignments (`prototype`, `implementation`) are supported on the
 same assignment id, revision, provenance, and worktree -- never a new
-branch, never a reset or rewind. Before any writable successor, the prior
-writer's local process group must be verified stopped using the shared
-`team_execution_processes` evidence (`kill(-pgid, 0)`: alive on success or
-EPERM, dead only on ESRCH): dead persists `confirmed_stopped` with
-`process_group_absent:<pgid>` evidence; alive returns
-`409 recovery_writer_alive`; no evidence or an invalid recorded pgid
-(`<= 1`) returns `409 recovery_stop_unverified`, except a failed attempt
-that never received a task id and never recorded a process, which is
-treated as never started. Workspace revalidation uses the provenance
+branch, never a reset or rewind. For a recovery offer, Relay checks the previous
+attempt before allowing another writer. A live process group returns
+`409 recovery_writer_alive`. An empty group returns
+`409 recovery_stop_unverified` because a child can leave its group and
+keep editing. Missing, invalid or conflicting evidence cannot establish
+that the writer stopped. This includes older records that described
+group absence as confirmation.
+
+Relay can continue a failed edit that never received a task ID and has
+no recorded process. Once a local worker has launched, the current
+adapter cannot prove that every writer exited. Leave the worktree intact
+and pause recovery. Workspace revalidation uses the provenance
 source checkout, because managed worktrees live under relay state rather
 than `allowedRoots`. Owner-asserted `stopStatus`, `isolate`,
 and a `confirmed_failure` outcome alone are never sufficient for editing;
@@ -370,8 +373,8 @@ The legacy `POST /v1/teams/{run}/resume` route keeps its behavior when no
 recovery offer exists, and is gated by `team_recovery::resume_gate` when
 one does. With an existing offer for an editing attempt, resume instead
 verifies the writer stopped and continues the same workspace through the
-recovery path (no checkpoint rewind); without an offer it keeps the
-checkpoint-based flow exactly as before. Helpers for downstream work
+recovery path (no checkpoint rewind); without an offer it still checks recorded
+writer evidence before allowing legacy checkpoint recovery. Helpers for downstream work
 (#882): `eligibility`, `resume_gate`, `record_offer`,
 `on_attempt_settled`, `verify_editing_stop`, `mark_side_effect`,
 `apply_stop_status`, `decide_with_policy`, and the `recovery` preference

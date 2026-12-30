@@ -612,19 +612,21 @@ fn insert_offer_and_notify(db: &rusqlite::Connection, view: &Value, run: &str, a
 }
 /// Process-group evidence is owned by `team_execution`; this module only
 /// consumes it and never kills anything.
-enum StopCheck { Dead, Alive(i32), NoEvidence }
+enum StopCheck { Alive(i32), Missing, Unverified }
 fn check_process_stop(db: &rusqlite::Connection, attempt: &str) -> StopCheck {
-    let has: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_execution_processes')", [], |r| r.get(0)).unwrap_or(false);
-    if !has { return StopCheck::NoEvidence; }
-    let row: Option<(i64, i64)> = db.query_row("SELECT pid,pgid FROM team_execution_processes WHERE attempt_id=?", [attempt], |r| Ok((r.get(0)?, r.get(1)?))).ok();
+    let has: bool = match db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_execution_processes')", [], |r| r.get(0)) {
+        Ok(has) => has,
+        Err(_) => return StopCheck::Unverified,
+    };
+    if !has { return StopCheck::Missing; }
+    let row = db.query_row("SELECT pgid FROM team_execution_processes WHERE attempt_id=?", [attempt], |r| r.get::<_, i64>(0));
     match row {
-        None => StopCheck::NoEvidence,
-        Some((_pid, pgid)) => {
-            let pgid = pgid as i32;
-            if pgid <= 1 { StopCheck::NoEvidence }
-            else if crate::team_execution::process_group_alive(pgid) { StopCheck::Alive(pgid) }
-            else { StopCheck::Dead }
-        }
+        Err(rusqlite::Error::QueryReturnedNoRows) => StopCheck::Missing,
+        Ok(raw) => match i32::try_from(raw) {
+            Ok(pgid) if pgid > 1 && crate::team_execution::process_group_alive(pgid) => StopCheck::Alive(pgid),
+            _ => StopCheck::Unverified,
+        },
+        Err(_) => StopCheck::Unverified,
     }
 }
 fn never_started_db(db: &rusqlite::Connection, attempt: &str) -> bool {
@@ -636,30 +638,28 @@ fn never_started_db(db: &rusqlite::Connection, attempt: &str) -> bool {
 }
 fn editing_stop_error(db: &rusqlite::Connection, attempt: &str) -> Option<(u16, Value)> {
     match check_process_stop(db, attempt) {
-        StopCheck::Dead => None,
         StopCheck::Alive(pgid) => Some((409, json!({"error":"recovery_writer_alive","message":"A process from the prior writer's local process group is still alive; stop is not proven.","pgid":pgid}))),
-        StopCheck::NoEvidence if never_started_db(db, attempt) => None,
-        StopCheck::NoEvidence => Some((409, json!({"error":"recovery_stop_unverified","message":"No local execution evidence exists for this attempt; a writable successor requires a verified stopped process group."}))),
+        StopCheck::Missing if never_started_db(db, attempt) => None,
+        StopCheck::Missing | StopCheck::Unverified => Some((409, json!({"error":"recovery_stop_unverified","message":"The prior writer's stop is unverified; a missing process group does not rule out detached descendants."}))),
     }
 }
-/// Verified stop for editing assignments: a dead recorded process group is
-/// the only accepted evidence. On success persists `confirmed_stopped`.
-pub fn verify_editing_stop(state: &Path, run: &str, assignment: &str, prior: &str, now: f64) -> Result<String, (u16, Value)> {
+// Legacy attempts without a process record retain their checkpoint flow. Once
+// a record exists, an absent group cannot establish that all writers stopped.
+fn recorded_editing_stop_error(db: &rusqlite::Connection, attempt: &str) -> Option<(u16, Value)> {
+    let purpose: Option<String> = db.query_row("SELECT purpose FROM attempts WHERE id=?", [attempt], |r| r.get(0)).ok();
+    if purpose.is_some_and(|p| ["prototype", "implementation"].contains(&p.as_str())) && !matches!(check_process_stop(db, attempt), StopCheck::Missing) {
+        return editing_stop_error(db, attempt);
+    }
+    None
+}
+/// A process group cannot account for descendants that detached from it.
+/// Only an attempt known never to have started can currently be verified.
+pub fn verify_editing_stop(state: &Path, _run: &str, _assignment: &str, prior: &str, now: f64) -> Result<String, (u16, Value)> {
     let path = state.join("teams.sqlite3");
     let evidence = crate::team_execution::stop_evidence(state, prior, now);
     match (evidence["status"].as_str(), evidence["evidence"].as_str()) {
-        (Some("confirmed_stopped"), Some("process_group_absent")) => {
-            let pgid = evidence["pgid"].as_i64().unwrap_or(0);
-            let label = format!("process_group_absent:{pgid}");
-            if let Ok(w) = crate::team_db::open_write(&path) {
-                let _ = ensure_schema_tx(&w);
-                let _ = w.execute("UPDATE team_recovery_offers SET stop_status='confirmed_stopped',stop_evidence=?,updated=? WHERE attempt_id=?", params![label, now, prior]);
-            }
-            let _ = (run, assignment);
-            Ok(label)
-        }
         (_, Some("writer_alive")) => Err((409, json!({"error":"recovery_writer_alive","message":"A process from the prior writer's local process group is still alive; stop is not proven.","pgid":evidence["pgid"]}))),
-        (_, Some("no_process_evidence")) if crate::team_db::open_read(&path).ok().is_some_and(|db| never_started_db(&db, prior)) => {
+        (_, Some("no_process_evidence")) if crate::team_db::open_read(&path).ok().is_some_and(|db| matches!(check_process_stop(&db, prior), StopCheck::Missing) && never_started_db(&db, prior)) => {
             let label = "never_started".to_string();
             if let Ok(w) = crate::team_db::open_write(&path) {
                 let _ = ensure_schema_tx(&w);
@@ -667,7 +667,7 @@ pub fn verify_editing_stop(state: &Path, run: &str, assignment: &str, prior: &st
             }
             Ok(label)
         }
-        _ => Err((409, json!({"error":"recovery_stop_unverified","message":"No local execution evidence exists for this attempt; a writable successor requires a verified stopped process group."}))),
+        _ => Err((409, json!({"error":"recovery_stop_unverified","message":"The prior writer's stop is unverified; a missing process group does not rule out detached descendants."}))),
     }
 }
 /// Hook called by `team_dispatch::persist_with_generation` after a terminal
@@ -751,6 +751,13 @@ pub fn is_cancelled(state: &Path, run: &str, assignment: &str) -> bool {
 /// confirmed stop; owner calls still require no cancellation, no
 /// ambiguous side effect and retry budget when an offer exists.
 pub fn resume_gate(state: &Path, run: &str, assignment: &str, prior: &str, automatic: bool) -> Option<(u16, Value)> {
+    let path = state.join("teams.sqlite3");
+    if let Ok(db) = crate::team_db::open_read(&path) {
+        let has_offer = fetch_offer(&db, prior).is_some();
+        if !has_offer { if let Some(e) = recorded_editing_stop_error(&db, prior) { return Some(e); } }
+    } else {
+        return Some((409, json!({"error":"recovery_stop_unverified","message":"Cannot verify the prior writer's stop."})));
+    }
     let elig = eligibility(state, run, assignment);
     if elig["exists"] != true { return None; }
     let offer = elig["offer"].clone();
@@ -761,9 +768,8 @@ pub fn resume_gate(state: &Path, run: &str, assignment: &str, prior: &str, autom
     if elig["sideEffectStatus"] == "ambiguous" { return refuse("recovery_reconciliation_required", "Attempt may have performed an ambiguous side effect; reconcile before retry"); }
     if elig["sideEffectStatus"] == "reconciled_completed" || offer["state"] == "reconciled_completed" { return refuse("recovery_side_effect_completed", "Side effect already completed; a successor would duplicate it"); }
     if elig["retriesExhausted"] == true { return refuse("recovery_exhausted", "Recovery retry bound exhausted"); }
-    // Editing assignments (#895): only a verified dead local process group
-    // proves the prior writer stopped. Owner assertion and a
-    // confirmed_failure outcome alone are insufficient.
+    // A process group does not contain detached descendants; owner assertion
+    // and a confirmed_failure outcome cannot prove that the writer stopped.
     let editing = {
         let purpose: Option<String> = crate::team_db::open_read(state.join("teams.sqlite3")).ok()
             .and_then(|db| db.query_row("SELECT purpose FROM attempts WHERE id=?", [prior], |r| r.get(0)).ok());
@@ -788,8 +794,8 @@ pub fn resume_gate(state: &Path, run: &str, assignment: &str, prior: &str, autom
 }
 pub fn resume_gate_transaction(db: &rusqlite::Connection, prior: &str) -> Option<(u16, Value)> {
     let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_recovery_offers')", [], |r| r.get(0)).unwrap_or(false);
-    if !exists { return None; }
-    let offer = fetch_offer(db, prior)?;
+    if !exists { return recorded_editing_stop_error(db, prior); }
+    let Some(offer) = fetch_offer(db, prior) else { return recorded_editing_stop_error(db, prior); };
     let refuse = |code: &str, msg: &str| Some((409, json!({"error":code,"message":msg})));
     match offer["state"].as_str().unwrap_or("") {
         "cancelled" => return refuse("recovery_cancelled", "Recovery was cancelled by the owner"),
@@ -900,8 +906,7 @@ fn create_successor(state: &Path, run: &str, assignment: &str, prior_attempt: &s
     if offer["retriesUsed"].as_i64().unwrap_or(0) >= max_retries { return Err(err409("recovery_exhausted", "Recovery retry bound exhausted")); }
     let editing_purpose = ["prototype", "implementation"].contains(&prior["purpose"].as_str().unwrap_or(""));
     if editing_purpose {
-        // Editing (#895): verified dead process group only; a
-        // confirmed_failure outcome alone never proves the writer stopped.
+        // A confirmed_failure outcome alone never proves the writer stopped.
         if let Some(e) = editing_stop_error(&tx, prior_attempt) { return Err(e); }
     } else if !["confirmed_stopped", "isolated"].contains(&offer["stopStatus"].as_str().unwrap_or("")) && prior["outcome"] != "confirmed_failure" { return Err(err409("recovery_stop_unconfirmed", "Confirm the prior attempt stopped or isolate it before a writable successor")); }
     if prior["outcome"] == "succeeded" || prior["status"] == "completed" { return Err(err409("attempt_already_succeeded", "A succeeded attempt cannot be superseded")); }
@@ -1027,8 +1032,8 @@ pub fn decide_with_policy(state: &Path, registry: &[Value], run: &str, body: &Va
     let purpose_for_gate = view["assignments"].as_array().and_then(|xs| xs.iter().find(|v| v["id"] == assignment)).and_then(|a| a["purpose"].as_str()).or_else(|| prior_value["purpose"].as_str()).unwrap_or("");
     let is_editing = ["prototype", "implementation"].contains(&purpose_for_gate);
     // Owner-asserted stop in any request body is recorded before gates.
-    // Editing assignments (#895) ignore it: only verified process evidence
-    // proves the prior writer stopped.
+    // Editing assignments ignore it: an assertion cannot establish that all
+    // descendants stopped.
     if !is_editing {
     if let Some(stop) = body.get("stopStatus").and_then(Value::as_str) {
         if !["confirmed_stopped", "isolated"].contains(&stop) { return (400, json!({"error":"invalid_stop_status","message":"stopStatus must be confirmed_stopped or isolated"})); }
@@ -1164,8 +1169,8 @@ pub fn decide_with_policy(state: &Path, registry: &[Value], run: &str, body: &Va
                     return (400, json!({"error":"scope_confirmation_required","message":"Echo the exact recovery scope to save this fallback rule.","scope":scope}));
                 }
             }
-            // Stop gate: editing requires verified evidence (#895);
-            // read-only keeps the legacy owner assertion / confirmed_failure.
+            // Read-only recovery keeps the legacy owner assertion /
+            // confirmed_failure gate.
             if is_editing {
                 if let Err(e) = verify_editing_stop(state, run, assignment, &prior_attempt, now) { return e; }
             } else {
@@ -1400,6 +1405,10 @@ mod tests {
         db.execute_batch("CREATE TABLE IF NOT EXISTS team_execution_processes(attempt_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, assignment_id TEXT NOT NULL, pid INTEGER NOT NULL, pgid INTEGER NOT NULL, started_at REAL NOT NULL);").unwrap();
         db.execute("INSERT OR REPLACE INTO team_execution_processes VALUES(?,?,?,?,?,1500.0)", params![attempt, "run", "assignment", pgid, pgid]).unwrap();
     }
+    fn never_started(db: &rusqlite::Connection, attempt: &str) {
+        db.execute("DELETE FROM team_execution_processes WHERE attempt_id=?", [attempt]).unwrap();
+        db.execute("UPDATE attempts SET status='failed',task_id=NULL WHERE id=?", [attempt]).unwrap();
+    }
     fn recovery_fixture() -> (std::path::PathBuf, rusqlite::Connection) {
         let dir = std::env::temp_dir().join(format!("team-recovery-e8-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
@@ -1483,8 +1492,8 @@ mod tests {
         assert_eq!(status, 409);
         assert_eq!(body["error"], "recovery_stop_unverified");
         assert_eq!(attempt_count(&db), 1, "no successor while stop unverified");
-        // A verified dead process group is sufficient evidence.
-        insert_process_row(&db, "prior", dead_pgid());
+        // A failed attempt known never to have started can be continued.
+        never_started(&db, "prior");
         let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","action":"retry_same","stopStatus":"confirmed_stopped"}), &pol, 2003.0);
         assert_eq!(status, 202, "{body}");
         assert_eq!(body["attempt"]["replaces_attempt_id"], "prior");
@@ -1498,7 +1507,7 @@ mod tests {
         // Old attempt write-back after successor exists is rejected by E5 CAS.
         crate::team_dispatch::persist_with_generation(&dir, "run", "prior", Some(1), None, "completed", Some(&json!({"output":"late"})), std::time::Duration::from_secs(10)).unwrap();
         let (status, result): (String, Option<String>) = db.query_row("SELECT status,result FROM attempts WHERE id='prior'", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-        assert_eq!(status, "interrupted");
+        assert_eq!(status, "failed");
         assert_eq!(result, None);
         // No prompt leakage into offers/events from recovery.
         let offers = db.query_row("SELECT count(*) FROM events WHERE body LIKE '%secret prompt%'", [], |r| r.get::<_, i64>(0)).unwrap();
@@ -1538,6 +1547,7 @@ mod tests {
     #[test]
     fn ordered_fallback_uses_explicit_authorized_alternative() {
         let (dir, db) = recovery_fixture();
+        never_started(&db, "prior");
         let reg = registry_e8();
         let pol = policy_e8("fallback", 2, json!(["alt"]));
         let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","action":"fallback","stopStatus":"isolated"}), &pol, 2000.0);
@@ -1554,6 +1564,7 @@ mod tests {
     #[test]
     fn manual_handoff_cross_participant_same_task() {
         let (dir, db) = recovery_fixture();
+        never_started(&db, "prior");
         let reg = registry_e8();
         let pol = policy_e8("ask", 1, json!([]));
         // Provider/model must match the target's declared identity.
@@ -1579,6 +1590,7 @@ mod tests {
     #[test]
     fn unavailable_session_blocks_handoff() {
         let (dir, db) = recovery_fixture();
+        never_started(&db, "prior");
         let reg = registry_e8();
         let pol = policy_e8("ask", 1, json!([]));
         let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","action":"handoff","participantId":"alt","sessionId":"sess-does-not-exist-e8","stopStatus":"isolated"}), &pol, 2000.0);
@@ -1614,6 +1626,7 @@ mod tests {
     #[test]
     fn reconcile_not_performed_allows_retry() {
         let (dir, db) = recovery_fixture();
+        never_started(&db, "prior");
         let reg = registry_e8();
         let pol = policy_e8("ask", 1, json!([]));
         mark_side_effect(&dir, "run", "assignment", "prior", "external_action_lost_ack", 2000.0).unwrap();
@@ -1629,6 +1642,7 @@ mod tests {
     #[test]
     fn replay_without_prior_targets_active_successors_offer() {
         let (dir, db) = recovery_fixture();
+        never_started(&db, "prior");
         let body = json!({"assignmentId":"assignment","action":"retry_same","stopStatus":"isolated"});
         let policy = policy_e8("ask", 3, json!([]));
         let first = decide_with_policy(&dir, &registry_e8(), "run", &body, &policy, 2000.0);
@@ -1638,7 +1652,7 @@ mod tests {
         assert_eq!(attempt_count(&db), 2);
         let successor = first.1["attempt"]["id"].as_str().unwrap();
         db.execute("UPDATE attempts SET status='failed',outcome='confirmed_failure' WHERE id=?", [successor]).unwrap();
-        insert_process_row(&db, successor, dead_pgid());
+        never_started(&db, successor);
         let third = decide_with_policy(&dir, &registry_e8(), "run", &body, &policy, 2002.0);
         assert_eq!(third.0, 202, "{third:?}");
         assert_eq!(third.1["attempt"]["replaces_attempt_id"], successor);
@@ -1650,6 +1664,7 @@ mod tests {
     #[test]
     fn concurrent_recovery_decisions_create_single_successor() {
         let (dir, db) = recovery_fixture();
+        never_started(&db, "prior");
         drop(db);
         let mut handles = Vec::new();
         for _ in 0..2 {
@@ -1776,6 +1791,7 @@ mod tests {
     #[test]
     fn editing_continue_once_same_workspace_with_checkpoint_handoff() {
         let (dir, db) = recovery_fixture();
+        never_started(&db, "prior");
         db.execute_batch("CREATE TABLE IF NOT EXISTS structured_checkpoints(run_id TEXT, assignment_id TEXT, attempt_id TEXT, seq INTEGER, trigger TEXT, created REAL, digest TEXT, evidence TEXT, PRIMARY KEY(run_id, assignment_id, seq)); INSERT INTO structured_checkpoints VALUES('run','assignment','prior',7,'failed',1500.0,'digest42','{}');").unwrap();
         let reg = registry_e8();
         let pol = policy_e8("ask", 2, json!([]));
@@ -1796,7 +1812,7 @@ mod tests {
         // A late result from the prior attempt is rejected by the CAS.
         crate::team_dispatch::persist_with_generation(&dir, "run", "prior", Some(1), None, "completed", Some(&json!("late")), std::time::Duration::from_secs(10)).unwrap();
         let prior_status: String = db.query_row("SELECT status FROM attempts WHERE id='prior'", [], |r| r.get(0)).unwrap();
-        assert_eq!(prior_status, "interrupted");
+        assert_eq!(prior_status, "failed");
         drop(db);
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1819,9 +1835,8 @@ mod tests {
         assert_eq!(body["error"], "recovery_writer_alive");
         kill_pgid(pgid, &mut child);
         let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","attemptId":"prior","action":"confirm_stop"}), &pol, 2002.0);
-        assert_eq!(status, 200, "{body}");
-        assert_eq!(body["offer"]["stopStatus"], "confirmed_stopped");
-        assert_eq!(body["offer"]["stopEvidence"], format!("process_group_absent:{pgid}"));
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(body["error"], "recovery_stop_unverified");
         // Confirmed failure alone is insufficient without process evidence.
         db.execute("DELETE FROM team_execution_processes WHERE attempt_id='prior'", []).unwrap();
         let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","attemptId":"prior","action":"continue_once"}), &pol, 2003.0);
@@ -1835,6 +1850,7 @@ mod tests {
     #[test]
     fn remember_fallback_requires_exact_scope_then_saves_rule() {
         let (dir, db) = recovery_fixture();
+        never_started(&db, "prior");
         db.execute("UPDATE attempts SET status='failed',outcome='confirmed_failure' WHERE id='prior'", []).unwrap();
         let reg = registry_e8();
         let pol = policy_e8("ask", 2, json!([]));
@@ -1866,6 +1882,7 @@ mod tests {
     #[test]
     fn pause_blocks_remembered_auto_and_owner_may_continue_from_pause() {
         let (dir, db) = recovery_fixture();
+        never_started(&db, "prior");
         native_prior(&db);
         let _ = record_offer(&dir, "run", "assignment", "prior", 1500.0).unwrap();
         insert_rule(&db, &worktree_str(&dir), "agent-a", "lost_contact", "agent-b", Some("alt"));
@@ -1893,9 +1910,10 @@ mod tests {
         // Exact match dispatches once at startup.
         {
             let (dir, db) = recovery_fixture();
+            never_started(&db, "prior");
             native_prior(&db);
             let _ = record_offer(&dir, "run", "assignment", "prior", 1500.0).unwrap();
-            insert_rule(&db, &worktree_str(&dir), "agent-a", "lost_contact", "agent-b", Some("alt"));
+            insert_rule(&db, &worktree_str(&dir), "agent-a", "confirmed_failure", "agent-b", Some("alt"));
             let engine = empty_engine(&dir);
             auto_resume(&engine, &dir, &registry_e8()).unwrap();
             drop(engine);
@@ -1988,6 +2006,7 @@ mod tests {
     #[test]
     fn duplicate_continue_once_creates_single_successor() {
         let (dir, db) = recovery_fixture();
+        never_started(&db, "prior");
         let reg = registry_e8();
         let pol = policy_e8("ask", 2, json!([]));
         let body = json!({"assignmentId":"assignment","attemptId":"prior","action":"continue_once"});
@@ -2098,6 +2117,20 @@ mod tests {
     }
 
     #[test]
+    fn persisted_absent_group_and_corrupt_pgid_do_not_unlock_resume() {
+        let (dir, db) = recovery_fixture();
+        ensure_schema_tx(&db).unwrap();
+        db.execute("INSERT INTO team_recovery_offers(attempt_id,run_id,assignment_id,state,stop_status,stop_evidence,side_effect_status,retries_used,outcome,created,updated) VALUES('prior','run','assignment','needs_owner','confirmed_stopped','process_group_absent:123','none',0,'confirmed_failure',1,1)", []).unwrap();
+        assert_eq!(resume_gate_transaction(&db, "prior").unwrap().1["error"], "recovery_stop_unverified");
+        db.execute("UPDATE team_execution_processes SET pgid=? WHERE attempt_id='prior'", [i64::from(i32::MAX) + 123]).unwrap();
+        assert_eq!(resume_gate_transaction(&db, "prior").unwrap().1["error"], "recovery_stop_unverified");
+        db.execute("DELETE FROM team_recovery_offers", []).unwrap();
+        assert_eq!(resume_gate_transaction(&db, "prior").unwrap().1["error"], "recovery_stop_unverified");
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn invalid_pgid_does_not_unlock_editing_successor() {
         let (dir, db) = recovery_fixture();
         insert_process_row(&db, "prior", 0);
@@ -2123,6 +2156,7 @@ mod tests {
     #[test]
     fn managed_worktree_is_allowed_when_source_repo_is_allowed() {
         let (dir, db) = recovery_fixture();
+        never_started(&db, "prior");
         let source = dir.join("source");
         let reg = vec![json!({"id":"agent-a","type":"command","command":"/bin/true","communication":"poll","allowedRoots":[source.to_str().unwrap()]})];
         let (status, body) = decide_with_policy(&dir, &reg, "run", &json!({"assignmentId":"assignment","attemptId":"prior","action":"continue_once"}), &policy_e8("ask", 2, json!([])), 2000.0);
@@ -2135,6 +2169,7 @@ mod tests {
     #[test]
     fn recovery_refuses_source_outside_allowed_roots() {
         let (dir, db) = recovery_fixture();
+        never_started(&db, "prior");
         let outside = dir.join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         let reg = vec![json!({"id":"agent-a","type":"command","command":"/bin/true","communication":"poll","allowedRoots":[outside.to_str().unwrap()]})];

@@ -41,18 +41,13 @@ pub fn record_spawn(
     let db = crate::team_db::open_write(state.join("teams.sqlite3"))
         .map_err(|e| format!("open teams database: {e}"))?;
     ensure_schema(&db)?;
-    if pid <= 1 {
+    if pid <= 1 || i32::try_from(pid).is_err() {
         return Err(format!("refusing to record invalid process id {pid}"));
     }
-    db.execute(
+    let recorded = db.execute(
         "INSERT INTO team_execution_processes(attempt_id,run_id,assignment_id,pid,pgid,started_at)
          VALUES(?1,?2,?3,?4,?5,?6)
-         ON CONFLICT(attempt_id) DO UPDATE SET
-           run_id=excluded.run_id,
-           assignment_id=excluded.assignment_id,
-           pid=excluded.pid,
-           pgid=excluded.pgid,
-           started_at=excluded.started_at",
+         ON CONFLICT(attempt_id) DO NOTHING",
         rusqlite::params![
             attempt,
             run,
@@ -63,6 +58,7 @@ pub fn record_spawn(
         ],
     )
     .map_err(|e| format!("record process evidence: {e}"))?;
+    if recorded == 0 { return Err("duplicate process evidence for attempt".into()); }
     Ok(())
 }
 
@@ -134,20 +130,21 @@ pub fn stop_evidence(state: &Path, attempt: &str, now: f64) -> Value {
             "status": "unknown",
             "evidence": "no_process_evidence",
             "checkedAt": now,
-            "explanation": "No local execution evidence exists for this attempt; a writable successor requires a verified local process group.",
+            "explanation": "No local execution evidence exists for this attempt; writer stop is unverified.",
         });
     };
-    let pgid = record["pgid"].as_i64().unwrap_or(0) as i32;
+    let raw_pgid = record["pgid"].as_i64().unwrap_or(0);
+    let pgid = i32::try_from(raw_pgid).unwrap_or(0);
     let pid = record["pid"].as_i64().unwrap_or(0);
     if pgid <= 1 {
         json!({
             "attemptId": attempt,
             "status": "unknown",
             "evidence": "invalid_process_evidence",
-            "pgid": pgid,
+            "pgid": raw_pgid,
             "pid": pid,
             "checkedAt": now,
-            "explanation": "Recorded process group id is invalid; only ESRCH from kill(-pgid, 0) proves the writer stopped.",
+            "explanation": "Recorded process group id is invalid; writer stop is unverified.",
         })
     } else if process_group_alive(pgid) {
         json!({
@@ -162,12 +159,12 @@ pub fn stop_evidence(state: &Path, attempt: &str, now: f64) -> Value {
     } else {
         json!({
             "attemptId": attempt,
-            "status": "confirmed_stopped",
+            "status": "unknown",
             "evidence": "process_group_absent",
             "pgid": pgid,
             "pid": pid,
             "checkedAt": now,
-            "explanation": "Recorded local process group has no live members.",
+            "explanation": "Recorded local process group has no live members, but detached descendants may still write.",
         })
     }
 }
@@ -283,13 +280,13 @@ mod tests {
         }
         assert!(!process_group_alive(pid as i32));
         let stopped = stop_evidence(&dir, "attempt", 1235.0);
-        assert_eq!(stopped["status"], json!("confirmed_stopped"));
+        assert_eq!(stopped["status"], json!("unknown"));
         assert_eq!(stopped["evidence"], json!("process_group_absent"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn exited_child_group_is_confirmed_stopped() {
+    fn exited_child_group_does_not_prove_writer_stopped() {
         let dir = state_dir();
         empty_team_db(&dir);
         let mut child = Command::new("/bin/sh")
@@ -306,14 +303,14 @@ mod tests {
 
         let evidence = stop_evidence(&dir, "attempt-dead", 2000.0);
         assert_eq!(evidence["attemptId"], json!("attempt-dead"));
-        assert_eq!(evidence["status"], json!("confirmed_stopped"));
+        assert_eq!(evidence["status"], json!("unknown"));
         assert_eq!(evidence["evidence"], json!("process_group_absent"));
         assert_eq!(evidence["pgid"], json!(pid));
         assert_eq!(evidence["pid"], json!(pid));
         assert_eq!(evidence["checkedAt"], json!(2000.0));
         assert_eq!(
             evidence["explanation"],
-            json!("Recorded local process group has no live members.")
+            json!("Recorded local process group has no live members, but detached descendants may still write.")
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -332,7 +329,7 @@ mod tests {
         assert!(evidence.get("pid").is_none());
         assert_eq!(
             evidence["explanation"],
-            json!("No local execution evidence exists for this attempt; a writable successor requires a verified local process group.")
+            json!("No local execution evidence exists for this attempt; writer stop is unverified.")
         );
         // No database at all also reads as no evidence.
         let missing = dir.join("absent");
@@ -384,4 +381,19 @@ mod tests {
         assert_ne!(evidence["status"], json!("confirmed_stopped"));
         std::fs::remove_dir_all(dir).unwrap();
     }
+    #[test]
+    fn duplicate_spawn_preserves_original_evidence_and_large_pgid_is_rejected() {
+        let dir = state_dir();
+        empty_team_db(&dir);
+        assert!(record_spawn(&dir, "run", "assignment", "invalid", u32::MAX).is_err());
+        record_spawn(&dir, "run", "assignment", "attempt", 12345).unwrap();
+        assert!(record_spawn(&dir, "run", "assignment", "attempt", 12346).is_err());
+        assert_eq!(process_record(&dir, "attempt").unwrap()["pgid"], 12345);
+        let db = rusqlite::Connection::open(dir.join("teams.sqlite3")).unwrap();
+        db.execute("UPDATE team_execution_processes SET pgid=? WHERE attempt_id='attempt'", [i64::from(i32::MAX) + 12345]).unwrap();
+        drop(db);
+        assert_eq!(stop_evidence(&dir, "attempt", 2.0)["evidence"], "invalid_process_evidence");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
 }
