@@ -1,5 +1,6 @@
 """Switch a real Python relay to a real native relay and back, under fake managers."""
 import contextlib
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -103,8 +105,20 @@ class SwitchFromPython(unittest.TestCase):
                           'while sys.argv[-1].endswith("wait") and not pathlib.Path(sys.argv[1]).exists(): time.sleep(.05)\n'
                           'print(sys.argv[-1])\n')
         registry = config / 'agents.json'
-        agents = {'agents': [{'id': 'echo', 'type': 'command', 'command': sys.executable,
-                              'args': [str(script), str(gate)]}]}
+        repo = root / 'repo'
+        repo.mkdir()
+        subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+        subprocess.run(['git', '-C', str(repo), 'config', 'user.email', 'switch@example.invalid'], check=True)
+        subprocess.run(['git', '-C', str(repo), 'config', 'user.name', 'Switch Test'], check=True)
+        (repo / 'README').write_text('switch fixture\n')
+        subprocess.run(['git', '-C', str(repo), 'add', 'README'], check=True)
+        subprocess.run(['git', '-C', str(repo), 'commit', '-qm', 'initial'], check=True)
+        source_commit = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
+        agents = {'agents': [
+            {'id': 'echo', 'type': 'command', 'command': sys.executable, 'args': [str(script), str(gate)]},
+            {'id': 'editor', 'type': 'command', 'command': sys.executable, 'args': [str(script), str(gate)],
+             'cwd': str(repo)},
+        ]}
         registry.write_text(json.dumps(agents))
         (package := root / 'package').mkdir()
         installer = package / 'install-native-service.sh'
@@ -164,9 +178,13 @@ class SwitchFromPython(unittest.TestCase):
         def request(path, body=None):
             token = (config / 'token').read_text().strip()
             headers = {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'}
-            req = urllib.request.Request(f'http://127.0.0.1:{port}{path}', json.dumps(body).encode() if body else None, headers)
-            with opener.open(req, timeout=5) as response:
-                return json.load(response)
+            data = None if body is None else json.dumps(body).encode()
+            req = urllib.request.Request(f'http://127.0.0.1:{port}{path}', data, headers)
+            try:
+                with opener.open(req, timeout=5) as response:
+                    return json.load(response)
+            except urllib.error.HTTPError as error:
+                raise AssertionError(f'{req.get_method()} {path} {error.code} {error.read().decode()}') from error
 
         def wait(check):
             deadline = time.monotonic() + 15
@@ -212,6 +230,58 @@ class SwitchFromPython(unittest.TestCase):
 
         wait(lambda: not native())
         first = done(submit('python-task'))
+
+        def digest(value):
+            return hashlib.sha256(value.encode()).hexdigest()[:20]
+
+        created = request('/v1/teams', {'objective': 'Keep worktrees across switch',
+                                        'participants': [{'id': 'codex', 'agentId': 'editor'},
+                                                         {'id': 'scribe', 'agentId': 'editor'}]})
+        run_id = created['team']['id']
+        request('/v1/teams/' + run_id + '/phase',
+                {'phase': 'specification', 'spec': 'Keep the worktree', 'approved': True})
+        request('/v1/teams/' + run_id + '/phase', {'phase': 'build'})
+        assigned = request('/v1/teams/' + run_id + '/assignments',
+                           {'participantId': 'codex', 'assignment': 'edit'})
+        assignment_id = assigned['team']['assignments'][-1]['id']
+        dispatched = request('/v1/teams/' + run_id + '/dispatch', {
+            'assignmentId': assignment_id, 'requestId': 'switch-worktree',
+            'sourceRepo': str(repo), 'baseCommit': source_commit})
+        wait(lambda: request('/v1/teams/' + run_id + '/attempts')['attempts'][0]['status'] == 'completed')
+        worktree = state / 'worktrees' / digest(run_id) / digest('codex')
+        self.assertTrue(worktree.is_dir(), dispatched)
+        worktree_head = subprocess.check_output(['git', '-C', str(worktree), 'rev-parse', 'HEAD'], text=True).strip()
+        exported = request('/v1/teams/' + run_id + '/history', {})
+        self.assertTrue((state / 'team-history' / 'runs' / run_id / 'run.json').is_file(), exported)
+        history_commit = exported['commit']
+
+        def team_stores_intact():
+            self.assertTrue(worktree.is_dir())
+            self.assertEqual(subprocess.check_output(['git', '-C', str(worktree), 'rev-parse', 'HEAD'],
+                                                     text=True).strip(), worktree_head)
+            listed = subprocess.check_output(['git', '-C', str(repo), 'worktree', 'list', '--porcelain'],
+                                             text=True)
+            self.assertIn(str(worktree.resolve()), listed)
+            again = request('/v1/teams/' + run_id + '/history', {})
+            self.assertEqual(again['commit'], history_commit)
+            self.assertFalse(again['changed'])
+            team = request('/v1/teams/' + run_id)
+            self.assertEqual(team['team']['id'], run_id)
+
+        def dispatch_editor(participant, request_id):
+            assigned = request('/v1/teams/' + run_id + '/assignments',
+                               {'participantId': participant, 'assignment': 'edit'})
+            assignment_id = next(item['id'] for item in assigned['team']['assignments']
+                                 if item['participant_id'] == participant)
+            request('/v1/teams/' + run_id + '/dispatch', {
+                'assignmentId': assignment_id, 'requestId': request_id,
+                'sourceRepo': str(repo), 'baseCommit': source_commit})
+            wait(lambda: any(item.get('assignment_id') == assignment_id and item['status'] == 'completed'
+                             for item in request('/v1/teams/' + run_id + '/attempts')['attempts']))
+            path = state / 'worktrees' / digest(run_id) / digest(participant)
+            self.assertTrue(path.is_dir(), participant)
+            return path
+
         command = home / '.local/bin/agent-relay'
         python_command = command.read_bytes()
         self.assertIn(b'src/cli.py', python_command)
@@ -241,9 +311,10 @@ class SwitchFromPython(unittest.TestCase):
         refused('1 running')
         gate.touch()
         done(busy)
-        (state / 'worktrees/run').mkdir(parents=True)
+        (state / 'update').mkdir(exist_ok=True)
+        (state / 'update/admission-barrier.json').write_text('{}\n')
         refused('not proven')
-        shutil.rmtree(state / 'worktrees')
+        (state / 'update/admission-barrier.json').unlink()
         registry.write_text(json.dumps(dict(agents, unknownField=True))), refused('does not accept this setup')
         registry.write_text(json.dumps(agents))
         command.write_text('#!/bin/sh\necho foreign\n')
@@ -300,6 +371,11 @@ class SwitchFromPython(unittest.TestCase):
         self.assertNotIn(python_id, services.running)
         self.assertNotIn(timer_id, services.running)
         self.assertEqual(before, history())
+        team_stores_intact()
+        scribe_tree = dispatch_editor('scribe', 'native-new-worktree')
+        self.assertTrue(worktree.is_dir())
+        native_history = request('/v1/teams/' + run_id + '/history', {})
+        self.assertTrue(native_history['commit'])
         native_command = command.read_text()
         self.assertNotIn('src/cli.py', native_command)
         self.assertIn(str(package / 'agent-relay'), native_command)
@@ -334,11 +410,16 @@ class SwitchFromPython(unittest.TestCase):
         result = run('switch-back')
         self.assertEqual(result.returncode, 0, result.stderr)
         python_restored()
+        self.assertTrue(worktree.is_dir())
+        self.assertTrue(scribe_tree.is_dir())
+        python_history = request('/v1/teams/' + run_id + '/history', {})
+        self.assertEqual(python_history['commit'], native_history['commit'])
+        self.assertFalse(python_history['changed'])
         self.assertEqual(command.read_bytes(), python_command)
         restored_info = cli('info')
         self.assertEqual(restored_info.returncode, 0, restored_info.stderr)
         self.assertIn(f'checkout: {ROOT}', restored_info.stdout)
-        self.assertEqual(history(), before | {second, third})
+        self.assertTrue(before | {second, third} <= history())
         self.assertIn('nothing to do', run('switch-back').stdout)
 
 if __name__ == '__main__':

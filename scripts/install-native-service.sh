@@ -159,11 +159,9 @@ def idle(port):
         raise Refused(f'The Python relay on port {port} did not answer with its token ({exc}). Start it first.') from None
 
 def check_state():
-    # Stores that rust/relay/tests/service.py does not carry from Python to native and back.
-    for name in ('worktrees', 'team-history', 'update/admission-barrier.json'):
-        path = state / name
-        if path.is_file() or (path.is_dir() and any(path.iterdir())):
-            raise Refused(f'{path} exists: it is not proven that both relays can use it, so nothing was changed.')
+    path = state / 'update/admission-barrier.json'
+    if path.is_file() or (path.is_dir() and any(path.iterdir())):
+        raise Refused(f'{path} exists: it is not proven that both relays can use it, so nothing was changed.')
 
 def state_lock():
     """The lock a running relay of either kind holds on its state folder."""

@@ -68,9 +68,9 @@ moves without this document changing with it.
   `com.agent-relay.native.switched`, replaces the installer-owned
   `~/.local/bin/agent-relay` wrapper with one that runs the native binary against
   that same state, and `switch-back` restores Python and the previous wrapper. It
-  stops on running tasks, team worktrees, `team-history` or an admission barrier,
-  and refuses a foreign or symlinked `agent-relay` command. It tries the binary
-  first, copies the SQLite files and the previous command to
+  keeps existing team worktrees and `team-history`, stops on running tasks or an
+  admission barrier, and refuses a foreign or symlinked `agent-relay` command. It
+  tries the binary first, copies the SQLite files and the previous command to
   `~/.local/state/agent-relay-switch`, turns off the Python service and release
   check timer, and goes back by itself if the native relay does not answer.
   `switch-back` stops on running work too, unless the native relay is silent.
@@ -256,6 +256,6 @@ moves without this document changing with it.
 
 The list is in the order the work should be done.
 
-1. `install-native-service.sh switch`: prove that both relays can use team worktrees and `team-history`, so it need not refuse them; let the native `release` commands update a switched service (#698).
+1. `install-native-service.sh switch`: let the native `release` commands update a switched service (#698).
 2. `scripts/package-native.sh` and releases: provision the production signing key and publish a signed release that carries native archives (#751).
 3. `funnel_doorway` and `doorway_edge`: port them or decide that they stay in Python (#698, #544).
