@@ -870,16 +870,24 @@ class TeamStore:
                 raise TeamError(404, "delivery_not_found", "Recipient delivery was not found")
             return db.execute("SELECT acknowledged FROM deliveries WHERE event_id=? AND recipient=?", (event_id, recipient)).fetchone()[0]
 
-    def delivery_items(self, recipient):
+    def delivery_items(self, recipient, limit=None):
         with self._db(write=False) as db:
             # One conclusion set for the pending rows: a correlated EXISTS scanned every event per delivery.
-            rows = db.execute("""SELECT e.*, d.receipt, d.lease_until,
+            # Peek only needs the oldest `limit` team rows; claim still walks every pending row.
+            sql = """SELECT e.*, d.receipt, d.lease_until,
                 c.thread_id IS NOT NULL AS concluded
                 FROM deliveries d JOIN events e ON e.id=d.event_id
                 LEFT JOIN (SELECT DISTINCT run_id, thread_id FROM events
                            WHERE kind='conclusion' AND thread_id IS NOT NULL) c
                   ON c.run_id=e.run_id AND c.thread_id=e.thread_id
-                WHERE d.recipient=? AND d.acknowledged IS NULL ORDER BY e.seq""", (recipient,)).fetchall()
+                WHERE d.recipient=? AND d.acknowledged IS NULL"""
+            args = [recipient]
+            if limit is None:
+                sql += " ORDER BY e.seq"
+            else:
+                sql += " ORDER BY e.created, e.id LIMIT ?"
+                args.append(limit)
+            rows = db.execute(sql, args).fetchall()
             now = _now()
             return [{"surface": "team", "id": r["id"], "threadId": r["thread_id"],
                      "replyTo": None if r["thread_id"] == r["id"] else r["thread_id"],
