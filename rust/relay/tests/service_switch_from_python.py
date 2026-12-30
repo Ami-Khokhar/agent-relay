@@ -1,5 +1,7 @@
 """Switch a real Python relay to a real native relay and back, under fake managers."""
 import contextlib
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -281,6 +283,10 @@ class SwitchFromPython(unittest.TestCase):
         result = run('switch')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(native())
+        record = json.loads((home / '.local/state/agent-relay-switch/record.json').read_text())
+        self.assertEqual(record['native']['sha256'], hashlib.sha256(native_unit.read_bytes()).hexdigest())
+        self.assertEqual(record['native']['registry'], str(registry))
+        self.assertEqual(record['native']['binary'], str(package / 'agent-relay'))
         self.assertIn(b'switched by agent-relay native installer', cli.read_bytes())
         info = subprocess.run([str(cli), 'info'], env=env, capture_output=True, text=True, timeout=10)
         self.assertEqual(info.returncode, 0, info.stderr)
@@ -297,6 +303,25 @@ class SwitchFromPython(unittest.TestCase):
         self.assertIn('Already switched', run('switch').stdout)
         for args in (['uninstall'], ['install', '--token-file', str(config / 'token'), '--agents-file', str(registry)]):
             self.assertIn('switch-back', run(*args).stderr)
+
+        # Native release transactions must finish before Python takes the state back.
+        update = state / 'update'
+        update.mkdir(mode=0o700, exist_ok=True)
+        for name in ('transaction.json', 'acquisition-intent.json', 'admission-barrier.json'):
+            marker = update / name
+            marker.write_text('{}')
+            blocked = run('switch-back')
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn('recover the native update', blocked.stderr)
+            self.assertTrue(native())
+            marker.unlink()
+        with (update / 'transaction.lock').open('a+b') as lock:
+            os.chmod(lock.name, 0o600)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            blocked = run('switch-back')
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn('native update is active', blocked.stderr)
+            self.assertTrue(native())
 
         gate.unlink()
         third = submit('wait')

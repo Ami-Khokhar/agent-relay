@@ -29,7 +29,7 @@ if [ "$operation" = switch ] || [ "$operation" = switch-back ]; then
   command -v python3 >/dev/null 2>&1 || { printf 'python3 is required to switch services\n' >&2; exit 1; }
   package=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
   exec python3 -I - "$operation" "$platform" "$package/agent-relay" <<'PY'
-import base64, contextlib, datetime, fcntl, json, os, plistlib, re, shlex, shutil, signal, socket, stat, subprocess, sys, tempfile, time, urllib.request
+import base64, contextlib, datetime, fcntl, hashlib, json, os, plistlib, re, shlex, shutil, signal, socket, stat, subprocess, sys, tempfile, time, urllib.request
 from pathlib import Path
 
 operation, platform, binary = sys.argv[1:]
@@ -283,6 +283,31 @@ def set_cli(plan, forward):
         write(cli, target)
         cli.chmod(0o755 if forward else plan['mode'])
 
+@contextlib.contextmanager
+def update_exclusion():
+    """Keep native release transactions out until Python is running again."""
+    update = state / 'update'
+    if update.is_symlink():
+        raise Refused(f'{update} is a symlink; inspect update state before switching back.')
+    update.mkdir(mode=0o700, exist_ok=True)
+    meta = update.stat()
+    if not stat.S_ISDIR(meta.st_mode) or meta.st_uid != uid or meta.st_mode & 0o077:
+        raise Refused(f'{update} is not a private owner directory; inspect update state before switching back.')
+    fd = os.open(update / 'transaction.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, 'a+b') as lock:
+        meta = os.fstat(lock.fileno())
+        if not stat.S_ISREG(meta.st_mode) or meta.st_uid != uid or meta.st_mode & 0o077:
+            raise Refused('Unsafe native update lock; inspect update state before switching back.')
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise Refused('A native update is active; finish it before switching back.') from None
+        for name in ('transaction.json', 'acquisition-intent.json', 'admission-barrier.json'):
+            path = update / name
+            if path.exists() or path.is_symlink():
+                raise Refused(f'{path} exists; finish or recover the native update before switching back.')
+        yield
+
 def restore(record):
     """Puts the Python service and its timer back. Safe to repeat from any point."""
     if python_unit.is_symlink() or not python_unit.is_file():
@@ -327,9 +352,12 @@ def switch():
     probe(definition, registry)
     idle(port)
     timer_on = timer_unit.exists() and (loaded(TIMER_ID) or (not mac and manager('is-enabled', '--quiet', TIMER_ID, check=False)))
+    native_bytes = native_definition(definition, registry)
     record = {'port': port, 'timer_was_on': timer_on,
               'timer_disabled': timer_unit.exists() and not (mac and turned_off(TIMER_ID)),
-              'cli': cli_plan(definition, registry)}
+              'cli': cli_plan(definition, registry),
+              'native': {'binary': binary, 'checkout': definition['checkout'], 'search': definition['search'],
+                         'registry': registry, 'sha256': hashlib.sha256(native_bytes).hexdigest()}}
     work.mkdir(mode=0o700, parents=True, exist_ok=True)
     write(record_file, json.dumps(record).encode())
 
@@ -344,7 +372,7 @@ def switch():
         copied = backup()
         # The native relay refuses all work unless its state folder is private.
         state.chmod(0o700)
-        write(native_unit, native_definition(definition, registry))
+        write(native_unit, native_bytes)
         start(NATIVE_ID, native_unit)
         if not healthy(port, native=True):
             raise Refused('The native relay did not give a healthy, authenticated answer.')
@@ -356,7 +384,8 @@ def switch():
             signal.signal(number, signal.SIG_IGN)
         failed = f'Switch failed: {failure or type(failure).__name__}\n'
         try:
-            restore(record)
+            with update_exclusion():
+                restore(record)
         except BaseException as again:
             raise Refused(f'{failed}Restoring also failed: {again} Neither service is confirmed running. ' + BACK) from None
         raise Refused(failed + 'The Python service is running again; the native service was removed.') from None
@@ -379,7 +408,8 @@ try:
                     refuse_work(port)
                 except Refused as busy:
                     raise Refused(f'{busy} To go back without them, stop {NATIVE_ID} first.') from None
-        restore(record)
+        with update_exclusion():
+            restore(record)
         print('The Python service is running again. The backup was not restored; current state is kept.')
     else:
         print('Not switched; nothing to do.')
