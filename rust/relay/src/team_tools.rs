@@ -56,6 +56,10 @@ pub fn call(
         "get_team_inbox" => ("/inbox", "GET"),
         "get_team_requests" => ("/requests", "GET"),
         "ack_team_delivery" => ("/ack", "POST"),
+        "list_task_handoffs" => ("/handoff", "GET"),
+        "request_task_handoff" => ("/handoff", "POST"),
+        "decide_task_handoff" => ("/handoff/decision", "POST"),
+        "list_team_checkpoints" => ("/checkpoints", "GET"),
         "get_team_attempts" => ("/attempts", "GET"),
         "set_team_summary" => ("/summary", "POST"),
         "get_team_summary" => ("/summary", "GET"),
@@ -81,6 +85,10 @@ pub fn call(
         if let Some(v) = args.get("unreadOnly") {
             path.push_str(&format!("?unreadOnly={v}"));
         }
+    }
+    if name == "list_team_checkpoints" {
+        path.push_str("?assignmentId=");
+        path.push_str(&encode(args["assignmentId"].as_str().unwrap()));
     }
     let mut body = args.clone();
     body.remove("teamId");

@@ -1623,7 +1623,21 @@ fn route_teams(
     if !is_owner {
         return route_team_participant(method, path, query, body, auth, context);
     }
-    if let Some(_id) = path
+    if let Some(id) = path.strip_prefix("/v1/teams/").and_then(|p| p.strip_suffix("/handoff/decision")).filter(|id| !id.is_empty() && !id.contains('/')) {
+        if method == "POST" {
+            let _guard = team_auth.lock().unwrap();
+            crate::team_handoff::decide(engine, team_state, team_registry, id, body)
+        } else { (405, json!({"error":"method_not_allowed"})) }
+    } else if let Some(id) = path.strip_prefix("/v1/teams/").and_then(|p| p.strip_suffix("/handoff")).filter(|id| !id.is_empty() && !id.contains('/')) {
+        match method {
+            "POST" => {
+                let _guard = team_auth.lock().unwrap();
+                crate::team_handoff::request(team_state, team_registry, id, body)
+            }
+            "GET" => crate::team_handoff::list(team_state, id),
+            _ => (405, json!({"error":"method_not_allowed"})),
+        }
+    } else if let Some(_id) = path
         .strip_prefix("/v1/teams/")
         .and_then(|p| p.strip_suffix("/recovery"))
         .filter(|id| !id.is_empty() && !id.contains('/'))
@@ -1826,6 +1840,25 @@ fn route_team_participant(
             .authenticate(token)
             .or_else(|| engine.team_scope(token))
     }) {
+        Some((run, participant))
+            if (method == "POST" && path == format!("/v1/teams/{run}/handoff"))
+                || (method == "GET" && path == format!("/v1/teams/{run}/checkpoints")) =>
+        {
+            let is_lead = crate::team_db::open_read(team_state.join("teams.sqlite3"))
+                .ok().and_then(|db| db.query_row(
+                    "SELECT lead FROM runs WHERE id=? AND closed=0", [&run], |r| r.get::<_, String>(0)
+                ).ok()).is_some_and(|lead| lead == participant);
+            if !is_lead { return (403, json!({"error":"forbidden"})); }
+            if method == "POST" {
+                crate::team_handoff::request(team_state, context.team_registry, &run, body)
+            } else {
+                crate::team_checkpoint::list_checkpoints(team_state, &run,
+                    query.get("assignmentId").map(String::as_str),
+                    query.get("trigger").map(String::as_str),
+                    query.get("limit").and_then(|v| v.parse().ok()).unwrap_or(100))
+                    .map(|v| (200, json!({"restorableSnapshots":v["restorableSnapshots"], "latestRestorableSnapshot":v["latestRestorableSnapshot"]}))).unwrap_or_else(|e| e)
+            }
+        }
         Some((run, participant)) if method == "GET" && path == format!("/v1/teams/{run}") => {
             guard.view(&run, &participant, team_state)
         }
