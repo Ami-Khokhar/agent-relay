@@ -75,7 +75,9 @@ pub(crate) fn persist_with_generation(
     let outcome = crate::team_db::outcome_for_status(status);
     let changed = tx.execute("UPDATE attempts SET task_id=COALESCE(?1,task_id),status=?2,result=?3,updated=?4,outcome=?7 WHERE id=?5 AND run_id=?6 AND superseded_at IS NULL AND (?8 IS NULL OR authorization_generation=?8) AND NOT EXISTS(SELECT 1 FROM attempts succ WHERE succ.replaces_attempt_id=attempts.id) AND status IN ('preparing','queued','running','submission_unknown') AND NOT (status='running' AND ?2='queued') AND (status != ?2 OR (task_id IS NULL AND ?1 IS NOT NULL))", params![task,status,serialized,now,attempt,run,outcome,generation]).map_err(|e| e.to_string())?;
     if changed == 0 {
-        return tx.commit().map_err(|e| e.to_string());
+        tx.commit().map_err(|e| e.to_string())?;
+        ensure_offer_for_settled_attempt(state, run, attempt, now);
+        return Ok(());
     }
     let (assignment, request, actual_task): (String, String, Option<String>) = tx
         .query_row(
@@ -113,7 +115,31 @@ pub(crate) fn persist_with_generation(
             state, run, &assignment, Some(attempt), trigger, now, &extra,
         );
     }
+    // #895 recovery hook: after the terminal commit above (this attempt's
+    // transaction is already committed, so recording the offer cannot
+    // deadlock or recurse into this CAS). Completed and CAS-rejected
+    // outcomes never reach here as fresh terminal commits to hook.
+    if ["failed", "cancelled", "timed_out", "submission_unknown", "interrupted"].contains(&status) {
+        crate::team_recovery::on_attempt_settled(state, run, &assignment, attempt, status, now);
+    }
     Ok(())
+}
+fn ensure_offer_for_settled_attempt(state: &Path, run: &str, attempt: &str, now: f64) {
+    let Ok(db) = crate::team_db::open_read(state.join("teams.sqlite3")) else { return };
+    let row: Option<(String, String, Option<f64>)> = db.query_row(
+        "SELECT assignment_id,status,superseded_at FROM attempts WHERE id=? AND run_id=?",
+        params![attempt, run],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).ok();
+    let Some((assignment, status, superseded)) = row else { return };
+    if superseded.is_some() { return; }
+    let successor: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM attempts WHERE replaces_attempt_id=?)",
+        [attempt],
+        |r| r.get(0),
+    ).unwrap_or(true);
+    if successor { return; }
+    crate::team_recovery::on_attempt_settled(state, run, &assignment, attempt, &status, now);
 }
 fn record_provenance(state: &Path, run: &str, assignment: &str, revision: i64, after_seq: i64) -> Result<(), String> {
     let mut db = crate::team_db::open_write(state.join("teams.sqlite3")).map_err(|e| e.to_string())?;
@@ -484,5 +510,41 @@ mod tests {
             drop(db);
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn terminal_persist_records_offer_once_completed_and_cas_reject_do_not() {
+        let (dir, db) = state();
+        // Terminal failure commit records one offer and one notice.
+        persist(&dir, "run", "attempt", None, "failed", Some(&json!({"output":"x"}))).unwrap();
+        let offer: Value = db.query_row("SELECT state,failure_reason FROM team_recovery_offers WHERE attempt_id='attempt'", [], |r| Ok(json!({"state":r.get::<_,String>(0)?,"failureReason":r.get::<_,String>(1)?}))).unwrap();
+        assert_eq!(offer["state"], "needs_owner");
+        assert_eq!(offer["failureReason"], "confirmed_failure");
+        let notices: i64 = db.query_row("SELECT count(*) FROM team_recovery_notices WHERE attempt_id='attempt'", [], |r| r.get(0)).unwrap();
+        assert_eq!(notices, 1);
+        // Re-persisting the settled attempt changes nothing and hooks nothing.
+        persist(&dir, "run", "attempt", None, "failed", Some(&json!({"output":"y"}))).unwrap();
+        let notices: i64 = db.query_row("SELECT count(*) FROM team_recovery_notices WHERE attempt_id='attempt'", [], |r| r.get(0)).unwrap();
+        assert_eq!(notices, 1);
+        // Completed commits record no offer.
+        db.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,created,updated) VALUES('done','run','assignment',1,'request-done','prompt','research','preparing',0,0)", []).unwrap();
+        persist(&dir, "run", "done", None, "completed", Some(&json!({"output":"ok"}))).unwrap();
+        let done_offers: i64 = db.query_row("SELECT count(*) FROM team_recovery_offers WHERE attempt_id='done'", [], |r| r.get(0)).unwrap();
+        assert_eq!(done_offers, 0);
+        // A CAS-rejected late write (successor already exists) hooks nothing.
+        db.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,created,updated) VALUES('old','run','assignment',1,'request-old','prompt','research','preparing',0,0)", []).unwrap();
+        db.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,created,updated,replaces_attempt_id) VALUES('succ','run','assignment',1,'request-succ','prompt','research','preparing',0,0,'old')", []).unwrap();
+        persist(&dir, "run", "old", None, "failed", Some(&json!({"output":"late"}))).unwrap();
+        let old_offers: i64 = db.query_row("SELECT count(*) FROM team_recovery_offers WHERE attempt_id='old'", [], |r| r.get(0)).unwrap();
+        assert_eq!(old_offers, 0);
+        // A retry after a missed hook recreates the offer for an already-failed attempt.
+        persist(&dir, "run", "attempt", None, "failed", Some(&json!({"output":"retry"}))).unwrap();
+        db.execute("DELETE FROM team_recovery_notices WHERE attempt_id='attempt'", []).unwrap();
+        db.execute("DELETE FROM team_recovery_offers WHERE attempt_id='attempt'", []).unwrap();
+        persist(&dir, "run", "attempt", None, "failed", Some(&json!({"output":"retry"}))).unwrap();
+        let restored: i64 = db.query_row("SELECT count(*) FROM team_recovery_offers WHERE attempt_id='attempt'", [], |r| r.get(0)).unwrap();
+        assert_eq!(restored, 1, "persist retry must restore a missing offer");
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

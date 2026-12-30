@@ -57,6 +57,49 @@ pub(crate) fn resume_expected(
     if expected.is_some_and(|id| prior["id"] != id) {
         return (409, json!({"error":"resume_stale"}));
     }
+    // #895: with an existing recovery offer, editing resume must not
+    // blindly accept an owner-asserted stop or rewind the worktree to a
+    // checkpoint. Verify the local writer stopped, then continue the same
+    // assignment in the same workspace through the recovery path. The
+    // legacy checkpoint flow below is unchanged when no offer exists.
+    {
+        let prior_id = prior["id"].as_str().unwrap_or("");
+        let elig = crate::team_recovery::eligibility(state, run, assignment);
+        if elig["exists"] == true && elig["offer"]["attemptId"] == prior_id {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+            if let Err(e) = crate::team_recovery::verify_editing_stop(state, run, assignment, prior_id, now) {
+                return e;
+            }
+            let (status, result) = crate::team_recovery::decide(
+                state,
+                registry,
+                run,
+                &json!({"assignmentId":assignment,"attemptId":prior_id,"action":"continue_once"}),
+            );
+            if status != 200 && status != 202 {
+                return (status, result);
+            }
+            let attempt = result["attempt"].clone();
+            if status == 202 {
+                let request = attempt["request_id"].as_str().unwrap_or("");
+                let (code, submitted) = crate::team_dispatch::submit_prepared(
+                    engine, state, registry, run, assignment, request, attempt.clone(), None, 0,
+                );
+                if code != 202 {
+                    return (code, submitted);
+                }
+                let submitted_attempt = submitted["attempt"].clone();
+                return (
+                    202,
+                    json!({"attempt":submitted_attempt,"revision":attempt["assignment_revision"],"priorAttempt":prior_id,"recovery":true}),
+                );
+            }
+            return (
+                200,
+                json!({"attempt":attempt,"revision":attempt["assignment_revision"],"priorAttempt":prior_id,"recovery":true,"duplicate":true}),
+            );
+        }
+    }
     if prior["status"] != "interrupted" {
         return (409, json!({"error":"resume_not_interrupted"}));
     }
@@ -162,6 +205,98 @@ mod tests {
             )
             .unwrap();
         assert_eq!(attempts, (1, 1));
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn offered_editing_fixture() -> (std::path::PathBuf, rusqlite::Connection) {
+        let dir = std::env::temp_dir().join(format!("team-resume895-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let db = rusqlite::Connection::open(dir.join("teams.sqlite3")).unwrap();
+        db.execute_batch(include_str!("team_schema.sql")).unwrap();
+        let now = 1000.0f64;
+        db.execute("INSERT INTO runs VALUES('run','objective','lead','build',NULL,1,0,'{}',?,?,NULL)", rusqlite::params![now, now]).unwrap();
+        db.execute("INSERT INTO participants VALUES('run','worker','builder','command',NULL,'agent-a')", []).unwrap();
+        db.execute("INSERT INTO assignments VALUES('assignment','run','worker','edit','[]',?,'implementation',1,'{}')", [now]).unwrap();
+        db.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,created,updated,worker,authorization_generation,outcome) VALUES('prior','run','assignment',1,'request','prompt','implementation','interrupted',0,0,'worker',1,'uncertain')", []).unwrap();
+        let source = dir.join("source");
+        let worktree = dir.join("worktree");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        db.execute("INSERT INTO dispatch_provenance VALUES('run','assignment',1,?,?,?,?,0,?)", rusqlite::params![source.to_str().unwrap(), "basecommit", "feat/test", worktree.to_str().unwrap(), now]).unwrap();
+        crate::team_recovery::record_offer(&dir, "run", "assignment", "prior", 1500.0).unwrap();
+        (dir, db)
+    }
+    fn insert_writer(db: &rusqlite::Connection, pgid: i32) {
+        db.execute_batch("CREATE TABLE IF NOT EXISTS team_execution_processes(attempt_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, assignment_id TEXT NOT NULL, pid INTEGER NOT NULL, pgid INTEGER NOT NULL, started_at REAL NOT NULL);").unwrap();
+        db.execute("INSERT OR REPLACE INTO team_execution_processes VALUES('prior','run','assignment',?,?,1500.0)", rusqlite::params![pgid, pgid]).unwrap();
+    }
+    fn spawned_sleep() -> (i32, std::process::Child) {
+        use std::os::unix::process::CommandExt;
+        let child = std::process::Command::new("/bin/sleep").arg("30").process_group(0).spawn().unwrap();
+        (child.id() as i32, child)
+    }
+
+    #[test]
+    fn resume_with_offer_and_dead_writer_continues_same_workspace() {
+        let (dir, db) = offered_editing_fixture();
+        let (pgid, mut child) = spawned_sleep();
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        let _ = child.wait();
+        insert_writer(&db, pgid);
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let agent = json!({"id":"agent-a","type":"command","command":"/bin/true","communication":"poll"});
+        let engine = Engine::new(vec![agent.clone()], journal, &dir).unwrap();
+        let (status, body) = resume_expected(
+            &engine,
+            &dir,
+            &[agent],
+            "run",
+            &json!({"assignmentId":"assignment","stopStatus":"confirmed_stopped"}),
+            None,
+        );
+        assert_eq!(status, 202, "{body}");
+        assert_eq!(body["priorAttempt"], "prior");
+        assert_eq!(body["revision"], 1);
+        let successors: i64 = db.query_row("SELECT count(*) FROM attempts WHERE replaces_attempt_id='prior' AND assignment_revision=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(successors, 1, "same revision successor, no rewind or new worktree");
+        let successor = body["attempt"]["id"].as_str().unwrap().to_string();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let settled: String = db.query_row("SELECT status FROM attempts WHERE id=?", [&successor], |r| r.get(0)).unwrap();
+            if ["completed", "failed", "timed_out", "cancelled"].contains(&settled.as_str()) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "successor did not settle: {settled}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        drop(engine);
+        drop(db);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn resume_with_offer_and_live_writer_is_blocked() {
+        let (dir, db) = offered_editing_fixture();
+        let (pgid, mut child) = spawned_sleep();
+        insert_writer(&db, pgid);
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let engine = Engine::new(vec![], journal, &dir).unwrap();
+        let (status, body) = resume_expected(
+            &engine,
+            &dir,
+            &[],
+            "run",
+            &json!({"assignmentId":"assignment","stopStatus":"confirmed_stopped"}),
+            None,
+        );
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        let _ = child.wait();
+        assert_eq!(status, 409, "{body}");
+        assert_eq!(body["error"], "recovery_writer_alive", "owner assertion cannot override a live writer");
+        let successors: i64 = db.query_row("SELECT count(*) FROM attempts WHERE replaces_attempt_id='prior'", [], |r| r.get(0)).unwrap();
+        assert_eq!(successors, 0);
+        drop(engine);
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }
