@@ -54,6 +54,9 @@ pub(crate) fn resume_expected(
     else {
         return (409, json!({"error":"resume_not_interrupted"}));
     };
+    if prior["request_id"].as_str().is_some_and(|id| id.starts_with("handoff:")) {
+        return (409, json!({"error":"handoff_snapshot_required","message":"An isolated handoff attempt requires a fresh snapshot handoff"}));
+    }
     if expected.is_some_and(|id| prior["id"] != id) {
         return (409, json!({"error":"resume_stale"}));
     }

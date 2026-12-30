@@ -899,6 +899,9 @@ fn create_successor(state: &Path, run: &str, assignment: &str, prior_attempt: &s
         let pending: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM team_handoff_requests WHERE prior_id=? AND state IN ('needs_owner','paused'))", [prior_attempt], |r| r.get(0)).map_err(|e| (500,json!({"error":"internal_error","message":e.to_string()})))?;
         if pending { return Err(err409("handoff_pending", "Resolve the pending snapshot handoff first")); }
     }
+    if prior["request_id"].as_str().is_some_and(|id| id.starts_with("handoff:")) {
+        return Err(err409("handoff_snapshot_required", "An isolated handoff attempt requires a fresh snapshot handoff; its original workspace cannot be reused"));
+    }
     let offer = fetch_offer(&tx, prior_attempt).ok_or_else(|| err409("recovery_offer_not_found", "Recovery offer no longer exists"))?;
     match offer["state"].as_str().unwrap_or("") {
         "cancelled" => return Err(err409("recovery_cancelled", "Recovery was cancelled by the owner")),
