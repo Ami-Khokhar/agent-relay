@@ -138,7 +138,7 @@ pub(crate) fn validate_service(s: &Value) -> Result<(), String> {
         return Err("invalid native service receipt".into());
     }
     if !matches!((s["kind"].as_str(), s["label"].as_str()),
-        (Some("systemd"), Some("agent-relay-native.service")) | (Some("launchd"), Some("com.agent-relay.native")))
+        (Some("systemd"), Some("agent-relay-native.service" | "agent-relay-native-switched.service")) | (Some("launchd"), Some("com.agent-relay.native" | "com.agent-relay.native.switched")))
     { return Err("invalid native service receipt".into()); }
     if !s["path"].as_str().is_some_and(|p| p.starts_with('/') && !p.contains(['\0', '\n', '\r'])) {
         return Err("invalid native service path".into());

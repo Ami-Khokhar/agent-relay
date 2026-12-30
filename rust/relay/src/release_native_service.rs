@@ -233,6 +233,58 @@ fn definition_path(home: &Path, kind: &str) -> Result<(PathBuf, &'static str), S
     }
 }
 
+fn plistlib_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+fn switched_path(home: &Path, kind: &str) -> Result<(PathBuf, &'static str), String> {
+    match kind {
+        "systemd" => Ok((home.join(".config/systemd/user/agent-relay-native-switched.service"), "agent-relay-native-switched.service")),
+        "launchd" => Ok((home.join("Library/LaunchAgents/com.agent-relay.native.switched.plist"), "com.agent-relay.native.switched")),
+        _ => Err("unsupported service manager".into()),
+    }
+}
+fn exists(path: &Path) -> bool { std::fs::symlink_metadata(path).is_ok() }
+
+// Reconstruct from the completed installer record, never from the service text.
+fn switched(home: &Path, kind: &str) -> Result<(Settings, Vec<u8>), String> {
+    let dir = home.join(".local/state/agent-relay-switch");
+    let m = std::fs::symlink_metadata(&dir).map_err(|_| "missing switch record directory")?;
+    if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 { return Err("unsafe switch record directory".into()); }
+    let mut raw = Vec::new();
+    owned_file(&dir.join("record.json"), true, false)?.take(8193).read_to_end(&mut raw).map_err(|_| "cannot read switch record")?;
+    if raw.len() > 8192 { return Err("oversized switch record".into()); }
+    let record: Value = serde_json::from_slice(&raw).map_err(|_| "invalid switch record")?;
+    if record["done"] != true || !record["timer_was_on"].is_boolean() || !record["timer_disabled"].is_boolean() || !(record["cli"].is_object() || record["cli"].is_null()) || record.as_object().is_none_or(|o| o.len() != 6 || !o.contains_key("cli")) { return Err("incomplete switch record".into()); }
+    let native = record["native"].as_object().ok_or("invalid switch record")?;
+    if native.len() != 5 { return Err("invalid switch record".into()); }
+    let get = |key: &str| -> Result<String, String> {
+        let value = native.get(key).and_then(Value::as_str).ok_or("invalid switch record")?;
+        if value.is_empty() || value.chars().any(char::is_control) { return Err("invalid switch record".into()); }
+        Ok(value.into())
+    };
+    let binary = get("binary")?; let checkout = get("checkout")?; let search = get("search")?; let agents = get("registry")?; let digest = get("sha256")?;
+    if ![&binary, &checkout, &agents].iter().all(|p| Path::new(p).is_absolute()) || (kind == "systemd" && binary.contains('$')) { return Err("invalid switch paths".into()); }
+    let port = record["port"].as_u64().filter(|n| *n > 0 && *n <= 65535).ok_or("invalid switch port")?.to_string();
+    let cfg = Settings { binary, port, state: home.join(".local/state/agent-relay").to_string_lossy().into_owned(), xdg: home.join(".local/state").to_string_lossy().into_owned(), agents, token: home.join(".config/agent-relay/token").to_string_lossy().into_owned() };
+    let marker = "switched from the Python service by the agent-relay native installer v1";
+    let text = if kind == "systemd" {
+        let env = [("AGENT_RELAY_HOST", "127.0.0.1"), ("AGENT_RELAY_PORT", &cfg.port), ("AGENT_RELAY_STATE_DIR", &cfg.state), ("XDG_STATE_HOME", &cfg.xdg), ("AGENT_RELAY_AGENTS_FILE", &cfg.agents), ("AGENT_RELAY_TOKEN_FILE", &cfg.token), ("PATH", &search)];
+        let lines: String = env.iter().map(|(k,v)| format!("Environment=\"{}={}\"\n", k, systemd_escape(v))).collect();
+        format!("# {marker}\n[Unit]\nDescription=Agent Relay native service (switched)\n[Service]\nWorkingDirectory={}\nExecStart=\"{}\" serve\n{}{UNSET}\nRestart=on-failure\n[Install]\nWantedBy=default.target\n", checkout.replace('%', "%%"), systemd_escape(&cfg.binary), lines)
+    } else {
+        format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- {marker} -->\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>EnvironmentVariables</key>\n\t<dict>\n\t\t<key>AGENT_RELAY_AGENTS_FILE</key>\n\t\t<string>{}</string>\n\t\t<key>AGENT_RELAY_HOST</key>\n\t\t<string>127.0.0.1</string>\n\t\t<key>AGENT_RELAY_PORT</key>\n\t\t<string>{}</string>\n\t\t<key>AGENT_RELAY_STATE_DIR</key>\n\t\t<string>{}</string>\n\t\t<key>AGENT_RELAY_TOKEN_FILE</key>\n\t\t<string>{}</string>\n\t\t<key>PATH</key>\n\t\t<string>{}</string>\n\t\t<key>XDG_STATE_HOME</key>\n\t\t<string>{}</string>\n\t</dict>\n\t<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>\n\t<key>Label</key>\n\t<string>com.agent-relay.native.switched</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>{}</string>\n\t\t<string>serve</string>\n\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>WorkingDirectory</key>\n\t<string>{}</string>\n</dict>\n</plist>\n", plistlib_escape(&cfg.agents), cfg.port, plistlib_escape(&cfg.state), plistlib_escape(&cfg.token), plistlib_escape(&search), plistlib_escape(&cfg.xdg), plistlib_escape(&cfg.binary), plistlib_escape(&checkout))
+    };
+    if format!("{:x}", Sha256::digest(text.as_bytes())) != digest { return Err("switch record digest mismatch".into()); }
+    Ok((cfg, text.into_bytes()))
+}
+fn selected(home: &Path, kind: &str) -> Result<(PathBuf, &'static str, bool), String> {
+    let (normal, nl) = definition_path(home, kind)?; let (sw, sl) = switched_path(home, kind)?;
+    let record = home.join(".local/state/agent-relay-switch/record.json");
+    if exists(&sw) || exists(&record) {
+        if exists(&normal) || !exists(&sw) || !exists(&record) || (kind == "systemd" && exists(&PathBuf::from(format!("{}.d", sw.display())))) { return Err("conflicting or incomplete native service switch".into()); }
+        Ok((sw, sl, true))
+    } else { Ok((normal, nl, false)) }
+}
 /// Notice/consent state recorded by the native installer for this HOME.
 /// Unlike `inspect_config_with`, this does not require the running binary to
 /// match the service executable: a shell in another working directory still
@@ -248,7 +300,7 @@ pub(crate) fn configured_notice_state(home: &Path) -> Result<Option<PathBuf>, St
     } else {
         return Ok(None);
     };
-    let (path, _) = definition_path(home, kind)?;
+    let (path, _, is_switched) = selected(home, kind)?;
     if std::fs::symlink_metadata(&path).is_err() {
         return Ok(None);
     }
@@ -260,9 +312,9 @@ pub(crate) fn configured_notice_state(home: &Path) -> Result<Option<PathBuf>, St
     if raw.len() > 8192 {
         return Err("service definition is oversized".into());
     }
-    let cfg = parse(&raw, kind)?;
-    let state = home.join(".local/state/agent-relay-native-service");
-    if Path::new(&cfg.state) != state || Path::new(&cfg.xdg) != state.join("xdg") {
+    let cfg = if is_switched { let (cfg, expected) = switched(home, kind)?; if raw != expected { return Err("modified switched service".into()); } cfg } else { parse(&raw, kind)? };
+    let state = home.join(if is_switched { ".local/state/agent-relay" } else { ".local/state/agent-relay-native-service" });
+    if Path::new(&cfg.state) != state || Path::new(&cfg.xdg) != if is_switched { home.join(".local/state") } else { state.join("xdg") } {
         return Err("native service state differs from installer".into());
     }
     Ok(Some(PathBuf::from(cfg.xdg).join("agent-relay")))
@@ -272,7 +324,7 @@ pub(crate) fn inspect_config_with(home: &Path, exe: &Path, kind: &str) -> Result
     if !home.is_absolute() || !exe.is_absolute() {
         return Err("service paths must be absolute".into());
     }
-    let (path, label) = definition_path(home, kind)?;
+    let (path, label, is_switched) = selected(home, kind)?;
     let file = owned_file(&path, true, false)?;
     let mut raw = Vec::new();
     file.take(8193)
@@ -281,7 +333,7 @@ pub(crate) fn inspect_config_with(home: &Path, exe: &Path, kind: &str) -> Result
     if raw.len() > 8192 {
         return Err("service definition is oversized".into());
     }
-    let cfg = parse(&raw, kind)?;
+    let cfg = if is_switched { let (cfg, expected) = switched(home, kind)?; if raw != expected { return Err("modified switched service".into()); } cfg } else { parse(&raw, kind)? };
     let port = cfg
         .port
         .parse::<u16>()
@@ -291,8 +343,8 @@ pub(crate) fn inspect_config_with(home: &Path, exe: &Path, kind: &str) -> Result
     if port.to_string() != cfg.port {
         return Err("invalid native service port".into());
     }
-    let state = home.join(".local/state/agent-relay-native-service");
-    if Path::new(&cfg.state) != state || Path::new(&cfg.xdg) != state.join("xdg") {
+    let state = home.join(if is_switched { ".local/state/agent-relay" } else { ".local/state/agent-relay-native-service" });
+    if Path::new(&cfg.state) != state || Path::new(&cfg.xdg) != if is_switched { home.join(".local/state") } else { state.join("xdg") } {
         return Err("native service state differs from installer".into());
     }
     if kind == "systemd" && cfg.binary.contains('$') {
@@ -369,6 +421,24 @@ mod tests {
     fn write_exe(path: &Path, text: &str) {
         fs::write(path, text).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[test]
+    fn switched_definition_requires_completed_record_and_exact_template() {
+        let root = std::env::temp_dir().join(format!("switch-{}", uuid::Uuid::new_v4()));
+        let home = root.join("home"); let dir = home.join(".local/state/agent-relay-switch");
+        fs::create_dir_all(&dir).unwrap(); fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let binary = root.join("relay"); let agents = root.join("agents"); let token = home.join(".config/agent-relay/token");
+        fs::create_dir_all(token.parent().unwrap()).unwrap(); write_exe(&binary, "binary"); fs::write(&agents, "{}").unwrap(); fs::write(&token, "token").unwrap(); fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+        let state = home.join(".local/state/agent-relay"); let xdg = home.join(".local/state");
+        let template = format!("# switched from the Python service by the agent-relay native installer v1\n[Unit]\nDescription=Agent Relay native service (switched)\n[Service]\nWorkingDirectory={}\nExecStart=\"{}\" serve\nEnvironment=\"AGENT_RELAY_HOST=127.0.0.1\"\nEnvironment=\"AGENT_RELAY_PORT=43125\"\nEnvironment=\"AGENT_RELAY_STATE_DIR={}\"\nEnvironment=\"XDG_STATE_HOME={}\"\nEnvironment=\"AGENT_RELAY_AGENTS_FILE={}\"\nEnvironment=\"AGENT_RELAY_TOKEN_FILE={}\"\nEnvironment=\"PATH=/usr/bin\"\n{UNSET}\nRestart=on-failure\n[Install]\nWantedBy=default.target\n", root.display(), binary.display(), state.display(), xdg.display(), agents.display(), token.display());
+        let (path, _) = switched_path(&home, "systemd").unwrap(); fs::create_dir_all(path.parent().unwrap()).unwrap(); fs::write(&path, &template).unwrap(); fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut record = json!({"done":true,"port":43125,"timer_was_on":false,"timer_disabled":false,"cli":null,"native":{"binary":binary,"checkout":root,"search":"/usr/bin","registry":agents,"sha256":format!("{:x}", Sha256::digest(template.as_bytes()))}});
+        let rp = dir.join("record.json"); let save = |r: &Value| { fs::write(&rp, r.to_string()).unwrap(); fs::set_permissions(&rp, fs::Permissions::from_mode(0o600)).unwrap(); };
+        save(&record); let (receipt, cfg) = inspect_config_with(&home, &binary, "systemd").unwrap(); assert_eq!(receipt["label"], "agent-relay-native-switched.service"); assert_eq!(cfg.xdg, xdg);
+        record["done"] = json!(false); save(&record); assert!(inspect_with(&home, &binary, "systemd").is_err()); record["done"] = json!(true); save(&record);
+        fs::write(&path, format!("{template}# changed\n")).unwrap(); assert!(inspect_with(&home, &binary, "systemd").is_err());
+        fs::write(&path, &template).unwrap(); let (normal, _) = definition_path(&home, "systemd").unwrap(); fs::write(normal, "foreign").unwrap(); assert!(inspect_with(&home, &binary, "systemd").is_err());
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn validates_actual_installer_templates_and_rejects_tampering() {

@@ -477,6 +477,11 @@ impl Operations for PackageOperations {
             .map(|values| values.iter().filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok())).collect())
             .or_else(|| approved.as_ref().map(|c| c.reads_data_schemas.clone()))
             .unwrap_or_else(|| vec![candidate_schema]);
+        if matches!(self.config.label.as_str(), "agent-relay-native-switched.service" | "com.agent-relay.native.switched") {
+            if approved.is_none() || candidate_schema != current || !candidate_reads.contains(&current) {
+                return Err("switched service requires a verified same-schema update".into());
+            }
+        }
         let snapshot_required = crate::release_schema::requires_snapshot(candidate_schema, &candidate_reads, current);
         let agents_json = self.config.agents.clone();
         crate::release_snapshot::create_snapshot_at(
