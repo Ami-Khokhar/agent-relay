@@ -87,6 +87,8 @@ mod session_capability;
 mod session_continuation;
 mod session_resume;
 mod session_service;
+#[allow(dead_code)]
+mod session_view_preferences;
 mod sessions;
 mod setup;
 mod skills;
