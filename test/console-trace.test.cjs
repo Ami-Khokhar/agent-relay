@@ -145,3 +145,55 @@ test('incremental catchup uses after_seq, keeps historical selection stable, and
   assert.match(latestHtml, /Depends on: dep0/);
   assert.match(latestHtml, /artifact/);
 });
+
+test('decision inbox and trace blocker link to the same request and show observed resumption', () => {
+  const view = fixture();
+  vm.runInNewContext(`
+    snapshot.questions = [{id: 'q1', teamId: 'team1', question: 'Ship on Friday?'}];
+    snapshot.tasks = [{id: 'task1', teamId: 'team1', participant: 'worker', status: 'blocked', updatedAt: 2, dependencies: []}];
+    traceLoad.data.events.push({id: 'q1', seq: 4, kind: 'user_question', actor: 'lead', recipient: null, threadId: null, assignmentId: null, createdAt: 4, source: 'team'});
+    selectedEvent = 'q1';
+  `, view.context);
+  const boardHtml = vm.runInNewContext('board()', view.context);
+  assert.match(boardHtml, /Awaiting decision/);
+  assert.match(boardHtml, /Ship on Friday\?/);
+  assert.match(boardHtml, /data-act="question-trace" data-team="team1" data-id="q1"/);
+  assert.match(boardHtml, /Resolve in console \(API unavailable\)/);
+  const waitingTrace = view.html();
+  assert.match(waitingTrace, /1 decision needed/);
+  assert.match(waitingTrace, /Open q1/);
+  assert.match(waitingTrace, /No — worker waiting for next execution event/);
+  vm.runInNewContext(`
+    traceLoad.data.events.push({id: 'e5', seq: 5, kind: 'artifact', actor: 'worker', recipient: null, threadId: null, assignmentId: 'task1', createdAt: 5, source: 'team'});
+  `, view.context);
+  const resumedTrace = view.html();
+  assert.match(resumedTrace, /Observed at #5 \(artifact\)/);
+});
+
+test('buildRunExport scopes strictly to the selected run and excludes secrets, bodies, and other runs', () => {
+  const view = fixture();
+  const exported = vm.runInNewContext(`
+    session = 'super-secret-csrf-token';
+    snapshot.keys = [{name: 'k1', revision: 'rev1', active: true, profiles: ['toy'], expiresAt: 999}];
+    buildRunExport({
+      runId: 'team1', name: 'Team team1', status: 'build', source: 'team', truncated: false,
+      tasks: [
+        {id: 'task1', teamId: 'team1', participant: 'worker', status: 'running', updatedAt: 2, dependencies: ['dep1'], secret: 'nope'},
+        {id: 'otherTask', teamId: 'other-run', participant: 'other', status: 'running', updatedAt: 3, dependencies: []}
+      ],
+      events: [
+        {id: 'e1', seq: 1, kind: 'created', actor: 'lead', recipient: null, threadId: null, assignmentId: null, createdAt: 1, source: 'team', body: 'leak-body'}
+      ]
+    }, '2026-12-31T00:00:00.000Z')
+  `, view.context);
+  const encoded = JSON.stringify(exported);
+  assert.equal(exported.schema, 'agent-relay.console.run-trace.v1');
+  assert.equal(exported.run.id, 'team1');
+  assert.deepEqual(Array.from(exported.tasks, t => t.id), ['task1']);
+  assert.deepEqual(Array.from(exported.events, e => e.id), ['e1']);
+  assert.ok(!encoded.includes('other-run'));
+  assert.ok(!encoded.includes('otherTask'));
+  assert.ok(!encoded.includes('super-secret-csrf-token'));
+  assert.ok(!encoded.includes('leak-body'));
+  assert.ok(!encoded.includes('rev1'));
+});
