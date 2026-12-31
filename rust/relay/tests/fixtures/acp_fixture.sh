@@ -80,7 +80,10 @@ while IFS= read -r line || exit 0; do
   reqid=$(printf '%s\n' "$line" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*\([^,}]*\).*/\1/p')
   case "$line" in
     *'"method":"session/new"'*)
+      printf '%s\n' "$line" > "$pidfile.session_new"
       case "$mode" in
+        advertised)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"acp-session-fixture","configOptions":[{"id":"model","type":"select","currentValue":"fixture","options":[]}]}}\n' "$reqid" ;;
         valid|concurrent|cancel_wait|large|permission|permission_twice|permission_cancel|permission_disconnect|disconnect)
           printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-%s"}}\n' "$reqid" "$$" ;;
       esac
