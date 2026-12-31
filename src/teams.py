@@ -878,9 +878,13 @@ class TeamStore:
 
     def delivery_items(self, recipient):
         with self._db(write=False) as db:
+            # One conclusion set for the pending rows: a correlated EXISTS scanned every event per delivery.
             rows = db.execute("""SELECT e.*, d.receipt, d.lease_until,
-                EXISTS(SELECT 1 FROM events c WHERE c.run_id=e.run_id AND c.thread_id=e.thread_id AND c.kind='conclusion') AS concluded
+                c.thread_id IS NOT NULL AS concluded
                 FROM deliveries d JOIN events e ON e.id=d.event_id
+                LEFT JOIN (SELECT DISTINCT run_id, thread_id FROM events
+                           WHERE kind='conclusion' AND thread_id IS NOT NULL) c
+                  ON c.run_id=e.run_id AND c.thread_id=e.thread_id
                 WHERE d.recipient=? AND d.acknowledged IS NULL ORDER BY e.seq""", (recipient,)).fetchall()
             now = _now()
             return [{"surface": "team", "id": r["id"], "threadId": r["thread_id"],
