@@ -221,6 +221,9 @@ pub fn owner_route(
         [id, "messages" | "inbox" | "ack" | "requests"] if !id.is_empty() => {
             crate::team_messages::route(method, path, query, body, state)
         }
+        [id, "threads", thread, "messages"] if !id.is_empty() && !thread.is_empty() => {
+            crate::team_messages::route(method, path, query, body, state)
+        }
         [id, action @ ("phase" | "close" | "reopen")] if !id.is_empty() => {
             crate::team_lifecycle::route(method, id, action, body, state)
         }

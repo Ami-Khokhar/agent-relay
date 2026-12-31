@@ -1762,7 +1762,10 @@ fn route_teams(
         result
     } else {
         let result = crate::teams::owner_route(method, path, query, body, team_registry, team_state);
-        if method == "POST" && path.ends_with("/messages") && result.0 == 200 {
+        // Team-visible posts (#947) create no deliveries and wake nobody.
+        let team_visible = body.get("visibility").and_then(Value::as_str) == Some("team")
+            || path.contains("/threads/");
+        if method == "POST" && path.ends_with("/messages") && !team_visible && result.0 == 200 {
             let run = path
                 .trim_start_matches("/v1/teams/")
                 .split('/')
@@ -1821,15 +1824,25 @@ fn route_team_participant(
         ..
     } = *context;
     let guard = team_auth.lock().unwrap();
-    match auth.and_then(|token| {
+    let scoped = auth.and_then(|token| {
         guard
-            .authenticate(token)
-            .or_else(|| engine.team_scope(token))
-    }) {
-        Some((run, participant)) if method == "GET" && path == format!("/v1/teams/{run}") => {
+            .authenticate_scoped(token)
+            .or_else(|| engine.team_scope_full(token))
+    });
+    let in_own_thread = scoped.as_ref().is_some_and(|(run, _, _)| {
+        path.starts_with(&format!("/v1/teams/{run}/threads/")) && path.ends_with("/messages")
+    });
+    match scoped {
+        Some((_, participant, false)) if in_own_thread && matches!(method, "GET" | "POST") => {
+            crate::team_messages::route_as(method, path, query, body, team_state, &participant)
+        }
+        Some((_, _, true)) if in_own_thread && matches!(method, "GET" | "POST") => {
+            (403, json!({"error":"read_only_scope","message":"A read-only team task may reach only its own team view, team messages, its inbox, and acknowledgment"}))
+        }
+        Some((run, participant, _)) if method == "GET" && path == format!("/v1/teams/{run}") => {
             guard.view(&run, &participant, team_state)
         }
-        Some((run, participant))
+        Some((run, participant, _))
             if (method == "GET"
                 && (path == format!("/v1/teams/{run}/inbox")
                     || path == format!("/v1/teams/{run}/requests")))
@@ -1839,7 +1852,8 @@ fn route_team_participant(
         {
             let result =
                 crate::team_messages::route_as(method, path, query, body, team_state, &participant);
-            if method == "POST" && path.ends_with("/messages") && result.0 == 200 {
+            let team_visible = body.get("visibility").and_then(Value::as_str) == Some("team");
+            if method == "POST" && path.ends_with("/messages") && !team_visible && result.0 == 200 {
                 attach_wake(
                     engine,
                     team_state,
@@ -1853,7 +1867,7 @@ fn route_team_participant(
                 result
             }
         }
-        Some((run, participant))
+        Some((run, participant, _))
             if method == "POST"
                 && ["disconnect", "fail", "reconnect"].iter().any(|a| {
                     path == format!("/v1/teams/{run}/lead/{a}")
