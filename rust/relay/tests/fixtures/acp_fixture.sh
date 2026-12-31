@@ -43,7 +43,7 @@ case "$mode" in
     printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
     exit 0
     ;;
-  valid|concurrent|cancel_wait|large|permission|disconnect)
+  valid|concurrent|cancel_wait|large|permission|permission_twice|permission_cancel|permission_disconnect|disconnect)
     printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
     ;;
 esac
@@ -51,13 +51,37 @@ prompt_id=1
 emit() { printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-%s","update":%s}}\n' "$$" "$1"; }
 chunk() { emit "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"$1\"}}"; }
 reply_prompt() { printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"%s"}}\n' "$1" "$2"; }
+perm_options='[{"optionId":"allow-once","name":"Allow once","kind":"allow_once"},{"optionId":"allow-always","name":"Allow always","kind":"allow_always"},{"optionId":"reject-once","name":"Reject once","kind":"reject_once"}]'
+send_permission() {
+  printf '{"jsonrpc":"2.0","id":"%s","method":"session/request_permission","params":{"sessionId":"sess-%s","toolCall":{"toolCallId":"tool-%s","title":"write_file"},"options":%s}}\n' "$1" "$$" "$1" "$perm_options"
+}
+await_permission() {
+  p_id=$1
+  while IFS= read -r pline; do
+    printf '%s\n' "$pline" >> "$pidfile.requests"
+    case "$pline" in
+      *"\"id\":\"$p_id\""*)
+        printf '%s\n' "$pline" >> "$pidfile.permission.replies"
+        printf '%s\n' "$pline" > "$pidfile.permission"
+        case "$pline" in
+          *'"outcome":"cancelled"'*) perm_outcome=cancelled ;;
+          *'"optionId":"allow-'*) perm_outcome=allow; printf '%s\n' "$p_id" >> "$pidfile.tool_executions" ;;
+          *'"optionId":"reject-'*) perm_outcome=reject ;;
+          *) perm_outcome=other ;;
+        esac
+        return 0
+        ;;
+    esac
+  done
+  return 1
+}
 while IFS= read -r line || exit 0; do
   printf '%s\n' "$line" >> "$pidfile.requests"
   reqid=$(printf '%s\n' "$line" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*\([^,}]*\).*/\1/p')
   case "$line" in
     *'"method":"session/new"'*)
       case "$mode" in
-        valid|concurrent|cancel_wait|large|permission|disconnect)
+        valid|concurrent|cancel_wait|large|permission|permission_twice|permission_cancel|permission_disconnect|disconnect)
           printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-%s"}}\n' "$reqid" "$$" ;;
       esac
       ;;
@@ -78,12 +102,24 @@ while IFS= read -r line || exit 0; do
           i=0
           while [ "$i" -lt 200 ]; do chunk "$xs"; i=$((i + 1)); done
           reply_prompt "$reqid" end_turn ;;
-        permission)
-          printf '{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"sess-%s","toolCall":{"toolCallId":"tool-perm","title":"write_file"},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]}}\n' "$$"
-          IFS= read -r reply || exit 0
-          printf '%s\n' "$reply" > "$pidfile.permission"
-          chunk denied
+        permission|permission_cancel)
+          send_permission perm-1
+          await_permission perm-1 || exit 0
+          if [ "$perm_outcome" = cancelled ]; then reply_prompt "$reqid" cancelled
+          else
+            chunk "$perm_outcome"
+            if [ "$mode" = permission ]; then reply_prompt "$reqid" end_turn; fi
+          fi ;;
+        permission_twice)
+          for p in 1 2; do
+            send_permission "perm-$p"
+            await_permission "perm-$p" || exit 0
+            chunk "perm-$p-$perm_outcome"
+          done
           reply_prompt "$reqid" end_turn ;;
+        permission_disconnect)
+          send_permission perm-1
+          exit 3 ;;
         disconnect) chunk partial; exit 3 ;;
       esac
       ;;
