@@ -71,12 +71,20 @@ pub(crate) fn call(token: Option<&str>, mut req: Value) -> Result<Value, String>
     stream.read_to_string(&mut out).map_err(|_| "terminal_unavailable".to_string())?;
     serde_json::from_str(out.trim()).map_err(|_| "terminal_unavailable".to_string())
 }
+/// Views a console session can offer. Terminal-only until a harness proves
+/// a documented same-session conversation binding (docs/session-views.md).
+pub(crate) const AVAILABLE_VIEWS: [&str; 1] = ["terminal"];
 pub(crate) fn list(token: Option<&str>) -> Result<Vec<Value>, String> {
     let reply = call(token, json!({"op": "list"}))?;
     if reply["ok"] != true {
         return Err("terminal_unavailable".into());
     }
     let pick = ["sessionId", "agentId", "pid", "cwd", "alive", "createdAt"];
-    let project = |s: &Value| Value::Object(pick.iter().map(|k| (k.to_string(), s[*k].clone())).collect());
+    let project = |s: &Value| {
+        let mut o: serde_json::Map<String, Value> =
+            pick.iter().map(|k| (k.to_string(), s[*k].clone())).collect();
+        o.insert("availableViews".into(), json!(AVAILABLE_VIEWS));
+        Value::Object(o)
+    };
     Ok(reply["sessions"].as_array().cloned().unwrap_or_default().iter().map(project).collect())
 }

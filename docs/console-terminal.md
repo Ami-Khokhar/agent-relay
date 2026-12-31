@@ -4,6 +4,8 @@ The local console Terminal view attaches to an already-live #944 session. It nev
   same-origin under the existing CSP. `scrollback: 1000`,
   `convertEol: false`, `allowProposedApi: false`. PTY bytes reach the screen
   only via `term.write(data)`; no clipboard API, no OSC 52, no HTML injection.
+- **Views:** the list response carries `"views": ["terminal"]` and each
+  session `"availableViews": ["terminal"]` (see `docs/session-views.md`).
 - **Attach:** `GET /api/console/v1/terminal/sessions` lists live sessions.
   `POST .../attach {takeover?}` keeps one in-memory `attachId` per session.
   A second writer gets `409 writer_conflict` unless it explicitly takes
