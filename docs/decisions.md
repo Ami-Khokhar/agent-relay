@@ -127,6 +127,7 @@ Read the matching prose section below before changing the named paths.
 | D118 | accepted | Harness setup discovers locally and writes only on owner confirmation | `rust/relay/src/harness_setup.rs` |
 | D119 | accepted | One diagnostics view separates caller, daemon and worker with a stable recovery action | `rust/relay/src/diagnostics.rs` |
 | D120 | accepted | Team task identity stays stable across attempts; only one generation may commit, and unknown outcomes stay uncertain | `docs/team-recovery.md` |
+| D121 | accepted | ACP initialization uses a minimal stdio client over existing serde_json and trusts only advertised capabilities | `rust/relay/src/acp_client.rs`, `docs/acp/rust-sdk.md` |
 ## Team task identity is stable across attempts, and only the current generation commits
 
 **Context:** Work order 02B (#855) needs recovery, checkpoints, snapshots and lead-replacement notices (#879–#882) built on one foundation. Before #878 the native relay had no durable way to say which attempt was authorized after a retry or handoff, outcome was conflated with lifecycle status, and a late result from an old attempt could overwrite a successor because commit paths were bare updates. A lost connection also looked indistinguishable from a confirmed failure.
@@ -1036,3 +1037,11 @@ checks the staged archive's complete native inventory and checksums against the
 manifest before signing. It returns the verified staged bytes locally and does
 not publish. Runner protection, release approval and first trust provisioning
 remain maintainer responsibilities.
+
+## ACP initialization uses a minimal stdio client over existing serde_json and trusts only advertised capabilities
+
+**Context:** The native relay needs a proven ACP client boundary before any slice launches a real agent, and the protocol's optional capabilities are easy to over-claim from absent fields. Evaluating the official `agent-client-protocol` `5.10.0` showed its unconditional `serde_json/preserve_order` feature changes canonical JSON key ordering across this crate and breaks checked digest contracts.
+
+**Decision:** Do not add `agent-client-protocol` to `rust/relay/Cargo.toml` while it enables `serde_json/preserve_order` for the package. Prove ACP v1 `initialize` over local stdio with a minimal hand-written client in `rust/relay/src/acp_client.rs` using the existing `serde_json`. It sends protocol version `1`, rejects any other negotiated version, maps every optional agent capability to `Unknown` unless the reply advertises it (`true` for flags, an object for session/options/auth capabilities), and leaves missing, `null` and explicit `false` values `Unknown`.
+
+**Consequence:** Later ACP slices can build on this framing and capability contract without a new dependency. Adopting the official SDK requires isolating it or making its `serde_json` features optional so the relay's canonical JSON ordering stays unchanged. Session setup, prompts, real agent launch, unstable features, draft protocol v2 and UI remain out of scope until their own slices.
