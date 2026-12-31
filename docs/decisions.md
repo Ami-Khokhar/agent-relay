@@ -128,6 +128,7 @@ Read the matching prose section below before changing the named paths.
 | D119 | accepted | One diagnostics view separates caller, daemon and worker with a stable recovery action | `rust/relay/src/diagnostics.rs` |
 | D120 | accepted | Team task identity stays stable across attempts; only one generation may commit, and unknown outcomes stay uncertain | `docs/team-recovery.md` |
 | D121 | accepted | ACP initialization uses a minimal stdio client over existing serde_json and trusts only advertised capabilities | `rust/relay/src/acp_client.rs`, `docs/acp/rust-sdk.md` |
+| D123 | accepted | Interactive harness sessions live in a separate owner-only local service; service death loses them | `rust/relay/src/session_service.rs` |
 ## Team task identity is stable across attempts, and only the current generation commits
 
 **Context:** Work order 02B (#855) needs recovery, checkpoints, snapshots and lead-replacement notices (#879–#882) built on one foundation. Before #878 the native relay had no durable way to say which attempt was authorized after a retry or handoff, outcome was conflated with lifecycle status, and a late result from an old attempt could overwrite a successor because commit paths were bare updates. A lost connection also looked indistinguishable from a confirmed failure.
@@ -1045,3 +1046,11 @@ remain maintainer responsibilities.
 **Decision:** Do not add `agent-client-protocol` to `rust/relay/Cargo.toml` while it enables `serde_json/preserve_order` for the package. Prove ACP v1 `initialize` over local stdio with a minimal hand-written client in `rust/relay/src/acp_client.rs` using the existing `serde_json`. It sends protocol version `1`, rejects any other negotiated version, maps every optional agent capability to `Unknown` unless the reply advertises it (`true` for flags, an object for session/options/auth capabilities), and leaves missing, `null` and explicit `false` values `Unknown`.
 
 **Consequence:** Later ACP slices can build on this framing and capability contract without a new dependency. Adopting the official SDK requires isolating it or making its `serde_json` features optional so the relay's canonical JSON ordering stays unchanged. Session setup, prompts, real agent launch, unstable features, draft protocol v2 and UI remain out of scope until their own slices.
+
+## Interactive harness sessions live in a separate owner-only local service; service death loses them
+
+**Context:** The Relay process owns tasks, teams and HTTP routes, but an interactive harness must survive a client disconnect and a Relay restart. #943 proved a PTY child can outlive one viewer; #944 turns that into the smallest local service without moving account configuration or execution into Relay (#720).
+
+**Decision:** `agent-relay sessions service` is an explicitly started foreground process that listens only on a 0700-dir/0600 Unix socket, checks peer uid, and requires the owner token on every request. It launches only an explicitly named registry command/args in an authorized workspace, strips all `AGENT_RELAY_*`/`A2A_RELAY_*` variables from the child environment, keeps `HOME`/`PATH`/harness account config with the harness, buffers output in a bounded ring, and reaps children on explicit stop. Sessions are memory-only: nothing auto-starts the service and a new service after service death starts empty.
+
+**Consequence:** Relay restarts and client disconnects do not disturb a live child, and stale socket files are rebound safely; native resume, capability reporting, renderers and checkpoints remain #948/#951/#953 and #895.

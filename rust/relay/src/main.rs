@@ -87,6 +87,7 @@ mod service;
 mod session_capability;
 mod session_continuation;
 mod session_resume;
+mod session_service;
 mod sessions;
 mod setup;
 mod skills;
@@ -400,6 +401,11 @@ struct History {
 }
 #[derive(Subcommand)]
 enum Session {
+    /// Run the owner-only local session service in the foreground
+    Service {
+        #[arg(long)]
+        socket: Option<std::path::PathBuf>,
+    },
     Create { name: String },
     List { name: Option<String> },
     Rename { id: String, name: String },
@@ -1047,8 +1053,12 @@ fn run_with(
             )
         }
         Command::Sessions { action } => {
+            // The service authenticates every request itself; it must also start
+            // under a sanitized operator environment that carries relay vars.
+            if let Session::Service { socket } = action { return session_service::run(socket); }
             owner()?;
             match action {
+                Session::Service { socket } => return session_service::run(socket),
                 Session::Create { name } => (
                     client::request("POST", "/v1/sessions", Some(&json!({"name":name})))?,
                     false,
