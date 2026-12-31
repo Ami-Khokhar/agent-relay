@@ -1,7 +1,7 @@
 use rusqlite::{params, types::ValueRef, OptionalExtension};
 use serde_json::{json, Map, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -110,6 +110,73 @@ fn canonical_team_thread(
     Ok(Some(canonical))
 }
 
+/// Explicit mentions resolved within this run only; the author is excluded
+/// so a post never notifies its own author (#949).
+fn parse_mentions(
+    db: &rusqlite::Connection,
+    id: &str,
+    actor: &str,
+    body: &Value,
+) -> Result<Vec<String>, (u16, Value)> {
+    let invalid = || err(400, "invalid_recipient", "Mentioned IDs must be participants in this run");
+    let Some(raw) = body.get("mentions").filter(|v| !v.is_null()) else {
+        return Ok(vec![]);
+    };
+    let Some(list) = raw.as_array() else { return Err(invalid()) };
+    let mut seen = BTreeSet::new();
+    let mut mentions = vec![];
+    for item in list {
+        let Some(pid) = item.as_str().filter(|s| !s.trim().is_empty()) else {
+            return Err(invalid());
+        };
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM participants WHERE run_id=? AND id=?)",
+            params![id, pid],
+            |r| r.get(0),
+        ).map_err(|_| invalid())?;
+        if !exists {
+            return Err(invalid());
+        }
+        if pid != actor && seen.insert(pid.to_string()) {
+            mentions.push(pid.to_string());
+        }
+    }
+    Ok(mentions)
+}
+
+/// One compact pointer per recipient per post, even when a participant is
+/// both mentioned and following. Pointers carry references only and never
+/// the message body, and they wake nobody (#949).
+fn fan_out_pointers(
+    db: &rusqlite::Connection,
+    id: &str,
+    canonical: &str,
+    event_id: &str,
+    actor: &str,
+    kind: &str,
+    mentions: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut recipients: BTreeSet<String> = mentions.iter().cloned().collect();
+    let mut stmt = db.prepare(
+        "SELECT f.participant_id FROM thread_followers f JOIN participants p ON p.run_id=f.run_id AND p.id=f.participant_id WHERE f.run_id=? AND f.thread_id=?",
+    )?;
+    let followers = stmt.query_map(params![id, canonical], |r| r.get::<_, String>(0))?;
+    for follower in followers {
+        recipients.insert(follower?);
+    }
+    drop(stmt);
+    recipients.remove(actor);
+    let seq: i64 = db.query_row("SELECT seq FROM events WHERE run_id=? AND id=?", params![id, event_id], |r| r.get(0))?;
+    let time = now();
+    for recipient in recipients {
+        let pointer_id = uuid::Uuid::new_v4().simple().to_string();
+        let pointer = json!({"threadId":canonical,"eventId":event_id,"seq":seq,"actor":actor,"kind":kind,"created":time}).to_string();
+        db.execute("INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created,request_kind,reply_to,visibility) VALUES(?,?,?,?,?,NULL,NULL,?,?,NULL,NULL,'direct')", params![pointer_id,id,"thread_pointer","relay",recipient,pointer,time])?;
+        db.execute("INSERT INTO deliveries(event_id,recipient) VALUES(?,?)", params![pointer_id, recipient])?;
+    }
+    Ok(())
+}
+
 fn discussion_kind(body: &Value) -> Result<&str, (u16, Value)> {
     let kind = match body.get("kind") {
         None | Some(Value::Null) => "message",
@@ -146,6 +213,8 @@ pub fn route_as(
     let (id, action, thread_param): (&str, &str, Option<String>) = match parts.as_slice() {
         [id, action] => (id, action, None),
         [id, "threads", thread, "messages"] => (id, "thread-messages", Some((*thread).to_string())),
+        [id, "threads", thread, "follow"] => (id, "thread-follow", Some((*thread).to_string())),
+        [id, "threads", thread, "unfollow"] => (id, "thread-unfollow", Some((*thread).to_string())),
         _ => return (404, json!({"error":"not_found"})),
     };
     if id.trim().is_empty()
@@ -160,6 +229,7 @@ pub fn route_as(
     let method_ok = match action {
         "inbox" | "requests" => method == "GET",
         "thread-messages" => matches!(method, "GET" | "POST"),
+        "thread-follow" | "thread-unfollow" => method == "POST",
         _ => method == "POST",
     };
     if !method_ok {
@@ -275,13 +345,40 @@ pub fn route_as(
             let Some(canonical) = canonical_team_thread(&db, id, thread_id)? else {
                 return Ok(err(404, "thread_not_found", "Thread was not found in this run"));
             };
+            let mentions = match parse_mentions(&db, id, actor, body) {
+                Ok(m) => m,
+                Err(e) => return Ok(e),
+            };
             let eid = uuid::Uuid::new_v4().simple().to_string();
             let time = now();
             db.execute("INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created,request_kind,reply_to,visibility) VALUES(?,?,?,?,NULL,?,NULL,?,?,NULL,NULL,'team')", params![eid,id,kind,actor,canonical,text.trim(),time])?;
+            fan_out_pointers(&db, id, &canonical, &eid, actor, kind, &mentions)?;
             db.execute("UPDATE runs SET updated=? WHERE id=?", params![time, id])?;
             let message = event_rows(&db, "SELECT * FROM events WHERE run_id=? AND id=?", params![id, eid])?.pop().unwrap_or(Value::Null);
             db.execute_batch("COMMIT")?;
             return Ok((200, json!({"ok":true,"wake":[],"message":message})));
+        }
+        if action == "thread-follow" || action == "thread-unfollow" {
+            for k in ["actor", "participantId"] {
+                if body.get(k).is_some_and(|v| !v.is_null()) {
+                    return Ok(err(400, "invalid_request", "Follow actor is derived from the credential"));
+                }
+            }
+            if closed != 0 {
+                return Ok(err(409, "run_closed", "Closed team runs cannot be changed"));
+            }
+            let thread_id = thread_param.as_deref().unwrap_or("");
+            let Some(canonical) = canonical_team_thread(&db, id, thread_id)? else {
+                return Ok(err(404, "thread_not_found", "Thread was not found in this run"));
+            };
+            let following = action == "thread-follow";
+            if following {
+                db.execute("INSERT OR IGNORE INTO thread_followers(run_id,thread_id,participant_id,created) VALUES(?,?,?,?)", params![id,canonical,actor,now()])?;
+            } else {
+                db.execute("DELETE FROM thread_followers WHERE run_id=? AND thread_id=? AND participant_id=?", params![id,canonical,actor])?;
+            }
+            db.execute_batch("COMMIT")?;
+            return Ok((200, json!({"ok":true,"threadId":canonical,"following":following})));
         }
         if action == "requests" {
             let visible = if actor == lead {
@@ -423,10 +520,15 @@ pub fn route_as(
                     None => return Ok(err(404, "thread_not_found", "Thread was not found in this run")),
                 },
             };
+            let mentions = match parse_mentions(&db, id, actor, body) {
+                Ok(m) => m,
+                Err(e) => return Ok(e),
+            };
             let eid = uuid::Uuid::new_v4().simple().to_string();
             let time = now();
             let thread_value = effective_thread.as_deref().unwrap_or(&eid);
             db.execute("INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created,request_kind,reply_to,visibility) VALUES(?,?,?,?,NULL,?,?,?,?,NULL,NULL,'team')", params![eid,id,kind,actor,thread_value,assignment,text.trim(),time])?;
+            fan_out_pointers(&db, id, thread_value, &eid, actor, kind, &mentions)?;
             db.execute("UPDATE runs SET updated=? WHERE id=?", params![time, id])?;
             let mut team = crate::teams::snapshot(&db, id, true)?.unwrap_or(Value::Null);
             if actor != lead {
@@ -434,6 +536,9 @@ pub fn route_as(
             }
             db.execute_batch("COMMIT")?;
             return Ok((200, json!({"ok":true,"wake":[],"team":team})));
+        }
+        if body.get("mentions").is_some_and(|v| !v.is_null()) {
+            return Ok(err(400, "invalid_request", "Mentions apply only to team-visible messages"));
         }
         let (Some(recipient), Some(text)) = (
             body.get("recipientId").and_then(Value::as_str),

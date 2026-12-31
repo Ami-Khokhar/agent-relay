@@ -54,6 +54,7 @@ pub fn open_write(path: impl AsRef<Path>) -> rusqlite::Result<Connection> {
     let db = open(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     ensure_event_columns(&db)?;
     ensure_attempt_columns(&db)?;
+    ensure_thread_followers(&db)?;
     ensure_indexes(&db)?;
     Ok(db)
 }
@@ -210,6 +211,29 @@ fn ensure_event_columns(db: &Connection) -> rusqlite::Result<()> {
     })();
     match result {
         Ok(()) => db.execute_batch("COMMIT"),
+        Err(e) => {
+            let _ = db.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+fn ensure_thread_followers(db: &Connection) -> rusqlite::Result<()> {
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thread_followers')",
+        [],
+        |r| r.get(0),
+    )?;
+    if exists {
+        return Ok(());
+    }
+    db.execute_batch("BEGIN IMMEDIATE")?;
+    let result = db.execute(
+        "CREATE TABLE IF NOT EXISTS thread_followers(run_id TEXT NOT NULL, thread_id TEXT NOT NULL, participant_id TEXT NOT NULL, created REAL NOT NULL, PRIMARY KEY(run_id,thread_id,participant_id))",
+        [],
+    );
+    match result {
+        Ok(_) => db.execute_batch("COMMIT"),
         Err(e) => {
             let _ = db.execute_batch("ROLLBACK");
             Err(e)
