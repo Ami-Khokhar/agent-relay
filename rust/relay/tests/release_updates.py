@@ -67,6 +67,18 @@ def rfc(epoch):
     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(epoch))
 
 
+def notice_version_ready(store, version):
+    if not Path(store).exists():
+        return False
+    try:
+        with sqlite3.connect(store) as db:
+            return db.execute(
+                "SELECT COUNT(*) FROM notices WHERE version=?", (version,)
+            ).fetchone()[0] == 1
+    except sqlite3.OperationalError:
+        return False
+
+
 class ReleaseUpdates(unittest.TestCase):
     declared_size = None  # overrides the signed artifact size
 
@@ -388,11 +400,7 @@ class ReleaseUpdates(unittest.TestCase):
             while time.monotonic() < deadline and not noticed:
                 if proc.poll() is not None:
                     self.fail(f'service exited: {proc.stderr.read().decode()}')
-                if store.exists():
-                    with sqlite3.connect(store) as db:
-                        noticed = db.execute(
-                            "SELECT COUNT(*) FROM notices WHERE version='1.3.0'"
-                        ).fetchone()[0] == 1
+                noticed = notice_version_ready(store, '1.3.0')
                 if not noticed:
                     time.sleep(0.05)
             self.assertTrue(noticed, 'service discovery must persist one notice')
@@ -440,6 +448,12 @@ class ReleaseUpdates(unittest.TestCase):
         self.assertEqual(foreign.returncode, 0, foreign.stderr)
         self.assertEqual(self.pending(json.loads(foreign.stdout), '1.3.0'), [])
         self.assertFalse((unrelated_xdg / 'agent-relay' / 'release-notices.sqlite3').exists())
+
+    def test_uninitialized_notice_store_is_not_ready(self):
+        store = self.root / 'release-notices.sqlite3'
+        sqlite3.connect(store).close()
+        self.assertTrue(store.exists())
+        self.assertFalse(notice_version_ready(store, '1.3.0'))
 
     def test_existing_notice_preferences_survive_native_path_resolution(self):
         env = self.env()

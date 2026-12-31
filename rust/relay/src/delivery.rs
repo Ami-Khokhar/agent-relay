@@ -59,12 +59,28 @@ fn db(write: bool) -> Result<Option<Connection>, String> {
     tx.commit().map_err(|e| e.to_string())?;
     Ok(Some(c))
 }
-fn team_items(c: &Connection, handle: &str) -> Result<Vec<Value>, String> {
-    let mut s = c.prepare("SELECT e.id,e.thread_id,e.actor,e.body,e.created,e.kind,e.run_id,e.assignment_id,d.receipt,d.lease_until, EXISTS(SELECT 1 FROM events x WHERE x.run_id=e.run_id AND x.thread_id=e.thread_id AND x.kind='conclusion') FROM deliveries d JOIN events e ON e.id=d.event_id WHERE d.recipient=?1 AND d.acknowledged IS NULL ORDER BY e.seq").map_err(|e| e.to_string())?;
-    let rows = s.query_map([handle], |r| {
-        let id:String=r.get(0)?; let thread:Option<String>=r.get(1)?; let receipt:Option<String>=r.get(8)?; let until:Option<f64>=r.get(9)?;
+fn team_items(c: &Connection, handle: &str, limit: Option<u64>) -> Result<Vec<Value>, String> {
+    // One conclusion set for the pending rows: a correlated EXISTS scanned every event per delivery.
+    // Peek only needs the oldest `limit` team rows; claim still walks every pending row.
+    let sql = if limit.is_some() {
+        "SELECT e.id,e.thread_id,e.actor,e.body,e.created,e.kind,e.run_id,e.assignment_id,d.receipt,d.lease_until, c.thread_id IS NOT NULL FROM deliveries d JOIN events e ON e.id=d.event_id LEFT JOIN (SELECT DISTINCT run_id, thread_id FROM events WHERE kind='conclusion' AND thread_id IS NOT NULL) c ON c.run_id=e.run_id AND c.thread_id=e.thread_id WHERE d.recipient=?1 AND d.acknowledged IS NULL ORDER BY e.created, e.id LIMIT ?2"
+    } else {
+        "SELECT e.id,e.thread_id,e.actor,e.body,e.created,e.kind,e.run_id,e.assignment_id,d.receipt,d.lease_until, c.thread_id IS NOT NULL FROM deliveries d JOIN events e ON e.id=d.event_id LEFT JOIN (SELECT DISTINCT run_id, thread_id FROM events WHERE kind='conclusion' AND thread_id IS NOT NULL) c ON c.run_id=e.run_id AND c.thread_id=e.thread_id WHERE d.recipient=?1 AND d.acknowledged IS NULL ORDER BY e.seq"
+    };
+    let mut s = c.prepare(sql).map_err(|e| e.to_string())?;
+    let map_row = |r: &rusqlite::Row| {
+        let id: String = r.get(0)?;
+        let thread: Option<String> = r.get(1)?;
+        let receipt: Option<String> = r.get(8)?;
+        let until: Option<f64> = r.get(9)?;
         Ok(json!({"surface":"team","id":id,"threadId":thread,"replyTo":if thread.as_deref()==Some(&id) {None} else {thread.clone()},"author":r.get::<_,String>(2)?,"body":r.get::<_,String>(3)?,"created":r.get::<_,f64>(4)?,"recipients":[handle],"kind":r.get::<_,String>(5)?,"context":{"teamId":r.get::<_,String>(6)?,"assignmentId":r.get::<_,Option<String>>(7)?},"status":if r.get::<_,bool>(10)? {"concluded"} else {"open"},"state":if receipt.is_some() && until.unwrap_or(0.0)>now() {"claimed"} else {"pending"}}))
-    }).map_err(|e| e.to_string())?;
+    };
+    let rows = if let Some(limit) = limit {
+        s.query_map(params![handle, limit], map_row)
+    } else {
+        s.query_map([handle], map_row)
+    }
+    .map_err(|e| e.to_string())?;
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())
 }
@@ -132,7 +148,7 @@ fn run(action: &str, body: &Value) -> Result<Value, String> {
         };
         let c = db(action == "claim")?;
         let mut items = if let Some(c) = &c {
-            team_items(c, h)?
+            team_items(c, h, if action == "peek" { Some(limit) } else { None })?
         } else {
             vec![]
         };
@@ -247,5 +263,36 @@ mod tests {
         assert_ne!(r, r2);
         assert!(finish(&c, "team", "event", "user", &r2, "ack").unwrap());
         assert!(finish(&c, "team", "event", "user", &r2, "ack").unwrap());
+    }
+
+    #[test]
+    fn pending_item_status_follows_thread_conclusion() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE events(seq INTEGER PRIMARY KEY, id TEXT, thread_id TEXT, actor TEXT, body TEXT, created REAL, kind TEXT, run_id TEXT, assignment_id TEXT);
+             CREATE TABLE deliveries(event_id TEXT, recipient TEXT, acknowledged REAL, receipt TEXT, lease_until REAL);
+             INSERT INTO events VALUES(1,'open','open','lead','Review',1.0,'message','team',NULL);
+             INSERT INTO events VALUES(2,'other','other','lead','Unrelated',2.0,'message','team',NULL);
+             INSERT INTO events VALUES(3,'done','open','lead','{}',3.0,'conclusion','team',NULL);
+             INSERT INTO events VALUES(4,'foreign','open','lead','{}',4.0,'conclusion','other-team',NULL);
+             INSERT INTO deliveries(event_id,recipient) VALUES('open','codex');
+             INSERT INTO deliveries(event_id,recipient) VALUES('other','codex');",
+        )
+        .unwrap();
+        let items = team_items(&c, "codex", None).unwrap();
+        let status = |id: &str| {
+            items
+                .iter()
+                .find(|item| item["id"] == id)
+                .unwrap()["status"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(status("open"), "concluded");
+        assert_eq!(status("other"), "open");
+        let limited = team_items(&c, "codex", Some(1)).unwrap();
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0]["id"], "open");
     }
 }

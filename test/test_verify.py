@@ -1,5 +1,6 @@
 """Exercise the agent entry point from outside the checkout."""
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -146,3 +147,76 @@ class ParallelDiscoveryTests(unittest.TestCase):
             self.assertIn("AssertionError: intentional", result.stdout)
             for name in ("first", "second"):
                 self.assertEqual(result.stdout.splitlines().count(f"ran {name}"), 1)
+
+
+class NativeFreshnessTests(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.bin = self.root / "path-bin"
+        self.bin.mkdir()
+        self.log = self.root / "cargo-args"
+        cargo = self.bin / "cargo"
+        cargo.write_text(
+            "#!/bin/sh\n"
+            f"printf '%s\\n' \"$*\" \"$CARGO_TARGET_DIR\" >> '{self.log}'\n"
+            "[ -n \"$FAKE_CARGO_FAIL\" ] && { echo 'error: fake build failure' >&2; exit 101; }\n"
+            "mkdir -p \"$CARGO_TARGET_DIR/debug\"\n"
+            "printf '#!/bin/sh\\necho rebuilt\\n' > \"$CARGO_TARGET_DIR/debug/agent-relay\"\n"
+            "chmod +x \"$CARGO_TARGET_DIR/debug/agent-relay\"\n",
+            encoding="utf-8")
+        cargo.chmod(0o755)
+
+    def native(self, **extra):
+        env = {k: v for k, v in os.environ.items() if k not in ("AGENT_RELAY_NATIVE_BIN", "CARGO_TARGET_DIR")}
+        env.update(PATH=f"{self.bin}{os.pathsep}{os.environ.get('PATH', '')}", **extra)
+        script = Path(__file__).resolve().parents[1] / "scripts" / "verify.py"
+        return subprocess.run([sys.executable, str(script), "native", "-k", "no_such_native_test_zzzz"],
+                              capture_output=True, text=True, timeout=60, env=env)
+
+    def stale(self, target):
+        binary = target / "debug" / "agent-relay"
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_text("#!/bin/sh\necho stale\n", encoding="utf-8")
+        binary.chmod(0o755)
+        return binary
+
+    def test_native_rebuilds_an_existing_binary_before_smoke(self):
+        target = self.root / "target"
+        binary = self.stale(target)
+        result = self.native(CARGO_TARGET_DIR=str(target))
+        self.assertEqual(binary.read_text(encoding="utf-8"), "#!/bin/sh\necho rebuilt\n", result.stderr)
+        self.assertIn(f"native binary: {binary} (rebuilt from this checkout; freshness established)", result.stdout)
+        self.assertEqual(self.log.read_text(encoding="utf-8").splitlines(),
+                         ["build --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay", str(target)])
+
+    def test_native_resolves_a_relative_custom_target_dir_from_the_checkout(self):
+        relative = "ar958-relative-target"
+        checkout = Path(__file__).resolve().parents[1]
+        target = checkout / relative
+        self.addCleanup(shutil.rmtree, target, True)
+        binary = self.stale(target)
+        result = self.native(CARGO_TARGET_DIR=relative)
+        self.assertIn(f"native binary: {target / 'debug' / 'agent-relay'} (rebuilt", result.stdout)
+        self.assertEqual(binary.read_text(encoding="utf-8"), "#!/bin/sh\necho rebuilt\n")
+
+    def test_native_failed_rebuild_refuses_the_existing_binary(self):
+        target = self.root / "target"
+        binary = self.stale(target)
+        result = self.native(CARGO_TARGET_DIR=str(target), FAKE_CARGO_FAIL="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("native rebuild failed; refusing to smoke-test the existing binary", result.stderr)
+        self.assertIn("error: fake build failure", result.stderr)
+        self.assertIn(f"CARGO_TARGET_DIR={target} cargo build --locked --manifest-path rust/relay/Cargo.toml", result.stderr)
+        self.assertNotIn("Ran ", result.stderr)
+        self.assertEqual(binary.read_text(encoding="utf-8"), "#!/bin/sh\necho stale\n")
+
+    def test_native_external_override_is_reported_as_unverified(self):
+        external = self.stale(self.root / "external")
+        result = self.native(AGENT_RELAY_NATIVE_BIN=str(external))
+        self.assertIn(f"native binary: {external.resolve()} (explicit AGENT_RELAY_NATIVE_BIN; "
+                      "checkout freshness not established)", result.stdout)
+        self.assertFalse(self.log.exists(), "an explicit external binary must not trigger a rebuild")
+        self.assertEqual(external.read_text(encoding="utf-8"), "#!/bin/sh\necho stale\n")

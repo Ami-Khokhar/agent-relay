@@ -172,10 +172,11 @@ pub fn run(agent: &Value, task: &Value, cancel: &AtomicBool) -> Value {
                         let Some(object) = usage.as_object() else {
                             return true;
                         };
-                        object
-                            .keys()
-                            .any(|key| key != "inputTokens" && key != "outputTokens")
-                            || object.values().any(|value| value.as_u64().is_none())
+                        object.iter().any(|(key, value)| match key.as_str() {
+                            "inputTokens" | "outputTokens" | "totalTokens" => value.as_u64().is_none(),
+                            "costUsd" => !value.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0),
+                            _ => true,
+                        })
                     })
                 {
                     failure(

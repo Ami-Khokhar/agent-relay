@@ -6,6 +6,17 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+pub(crate) const MESSAGE_KINDS: &[&str] = &[
+    "message",
+    "question",
+    "proposal",
+    "challenge",
+    "request",
+    "advice",
+    "blocker",
+    "review_request",
+];
+
 fn err(status: u16, code: &str, message: &str) -> (u16, Value) {
     (status, json!({"error":code,"message":message}))
 }
@@ -226,18 +237,7 @@ pub fn route_as(
         } else {
             kind
         };
-        if text.trim().is_empty()
-            || ![
-                "message",
-                "question",
-                "proposal",
-                "challenge",
-                "request",
-                "advice",
-                "blocker",
-                "review_request",
-            ]
-            .contains(&kind)
+        if text.trim().is_empty() || !MESSAGE_KINDS.contains(&kind)
         {
             return Ok(err(
                 400,
@@ -446,4 +446,25 @@ pub fn route_as(
         Ok((200, json!({"ok":true,"wake":[],"team":team})))
     })();
     result.unwrap_or_else(|_| (500, json!({"error":"internal_error"})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MESSAGE_KINDS;
+
+    #[test]
+    fn post_team_message_schema_kind_enum_matches_validator() {
+        let tools = crate::team_tools::tools();
+        let post = tools
+            .iter()
+            .find(|t| t["name"] == "post_team_message")
+            .expect("post_team_message tool schema");
+        let advertised: Vec<&str> = post["inputSchema"]["properties"]["kind"]["enum"]
+            .as_array()
+            .expect("kind enum array")
+            .iter()
+            .map(|v| v.as_str().expect("kind enum string"))
+            .collect();
+        assert_eq!(advertised, MESSAGE_KINDS);
+    }
 }

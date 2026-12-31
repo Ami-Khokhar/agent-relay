@@ -150,24 +150,55 @@ def check_schema(root):
     return []
 
 
-def native_binary():
+def native_target_dir():
+    target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "rust/relay/target")
+    return target if target.is_absolute() else ROOT / target
+
+
+def prepare_native_binary():
     override = os.environ.get("AGENT_RELAY_NATIVE_BIN")
     if override:
         path = Path(override)
-        return path if path.is_file() else None
-    target_dir = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "rust/relay/target"))
-    path = target_dir / "debug" / "agent-relay"
-    return path if path.is_file() else None
+        if not path.is_file():
+            print(
+                f"native relay binary missing: AGENT_RELAY_NATIVE_BIN={override} is not a file. "
+                f"Fix the path, or unset it to rebuild the checkout-local binary with {NATIVE_BUILD}",
+                file=sys.stderr,
+            )
+            return None
+        print(f"native binary: {path.resolve()} (explicit AGENT_RELAY_NATIVE_BIN; checkout freshness not established)", flush=True)
+        return path
+    target = native_target_dir()
+    binary = target / "debug" / "agent-relay"
+    command = [*NATIVE_BUILD.split(), "--bin", "agent-relay"]
+    try:
+        build = subprocess.run(command, cwd=ROOT, env={**os.environ, "CARGO_TARGET_DIR": str(target)},
+                               capture_output=True, text=True)
+        detail = (build.stderr or build.stdout).strip()
+        failed = build.returncode != 0
+    except OSError as exc:
+        detail, failed = str(exc), True
+    if failed:
+        print(
+            f"native rebuild failed; refusing to smoke-test the existing binary {binary}\n{detail}\n"
+            f"fix the build, then rerun: CARGO_TARGET_DIR={target} {NATIVE_BUILD}",
+            file=sys.stderr,
+        )
+        return None
+    if not binary.is_file():
+        print(
+            f"native rebuild finished but {binary} does not exist; refusing to smoke-test another binary\n"
+            f"rerun: CARGO_TARGET_DIR={target} {NATIVE_BUILD}",
+            file=sys.stderr,
+        )
+        return None
+    print(f"native binary: {binary} (rebuilt from this checkout; freshness established)", flush=True)
+    return binary
 
 
 def run_native(pattern):
-    binary = native_binary()
+    binary = prepare_native_binary()
     if binary is None:
-        print(
-            "native relay binary missing: build a checkout-local debug binary with "
-            f"`{NATIVE_BUILD}` (or set AGENT_RELAY_NATIVE_BIN / CARGO_TARGET_DIR)",
-            file=sys.stderr,
-        )
         return 1
     env = {
         **os.environ,

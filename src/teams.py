@@ -119,6 +119,12 @@ class TeamStore:
                 db.execute("ALTER TABLE dispatch_provenance ADD COLUMN branch TEXT")
             if "worktree" not in dcolumns:
                 db.execute("ALTER TABLE dispatch_provenance ADD COLUMN worktree TEXT")
+            db.execute("CREATE INDEX IF NOT EXISTS events_run_seq ON events(run_id, seq)")
+            db.execute("CREATE INDEX IF NOT EXISTS events_conclusion_thread ON events(run_id, thread_id) WHERE kind='conclusion' AND thread_id IS NOT NULL")
+            db.execute("CREATE INDEX IF NOT EXISTS deliveries_recipient_pending ON deliveries(recipient, event_id) WHERE acknowledged IS NULL")
+            db.execute("CREATE INDEX IF NOT EXISTS assignments_run ON assignments(run_id, updated, id)")
+            db.execute("CREATE INDEX IF NOT EXISTS attempts_run ON attempts(run_id, created, id)")
+            db.execute("CREATE INDEX IF NOT EXISTS artifacts_run ON artifacts(run_id, created, id)")
             db.execute("PRAGMA user_version=7")
             db.execute("INSERT OR IGNORE INTO deliveries(event_id,recipient) SELECT id,recipient FROM events WHERE recipient IS NOT NULL")
             for row in db.execute("SELECT id,limits FROM runs").fetchall():
@@ -870,12 +876,24 @@ class TeamStore:
                 raise TeamError(404, "delivery_not_found", "Recipient delivery was not found")
             return db.execute("SELECT acknowledged FROM deliveries WHERE event_id=? AND recipient=?", (event_id, recipient)).fetchone()[0]
 
-    def delivery_items(self, recipient):
+    def delivery_items(self, recipient, limit=None):
         with self._db(write=False) as db:
-            rows = db.execute("""SELECT e.*, d.receipt, d.lease_until,
-                EXISTS(SELECT 1 FROM events c WHERE c.run_id=e.run_id AND c.thread_id=e.thread_id AND c.kind='conclusion') AS concluded
+            # One conclusion set for the pending rows: a correlated EXISTS scanned every event per delivery.
+            # Peek only needs the oldest `limit` team rows; claim still walks every pending row.
+            sql = """SELECT e.*, d.receipt, d.lease_until,
+                c.thread_id IS NOT NULL AS concluded
                 FROM deliveries d JOIN events e ON e.id=d.event_id
-                WHERE d.recipient=? AND d.acknowledged IS NULL ORDER BY e.seq""", (recipient,)).fetchall()
+                LEFT JOIN (SELECT DISTINCT run_id, thread_id FROM events
+                           WHERE kind='conclusion' AND thread_id IS NOT NULL) c
+                  ON c.run_id=e.run_id AND c.thread_id=e.thread_id
+                WHERE d.recipient=? AND d.acknowledged IS NULL"""
+            args = [recipient]
+            if limit is None:
+                sql += " ORDER BY e.seq"
+            else:
+                sql += " ORDER BY e.created, e.id LIMIT ?"
+                args.append(limit)
+            rows = db.execute(sql, args).fetchall()
             now = _now()
             return [{"surface": "team", "id": r["id"], "threadId": r["thread_id"],
                      "replyTo": None if r["thread_id"] == r["id"] else r["thread_id"],

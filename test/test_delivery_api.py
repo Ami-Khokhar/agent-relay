@@ -105,6 +105,14 @@ class DeliveryAPI(unittest.TestCase):
         self.assertEqual(self.call('peek', {'recipient': 'codex'})[1]['items'], [])
         self.assertEqual(self.call('peek', {'recipient': 'codex'}, token='bad')[0], 401)
 
+    def test_peek_limit_returns_the_oldest_team_items(self):
+        run = self.store.create_run('Review', 'lead', [{'id': 'codex'}])
+        first = self.store.post_message(run['id'], 'lead', 'codex', 'First')
+        self.store.post_message(run['id'], 'lead', 'codex', 'Second')
+        status, peek = self.call('peek', {'recipient': 'codex', 'limit': 1})
+        self.assertEqual(status, 200)
+        self.assertEqual([item['id'] for item in peek['items']], [first])
+
 
 if __name__ == '__main__':
     unittest.main()
