@@ -132,6 +132,12 @@ impl BackendChild for AcpChild {
     fn poll_exit(&self) -> Option<i32> { self.session.poll_exit() }
     fn terminate_and_reap(&self) -> i32 { self.session.terminate_and_reap() }
 }
+fn chat_from_initialization(initialization: &AcpInitialization) -> Value {
+    match crate::harness_profile::chat_availability(initialization) {
+        Ok(()) => json!({"available": true}),
+        Err(unavailable) => json!({"available": false, "reason": unavailable.reason, "capability": unavailable.capability}),
+    }
+}
 fn spawn_acp(spec: &SpawnSpec) -> Result<(Arc<dyn BackendChild>, AcpInitialization), String> {
     let mut command = Command::new(resolve_program(spec));
     command.args(&spec.args).current_dir(&spec.cwd).env_clear();
@@ -153,7 +159,7 @@ impl Ring {
 struct Session {
     id: String, agent: String, cwd: String, created: String,
     child: Arc<dyn BackendChild>, ring: Arc<Mutex<Ring>>,
-    transport: &'static str, acp_protocol: Option<u16>, closed: AtomicBool,
+    transport: &'static str, acp_protocol: Option<u16>, closed: AtomicBool, chat: Value,
 }
 fn sanitize_env(agent: &Value) -> Vec<(OsString, OsString)> {
     let relay = |k: &std::ffi::OsStr| { let k = k.to_string_lossy(); k.starts_with("AGENT_RELAY_") || k.starts_with("A2A_RELAY_") };
@@ -217,6 +223,7 @@ impl Service {
                "alive": exit.is_none() && !closed, "createdAt": s.created, "retainedBytes": r.data.len(),
                "oldestOffset": r.oldest(), "totalBytes": r.total});
         if let Some(version) = s.acp_protocol { v["protocolVersion"] = json!(version); }
+        v["chat"] = s.chat.clone();
         v
     }
     fn handle(&self, req: &Value) -> Value {
@@ -264,22 +271,49 @@ impl Service {
         };
         let spec = SpawnSpec { command: agent["command"].as_str().unwrap().into(), args: agent["args"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default(), cwd: PathBuf::from(&cwd), env: sanitize_env(agent) };
         let id = format!("sess-{}", uuid::Uuid::new_v4());
+        if let Some(profile) = crate::harness_profile::for_agent(agent) {
+            let Some(executable) = crate::harness_profile::resolve_executable(profile, &spec.env) else {
+                return crate::harness_profile::missing_executable(profile);
+            };
+            let mut command = crate::harness_profile::command(profile, &executable, Path::new(&cwd), &spec.env);
+            let session = match AcpSession::start(&mut command, ACP_INIT_TIMEOUT) {
+                Ok(session) => session,
+                Err(error) => return crate::harness_profile::initialize_unavailable(profile, &error),
+            };
+            let initialization = session.initialization().clone();
+            if let Err(unavailable) = crate::harness_profile::chat_availability(&initialization) {
+                session.terminate_and_reap();
+                return crate::harness_profile::capability_unavailable(profile, &unavailable);
+            }
+            let child: Arc<dyn BackendChild> = Arc::new(AcpChild { session });
+            let pid = child.pid();
+            let chat = crate::harness_profile::chat_available(profile);
+            let s = Arc::new(Session { id: id.clone(), agent: agent_id.into(), cwd, created: chrono::Utc::now().to_rfc3339(),
+                child, ring: Arc::new(Mutex::new(Ring::default())), transport: "acp-stdio",
+                acp_protocol: Some(initialization.protocol_version), closed: AtomicBool::new(false), chat: chat.clone() });
+            self.sessions.lock().unwrap().insert(id.clone(), s);
+            return json!({"ok": true, "sessionId": id, "pid": pid, "transport": "acp-stdio",
+                "state": "initialized", "protocolVersion": initialization.protocol_version,
+                "harness": profile.harness, "chat": chat});
+        }
         if self.acp_agent.as_deref() == Some(agent_id) {
             let (child, initialization) = match spawn_acp(&spec) { Ok(v) => v, Err(_) => return err("acp_initialize_failed") };
             let pid = child.pid();
+            let chat = chat_from_initialization(&initialization);
             let s = Arc::new(Session { id: id.clone(), agent: agent_id.into(), cwd, created: chrono::Utc::now().to_rfc3339(),
                 child, ring: Arc::new(Mutex::new(Ring::default())), transport: "acp-stdio",
-                acp_protocol: Some(initialization.protocol_version), closed: AtomicBool::new(false) });
+                acp_protocol: Some(initialization.protocol_version), closed: AtomicBool::new(false), chat: chat.clone() });
             self.sessions.lock().unwrap().insert(id.clone(), s);
             return json!({"ok": true, "sessionId": id, "pid": pid, "transport": "acp-stdio",
-                "state": "initialized", "protocolVersion": initialization.protocol_version});
+                "state": "initialized", "protocolVersion": initialization.protocol_version, "chat": chat});
         }
         let child = match self.backend.spawn(&spec) { Ok(c) => c, Err(_) => return err("spawn_failed") };
         let ring = Arc::new(Mutex::new(Ring::default()));
         let (fd, r2) = (child.fd(), ring.clone());
         std::thread::spawn(move || { let mut buf = [0u8; 4096]; loop { let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) }; if n <= 0 { break; } r2.lock().unwrap().push(&buf[..n as usize]); } });
         let s = Arc::new(Session { id: id.clone(), agent: agent_id.into(), cwd, created: chrono::Utc::now().to_rfc3339(),
-            child, ring, transport: "pty", acp_protocol: None, closed: AtomicBool::new(false) });
+            child, ring, transport: "pty", acp_protocol: None, closed: AtomicBool::new(false),
+            chat: json!({"available": false, "reason": "not_acp"}) });
         let pid = s.child.pid();
         self.sessions.lock().unwrap().insert(id.clone(), s);
         json!({"ok": true, "sessionId": id, "pid": pid, "transport": "pty"})

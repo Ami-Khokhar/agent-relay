@@ -43,7 +43,7 @@ case "$mode" in
     printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
     exit 0
     ;;
-  valid|concurrent|cancel_wait|large|permission|permission_twice|permission_cancel|permission_disconnect|disconnect)
+  valid|concurrent|cancel_wait|large|permission|permission_twice|permission_cancel|permission_disconnect|disconnect|auth_required_session_new|auth_required_prompt_error|auth_required_stop)
     printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
     ;;
 esac
@@ -80,8 +80,13 @@ while IFS= read -r line || exit 0; do
   reqid=$(printf '%s\n' "$line" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*\([^,}]*\).*/\1/p')
   case "$line" in
     *'"method":"session/new"'*)
+      printf '%s\n' "$line" > "$pidfile.session_new"
       case "$mode" in
-        valid|concurrent|cancel_wait|large|permission|permission_twice|permission_cancel|permission_disconnect|disconnect)
+        advertised)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"acp-session-fixture","configOptions":[{"id":"model","type":"select","currentValue":"fixture","options":[]}]}}\n' "$reqid" ;;
+        auth_required_session_new)
+          printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Authentication required"}}\n' "$reqid" ;;
+        valid|concurrent|cancel_wait|large|permission|permission_twice|permission_cancel|permission_disconnect|disconnect|auth_required_prompt_error|auth_required_stop)
           printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-%s"}}\n' "$reqid" "$$" ;;
       esac
       ;;
@@ -121,6 +126,10 @@ while IFS= read -r line || exit 0; do
           send_permission perm-1
           exit 3 ;;
         disconnect) chunk partial; exit 3 ;;
+        auth_required_prompt_error)
+          printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Authentication required"}}\n' "$reqid" ;;
+        auth_required_stop)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"auth_required"}}\n' "$reqid" ;;
       esac
       ;;
   esac

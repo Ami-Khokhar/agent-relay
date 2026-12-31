@@ -167,7 +167,8 @@ reporting, close/stop reap and clean shutdown. Permission tests cover allow,
 deny, repeated answer, wrong owner/missing credential, unknown option and
 verbatim choices, cancel with late answer, stale answer after disconnect,
 one-time `allow_always` with a later request still pending, and cross-session
-isolation, all through the deterministic fixture with no real harness. Not
+isolation, all through the deterministic fixture with no real harness. Scoped Relay MCP payloads and the capability-gated `session/new` helper are in
+[scoped-mcp](scoped-mcp.md). Not
 exercised: authentication beyond owner credential comparison, MCP, real harness
 or agent launch, relay runtime integration, console/UI, session-service socket
 turn or permission ops, official SDK connection and process-group cleanup,

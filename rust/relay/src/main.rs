@@ -2,6 +2,8 @@ mod release_artifact_service;
 mod release_artifact_update;
 #[allow(dead_code)]
 mod acp_client;
+#[allow(dead_code)]
+mod acp_mcp;
 mod adapter;
 mod agent_options;
 mod agent_view;
@@ -30,6 +32,8 @@ mod events;
 mod feedback;
 mod file_lock;
 mod history_git;
+#[allow(dead_code)]
+mod harness_profile;
 mod harness_setup;
 mod peer_delivery;
 mod peers;
