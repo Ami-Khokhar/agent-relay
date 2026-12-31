@@ -660,11 +660,17 @@ fn team_path_allowed(method: &str, path: &str) -> bool {
         [id] => method == "GET" && id_ok(id),
         [id, "inbox" | "requests"] => method == "GET" && id_ok(id),
         [id, "messages" | "ack"] => method == "POST" && id_ok(id),
+        [id, "threads", tid, "messages"] => method == "GET" && id_ok(id) && id_ok(tid),
         _ => false,
     };
     allowed
         && match query {
             None => true,
+            Some(q) if parts.len() == 4 && parts[1] == "threads" => q.split('&').all(|kv| {
+                let mut it = kv.splitn(2, '=');
+                matches!((it.next(), it.next()), (Some("after"), Some(v)) | (Some("limit"), Some(v))
+                    if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            }),
             Some(q) => {
                 parts.len() == 2
                     && parts[1] == "inbox"
@@ -707,6 +713,8 @@ mod team_tests {
             ("GET", "/v1/teams/abc/requests"),
             ("POST", "/v1/teams/abc/messages"),
             ("POST", "/v1/teams/abc/ack"),
+            ("GET", "/v1/teams/abc/threads/t1/messages?after=3&limit=2"),
+            ("GET", "/v1/teams/abc/threads/t1/messages"),
         ] {
             assert!(team_path_allowed(m, p));
         }
@@ -717,6 +725,9 @@ mod team_tests {
             ("GET", "/v1/teams/a/inbox?unreadOnly=true&x=1"),
             ("POST", "/v1/teams/a/phase"),
             ("GET", "/v1/teams/a/messages"),
+            ("GET", "/v1/teams/a/threads/t1/messages?after=-1"),
+            ("POST", "/v1/teams/a/threads/t1/messages"),
+            ("GET", "/v1/teams/a/threads/t1/messages?x=1"),
         ] {
             assert!(!team_path_allowed(m, p), "{m} {p}");
         }

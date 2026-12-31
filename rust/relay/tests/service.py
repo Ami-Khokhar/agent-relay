@@ -4528,6 +4528,144 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                                       {'body': 'Too late'})
         self.assertEqual((status, denied['error']), (409, 'run_closed'), denied)
 
+    def test_team_mcp_classification_evidence_correction_and_bounded_thread(self):
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        run = store.create_run('MCP thread metadata', 'lead', [
+            {'id': 'codex', 'agentId': 'echo'}, {'id': 'maya', 'agentId': 'echo'},
+            {'id': 'reader', 'agentId': 'echo'}])
+        other = store.create_run('MCP outsider', 'lead', [{'id': 'codex', 'agentId': 'echo'}])
+        base = '/v1/teams/' + run['id']
+
+        def mint(path, participant, **extra):
+            status, minted = self.request('POST', path + '/credentials',
+                                          {'participantId': participant, **extra})
+            self.assertEqual(status, 201, minted)
+            return minted['token']
+
+        def mcp(token, calls):
+            env = dict(self.env, AGENT_RELAY_TEAM_TOKEN=token, AGENT_RELAY_TOKEN=TOKEN)
+            requests = [{'jsonrpc': '2.0', 'id': n, 'method': 'tools/call',
+                         'params': {'name': name, 'arguments': args}}
+                        for n, (name, args) in enumerate(calls, 1)]
+            result = subprocess.run([str(BIN), 'mcp'],
+                                    input=''.join(json.dumps(r) + '\n' for r in requests),
+                                    text=True, capture_output=True, env=env, timeout=15, check=True)
+            return {item['id']: item for item in map(json.loads, result.stdout.splitlines())}
+
+        def structured(resp):
+            self.assertNotIn('error', resp, resp)
+            self.assertFalse(resp['result'].get('isError'), resp)
+            return resp['result']['structuredContent']
+
+        def by_body(team, body):
+            matches = [e for e in team['events'] if e['body'] == body]
+            self.assertEqual(len(matches), 1, team)
+            return matches[0]
+
+        codex = mint(base, 'codex')
+        maya = mint(base, 'maya')
+        outsider = mint('/v1/teams/' + other['id'], 'codex')
+        reader = mint(base, 'reader', scope='read_only')
+        self.assertEqual(self.request('POST', base + '/artifacts', {
+            'kind': 'document', 'title': 'Sentinel doc', 'uri': 'SENTINEL-ARTIFACT-CONTENT'})[0], 200)
+        _, arts = self.request('GET', base + '/artifacts')
+        artifact_id = arts['artifacts'][0]['id']
+        self.assertEqual(self.request('POST', base + '/messages', {
+            'recipientId': 'codex', 'body': 'SENTINEL-DIRECT-HISTORY'})[0], 200)
+        _, other_view = self.request('GET', '/v1/teams/' + other['id'])
+        self.assertEqual(self.request('POST', '/v1/teams/' + other['id'] + '/messages', {
+            'recipientId': 'codex', 'body': 'Other run event'})[0], 200)
+        _, other_view = self.request('GET', '/v1/teams/' + other['id'])
+        other_event = other_view['team']['events'][-1]['id']
+
+        # Worker A opens a team thread over real MCP stdio, citing the artifact.
+        resp = mcp(codex, [('post_team_message', {
+            'teamId': run['id'], 'visibility': 'team', 'body': 'ROOT-PLAN',
+            'classification': 'observation',
+            'evidence': [{'kind': 'artifact', 'id': artifact_id}]})])[1]
+        posted = structured(resp)
+        self.assertEqual(posted['wake'], [])
+        root = by_body(posted['team'], 'ROOT-PLAN')
+        thread_id = root['id']
+        self.assertEqual(root['classification'], 'observation')
+        self.assertEqual(root['evidence'], [{'kind': 'artifact', 'id': artifact_id}])
+        self.assertIn(root.get('verificationStatus'), (None,))
+
+        # Worker B replies with an author-reported verification and reproduction.
+        resp = mcp(maya, [('post_team_message', {
+            'teamId': run['id'], 'visibility': 'team', 'threadId': thread_id,
+            'body': 'VERIFY-REPLY', 'classification': 'verification',
+            'reproduction': 'ran the sentinel steps',
+            'evidence': [{'kind': 'event', 'id': thread_id}]})])[1]
+        verify = by_body(structured(resp)['team'], 'VERIFY-REPLY')
+        self.assertEqual(verify['classification'], 'verification')
+        self.assertEqual(verify['verificationStatus'], 'author_reported')
+        dumped = json.dumps(verify)
+        self.assertNotIn('owner', dumped.lower())
+        self.assertNotIn('"verified"', dumped)
+        self.assertEqual(verify['reproduction'], 'ran the sentinel steps')
+
+        # B corrects its own reply in the same thread; the link stays on both reads.
+        resp = mcp(maya, [('post_team_message', {
+            'teamId': run['id'], 'visibility': 'team', 'threadId': thread_id,
+            'body': 'CORRECTION', 'classification': 'correction', 'corrects': verify['id']})])[1]
+        correction = by_body(structured(resp)['team'], 'CORRECTION')
+        self.assertEqual(correction['corrects'], verify['id'])
+        self.assertNotEqual(correction['body'], verify['body'])
+        for body, token in (('EXTRA-1', codex), ('EXTRA-2', maya)):
+            resp = mcp(token, [('post_team_message', {
+                'teamId': run['id'], 'visibility': 'team', 'threadId': thread_id, 'body': body})])[1]
+            structured(resp)
+
+        # Bounded paginated thread read through worker B's MCP.
+        seen, after = [], 0
+        pages = 0
+        while True:
+            resp = mcp(maya, [('get_team_thread', {
+                'teamId': run['id'], 'threadId': thread_id, 'after': after, 'limit': 2})])[1]
+            page = structured(resp)
+            pages += 1
+            self.assertEqual(set(page), {'threadId', 'messages', 'nextAfter', 'hasMore'}, page)
+            self.assertNotIn('SENTINEL-ARTIFACT-CONTENT', json.dumps(page))
+            self.assertNotIn('SENTINEL-DIRECT-HISTORY', json.dumps(page))
+            seen += page['messages']
+            if not page['hasMore']:
+                break
+            after = page['nextAfter']
+        self.assertEqual(pages, 3)
+        self.assertEqual([m['body'] for m in seen],
+                         ['ROOT-PLAN', 'VERIFY-REPLY', 'CORRECTION', 'EXTRA-1', 'EXTRA-2'])
+        by_id = {m['id']: m for m in seen}
+        self.assertEqual(by_id[verify['id']]['correctedBy'], [correction['id']])
+        self.assertEqual(by_id[correction['id']]['corrects'], verify['id'])
+        self.assertEqual(by_id[verify['id']]['verificationStatus'], 'author_reported')
+        _, inbox = self.request('GET', base + '/inbox', token=maya)
+        self.assertEqual(inbox['events'], [])
+
+        # Third workers: an outsider from another run and a read-only credential are refused.
+        for token in (outsider, reader):
+            resp = mcp(token, [('get_team_thread', {
+                'teamId': run['id'], 'threadId': thread_id})])[1]
+            self.assertTrue('error' in resp or resp['result'].get('isError'), resp)
+
+        # HTTP negative controls for the new metadata.
+        for body, code in (
+            ({'visibility': 'team', 'threadId': thread_id, 'body': 'x', 'classification': 'proven'}, 'invalid_classification'),
+            ({'visibility': 'team', 'threadId': thread_id, 'body': 'x', 'evidence': [{'kind': 'event', 'id': other_event}]}, 'invalid_evidence'),
+            ({'visibility': 'team', 'threadId': thread_id, 'body': 'x', 'evidence': [{'kind': 'widget', 'id': 'a'}]}, 'invalid_evidence'),
+            ({'visibility': 'team', 'body': 'x', 'corrects': verify['id']}, 'invalid_correction'),
+            ({'visibility': 'team', 'threadId': thread_id, 'body': 'x', 'corrects': other_event}, 'invalid_correction'),
+            ({'visibility': 'team', 'threadId': thread_id, 'body': 'x', 'classification': 'verification', 'verificationStatus': 'verified'}, 'invalid_request'),
+        ):
+            status, denied = self.request('POST', base + '/messages', body, token=maya)
+            self.assertEqual((status, denied['error']), (400, code), denied)
+        # A correction posted through the thread route keeps the link too.
+        status, reply = self.request('POST', base + '/threads/%s/messages' % thread_id,
+                                     {'body': 'THREAD-CORRECTION', 'classification': 'correction',
+                                      'corrects': correction['id']}, token=codex)
+        self.assertEqual(status, 200, reply)
+        self.assertEqual(reply['message']['corrects'], correction['id'])
+
     def test_owner_assignment_persists_and_dependency_cycle_is_atomic(self):
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
         run = store.create_run('Assignment route', 'lead', [{'id': 'codex', 'agentId': 'echo'}])
@@ -5431,8 +5569,8 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         responses = {item['id']: item for item in map(json.loads, result.stdout.splitlines())}
         tools = responses[1]['result']['tools']
         self.assertEqual({tool['name'] for tool in tools}, {
-            'get_team', 'get_team_inbox', 'get_team_requests', 'post_team_message',
-            'ack_team_delivery',
+            'get_team', 'get_team_inbox', 'get_team_requests', 'get_team_thread',
+            'post_team_message', 'ack_team_delivery',
         })
         self.assertNotIn('error', responses[2], responses[2])
         self.assertIn(own['id'], json.dumps(responses[2]))

@@ -488,6 +488,7 @@ fn participant_tool(name: &str) -> bool {
         "get_team"
             | "get_team_inbox"
             | "get_team_requests"
+            | "get_team_thread"
             | "post_team_message"
             | "ack_team_delivery"
     )
@@ -793,11 +794,12 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names.len(), 5);
+        assert_eq!(names.len(), 6);
         for name in [
             "get_team",
             "get_team_inbox",
             "get_team_requests",
+            "get_team_thread",
             "post_team_message",
             "ack_team_delivery",
         ] {
