@@ -1,5 +1,7 @@
 mod release_artifact_service;
 mod release_artifact_update;
+#[allow(dead_code)]
+mod acp_client;
 mod adapter;
 mod agent_options;
 mod agent_view;
