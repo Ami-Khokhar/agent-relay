@@ -448,14 +448,15 @@ pub fn run(engine: Arc<Engine>, run: Arc<Mutex<Value>>) {
                         "totalTasks": tasks.len(),
                         "updatedAt": stamp(),
                     });
-                    save(&run, |v| {
+                    let mut v = run.lock().unwrap();
+                    if v["status"] != "cancelled" && v["_cancel"] != true {
                         let s = &mut v["steps"][i];
                         s["lastProgress"] = progress;
                         s["timings"] = timings_now;
                         if sampled_res["available"] == true {
                             s["resources"] = sampled_res;
                         }
-                    });
+                    }
                     continue;
                 }
                 let final_usage = summarize_step_usage(&tasks);

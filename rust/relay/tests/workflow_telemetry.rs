@@ -181,6 +181,12 @@ printf '{"protocolVersion":"relay.adapter/v1","status":"completed","output":"std
         std::thread::sleep(Duration::from_millis(40));
     }
     assert!(saw_live, "expected live lastProgress and RSS sample while scan was running");
+    // Live telemetry is in memory; scheduler polls must not rewrite snapshots.
+    let snapshot = root.join("state/workflows-native").join(format!("{wf_id}.json"));
+    let before = fs::read(&snapshot).unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    assert_eq!(fs::read(&snapshot).unwrap(), before);
+
 
     let (st, done) = http_json(port, "GET", &format!("/v1/workflows/{wf_id}/wait?waitMs=10000"), &Value::Null);
     assert_eq!(st, 200, "{done}");
