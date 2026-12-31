@@ -161,11 +161,13 @@ moves without this document changing with it.
 
 ## 6. Onboarding (`setup.sh`)
 
-- **Current command:** `bash skills/agent-relay/scripts/setup.sh [--install-skill]`.
-  It checks Python 3.9+, locates or clones the checkout, creates the registry
-  from the example on first install and offers the preferences wizard, runs
-  the self-test unless `AGENT_RELAY_SKIP_SELF_TEST=1`, optionally links the
-  skill, and prints the MCP registrations and manual start steps.
+- **Current command:** `bash skills/agent-relay/scripts/setup.sh [--install-skill] [--python]`.
+  It locates or clones the checkout, creates the registry from the example on
+  first install, optionally links the skill, and prints the MCP registrations
+  and manual start steps. Native mode does not require Python; `--python`
+  (or an existing Python install) requires Python 3.9+, offers the Python
+  preferences wizard on first install, and runs the Python self-test unless
+  `AGENT_RELAY_SKIP_SELF_TEST=1`.
 - **Rust replacement:** `agent-relay setup [--install-skill]` from the native
   package. It creates a private registry from the embedded example when there
   is none, links the command, prints the registrations with the binary's own
