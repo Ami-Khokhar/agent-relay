@@ -70,7 +70,7 @@ main[data-page=board]>.board-title,main[data-page=board]>.board-spread{flex:none
 .live-group label{display:block;overflow-wrap:anywhere}
 .live-group input{margin-right:8px}
 .connect-form{max-width:385px;margin-bottom:16px}
-.field input[type=password],.field input[type=number]{width:100%;min-width:0;padding:9px;border:1px solid var(--line);border-radius:5px;background:var(--paper);color:var(--ink)}
+.field input[type=password],.field input[type=number],.field textarea{width:100%;min-width:0;padding:9px;border:1px solid var(--line);border-radius:5px;background:var(--paper);color:var(--ink)}
 .job,.row,.revealed,dd,.thread-id{overflow-wrap:anywhere}
 h2+p,.live-notice{margin-top:9px}
 dialog p{overflow-wrap:anywhere}

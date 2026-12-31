@@ -197,3 +197,51 @@ test('buildRunExport scopes strictly to the selected run and excludes secrets, b
   assert.ok(!encoded.includes('leak-body'));
   assert.ok(!encoded.includes('rev1'));
 });
+
+test('decision inbox enables resolve when teamWrite is true and handles success and 409 conflict', async () => {
+  const view = fixture();
+  const requests = [];
+  let nextStatus = 200;
+  let nextBody = {ok: true, teamId: 'team1', questionId: 'q1', eventId: 'ans1', seq: 5, idempotent: false};
+  view.context.AbortSignal = AbortSignal;
+  view.context.FormData = class {
+    constructor(form) { this._m = form._fields; }
+    get(k) { return this._m[k]; }
+    getAll() { return []; }
+  };
+  view.context.fetch = async (url, opts) => {
+    requests.push({url, method: opts.method, headers: opts.headers, body: opts.body});
+    if (url.endsWith('/summary')) {
+      return {ok: true, status: 200, json: async () => view.context.fixture.snapshot};
+    }
+    return {ok: nextStatus === 200, status: nextStatus, json: async () => nextBody};
+  };
+  vm.runInNewContext(`
+    snapshot.capabilities.teamWrite = true;
+    snapshot.capabilities.conversationText = true;
+    snapshot.questions = [{id: 'q1', teamId: 'team1', question: 'Ship on Friday?'}];
+    snapshot.tasks = [{id: 'task1', teamId: 'team1', participant: 'worker', status: 'blocked', updatedAt: 2, dependencies: []}];
+    page = 'board';
+  `, view.context);
+  const boardHtml = vm.runInNewContext('board()', view.context);
+  assert.match(boardHtml, /data-act="question-resolve" data-team="team1" data-id="q1"/);
+  assert.doesNotMatch(boardHtml, /Resolve in console \(API unavailable\)/);
+
+  vm.runInNewContext('openDecisionResolve("team1", "q1")', view.context);
+  assert.equal(view.node.open, true);
+  assert.match(view.node.innerHTML, /Confirm resolution/);
+
+  await vm.runInNewContext('commit({_fields:{answer:"Ship Friday"}, querySelectorAll(){return [];}})', view.context);
+  assert.equal(requests[0].url, 'http://localhost/api/console/v1/decisions/resolve');
+  assert.equal(requests[0].method, 'POST');
+  assert.equal(requests[0].headers['X-Console-CSRF'], 'csrf');
+  assert.deepEqual(JSON.parse(requests[0].body), {teamId: 'team1', questionId: 'q1', answer: 'Ship Friday'});
+  assert.equal(vm.runInNewContext('notice', view.context), 'Decision recorded.');
+
+  // Stale conflict (409) surfaces clear message.
+  nextStatus = 409;
+  nextBody = {error: 'operation_not_available'};
+  vm.runInNewContext('openDecisionResolve("team1", "q1")', view.context);
+  await vm.runInNewContext('commit({_fields:{answer:"Hold"}, querySelectorAll(){return [];}})', view.context);
+  assert.match(vm.runInNewContext('notice', view.context), /already resolved or the run is closed/);
+});
