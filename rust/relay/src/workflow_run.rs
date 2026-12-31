@@ -184,7 +184,7 @@ pub fn run(engine: Arc<Engine>, run: Arc<Mutex<Value>>) {
         }
         for (i, step) in steps.iter().enumerate() {
             let status = step["status"].as_str().unwrap_or("pending");
-            if status == "pending" || status == "ready" {
+            if status == "pending" || status == "ready" || status == "waiting_pressure" {
                 let deps: Vec<_> = step["needs"]
                     .as_array()
                     .into_iter()
@@ -215,12 +215,36 @@ pub fn run(engine: Arc<Engine>, run: Arc<Mutex<Value>>) {
                     save(&run, |v| {
                         v["steps"][i]["status"] = json!("skipped");
                         v["steps"][i]["error"] = json!("dependency_not_completed");
+                        v["steps"][i]["waitReason"] = Value::Null;
+                        v["steps"][i]["waitDetail"] = Value::Null;
                     });
                     release_step_holds(&engine, snapshot["id"].as_str().unwrap_or(""), step["id"].as_str().unwrap_or(""));
                     continue;
                 }
                 if !ready {
                     continue;
+                }
+                if let Some(max_p) = snapshot["maxPressure"].as_str() {
+                    let reading = crate::pressure::snapshot();
+                    if crate::pressure::exceeds_threshold(&reading, max_p) {
+                        let detail = json!({
+                            "maxPressure": max_p,
+                            "verdict": reading["verdict"],
+                            "reasons": reading["reasons"],
+                            "sampledAt": reading["sampledAt"],
+                        });
+                        let changed = status != "waiting_pressure"
+                            || step["waitDetail"]["verdict"] != detail["verdict"]
+                            || step["waitDetail"]["reasons"] != detail["reasons"];
+                        if changed {
+                            save(&run, |v| {
+                                v["steps"][i]["status"] = json!("waiting_pressure");
+                                v["steps"][i]["waitReason"] = json!("host_pressure");
+                                v["steps"][i]["waitDetail"] = detail;
+                            });
+                        }
+                        continue;
+                    }
                 }
                 // Preserve independent holds on completed needs' outputs
                 // before this step runs (#872); persisted in _outputDeps.
@@ -294,6 +318,8 @@ pub fn run(engine: Arc<Engine>, run: Arc<Mutex<Value>>) {
                         s["finishedAt"] = json!(stamp());
                     } else {
                         s["status"] = json!("running");
+                        s["waitReason"] = Value::Null;
+                        s["waitDetail"] = Value::Null;
                         s["attempts"] = json!(s["attempts"].as_u64().unwrap_or(0) + 1);
                         if !s["taskIds"].is_array() {
                             s["taskIds"] = json!([]);

@@ -691,6 +691,11 @@ contentType — never a body) into the worker input. The manifest counts
 toward the encoded-size validation at preview, admission and dispatch, and
 consumer grants are revoked when the task reaches a terminal state.
 
+Workflows also accept an optional `maxPressure` (`"ok"` or `"warn"`). When
+host pressure exceeds `maxPressure`, ready steps pause in `waiting_pressure`
+with `waitReason: "host_pressure"` and `waitDetail` (verdict, reasons,
+threshold), and resume automatically when capacity returns.
+
 `POST /v1/workflows/{id}/steps/{stepId}/retry` retries a single failed or
 cancelled workflow step and unblocks its skipped downstream dependents without
 re-running completed steps. Failed, skipped, and cancelled steps in

@@ -306,6 +306,11 @@ fn verdict_rank(verdict: &str) -> i32 {
     }
 }
 
+pub(crate) fn exceeds_threshold(reading: &Value, max_pressure: &str) -> bool {
+    let verdict = reading["verdict"].as_str().unwrap_or("ok");
+    verdict_rank(verdict) > verdict_rank(max_pressure)
+}
+
 pub fn snapshot() -> Value {
     let level = match sysctl("vm.memory_pressure").and_then(|text| text.parse::<i64>().ok()) {
         Some(0) => Some("normal"),

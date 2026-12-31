@@ -453,6 +453,8 @@ fn reset_step(s: &mut Value) {
     s["output"] = Value::Null;
     s["error"] = Value::Null;
     s["errorDetail"] = Value::Null;
+    s["waitReason"] = Value::Null;
+    s["waitDetail"] = Value::Null;
 }
 
 fn reset_step_and_dependents(v: &mut Value, step_id: &str) {
@@ -483,10 +485,15 @@ fn public(v: &Value, detail: bool, summary: bool) -> Value {
     if !v["error"].is_null() {
         out["error"] = v["error"].clone();
     }
+    if !v["maxPressure"].is_null() {
+        out["maxPressure"] = v["maxPressure"].clone();
+    }
     let steps: Vec<Value> = raw_steps.iter().map(|s| {
         let status = s["status"].as_str().unwrap_or("pending");
         let mut x = json!({"id":s["id"],"agentId":s["agentId"],"needs":s.get("needs").cloned().unwrap_or(json!([])),"needsPolicy":s["needsPolicy"],"status":if status == "ready" { json!("pending") } else { s["status"].clone() },"attempts":s["attempts"],"startedAt":s["startedAt"],"finishedAt":s["finishedAt"]});
         if !s["error"].is_null() { x["error"] = s["error"].clone(); }
+        if !s["waitReason"].is_null() { x["waitReason"] = s["waitReason"].clone(); }
+        if !s["waitDetail"].is_null() { x["waitDetail"] = s["waitDetail"].clone(); }
         if summary { let output = s["output"].as_str().unwrap_or(""); let line = output.lines().next(); x["outputChars"] = json!(output.chars().count()); x["firstLine"] = line.map(|l| if l.chars().count() > 200 { format!("{}…",l.chars().take(199).collect::<String>()) } else { l.to_string() }).map_or(Value::Null, |l| json!(l)); x["attemptTimes"] = s["attemptTimes"].clone(); }
         else if detail { for key in ["taskIds","attemptTimes","output","errorDetail"] { if !s[key].is_null() { x[key] = s[key].clone(); } } }
         if detail && matches!(status, "failed" | "skipped" | "cancelled") {
@@ -595,6 +602,8 @@ fn reset_unfinished(v: &mut Value) {
                 s["output"] = Value::Null;
                 s["error"] = Value::Null;
                 s["errorDetail"] = Value::Null;
+                s["waitReason"] = Value::Null;
+                s["waitDetail"] = Value::Null;
             }
         }
     }
@@ -709,6 +718,8 @@ fn preview_workflow(engine: &Arc<crate::engine::Engine>, body: &Value) -> (u16, 
             "pressure": {
                 "verdict": pressure_snap["verdict"],
                 "admitBelow": pressure_snap["admitBelow"],
+                "maxPressure": body.get("maxPressure").cloned().unwrap_or(Value::Null),
+                "wouldWait": body["maxPressure"].as_str().is_some_and(|mp| crate::pressure::exceeds_threshold(&pressure_snap, mp)),
                 "wouldRefuse": pressure_refusal.is_some(),
                 "refusal": pressure_refusal,
             },
