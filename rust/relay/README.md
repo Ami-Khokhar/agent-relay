@@ -691,6 +691,12 @@ contentType — never a body) into the worker input. The manifest counts
 toward the encoded-size validation at preview, admission and dispatch, and
 consumer grants are revoked when the task reaches a terminal state.
 
+`POST /v1/workflows/preview` runs the same preview across every step of a
+workflow spec before creating a run or launching any worker. It returns
+`canRun`, `blockedSteps`, `externalTransfers`, per-step sizing/restrictions/
+unknowns (flagging `templateExpandedSize` on template-rendered inputs), and
+current host pressure admission status.
+
 `POST /v1/tasks/preview` (and MCP `preview_task`) runs the same validation as
 admission with zero launches. It returns the effective identity from the
 agent view (provider/model/harness, adapter, readOnly/launchability), the
