@@ -116,7 +116,7 @@ Read the matching prose section below before changing the named paths.
 | D107 | accepted | One old release does not fail an update check, and a bad signature always does | — |
 | D108 | accepted | Team messages and artifact reviews keep two stores behind one inbox | — |
 | D109 | accepted | The Rust relay runs on macOS and Linux, and retiring Python ends native Windows support | — |
-| D110 | accepted | Team-visible discussion threads are explicit, stored, and never copied to inboxes | `rust/relay/src/team_messages.rs` |
+| D121 | accepted | Team-visible discussion threads are explicit, stored, and never copied to inboxes | `rust/relay/src/team_messages.rs` |
 | D110 | accepted | An MCP session never mentions a release | `src/mcp_server.py` |
 | D111 | accepted | Local event subscriptions reuse the journal and stay on one machine | — |
 | D112 | accepted | Device trust uses owner-confirmed pairing and peer HMAC, not network location | — |
