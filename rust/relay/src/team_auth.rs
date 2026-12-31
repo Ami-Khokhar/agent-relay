@@ -147,6 +147,13 @@ pub fn filter_view(team: &mut Value, participant: &str) {
                         || e["recipient"] == participant))
         });
     }
+    // Recompute correction links against only the events this participant may see.
+    let visible: Vec<Value> = obj.get("events").cloned().unwrap_or_default().as_array().cloned().unwrap_or_default();
+    let mut visible = visible;
+    crate::teams::link_corrections(&mut visible);
+    if let Some(events) = obj.get_mut("events").and_then(Value::as_array_mut) {
+        *events = visible;
+    }
     if let Some(inbox) = obj.get_mut("inbox").and_then(Value::as_object_mut) {
         inbox.retain(|key, _| key == participant);
     }

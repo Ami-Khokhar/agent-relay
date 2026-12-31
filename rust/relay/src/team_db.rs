@@ -173,12 +173,15 @@ fn ensure_event_columns(db: &Connection) -> rusqlite::Result<()> {
     if current.iter().any(|c| c == "request_kind")
         && current.iter().any(|c| c == "reply_to")
         && current.iter().any(|c| c == "visibility")
+        && ["classification", "evidence", "reproduction", "corrects", "verification_status"]
+            .iter()
+            .all(|c| current.iter().any(|x| x == c))
     {
         return Ok(());
     }
     db.execute_batch("BEGIN IMMEDIATE")?;
     let result = (|| {
-        for name in ["request_kind", "reply_to"] {
+        for name in ["request_kind", "reply_to", "classification", "evidence", "reproduction", "corrects", "verification_status"] {
             let present: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('events') WHERE name=?1)",
                 [name],

@@ -27,6 +27,39 @@ fn rows(db: &Connection, sql: &str, id: Option<&str>) -> Result<Vec<Value>, Stri
     }
     Ok(out)
 }
+/// Author-supplied #950 metadata: evidence is stored as a compact JSON string,
+/// and a verification classification is only ever author-reported.
+pub(crate) fn shape_event(obj: &mut Map<String, Value>) {
+    if let Some(Value::String(s)) = obj.get("evidence").cloned() {
+        let parsed = serde_json::from_str::<Value>(&s).unwrap_or(Value::Null);
+        obj.insert("evidence".into(), parsed);
+    }
+    if let Some(v) = obj.remove("verification_status") {
+        obj.insert("verificationStatus".into(), v);
+    }
+}
+
+/// Link each corrected event to its correcting events, within the events given.
+pub(crate) fn link_corrections(events: &mut [Value]) {
+    let links: Vec<(String, String)> = events
+        .iter()
+        .filter_map(|e| match (e["id"].as_str(), e["corrects"].as_str()) {
+            (Some(id), Some(target)) if !target.is_empty() => Some((id.to_owned(), target.to_owned())),
+            _ => None,
+        })
+        .collect();
+    for e in events.iter_mut() {
+        let Some(obj) = e.as_object_mut() else { continue };
+        obj.remove("correctedBy");
+        if let Some(id) = obj.get("id").and_then(Value::as_str).map(str::to_owned) {
+            let correctors: Vec<String> = links.iter().filter(|(_, t)| *t == id).map(|(c, _)| c.clone()).collect();
+            if !correctors.is_empty() {
+                obj.insert("correctedBy".into(), json!(correctors));
+            }
+        }
+    }
+}
+
 pub(crate) fn snapshot(db: &Connection, id: &str, full: bool) -> Result<Option<Value>, String> {
     let Some(mut run) = rows(db, "SELECT * FROM runs WHERE id=?", Some(id))?.pop() else {
         return Ok(None);
@@ -58,11 +91,13 @@ pub(crate) fn snapshot(db: &Connection, id: &str, full: bool) -> Result<Option<V
         parse(a, "dependencies")?;
         parse(a, "dependency_revisions")?;
     }
-    let events = rows(
+    let mut events = rows(
         db,
         "SELECT * FROM events WHERE run_id=? ORDER BY seq",
         Some(id),
     )?;
+    for e in &mut events { shape_event(e.as_object_mut().unwrap()); }
+    link_corrections(&mut events);
     o.insert("participants".into(), json!(participants));
     o.insert("assignments".into(), json!(assignments));
     o.insert(
@@ -123,6 +158,7 @@ pub(crate) fn snapshot(db: &Connection, id: &str, full: bool) -> Result<Option<V
             inbox.insert(p["id"].as_str().unwrap_or("").into(), json!([]));
         }
         for mut e in rows(db, "SELECT e.*, d.acknowledged, d.recipient AS delivery_recipient FROM deliveries d JOIN events e ON e.id=d.event_id WHERE e.run_id=? ORDER BY e.seq", Some(id))? {
+            shape_event(e.as_object_mut().unwrap());
             let recipient = e.as_object_mut().unwrap().remove("delivery_recipient").unwrap();
             inbox.entry(recipient.as_str().unwrap_or("").to_owned()).or_insert(json!([])).as_array_mut().unwrap().push(e);
         }

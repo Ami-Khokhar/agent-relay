@@ -30,7 +30,13 @@ pub fn call(
             return Err(invalid(format!("Invalid {key}")));
         }
     }
-    for key in ["teamId", "questionId"] {
+    if let Some(v) = args.get("after") {
+        if !v.as_i64().is_some_and(|n| n >= 0) { return Err(invalid("Invalid after".into())); }
+    }
+    if let Some(v) = args.get("limit") {
+        if !v.as_i64().is_some_and(|n| (1..=200).contains(&n)) { return Err(invalid("Invalid limit".into())); }
+    }
+    for key in ["teamId", "questionId", "threadId"] {
         if let Some(id) = args.get(key).and_then(Value::as_str) {
             if id.len() > 128
                 || id == "."
@@ -55,6 +61,7 @@ pub fn call(
         "dispatch_team_assignment" => ("/dispatch", "POST"),
         "get_team_inbox" => ("/inbox", "GET"),
         "get_team_requests" => ("/requests", "GET"),
+        "get_team_thread" => ("", "GET"),
         "ack_team_delivery" => ("/ack", "POST"),
         "get_team_attempts" => ("/attempts", "GET"),
         "set_team_summary" => ("/summary", "POST"),
@@ -77,6 +84,16 @@ pub fn call(
         path.push('/');
         path.push_str(&encode(args["questionId"].as_str().unwrap()));
     }
+    if name == "get_team_thread" {
+        path.push_str("/threads/");
+        path.push_str(&encode(args["threadId"].as_str().unwrap()));
+        path.push_str("/messages");
+        let mut query = vec![];
+        for key in ["after", "limit"] {
+            if let Some(v) = args.get(key) { query.push(format!("{key}={v}")); }
+        }
+        if !query.is_empty() { path.push('?'); path.push_str(&query.join("&").replace(' ', "%20")); }
+    }
     if name == "get_team_inbox" {
         if let Some(v) = args.get("unreadOnly") {
             path.push_str(&format!("?unreadOnly={v}"));
@@ -85,6 +102,11 @@ pub fn call(
     let mut body = args.clone();
     body.remove("teamId");
     body.remove("questionId");
+    if name == "get_team_thread" {
+        body.remove("threadId");
+        body.remove("after");
+        body.remove("limit");
+    }
     let body = Value::Object(body);
     let result = if participant {
         crate::client::team_request(

@@ -50,6 +50,7 @@ fn event_rows(
             obj.insert(n.clone(), v);
         }
         obj.entry("visibility".to_string()).or_insert_with(|| json!("direct"));
+        crate::teams::shape_event(&mut obj);
         events.push(Value::Object(obj));
     }
     Ok(events)
@@ -108,6 +109,70 @@ fn canonical_team_thread(
         return Ok(None);
     }
     Ok(Some(canonical))
+}
+
+struct Meta {
+    classification: Option<String>,
+    evidence: Option<String>,
+    reproduction: Option<String>,
+    corrects: Option<String>,
+    verification_status: Option<String>,
+}
+
+const CLASSIFICATIONS: &[&str] = &["observation", "hypothesis", "question", "decision", "finding", "verification", "correction"];
+
+/// Validate author-supplied #950 metadata. `thread` is the canonical thread this
+/// message will join, or None for a new thread (a correction then has no thread to match).
+fn parse_meta(db: &rusqlite::Connection, id: &str, actor: &str, lead: &str, body: &Value, thread: Option<&str>) -> Result<Meta, (u16, Value)> {
+    for k in ["verificationStatus", "verification_status", "approved", "ownerApproved"] {
+        if body.get(k).is_some_and(|v| !v.is_null()) {
+            return Err(err(400, "invalid_request", "Verification is author-reported only; no field promotes a claim to owner approval"));
+        }
+    }
+    let classification = match body.get("classification") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if CLASSIFICATIONS.contains(&s.as_str()) => Some(s.clone()),
+        _ => return Err(err(400, "invalid_classification", "Classification must be observation, hypothesis, question, decision, finding, verification, or correction")),
+    };
+    let verification_status = (classification.as_deref() == Some("verification")).then(|| "author_reported".to_string());
+    let reproduction = match body.get("reproduction") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => return Err(err(400, "invalid_reproduction", "Reproduction must be a string")),
+    };
+    let mut evidence_out: Vec<Value> = vec![];
+    if let Some(raw) = body.get("evidence").filter(|v| !v.is_null()) {
+        let Some(items) = raw.as_array().filter(|a| a.len() <= 50) else {
+            return Err(err(400, "invalid_evidence", "Evidence must be an array of at most 50 scoped references"));
+        };
+        for item in items {
+            let bad = || err(400, "invalid_evidence", "Evidence references must be {kind,id} resolvable in this run");
+            let Some(obj) = item.as_object() else { return Err(bad()) };
+            if obj.len() != 2 || !obj.contains_key("kind") || !obj.contains_key("id") { return Err(bad()); }
+            let (Some(kind), Some(ref_id)) = (obj["kind"].as_str(), obj["id"].as_str()) else { return Err(bad()) };
+            if ref_id.trim().is_empty() { return Err(bad()); }
+            let ok: bool = match kind {
+                "event" => db.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE run_id=? AND id=? AND (?3=1 OR visibility='team' OR actor=?4 OR recipient=?4))", params![id, ref_id, actor == lead, actor], |r| r.get(0)).map_err(|_| err(500, "internal_error", "Evidence check failed"))?,
+                "artifact" => db.query_row("SELECT EXISTS(SELECT 1 FROM artifacts WHERE run_id=? AND id=?)", params![id, ref_id], |r| r.get(0)).map_err(|_| err(500, "internal_error", "Evidence check failed"))?,
+                _ => return Err(bad()),
+            };
+            if !ok { return Err(bad()); }
+            evidence_out.push(json!({"kind": kind, "id": ref_id}));
+        }
+    }
+    let corrects = match body.get("corrects") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+        _ => return Err(err(400, "invalid_correction", "Correction target must be a team-visible event in this thread")),
+    };
+    if let Some(target) = &corrects {
+        let canonical = canonical_team_thread(db, id, target).map_err(|_| err(500, "internal_error", "Correction check failed"))?;
+        match (canonical.as_deref(), thread) {
+            (Some(c), Some(t)) if c == t => {}
+            _ => return Err(err(400, "invalid_correction", "Correction target must be a team-visible event in the same thread")),
+        }
+    }
+    Ok(Meta { classification, evidence: (!evidence_out.is_empty()).then(|| Value::Array(evidence_out.clone()).to_string()), reproduction, corrects, verification_status })
 }
 
 fn discussion_kind(body: &Value) -> Result<&str, (u16, Value)> {
@@ -247,7 +312,23 @@ pub fn route_as(
                 let sql = format!("SELECT e.* FROM events e WHERE e.run_id=?1 AND (e.id=?2 OR e.thread_id=?2) AND e.seq>?4 AND {visible} ORDER BY e.seq ASC LIMIT ?5");
                 let fetched = event_rows(&db, &sql, params![id, thread_id, actor, after, limit + 1])?;
                 let has_more = fetched.len() as i64 > limit;
-                let messages: Vec<Value> = fetched.into_iter().take(limit as usize).collect();
+                let mut messages: Vec<Value> = fetched.into_iter().take(limit as usize).collect();
+                {
+                    let link_sql = format!("SELECT e.id, e.corrects FROM events e WHERE e.run_id=?1 AND e.corrects IS NOT NULL AND {visible}");
+                    let mut stmt = db.prepare(&link_sql)?;
+                    let mut links = stmt.query(params![id, thread_id, actor])?;
+                    let mut by_target: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                    while let Some(r) = links.next()? {
+                        by_target.entry(r.get::<_, String>(1)?).or_default().push(r.get(0)?);
+                    }
+                    for m in &mut messages {
+                        if let Some(mid) = m["id"].as_str() {
+                            if let Some(correctors) = by_target.get(mid) {
+                                m.as_object_mut().unwrap().insert("correctedBy".into(), json!(correctors));
+                            }
+                        }
+                    }
+                }
                 let next_after = messages.last().and_then(|m| m["seq"].as_i64());
                 return Ok((
                     200,
@@ -275,9 +356,10 @@ pub fn route_as(
             let Some(canonical) = canonical_team_thread(&db, id, thread_id)? else {
                 return Ok(err(404, "thread_not_found", "Thread was not found in this run"));
             };
+            let meta = match parse_meta(&db, id, actor, &lead, body, Some(&canonical)) { Ok(m) => m, Err(e) => return Ok(e) };
             let eid = uuid::Uuid::new_v4().simple().to_string();
             let time = now();
-            db.execute("INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created,request_kind,reply_to,visibility) VALUES(?,?,?,?,NULL,?,NULL,?,?,NULL,NULL,'team')", params![eid,id,kind,actor,canonical,text.trim(),time])?;
+            db.execute("INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created,request_kind,reply_to,visibility,classification,evidence,reproduction,corrects,verification_status) VALUES(?,?,?,?,NULL,?,NULL,?,?,NULL,NULL,'team',?,?,?,?,?)", params![eid,id,kind,actor,canonical,text.trim(),time,meta.classification,meta.evidence,meta.reproduction,meta.corrects,meta.verification_status])?;
             db.execute("UPDATE runs SET updated=? WHERE id=?", params![time, id])?;
             let message = event_rows(&db, "SELECT * FROM events WHERE run_id=? AND id=?", params![id, eid])?.pop().unwrap_or(Value::Null);
             db.execute_batch("COMMIT")?;
@@ -315,6 +397,7 @@ pub fn route_as(
                     };
                     obj.insert(n.clone(), v);
                 }
+                crate::teams::shape_event(&mut obj);
                 events.push(Value::Object(obj));
             }
             return Ok((200, json!({"requests":events})));
@@ -341,6 +424,7 @@ pub fn route_as(
                     };
                     obj.insert(n.clone(), v);
                 }
+                crate::teams::shape_event(&mut obj);
                 events.push(Value::Object(obj));
             }
             return Ok((200, json!({"events":events})));
@@ -423,10 +507,11 @@ pub fn route_as(
                     None => return Ok(err(404, "thread_not_found", "Thread was not found in this run")),
                 },
             };
+            let meta = match parse_meta(&db, id, actor, &lead, body, effective_thread.as_deref()) { Ok(m) => m, Err(e) => return Ok(e) };
             let eid = uuid::Uuid::new_v4().simple().to_string();
             let time = now();
             let thread_value = effective_thread.as_deref().unwrap_or(&eid);
-            db.execute("INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created,request_kind,reply_to,visibility) VALUES(?,?,?,?,NULL,?,?,?,?,NULL,NULL,'team')", params![eid,id,kind,actor,thread_value,assignment,text.trim(),time])?;
+            db.execute("INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created,request_kind,reply_to,visibility,classification,evidence,reproduction,corrects,verification_status) VALUES(?,?,?,?,NULL,?,?,?,?,NULL,NULL,'team',?,?,?,?,?)", params![eid,id,kind,actor,thread_value,assignment,text.trim(),time,meta.classification,meta.evidence,meta.reproduction,meta.corrects,meta.verification_status])?;
             db.execute("UPDATE runs SET updated=? WHERE id=?", params![time, id])?;
             let mut team = crate::teams::snapshot(&db, id, true)?.unwrap_or(Value::Null);
             if actor != lead {
@@ -651,9 +736,11 @@ pub fn route_as(
                 ));
             }
         }
+        let meta_thread = match &effective_thread { Some(t) => canonical_team_thread(&db, id, t)?, None => None };
+        let meta = match parse_meta(&db, id, actor, &lead, body, meta_thread.as_deref()) { Ok(m) => m, Err(e) => return Ok(e) };
         let eid = uuid::Uuid::new_v4().simple().to_string();
         let time = now();
-        db.execute("INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created,request_kind,reply_to,visibility) VALUES(?,?,?,?,?,?,?,?,?,?,?,'direct')",params![eid,id,kind,actor,recipient,effective_thread.as_deref().unwrap_or(&eid),effective_assignment.as_deref(),text.trim(),time,request_kind,reply_to])?;
+        db.execute("INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created,request_kind,reply_to,visibility,classification,evidence,reproduction,corrects,verification_status) VALUES(?,?,?,?,?,?,?,?,?,?,?,'direct',?,?,?,?,?)",params![eid,id,kind,actor,recipient,effective_thread.as_deref().unwrap_or(&eid),effective_assignment.as_deref(),text.trim(),time,request_kind,reply_to,meta.classification,meta.evidence,meta.reproduction,meta.corrects,meta.verification_status])?;
         db.execute(
             "INSERT INTO deliveries(event_id,recipient) VALUES(?,?)",
             params![eid, recipient],

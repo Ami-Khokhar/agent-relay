@@ -644,11 +644,14 @@ TEAM_TOOLS = [
     {"name": "assign_team_work", "description": "Create or revise an assignment. Assignment and scope changes are lead-only.",
      "inputSchema": {"type": "object", "required": ["teamId", "participantId", "assignment"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "participantId": {"type": "string", "minLength": 1}, "assignment": {"type": "string", "minLength": 1}, "dependencies": {"type": "array", "items": {"type": "string"}}, "purpose": {"type": "string", "enum": ["research", "prototype", "implementation", "review"]}}},
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
-    {"name": "post_team_message", "description": "Post an addressed team message relevant to an assignment. A peer message is advice or a request, not authority to change another assignment. On the native relay only, set requestKind (question, blocker, review_request, or request) to open a tracked request; set replyTo to the request event ID to answer it. A reply stays in the request thread, must be addressed to the request author, and resolves only that request once.",
-     "inputSchema": {"type": "object", "required": ["teamId", "recipientId", "body"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "recipientId": {"type": "string", "minLength": 1}, "body": {"type": "string", "minLength": 1}, "threadId": {"type": "string"}, "assignmentId": {"type": "string"}, "kind": {"type": "string"}, "requestKind": {"type": "string", "enum": ["question", "blocker", "review_request", "request"]}, "replyTo": {"type": "string", "minLength": 1}}},
+    {"name": "post_team_message", "description": "Post an addressed team message relevant to an assignment. A peer message is advice or a request, not authority to change another assignment. On the native relay only, set requestKind (question, blocker, review_request, or request) to open a tracked request; set replyTo to the request event ID to answer it. A reply stays in the request thread, must be addressed to the request author, and resolves only that request once. Set visibility to team for a shared team-visible thread post with no recipient. Optional classification, scoped evidence references, reproduction details, and corrects (a team-visible event in the same thread) are author-supplied. A verification classification is only ever author-reported, never owner approval.",
+     "inputSchema": {"type": "object", "required": ["teamId", "body"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "recipientId": {"type": "string", "minLength": 1}, "visibility": {"type": "string", "enum": ["direct", "team"]}, "classification": {"type": "string", "enum": ["observation", "hypothesis", "question", "decision", "finding", "verification", "correction"]}, "evidence": {"type": "array", "items": {"type": "object", "required": ["kind", "id"], "additionalProperties": False, "properties": {"kind": {"type": "string", "enum": ["event", "artifact"]}, "id": {"type": "string", "minLength": 1}}}}, "reproduction": {"type": "string"}, "corrects": {"type": "string", "minLength": 1}, "body": {"type": "string", "minLength": 1}, "threadId": {"type": "string"}, "assignmentId": {"type": "string"}, "kind": {"type": "string"}, "requestKind": {"type": "string", "enum": ["question", "blocker", "review_request", "request"]}, "replyTo": {"type": "string", "minLength": 1}}},
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}},
     {"name": "get_team_requests", "description": "Native relay only. Read unresolved team requests (questions, blockers, review requests) visible to the caller: the lead sees all in the run, a participant sees only requests they sent or were addressed in. Automatic relay turns are excluded.",
      "inputSchema": {"type": "object", "required": ["teamId"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}}},
+     "annotations": {"readOnlyHint": True, "openWorldHint": False}},
+    {"name": "get_team_thread", "description": "Native relay only. Read one bounded page of a team-visible thread in seq order with after/limit pagination (default limit 50, max 200). Returns only that page, never the full team history or artifact contents.",
+     "inputSchema": {"type": "object", "required": ["teamId", "threadId"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "threadId": {"type": "string", "minLength": 1}, "after": {"type": "integer"}, "limit": {"type": "integer"}}},
      "annotations": {"readOnlyHint": True, "openWorldHint": False}},
     {"name": "conclude_team_discussion", "description": "Record a discussion conclusion and rationale, including action and whether the lead must decide a scope question.",
      "inputSchema": {"type": "object", "required": ["teamId", "threadId", "summary", "rationale"], "additionalProperties": False, "properties": {"teamId": {"type": "string", "minLength": 1}, "threadId": {"type": "string", "minLength": 1}, "summary": {"type": "string", "minLength": 1}, "rationale": {"type": "string", "minLength": 1}, "action": {"type": "string"}, "needsLead": {"type": "boolean"}}},
@@ -1122,7 +1125,7 @@ for _name, _action in INBOX_TOOLS.items():
         _required = ["recipient", "surface", "sourceId", "id", "receipt"]
     TOOLS.append({"name": _name, "description": {"peek": "Inspect the merged inbox, including claimed items.", "claim": "Claim pending deliveries; retain each receipt for acknowledgment or release.", "ack": "Acknowledge a claimed delivery using its receipt.", "release": "Release a claimed delivery using its receipt."}[_action], "inputSchema": {"type": "object", "properties": _properties, "required": _required}})
 
-TEAM_PARTICIPANT_TOOLS = frozenset({"get_team", "post_team_message", "conclude_team_discussion",
+TEAM_PARTICIPANT_TOOLS = frozenset({"get_team", "post_team_message", "get_team_thread", "conclude_team_discussion",
                                     "get_team_inbox", "get_team_requests", "ack_team_delivery", "get_team_attempts",
                                     "get_team_summary", "get_team_questions", "get_team_artifacts"})
 
@@ -1518,7 +1521,7 @@ def create_http_handler(base_url=None, timeout=None, artifacts_url=None, *, serv
                 if wait_ms and value.get("status") in ("queued", "running"):
                     value = _wait_workflow(base_url, args["workflowId"], wait_ms, timeout)
             elif name in ("create_team", "list_teams", "get_team", "assign_team_work",
-                          "post_team_message", "conclude_team_discussion", "set_team_phase",
+                          "post_team_message", "get_team_thread", "conclude_team_discussion", "set_team_phase",
                           "close_team", "reopen_team", "dispatch_team_assignment", "get_team_inbox",
                           "get_team_requests", "ack_team_delivery", "get_team_attempts", "set_team_summary",
                           "get_team_summary", "get_team_questions", "ask_team_user_question",
@@ -1540,7 +1543,8 @@ def create_http_handler(base_url=None, timeout=None, artifacts_url=None, *, serv
                     route_args = {
                         "get_team": (["teamId"], "", "GET", ()),
                         "assign_team_work": (["teamId", "participantId", "assignment", "dependencies", "purpose"], "/assignments", "POST", ("participantId", "assignment")),
-                        "post_team_message": (["teamId", "recipientId", "body", "threadId", "assignmentId", "kind", "requestKind", "replyTo"], "/messages", "POST", ("recipientId", "body")),
+                        "post_team_message": (["teamId", "recipientId", "body", "threadId", "assignmentId", "kind", "requestKind", "replyTo", "visibility", "classification", "evidence", "reproduction", "corrects"], "/messages", "POST", ("body",)),
+                        "get_team_thread": (["teamId", "threadId", "after", "limit"], "", "GET", ("threadId",)),
                         "conclude_team_discussion": (["teamId", "threadId", "summary", "rationale", "action", "needsLead"], "/conclusions", "POST", ("threadId", "summary", "rationale")),
                         "set_team_phase": (["teamId", "phase", "spec", "approved"], "/phase", "POST", ("phase",)),
                         "close_team": (["teamId", "summary"], "/close", "POST", ()),
@@ -1565,7 +1569,18 @@ def create_http_handler(base_url=None, timeout=None, artifacts_url=None, *, serv
                     for key in required:
                         _non_empty(args, key)
                     team_path = "/v1/teams/" + quote(args["teamId"], safe="")
-                    if name in ("get_team", "get_team_inbox", "get_team_requests", "get_team_attempts", "get_team_summary",
+                    if name == "get_team_thread":
+                        _non_empty(args, "threadId", 128)
+                        params = {}
+                        for key, lo, hi in (("after", 0, None), ("limit", 1, 200)):
+                            if args.get(key) is not None:
+                                page = args[key]
+                                if isinstance(page, bool) or not isinstance(page, int) or page < lo or (hi is not None and page > hi):
+                                    _invalid(f"{key} must be an integer in range")
+                                params[key] = page
+                        query = "?" + urlencode(params) if params else ""
+                        value = _relay_request(base_url, team_path + "/threads/" + quote(args["threadId"], safe="") + "/messages" + query, timeout=timeout)
+                    elif name in ("get_team", "get_team_inbox", "get_team_requests", "get_team_attempts", "get_team_summary",
                                 "get_team_questions", "get_team_artifacts"):
                         query = ""
                         if name == "get_team_inbox" and args.get("unreadOnly") is not None:
@@ -1574,6 +1589,12 @@ def create_http_handler(base_url=None, timeout=None, artifacts_url=None, *, serv
                             query = "?" + urlencode({"unreadOnly": str(args["unreadOnly"]).lower()})
                         value = _relay_request(base_url, team_path + suffix + query, timeout=timeout)
                     else:
+                        if name == "post_team_message":
+                            if args.get("classification") is not None and args["classification"] not in ("observation", "hypothesis", "question", "decision", "finding", "verification", "correction"):
+                                _invalid("classification is invalid")
+                            evidence = args.get("evidence")
+                            if evidence is not None and (not isinstance(evidence, list) or any(not isinstance(item, dict) or set(item) != {"kind", "id"} or item.get("kind") not in ("event", "artifact") or not isinstance(item.get("id"), str) or not item["id"] for item in evidence)):
+                                _invalid("evidence must be scoped {kind,id} references")
                         body = {key: value for key, value in args.items() if key != "teamId"}
                         if name == "answer_team_user_question":
                             suffix += "/" + quote(args["questionId"], safe="")
