@@ -49,40 +49,54 @@ For documentation, follow the changed instructions against the current checkout.
 If an environment is unavailable, mark the affected claim unverified and describe
 any substitute evidence.
 
-Use the repository's existing checks where relevant. From the checkout root,
-`python3 scripts/verify.py fast` gives quick feedback and
-`python3 scripts/verify.py delivery` runs the delivery group. Select other groups
-or a test file for the affected behavior as described in
-[development](../../../docs/development.md). For the Rust artifact service,
-run `cargo test --locked --manifest-path rust/Cargo.toml`. For the native Relay,
-use the checkout-local target so the reference checks exercise the fresh binary
-at `rust/relay/target/debug/agent-relay`. Warm native smoke is
-`python3 scripts/verify.py native`.
+## Rust-first checks
+
+For a Rust change, the closest Cargo test is the first step, before any Python
+check. Neither crate has a library target, so unit tests run through the
+binary target and integration tests through `tests/`:
 
 ```sh
-( set -e
-  export CARGO_TARGET_DIR="$PWD/rust/relay/target"
-  cargo test --locked --manifest-path rust/relay/Cargo.toml
-  python3 scripts/verify.py native
-  python3 rust/relay/tests/parity.py
-  python3 rust/relay/tests/service.py
-)
+export CARGO_TARGET_DIR="$PWD/rust/relay/target"   # checkout-local fresh binary
+cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay <name-substring>
+cargo test --locked --manifest-path rust/relay/Cargo.toml --test <target> [<name-substring>]
+cargo test --locked --manifest-path rust/Cargo.toml --bin artifactd <name-substring>
+cargo test --locked --manifest-path rust/Cargo.toml --test cli [<name-substring>]
 ```
 
-Disposable native daemon (loopback only, temporary state):
+`--bin` / `--test` limits what Cargo compiles, and the substring filters by
+test name. Widen to the whole crate suite before a PR, and for `build.rs`,
+manifest or `Cargo.lock` changes. Full commands and the group map are in
+[development](../../../docs/development.md).
 
-```sh
-export CARGO_TARGET_DIR="$PWD/rust/relay/target"
-cargo build --locked --manifest-path rust/relay/Cargo.toml
-RELAY_DIR=$(mktemp -d)
-chmod 700 "$RELAY_DIR"
-RELAY_TOKEN=$(openssl rand -hex 32)
-printf '%s\n' '{"agents":[{"id":"echo","command":"/bin/echo"}]}' > "$RELAY_DIR/agents.json"
-AGENT_RELAY_HOST=127.0.0.1 AGENT_RELAY_PORT=43125 \
-AGENT_RELAY_TOKEN="$RELAY_TOKEN" AGENT_RELAY_AGENTS_FILE="$RELAY_DIR/agents.json" \
-AGENT_RELAY_STATE_DIR="$RELAY_DIR/state" \
-rust/relay/target/debug/agent-relay serve
-```
+For a CLI, API or service behavior change, also exercise the affected flow
+against a freshly built Relay with disposable state: build into the
+checkout-local target, run `serve` on a free loopback port with a temporary
+home, registry, token file and state dir, and prove the fresh binary is the
+one serving. `ps -o command= -p <pid>` must show
+`rust/relay/target/debug/agent-relay serve`, and `GET /healthz` must report
+`revision.commit` equal to `git rev-parse HEAD` on a clean Rust tree (`null`
+when the watched Rust sources are dirty — say so in the report). Then submit
+a task to a disposable `echo` agent and confirm its output contains your
+marker, and confirm an unauthenticated request is refused. The full runnable
+smoke, including cleanup and the macOS `TMPDIR` symlink fix, is in
+[development](../../../docs/development.md#cli-api-and-service-changes-fresh-binary-disposable-state).
+Never smoke against the installed service, its real state, or a stale binary
+from `PATH`.
+
+Python checks still apply when the change touches Python surfaces
+(`python3 scripts/verify.py fast` plus the owning group), shared contracts
+(the team schema snapshot `--check`), native parity/service behavior
+(`python3 scripts/verify.py native`, `rust/relay/tests/parity.py`,
+`rust/relay/tests/service.py` against the fresh binary), and the CI gates for
+the touched paths. They are not the first step for a Rust-only internal change.
+
+## Report evidence a reviewer can judge
+
+For each check, report: the exact command, the observed behavior or output
+(pass/fail counts, the marker output, the healthz commit), and every skip or
+gap (platform limits, missing binary, unverified environment). Name the binary
+path when a smoke is the evidence. Do not report a partial check as a broader
+claim.
 
 ## Diagnose a failed check
 
@@ -99,6 +113,14 @@ rust/relay/target/debug/agent-relay serve
 - **Live-lock collision.** `state_dir_locked` or a preferences PTY hang usually
   means a real relay or terminal is using the owner's state. Re-run with
   disposable `HOME` / state dirs; do not point tests at the installed service.
+- **SQLite cannot open under `/var` (macOS).** Database-open errors from
+  a disposable state dir usually mean the path crosses the `/var` symlink and
+  SQLite `NOFOLLOW` opens refuse it. Resolve `TMPDIR` with `pwd -P` (or use
+  `/private/tmp`) and create the smoke dir under the resolved path.
+- **Server refuses to start in a team/worker shell.** `serve` is owner-only.
+  Strip `AGENT_RELAY_TEAM_TOKEN`, `AGENT_RELAY_WORKER_TOKEN`,
+  `AGENT_RELAY_PARENT_TASK_ID`, inherited `AGENT_RELAY_TOKEN`/`AGENT_RELAY_URL`,
+  and point `AGENT_RELAY_TOKEN_FILE` at the disposable dir.
 
 Compare behavior with the Python reference and its relevant tests when changing
 a Rust counterpart. Inspect differences against the documented contract rather
