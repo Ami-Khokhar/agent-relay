@@ -1832,7 +1832,17 @@ fn route_team_participant(
     let in_own_thread = scoped.as_ref().is_some_and(|(run, _, _)| {
         path.starts_with(&format!("/v1/teams/{run}/threads/")) && path.ends_with("/messages")
     });
+    let in_own_follow = scoped.as_ref().is_some_and(|(run, _, _)| {
+        path.starts_with(&format!("/v1/teams/{run}/threads/"))
+            && (path.ends_with("/follow") || path.ends_with("/unfollow"))
+    });
     match scoped {
+        Some((_, participant, false)) if in_own_follow && method == "POST" => {
+            crate::team_messages::route_as(method, path, query, body, team_state, &participant)
+        }
+        Some((_, _, true)) if in_own_follow && method == "POST" => {
+            (403, json!({"error":"read_only_scope","message":"A read-only team task may reach only its own team view, team messages, its inbox, and acknowledgment"}))
+        }
         Some((_, participant, false)) if in_own_thread && matches!(method, "GET" | "POST") => {
             crate::team_messages::route_as(method, path, query, body, team_state, &participant)
         }

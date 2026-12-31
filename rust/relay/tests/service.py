@@ -4528,6 +4528,158 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                                       {'body': 'Too late'})
         self.assertEqual((status, denied['error']), (409, 'run_closed'), denied)
 
+    def test_team_thread_follow_mentions_dedupe_and_pointer_catchup(self):
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        run = store.create_run('Thread notify', 'lead', [
+            {'id': 'codex', 'agentId': 'echo'}, {'id': 'maya', 'agentId': 'echo'},
+            {'id': 'zoe', 'agentId': 'echo'}, {'id': 'reader', 'agentId': 'echo'}])
+        other = store.create_run('Notify outsider', 'lead', [
+            {'id': 'codex', 'agentId': 'echo'}, {'id': 'foreignonly', 'agentId': 'echo'}])
+        run_id, base = run['id'], '/v1/teams/' + run['id']
+
+        def mint(path, participant, **extra):
+            status, minted = self.request('POST', path + '/credentials',
+                                          {'participantId': participant, **extra})
+            self.assertEqual(status, 201, minted)
+            return minted['token']
+
+        def pointers(token):
+            status, inbox = self.request('GET', base + '/inbox?unreadOnly=true', token=token)
+            self.assertEqual(status, 200, inbox)
+            return [e for e in inbox['events'] if e['kind'] == 'thread_pointer']
+
+        def total_pointers():
+            status, team = self.request('GET', base)
+            self.assertEqual(status, 200, team)
+            return [e for e in team['team']['events'] if e['kind'] == 'thread_pointer']
+
+        codex_token = mint(base, 'codex')
+        maya_token = mint(base, 'maya')
+        zoe_token = mint(base, 'zoe')
+        outsider_token = mint('/v1/teams/' + other['id'], 'codex')
+        codex_assignment = store.assign(run_id, 'lead', 'codex', 'Codex work')
+
+        # Mention fan-out: duplicates collapse and the author is never notified.
+        status, sent = self.request('POST', base + '/messages', {
+            'visibility': 'team', 'body': 'Plan with secret body text',
+            'mentions': ['maya', 'maya', 'codex']}, token=codex_token)
+        self.assertEqual(status, 200, sent)
+        self.assertEqual(sent['wake'], [])
+        thread_id = next(e['id'] for e in sent['team']['events']
+                         if e['body'] == 'Plan with secret body text')
+        maya_pointers = pointers(maya_token)
+        self.assertEqual(len(maya_pointers), 1, maya_pointers)
+        pointer = maya_pointers[0]
+        self.assertEqual((pointer['actor'], pointer['recipient'], pointer['thread_id'],
+                          pointer['request_kind']), ('relay', 'maya', None, None))
+        payload = json.loads(pointer['body'])
+        self.assertEqual((payload['threadId'], payload['eventId'], payload['actor']),
+                         (thread_id, thread_id, 'codex'))
+        self.assertNotIn('secret body text', pointer['body'])
+        self.assertEqual(pointers(codex_token), [])
+        self.assertEqual(pointers(zoe_token), [])
+        status, requests = self.request('GET', base + '/requests', token=maya_token)
+        self.assertEqual((status, requests['requests']), (200, []), requests)
+
+        # Follow is opt-in, idempotent, and actor-derived.
+        for _ in range(2):
+            status, followed = self.request(
+                'POST', base + '/threads/%s/follow' % thread_id, {}, token=maya_token)
+            self.assertEqual((status, followed),
+                             (200, {'ok': True, 'threadId': thread_id, 'following': True}), followed)
+        status, denied = self.request('POST', base + '/threads/%s/follow' % thread_id,
+                                      {'participantId': 'zoe'}, token=maya_token)
+        self.assertEqual((status, denied['error']), (400, 'invalid_request'), denied)
+        status, denied = self.request('POST', base + '/threads/missing/follow', {}, token=maya_token)
+        self.assertEqual((status, denied['error']), (404, 'thread_not_found'), denied)
+        self.assertEqual(self.request('POST', base + '/threads/%s/follow' % thread_id, {},
+                                      token=outsider_token)[0], 403)
+        reader_token = mint(base, 'reader', scope='read_only')
+        status, denied = self.request('POST', base + '/threads/%s/follow' % thread_id, {},
+                                      token=reader_token)
+        self.assertEqual((status, denied['error']), (403, 'read_only_scope'), denied)
+
+        # Mentioned AND following collapses to exactly one pointer per post.
+        status, reply = self.request('POST', base + '/threads/%s/messages' % thread_id,
+                                     {'body': 'Update one', 'mentions': ['maya', 'zoe']},
+                                     token=codex_token)
+        self.assertEqual((status, reply['wake'] == []), (200, True), reply)
+        self.assertEqual(len(pointers(maya_token)), 2)
+        self.assertEqual(len(pointers(zoe_token)), 1)
+
+        # Unknown and foreign-run ids refuse the whole post; nothing is stored.
+        for mentions in (['ghost'], ['foreignonly']):
+            status, denied = self.request('POST', base + '/threads/%s/messages' % thread_id,
+                                          {'body': 'Should not store', 'mentions': mentions},
+                                          token=codex_token)
+            self.assertEqual((status, denied['error']), (400, 'invalid_recipient'), denied)
+        status, read = self.request('GET', base + '/threads/%s/messages' % thread_id,
+                                    token=codex_token)
+        self.assertNotIn('Should not store', [m['body'] for m in read['messages']])
+
+        # Direct messages reject mentions and create no pointers; delivery unchanged.
+        before = len(total_pointers())
+        status, denied = self.request('POST', base + '/messages', {
+            'recipientId': 'maya', 'body': 'Direct with mention', 'mentions': ['zoe']},
+            token=codex_token)
+        self.assertEqual((status, denied['error']), (400, 'invalid_request'), denied)
+        status, sent = self.request('POST', base + '/messages', {
+            'recipientId': 'maya', 'body': 'Ordinary direct',
+            'assignmentId': codex_assignment}, token=codex_token)
+        self.assertEqual(status, 200, sent)
+        self.assertEqual(len(total_pointers()), before)
+        direct = next(e for e in sent['team']['events'] if e['body'] == 'Ordinary direct')
+        self.assertEqual(self.request('POST', base + '/ack', {'eventId': direct['id']},
+                                      token=maya_token)[0], 200)
+
+        # An ordinary team post reaches followers only; unfollow stops fan-out.
+        status, reply = self.request('POST', base + '/threads/%s/messages' % thread_id,
+                                     {'body': 'Update two'}, token=codex_token)
+        self.assertEqual(status, 200, reply)
+        self.assertEqual(len(pointers(maya_token)), 3)
+        self.assertEqual(len(pointers(zoe_token)), 1)
+        status, unfollowed = self.request(
+            'POST', base + '/threads/%s/unfollow' % thread_id, {}, token=maya_token)
+        self.assertEqual((status, unfollowed['following']), (200, False), unfollowed)
+        status, reply = self.request('POST', base + '/threads/%s/messages' % thread_id,
+                                     {'body': 'Update three'}, token=codex_token)
+        self.assertEqual(status, 200, reply)
+        self.assertEqual(len(pointers(maya_token)), 3)
+
+        # A new ordinary team thread with no mentions or followers fans out zero pointers.
+        before = len(total_pointers())
+        status, sent = self.request('POST', base + '/messages', {
+            'visibility': 'team', 'body': 'Quiet thread'}, token=codex_token)
+        self.assertEqual(status, 200, sent)
+        self.assertEqual(len(total_pointers()), before)
+
+        # Revoked credential cannot read the thread even though its pointer exists.
+        old_maya_token = maya_token
+        maya_token = mint(base, 'maya')  # rotation replaces the old credential
+        self.assertEqual(self.request('GET', base + '/threads/%s/messages' % thread_id,
+                                      token=old_maya_token)[0], 403)
+        status, read = self.request('GET', base + '/threads/%s/messages' % thread_id,
+                                    token=maya_token)
+        self.assertEqual(status, 200, read)
+
+        # Offline catch-up: unread pointers survive a restart, ack and read work.
+        self.stop()
+        self.start()
+        maya_token = mint(base, 'maya')
+        caught = pointers(maya_token)
+        self.assertEqual(len(caught), 3, caught)
+        for pointer in caught:
+            self.assertEqual(self.request('POST', base + '/ack',
+                                          {'eventId': pointer['id']}, token=maya_token)[0], 200)
+        self.assertEqual(pointers(maya_token), [])
+        status, read = self.request('GET', base + '/threads/%s/messages' % thread_id,
+                                    token=maya_token)
+        self.assertEqual(status, 200, read)
+        self.assertIn('Update three', [m['body'] for m in read['messages']])
+        self.assertEqual(self.request('POST', base + '/close', {'summary': 'Done'})[0], 200)
+        status, denied = self.request('POST', base + '/threads/%s/follow' % thread_id, {})
+        self.assertEqual((status, denied['error']), (409, 'run_closed'), denied)
+
     def test_owner_assignment_persists_and_dependency_cycle_is_atomic(self):
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
         run = store.create_run('Assignment route', 'lead', [{'id': 'codex', 'agentId': 'echo'}])

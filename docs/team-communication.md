@@ -52,6 +52,8 @@ Three forms, each with different obligations.
 
 A discussion event is append-only. It has no claim and no completion, and posting one is not evidence that anyone read it. Readers catch up from their last-read position; an acknowledgment records delivery, not agreement or a reply.
 
+Team-thread notification is opt-in and reference-only. A post may mention participants of the same run, and a participant may follow a team thread. Relay then places exactly one compact pointer (`threadId`, `eventId`, `seq`, author, kind, time, never the message body) in each mentioned or following participant's durable inbox, deduplicated when both apply and never to the author. The harness consumes it by reading its inbox, calling the bounded, re-authorized thread read with its own credential, and acknowledging the pointer. Acknowledgment records delivery, not reading or agreement. No pointer wakes a model, injects into a terminal, or replays automatically; an offline participant catches up from the inbox after a restart, and a revoked credential cannot read the thread even if a pointer delivery survives.
+
 A needs-answer item is durable and owned. It names one participant, so there is no ambiguity about who owes the answer. It remains visible after an answer closes it, so the context is not lost. Reopening is the asker's act and does not create a new item.
 
 A work request carries its purpose and dependencies, so the lead can judge it without a second conversation. Its state is proposed, then approved, denied, or revised. Approval produces a normal assignment with the lead's authority behind it. Denial and revision are recorded. A peer message never assigns work, never widens permissions, and never starts writable work.

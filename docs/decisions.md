@@ -128,6 +128,7 @@ Read the matching prose section below before changing the named paths.
 | D119 | accepted | One diagnostics view separates caller, daemon and worker with a stable recovery action | `rust/relay/src/diagnostics.rs` |
 | D120 | accepted | Team task identity stays stable across attempts; only one generation may commit, and unknown outcomes stay uncertain | `docs/team-recovery.md` |
 | D121 | accepted | Team-visible discussion threads are explicit, stored, and never copied to inboxes | `rust/relay/src/team_messages.rs` |
+| D122 | accepted | Team-thread notification is opt-in, deduplicated, reference-only pointers | `rust/relay/src/team_messages.rs` |
 ## Team task identity is stable across attempts, and only the current generation commits
 
 **Context:** Work order 02B (#855) needs recovery, checkpoints, snapshots and lead-replacement notices (#879–#882) built on one foundation. Before #878 the native relay had no durable way to say which attempt was authorized after a retry or handoff, outcome was conflated with lifecycle status, and a late result from an old attempt could overwrite a successor because commit paths were bare updates. A lost connection also looked indistinguishable from a confirmed failure.
@@ -1045,3 +1046,11 @@ remain maintainer responsibilities.
 **Decision:** Native team events gain a `visibility` column (`direct` or `team`, default `direct`, migrated additively). A `team` post names no recipient, request kind, or reply link, creates no deliveries and no wake, and is read through `GET /v1/teams/{run}/threads/{threadId}/messages` with exclusive `seq` keyset pagination. Any participant of the run may start or reply in a team-visible thread; the author is derived from the credential. Direct messages keep their addressed filtering, deliveries, and request resolution, and a thread read shows a participant only team messages plus direct messages where it is actor or recipient (`404 thread_not_found` when nothing is visible).
 
 **Consequence:** Team discussion is stored once and read on demand instead of being copied into every inbox; notification and fan-out for team threads remain the separate #949 change, and MCP access remains #950. The owner-only credential mint accepts `scope: "read_only"` so a read-only credential can be exercised and refused on the thread routes without a dispatched task.
+
+## Team-thread notification is opt-in, deduplicated, reference-only pointers
+
+**Context:** #947 made team threads discoverable by every run participant but deliberately created no inbox deliveries, so a participant had no durable signal that a followed or mentioned thread changed (#949, part of #720). Copying team posts into inboxes would fan out unsolicited deliveries to the whole run.
+
+**Decision:** Following a team thread is explicit opt-in (`thread_followers`, no automatic rows). A team post may name same-run `mentions`; after the post is stored, mentions union followers minus the author each receive exactly one `thread_pointer` event and delivery per post. The pointer is a compact JSON reference (thread, event, seq, actor, kind, created) with no message body, no request kind, and no wake. Reading the thread still goes through the authorized, visibility-filtered thread read, so revocation, removal, or closure refuses access even when a pointer survives. Ordinary team posts with no mentions and no followers create zero pointers.
+
+**Consequence:** Harnesses poll their durable inbox at turn boundaries, follow the pointer with a bounded thread read, and ack the delivery; ack proves receipt only. Offline catch-up survives restart through the stored pointer deliveries, with no model wake, terminal injection, or automatic replay.
