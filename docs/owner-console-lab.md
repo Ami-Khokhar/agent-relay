@@ -66,3 +66,7 @@ The authenticated summary and Team Board show IDs for unanswered questions expli
 ## Opt-in decision resolution
 
 Starting the console with `--allow-team-writes` (alongside `--team-db`) enables `POST /api/console/v1/decisions/resolve`. Requests require the same loopback origin, `relay_console` session cookie, and `X-Console-CSRF` header as other console mutations. Resolving a pending `user_question` records a `user_answer` event in `teams.sqlite3` visible in Run Trace, treats an identical retry as idempotent, and rejects conflicting duplicate resolutions or closed runs with `409`.
+
+## Opt-in message composer
+
+With `--allow-team-writes`, Run Trace enables `POST /api/console/v1/messages` to send a message as the run's stored lead to a recorded participant, creating both the `message` event and its `deliveries` row in `teams.sqlite3`. Unsent drafts are kept in memory per run and are excluded from single-run JSON exports.

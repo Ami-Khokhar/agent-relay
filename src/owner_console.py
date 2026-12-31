@@ -136,6 +136,68 @@ def resolve_decision(path, data):
                 "eventId": event_id, "seq": seq, "idempotent": False}
 
 
+def send_team_message(path, data):
+    allowed = {"teamId", "recipient", "body", "threadId", "assignmentId"}
+    if not {"teamId", "recipient", "body"}.issubset(data) or not set(data).issubset(allowed):
+        raise ValueError
+    team_id, recipient, body = data["teamId"], data["recipient"], data["body"]
+    thread_id = data.get("threadId")
+    assignment_id = data.get("assignmentId")
+    if (not named(team_id) or not named(recipient) or not isinstance(body, str)
+            or (thread_id is not None and not named(thread_id))
+            or (assignment_id is not None and not named(assignment_id))):
+        raise ValueError
+    trimmed = body.strip()
+    if not trimmed or len(trimmed) > MAX_ANSWER_CHARS:
+        raise ValueError
+    with team_writer(path) as db:
+        run = db.execute(
+            "SELECT lead,closed,limits,created,window_started FROM runs WHERE id=?", (team_id,)
+        ).fetchone()
+        if not run or not named(run["lead"]):
+            raise TeamNotFound("run not found")
+        if run["closed"]:
+            raise door.Refusal("run is closed")
+        limits = json.loads(run["limits"]) if run["limits"] else {}
+        started = run["window_started"] if run["window_started"] is not None else run["created"]
+        now = time.time()
+        max_elapsed = limits.get("max_elapsed_seconds") if isinstance(limits, dict) else None
+        if max_elapsed is not None and now - started >= max_elapsed:
+            raise door.Refusal("time limit reached")
+        max_messages = limits.get("max_messages") if isinstance(limits, dict) else None
+        if max_messages is not None:
+            count = db.execute(
+                f"SELECT count(*) FROM events WHERE run_id=? AND kind IN ({KINDS_SQL})",
+                (team_id, *KINDS),
+            ).fetchone()[0]
+            if count >= max_messages:
+                raise door.Refusal("message limit reached")
+        if not db.execute("SELECT 1 FROM participants WHERE run_id=? AND id=?", (team_id, run["lead"])).fetchone():
+            raise door.Refusal("lead is not a participant")
+        if not db.execute("SELECT 1 FROM participants WHERE run_id=? AND id=?", (team_id, recipient)).fetchone():
+            raise TeamNotFound("recipient not found")
+        if thread_id is not None and not db.execute(
+                "SELECT 1 FROM events WHERE run_id=? AND (id=? OR thread_id=?)",
+                (team_id, thread_id, thread_id)).fetchone():
+            raise TeamNotFound("thread not found")
+        if assignment_id is not None and not db.execute(
+                "SELECT 1 FROM assignments WHERE run_id=? AND id=?",
+                (team_id, assignment_id)).fetchone():
+            raise TeamNotFound("assignment not found")
+        event_id = uuid.uuid4().hex
+        eff_thread = thread_id or event_id
+        db.execute(
+            """INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created)
+               VALUES(?,?,'message',?,?,?,?,?,?)""",
+            (event_id, team_id, run["lead"], recipient, eff_thread, assignment_id, trimmed, now),
+        )
+        db.execute("INSERT INTO deliveries(event_id,recipient) VALUES(?,?)", (event_id, recipient))
+        seq = db.execute("SELECT seq FROM events WHERE id=?", (event_id,)).fetchone()[0]
+        db.execute("UPDATE runs SET updated=? WHERE id=?", (now, team_id))
+        return {"ok": True, "teamId": team_id, "eventId": event_id, "seq": seq,
+                "threadId": eff_thread, "recipient": recipient}
+
+
 def team_metadata(path, show_text=False):
     try:
         with team_reader(path) as db:
@@ -218,8 +280,15 @@ def run_trace(path, run_id, after_seq=None):
                            "threadId": row["thread_id"] if named(row["thread_id"]) else None,
                            "assignmentId": row["assignment_id"] if named(row["assignment_id"]) else None,
                            "createdAt": row["created"], "source": "team"})
+        has_participants = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='participants'"
+        ).fetchone()
+        participants = ([row["id"] for row in db.execute(
+            "SELECT id FROM participants WHERE run_id=? ORDER BY id LIMIT 100", (run_id,))
+            if named(row["id"])] if has_participants else [])
         return {"runId": run["id"], "name": "Team " + run["id"][:8], "status": run["phase"],
-                "source": "team", "truncated": truncated, "tasks": tasks, "events": events}
+                "source": "team", "truncated": truncated, "participants": participants,
+                "tasks": tasks, "events": events}
 
 
 def thread_messages(path, team, thread):
@@ -305,6 +374,8 @@ class ConsoleState:
     def mutate(self, path, data):
         if path == "/decisions/resolve":
             return resolve_decision(self.team_db, data)
+        if path == "/messages":
+            return send_team_message(self.team_db, data)
         if path == "/jobs/deny":
             if set(data) != {"id"} or not named(data["id"]):
                 raise ValueError
@@ -469,13 +540,13 @@ class Console(door.Doorway):
                 return self.fail(400, "invalid_request")
             session = self.server.state.exchange(data["code"])
             return self.respond(200, {"csrf": session[1]}, cookie=session[0]) if session else self.fail(401, "invalid_or_expired_code")
-        if self.path not in [API + p for p in ("/keys", "/keys/replace", "/keys/revoke", "/jobs/deny", "/decisions/resolve")]:
+        if self.path not in [API + p for p in ("/keys", "/keys/replace", "/keys/revoke", "/jobs/deny", "/decisions/resolve", "/messages")]:
             return self.fail(404, "not_found")
         if not self.session(mutation=True):
             return self.fail(403, "session_or_csrf_required")
         if (path == "/jobs/deny" and not self.server.state.job_deny
                 or path.startswith("/keys") and not self.server.state.keys_write
-                or path == "/decisions/resolve" and not self.server.state.team_write):
+                or path in ("/decisions/resolve", "/messages") and not self.server.state.team_write):
             return self.fail(403, "mutation_disabled")
         try:
             return self.respond(200, self.server.state.mutate(path, self.payload()))

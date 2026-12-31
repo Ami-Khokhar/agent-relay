@@ -363,6 +363,7 @@ fn handle(
             "/keys/revoke",
             "/jobs/deny",
             "/decisions/resolve",
+            "/messages",
         ]
         .contains(&suffix)
             || suffix.starts_with("/release/"))
@@ -397,7 +398,7 @@ fn handle(
         }
         if (suffix == "/jobs/deny" && !cfg.allow_job_denial)
             || (suffix.starts_with("/keys") && !cfg.allow_key_management)
-            || (suffix == "/decisions/resolve" && !cfg.allow_team_writes)
+            || ((suffix == "/decisions/resolve" || suffix == "/messages") && !cfg.allow_team_writes)
         {
             fail(stream, 403, "mutation_disabled");
             return;
@@ -409,6 +410,11 @@ fn handle(
         let outcome = if suffix == "/decisions/resolve" {
             match cfg.team_db.as_deref() {
                 Some(path) => crate::console_mutation::resolve_decision(path, &data),
+                None => Err(crate::console_mutation::Error::Unavailable),
+            }
+        } else if suffix == "/messages" {
+            match cfg.team_db.as_deref() {
+                Some(path) => crate::console_mutation::send_team_message(path, &data),
                 None => Err(crate::console_mutation::Error::Unavailable),
             }
         } else {

@@ -327,6 +327,149 @@ pub(crate) fn resolve_decision(team_db: &Path, data: &Value) -> Result<Value, Er
     Ok(json!({"ok":true,"teamId":team_id,"questionId":question_id,"eventId":event_id,"seq":seq,"idempotent":false}))
 }
 
+const MESSAGE_KINDS_SQL: &str = "'message','question','proposal','challenge','request','advice','conclusion'";
+
+pub(crate) fn send_team_message(team_db: &Path, data: &Value) -> Result<Value, Error> {
+    let obj = data.as_object().ok_or(Error::Invalid)?;
+    for key in obj.keys() {
+        if !["teamId", "recipient", "body", "threadId", "assignmentId"].contains(&key.as_str()) {
+            return Err(Error::Invalid);
+        }
+    }
+    let team_id = obj
+        .get("teamId")
+        .and_then(Value::as_str)
+        .filter(|s| crate::doorway_read::name(s))
+        .ok_or(Error::Invalid)?;
+    let recipient = obj
+        .get("recipient")
+        .and_then(Value::as_str)
+        .filter(|s| crate::doorway_read::name(s))
+        .ok_or(Error::Invalid)?;
+    let trimmed = obj
+        .get("body")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().count() <= MAX_ANSWER_CHARS)
+        .ok_or(Error::Invalid)?;
+    let thread_id = match obj.get("threadId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if crate::doorway_read::name(s) => Some(s.as_str()),
+        _ => return Err(Error::Invalid),
+    };
+    let assignment_id = match obj.get("assignmentId") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if crate::doorway_read::name(s) => Some(s.as_str()),
+        _ => return Err(Error::Invalid),
+    };
+    let mut db = team_writer(team_db)?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| Error::Unavailable)?;
+    let run: Option<(String, i64, Option<String>, f64, Option<f64>)> = tx
+        .query_row(
+            "SELECT lead,closed,limits,created,window_started FROM runs WHERE id=?",
+            [team_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .map_err(|_| Error::Unavailable)?;
+    let Some((lead, closed, limits_raw, created, window_started)) = run else {
+        return Err(Error::NotFound);
+    };
+    if !crate::doorway_read::name(&lead) {
+        return Err(Error::NotFound);
+    }
+    if closed != 0 {
+        return Err(Error::Conflict);
+    }
+    let now = now_f64()?;
+    if let Some(raw) = limits_raw.as_deref().filter(|s| !s.is_empty()) {
+        let limits: Value = serde_json::from_str(raw).map_err(|_| Error::Unavailable)?;
+        if limits["max_elapsed_seconds"]
+            .as_f64()
+            .is_some_and(|v| now - window_started.unwrap_or(created) >= v)
+        {
+            return Err(Error::Conflict);
+        }
+        if let Some(max_messages) = limits["max_messages"].as_i64() {
+            let count: i64 = tx
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM events WHERE run_id=? AND kind IN ({MESSAGE_KINDS_SQL})"),
+                    [team_id],
+                    |r| r.get(0),
+                )
+                .map_err(|_| Error::Unavailable)?;
+            if count >= max_messages {
+                return Err(Error::Conflict);
+            }
+        }
+    }
+    let lead_exists: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM participants WHERE run_id=? AND id=?)",
+            params![team_id, &lead],
+            |r| r.get(0),
+        )
+        .map_err(|_| Error::Unavailable)?;
+    if !lead_exists {
+        return Err(Error::Conflict);
+    }
+    let recipient_exists: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM participants WHERE run_id=? AND id=?)",
+            params![team_id, recipient],
+            |r| r.get(0),
+        )
+        .map_err(|_| Error::Unavailable)?;
+    if !recipient_exists {
+        return Err(Error::NotFound);
+    }
+    if let Some(tid) = thread_id {
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE run_id=? AND (id=? OR thread_id=?))",
+                params![team_id, tid, tid],
+                |r| r.get(0),
+            )
+            .map_err(|_| Error::Unavailable)?;
+        if !exists {
+            return Err(Error::NotFound);
+        }
+    }
+    if let Some(aid) = assignment_id {
+        let exists: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM assignments WHERE run_id=? AND id=?)",
+                params![team_id, aid],
+                |r| r.get(0),
+            )
+            .map_err(|_| Error::Unavailable)?;
+        if !exists {
+            return Err(Error::NotFound);
+        }
+    }
+    let event_id = uuid::Uuid::new_v4().simple().to_string();
+    let eff_thread = thread_id.unwrap_or(&event_id);
+    tx.execute(
+        "INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created) VALUES(?,?,'message',?,?,?,?,?,?)",
+        params![event_id, team_id, lead, recipient, eff_thread, assignment_id, trimmed, now],
+    )
+    .map_err(|_| Error::Unavailable)?;
+    tx.execute(
+        "INSERT INTO deliveries(event_id,recipient) VALUES(?,?)",
+        params![event_id, recipient],
+    )
+    .map_err(|_| Error::Unavailable)?;
+    let seq: i64 = tx
+        .query_row("SELECT seq FROM events WHERE id=?", [&event_id], |r| r.get(0))
+        .map_err(|_| Error::Unavailable)?;
+    tx.execute("UPDATE runs SET updated=? WHERE id=?", params![now, team_id])
+        .map_err(|_| Error::Unavailable)?;
+    tx.commit().map_err(|_| Error::Unavailable)?;
+    Ok(json!({"ok":true,"teamId":team_id,"eventId":event_id,"seq":seq,"threadId":eff_thread,"recipient":recipient}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,6 +488,7 @@ mod tests {
              CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, run_id TEXT NOT NULL,
                 kind TEXT NOT NULL, actor TEXT NOT NULL, recipient TEXT, thread_id TEXT, assignment_id TEXT, body TEXT NOT NULL, created REAL NOT NULL);
              CREATE TABLE user_questions(event_id TEXT PRIMARY KEY, answer_event_id TEXT);
+             CREATE TABLE deliveries(event_id TEXT NOT NULL, recipient TEXT NOT NULL, acknowledged REAL, PRIMARY KEY(event_id, recipient));
              INSERT INTO runs VALUES('team1','ship','lead','build',NULL,1,0,'{}',1,1,1);
              INSERT INTO runs VALUES('closed1','done','lead','complete',NULL,1,1,'{}',1,1,1);
              INSERT INTO participants VALUES('team1','lead','lead'),('team1','worker','worker'),('closed1','lead','lead');
@@ -405,6 +549,42 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM events WHERE kind='user_answer'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn send_team_message_records_event_and_delivery_and_rejects_invalid_or_closed() {
+        let (dir, path) = fixture_team_db();
+        assert!(matches!(
+            send_team_message(&path, &json!({"teamId":"team1","recipient":"worker","body":"   "})),
+            Err(Error::Invalid)
+        ));
+        assert!(matches!(
+            send_team_message(&path, &json!({"teamId":"team1","recipient":"ghost","body":"hi"})),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            send_team_message(&path, &json!({"teamId":"closed1","recipient":"lead","body":"hi"})),
+            Err(Error::Conflict)
+        ));
+        let sent = send_team_message(
+            &path,
+            &json!({"teamId":"team1","recipient":"worker","body":"  Check status  "}),
+        )
+        .unwrap();
+        assert_eq!(sent["ok"], true);
+        assert_eq!(sent["recipient"], "worker");
+        assert_eq!(sent["threadId"], sent["eventId"]);
+
+        let db = Connection::open(&path).unwrap();
+        let deliveries: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM deliveries WHERE event_id=? AND recipient='worker'",
+                [sent["eventId"].as_str().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(deliveries, 1);
         let _ = fs::remove_dir_all(dir);
     }
 }
