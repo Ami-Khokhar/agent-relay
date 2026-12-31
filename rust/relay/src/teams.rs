@@ -418,6 +418,17 @@ pub fn owner_route(
         [id, "messages" | "inbox" | "ack" | "requests"] if !id.is_empty() => {
             crate::team_messages::route(method, path, query, body, state)
         }
+        [id, "shared-requests"] if !id.is_empty() => {
+            crate::shared_requests::route_owner(method, path, body, state)
+        }
+        [id, "shared-requests", req] if !id.is_empty() && !req.is_empty() => {
+            crate::shared_requests::route_owner(method, path, body, state)
+        }
+        [id, "shared-requests", req, "revisions"]
+            if !id.is_empty() && !req.is_empty() =>
+        {
+            crate::shared_requests::route_owner(method, path, body, state)
+        }
         [id, action @ ("phase" | "close" | "reopen")] if !id.is_empty() => {
             crate::team_lifecycle::route(method, id, action, body, state)
         }
