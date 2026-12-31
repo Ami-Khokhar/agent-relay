@@ -126,7 +126,7 @@ async function api(path,method='GET',payload){
   return res.json();
 }
 function parseSummary(data){
-  if(!data || typeof data!=='object' || !data.capabilities || !['teamBoard','conversations','conversationText','keys','keysWrite','doorway','jobDeny','approval'].every(k=>typeof data.capabilities[k]==='boolean')
+  if(!data || typeof data!=='object' || !data.capabilities || !['teamBoard','conversations','conversationText','keys','keysWrite','doorway','jobDeny','approval'].every(k=>typeof data.capabilities[k]==='boolean') || (data.capabilities.teamWrite!==undefined && typeof data.capabilities.teamWrite!=='boolean')
     || !['teams','conversations','keys','jobs','profiles'].every(k=>Array.isArray(data[k]))) throw new Error('bad-summary');
   // A shape error disables all mutations instead of displaying fabricated empty/current state.
   const has=(o,...fields)=>!!o && fields.every(f=>typeof o[f]==='string' && o[f].length>0);
@@ -267,10 +267,13 @@ function board(){
   const available=snapshot.capabilities.teamBoard;
   const linked=t=>snapshot.capabilities.conversations && snapshot.conversations.some(c=>c.teamId===t.id);
   const teams=!available?line('Team Board is not available in this Relay runtime.'):snapshot.teams.map((t,i)=>row(t.name,t.status,pairs([['Team',t.id]])+(linked(t)?btn('Open conversations','team-threads','','data-row="'+i+'"'):''))).join('')||line('No teams are recorded.');
+  const canWrite=snapshot.capabilities.teamWrite===true;
   const questions=(snapshot.questions||[]).map(q=>{
     const runTasks=(snapshot.tasks||[]).filter(t=>t.teamId===q.teamId);
     const affected=runTasks.length?[...new Set(runTasks.map(t=>t.participant))].join(', '):'None recorded';
-    return row('Decision needed · '+q.teamId,'Awaiting decision',pairs([['Team',q.teamId],['Request ID',q.id],...(q.question===undefined?[]:[['Question',q.question]]),['Affected participants',affected]])+line(q.question===undefined?'Question text is hidden unless conversation text is enabled. Resolve through local Relay CLI or MCP; console write API is not enabled.':'Resolve through local Relay CLI or MCP; console write API is not enabled.')+'<div class="actions">'+btn('Inspect in Run Trace','question-trace','quiet','data-team="'+esc(q.teamId)+'" data-id="'+esc(q.id)+'"')+'<button type="button" class="btn" disabled>Resolve in console (API unavailable)</button></div>',true);
+    const note=canWrite?(q.question===undefined?'Question text is hidden unless conversation text is enabled.':'Record the decision below to resume waiting work.'):(q.question===undefined?'Question text is hidden unless conversation text is enabled. Resolve through local Relay CLI or MCP; console write API is not enabled.':'Resolve through local Relay CLI or MCP; console write API is not enabled.');
+    const resolveControl=canWrite?btn('Resolve decision','question-resolve','primary','data-team="'+esc(q.teamId)+'" data-id="'+esc(q.id)+'"'):'<button type="button" class="btn" disabled>Resolve in console (API unavailable)</button>';
+    return row('Decision needed · '+q.teamId,'Awaiting decision',pairs([['Team',q.teamId],['Request ID',q.id],...(q.question===undefined?[]:[['Question',q.question]]),['Affected participants',affected]])+line(note)+'<div class="actions">'+btn('Inspect in Run Trace','question-trace','quiet','data-team="'+esc(q.teamId)+'" data-id="'+esc(q.id)+'"')+resolveControl+'</div>',true);
   }).join('');
   const pending=snapshot.capabilities.doorway?snapshot.jobs.filter(j=>j.source==='local'&&j.status==='pending'):[];
   return boardTitle+'<div class="board-spread"><div class="board-work"><section class="priority"><h2>Needs you</h2>'+questions+
@@ -307,7 +310,8 @@ function trace(){
   const history=inspecting?'<p class="trace-history" role="status">Inspecting history ('+hiddenCount+' newer '+(hiddenCount===1?'event':'events')+' hidden). Later events stay hidden until you return to Latest.</p>'+btn('Latest','trace-latest','quiet'):'';
   const statusLabel={live:'Live',paused:'Paused',stale:'Stale',offline:'Offline',error:'Error',idle:'Connecting'}[traceStatus]||'Connecting';
   const pendingDecisions=(snapshot.questions||[]).filter(q=>q.teamId===run.id);
-  const blockerBanner=pendingDecisions.length?'<div class="trace-blocker" role="status" aria-label="Pending decisions">'+state(pendingDecisions.length+(pendingDecisions.length===1?' decision needed':' decisions needed'),true)+pendingDecisions.map(q=>btn('Open '+esc(q.id),'trace-event','quiet','data-id="'+esc(q.id)+'"')).join('')+'<button type="button" class="btn" disabled>Resolve in console (API unavailable)</button></div>':'';
+  const blockerResolve=snapshot.capabilities.teamWrite===true?pendingDecisions.map(q=>btn('Resolve '+esc(q.id),'question-resolve','primary','data-team="'+esc(q.teamId)+'" data-id="'+esc(q.id)+'"')).join(''):'<button type="button" class="btn" disabled>Resolve in console (API unavailable)</button>';
+  const blockerBanner=pendingDecisions.length?'<div class="trace-blocker" role="status" aria-label="Pending decisions">'+state(pendingDecisions.length+(pendingDecisions.length===1?' decision needed':' decisions needed'),true)+pendingDecisions.map(q=>btn('Open '+esc(q.id),'trace-event','quiet','data-id="'+esc(q.id)+'"')).join('')+blockerResolve+'</div>':'';
   const liveControls='<div class="trace-controls" role="status" aria-label="Trace stream status">'+state(statusLabel,traceStatus==='stale'||traceStatus==='offline'||traceStatus==='error')+btn(tracePaused?'Resume live':'Pause live','trace-pause','quiet')+btn(traceStatus==='stale'||traceStatus==='offline'||traceStatus==='error'?'Reconnect':'Sync now','trace-reconnect','quiet')+btn('Export run JSON','trace-export','quiet',loaded?.data?'':'disabled')+(loaded?.error?'<span class="muted">'+esc(loaded.error)+'</span>':'')+'</div>';
   const laneOrder=[];const laneMap=new Map();
   for(const event of visible){
@@ -427,6 +431,15 @@ function openAction(op,rowIndex){
   action={op,key,job,profiles:snapshot.profiles.slice()};
   dialog.showModal();
 }
+function openDecisionResolve(teamId, questionId){
+  if(!snapshot || !snapshot.capabilities.teamWrite || busy || loading) return;
+  const q=(snapshot.questions||[]).find(item=>item.teamId===teamId && item.id===questionId);
+  if(!q) return;
+  const context=pairs([['Team',q.teamId],['Request ID',q.id],...(q.question===undefined?[]:[['Question',q.question]])]);
+  dialog.innerHTML='<h2 id="dialogtitle">Resolve decision</h2>'+context+'<form id="action-form"><label class="field">Decision / answer<textarea name="answer" required maxlength="2000" rows="4" autocomplete="off"></textarea></label><p role="alert" id="action-error"></p><div class="actions">'+btn('Cancel','close')+'<button class="btn primary" type="submit">Confirm resolution</button></div></form>';
+  action={op:'decision-resolve',teamId:q.teamId,questionId:q.id};
+  dialog.showModal();
+}
 function showKey(key){
   clearDialog();
   dialog.innerHTML='<h2 id="dialogtitle">Save the connector key now</h2><p>Relay will not show this secret again. Copy it only to your trusted connector.</p>'+
@@ -437,7 +450,35 @@ function showKey(key){
 async function commit(form){
   if(!action || !session || busy || loading || !snapshot) return;
   const generation=sessionGeneration;
-  if(action.op==='release-consent'){
+  if(action.op==='decision-resolve'){
+    const {teamId,questionId}=action;
+    const data=new FormData(form);
+    const answer=text(data.get('answer')).trim();
+    const fault=message=>{const node=dialog.querySelector('#action-error');if(node) node.textContent=message;};
+    if(!answer || answer.length>2000) return fault('Enter a decision answer up to 2000 characters.');
+    busy=true;
+    form.querySelectorAll('button,input,textarea').forEach(control=>control.disabled=true);
+    try{
+      const res=await api('decisions/resolve','POST',{teamId,questionId,answer});
+      if(generation!==sessionGeneration) return;
+      if(res?.ok!==true) throw new Error('bad-response');
+      clearDialog();
+      publishNotice(res.idempotent?'Decision was already recorded with the same answer.':'Decision recorded.');
+    }catch(e){
+      if(generation!==sessionGeneration) return;
+      clearDialog();
+      if(e.status===401){signedOut();connectionError='Session expired. Enter a new one-time launch code.';}
+      else if(e.status===403) publishNotice('Decision resolution is disabled or unauthorized.');
+      else if(e.status===404) publishNotice('Decision request was not found.');
+      else if(e.status===409) publishNotice('Decision was already resolved or the run is closed. Review current state.');
+      else publishNotice('Change not confirmed. Check current state before retrying.');
+    }finally{
+      if(generation===sessionGeneration){busy=false;await refresh({quiet:true});}
+      else if(!session&&connectionError) render();
+    }
+    return;
+  }
+    if(action.op==='release-consent'){
     const {endpoint,payload}=action;
     busy=true;clearDialog();
     try{await api('release/'+endpoint,'POST',payload);if(generation===sessionGeneration)publishNotice('Approval saved for version '+payload.version+'.');}
@@ -504,6 +545,7 @@ document.addEventListener('click',async ev=>{
   if(act==='trace-pause'){tracePaused=!tracePaused;if(tracePaused){stopTracePoll();if(traceLoad?.data) traceStatus='paused';render();}else{traceStatus=traceLoad?.data?'live':'idle';render();await readTrace({incremental:Boolean(traceLoad?.data)});}return;}
   if(act==='trace-reconnect'){await readTrace({incremental:Boolean(traceLoad?.data)});return;}
   if(act==='trace-export'){if(traceLoad?.data) downloadRunExport(traceLoad.data);return;}
+  if(act==='question-resolve'){openDecisionResolve(b.dataset.team||'',b.dataset.id||'');return;}
   if(act==='question-trace'){selectedRun=b.dataset.team||null;selectedTask=null;clearTrace();selectedEvent=b.dataset.id||null;page='trace';render();await readTrace();return;}
   if(act==='load-text'){await readThread();return;}
   if(act==='all-threads'){clearThread();selectedTeam=null;selectedThread=null;selectedThreadTeam=null;render();out.querySelector('#thread-picker')?.focus();return;}

@@ -285,3 +285,60 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(file.read_bytes(), before)
         with self.state.database(self.inbox) as db:
             self.assertIsNone(db.execute("SELECT name FROM sqlite_master WHERE name='key_expiry'").fetchone())
+
+    def test_decision_resolve_requires_opt_in_and_auth_and_is_idempotent(self):
+        q1 = self.store.ask_user_question(self.team, "lead", "Ship on Friday?")
+        closed_team = self.store.create_run("done", "lead", [{"id": "worker", "agentId": "worker"}], None)["id"]
+        qclosed = self.store.ask_user_question(closed_team, "lead", "Closed question?")
+        self.store.close_run(closed_team, "lead", "finished")
+        self.sign_in()
+
+        # Default read-only mode refuses decision resolution.
+        status, summary, _ = self.call("GET", "/summary")
+        self.assertEqual(status, 200)
+        self.assertFalse(summary["capabilities"]["teamWrite"])
+        self.assertEqual(summary["questions"], [{"id": q1, "teamId": self.team}])
+        self.assertEqual(
+            self.call("POST", "/decisions/resolve", {"teamId": self.team, "questionId": q1, "answer": "Ship Friday"})[:2],
+            (403, {"error": "mutation_disabled"}),
+        )
+
+        # Enable team writes and verify negative auth controls first.
+        self.state.team_write = True
+        self.assertTrue(self.call("GET", "/summary")[1]["capabilities"]["teamWrite"])
+        payload = {"teamId": self.team, "questionId": q1, "answer": "Ship Friday"}
+        self.assertEqual(self.call("POST", "/decisions/resolve", payload, extra={"Cookie": "relay_console=wrong"})[0], 403)
+        self.assertEqual(self.call("POST", "/decisions/resolve", payload, extra={"X-Console-CSRF": "wrong"})[0], 403)
+        self.assertEqual(self.call("POST", "/decisions/resolve", payload, extra={"Origin": "http://127.0.0.1:9999"})[0], 403)
+
+        # Invalid payloads, unknown IDs, and closed runs fail cleanly.
+        self.assertEqual(self.call("POST", "/decisions/resolve", {**payload, "answer": "   "})[0], 400)
+        self.assertEqual(self.call("POST", "/decisions/resolve", {**payload, "extra": 1})[0], 400)
+        self.assertEqual(self.call("POST", "/decisions/resolve", {**payload, "teamId": "unknown"})[0], 404)
+        self.assertEqual(self.call("POST", "/decisions/resolve", {**payload, "questionId": "unknown"})[0], 404)
+        self.assertEqual(self.call("POST", "/decisions/resolve", {"teamId": closed_team, "questionId": qclosed, "answer": "Late"})[0], 409)
+
+        # First resolution records a user_answer event visible in trace and TeamStore.
+        status, first, _ = self.call("POST", "/decisions/resolve", {**payload, "answer": "  Ship Friday  "})
+        self.assertEqual(status, 200, first)
+        self.assertTrue(first["ok"])
+        self.assertFalse(first["idempotent"])
+        trace = self.call("GET", f"/trace/{self.team}")[1]
+        answers = [e for e in trace["events"] if e["kind"] == "user_answer"]
+        self.assertEqual(len(answers), 1)
+        self.assertEqual((answers[0]["id"], answers[0]["threadId"], answers[0]["actor"]), (first["eventId"], q1, "lead"))
+        delta = self.call("GET", f"/trace/{self.team}?after_seq={first['seq'] - 1}")[1]
+        self.assertEqual([e["id"] for e in delta["events"]], [first["eventId"]])
+        self.assertEqual(self.call("GET", "/summary")[1]["questions"], [])
+        self.assertEqual(self.store.main_view(self.team)["questions"], [])
+
+        # Identical retry is idempotent; conflicting duplicate resolution returns 409.
+        status, retry, _ = self.call("POST", "/decisions/resolve", payload)
+        self.assertEqual(status, 200, retry)
+        self.assertTrue(retry["idempotent"])
+        self.assertEqual((retry["eventId"], retry["seq"]), (first["eventId"], first["seq"]))
+        self.assertEqual(len([e for e in self.call("GET", f"/trace/{self.team}")[1]["events"] if e["kind"] == "user_answer"]), 1)
+        self.assertEqual(
+            self.call("POST", "/decisions/resolve", {**payload, "answer": "Hold until Monday"})[:2],
+            (409, {"error": "operation_not_available"}),
+        )

@@ -136,7 +136,8 @@ class ConsoleTests(unittest.TestCase):
                 for path, payload in [('/keys', {'name': 'synthetic', 'profiles': ['safe'], 'ttlSeconds': 300}),
                                       ('/keys/replace', {'name': 'synthetic', 'revision': '0' * 64, 'ttlSeconds': 300}),
                                       ('/keys/revoke', {'name': 'synthetic', 'revision': '0' * 64}),
-                                      ('/jobs/deny', {'id': 'synthetic-job'})]:
+                                      ('/jobs/deny', {'id': 'synthetic-job'}),
+                                      ('/decisions/resolve', {'teamId': 'team1', 'questionId': 'q1', 'answer': 'nope'})]:
                     status, _, body = request('POST', api + path, payload, {'Origin': origin, 'Cookie': cookie, 'X-Console-CSRF': csrf})
                     self.assertEqual(status, 403, body)
                     self.assertEqual(json.loads(body), {'error': 'mutation_disabled'})
@@ -157,6 +158,109 @@ class ConsoleTests(unittest.TestCase):
                 proc.wait(timeout=5)
                 os.close(master)
 
+
+    def test_console_decision_resolve_with_allow_team_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inbox, local = root / 'inbox', root / 'local'
+            inbox.mkdir(mode=0o700)
+            local.mkdir(mode=0o700)
+            for state in (inbox, local):
+                db = door.connect(state / 'lab.sqlite3')
+                db.close()
+                (state / 'lab.sqlite3').chmod(0o600)
+            path = inbox / 'inbox-profiles.json'
+            path.write_text('["safe"]')
+            path.chmod(0o600)
+            with socket.socket() as sock:
+                sock.bind(('127.0.0.1', 0))
+                port = sock.getsockname()[1]
+            team_dir = root / 'team'
+            team_dir.mkdir(mode=0o700)
+            team_db = team_dir / 'teams.sqlite3'
+            with sqlite3.connect(team_db) as db:
+                db.executescript("""
+                    CREATE TABLE runs(id TEXT PRIMARY KEY, objective TEXT, lead TEXT, phase TEXT, spec TEXT,
+                        approved INTEGER, closed INTEGER, limits TEXT, created REAL, window_started REAL, updated REAL);
+                    CREATE TABLE participants(run_id TEXT, id TEXT, role TEXT, PRIMARY KEY(run_id, id));
+                    CREATE TABLE assignments(id TEXT PRIMARY KEY, run_id TEXT, participant_id TEXT, updated REAL, dependencies TEXT, revision INTEGER);
+                    CREATE TABLE attempts(id TEXT PRIMARY KEY, assignment_id TEXT, assignment_revision INTEGER, updated REAL, status TEXT);
+                    CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, run_id TEXT NOT NULL,
+                        kind TEXT NOT NULL, actor TEXT NOT NULL, recipient TEXT, thread_id TEXT, assignment_id TEXT, body TEXT NOT NULL, created REAL NOT NULL);
+                    CREATE TABLE user_questions(event_id TEXT PRIMARY KEY, answer_event_id TEXT);
+                    INSERT INTO runs VALUES('team1','ship','lead','build',NULL,1,0,'{}',1,1,1);
+                    INSERT INTO participants VALUES('team1','lead','lead'),('team1','worker','worker');
+                    INSERT INTO assignments VALUES('task1','team1','worker',1,'[]',1);
+                    INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created)
+                        VALUES('q1','team1','user_question','lead',NULL,NULL,NULL,'Ship on Friday?',1);
+                    INSERT INTO user_questions VALUES('q1',NULL);
+                """)
+            team_db.chmod(0o600)
+            command = [str(BINARY), 'console', '--team-db', str(team_db), '--allow-team-writes',
+                       '--inbox-state', str(inbox), '--local-state', str(local), '--port', str(port)]
+            env = os.environ.copy()
+            for key in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID'):
+                env.pop(key, None)
+            master, slave = pty.openpty()
+            proc = subprocess.Popen(command, env=env, stdout=slave, stderr=slave)
+            os.close(slave)
+            try:
+                output = b''
+                deadline = time.monotonic() + 5
+                while b'One-time code:' not in output and time.monotonic() < deadline:
+                    if select.select([master], [], [], .2)[0]:
+                        output += os.read(master, 4096)
+                code = re.search(rb'One-time code: ([A-Za-z0-9_-]+)', output).group(1).decode()
+                origin = f'http://127.0.0.1:{port}'
+                def request(method, req_path, data=None, headers=None):
+                    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=4)
+                    body = json.dumps(data).encode() if data is not None else None
+                    h = dict(headers or {})
+                    if body is not None:
+                        h['Content-Type'] = 'application/json'
+                    conn.request(method, req_path, body, h)
+                    response = conn.getresponse()
+                    contents = response.read()
+                    status, hdr = response.status, dict(response.getheaders())
+                    conn.close()
+                    return status, hdr, contents
+                api = '/api/console/v1'
+                status, headers, body = request('POST', api + '/session', {'code': code}, {'Origin': origin})
+                self.assertEqual(status, 200, body)
+                cookie = headers['Set-Cookie'].split(';')[0]
+                csrf = json.loads(body)['csrf']
+                auth = {'Origin': origin, 'Cookie': cookie, 'X-Console-CSRF': csrf}
+                # Negative auth & unknown checks
+                self.assertEqual(request('POST', api + '/decisions/resolve',
+                                         {'teamId': 'team1', 'questionId': 'q1', 'answer': 'Ship'},
+                                         {'Origin': origin, 'Cookie': cookie})[0], 403)
+                self.assertEqual(request('POST', api + '/decisions/resolve',
+                                         {'teamId': 'team1', 'questionId': 'missing', 'answer': 'Ship'},
+                                         auth)[0], 404)
+                # Resolve, idempotent retry, and stale conflict
+                status, _, body = request('POST', api + '/decisions/resolve',
+                                          {'teamId': 'team1', 'questionId': 'q1', 'answer': 'Ship'}, auth)
+                self.assertEqual(status, 200, body)
+                first = json.loads(body)
+                self.assertFalse(first['idempotent'])
+                status, _, body = request('POST', api + '/decisions/resolve',
+                                          {'teamId': 'team1', 'questionId': 'q1', 'answer': 'Ship'}, auth)
+                self.assertEqual(status, 200, body)
+                retry = json.loads(body)
+                self.assertTrue(retry['idempotent'])
+                self.assertEqual(retry['eventId'], first['eventId'])
+                status, _, body = request('POST', api + '/decisions/resolve',
+                                          {'teamId': 'team1', 'questionId': 'q1', 'answer': 'Hold'}, auth)
+                self.assertEqual(status, 409, body)
+                status, _, body = request('GET', api + '/trace/team1', headers={'Cookie': cookie})
+                self.assertEqual(status, 200, body)
+                answers = [e for e in json.loads(body)['events'] if e['kind'] == 'user_answer']
+                self.assertEqual(len(answers), 1)
+                self.assertEqual(answers[0]['id'], first['eventId'])
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+                os.close(master)
 
 if __name__ == '__main__':
     unittest.main()

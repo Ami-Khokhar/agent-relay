@@ -311,6 +311,7 @@ pub(crate) fn summary(
     show_text: bool,
     keys_write: bool,
     job_deny: bool,
+    team_write: bool,
 ) -> Result<Value, String> {
     let inbox = crate::doorway_read::state(inbox)?;
     let local = crate::doorway_read::state(local)?;
@@ -355,7 +356,7 @@ pub(crate) fn summary(
     let mut profiles = advertised.to_vec();
     profiles.sort();
     Ok(
-        json!({"capabilities":{"teamBoard":available,"conversations":available,"keys":true,"doorway":true,"approval":false,"keysWrite":keys_write,"jobDeny":job_deny,"conversationText":available && show_text},"teams":teams,"conversations":threads,"tasks":tasks,"questions":questions,"keys":keys,"jobs":all,"profiles":profiles}),
+        json!({"capabilities":{"teamBoard":available,"conversations":available,"keys":true,"doorway":true,"approval":false,"keysWrite":keys_write,"jobDeny":job_deny,"conversationText":available && show_text,"teamWrite":available && team_write},"teams":teams,"conversations":threads,"tasks":tasks,"questions":questions,"keys":keys,"jobs":all,"profiles":profiles}),
     )
 }
 

@@ -1,17 +1,20 @@
 //! Opt-in owner mutations, committed atomically and guarded by revisions.
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
+    fs::{self, OpenOptions},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Debug)]
 pub(crate) enum Error {
     Invalid,
+    NotFound,
     Conflict,
     Unavailable,
 }
@@ -167,4 +170,241 @@ pub(crate) fn mutate(inbox: &Path, local: &Path, path: &str, data: &Value) -> Re
     Ok(
         json!({"name":name,"key":format!("relay_{id}.{secret}"),"profiles":names,"expiresAt":expiry,"revision":revision}),
     )
+}
+
+const MAX_ANSWER_CHARS: usize = 2000;
+
+fn now_f64() -> Result<f64, Error> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Error::Unavailable)?
+        .as_secs_f64())
+}
+
+pub(crate) fn team_writer(path: &Path) -> Result<Connection, Error> {
+    if path.file_name().and_then(|s| s.to_str()) != Some("teams.sqlite3") {
+        return Err(Error::Unavailable);
+    }
+    let parent = path.parent().ok_or(Error::Unavailable)?;
+    let p = fs::symlink_metadata(parent).map_err(|_| Error::Unavailable)?;
+    if !p.is_dir() || p.uid() != unsafe { libc::geteuid() } || p.mode() & 0o077 != 0 {
+        return Err(Error::Unavailable);
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| Error::Unavailable)?;
+    let m = file.metadata().map_err(|_| Error::Unavailable)?;
+    if !m.is_file() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o022 != 0 {
+        return Err(Error::Unavailable);
+    }
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| Error::Unavailable)?;
+    db.busy_timeout(Duration::from_secs(10))
+        .map_err(|_| Error::Unavailable)?;
+    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF;")
+        .map_err(|_| Error::Unavailable)?;
+    let after = fs::symlink_metadata(path).map_err(|_| Error::Unavailable)?;
+    if !after.is_file() || after.dev() != m.dev() || after.ino() != m.ino() {
+        return Err(Error::Unavailable);
+    }
+    Ok(db)
+}
+
+pub(crate) fn resolve_decision(team_db: &Path, data: &Value) -> Result<Value, Error> {
+    let obj = data.as_object().ok_or(Error::Invalid)?;
+    if obj.len() != 3 {
+        return Err(Error::Invalid);
+    }
+    let team_id = obj
+        .get("teamId")
+        .and_then(Value::as_str)
+        .filter(|s| crate::doorway_read::name(s))
+        .ok_or(Error::Invalid)?;
+    let question_id = obj
+        .get("questionId")
+        .and_then(Value::as_str)
+        .filter(|s| crate::doorway_read::name(s))
+        .ok_or(Error::Invalid)?;
+    let trimmed = obj
+        .get("answer")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().count() <= MAX_ANSWER_CHARS)
+        .ok_or(Error::Invalid)?;
+    let mut db = team_writer(team_db)?;
+    let tx = db
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| Error::Unavailable)?;
+    let run: Option<(String, i64, Option<String>, f64, Option<f64>)> = tx
+        .query_row(
+            "SELECT lead,closed,limits,created,window_started FROM runs WHERE id=?",
+            [team_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .map_err(|_| Error::Unavailable)?;
+    let Some((lead, closed, limits_raw, created, window_started)) = run else {
+        return Err(Error::NotFound);
+    };
+    if !crate::doorway_read::name(&lead) {
+        return Err(Error::NotFound);
+    }
+    let question: Option<Option<String>> = tx
+        .query_row(
+            "SELECT q.answer_event_id FROM user_questions q JOIN events e ON e.id=q.event_id WHERE q.event_id=? AND e.run_id=? AND e.kind='user_question'",
+            params![question_id, team_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|_| Error::Unavailable)?;
+    let Some(existing_id) = question else {
+        return Err(Error::NotFound);
+    };
+    if closed != 0 {
+        return Err(Error::Conflict);
+    }
+    let now = now_f64()?;
+    if let Some(raw) = limits_raw.as_deref().filter(|s| !s.is_empty()) {
+        let limits: Value = serde_json::from_str(raw).map_err(|_| Error::Unavailable)?;
+        if limits["max_elapsed_seconds"]
+            .as_f64()
+            .is_some_and(|v| now - window_started.unwrap_or(created) >= v)
+        {
+            return Err(Error::Conflict);
+        }
+    }
+    let lead_exists: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM participants WHERE run_id=? AND id=?)",
+            params![team_id, &lead],
+            |r| r.get(0),
+        )
+        .map_err(|_| Error::Unavailable)?;
+    if !lead_exists {
+        return Err(Error::Conflict);
+    }
+    if let Some(answer_id) = existing_id {
+        let existing: Option<(String, i64, String)> = tx
+            .query_row(
+                "SELECT id,seq,body FROM events WHERE id=? AND run_id=? AND kind='user_answer'",
+                params![answer_id, team_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(|_| Error::Unavailable)?;
+        if let Some((eid, seq, body)) = existing {
+            if body == trimmed {
+                tx.commit().map_err(|_| Error::Unavailable)?;
+                return Ok(json!({"ok":true,"teamId":team_id,"questionId":question_id,"eventId":eid,"seq":seq,"idempotent":true}));
+            }
+        }
+        return Err(Error::Conflict);
+    }
+    let event_id = uuid::Uuid::new_v4().simple().to_string();
+    tx.execute(
+        "INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created) VALUES(?,?,'user_answer',?,NULL,?,NULL,?,?)",
+        params![event_id, team_id, lead, question_id, trimmed, now],
+    )
+    .map_err(|_| Error::Unavailable)?;
+    let seq: i64 = tx
+        .query_row("SELECT seq FROM events WHERE id=?", [&event_id], |r| r.get(0))
+        .map_err(|_| Error::Unavailable)?;
+    tx.execute(
+        "UPDATE user_questions SET answer_event_id=? WHERE event_id=?",
+        params![event_id, question_id],
+    )
+    .map_err(|_| Error::Unavailable)?;
+    tx.execute("UPDATE runs SET updated=? WHERE id=?", params![now, team_id])
+        .map_err(|_| Error::Unavailable)?;
+    tx.commit().map_err(|_| Error::Unavailable)?;
+    Ok(json!({"ok":true,"teamId":team_id,"questionId":question_id,"eventId":event_id,"seq":seq,"idempotent":false}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn fixture_team_db() -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("console-mut-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("teams.sqlite3");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE runs(id TEXT PRIMARY KEY, objective TEXT, lead TEXT, phase TEXT, spec TEXT,
+                approved INTEGER, closed INTEGER, limits TEXT, created REAL, window_started REAL, updated REAL);
+             CREATE TABLE participants(run_id TEXT, id TEXT, role TEXT, PRIMARY KEY(run_id, id));
+             CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, run_id TEXT NOT NULL,
+                kind TEXT NOT NULL, actor TEXT NOT NULL, recipient TEXT, thread_id TEXT, assignment_id TEXT, body TEXT NOT NULL, created REAL NOT NULL);
+             CREATE TABLE user_questions(event_id TEXT PRIMARY KEY, answer_event_id TEXT);
+             INSERT INTO runs VALUES('team1','ship','lead','build',NULL,1,0,'{}',1,1,1);
+             INSERT INTO runs VALUES('closed1','done','lead','complete',NULL,1,1,'{}',1,1,1);
+             INSERT INTO participants VALUES('team1','lead','lead'),('team1','worker','worker'),('closed1','lead','lead');
+             INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created)
+                VALUES('q1','team1','user_question','lead',NULL,NULL,NULL,'Ship on Friday?',1),
+                      ('qclosed','closed1','user_question','lead',NULL,NULL,NULL,'Closed?',1);
+             INSERT INTO user_questions VALUES('q1',NULL),('qclosed',NULL);",
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn resolve_decision_is_idempotent_and_rejects_stale_unknown_and_closed() {
+        let (dir, path) = fixture_team_db();
+        assert!(matches!(
+            resolve_decision(&path, &json!({"teamId":"team1","questionId":"q1","answer":"   "})),
+            Err(Error::Invalid)
+        ));
+        assert!(matches!(
+            resolve_decision(&path, &json!({"teamId":"missing","questionId":"q1","answer":"ok"})),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            resolve_decision(&path, &json!({"teamId":"team1","questionId":"missing","answer":"ok"})),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            resolve_decision(&path, &json!({"teamId":"closed1","questionId":"qclosed","answer":"ok"})),
+            Err(Error::Conflict)
+        ));
+
+        let first = resolve_decision(
+            &path,
+            &json!({"teamId":"team1","questionId":"q1","answer":"  Ship Friday  "}),
+        )
+        .unwrap();
+        assert_eq!(first["ok"], true);
+        assert_eq!(first["idempotent"], false);
+
+        let retry = resolve_decision(
+            &path,
+            &json!({"teamId":"team1","questionId":"q1","answer":"Ship Friday"}),
+        )
+        .unwrap();
+        assert_eq!(retry["idempotent"], true);
+        assert_eq!(retry["eventId"], first["eventId"]);
+        assert_eq!(retry["seq"], first["seq"]);
+
+        assert!(matches!(
+            resolve_decision(&path, &json!({"teamId":"team1","questionId":"q1","answer":"Hold"})),
+            Err(Error::Conflict)
+        ));
+
+        let db = Connection::open(&path).unwrap();
+        let count: i64 = db
+            .query_row("SELECT COUNT(*) FROM events WHERE kind='user_answer'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        let _ = fs::remove_dir_all(dir);
+    }
 }
