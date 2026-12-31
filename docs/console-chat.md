@@ -18,10 +18,14 @@ come only from structured ACP events (`agent_message_chunk`,
   for with `agent-relay sessions service --acp-agent <agentId>`. Requests cannot
   supply a command, arguments, environment, model or config; console chat
   routes accept only the fields listed below and reject extra keys.
-- Production harness profiles from #993/#996 can plug into the same ACP
-  handshake later. This slice verifies chat only when that handshake succeeds;
-  tests use the deterministic `rust/relay/tests/fixtures/acp_fixture.sh` child
-  with disposable state and no provider credentials or paid inference.
+- Registered OpenCode profile sessions (#993) and the explicit `--acp-agent`
+  opt-in plug into the same ACP handshake; the Antigravity profile module
+  (#996) is not yet routed through the service socket. Chat is verified only
+  when that handshake succeeds; tests use the deterministic
+  `rust/relay/tests/fixtures/acp_fixture.sh` child with disposable state and no
+  provider credentials or paid inference. Combined ACP/PTY evidence and the
+  explicit unsupported live-switch status are in
+  [acp/compatibility-matrix.md](acp/compatibility-matrix.md) (#994).
 
 ## Routes (`/api/console/v1`)
 
@@ -128,8 +132,11 @@ node --check src/console/console.js
 node test/console-chat.test.cjs
 ```
 
-Gaps: no real production harness profile is wired beyond the explicit
-`--acp-agent` opt-in and deterministic fixture; chat is single-turn per
-session; streaming is cursor polling (no push); there is no live chat/terminal
-switch for a running session; permission decisions are in-memory for the live
-session only. No live provider call, login or deployment check was performed.
+Gaps: the OpenCode profile and explicit `--acp-agent` opt-in are routed here,
+while the Antigravity profile module is not yet wired through the service
+socket; chat is single-turn per session; streaming is cursor polling (no push);
+live chat/terminal switching on a running session is unsupported; permission
+decisions are in-memory for the live session only. No live provider call,
+login or deployment check was performed. See
+[acp/compatibility-matrix.md](acp/compatibility-matrix.md) for per-harness
+observed vs documented vs unknown evidence.

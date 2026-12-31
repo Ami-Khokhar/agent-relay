@@ -29,6 +29,7 @@ const PROMPT_ID: u64 = 3;
 const CHILD_EXIT_GRACE: Duration = Duration::from_millis(500);
 const PERMISSION_DENIED_CODE: i64 = -32001;
 const METHOD_NOT_FOUND_CODE: i64 = -32601;
+const AUTHENTICATION_REQUIRED_CODE: i64 = -32000;
 /// Maximum retained streamed response text per turn.
 pub const MAX_RETAINED_TEXT_BYTES: usize = 16 * 1024;
 /// Maximum retained streamed events per turn.
@@ -223,6 +224,7 @@ pub struct AcpStreamStats {
 pub enum AcpTurnOutcome {
     Completed { stop_reason: String, stats: AcpStreamStats },
     Cancelled { stop_reason: Option<String>, stats: AcpStreamStats },
+    AuthenticationRequired { reason: String, stats: AcpStreamStats },
     Failed { reason: String, stats: AcpStreamStats },
 }
 
@@ -234,6 +236,7 @@ pub enum AcpTurnError {
     SessionAlreadyUsed,
     DuplicateSubmit { idempotency_key: String },
     InvalidCwd,
+    AuthenticationRequired,
     TimedOut { phase: &'static str, timeout: Duration },
     Io(String),
     Protocol(String),
@@ -502,6 +505,102 @@ impl AcpShared {
     }
 }
 
+/// Result of creating one ACP session with scoped Relay MCP configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpSessionCreation {
+    Created { session_id: String, config_options: Vec<Value> },
+    McpUnsupported { reason: String },
+}
+
+fn write_request_line(stdin: &mut ChildStdin, value: &Value, label: &str) -> Result<(), AcpInitializeError> {
+    let mut line = serde_json::to_string(value).map_err(|e| AcpInitializeError::Protocol(format!("cannot encode {label} request: {e}")))?;
+    line.push('\n');
+    stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush())
+        .map_err(|e| AcpInitializeError::Protocol(format!("cannot write {label} request: {e}")))
+}
+
+fn read_reply_line(receiver: &mpsc::Receiver<Result<String, String>>, deadline: Instant, timeout: Duration) -> Result<String, AcpInitializeError> {
+    let remaining = deadline.checked_duration_since(Instant::now()).filter(|left| !left.is_zero())
+        .ok_or(AcpInitializeError::Timeout { timeout })?;
+    match receiver.recv_timeout(remaining) {
+        Ok(Ok(line)) => Ok(line),
+        Ok(Err(message)) => Err(AcpInitializeError::Protocol(message)),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(AcpInitializeError::Timeout { timeout }),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(AcpInitializeError::Protocol("reply reader stopped without a reply".into())),
+    }
+}
+
+fn parse_new_session_reply(line: &str) -> Result<AcpSessionCreation, AcpInitializeError> {
+    let message: Value = serde_json::from_str(line).map_err(|e| AcpInitializeError::Protocol(format!("malformed JSON reply: {e}")))?;
+    if !message.is_object() { return Err(AcpInitializeError::Protocol("reply is not a JSON object".into())); }
+    if message.get("id").and_then(Value::as_u64) != Some(SESSION_NEW_ID) {
+        return Err(AcpInitializeError::Protocol("reply id does not match session/new request".into()));
+    }
+    if let Some(error) = message.get("error") {
+        let code = error.get("code").and_then(Value::as_i64).map_or_else(|| "unknown".to_string(), |c| c.to_string());
+        return Err(AcpInitializeError::Protocol(format!("session/new JSON-RPC error {code}")));
+    }
+    let result = message.get("result").and_then(Value::as_object).ok_or_else(|| AcpInitializeError::Protocol("reply has no result object".into()))?;
+    let session_id = result.get("sessionId").and_then(Value::as_str).filter(|id| !id.is_empty())
+        .ok_or_else(|| AcpInitializeError::Protocol("reply has no sessionId".into()))?.to_owned();
+    let config_options = match result.get("configOptions") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items.clone(),
+        Some(_) => return Err(AcpInitializeError::Protocol("configOptions is not an array".into())),
+    };
+    Ok(AcpSessionCreation::Created { session_id, config_options })
+}
+
+/// Initialize one ACP child, gate scoped Relay MCP on negotiated capabilities,
+/// send `session/new` with the authorized `mcpServers` payload and return
+/// `sessionId` with `configOptions`. One shot: the child is always cleaned up.
+/// Later slices can compose this request with turns.
+pub fn create_session(
+    command: &mut Command,
+    cwd: &Path,
+    credentials: &crate::acp_mcp::ScopedRelayCredentials,
+    timeout: Duration,
+) -> Result<AcpSessionCreation, AcpInitializeError> {
+    if !cwd.is_absolute() { return Err(AcpInitializeError::Protocol("cwd must be an absolute path".into())); }
+    let child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
+        .map_err(|e| AcpInitializeError::Protocol(format!("cannot spawn child: {e}")))?;
+    let mut guard = ChildGuard::new(child);
+    let Some(mut stdin) = guard.child.stdin.take() else { return Err(AcpInitializeError::Protocol("child stdin is unavailable".into())); };
+    let Some(stdout) = guard.child.stdout.take() else { drop(stdin); return Err(AcpInitializeError::Protocol("child stdout is unavailable".into())); };
+    let (sender, receiver) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => { let _ = sender.send(Err("child closed stdout before replying".to_string())); break; }
+                Ok(_) => if sender.send(Ok(line)).is_err() { break; },
+                Err(e) => { let _ = sender.send(Err(format!("cannot read reply: {e}"))); break; }
+            }
+        }
+    });
+    let deadline = Instant::now().checked_add(timeout).unwrap_or_else(Instant::now);
+    let outcome = (|| -> Result<AcpSessionCreation, AcpInitializeError> {
+        let init = json!({"jsonrpc": "2.0", "id": REQUEST_ID, "method": "initialize", "params": {"protocolVersion": SUPPORTED_PROTOCOL_VERSION, "clientCapabilities": {}}});
+        write_request_line(&mut stdin, &init, "initialize")?;
+        let reply = read_reply_line(&receiver, deadline, timeout)?;
+        let initialization = parse_reply(&reply)?;
+        let mcp_servers = match crate::acp_mcp::session_mcp(&initialization.capabilities, credentials)
+            .map_err(|e| AcpInitializeError::Protocol(format!("scoped MCP unavailable: {e}")))? {
+            crate::acp_mcp::SessionMcp::Unsupported { reason } => return Ok(AcpSessionCreation::McpUnsupported { reason }),
+            crate::acp_mcp::SessionMcp::Supported { mcp_servers } => mcp_servers,
+        };
+        let request = json!({"jsonrpc": "2.0", "id": SESSION_NEW_ID, "method": "session/new", "params": {"cwd": cwd, "mcpServers": mcp_servers}});
+        write_request_line(&mut stdin, &request, "session/new")?;
+        let reply = read_reply_line(&receiver, deadline, timeout)?;
+        parse_new_session_reply(&reply)
+    })();
+    drop(stdin);
+    if matches!(outcome, Err(AcpInitializeError::Timeout { .. })) { guard.kill_and_wait(); } else { guard.finish(); }
+    let _ = reader.join();
+    outcome
+}
+
 /// A persistent ACP v1 session over one stdio child.
 ///
 /// A successful [`AcpSession::start`] keeps the initialized child and its
@@ -737,6 +836,9 @@ impl AcpSession {
         let request = json!({"jsonrpc": "2.0", "id": SESSION_NEW_ID, "method": "session/new", "params": {"cwd": cwd, "mcpServers": []}});
         self.write_json(&request).map_err(AcpTurnError::Io)?;
         let response = self.wait_response(SESSION_NEW_ID, "session/new", timeout)?;
+        if let Some((code, message)) = rpc_error_detail(&response) {
+            if is_authentication_required(code, &message) { return Err(AcpTurnError::AuthenticationRequired); }
+        }
         if let Some(message) = rpc_error_message(&response) { return Err(AcpTurnError::Protocol(format!("session/new failed: {message}"))); }
         let session_id = response.get("result").and_then(Value::as_object).and_then(|r| r.get("sessionId")).and_then(Value::as_str)
             .filter(|v| !v.is_empty()).ok_or_else(|| AcpTurnError::Protocol("session/new reply has no sessionId".into()))?.to_string();
@@ -853,6 +955,7 @@ impl AcpSession {
     }
 }
 
+#[derive(Debug)]
 pub struct AcpPromptTurn<'a> {
     session: &'a AcpSession,
     session_id: String,
@@ -860,6 +963,21 @@ pub struct AcpPromptTurn<'a> {
     cancel_requested: bool,
     cancel_sent: bool,
     outcome: Option<AcpTurnOutcome>,
+}
+
+fn rpc_error_detail(response: &Value) -> Option<(i64, String)> {
+    let error = response.get("error")?;
+    let code = error.get("code").and_then(Value::as_i64)?;
+    let message = error.get("message").and_then(Value::as_str).unwrap_or("no message");
+    Some((code, bounded_string(message, MAX_ERROR_BYTES)))
+}
+
+fn is_authentication_required(code: i64, message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    code == AUTHENTICATION_REQUIRED_CODE
+        || lower.contains("auth_required")
+        || lower.contains("authentication required")
+        || lower.contains("auth required")
 }
 
 fn rpc_error_message(response: &Value) -> Option<String> {
@@ -870,6 +988,9 @@ fn rpc_error_message(response: &Value) -> Option<String> {
 }
 
 fn outcome_from_response(response: &Value, cancel_requested: bool, stats: AcpStreamStats) -> AcpTurnOutcome {
+    if let Some((code, message)) = rpc_error_detail(response) {
+        if is_authentication_required(code, &message) { return AcpTurnOutcome::AuthenticationRequired { reason: message, stats }; }
+    }
     if let Some(reason) = rpc_error_message(response) { return AcpTurnOutcome::Failed { reason, stats }; }
     let Some(result) = response.get("result").and_then(Value::as_object) else {
         return AcpTurnOutcome::Failed { reason: "prompt response has no result object".into(), stats };
@@ -878,6 +999,10 @@ fn outcome_from_response(response: &Value, cancel_requested: bool, stats: AcpStr
         return AcpTurnOutcome::Failed { reason: "prompt response has no stopReason".into(), stats };
     };
     let stop_reason = bounded_string(stop_reason, MAX_TOOL_FIELD_BYTES);
+    let lower = stop_reason.to_ascii_lowercase();
+    if matches!(lower.as_str(), "auth_required" | "authentication_required") {
+        return AcpTurnOutcome::AuthenticationRequired { reason: format!("stopReason: {stop_reason}"), stats };
+    }
     if cancel_requested || stop_reason == "cancelled" {
         AcpTurnOutcome::Cancelled { stop_reason: Some(stop_reason), stats }
     } else {

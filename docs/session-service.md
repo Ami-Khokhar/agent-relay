@@ -11,7 +11,8 @@ Foreground only; nothing auto-starts it. No network listener, UI, or sandbox cla
   Only registry `command`+`args` launch; requests never supply command/args/env/prompt/model.
   Errors: `unknown_agent`, `cwd_not_allowed`, `unknown_session`, `unknown_op`,
   `unsupported_agent`, `agent_mismatch`, `workspace_mismatch`,
-  `acp_initialize_failed`, `unsupported_op`.
+  `acp_initialize_failed`, `missing_executable`, `capability_unavailable`,
+  `unsupported`, `authentication_required`, `unsupported_op`.
 - Binding: every session is bound to the owner, canonical workspace `cwd`, configured
   agent ID and session ID. `start` resolves `cwd` through the registry `allowedRoots`.
   Session ops accept optional `agentId`, `cwd` and `workspace`; a mismatch returns
@@ -29,16 +30,25 @@ Foreground only; nothing auto-starts it. No network listener, UI, or sandbox cla
 - No restart after service death: sessions are memory-only; a new service
   starts empty and respawns nothing.
 
-## Explicit ACP stdio test harness
-A session service started with `--acp-agent <agentId>` runs only that configured
-registry agent as a persistent ACP v1 stdio session. Without the flag every agent
-keeps the existing PTY behaviour; production harnesses are never enabled by
-default. Requests still name only `agentId` and `cwd`: the service launches the
-registry `command`+`args` with stdin/stdout pipes, no PTY, no shell, and sends
-ACP `initialize` once under a 5 second deadline. `start` returns
-`sessionId`, `pid`, `transport: "acp-stdio"`, `state: "initialized"` and
-`protocolVersion: 1`. The child and its pipes stay alive in the service after
-the client connection closes.
+## ACP stdio sessions
+A configured registry agent whose declared `harness` is `opencode` runs
+through the verified registered OpenCode profile (`opencode acp`, see
+[acp/opencode-chat.md](acp/opencode-chat.md)) for new sessions. A session
+service started with `--acp-agent <agentId>` opts another configured registry
+agent into ACP stdio mode using its registry `command`+`args`; remaining agents
+keep existing PTY behaviour. Requests still name only `agentId` and `cwd`: the service launches
+the resolved profile or registry command with stdin/stdout pipes, no PTY, no
+shell, and sends ACP `initialize` once under a 5 second deadline. `start`
+returns `sessionId`, `pid`, `transport: "acp-stdio"`, `state: "initialized"`,
+`protocolVersion: 1` and a `chat` availability object. For OpenCode, chat is
+offered only when initialization succeeds and advertises the required
+`loadSession` capability; missing executable returns `missing_executable`,
+unsupported/failed initialization or capabilities return `unsupported` or
+`capability_unavailable`, and an auth-required harness response maps to
+`authentication_required` pointing at `opencode auth login`. None of those
+errors starts a PTY fallback, reuses a live PTY conversation or launches a
+second child. The child and its pipes stay alive in the service after the
+client connection closes.
 - Reattach: a new client uses `list` or `read` on the same `sessionId`; the
   same pid, `transport: "acp-stdio"` and `state: "initialized"` remain and
   `initialize` is not sent again. `write` and `resize` return `unsupported_op`.
@@ -48,6 +58,6 @@ the client connection closes.
 - Close/reap: `stop` or `close` closes stdin, terminates the child if needed and
   reaps it. Later `list`/`read` report `state: "closed"`, `alive: false`; repeated
   `stop`/`close` is idempotent. A dead session can still be closed explicitly.
-- Non-goals: prompts, streaming, session setup beyond `initialize`, production
-  adapter enablement, persistence/resume, replay, arbitrary commands, public
-  listeners and GUI.
+- Non-goals: prompts/streaming over this socket, session setup beyond
+  `initialize`, PTY reuse, persistence/resume, replay, arbitrary commands,
+  public listeners and GUI.
