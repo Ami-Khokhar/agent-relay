@@ -431,6 +431,7 @@ pub fn submit_prepared(engine: &Arc<Engine>, state: &Path, registry: &[Value], r
             (None, None)
         };
     let read_only = ["research", "review"].contains(&attempt["purpose"].as_str().unwrap_or(""));
+    let is_handoff = request.starts_with("handoff:");
     let mut request = json!({"agentId":p["agentId"],"input":attempt["prompt"],"requestId":request_id,"sessionId":run});
     if read_only {
         request["readOnly"] = json!(true);
@@ -460,7 +461,7 @@ pub fn submit_prepared(engine: &Arc<Engine>, state: &Path, registry: &[Value], r
             return record_submission_unknown(state, run, id, task_id, &task);
         }
         SubmissionResponse::Refused => {
-            if request.starts_with("handoff:") {
+            if is_handoff {
                 if let Err(e) = rollback_refused_handoff(state, run, id, &task) {
                     return (500, json!({"error":"handoff_rollback_incomplete","message":e}));
                 }
