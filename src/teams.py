@@ -870,45 +870,77 @@ class TeamStore:
                 raise TeamError(404, "delivery_not_found", "Recipient delivery was not found")
             return db.execute("SELECT acknowledged FROM deliveries WHERE event_id=? AND recipient=?", (event_id, recipient)).fetchone()[0]
 
+    def _delivery_rows(self, db, recipient, limit=None, claimable_at=None):
+        # One conclusion set for the pending rows: a correlated EXISTS scanned every event per delivery.
+        sql = """SELECT e.*, d.receipt, d.lease_until,
+            c.thread_id IS NOT NULL AS concluded
+            FROM deliveries d JOIN events e ON e.id=d.event_id
+            LEFT JOIN (SELECT DISTINCT run_id, thread_id FROM events
+                       WHERE kind='conclusion' AND thread_id IS NOT NULL) c
+              ON c.run_id=e.run_id AND c.thread_id=e.thread_id
+            WHERE d.recipient=? AND d.acknowledged IS NULL"""
+        args = [recipient]
+        if claimable_at is not None:
+            sql += " AND (d.receipt IS NULL OR d.lease_until<=?)"
+            args.append(claimable_at)
+        if limit is None:
+            sql += " ORDER BY e.seq"
+        else:
+            sql += " ORDER BY e.created, e.id LIMIT ?"
+            args.append(limit)
+        rows = db.execute(sql, args).fetchall()
+        now = _now() if claimable_at is None else claimable_at
+        return [{"surface": "team", "id": r["id"], "threadId": r["thread_id"],
+                 "replyTo": None if r["thread_id"] == r["id"] else r["thread_id"],
+                 "author": r["actor"], "body": r["body"], "created": r["created"],
+                 "recipients": [recipient], "kind": r["kind"],
+                 "context": {"teamId": r["run_id"], "assignmentId": r["assignment_id"]},
+                 "status": "concluded" if r["concluded"] else "open",
+                 "state": "claimed" if r["receipt"] and r["lease_until"] > now else "pending"} for r in rows]
+
     def delivery_items(self, recipient, limit=None):
         with self._db(write=False) as db:
-            # One conclusion set for the pending rows: a correlated EXISTS scanned every event per delivery.
-            # Peek only needs the oldest `limit` team rows; claim still walks every pending row.
-            sql = """SELECT e.*, d.receipt, d.lease_until,
-                c.thread_id IS NOT NULL AS concluded
-                FROM deliveries d JOIN events e ON e.id=d.event_id
-                LEFT JOIN (SELECT DISTINCT run_id, thread_id FROM events
-                           WHERE kind='conclusion' AND thread_id IS NOT NULL) c
-                  ON c.run_id=e.run_id AND c.thread_id=e.thread_id
-                WHERE d.recipient=? AND d.acknowledged IS NULL"""
-            args = [recipient]
-            if limit is None:
-                sql += " ORDER BY e.seq"
-            else:
-                sql += " ORDER BY e.created, e.id LIMIT ?"
-                args.append(limit)
-            rows = db.execute(sql, args).fetchall()
-            now = _now()
-            return [{"surface": "team", "id": r["id"], "threadId": r["thread_id"],
-                     "replyTo": None if r["thread_id"] == r["id"] else r["thread_id"],
-                     "author": r["actor"], "body": r["body"], "created": r["created"],
-                     "recipients": [recipient], "kind": r["kind"],
-                     "context": {"teamId": r["run_id"], "assignmentId": r["assignment_id"]},
-                     "status": "concluded" if r["concluded"] else "open",
-                     "state": "claimed" if r["receipt"] and r["lease_until"] > now else "pending"} for r in rows]
+            return self._delivery_rows(db, recipient, limit=limit)
+
+    def _claim_in_tx(self, db, team_id, event_id, recipient, lease, now):
+        receipt = uuid.uuid4().hex
+        changed = db.execute("""UPDATE deliveries SET receipt=?, lease_until=?, ack_receipt=NULL
+            WHERE event_id=? AND recipient=? AND acknowledged IS NULL
+            AND (receipt IS NULL OR lease_until<=?)
+            AND EXISTS(SELECT 1 FROM events WHERE id=deliveries.event_id AND run_id=?)""",
+            (receipt, now + lease, event_id, recipient, now, team_id)).rowcount
+        return receipt if changed else None
 
     def claim_delivery(self, team_id, event_id, recipient, lease):
         if isinstance(lease, bool) or not isinstance(lease, (int, float)) or not math.isfinite(lease) or lease <= 0:
             return None
         with self._db() as db:
+            return self._claim_in_tx(db, team_id, event_id, recipient, lease, _now())
+
+    def claim_inbox(self, recipient, limit, lease, extra_items=(), claim_extra=None):
+        if isinstance(lease, bool) or not isinstance(lease, (int, float)) or not math.isfinite(lease) or lease <= 0:
+            return []
+        with self._db() as db:
             now = _now()
-            receipt = uuid.uuid4().hex
-            changed = db.execute("""UPDATE deliveries SET receipt=?, lease_until=?, ack_receipt=NULL
-                WHERE event_id=? AND recipient=? AND acknowledged IS NULL
-                AND (receipt IS NULL OR lease_until<=?)
-                AND EXISTS(SELECT 1 FROM events WHERE id=deliveries.event_id AND run_id=?)""",
-                (receipt, now + lease, event_id, recipient, now, team_id)).rowcount
-            return receipt if changed else None
+            items = self._delivery_rows(db, recipient, limit=limit, claimable_at=now) + list(extra_items)
+            items.sort(key=lambda item: (item["created"], item["surface"], str(item["id"])))
+            result = []
+            for item in items:
+                source = item["context"]["teamId" if item["surface"] == "team" else "slug"]
+                item = dict(item, sourceId=source)
+                if item["state"] != "pending":
+                    continue
+                if item["surface"] == "team":
+                    receipt = self._claim_in_tx(db, source, item["id"], recipient, lease, now)
+                else:
+                    receipt = claim_extra(source, item["id"], lease) if claim_extra else None
+                if receipt is None:
+                    continue
+                item.update(receipt=receipt, state="claimed")
+                result.append(item)
+                if len(result) == limit:
+                    break
+            return result
 
     def finish_delivery(self, team_id, event_id, recipient, receipt, action):
         if action not in ("ack", "release") or not isinstance(receipt, str) or not receipt:

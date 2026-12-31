@@ -18,21 +18,22 @@ def request(store, action, body):
             raise ValueError('Invalid limit or fields')
         if isinstance(lease, bool) or not isinstance(lease, int) or not 2 <= lease <= 300:
             raise ValueError('Invalid lease')
-        items = store.delivery_items(recipient, None if action == 'claim' else limit) + artifact_store.delivery_items('@' + recipient)
+        artifact_items = artifact_store.delivery_items('@' + recipient)
+        if action == 'claim':
+            result = store.claim_inbox(
+                recipient,
+                limit,
+                lease,
+                extra_items=artifact_items,
+                claim_extra=lambda source, event_id, l: artifact_store.claim_delivery(source, event_id, '@' + recipient, l),
+            )
+            return {'items': result}
+        items = store.delivery_items(recipient, limit) + artifact_items
         items.sort(key=lambda item: (item['created'], item['surface'], str(item['id'])))
         result = []
         for item in items:
             source = item['context']['teamId' if item['surface'] == 'team' else 'slug']
-            item = dict(item, sourceId=source)
-            if action == 'claim':
-                if item['state'] != 'pending':
-                    continue
-                adapter = store if item['surface'] == 'team' else artifact_store
-                receipt = adapter.claim_delivery(source, item['id'], recipient if item['surface'] == 'team' else '@' + recipient, lease)
-                if receipt is None:
-                    continue
-                item.update(receipt=receipt, state='claimed')
-            result.append(item)
+            result.append(dict(item, sourceId=source))
             if len(result) == limit:
                 break
         return {'items': result}

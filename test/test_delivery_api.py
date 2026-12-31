@@ -114,5 +114,39 @@ class DeliveryAPI(unittest.TestCase):
         self.assertEqual([item['id'] for item in peek['items']], [first])
 
 
+    def test_claim_limit_skips_active_leases_and_claims_next_pending_item(self):
+        run = self.store.create_run('Review', 'lead', [{'id': 'codex'}])
+        first = self.store.post_message(run['id'], 'lead', 'codex', 'First')
+        second = self.store.post_message(run['id'], 'lead', 'codex', 'Second')
+        third = self.store.post_message(run['id'], 'lead', 'codex', 'Third')
+        status, claim1 = self.call('claim', {'recipient': 'codex', 'limit': 1, 'lease': 60})
+        self.assertEqual(status, 200)
+        self.assertEqual([item['id'] for item in claim1['items']], [first])
+        status, claim2 = self.call('claim', {'recipient': 'codex', 'limit': 2, 'lease': 60})
+        self.assertEqual(status, 200)
+        self.assertEqual([item['id'] for item in claim2['items']], [second, third])
+        status, claim3 = self.call('claim', {'recipient': 'codex', 'limit': 5, 'lease': 60})
+        self.assertEqual(status, 200)
+        self.assertEqual(claim3['items'], [])
+
+    def test_concurrent_claims_with_limit_one_claim_distinct_items(self):
+        run = self.store.create_run('Review', 'lead', [{'id': 'codex'}])
+        first = self.store.post_message(run['id'], 'lead', 'codex', 'First')
+        second = self.store.post_message(run['id'], 'lead', 'codex', 'Second')
+        barrier = threading.Barrier(2)
+        claimed = []
+        def worker():
+            barrier.wait()
+            status, body = self.call('claim', {'recipient': 'codex', 'limit': 1, 'lease': 60})
+            self.assertEqual(status, 200)
+            claimed.append([item['id'] for item in body['items']])
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sorted(item for batch in claimed for item in batch), sorted([first, second]))
+
+
 if __name__ == '__main__':
     unittest.main()
