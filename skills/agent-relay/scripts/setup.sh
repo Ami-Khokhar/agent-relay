@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Idempotent setup for agent-relay.
 #
-# Locates or clones the source, verifies Python 3.9+, scaffolds the agent registry
+# Locates or clones the source, verifies Python 3.9+ when using the legacy Python
+# runtime, scaffolds the agent registry
 # from the example if missing, runs the self-test, and prints copy-paste MCP
 # registration for each client.
 #
@@ -61,20 +62,27 @@ elif [ -z "$RUNTIME" ] || [ "$RUNTIME" = auto ]; then
   fi
 fi
 
-# 1. Python 3.9+
-if ! command -v python3 >/dev/null 2>&1; then
+# 1. Python 3.9+ (required only for the legacy Python runtime)
+PYTHON=""
+if command -v python3 >/dev/null 2>&1; then
+  if PY_VERSION="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null)"; then
+    PY_MAJOR="${PY_VERSION%%.*}"
+    PY_MINOR="${PY_VERSION##*.}"
+    if [ "$PY_MAJOR" -gt 3 ] || { [ "$PY_MAJOR" -eq 3 ] && [ "$PY_MINOR" -ge 9 ]; }; then
+      PYTHON="$(command -v python3)"
+      echo "python $PY_VERSION ok ($PYTHON)"
+    elif [ "$RUNTIME" = python ]; then
+      echo "error: Python 3.9 or newer is required; found $(python3 --version 2>&1)." >&2
+      exit 1
+    fi
+  elif [ "$RUNTIME" = python ]; then
+    echo "error: Python 3.9 or newer is required; python3 failed to run." >&2
+    exit 1
+  fi
+elif [ "$RUNTIME" = python ]; then
   echo "error: Python 3.9 or newer is required but 'python3' was not found." >&2
   exit 1
 fi
-PY_VERSION="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
-PY_MAJOR="${PY_VERSION%%.*}"
-PY_MINOR="${PY_VERSION##*.}"
-if [ "$PY_MAJOR" -lt 3 ] || { [ "$PY_MAJOR" -eq 3 ] && [ "$PY_MINOR" -lt 9 ]; }; then
-  echo "error: Python 3.9 or newer is required; found $(python3 --version 2>&1)." >&2
-  exit 1
-fi
-PYTHON="$(command -v python3)"
-echo "python $PY_VERSION ok ($PYTHON)"
 
 # 2. Locate or clone the source. The default target is a stable per-user path so running
 #    the skill from an unrelated project does not clone into that project.
@@ -95,7 +103,12 @@ fi
 SRC="$(cd "$SRC" && pwd)"
 echo "source: $SRC"
 
-if [ ! -f "$SRC/src/server.py" ] || [ ! -f "$SRC/src/mcp_server.py" ]; then
+if [ "$RUNTIME" = python ]; then
+  if [ ! -f "$SRC/src/server.py" ] || [ ! -f "$SRC/src/mcp_server.py" ]; then
+    echo "error: $SRC does not look like an agent-relay checkout." >&2
+    exit 1
+  fi
+elif [ ! -f "$SRC/config/agents.example.json" ]; then
   echo "error: $SRC does not look like an agent-relay checkout." >&2
   exit 1
 fi
@@ -120,8 +133,12 @@ fi
 # Offer the one-step default only on a fresh install. Existing installations
 # retain their prior behavior until the owner chooses to configure preferences.
 if [ "$FIRST_INSTALL" = "1" ] && [ -z "${AGENT_RELAY_PARENT_TASK_ID:-}" ]; then
-  if ! "$PYTHON" -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import preferences_cli; preferences_cli.wizard(initial=True)' "$SRC/src"; then
-    echo "warning: preferences setup was skipped; run agent-relay preferences configure later" >&2
+  if [ -n "$PYTHON" ] && [ -f "$SRC/src/preferences_cli.py" ]; then
+    if ! "$PYTHON" -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import preferences_cli; preferences_cli.wizard(initial=True)' "$SRC/src"; then
+      echo "warning: preferences setup was skipped; run agent-relay preferences configure later" >&2
+    fi
+  else
+    echo "preferences: run agent-relay preferences configure after installing the service"
   fi
 fi
 
@@ -130,10 +147,14 @@ fi
 #    wait. Such a caller sets AGENT_RELAY_SKIP_SELF_TEST=1.
 if [ "${AGENT_RELAY_SKIP_SELF_TEST:-0}" = "1" ]; then
   echo "self-test skipped (AGENT_RELAY_SKIP_SELF_TEST=1)"
-elif ( cd "$SRC" && python3 -W ignore::ResourceWarning -m unittest discover -s test -p 'test_*.py' >/dev/null 2>&1 ); then
-  echo "self-test passed"
+elif [ -n "$PYTHON" ]; then
+  if ( cd "$SRC" && "$PYTHON" -W ignore::ResourceWarning -m unittest discover -s test -p 'test_*.py' >/dev/null 2>&1 ); then
+    echo "self-test passed"
+  else
+    echo "warning: self-test did not pass; inspect with: cd \"$SRC\" && python3 -m unittest discover -s test -p 'test_*.py'"
+  fi
 else
-  echo "warning: self-test did not pass; inspect with: cd \"$SRC\" && python3 -m unittest discover -s test -p 'test_*.py'"
+  echo "self-test skipped (python3 not found; native runtime)"
 fi
 
 # 5. Optionally link the skill into each client's skill directory.
@@ -168,12 +189,18 @@ MCP_CMD="\"$MCP_PROGRAM\" \"$MCP_ARG\""
 # Artifacts are an HTTP surface, not an MCP server, so they get a URL block
 # beside the MCP registration instead of a client entry. A checkout without the
 # service still says where its state lives instead of omitting the feature.
-if [ -f "$SRC/src/artifact_server.py" ]; then
+if [ "$RUNTIME" = native ]; then
+  ARTIFACTS_BLOCK="Artifacts (HTML review pages; no MCP registration):
+  URL: http://127.0.0.1:43126   content: http://127.0.0.1:43127
+  state: ${XDG_STATE_HOME:-$HOME/.local/state}/agent-relay/artifacts
+  start now: $HOME/.local/share/agent-relay-native/artifactd serve
+  keep it running: bash $SRC/scripts/install-service.sh"
+elif [ -f "$SRC/src/artifact_server.py" ]; then
   ARTIFACTS_BLOCK="Artifacts (HTML review pages; no MCP registration):
   URL: http://127.0.0.1:43126   content: http://127.0.0.1:43127
   state: ${XDG_STATE_HOME:-$HOME/.local/state}/agent-relay/artifacts
   start now: $PYTHON $SRC/src/artifact_server.py
-  keep it running: bash $SRC/scripts/install-service.sh"
+  keep it running: bash $SRC/scripts/install-service.sh --python"
 else
   ARTIFACTS_BLOCK="Artifacts (HTML review pages; no MCP registration):
   not in this checkout ($SRC/src/artifact_server.py is missing); refresh it to add them.
