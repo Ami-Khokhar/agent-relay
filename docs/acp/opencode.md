@@ -2,8 +2,8 @@
 
 Evidence for issue #987 under epic #984. Observed on 2026-12-31 20:30–20:33 IST
 on macOS from revision `36ea8e63` against installed `opencode v2.5.1`. This note
-records compatibility facts only. It adds no production registration and no
-Relay path that launches OpenCode.
+records compatibility facts only. Production registration of the verified
+`opencode acp` launch is documented in [opencode-chat](opencode-chat.md) (#993).
 
 ## CLI and launch
 

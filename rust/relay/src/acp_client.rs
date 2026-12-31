@@ -223,6 +223,7 @@ pub struct AcpStreamStats {
 pub enum AcpTurnOutcome {
     Completed { stop_reason: String, stats: AcpStreamStats },
     Cancelled { stop_reason: Option<String>, stats: AcpStreamStats },
+    AuthenticationRequired { reason: String, stats: AcpStreamStats },
     Failed { reason: String, stats: AcpStreamStats },
 }
 
@@ -234,6 +235,7 @@ pub enum AcpTurnError {
     SessionAlreadyUsed,
     DuplicateSubmit { idempotency_key: String },
     InvalidCwd,
+    AuthenticationRequired,
     TimedOut { phase: &'static str, timeout: Duration },
     Io(String),
     Protocol(String),
@@ -833,6 +835,7 @@ impl AcpSession {
         let request = json!({"jsonrpc": "2.0", "id": SESSION_NEW_ID, "method": "session/new", "params": {"cwd": cwd, "mcpServers": []}});
         self.write_json(&request).map_err(AcpTurnError::Io)?;
         let response = self.wait_response(SESSION_NEW_ID, "session/new", timeout)?;
+        if rpc_error_is_auth_required(&response) { return Err(AcpTurnError::AuthenticationRequired); }
         if let Some(message) = rpc_error_message(&response) { return Err(AcpTurnError::Protocol(format!("session/new failed: {message}"))); }
         let session_id = response.get("result").and_then(Value::as_object).and_then(|r| r.get("sessionId")).and_then(Value::as_str)
             .filter(|v| !v.is_empty()).ok_or_else(|| AcpTurnError::Protocol("session/new reply has no sessionId".into()))?.to_string();
@@ -965,7 +968,18 @@ fn rpc_error_message(response: &Value) -> Option<String> {
     Some(bounded_string(&format!("JSON-RPC error {code}: {message}"), MAX_ERROR_BYTES))
 }
 
+fn rpc_error_is_auth_required(response: &Value) -> bool {
+    let Some(error) = response.get("error") else { return false; };
+    if error.get("code").and_then(Value::as_i64) == Some(-32000) { return true; }
+    let text = error.get("message").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+    text.contains("auth_required") || text.contains("authentication required") || text.contains("auth required")
+}
+
 fn outcome_from_response(response: &Value, cancel_requested: bool, stats: AcpStreamStats) -> AcpTurnOutcome {
+    if rpc_error_is_auth_required(response) {
+        let reason = rpc_error_message(response).unwrap_or_else(|| "authentication required".into());
+        return AcpTurnOutcome::AuthenticationRequired { reason, stats };
+    }
     if let Some(reason) = rpc_error_message(response) { return AcpTurnOutcome::Failed { reason, stats }; }
     let Some(result) = response.get("result").and_then(Value::as_object) else {
         return AcpTurnOutcome::Failed { reason: "prompt response has no result object".into(), stats };
@@ -974,6 +988,10 @@ fn outcome_from_response(response: &Value, cancel_requested: bool, stats: AcpStr
         return AcpTurnOutcome::Failed { reason: "prompt response has no stopReason".into(), stats };
     };
     let stop_reason = bounded_string(stop_reason, MAX_TOOL_FIELD_BYTES);
+    let lower = stop_reason.to_ascii_lowercase();
+    if matches!(lower.as_str(), "auth_required" | "authentication_required") {
+        return AcpTurnOutcome::AuthenticationRequired { reason: format!("stopReason: {stop_reason}"), stats };
+    }
     if cancel_requested || stop_reason == "cancelled" {
         AcpTurnOutcome::Cancelled { stop_reason: Some(stop_reason), stats }
     } else {

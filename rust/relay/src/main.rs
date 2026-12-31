@@ -32,6 +32,8 @@ mod events;
 mod feedback;
 mod file_lock;
 mod history_git;
+#[allow(dead_code)]
+mod harness_profile;
 mod harness_setup;
 mod peer_delivery;
 mod peers;
