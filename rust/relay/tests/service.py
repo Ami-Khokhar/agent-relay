@@ -5544,6 +5544,76 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(got['currentRevision']['text'], 'run A text')
 
 
+    # --- #1004 project decisions ---
+    def _project(self, name):
+        status, created = self.request('POST', '/v1/projects', {'name': name})
+        self.assertEqual(status, 201, created)
+        return created['project']['id']
+
+    def _participant(self, project_id, participant_id):
+        status, added = self.request('POST', '/v1/projects/%s/participants' % project_id,
+                                     {'participantId': participant_id})
+        self.assertEqual(status, 201, added)
+        return added['token']
+
+    def test_project_decisions_exact_pending_idempotent_restart_and_membership(self):
+        project_a = self._project('Decisions A')
+        project_b = self._project('Decisions B')
+        solo = self._participant(project_a, 'solo')
+        peer = self._participant(project_a, 'peer')
+        outsider = self._participant(project_b, 'outsider')
+        base_a = '/v1/projects/%s/decisions' % project_a
+        base_b = '/v1/projects/%s/decisions' % project_b
+        question = '  First line\nSecond line — café 🚀  '
+        body = {'requestId': 'req-1', 'question': question,
+                'options': ['Ship it', 'Hold  '], 'contextRefs': ['issue:1004', 'docs/plan.md']}
+        status, created = self.request('POST', base_a, body, token=solo)
+        self.assertEqual(status, 201, created)
+        decision = created['decision']
+        self.assertEqual(decision['projectId'], project_a)
+        self.assertEqual(decision['requestId'], 'req-1')
+        self.assertEqual(decision['question'], question)
+        self.assertEqual(decision['options'], ['Ship it', 'Hold  '])
+        self.assertEqual(decision['contextRefs'], ['issue:1004', 'docs/plan.md'])
+        self.assertEqual((decision['author'], decision['authorKind'], decision['status'], decision['revision']),
+                         ('solo', 'agent', 'pending', 1))
+        # Same ID and payload is idempotent; conflicting reuse fails.
+        status, replay = self.request('POST', base_a, body, token=solo)
+        self.assertEqual(status, 200, replay)
+        self.assertTrue(replay['idempotent'])
+        self.assertEqual(replay['decision'], decision)
+        status, conflict = self.request('POST', base_a, dict(body, question='Changed'), token=solo)
+        self.assertEqual((status, conflict['error']), (409, 'request_id_conflict'))
+        status, owner_conflict = self.request('POST', base_a, body, token=TOKEN)
+        self.assertEqual(status, 409, owner_conflict)
+        # Two peers with equal text and different IDs both survive.
+        status, peer_created = self.request('POST', base_a, {'requestId': 'req-2', 'question': question}, token=peer)
+        self.assertEqual(status, 201, peer_created)
+        for token in (TOKEN, solo, peer):
+            status, listed = self.request('GET', base_a, token=token)
+            self.assertEqual(status, 200, listed)
+            self.assertEqual([d['requestId'] for d in listed['decisions']], ['req-1', 'req-2'])
+            self.assertEqual(listed['decisions'][0]['question'], question)
+        # A member of another project cannot read or post; a forged author is refused.
+        self.assertEqual(self.request('GET', base_a, token=outsider)[0], 403)
+        self.assertEqual(self.request('POST', base_a, {'requestId': 'x', 'question': 'q'}, token=outsider)[0], 403)
+        self.assertEqual(self.request('GET', base_b, token=solo)[0], 403)
+        self.assertEqual(self.request('POST', base_a, dict(body, requestId='x', author='owner'), token=solo)[0], 400)
+        self.assertEqual(self.request('POST', '/v1/projects/%s/participants' % project_a,
+                                      {'participantId': 'another'}, token=solo)[0], 403)
+        # Pending work and membership survive restart; reads are exact after reopen.
+        self.stop()
+        self.start()
+        status, after = self.request('GET', base_a, token=peer)
+        self.assertEqual(status, 200, after)
+        self.assertEqual([d['requestId'] for d in after['decisions']], ['req-1', 'req-2'])
+        self.assertEqual(after['decisions'][0]['question'], question)
+        self.assertEqual(after['decisions'][0]['status'], 'pending')
+        status, one = self.request('GET', base_a + '/req-1', token=solo)
+        self.assertEqual(status, 200, one)
+        self.assertEqual(one['decision'], decision)
+
+
 LEGACY_SECRET = 'synthetic-legacy-token-D1-702-marker'
 LEGACY_DEFAULT = {'profile': 'medium', 'mode': 'balanced', 'concurrency': 3,
                   'maxTasks': 6, 'maxDepth': 1, 'timeoutMs': 900000,

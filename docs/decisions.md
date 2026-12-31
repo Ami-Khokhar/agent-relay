@@ -1053,3 +1053,11 @@ remain maintainer responsibilities.
 **Decision:** Projects are rows in `teams.sqlite3` keyed by a stable ID (caller-supplied or generated), scoped to the local `owner`, with `name`, optional `parent_id`, and timestamps. Owner-only routes create, list, read, rename and move them. Reads compute a display path from the parent chain and return the IDs along it. Moves reject self-parenting, descendant cycles and parents owned by another scope. Flat `projectId` values already present in `events.sqlite3` or `peers.sqlite3` stay readable as legacy root projects and usable as parents without rewriting those stores. Nesting is a display placement and grants no permission.
 
 **Consequence:** Later project participants, decisions and composer views reuse these stable IDs and parent paths. A project cannot grant a participant access to a parent or sibling, and no new agent tools are introduced by placement.
+
+## Project decisions bind exact wording to an authenticated project participant
+
+**Context:** #1004 needed decisions raised without a team lead or a per-run role, while keeping project identity from #1005 and refusing forged authors or cross-project reads.
+
+**Decision:** `rust/relay/src/project_decisions.rs` adds explicit project participants and hashed one-time project credentials plus a `project_decisions` table in `teams.sqlite3`. The owner adds participants; each participant token authorizes only its own project. Create accepts only `requestId`, exact `question`, optional `options` and `contextRefs`. The author and kind (`owner`/`human` or participant/`agent`) are derived from authentication and never from the body. The same request ID and payload from the same author is idempotent; any conflict returns `409 request_id_conflict` without overwriting. Reads return pending decisions to the owner and members of that project only.
+
+**Consequence:** A solo agent and peers can raise exact pending decisions without a lead, decisions and credentials survive restart, and nested placement conveys no read or write access. Resolution, delivery and agent tools remain separate follow-ups.
