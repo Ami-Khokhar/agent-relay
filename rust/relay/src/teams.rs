@@ -429,6 +429,9 @@ pub fn owner_route(
         {
             crate::shared_requests::route_owner(method, path, body, state)
         }
+        [id, "threads", thread, "messages"] if !id.is_empty() && !thread.is_empty() => {
+            crate::team_messages::route(method, path, query, body, state)
+        }
         [id, action @ ("phase" | "close" | "reopen")] if !id.is_empty() => {
             crate::team_lifecycle::route(method, id, action, body, state)
         }

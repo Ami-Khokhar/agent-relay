@@ -128,6 +128,7 @@ Read the matching prose section below before changing the named paths.
 | D119 | accepted | One diagnostics view separates caller, daemon and worker with a stable recovery action | `rust/relay/src/diagnostics.rs` |
 | D120 | accepted | Team task identity stays stable across attempts; only one generation may commit, and unknown outcomes stay uncertain | `docs/team-recovery.md` |
 | D121 | accepted | ACP initialization uses a minimal stdio client over existing serde_json and trusts only advertised capabilities | `rust/relay/src/acp_client.rs`, `docs/acp/rust-sdk.md` |
+| D122 | accepted | Team-visible discussion threads are explicit, stored, and never copied to inboxes | `rust/relay/src/team_messages.rs` |
 ## Team task identity is stable across attempts, and only the current generation commits
 
 **Context:** Work order 02B (#855) needs recovery, checkpoints, snapshots and lead-replacement notices (#879–#882) built on one foundation. Before #878 the native relay had no durable way to say which attempt was authorized after a retry or handoff, outcome was conflated with lifecycle status, and a late result from an old attempt could overwrite a successor because commit paths were bare updates. A lost connection also looked indistinguishable from a confirmed failure.
@@ -1061,3 +1062,11 @@ remain maintainer responsibilities.
 **Decision:** Membership lives in `project_participants`; adding a member mints a hashed project-scoped credential in `project_credentials`, and removing deletes both rows without touching decisions, threads, authors, links or deliveries. A credential reaches only its own project's read and inbox routes. The owner sends explicit project deliveries to one or all current participants. Team runs and sessions are attached as `project_links` references only: linking validates the referenced ID, grants no access to it, and does not alter team execution, dispatch, messages or permissions.
 
 **Consequence:** Membership changes preserve existing record IDs and wording. A removed member's old credential is refused on project and inbox reads, broadcast deliveries exclude removed members, and separately authorized team access still works when project membership is removed. No sibling, parent or linked resource becomes implicitly visible.
+
+## Team-visible discussion threads are explicit, stored, and never copied to inboxes
+
+**Context:** Team threads existed only as an addressing convenience: a discussion was visible through deliveries and filtered views, so a participant could not read a whole thread it was not addressed in, and there was no durable distinction between an addressed message and a run-wide discussion (#947, part of #720).
+
+**Decision:** Native team events gain a `visibility` column (`direct` or `team`, default `direct`, migrated additively). A `team` post names no recipient, request kind, or reply link, creates no deliveries and no wake, and is read through `GET /v1/teams/{run}/threads/{threadId}/messages` with exclusive `seq` keyset pagination. Any participant of the run may start or reply in a team-visible thread; the author is derived from the credential. Direct messages keep their addressed filtering, deliveries, and request resolution, and a thread read shows a participant only team messages plus direct messages where it is actor or recipient (`404 thread_not_found` when nothing is visible).
+
+**Consequence:** Team discussion is stored once and read on demand instead of being copied into every inbox; notification and fan-out for team threads remain the separate #949 change, and MCP access remains #950. The owner-only credential mint accepts `scope: "read_only"` so a read-only credential can be exercised and refused on the thread routes without a dispatched task.

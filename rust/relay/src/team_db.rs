@@ -170,7 +170,10 @@ fn ensure_event_columns(db: &Connection) -> rusqlite::Result<()> {
         return Ok(());
     }
     let current = table_columns(db, "events")?;
-    if current.iter().any(|c| c == "request_kind") && current.iter().any(|c| c == "reply_to") {
+    if current.iter().any(|c| c == "request_kind")
+        && current.iter().any(|c| c == "reply_to")
+        && current.iter().any(|c| c == "visibility")
+    {
         return Ok(());
     }
     db.execute_batch("BEGIN IMMEDIATE")?;
@@ -183,6 +186,19 @@ fn ensure_event_columns(db: &Connection) -> rusqlite::Result<()> {
             )?;
             if !present {
                 db.execute(&format!("ALTER TABLE events ADD COLUMN {name} TEXT"), [])?;
+            }
+        }
+        {
+            let present: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('events') WHERE name='visibility')",
+                [],
+                |r| r.get(0),
+            )?;
+            if !present {
+                db.execute(
+                    "ALTER TABLE events ADD COLUMN visibility TEXT NOT NULL DEFAULT 'direct'",
+                    [],
+                )?;
             }
         }
         db.execute(
@@ -301,6 +317,9 @@ mod tests {
                 ("q".to_string(), Some("question".to_string())),
             ]
         );
+        // Legacy rows read as direct-visible (#947); migration is idempotent.
+        let visibility: String = db.query_row("SELECT visibility FROM events WHERE id='q'", [], |r| r.get(0)).unwrap();
+        assert_eq!(visibility, "direct");
         drop(db);
         open_write(&path).unwrap();
         std::fs::remove_dir_all(dir).unwrap();

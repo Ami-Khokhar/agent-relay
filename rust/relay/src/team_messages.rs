@@ -28,6 +28,108 @@ struct ReplyTarget {
     request_kind: Option<String>,
 }
 
+const DISCUSSION_KINDS: &[&str] = &[
+    "message",
+    "question",
+    "proposal",
+    "challenge",
+    "request",
+    "advice",
+    "blocker",
+    "review_request",
+];
+
+fn event_rows(
+    db: &rusqlite::Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    let mut stmt = db.prepare(sql)?;
+    let names: Vec<String> = stmt.column_names().iter().map(|x| x.to_string()).collect();
+    let mut rows = stmt.query(params)?;
+    let mut events = vec![];
+    while let Some(row) = rows.next()? {
+        let mut obj = Map::new();
+        for (i, n) in names.iter().enumerate() {
+            let v = match row.get_ref(i)? {
+                ValueRef::Null => Value::Null,
+                ValueRef::Integer(v) => json!(v),
+                ValueRef::Real(v) => json!(v),
+                ValueRef::Text(v) => json!(String::from_utf8_lossy(v)),
+                ValueRef::Blob(_) => Value::Null,
+            };
+            obj.insert(n.clone(), v);
+        }
+        obj.entry("visibility".to_string()).or_insert_with(|| json!("direct"));
+        events.push(Value::Object(obj));
+    }
+    Ok(events)
+}
+
+fn check_limits(
+    db: &rusqlite::Connection,
+    id: &str,
+    closed: i64,
+    limits: &str,
+    created: f64,
+    window: Option<f64>,
+) -> Result<Option<(u16, Value)>, Box<dyn std::error::Error>> {
+    if closed != 0 {
+        return Ok(Some(err(409, "run_closed", "Closed team runs cannot be changed")));
+    }
+    let limits: Value = serde_json::from_str(limits)?;
+    if limits["max_elapsed_seconds"]
+        .as_f64()
+        .is_some_and(|v| now() - window.unwrap_or(created) >= v)
+    {
+        return Ok(Some(err(409, "time_limit", "Team run elapsed-time limit has been reached")));
+    }
+    let count: i64 = db.query_row("SELECT count(*) FROM events WHERE run_id=? AND kind IN ('message','question','proposal','challenge','request','advice','blocker','review_request')", [id], |r| r.get(0))?;
+    if limits["max_messages"].as_i64().is_some_and(|v| count >= v) {
+        return Ok(Some(err(
+            409,
+            "message_limit",
+            "Team run message limit has been reached",
+        )));
+    }
+    Ok(None)
+}
+
+/// The canonical thread for a team-visible target event, or None when the
+/// target is missing, direct, or its root is not team-visible (#947).
+fn canonical_team_thread(
+    db: &rusqlite::Connection,
+    id: &str,
+    thread_id: &str,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let target: Option<(Option<String>, String)> = db
+        .query_row("SELECT thread_id, visibility FROM events WHERE run_id=? AND id=?", params![id, thread_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((target_thread, target_visibility)) = target else {
+        return Ok(None);
+    };
+    if target_visibility != "team" {
+        return Ok(None);
+    }
+    let canonical = target_thread
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| thread_id.to_string());
+    let root_visibility: Option<String> = db.query_row("SELECT visibility FROM events WHERE run_id=? AND id=?", params![id, canonical], |r| r.get(0)).optional()?;
+    if root_visibility.as_deref() != Some("team") {
+        return Ok(None);
+    }
+    Ok(Some(canonical))
+}
+
+fn discussion_kind(body: &Value) -> Result<&str, (u16, Value)> {
+    let kind = match body.get("kind") {
+        None | Some(Value::Null) => "message",
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => "",
+    };
+    if DISCUSSION_KINDS.contains(&kind) { Ok(kind) } else { Err(err(400, "invalid_message", "Message body and supported kind are required")) }
+}
+
 fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -52,20 +154,26 @@ pub fn route_as(
     actor: &str,
 ) -> (u16, Value) {
     let parts: Vec<_> = path.trim_start_matches("/v1/teams/").split('/').collect();
-    if parts.len() != 2 {
-        return (404, json!({"error":"not_found"}));
-    }
-    let (id, action) = (parts[0], parts[1]);
-    if id.trim().is_empty() {
+    let (id, action, thread_param): (&str, &str, Option<String>) = match parts.as_slice() {
+        [id, action] => (id, action, None),
+        [id, "threads", thread, "messages"] => (id, "thread-messages", Some((*thread).to_string())),
+        _ => return (404, json!({"error":"not_found"})),
+    };
+    if id.trim().is_empty()
+        || thread_param.as_deref().is_some_and(|t| t.trim().is_empty())
+    {
         return err(
             400,
             "invalid_id",
             "Run, actor, participant, assignment, and thread IDs must be nonempty strings",
         );
     }
-    if (matches!(action, "inbox" | "requests") && method != "GET")
-        || (!matches!(action, "inbox" | "requests") && method != "POST")
-    {
+    let method_ok = match action {
+        "inbox" | "requests" => method == "GET",
+        "thread-messages" => matches!(method, "GET" | "POST"),
+        _ => method == "POST",
+    };
+    if !method_ok {
         return (405, json!({"error":"method_not_allowed"}));
     }
     if action == "inbox"
@@ -87,11 +195,16 @@ pub fn route_as(
         Err(_) => return err(404, "run_not_found", "Team run was not found"),
     };
     let result = (|| -> Result<(u16, Value), Box<dyn std::error::Error>> {
-        db.execute_batch(if matches!(action, "inbox" | "requests") {
-            "BEGIN"
-        } else {
-            "BEGIN IMMEDIATE"
-        })?;
+        db.execute_batch(
+            if action == "inbox"
+                || action == "requests"
+                || (action == "thread-messages" && method == "GET")
+            {
+                "BEGIN"
+            } else {
+                "BEGIN IMMEDIATE"
+            },
+        )?;
         let run: Option<(String, i64, String, f64, Option<f64>)> = db
             .query_row(
                 "SELECT lead,closed,limits,created,window_started FROM runs WHERE id=?",
@@ -113,6 +226,73 @@ pub fn route_as(
                 "not_participant",
                 "Actor is not a participant in this run",
             ));
+        }
+        if action == "thread-messages" {
+            let thread_id = thread_param.as_deref().unwrap_or("");
+            let visible = if actor == lead {
+                "(?3 IS NOT NULL)".to_string()
+            } else {
+                "(e.visibility='team' OR e.actor=?3 OR e.recipient=?3)".to_string()
+            };
+            if method == "GET" {
+                let page = |raw: Option<&String>, lo: i64, hi: i64| raw.and_then(|v| v.parse::<i64>().ok()).filter(|v| *v >= lo && *v <= hi);
+                let after = match query.get("after") {
+                    None => 0,
+                    raw => match page(raw, 0, i64::MAX) {
+                        Some(v) => v,
+                        None => return Ok(err(400, "invalid_pagination", "after must be an integer >= 0 and limit an integer 1..200")),
+                    },
+                };
+                let limit = match query.get("limit") {
+                    None => 50,
+                    raw => match page(raw, 1, 200) {
+                        Some(v) => v,
+                        None => return Ok(err(400, "invalid_pagination", "after must be an integer >= 0 and limit an integer 1..200")),
+                    },
+                };
+                let count_sql = format!("SELECT count(*) FROM events e WHERE e.run_id=?1 AND (e.id=?2 OR e.thread_id=?2) AND {visible}");
+                let visible_count: i64 = db.query_row(&count_sql, params![id, thread_id, actor], |r| r.get(0))?;
+                if visible_count == 0 {
+                    return Ok(err(404, "thread_not_found", "Thread was not found in this run"));
+                }
+                let sql = format!("SELECT e.* FROM events e WHERE e.run_id=?1 AND (e.id=?2 OR e.thread_id=?2) AND e.seq>?4 AND {visible} ORDER BY e.seq ASC LIMIT ?5");
+                let fetched = event_rows(&db, &sql, params![id, thread_id, actor, after, limit + 1])?;
+                let has_more = fetched.len() as i64 > limit;
+                let messages: Vec<Value> = fetched.into_iter().take(limit as usize).collect();
+                let next_after = messages.last().and_then(|m| m["seq"].as_i64());
+                return Ok((
+                    200,
+                    json!({"threadId":thread_id,"messages":messages,"nextAfter":next_after,"hasMore":has_more}),
+                ));
+            }
+            for k in ["actor", "author", "recipientId", "visibility", "requestKind", "replyTo"] {
+                if body.get(k).is_some_and(|v| !v.is_null()) {
+                    return Ok(err(400, "invalid_request", "Thread replies are team-visible discussion only"));
+                }
+            }
+            let Some(text) = body.get("body").and_then(Value::as_str) else {
+                return Ok((400, json!({"error":"invalid_request"})));
+            };
+            if text.trim().is_empty() {
+                return Ok(err(400, "invalid_message", "Message body and supported kind are required"));
+            }
+            let kind = match discussion_kind(body) {
+                Ok(k) => k,
+                Err(e) => return Ok(e),
+            };
+            if let Some(limited) = check_limits(&db, id, closed, &limits, created, window)? {
+                return Ok(limited);
+            }
+            let Some(canonical) = canonical_team_thread(&db, id, thread_id)? else {
+                return Ok(err(404, "thread_not_found", "Thread was not found in this run"));
+            };
+            let eid = uuid::Uuid::new_v4().simple().to_string();
+            let time = now();
+            db.execute("INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created,request_kind,reply_to,visibility) VALUES(?,?,?,?,NULL,?,NULL,?,?,NULL,NULL,'team')", params![eid,id,kind,actor,canonical,text.trim(),time])?;
+            db.execute("UPDATE runs SET updated=? WHERE id=?", params![time, id])?;
+            let message = event_rows(&db, "SELECT * FROM events WHERE run_id=? AND id=?", params![id, eid])?.pop().unwrap_or(Value::Null);
+            db.execute_batch("COMMIT")?;
+            return Ok((200, json!({"ok":true,"wake":[],"message":message})));
         }
         if action == "requests" {
             let visible = if actor == lead {
@@ -206,6 +386,66 @@ pub fn route_as(
         if action != "messages" {
             return Ok((404, json!({"error":"not_found"})));
         }
+        let visibility = match body.get("visibility") {
+            None | Some(Value::Null) => "direct",
+            Some(Value::String(s)) if s == "direct" => "direct",
+            Some(Value::String(s)) if s == "team" => "team",
+            _ => return Ok(err(400, "invalid_visibility", "Visibility must be direct or team")),
+        };
+        if visibility == "team" {
+            for k in ["recipientId", "requestKind", "replyTo"] {
+                if body.get(k).is_some_and(|v| !v.is_null()) {
+                    return Ok(err(400, "invalid_request", "Team-visible messages take no recipient, request kind, or reply target"));
+                }
+            }
+            let Some(text) = body.get("body").and_then(Value::as_str) else {
+                return Ok((400, json!({"error":"invalid_request"})));
+            };
+            for k in ["threadId", "assignmentId"] {
+                if body.get(k).is_some_and(|v| !v.is_null() && !v.is_string()) {
+                    return Ok((400, json!({"error":"invalid_request"})));
+                }
+            }
+            let thread = body.get("threadId").and_then(Value::as_str);
+            let assignment = body.get("assignmentId").and_then(Value::as_str);
+            if text.trim().is_empty()
+                || thread.is_some_and(|v| v.trim().is_empty())
+                || assignment.is_some_and(|v| v.trim().is_empty())
+            {
+                return Ok(err(400, "invalid_id", "Run, actor, participant, assignment, and thread IDs must be nonempty strings"));
+            }
+            let kind = match discussion_kind(body) {
+                Ok(k) => k,
+                Err(e) => return Ok(e),
+            };
+            if let Some(limited) = check_limits(&db, id, closed, &limits, created, window)? {
+                return Ok(limited);
+            }
+            if let Some(a) = assignment {
+                let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM assignments WHERE run_id=? AND id=?)", params![id, a], |r| r.get(0))?;
+                if !exists {
+                    return Ok(err(404, "assignment_not_found", "Assignment was not found in this run"));
+                }
+            }
+            let effective_thread: Option<String> = match thread {
+                None => None,
+                Some(t) => match canonical_team_thread(&db, id, t)? {
+                    Some(c) => Some(c),
+                    None => return Ok(err(404, "thread_not_found", "Thread was not found in this run")),
+                },
+            };
+            let eid = uuid::Uuid::new_v4().simple().to_string();
+            let time = now();
+            let thread_value = effective_thread.as_deref().unwrap_or(&eid);
+            db.execute("INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created,request_kind,reply_to,visibility) VALUES(?,?,?,?,NULL,?,?,?,?,NULL,NULL,'team')", params![eid,id,kind,actor,thread_value,assignment,text.trim(),time])?;
+            db.execute("UPDATE runs SET updated=? WHERE id=?", params![time, id])?;
+            let mut team = crate::teams::snapshot(&db, id, true)?.unwrap_or(Value::Null);
+            if actor != lead {
+                crate::team_auth::filter_view(&mut team, actor);
+            }
+            db.execute_batch("COMMIT")?;
+            return Ok((200, json!({"ok":true,"wake":[],"team":team})));
+        }
         let (Some(recipient), Some(text)) = (
             body.get("recipientId").and_then(Value::as_str),
             body.get("body").and_then(Value::as_str),
@@ -269,27 +509,8 @@ pub fn route_as(
             "question" | "request" | "blocker" | "review_request" => Some(kind),
             _ => None,
         });
-        if closed != 0 {
-            return Ok(err(409, "run_closed", "Closed team runs cannot be changed"));
-        }
-        let limits: Value = serde_json::from_str(&limits)?;
-        if limits["max_elapsed_seconds"]
-            .as_f64()
-            .is_some_and(|v| now() - window.unwrap_or(created) >= v)
-        {
-            return Ok(err(
-                409,
-                "time_limit",
-                "Team run elapsed-time limit has been reached",
-            ));
-        }
-        let count:i64=db.query_row("SELECT count(*) FROM events WHERE run_id=? AND kind IN ('message','question','proposal','challenge','request','advice','blocker','review_request')",[id],|r|r.get(0))?;
-        if limits["max_messages"].as_i64().is_some_and(|v| count >= v) {
-            return Ok(err(
-                409,
-                "message_limit",
-                "Team run message limit has been reached",
-            ));
+        if let Some(limited) = check_limits(&db, id, closed, &limits, created, window)? {
+            return Ok(limited);
         }
         let exists: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM participants WHERE run_id=? AND id=?)",
@@ -432,7 +653,7 @@ pub fn route_as(
         }
         let eid = uuid::Uuid::new_v4().simple().to_string();
         let time = now();
-        db.execute("INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created,request_kind,reply_to) VALUES(?,?,?,?,?,?,?,?,?,?,?)",params![eid,id,kind,actor,recipient,effective_thread.as_deref().unwrap_or(&eid),effective_assignment.as_deref(),text.trim(),time,request_kind,reply_to])?;
+        db.execute("INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created,request_kind,reply_to,visibility) VALUES(?,?,?,?,?,?,?,?,?,?,?,'direct')",params![eid,id,kind,actor,recipient,effective_thread.as_deref().unwrap_or(&eid),effective_assignment.as_deref(),text.trim(),time,request_kind,reply_to])?;
         db.execute(
             "INSERT INTO deliveries(event_id,recipient) VALUES(?,?)",
             params![eid, recipient],

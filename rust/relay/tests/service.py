@@ -4324,6 +4324,210 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(by_id['team:' + run_id + ':' + answer['id']]['replyTo'], question['id'])
         self.assertEqual(by_id['team:' + run_id + ':' + blocker['id']]['status'], 'pending')
 
+    def test_team_visible_threads_scope_correction_and_direct_exclusion(self):
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        run = store.create_run('Team threads', 'lead', [
+            {'id': 'codex', 'agentId': 'echo'}, {'id': 'maya', 'agentId': 'echo'}])
+        other = store.create_run('Outsider run', 'lead', [{'id': 'codex', 'agentId': 'echo'}])
+        run_id, base = run['id'], '/v1/teams/' + run['id']
+
+        def mint(path, participant, **extra):
+            status, minted = self.request('POST', path + '/credentials',
+                                          {'participantId': participant, **extra})
+            self.assertEqual(status, 201, minted)
+            return minted['token']
+
+        def thread(thread_id, token=TOKEN, query=''):
+            return self.request('GET', base + '/threads/%s/messages%s' % (thread_id, query),
+                                token=token)
+
+        def by_body(response, body):
+            matches = [e for e in response['team']['events'] if e['body'] == body]
+            self.assertEqual(len(matches), 1, response)
+            return matches[0]
+
+        codex_token = mint(base, 'codex')
+        maya_token = mint(base, 'maya')
+        outsider_token = mint('/v1/teams/' + other['id'], 'codex')
+
+        status, sent = self.request('POST', base + '/messages', {
+            'visibility': 'team', 'body': 'Original plan', 'kind': 'proposal',
+        }, token=codex_token)
+        self.assertEqual(status, 200, sent)
+        self.assertEqual(sent['wake'], [])
+        original = by_body(sent, 'Original plan')
+        thread_id = original['id']
+        self.assertEqual((original['thread_id'], original['visibility'], original['recipient']),
+                         (thread_id, 'team', None))
+        for token in (codex_token, maya_token):
+            status, inbox = self.request('GET', base + '/inbox', token=token)
+            self.assertEqual((status, inbox['events']), (200, []), inbox)
+
+        status, denied = self.request('POST', base + '/messages', {
+            'visibility': 'team', 'body': 'Bad', 'recipientId': 'maya'}, token=codex_token)
+        self.assertEqual((status, denied['error']), (400, 'invalid_request'), denied)
+        for extra in ({'requestKind': 'question'}, {'replyTo': thread_id}):
+            status, denied = self.request('POST', base + '/messages', {
+                'visibility': 'team', 'body': 'Bad', **extra}, token=codex_token)
+            self.assertEqual((status, denied['error']), (400, 'invalid_request'), denied)
+        status, denied = self.request('POST', base + '/messages', {
+            'visibility': 'public', 'body': 'Bad'}, token=codex_token)
+        self.assertEqual((status, denied['error']), (400, 'invalid_visibility'), denied)
+
+        status, reply = self.request('POST', base + '/threads/%s/messages' % thread_id,
+                                     {'body': 'Correction: use v2'}, token=maya_token)
+        self.assertEqual(status, 200, reply)
+        self.assertEqual(reply['wake'], [])
+        correction = reply['message']
+        self.assertEqual((correction['actor'], correction['thread_id'], correction['visibility'],
+                          correction['recipient'], correction['request_kind']),
+                         ('maya', thread_id, 'team', None, None))
+        status, read = thread(thread_id, token=maya_token)
+        self.assertEqual(status, 200, read)
+        self.assertEqual([m['body'] for m in read['messages']],
+                         ['Original plan', 'Correction: use v2'])
+        for token in (outsider_token, 'wrong'):
+            self.assertEqual(thread(thread_id, token=token)[0], 403)
+        self.assertIn(thread(thread_id, token=None)[0], (401, 403))
+        status, denied = self.request('POST', base + '/threads/%s/messages' % thread_id,
+                                      {'body': 'Nope', 'recipientId': 'codex'}, token=maya_token)
+        self.assertEqual((status, denied['error']), (400, 'invalid_request'), denied)
+        self.assertEqual(thread('missing-thread')[0], 404)
+
+        # Direct messages in the same thread stay addressed-only, and direct request resolution works.
+        status, sent = self.request('POST', base + '/messages', {
+            'recipientId': 'codex', 'body': 'Lead only detail', 'threadId': thread_id})
+        self.assertEqual(status, 200, sent)
+        by_body(sent, 'Lead only detail')
+        status, sent = self.request('POST', base + '/messages', {
+            'recipientId': 'maya', 'body': 'Direct question?', 'requestKind': 'question',
+            'threadId': thread_id}, token=codex_token)
+        self.assertEqual(status, 200, sent)
+        direct_q = by_body(sent, 'Direct question?')
+        self.assertEqual(direct_q['visibility'], 'direct')
+        status, read = thread(thread_id, token=maya_token)
+        bodies = [m['body'] for m in read['messages']]
+        self.assertNotIn('Lead only detail', bodies)
+        self.assertIn('Direct question?', bodies)
+        status, read = thread(thread_id, token=codex_token)
+        self.assertIn('Lead only detail', [m['body'] for m in read['messages']])
+        status, answered = self.request('POST', base + '/messages', {
+            'recipientId': 'codex', 'body': 'Direct answer', 'replyTo': direct_q['id']},
+            token=maya_token)
+        self.assertEqual(status, 200, answered)
+        status, requests = self.request('GET', base + '/requests', token=TOKEN)
+        self.assertNotIn(direct_q['id'], {r['id'] for r in requests['requests']})
+
+        # A direct-only thread is not a team thread: lead detail stays out of the team read.
+        status, sent = self.request('POST', base + '/messages', {
+            'recipientId': 'codex', 'body': 'Private thread root'})
+        self.assertEqual(status, 200, sent)
+        private = by_body(sent, 'Private thread root')
+        self.assertEqual(thread(private['id'], token=maya_token)[0], 404)
+        status, denied = self.request('POST', base + '/threads/%s/messages' % private['id'],
+                                      {'body': 'Intrusion'}, token=maya_token)
+        self.assertEqual((status, denied['error']), (404, 'thread_not_found'), denied)
+        status, denied = self.request('POST', base + '/messages', {
+            'visibility': 'team', 'body': 'Into private', 'threadId': private['id']},
+            token=maya_token)
+        self.assertEqual((status, denied['error']), (404, 'thread_not_found'), denied)
+
+        # Team reply through /messages is allowed for any participant.
+        status, sent = self.request('POST', base + '/messages', {
+            'visibility': 'team', 'body': 'Second note', 'threadId': thread_id}, token=maya_token)
+        self.assertEqual(status, 200, sent)
+
+    def test_team_threads_pagination_restart_and_read_only_scope(self):
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        run = store.create_run('Team thread pages', 'lead', [
+            {'id': 'codex', 'agentId': 'echo'}, {'id': 'maya', 'agentId': 'echo'},
+            {'id': 'reader', 'agentId': 'echo'}])
+        other = store.create_run('Page outsider', 'lead', [{'id': 'codex', 'agentId': 'echo'}])
+        run_id, base = run['id'], '/v1/teams/' + run['id']
+        reader_assignment = store.assign(run_id, 'lead', 'reader', 'Reader work')
+
+        def mint(path, participant, **extra):
+            status, minted = self.request('POST', path + '/credentials',
+                                          {'participantId': participant, **extra})
+            self.assertEqual(status, 201, minted)
+            return minted['token']
+
+        def read(thread_id, token, query=''):
+            return self.request('GET', base + '/threads/%s/messages%s' % (thread_id, query),
+                                token=token)
+
+        maya_token = mint(base, 'maya')
+        status, sent = self.request('POST', base + '/messages', {
+            'visibility': 'team', 'body': 'Page 0'}, token=maya_token)
+        self.assertEqual(status, 200, sent)
+        thread_id = next(e['id'] for e in sent['team']['events'] if e['body'] == 'Page 0')
+        for i in range(1, 7):
+            status, reply = self.request('POST', base + '/threads/%s/messages' % thread_id,
+                                         {'body': 'Page %d' % i}, token=maya_token)
+            self.assertEqual(status, 200, reply)
+        status, full = read(thread_id, maya_token, '?limit=50')
+        self.assertEqual(status, 200, full)
+        full_seqs = [m['seq'] for m in full['messages']]
+        self.assertEqual([m['body'] for m in full['messages']],
+                         ['Page %d' % i for i in range(7)])
+        self.assertEqual((full['hasMore'], full['nextAfter']), (False, full_seqs[-1]))
+
+        status, page1 = read(thread_id, maya_token, '?limit=2')
+        self.assertEqual((status, page1['hasMore'], page1['nextAfter']),
+                         (200, True, full_seqs[1]), page1)
+        status, reply = self.request('POST', base + '/threads/%s/messages' % thread_id,
+                                     {'body': 'Appended'}, token=maya_token)
+        self.assertEqual(status, 200, reply)
+        status, page2 = read(thread_id, maya_token, '?after=%d&limit=2' % page1['nextAfter'])
+        self.assertEqual(status, 200, page2)
+        self.assertEqual([m['seq'] for m in page2['messages']], full_seqs[2:4])
+        seen = [m['seq'] for m in page1['messages']] + [m['seq'] for m in page2['messages']]
+        after = page2['nextAfter']
+        while True:
+            status, page = read(thread_id, maya_token, '?after=%d&limit=2' % after)
+            self.assertEqual(status, 200, page)
+            seen += [m['seq'] for m in page['messages']]
+            if not page['hasMore']:
+                break
+            after = page['nextAfter']
+        self.assertEqual(seen[:7], full_seqs)
+        self.assertEqual(len(seen), len(set(seen)))
+        for query in ('?after=-1', '?after=abc', '?limit=0', '?limit=201', '?limit=abc'):
+            status, denied = read(thread_id, maya_token, query)
+            self.assertEqual((status, denied['error']), (400, 'invalid_pagination'), denied)
+
+        reader_token = mint(base, 'reader', scope='read_only')
+        for method in ('GET', 'POST'):
+            body = {'body': 'Nope'} if method == 'POST' else None
+            status, denied = read(thread_id, reader_token) if method == 'GET' else self.request(
+                'POST', base + '/threads/%s/messages' % thread_id, body, token=reader_token)
+            self.assertEqual((status, denied['error']), (403, 'read_only_scope'), denied)
+        self.assertEqual(self.request('GET', base, token=reader_token)[0], 200)
+        status, sent = self.request('POST', base + '/messages', {
+            'recipientId': 'lead', 'body': 'Reader direct', 'assignmentId': reader_assignment},
+            token=reader_token)
+        self.assertEqual(status, 200, sent)
+        status, sent = self.request('POST', base + '/messages', {
+            'recipientId': 'reader', 'body': 'For reader'})
+        self.assertEqual(status, 200, sent)
+        target = next(e['id'] for e in sent['team']['events'] if e['body'] == 'For reader')
+        self.assertEqual(self.request('POST', base + '/ack', {'eventId': target},
+                                      token=reader_token)[0], 200)
+
+        self.stop()
+        self.start()
+        maya_token = mint(base, 'maya')
+        outsider_token = mint('/v1/teams/' + other['id'], 'codex')
+        status, after_restart = read(thread_id, maya_token, '?limit=50')
+        self.assertEqual(status, 200, after_restart)
+        self.assertEqual([m['body'] for m in after_restart['messages']][:7],
+                         ['Page %d' % i for i in range(7)])
+        self.assertEqual(read(thread_id, outsider_token)[0], 403)
+        self.assertEqual(self.request('POST', base + '/close', {'summary': 'Done'})[0], 200)
+        status, denied = self.request('POST', base + '/threads/%s/messages' % thread_id,
+                                      {'body': 'Too late'})
+        self.assertEqual((status, denied['error']), (409, 'run_closed'), denied)
+
     def test_owner_assignment_persists_and_dependency_cycle_is_atomic(self):
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
         run = store.create_run('Assignment route', 'lead', [{'id': 'codex', 'agentId': 'echo'}])

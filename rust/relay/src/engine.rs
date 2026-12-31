@@ -1512,6 +1512,13 @@ impl Engine {
             .and_then(|t| t.data["id"].as_str().map(str::to_owned))
     }
     pub fn team_scope(&self, token: &str) -> Option<(String, String)> {
+        self.team_scope_full(token)
+            .map(|(run, participant, _)| (run, participant))
+    }
+
+    /// A dispatched team task's scope: (run, participant, read_only). The
+    /// read_only flag comes from the task itself, as in the Python relay.
+    pub fn team_scope_full(&self, token: &str) -> Option<(String, String, bool)> {
         let s = self.state.lock().unwrap();
         s.tasks
             .values()
@@ -1526,6 +1533,7 @@ impl Engine {
                 Some((
                     t.data["teamId"].as_str()?.to_owned(),
                     t.data["participantId"].as_str()?.to_owned(),
+                    t.data["readOnly"] == true,
                 ))
             })
     }
