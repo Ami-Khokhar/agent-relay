@@ -116,7 +116,6 @@ Read the matching prose section below before changing the named paths.
 | D107 | accepted | One old release does not fail an update check, and a bad signature always does | — |
 | D108 | accepted | Team messages and artifact reviews keep two stores behind one inbox | — |
 | D109 | accepted | The Rust relay runs on macOS and Linux, and retiring Python ends native Windows support | — |
-| D121 | accepted | Team-visible discussion threads are explicit, stored, and never copied to inboxes | `rust/relay/src/team_messages.rs` |
 | D110 | accepted | An MCP session never mentions a release | `src/mcp_server.py` |
 | D111 | accepted | Local event subscriptions reuse the journal and stay on one machine | — |
 | D112 | accepted | Device trust uses owner-confirmed pairing and peer HMAC, not network location | — |
@@ -128,6 +127,7 @@ Read the matching prose section below before changing the named paths.
 | D118 | accepted | Harness setup discovers locally and writes only on owner confirmation | `rust/relay/src/harness_setup.rs` |
 | D119 | accepted | One diagnostics view separates caller, daemon and worker with a stable recovery action | `rust/relay/src/diagnostics.rs` |
 | D120 | accepted | Team task identity stays stable across attempts; only one generation may commit, and unknown outcomes stay uncertain | `docs/team-recovery.md` |
+| D121 | accepted | Team-visible discussion threads are explicit, stored, and never copied to inboxes | `rust/relay/src/team_messages.rs` |
 ## Team task identity is stable across attempts, and only the current generation commits
 
 **Context:** Work order 02B (#855) needs recovery, checkpoints, snapshots and lead-replacement notices (#879–#882) built on one foundation. Before #878 the native relay had no durable way to say which attempt was authorized after a retry or handoff, outcome was conflated with lifecycle status, and a late result from an old attempt could overwrite a successor because commit paths were bare updates. A lost connection also looked indistinguishable from a confirmed failure.
