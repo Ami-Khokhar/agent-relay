@@ -87,7 +87,17 @@ def team_metadata(path, show_text=False):
     return True, True, teams, threads, tasks, questions
 
 
-def run_trace(path, run_id):
+def parse_after_seq(query):
+    match = re.fullmatch(r"after_seq=([0-9]{1,19})", query)
+    if not match:
+        raise ValueError("invalid_request")
+    value = int(match.group(1))
+    if value > (1 << 63) - 1:
+        raise ValueError("invalid_request")
+    return value
+
+
+def run_trace(path, run_id, after_seq=None):
     if path is None or not named(run_id):
         raise door.Refusal("run not found")
     with team_reader(path) as db:
@@ -102,11 +112,19 @@ def run_trace(path, run_id):
                       AND t.assignment_revision=a.revision ORDER BY t.updated DESC,t.id DESC LIMIT 1) AS status
                      FROM assignments a WHERE a.run_id=? ORDER BY a.updated DESC,a.id LIMIT 200""", (run_id,))
                  if named(row["id"]) and named(row["run_id"]) and named(row["participant_id"])]
-        rows = db.execute("""SELECT seq,id,kind,actor,recipient,thread_id,assignment_id,created
-                             FROM events WHERE run_id=? ORDER BY seq DESC LIMIT 201""", (run_id,)).fetchall()
-        truncated = len(rows) > 200
+        if after_seq is None:
+            rows = db.execute("""SELECT seq,id,kind,actor,recipient,thread_id,assignment_id,created
+                                 FROM events WHERE run_id=? ORDER BY seq DESC LIMIT 201""", (run_id,)).fetchall()
+            truncated = len(rows) > 200
+            ordered = reversed(rows[:200])
+        else:
+            rows = db.execute("""SELECT seq,id,kind,actor,recipient,thread_id,assignment_id,created
+                                 FROM events WHERE run_id=? AND seq>? ORDER BY seq ASC LIMIT 201""",
+                              (run_id, after_seq)).fetchall()
+            truncated = len(rows) > 200
+            ordered = rows[:200]
         events = []
-        for row in reversed(rows[:200]):
+        for row in ordered:
             if not named(row["id"]) or not named(row["kind"]) or not isinstance(row["seq"], int):
                 continue
             events.append({"id": row["id"], "seq": row["seq"], "kind": row["kind"],
@@ -316,8 +334,9 @@ class Console(door.Doorway):
                 return self.respond(200, raw=(ASSETS / name).read_bytes(), mime=mime)
             except OSError:
                 return self.fail(404, "asset_not_installed")
-        thread = re.fullmatch(API + r"/conversations/([A-Za-z0-9_-]{1,64})/([A-Za-z0-9_-]{1,64})", self.path)
-        trace = re.fullmatch(API + r"/trace/([A-Za-z0-9_-]{1,64})", self.path)
+        route, sep, query = self.path.partition("?")
+        thread = None if sep else re.fullmatch(API + r"/conversations/([A-Za-z0-9_-]{1,64})/([A-Za-z0-9_-]{1,64})", route)
+        trace = re.fullmatch(API + r"/trace/([A-Za-z0-9_-]{1,64})", route)
         if self.path not in (API + "/session", API + "/summary") and not thread and not trace:
             return self.fail(404, "not_found")
         session = self.session()
@@ -336,7 +355,11 @@ class Console(door.Doorway):
                 return self.fail(503, "lab_unavailable")
         if trace:
             try:
-                return self.respond(200, run_trace(self.server.state.team_db, trace.group(1)))
+                after_seq = parse_after_seq(query) if sep else None
+            except ValueError:
+                return self.fail(400, "invalid_request")
+            try:
+                return self.respond(200, run_trace(self.server.state.team_db, trace.group(1), after_seq=after_seq))
             except door.Refusal:
                 return self.fail(404, "not_found")
             except (OSError, ValueError, sqlite3.Error, TypeError):

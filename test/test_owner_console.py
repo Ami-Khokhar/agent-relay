@@ -163,6 +163,34 @@ class ConsoleTests(unittest.TestCase):
         self.assertEqual(self.call("GET", "/trace/missingrun")[0], 404)
         self.assertEqual(self.call("GET", "/trace/bad.id")[0], 404)
 
+    def test_trace_after_seq_returns_only_newer_events_and_rejects_invalid_cursors(self):
+        self.assertEqual(self.call("GET", f"/trace/{self.team}?after_seq=0")[0], 401)
+        self.sign_in()
+        status, initial, _ = self.call("GET", f"/trace/{self.team}")
+        self.assertEqual(status, 200)
+        cursor = initial["events"][-1]["seq"]
+        status, empty, _ = self.call("GET", f"/trace/{self.team}?after_seq={cursor}")
+        self.assertEqual(status, 200)
+        self.assertEqual(empty["events"], [])
+        self.assertFalse(empty["truncated"])
+        other = self.store.create_run("other objective", "lead", [{"id": "worker", "agentId": "worker"}], None)["id"]
+        self.store.assign(other, "lead", "worker", "other private assignment")
+        added = self.store.assign(self.team, "lead", "worker", "second private assignment")
+        self.store.ask_user_question(self.team, "lead", "Private follow-up question?")
+        status, delta, headers = self.call("GET", f"/trace/{self.team}?after_seq={cursor}")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual([event["kind"] for event in delta["events"]], ["assignment", "user_question"])
+        self.assertTrue(all(event["seq"] > cursor for event in delta["events"]))
+        self.assertEqual(delta["events"][0]["assignmentId"], added)
+        self.assertNotIn("second private assignment", str(delta))
+        self.assertNotIn("Private follow-up question?", str(delta))
+        self.assertNotIn("other private assignment", str(delta))
+        for bad in ("", "after_seq=", "after_seq=-1", "after_seq=abc", "after_seq=1&after_seq=2", "foo=1"):
+            code, err, _ = self.call("GET", f"/trace/{self.team}?{bad}")
+            self.assertEqual((code, err), (400, {"error": "invalid_request"}), bad)
+        self.assertEqual(self.call("GET", "/trace/missingrun?after_seq=0")[0], 404)
+
     def test_permission_expiry_replacement_and_one_time_reveal(self):
         self.sign_in()
         request = {"name": "demo", "profiles": ["toy"], "ttlSeconds": 300}
