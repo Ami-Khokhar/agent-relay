@@ -475,3 +475,217 @@ mod tests {
         }
     }
 }
+
+#[derive(clap::Args)]
+pub struct TasksCli {
+    #[command(subcommand)]
+    action: TasksAction,
+}
+
+#[derive(clap::Subcommand)]
+enum TasksAction {
+    /// Preview a task without launching it
+    Preview {
+        #[arg(long)]
+        agent: String,
+        #[arg(long)]
+        input: Option<String>,
+        #[arg(long)]
+        input_file: Option<std::path::PathBuf>,
+        #[arg(long)]
+        stdin: bool,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long)]
+        read_only: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Submit a task; --wait-ms 0 returns immediate nonblocking status
+    Submit {
+        #[arg(long)]
+        agent: String,
+        #[arg(long)]
+        input: Option<String>,
+        #[arg(long)]
+        input_file: Option<std::path::PathBuf>,
+        #[arg(long)]
+        stdin: bool,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long)]
+        read_only: bool,
+        #[arg(long)]
+        session_id: Option<String>,
+        #[arg(long)]
+        request_id: Option<String>,
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+        #[arg(long, default_value_t = 0)]
+        wait_ms: u64,
+        #[arg(long)]
+        save_output: Option<std::path::PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check task status; --wait-ms 0 returns immediate nonblocking status
+    Status {
+        task_id: String,
+        #[arg(long, default_value_t = 0)]
+        wait_ms: u64,
+        #[arg(long)]
+        no_output: bool,
+        #[arg(long)]
+        save_output: Option<std::path::PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Bounded wait for task completion and optional output save
+    Wait {
+        task_id: String,
+        #[arg(long, default_value_t = 30000)]
+        wait_ms: u64,
+        #[arg(long)]
+        no_output: bool,
+        #[arg(long)]
+        save_output: Option<std::path::PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Save a completed task's full output to a file and report truncation
+    SaveOutput {
+        task_id: String,
+        output_path: std::path::PathBuf,
+        #[arg(long, default_value_t = 0)]
+        wait_ms: u64,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn cli_read_input(
+    input: Option<String>,
+    input_file: Option<std::path::PathBuf>,
+    stdin: bool,
+) -> Result<String, String> {
+    let count = usize::from(input.is_some()) + usize::from(input_file.is_some()) + usize::from(stdin);
+    if count != 1 {
+        return Err("choose exactly one of --input, --input-file, or --stdin".into());
+    }
+    let text = if let Some(s) = input {
+        s
+    } else if let Some(path) = input_file {
+        std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?
+    } else {
+        use std::io::Read;
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf).map_err(|e| e.to_string())?;
+        buf
+    };
+    if text.is_empty() {
+        return Err("task input must not be empty".into());
+    }
+    Ok(text)
+}
+
+fn cli_save_output(task: &Value, dest: &std::path::Path) -> Result<Value, String> {
+    let Some(output) = task["output"].as_str() else {
+        let status = task["status"].as_str().unwrap_or("unknown");
+        let id = task["id"].as_str().unwrap_or("<task-id>");
+        return Err(format!(
+            "task {id} has no output yet (status={status}); wait with: agent-relay tasks wait {id} --wait-ms 30000 --save-output {}",
+            dest.display()
+        ));
+    };
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let tmp = dest.with_file_name(format!(".{}.tmp", dest.file_name().and_then(|n| n.to_str()).unwrap_or("out")));
+    std::fs::write(&tmp, output.as_bytes()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, dest).map_err(|e| e.to_string())?;
+    let truncated = task["outputTruncated"] == true;
+    if truncated {
+        eprintln!(
+            "warning: saved output for task {} to {} is truncated at the adapter limit",
+            task["id"].as_str().unwrap_or(""),
+            dest.display()
+        );
+    }
+    Ok(json!({
+        "path": dest.display().to_string(),
+        "bytesWritten": output.len(),
+        "truncated": truncated,
+        "outputObjectId": task.get("outputObjectId").cloned().unwrap_or(Value::Null),
+    }))
+}
+
+fn cli_print(value: &Value, compact: bool) {
+    if compact {
+        println!("{value}");
+    } else {
+        println!("{}", serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string()));
+    }
+}
+
+pub fn run_cli(cli: TasksCli) -> Result<(), String> {
+    match cli.action {
+        TasksAction::Preview { agent, input, input_file, stdin, cwd, read_only, json } => {
+            let prompt = cli_read_input(input, input_file, stdin)?;
+            let mut body = json!({"agentId": agent, "input": prompt});
+            if let Some(c) = cwd { body["cwd"] = json!(c); }
+            if read_only { body["readOnly"] = json!(true); }
+            let value = client::task_request("POST", "/v1/tasks/preview", Some(&body), 0)
+                .map_err(|e| e.message)?;
+            cli_print(&value, json);
+            Ok(())
+        }
+        TasksAction::Submit {
+            agent, input, input_file, stdin, cwd, read_only, session_id, request_id,
+            timeout_ms, wait_ms, save_output, json,
+        } => {
+            let prompt = cli_read_input(input, input_file, stdin)?;
+            let mut body = json!({"agentId": agent, "input": prompt});
+            if let Some(c) = cwd { body["cwd"] = json!(c); }
+            if read_only { body["readOnly"] = json!(true); }
+            if let Some(s) = session_id { body["sessionId"] = json!(s); }
+            if let Some(r) = request_id { body["requestId"] = json!(r); }
+            if let Some(t) = timeout_ms {
+                if t == 0 { return Err("--timeout-ms must be positive".into()); }
+                body["timeoutMs"] = json!(t);
+            }
+            // wait_ms == 0 means immediate nonblocking submit: omit waitMs on the wire.
+            if wait_ms > 0 {
+                body["waitMs"] = json!(wait_ms);
+            }
+            let mut value = client::task_request("POST", "/v1/tasks", Some(&body), wait_ms)
+                .map_err(|e| e.message)?;
+            if let Some(dest) = save_output {
+                value["savedOutput"] = cli_save_output(&value, &dest)?;
+            }
+            cli_print(&value, json);
+            Ok(())
+        }
+        TasksAction::Status { task_id, wait_ms, no_output, save_output, json }
+        | TasksAction::Wait { task_id, wait_ms, no_output, save_output, json } => {
+            if save_output.is_some() && no_output {
+                return Err("--save-output cannot be combined with --no-output".into());
+            }
+            let mut value = read_task_output(&task_id, false, wait_ms, !no_output)
+                .map_err(|e| e.message)?;
+            if let Some(dest) = save_output {
+                value["savedOutput"] = cli_save_output(&value, &dest)?;
+            }
+            cli_print(&value, json);
+            Ok(())
+        }
+        TasksAction::SaveOutput { task_id, output_path, wait_ms, json } => {
+            let value = read_task_output(&task_id, false, wait_ms, true)
+                .map_err(|e| e.message)?;
+            let mut saved = cli_save_output(&value, &output_path)?;
+            saved["taskId"] = value.get("id").cloned().unwrap_or(json!(task_id));
+            saved["status"] = value.get("status").cloned().unwrap_or(Value::Null);
+            cli_print(&saved, json);
+            Ok(())
+        }
+    }
+}

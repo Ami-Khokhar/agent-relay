@@ -169,6 +169,8 @@ enum Command {
         configure: bool,
     },
     Preferences(preferences_cli::Preferences),
+    /// Preview, submit, poll, wait on, and save task outputs without a shell wrapper
+    Tasks(tasks::TasksCli),
     Release {
         #[command(subcommand)]
         action: Release,
@@ -1102,6 +1104,10 @@ fn run_with(
         }
         Command::Preferences(p) => {
             preferences_cli::run(p)?;
+            return Ok(());
+        }
+        Command::Tasks(t) => {
+            tasks::run_cli(t)?;
             return Ok(());
         }
         Command::Setup { install_skill, configure } => {
