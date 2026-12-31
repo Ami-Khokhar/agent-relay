@@ -1898,7 +1898,7 @@ fn route_team_participant(
                     .as_secs_f64(),
             )
         }
-        Some((run, _))
+        Some((run, _, _))
             if method == "GET"
                 && path.starts_with(&format!("/v1/teams/{run}/shared-requests/")) =>
         {
