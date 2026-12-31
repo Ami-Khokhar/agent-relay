@@ -90,6 +90,82 @@ class VerifyTests(unittest.TestCase):
 
 
 
+class ChangedPathTests(unittest.TestCase):
+    relay = [
+        "cargo test --locked --manifest-path rust/relay/Cargo.toml",
+        "cargo build --locked --manifest-path rust/relay/Cargo.toml",
+        "python3 scripts/verify.py native",
+    ]
+    artifact = ["cargo test --locked --manifest-path rust/Cargo.toml"]
+
+    def verify(self, *args):
+        script = Path(__file__).resolve().parents[1] / "scripts" / "verify.py"
+        with tempfile.TemporaryDirectory() as cwd:
+            return subprocess.run([sys.executable, str(script), *args], cwd=cwd,
+                                  capture_output=True, text=True, timeout=120,
+                                  env={**os.environ, "PATH": cwd})
+
+    def suggestions(self, *paths):
+        result = self.verify("--changed", *paths)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("none were run", result.stdout)
+        commands = [line.strip() for line in result.stdout.splitlines() if line.startswith("  ")]
+        return commands, result.stderr
+
+    def test_relay_sources_and_manifests_suggest_only_relay_checks(self):
+        for path in ("rust/relay/src/mcp.rs", "rust/relay/Cargo.toml", "rust/relay/Cargo.lock"):
+            with self.subTest(path=path):
+                commands, errors = self.suggestions(path)
+                self.assertEqual(commands, ["python3 scripts/verify.py fast", *self.relay])
+                self.assertEqual(errors, "")
+
+    def test_artifact_sources_and_manifests_suggest_only_artifact_checks(self):
+        for path in ("rust/src/main.rs", "rust/Cargo.toml", "rust/Cargo.lock"):
+            with self.subTest(path=path):
+                commands, errors = self.suggestions(path)
+                self.assertEqual(commands, ["python3 scripts/verify.py fast", *self.artifact])
+                self.assertEqual(errors, "")
+
+    def test_mixed_paths_combine_and_deduplicate_checks(self):
+        commands, errors = self.suggestions(
+            "rust/relay/src/main.rs", "./rust/relay/Cargo.toml", "rust/src/main.rs",
+            "rust/build_revision.rs", "src/funnel_doorway.py")
+        self.assertEqual(commands, [
+            "python3 scripts/verify.py fast", *self.relay, *self.artifact,
+            "python3 scripts/verify.py src/funnel_doorway.py"])
+        self.assertEqual(errors, "")
+
+    def test_unmapped_paths_are_named_and_do_not_hide_known_checks(self):
+        unknown = ("unknown.txt", "rust/unknown.txt", "rust/relay/../unknown.txt",
+                   "../rust/relay/src/main.rs", "/outside/rust/src/main.rs")
+        commands, errors = self.suggestions("rust/src/main.rs", *unknown)
+        self.assertEqual(commands, ["python3 scripts/verify.py fast", *self.artifact])
+        self.assertEqual(len(errors.splitlines()), len(unknown))
+        for path in unknown:
+            self.assertIn(f"Unmapped path: {path}.", errors)
+
+    def test_changed_mode_rejects_missing_paths_and_combined_execution(self):
+        for args in (("--changed",), ("fast", "--changed", "rust/src/main.rs"),
+                     ("--changed", "rust/src/main.rs", "-k", "anything"),
+                     ("rust/relay/src/main.rs",)):
+            with self.subTest(args=args):
+                result = self.verify(*args)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+
+    def test_fast_reports_only_the_checks_it_runs(self):
+        script = Path(__file__).resolve().parents[1] / "scripts" / "verify.py"
+        result = subprocess.run(
+            [sys.executable, str(script), "fast", "-k", "test_current_docs_and_skills_have_live_references"],
+            capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("fast is a subset. Passed: Python syntax, documentation drift, native team schema drift.",
+                      result.stdout)
+        self.assertIn("Running Python tests filtered by -k 'test_current_docs_and_skills_have_live_references':",
+                      result.stdout)
+        self.assertIn("test_verify", result.stdout)
+        self.assertIn("This verification does not run Rust Cargo tests or native smoke tests.", result.stdout)
+
+
 class DeliveryModelScriptTests(unittest.TestCase):
     """tlc.sh with a stand-in Java, since CI has neither Java nor the checker."""
 
