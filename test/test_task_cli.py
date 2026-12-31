@@ -143,6 +143,32 @@ class TaskCliTests(unittest.TestCase):
             self.assertEqual(dest.read_text(encoding="utf-8"), "partial-body")
             self.assertIn("truncated", err.lower())
 
+    def test_save_output_uses_private_unique_temp_without_clobbering_sibling(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest = root / "report.txt"
+            sibling = root / ".report.txt.tmp"
+            sibling.write_text("keep this file", encoding="utf-8")
+            task = {"id": "task-save", "status": "completed", "output": "new report"}
+            saved = cli._save_task_output(task, str(dest))
+            self.assertEqual(dest.read_text(encoding="utf-8"), "new report")
+            self.assertEqual(sibling.read_text(encoding="utf-8"), "keep this file")
+            self.assertEqual(saved["bytesWritten"], len(b"new report"))
+
+    def test_save_output_cleans_unique_temp_when_atomic_replace_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest = root / "blocked"
+            dest.mkdir()
+            (dest / "keep.txt").write_text("keep", encoding="utf-8")
+            with self.assertRaises(OSError):
+                cli._save_task_output(
+                    {"id": "task-save", "status": "completed", "output": "new report"},
+                    str(dest),
+                )
+            self.assertEqual((dest / "keep.txt").read_text(encoding="utf-8"), "keep")
+            self.assertEqual(list(root.glob(".blocked.*.tmp")), [])
+
     def test_negative_controls_for_missing_output_and_negative_wait(self):
         _FakeRelayHandler.tasks["task-queued"] = {"id": "task-queued", "agentId": "w", "status": "queued"}
         with tempfile.TemporaryDirectory() as tmp:

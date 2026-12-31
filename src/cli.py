@@ -7,8 +7,10 @@ python. Each subcommand answers a question a person asks after installing the
 relay; the HTTP API itself stays in src/server.py.
 """
 import argparse
+import os
 import sys
 import json
+import tempfile
 from urllib.parse import quote, urlencode
 from pathlib import Path
 
@@ -98,9 +100,20 @@ def _save_task_output(task, save_path):
     dest = Path(save_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
     raw = output.encode("utf-8")
-    tmp = dest.with_name(f".{dest.name}.tmp")
-    tmp.write_bytes(raw)
-    tmp.replace(dest)
+    temporary = None
+    try:
+        fd, temp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=dest.parent)
+        temporary = Path(temp_name)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw)
+        os.replace(temporary, dest)
+        temporary = None
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink()
+            except FileNotFoundError:
+                pass
     truncated = bool(task.get("outputTruncated"))
     if truncated:
         print(

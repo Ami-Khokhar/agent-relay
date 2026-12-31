@@ -474,6 +474,56 @@ mod tests {
             assert!(!valid_task_id(id), "{id}");
         }
     }
+
+    #[test]
+    fn save_output_uses_exclusive_unique_temp_and_preserves_sibling() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("task-save-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("report.txt");
+        let sibling = dir.join(".report.txt.tmp");
+        std::fs::write(&sibling, "keep this file").unwrap();
+        let saved = cli_save_output(
+            &json!({"id":"t1", "status":"completed", "output":"new report"}),
+            &dest,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new report");
+        assert_eq!(std::fs::read_to_string(&sibling).unwrap(), "keep this file");
+        assert_eq!(saved["bytesWritten"], "new report".len());
+        #[cfg(unix)]
+        assert_eq!(
+            std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_output_cleans_temp_when_atomic_replace_fails() {
+        let dir = std::env::temp_dir().join(format!("task-save-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("blocked");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(dest.join("keep.txt"), "keep").unwrap();
+        assert!(cli_save_output(
+            &json!({"id":"t1", "status":"completed", "output":"new report"}),
+            &dest,
+        )
+        .is_err());
+        assert_eq!(std::fs::read_to_string(dest.join("keep.txt")).unwrap(), "keep");
+        assert_eq!(
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with(".blocked.")
+                    && entry.file_name().to_string_lossy().ends_with(".tmp"))
+                .count(),
+            0
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[derive(clap::Args)]
@@ -600,9 +650,32 @@ fn cli_save_output(task: &Value, dest: &std::path::Path) -> Result<Value, String
     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let tmp = dest.with_file_name(format!(".{}.tmp", dest.file_name().and_then(|n| n.to_str()).unwrap_or("out")));
-    std::fs::write(&tmp, output.as_bytes()).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, dest).map_err(|e| e.to_string())?;
+    use std::io::Write;
+    let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("out");
+    let (tmp, mut file) = loop {
+        let candidate = dest.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    let write_result = (|| {
+        file.write_all(output.as_bytes()).map_err(|e| e.to_string())?;
+        drop(file);
+        std::fs::rename(&tmp, dest).map_err(|e| e.to_string())
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_result?;
     let truncated = task["outputTruncated"] == true;
     if truncated {
         eprintln!(
