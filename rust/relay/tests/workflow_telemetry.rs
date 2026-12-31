@@ -117,9 +117,9 @@ fn workflow_reports_live_progress_resources_timings_and_explicit_usage() {
     let root = std::env::temp_dir().join(format!("ar-855-telemetry-{stamp}-{}", std::process::id()));
     fs::create_dir_all(&root).unwrap();
 
-    // Command worker: sleeps 350ms so live progress & RSS are sampled; reports no token usage.
+    // Command worker: sleeps one second so live progress & RSS are sampled; reports no token usage.
     let cmd_worker = root.join("cmd-worker.sh");
-    fs::write(&cmd_worker, "#!/bin/sh\nsleep 0.35\necho \"cmd-ok:$1\"\n").unwrap();
+    fs::write(&cmd_worker, "#!/bin/sh\nsleep 1\necho \"cmd-ok:$1\"\n").unwrap();
     fs::set_permissions(&cmd_worker, fs::Permissions::from_mode(0o755)).unwrap();
 
     // Stdio worker: returns relay.adapter/v1 response with explicit provider token usage.
