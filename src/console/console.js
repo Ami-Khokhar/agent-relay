@@ -70,13 +70,14 @@ function syncWave(){
 waveMedia.addEventListener('change',refreshWave);
 document.addEventListener('visibilitychange',refreshWave);
 
-const views={board:'Team Board',trace:'Run Trace',threads:'Conversations',keys:'API Keys',door:'Cloud Doorway'};
+const views={board:'Team Board',trace:'Run Trace',threads:'Conversations',keys:'API Keys',door:'Cloud Doorway',terminal:'Terminal'};
 const out=document.querySelector('#view'), dialog=document.querySelector('#keydialog'), nav=document.querySelector('#nav');
 const origin=location.origin;
 const loopback=location.protocol==='http:' && ['127.0.0.1','[::1]','localhost'].includes(location.hostname);
 let page='board', session=null, snapshot=null, selectedTeam=null, selectedThread=null, selectedThreadTeam=null, selectedRun=null, selectedTask=null;
 let loading=false, connectionError='', notice='', action=null, busy=false;
 let threadLoad=null, threadGeneration=0, sessionGeneration=0;
+let termSessions=null, termAttach=null, termConflict='', termObj=null, termEl=null, termTimer=0, termCursor=0, termLoading=false, termResizeFn=null;
 function clearThread(){threadLoad=null;threadGeneration++;}
 const esc=value=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const btn=(label,id,kind='',extra='')=>'<button type="button" class="btn '+kind+'" data-act="'+id+'" '+extra+'>'+label+'</button>';
@@ -97,7 +98,9 @@ function clearDialog(){
   // Clearing immediately prevents cancelled or revealed secrets remaining in the DOM.
   dialog.replaceChildren(); action=null;
 }
+function stopTerm(){if(termTimer)clearInterval(termTimer);termTimer=0;if(termResizeFn){removeEventListener('resize',termResizeFn);termResizeFn=null;}if(termObj){try{termObj.dispose();}catch(e){}termObj=null;termEl=null;}}
 function signedOut(){
+  stopTerm();termAttach=null;termSessions=null;termConflict='';
   sessionGeneration++;busy=false;loading=false;
   session=null; snapshot=null; selectedTeam=null; selectedThread=null; selectedThreadTeam=null; selectedRun=null; selectedTask=null; clearDialog();clearThread();
 }
@@ -237,10 +240,60 @@ function render(){
   out.innerHTML = !session ? err+connect()
     : loading&&!snapshot ? title(views[page])+controls+'<p role="status">Loading Relay state…</p>'
     : !snapshot ? title(views[page])+controls+err
-    : ({board,trace,threads:conversations,keys:apiKeys,door:doorway}[page])()+controls;
+    : ({board,trace,threads:conversations,keys:apiKeys,door:doorway,terminal:terminalView}[page])()+controls;
   if(!notice) document.querySelector('#toast').textContent='';
   syncWave();
   paintThread();
+  paintTerminal();
+}
+function terminalView(){
+  const attached=termAttach?'Attached to pid '+termAttach.pid+' · '+esc(termAttach.sid):'Not attached';
+  return title('Terminal')+line('View an existing live session started by the local session service. Attaching never starts a process. Detach leaves the session running. Exit ends it.')+
+    '<div class="actions">'+btn('Refresh sessions','term-refresh','quiet')+
+    btn('Detach','term-detach','quiet',termAttach?'':'disabled')+btn('Exit session','term-exit','danger',termAttach?'':'disabled')+'</div>'+
+    '<p role="status">'+attached+'</p><section id="term-list" aria-label="Live sessions"></section>'+
+    '<section id="term-box" class="terminal-box" aria-label="Terminal output"></section>';
+}
+async function loadTermSessions(){
+  if(termLoading||termSessions!==null) return;
+  termLoading=true;
+  try{const r=await api('terminal/sessions');termSessions=Array.isArray(r.sessions)?r.sessions:[];}
+  catch(e){termSessions=[];if(e.status===401){signedOut();connectionError='Session expired. Enter a new one-time launch code.';render();return;}}
+  finally{termLoading=false;}
+  paintTerminal();
+}
+function paintTerminal(){
+  if(page!=='terminal'||!out.querySelector('#term-box')) return;
+  const listNode=out.querySelector('#term-list');
+  if(termSessions===null){void loadTermSessions();}
+  else if(listNode){
+    // Session fields are escaped here; PTY output itself only ever goes to term.write.
+    listNode.innerHTML=termSessions.length?termSessions.map(s=>'<div class="term-session"><span>'+esc(s.agentId)+' · pid '+esc(s.pid)+' · '+(s.alive?'live':'exited')+' · '+esc(s.cwd)+'</span><button type="button" class="btn" data-act="term-attach" data-sid="'+esc(s.sessionId)+'" '+(s.alive?'':'disabled')+'>Attach</button>'+(termConflict===s.sessionId?'<button type="button" class="btn" data-act="term-attach" data-sid="'+esc(s.sessionId)+'" data-takeover="1">Take over</button><span>Another writer is attached.</span>':'')+'</div>').join(''):'No live sessions. Start the session service and a session locally first.';
+  }
+  const box=out.querySelector('#term-box');
+  if(!termAttach){stopTerm();return;}
+  if(typeof Terminal==='undefined'){box.textContent='Terminal renderer unavailable.';return;}
+  if(termObj&&(termEl!==box||!document.contains(termEl))) stopTerm();
+  if(termObj) return;
+  const term=new Terminal({scrollback:1000,convertEol:false,allowProposedApi:false});
+  termObj=term;termEl=box;term.open(box);
+  const sid=termAttach.sid, aid=termAttach.attachId;
+  term.onData(data=>{if(termAttach&&termAttach.attachId===aid) void api('terminal/sessions/'+encodeURIComponent(sid)+'/input','POST',{attachId:aid,data}).catch(e=>{if(e.status===403){stopTerm();termAttach=null;render();}});});
+  const sendResize=()=>{if(termAttach&&termAttach.attachId===aid) void api('terminal/sessions/'+encodeURIComponent(sid)+'/resize','POST',{attachId:aid,rows:term.rows,cols:term.cols}).catch(()=>{});};
+  term.onResize(sendResize);
+  termResizeFn=sendResize;addEventListener('resize',sendResize);
+  sendResize();
+  termCursor=0;
+  const poll=async()=>{
+    if(!termAttach||termAttach.attachId!==aid) return;
+    try{
+      const r=await api('terminal/sessions/'+encodeURIComponent(sid)+'/output?attachId='+encodeURIComponent(aid)+'&cursor='+termCursor+'&limit=8192');
+      if(typeof r.data==='string'&&r.data) term.write(r.data);
+      if(typeof r.cursor==='number') termCursor=r.cursor;
+      if(r.alive===false){stopTerm();termAttach=null;termSessions=null;render();}
+    }catch(e){ if(e.status===403){stopTerm();termAttach=null;render();} }
+  };
+  termTimer=setInterval(poll,400); void poll();
 }
 function activeThread(){
   if(!session||!snapshot?.capabilities.conversationText||page!=='threads') return null;
@@ -377,6 +430,26 @@ document.addEventListener('click',async ev=>{
     return;
   }
   if(act==='trace-task'){const run=snapshot.teams.find(t=>t.id===selectedRun)||snapshot.teams[0];selectedTask=snapshot.tasks.filter(t=>t.teamId===run?.id)[Number(r)]?.id||null;render();out.querySelector('.trace-task[aria-pressed=true]')?.focus();return;}
+  if(act==='term-refresh'){termSessions=null;render();return;}
+  if(act==='term-attach'&&b.dataset.sid){
+    const sid=b.dataset.sid;
+    try{
+      const r=await api('terminal/sessions/'+encodeURIComponent(sid)+'/attach','POST',{takeover:b.dataset.takeover==='1'});
+      if(typeof r.attachId!=='string'||!r.attachId) throw new Error('bad-attach');
+      stopTerm();termAttach={sid,attachId:r.attachId,pid:r.pid};termConflict='';termCursor=0;publishNotice('Attached.');
+    }catch(e){ if(e.status===409){termConflict=sid;publishNotice('Another writer is attached. Take over only if that viewer is gone.');} else if(e.status===401){signedOut();connectionError='Session expired. Enter a new one-time launch code.';} else publishNotice('Attach failed.'); }
+    render();return;
+  }
+  if(act==='term-detach'&&termAttach){
+    const a=termAttach;stopTerm();termAttach=null;
+    try{await api('terminal/sessions/'+encodeURIComponent(a.sid)+'/detach','POST',{attachId:a.attachId});publishNotice('Detached. The session keeps running.');}catch(e){publishNotice('Detach was not confirmed.');}
+    render();return;
+  }
+  if(act==='term-exit'&&termAttach){
+    const a=termAttach;stopTerm();termAttach=null;termSessions=null;
+    try{await api('terminal/sessions/'+encodeURIComponent(a.sid)+'/exit','POST',{attachId:a.attachId});publishNotice('Session exited.');}catch(e){publishNotice('Exit was not confirmed.');}
+    render();return;
+  }
   if(act==='load-text'){await readThread();return;}
   if(act==='all-threads'){clearThread();selectedTeam=null;selectedThread=null;selectedThreadTeam=null;render();out.querySelector('#thread-picker')?.focus();return;}
   if(act==='team-threads' && snapshot?.capabilities.conversations){selectedTeam=snapshot.teams[Number(r)]?.id||null;selectedThread=null;selectedThreadTeam=null;page='threads';render();out.querySelector('#thread-picker')?.focus();return;}

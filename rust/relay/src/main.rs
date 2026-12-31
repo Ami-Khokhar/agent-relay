@@ -11,6 +11,7 @@ mod console_data;
 mod console_mutation;
 mod console_server;
 mod console_session;
+mod console_terminal;
 mod conversations;
 mod delivery;
 mod diagnostics;
