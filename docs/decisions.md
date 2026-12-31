@@ -116,6 +116,7 @@ Read the matching prose section below before changing the named paths.
 | D107 | accepted | One old release does not fail an update check, and a bad signature always does | — |
 | D108 | accepted | Team messages and artifact reviews keep two stores behind one inbox | — |
 | D109 | accepted | The Rust relay runs on macOS and Linux, and retiring Python ends native Windows support | — |
+| D110 | accepted | Team-visible discussion threads are explicit, stored, and never copied to inboxes | `rust/relay/src/team_messages.rs` |
 | D110 | accepted | An MCP session never mentions a release | `src/mcp_server.py` |
 | D111 | accepted | Local event subscriptions reuse the journal and stay on one machine | — |
 | D112 | accepted | Device trust uses owner-confirmed pairing and peer HMAC, not network location | — |
@@ -1036,3 +1037,11 @@ checks the staged archive's complete native inventory and checksums against the
 manifest before signing. It returns the verified staged bytes locally and does
 not publish. Runner protection, release approval and first trust provisioning
 remain maintainer responsibilities.
+
+## Team-visible discussion threads are explicit, stored, and never copied to inboxes
+
+**Context:** Team threads existed only as an addressing convenience: a discussion was visible through deliveries and filtered views, so a participant could not read a whole thread it was not addressed in, and there was no durable distinction between an addressed message and a run-wide discussion (#947, part of #720).
+
+**Decision:** Native team events gain a `visibility` column (`direct` or `team`, default `direct`, migrated additively). A `team` post names no recipient, request kind, or reply link, creates no deliveries and no wake, and is read through `GET /v1/teams/{run}/threads/{threadId}/messages` with exclusive `seq` keyset pagination. Any participant of the run may start or reply in a team-visible thread; the author is derived from the credential. Direct messages keep their addressed filtering, deliveries, and request resolution, and a thread read shows a participant only team messages plus direct messages where it is actor or recipient (`404 thread_not_found` when nothing is visible).
+
+**Consequence:** Team discussion is stored once and read on demand instead of being copied into every inbox; notification and fan-out for team threads remain the separate #949 change, and MCP access remains #950. The owner-only credential mint accepts `scope: "read_only"` so a read-only credential can be exercised and refused on the thread routes without a dispatched task.

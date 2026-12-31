@@ -8,11 +8,17 @@ use std::{
 
 #[derive(Default)]
 pub struct TeamAuth {
-    tokens: HashMap<[u8; 32], (String, String)>,
+    // (run, participant, read_only). A read_only credential reaches only the
+    // existing message surface (team view, messages, inbox, ack).
+    tokens: HashMap<[u8; 32], (String, String, bool)>,
 }
 
 impl TeamAuth {
     pub fn authenticate(&self, token: &str) -> Option<(String, String)> {
+        self.authenticate_scoped(token).map(|(run, participant, _)| (run, participant))
+    }
+
+    pub fn authenticate_scoped(&self, token: &str) -> Option<(String, String, bool)> {
         let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         self.tokens.get(&digest).cloned()
     }
@@ -48,6 +54,12 @@ impl TeamAuth {
                 json!({"error":"run_closed","message":"Closed team runs cannot be changed"}),
             );
         }
+        let read_only = match body.get("scope") {
+            None | Some(Value::Null) => false,
+            Some(Value::String(s)) if s == "participant" => false,
+            Some(Value::String(s)) if s == "read_only" => true,
+            _ => return (400, json!({"error":"invalid_scope"})),
+        };
         let Some(participant) = body.get("participantId").and_then(Value::as_str) else {
             return (400, json!({"error":"invalid_participant"}));
         };
@@ -70,9 +82,9 @@ impl TeamAuth {
             .retain(|_, scope| scope.0 != id || scope.1 != participant);
         self.tokens.insert(
             Sha256::digest(token.as_bytes()).into(),
-            (id.to_owned(), participant.to_owned()),
+            (id.to_owned(), participant.to_owned(), read_only),
         );
-        (201, json!({"participantId":participant,"token":token}))
+        (201, json!({"participantId":participant,"token":token,"scope":if read_only {"read_only"} else {"participant"}}))
     }
 
     pub fn revoke(&mut self, id: &str) {
@@ -128,10 +140,11 @@ pub fn filter_view(team: &mut Value, participant: &str) {
     }
     if let Some(events) = obj.get_mut("events").and_then(Value::as_array_mut) {
         events.retain(|e| {
-            (e["recipient"].is_null() || e["recipient"] == participant || e["actor"] == participant)
-                && (e["actor"] == participant
-                    || e["actor"] == "lead"
-                    || e["recipient"] == participant)
+            e["visibility"] == "team"
+                || ((e["recipient"].is_null() || e["recipient"] == participant || e["actor"] == participant)
+                    && (e["actor"] == participant
+                        || e["actor"] == "lead"
+                        || e["recipient"] == participant))
         });
     }
     if let Some(inbox) = obj.get_mut("inbox").and_then(Value::as_object_mut) {
