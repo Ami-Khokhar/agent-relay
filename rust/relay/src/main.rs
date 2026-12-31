@@ -3,6 +3,8 @@ mod release_artifact_update;
 #[allow(dead_code)]
 mod acp_client;
 #[allow(dead_code)]
+mod acp_harness;
+#[allow(dead_code)]
 mod acp_mcp;
 mod adapter;
 mod agent_options;

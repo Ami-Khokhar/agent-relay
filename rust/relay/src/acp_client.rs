@@ -29,6 +29,7 @@ const PROMPT_ID: u64 = 3;
 const CHILD_EXIT_GRACE: Duration = Duration::from_millis(500);
 const PERMISSION_DENIED_CODE: i64 = -32001;
 const METHOD_NOT_FOUND_CODE: i64 = -32601;
+const AUTHENTICATION_REQUIRED_CODE: i64 = -32000;
 /// Maximum retained streamed response text per turn.
 pub const MAX_RETAINED_TEXT_BYTES: usize = 16 * 1024;
 /// Maximum retained streamed events per turn.
@@ -835,7 +836,9 @@ impl AcpSession {
         let request = json!({"jsonrpc": "2.0", "id": SESSION_NEW_ID, "method": "session/new", "params": {"cwd": cwd, "mcpServers": []}});
         self.write_json(&request).map_err(AcpTurnError::Io)?;
         let response = self.wait_response(SESSION_NEW_ID, "session/new", timeout)?;
-        if rpc_error_is_auth_required(&response) { return Err(AcpTurnError::AuthenticationRequired); }
+        if let Some((code, message)) = rpc_error_detail(&response) {
+            if is_authentication_required(code, &message) { return Err(AcpTurnError::AuthenticationRequired); }
+        }
         if let Some(message) = rpc_error_message(&response) { return Err(AcpTurnError::Protocol(format!("session/new failed: {message}"))); }
         let session_id = response.get("result").and_then(Value::as_object).and_then(|r| r.get("sessionId")).and_then(Value::as_str)
             .filter(|v| !v.is_empty()).ok_or_else(|| AcpTurnError::Protocol("session/new reply has no sessionId".into()))?.to_string();
@@ -952,6 +955,7 @@ impl AcpSession {
     }
 }
 
+#[derive(Debug)]
 pub struct AcpPromptTurn<'a> {
     session: &'a AcpSession,
     session_id: String,
@@ -961,6 +965,21 @@ pub struct AcpPromptTurn<'a> {
     outcome: Option<AcpTurnOutcome>,
 }
 
+fn rpc_error_detail(response: &Value) -> Option<(i64, String)> {
+    let error = response.get("error")?;
+    let code = error.get("code").and_then(Value::as_i64)?;
+    let message = error.get("message").and_then(Value::as_str).unwrap_or("no message");
+    Some((code, bounded_string(message, MAX_ERROR_BYTES)))
+}
+
+fn is_authentication_required(code: i64, message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    code == AUTHENTICATION_REQUIRED_CODE
+        || lower.contains("auth_required")
+        || lower.contains("authentication required")
+        || lower.contains("auth required")
+}
+
 fn rpc_error_message(response: &Value) -> Option<String> {
     let error = response.get("error")?;
     let code = error.get("code").and_then(Value::as_i64).map_or_else(|| "unknown".to_string(), |c| c.to_string());
@@ -968,17 +987,9 @@ fn rpc_error_message(response: &Value) -> Option<String> {
     Some(bounded_string(&format!("JSON-RPC error {code}: {message}"), MAX_ERROR_BYTES))
 }
 
-fn rpc_error_is_auth_required(response: &Value) -> bool {
-    let Some(error) = response.get("error") else { return false; };
-    if error.get("code").and_then(Value::as_i64) == Some(-32000) { return true; }
-    let text = error.get("message").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
-    text.contains("auth_required") || text.contains("authentication required") || text.contains("auth required")
-}
-
 fn outcome_from_response(response: &Value, cancel_requested: bool, stats: AcpStreamStats) -> AcpTurnOutcome {
-    if rpc_error_is_auth_required(response) {
-        let reason = rpc_error_message(response).unwrap_or_else(|| "authentication required".into());
-        return AcpTurnOutcome::AuthenticationRequired { reason, stats };
+    if let Some((code, message)) = rpc_error_detail(response) {
+        if is_authentication_required(code, &message) { return AcpTurnOutcome::AuthenticationRequired { reason: message, stats }; }
     }
     if let Some(reason) = rpc_error_message(response) { return AcpTurnOutcome::Failed { reason, stats }; }
     let Some(result) = response.get("result").and_then(Value::as_object) else {
