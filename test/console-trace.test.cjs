@@ -63,3 +63,252 @@ test('search keeps matching activity and the inspector shows event evidence', ()
   assert.doesNotMatch(filtered, /Kind<\/dt><dd>message/);
   assert.match(filtered, /assignment/);
 });
+
+test('mergeTrace deduplicates by stable event id and keeps ascending sequence order', () => {
+  const view = fixture();
+  const merged = vm.runInNewContext(`mergeTrace(fixture.trace, {
+    runId:'team1', name:'Team team1', status:'review', source:'team', truncated:false,
+    tasks:[{id:'task1', teamId:'team1', participant:'worker', status:'completed', updatedAt:5, dependencies:['setup']}],
+    events:[
+      {id:'e3', seq:3, kind:'message', actor:'worker', recipient:'lead', threadId:'thread1', assignmentId:null, createdAt:3, source:'team'},
+      {id:'e4', seq:4, kind:'artifact', actor:'worker', recipient:null, threadId:null, assignmentId:'task1', createdAt:4, source:'team'}
+    ]
+  })`, view.context);
+  assert.deepEqual(Array.from(merged.events, e => e.id), ['e1', 'e2', 'e3', 'e4']);
+  assert.equal(merged.status, 'review');
+  assert.equal(merged.tasks[0].status, 'completed');
+});
+
+test('incremental catchup uses after_seq, keeps historical selection stable, and recovers from stale errors', async () => {
+  const view = fixture();
+  const calls = [];
+  let failNext = false;
+  let scheduled = 0;
+  view.context.AbortSignal = AbortSignal;
+  view.context.setTimeout = () => ++scheduled;
+  view.context.clearTimeout = () => {};
+  view.context.navigator = {onLine: true};
+  view.context.fetch = async (url) => {
+    calls.push(url);
+    if (failNext) {
+      failNext = false;
+      return {ok: false, status: 503, json: async () => ({error: 'lab_unavailable'})};
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        runId: 'team1', name: 'Team team1', status: 'build', source: 'team', truncated: false,
+        tasks: [{id: 'task1', teamId: 'team1', participant: 'worker', status: 'running', updatedAt: 5, dependencies: ['dep0']}],
+        events: [
+          {id: 'e3', seq: 3, kind: 'message', actor: 'worker', recipient: 'lead', threadId: 'thread1', assignmentId: null, createdAt: 3, source: 'team'},
+          {id: 'e4', seq: 4, kind: 'artifact', actor: 'worker', recipient: null, threadId: null, assignmentId: 'task1', createdAt: 4, source: 'team'}
+        ]
+      })
+    };
+  };
+  vm.runInNewContext('selectedEvent="e2"', view.context);
+  await vm.runInNewContext('readTrace({incremental:true})', view.context);
+  assert.equal(calls[0], 'http://localhost/api/console/v1/trace/team1?after_seq=3');
+  assert.equal(vm.runInNewContext('selectedEvent', view.context), 'e2');
+  assert.equal(vm.runInNewContext('traceStatus', view.context), 'live');
+  const duringHistory = view.html();
+  assert.match(duringHistory, /2 newer events hidden/);
+  assert.doesNotMatch(duringHistory, />artifact</);
+
+  failNext = true;
+  await vm.runInNewContext('readTrace({incremental:true})', view.context);
+  assert.equal(calls[1], 'http://localhost/api/console/v1/trace/team1?after_seq=4');
+  assert.equal(vm.runInNewContext('traceStatus', view.context), 'stale');
+  assert.equal(vm.runInNewContext('traceLoad.data.events.length', view.context), 4);
+  assert.match(view.html(), /Stale/);
+
+  view.context.navigator = {onLine: false};
+  await vm.runInNewContext('readTrace({incremental:true})', view.context);
+  assert.equal(vm.runInNewContext('traceStatus', view.context), 'offline');
+  assert.match(view.html(), /Offline/);
+
+  view.context.navigator = {onLine: true};
+  await vm.runInNewContext('readTrace({incremental:true})', view.context);
+  assert.equal(vm.runInNewContext('traceStatus', view.context), 'live');
+  assert.equal(vm.runInNewContext('traceLoad.data.events.length', view.context), 4);
+
+  const beforePause = scheduled;
+  vm.runInNewContext('tracePaused=true', view.context);
+  await vm.runInNewContext('readTrace({incremental:true})', view.context);
+  assert.equal(vm.runInNewContext('traceStatus', view.context), 'paused');
+  assert.equal(scheduled, beforePause);
+
+  vm.runInNewContext('selectedEvent=null', view.context);
+  const latestHtml = view.html();
+  assert.match(latestHtml, /Agent lanes/);
+  assert.match(latestHtml, /Depends on: dep0/);
+  assert.match(latestHtml, /artifact/);
+});
+
+test('decision inbox and trace blocker link to the same request and show observed resumption', () => {
+  const view = fixture();
+  vm.runInNewContext(`
+    snapshot.questions = [{id: 'q1', teamId: 'team1', question: 'Ship on Friday?'}];
+    snapshot.tasks = [{id: 'task1', teamId: 'team1', participant: 'worker', status: 'blocked', updatedAt: 2, dependencies: []}];
+    traceLoad.data.events.push({id: 'q1', seq: 4, kind: 'user_question', actor: 'lead', recipient: null, threadId: null, assignmentId: null, createdAt: 4, source: 'team'});
+    selectedEvent = 'q1';
+  `, view.context);
+  const boardHtml = vm.runInNewContext('board()', view.context);
+  assert.match(boardHtml, /Awaiting decision/);
+  assert.match(boardHtml, /Ship on Friday\?/);
+  assert.match(boardHtml, /data-act="question-trace" data-team="team1" data-id="q1"/);
+  assert.match(boardHtml, /Resolve in console \(API unavailable\)/);
+  const waitingTrace = view.html();
+  assert.match(waitingTrace, /1 decision needed/);
+  assert.match(waitingTrace, /Open q1/);
+  assert.match(waitingTrace, /No — worker waiting for next execution event/);
+  vm.runInNewContext(`
+    traceLoad.data.events.push({id: 'e5', seq: 5, kind: 'artifact', actor: 'worker', recipient: null, threadId: null, assignmentId: 'task1', createdAt: 5, source: 'team'});
+  `, view.context);
+  const resumedTrace = view.html();
+  assert.match(resumedTrace, /Observed at #5 \(artifact\)/);
+});
+
+test('buildRunExport scopes strictly to the selected run and excludes secrets, bodies, and other runs', () => {
+  const view = fixture();
+  const exported = vm.runInNewContext(`
+    session = 'super-secret-csrf-token';
+    snapshot.keys = [{name: 'k1', revision: 'rev1', active: true, profiles: ['toy'], expiresAt: 999}];
+    buildRunExport({
+      runId: 'team1', name: 'Team team1', status: 'build', source: 'team', truncated: false,
+      tasks: [
+        {id: 'task1', teamId: 'team1', participant: 'worker', status: 'running', updatedAt: 2, dependencies: ['dep1'], secret: 'nope'},
+        {id: 'otherTask', teamId: 'other-run', participant: 'other', status: 'running', updatedAt: 3, dependencies: []}
+      ],
+      events: [
+        {id: 'e1', seq: 1, kind: 'created', actor: 'lead', recipient: null, threadId: null, assignmentId: null, createdAt: 1, source: 'team', body: 'leak-body'}
+      ]
+    }, '2026-12-31T00:00:00.000Z')
+  `, view.context);
+  const encoded = JSON.stringify(exported);
+  assert.equal(exported.schema, 'agent-relay.console.run-trace.v1');
+  assert.equal(exported.run.id, 'team1');
+  assert.deepEqual(Array.from(exported.tasks, t => t.id), ['task1']);
+  assert.deepEqual(Array.from(exported.events, e => e.id), ['e1']);
+  assert.ok(!encoded.includes('other-run'));
+  assert.ok(!encoded.includes('otherTask'));
+  assert.ok(!encoded.includes('super-secret-csrf-token'));
+  assert.ok(!encoded.includes('leak-body'));
+  assert.ok(!encoded.includes('rev1'));
+});
+
+test('decision inbox enables resolve when teamWrite is true and handles success and 409 conflict', async () => {
+  const view = fixture();
+  const requests = [];
+  let nextStatus = 200;
+  let nextBody = {ok: true, teamId: 'team1', questionId: 'q1', eventId: 'ans1', seq: 5, idempotent: false};
+  view.context.AbortSignal = AbortSignal;
+  view.context.FormData = class {
+    constructor(form) { this._m = form._fields; }
+    get(k) { return this._m[k]; }
+    getAll() { return []; }
+  };
+  view.context.fetch = async (url, opts) => {
+    requests.push({url, method: opts.method, headers: opts.headers, body: opts.body});
+    if (url.endsWith('/summary')) {
+      return {ok: true, status: 200, json: async () => view.context.fixture.snapshot};
+    }
+    return {ok: nextStatus === 200, status: nextStatus, json: async () => nextBody};
+  };
+  vm.runInNewContext(`
+    snapshot.capabilities.teamWrite = true;
+    snapshot.capabilities.conversationText = true;
+    snapshot.questions = [{id: 'q1', teamId: 'team1', question: 'Ship on Friday?'}];
+    snapshot.tasks = [{id: 'task1', teamId: 'team1', participant: 'worker', status: 'blocked', updatedAt: 2, dependencies: []}];
+    page = 'board';
+  `, view.context);
+  const boardHtml = vm.runInNewContext('board()', view.context);
+  assert.match(boardHtml, /data-act="question-resolve" data-team="team1" data-id="q1"/);
+  assert.doesNotMatch(boardHtml, /Resolve in console \(API unavailable\)/);
+
+  vm.runInNewContext('openDecisionResolve("team1", "q1")', view.context);
+  assert.equal(view.node.open, true);
+  assert.match(view.node.innerHTML, /Confirm resolution/);
+
+  await vm.runInNewContext('commit({_fields:{answer:"Ship Friday"}, querySelectorAll(){return [];}})', view.context);
+  assert.equal(requests[0].url, 'http://localhost/api/console/v1/decisions/resolve');
+  assert.equal(requests[0].method, 'POST');
+  assert.equal(requests[0].headers['X-Console-CSRF'], 'csrf');
+  assert.deepEqual(JSON.parse(requests[0].body), {teamId: 'team1', questionId: 'q1', answer: 'Ship Friday'});
+  assert.equal(vm.runInNewContext('notice', view.context), 'Decision recorded.');
+
+  // Stale conflict (409) surfaces clear message.
+  nextStatus = 409;
+  nextBody = {error: 'operation_not_available'};
+  vm.runInNewContext('openDecisionResolve("team1", "q1")', view.context);
+  await vm.runInNewContext('commit({_fields:{answer:"Hold"}, querySelectorAll(){return [];}})', view.context);
+  assert.match(vm.runInNewContext('notice', view.context), /already resolved or the run is closed/);
+});
+
+test('activity message composer handles disabled state, per-run drafts, send, and error preservation', async () => {
+  const view = fixture();
+  // Disabled when teamWrite is false
+  assert.match(view.html(), /Send message \(disabled\)/);
+  assert.match(view.html(), /--allow-team-writes/);
+
+  const requests = [];
+  let nextStatus = 200;
+  let nextBody = {ok: true, teamId: 'team1', eventId: 'm1', seq: 4, threadId: 'm1', recipient: 'worker'};
+  view.context.AbortSignal = AbortSignal;
+  view.context.setTimeout = () => 1;
+  view.context.clearTimeout = () => {};
+  view.context.navigator = {onLine: true};
+  view.context.FormData = class {
+    constructor(form) { this._m = form._fields; }
+    get(k) { return this._m[k]; }
+  };
+  view.context.fetch = async (url, opts) => {
+    requests.push({url, method: opts.method, headers: opts.headers, body: opts.body});
+    if (url.includes('/trace/team1')) {
+      return {
+        ok: true, status: 200,
+        json: async () => ({
+          ...view.context.fixture.trace,
+          participants: ['lead', 'worker'],
+          events: [{id: 'm1', seq: 4, kind: 'message', actor: 'lead', recipient: 'worker', threadId: 'm1', assignmentId: null, createdAt: 4, source: 'team'}]
+        })
+      };
+    }
+    return {ok: nextStatus === 200, status: nextStatus, json: async () => nextBody};
+  };
+
+  vm.runInNewContext(`
+    snapshot.capabilities.teamWrite = true;
+    traceLoad.data.participants = ['lead', 'worker'];
+    composerDrafts.set('team1', {recipient: 'worker', body: 'unsent-secret-draft'});
+    composerDrafts.set('team2', {recipient: 'other', body: 'other-run-draft'});
+  `, view.context);
+
+  const enabledHtml = view.html();
+  assert.match(enabledHtml, /id="composer-form"/);
+  assert.match(enabledHtml, /unsent-secret-draft/);
+  assert.doesNotMatch(enabledHtml, /other-run-draft/);
+
+  // Drafts are excluded from run export
+  const exported = JSON.stringify(vm.runInNewContext('buildRunExport(traceLoad.data, "2026-12-31T00:00:00.000Z")', view.context));
+  assert.ok(!exported.includes('unsent-secret-draft'));
+
+  // Error (409) preserves draft and displays alert
+  nextStatus = 409;
+  nextBody = {error: 'operation_not_available'};
+  await vm.runInNewContext('sendComposerMessage({_fields:{recipient:"worker", body:"Keep me"}})', view.context);
+  assert.equal(requests[0].url, 'http://localhost/api/console/v1/messages');
+  assert.equal(requests[0].headers['X-Console-CSRF'], 'csrf');
+  assert.equal(vm.runInNewContext('composerDrafts.get("team1").body', view.context), 'Keep me');
+  assert.match(view.html(), /run is closed or reached its message limit/);
+
+  // Success (200) clears draft for team1, leaves team2 draft intact, and catches up trace
+  nextStatus = 200;
+  nextBody = {ok: true, teamId: 'team1', eventId: 'm1', seq: 4, threadId: 'm1', recipient: 'worker'};
+  await vm.runInNewContext('sendComposerMessage({_fields:{recipient:"worker", body:"Check status"}})', view.context);
+  assert.equal(vm.runInNewContext('composerDrafts.has("team1")', view.context), false);
+  assert.equal(vm.runInNewContext('composerDrafts.get("team2").body', view.context), 'other-run-draft');
+  assert.equal(vm.runInNewContext('notice', view.context), 'Message sent to worker.');
+  assert.ok(vm.runInNewContext('traceLoad.data.events.some(e => e.id === "m1")', view.context));
+});

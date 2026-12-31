@@ -56,9 +56,17 @@ does not retract its short grant or cancel a running worker. Imported
 approvals require the explicit `--inbox-port` flag in the owner CLI; the
 browser never turns cached cloud authority into a local approval.
 Hosted authentication, stable runner pairing/fencing, hosted revocation semantics, isolation and vendor acceptance are release decisions,
-not lab claims. No sending, rerunning, export, team mutations, or provider
+not lab claims. Client-side single-run JSON export covers only the already-loaded read-only trace metadata (excluding secrets, drafts, message bodies, and other runs); no sending, rerunning, team mutations, or provider
 credit use is implemented by the console.
 
 The authenticated summary and Team Board show IDs for unanswered questions explicitly routed to the user by a team lead. With `--show-conversation-text`, they also show up to 2,000 characters of each question. Ask the lead about a question and answer through the existing team workflow; the console does not answer or approve it.
 
 `GET /api/console/v1/trace/{runId}` returns one run's assignment metadata and up to 200 team events in sequence order. Each event keeps `id`, `seq`, `kind`, `actor`, `recipient`, `threadId`, `assignmentId`, `createdAt` and `source: team`. Assignment text, message bodies and worker output stay out of this read. Runtime journal events (`task.*` on `/v1/events`) are a separate contract and are not projected here. Run Trace loads that read, searches tasks and events, lists Activity, and opens the selected event's timestamp, actor, source and linked IDs. Arrow keys step through events. Latest returns to the newest event. Inspecting an earlier event hides later events. Live reconnect, decision resolution and message export remain later work.
+
+## Opt-in decision resolution
+
+Starting the console with `--allow-team-writes` (alongside `--team-db`) enables `POST /api/console/v1/decisions/resolve`. Requests require the same loopback origin, `relay_console` session cookie, and `X-Console-CSRF` header as other console mutations. Resolving a pending `user_question` records a `user_answer` event in `teams.sqlite3` visible in Run Trace, treats an identical retry as idempotent, and rejects conflicting duplicate resolutions or closed runs with `409`.
+
+## Opt-in message composer
+
+With `--allow-team-writes`, Run Trace enables `POST /api/console/v1/messages` to send a message as the run's stored lead to a recorded participant, creating both the `message` event and its `deliveries` row in `teams.sqlite3`. Unsent drafts are kept in memory per run and are excluded from single-run JSON exports.

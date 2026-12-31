@@ -26,6 +26,8 @@ pub(crate) struct Console {
     #[arg(long)]
     allow_job_denial: bool,
     #[arg(long)]
+    allow_team_writes: bool,
+    #[arg(long)]
     release_installation: Option<PathBuf>,
     #[arg(long)]
     release_installed: Option<String>,
@@ -298,6 +300,7 @@ fn handle(
                     cfg.show_conversation_text,
                     cfg.allow_key_management,
                     cfg.allow_job_denial,
+                    cfg.allow_team_writes,
                 )
             })();
             match result {
@@ -354,7 +357,16 @@ fn handle(
         return;
     }
     if req.method == "POST"
-        && (["/keys", "/keys/replace", "/keys/revoke", "/jobs/deny"].contains(&suffix) || suffix.starts_with("/release/"))
+        && ([
+            "/keys",
+            "/keys/replace",
+            "/keys/revoke",
+            "/jobs/deny",
+            "/decisions/resolve",
+            "/messages",
+        ]
+        .contains(&suffix)
+            || suffix.starts_with("/release/"))
     {
         let csrf = req.values("x-console-csrf");
         if csrf.len() != 1
@@ -386,6 +398,7 @@ fn handle(
         }
         if (suffix == "/jobs/deny" && !cfg.allow_job_denial)
             || (suffix.starts_with("/keys") && !cfg.allow_key_management)
+            || ((suffix == "/decisions/resolve" || suffix == "/messages") && !cfg.allow_team_writes)
         {
             fail(stream, 403, "mutation_disabled");
             return;
@@ -394,9 +407,23 @@ fn handle(
             fail(stream, 400, "invalid_request");
             return;
         };
-        match crate::console_mutation::mutate(&cfg.inbox_state, &cfg.local_state, suffix, &data) {
+        let outcome = if suffix == "/decisions/resolve" {
+            match cfg.team_db.as_deref() {
+                Some(path) => crate::console_mutation::resolve_decision(path, &data),
+                None => Err(crate::console_mutation::Error::Unavailable),
+            }
+        } else if suffix == "/messages" {
+            match cfg.team_db.as_deref() {
+                Some(path) => crate::console_mutation::send_team_message(path, &data),
+                None => Err(crate::console_mutation::Error::Unavailable),
+            }
+        } else {
+            crate::console_mutation::mutate(&cfg.inbox_state, &cfg.local_state, suffix, &data)
+        };
+        match outcome {
             Ok(value) => json_response(stream, 200, value, None),
             Err(crate::console_mutation::Error::Invalid) => fail(stream, 400, "invalid_request"),
+            Err(crate::console_mutation::Error::NotFound) => fail(stream, 404, "not_found"),
             Err(crate::console_mutation::Error::Conflict) => {
                 fail(stream, 409, "operation_not_available")
             }
@@ -486,6 +513,9 @@ pub(crate) fn serve(cfg: Console) -> Result<(), String> {
     crate::doorway_authority::advertised(&inbox)?;
     if cfg.show_conversation_text && cfg.team_db.is_none() {
         return Err("conversation text requires an explicitly selected team database".into());
+    }
+    if cfg.allow_team_writes && cfg.team_db.is_none() {
+        return Err("team writes require an explicitly selected team database".into());
     }
     if let Some(path) = cfg.team_db.as_deref() {
         let _ = crate::console_data::team_reader(path)?;

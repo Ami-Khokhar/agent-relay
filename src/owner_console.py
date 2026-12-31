@@ -12,6 +12,7 @@ import secrets
 import sqlite3
 import sys
 import time
+import uuid
 
 from . import cloud_doorway as door
 from . import doorway_poll as poll
@@ -27,6 +28,11 @@ TTL_MIN, TTL_MAX = 300, 3600
 SESSION_TTL = 900
 BOOT_TTL = 300
 MAX_LOGIN_ATTEMPTS = 10
+MAX_ANSWER_CHARS = 2000
+
+
+class TeamNotFound(door.Refusal):
+    pass
 
 
 def named(x):
@@ -49,6 +55,147 @@ def team_reader(path):
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only=ON")
         yield db
+
+@contextlib.contextmanager
+def team_writer(path):
+    if path is None or path.name != "teams.sqlite3" or path.is_symlink() or not path.is_file():
+        raise door.Refusal("no existing team database")
+    for item, forbidden in ((path.parent, 0o077), (path, 0o022)):
+        if item.is_symlink() or item.stat().st_uid != os.getuid() or item.stat().st_mode & forbidden:
+            raise door.Refusal("team database must be protected by its private directory")
+    with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True,
+                                            timeout=10, isolation_level=None)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            yield db
+            db.execute("COMMIT")
+        except Exception:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
+
+
+def resolve_decision(path, data):
+    if set(data) != {"teamId", "questionId", "answer"}:
+        raise ValueError
+    team_id, question_id, answer = data["teamId"], data["questionId"], data["answer"]
+    if not named(team_id) or not named(question_id) or not isinstance(answer, str):
+        raise ValueError
+    trimmed = answer.strip()
+    if not trimmed or len(trimmed) > MAX_ANSWER_CHARS:
+        raise ValueError
+    with team_writer(path) as db:
+        run = db.execute(
+            "SELECT lead,closed,limits,created,window_started FROM runs WHERE id=?", (team_id,)
+        ).fetchone()
+        if not run or not named(run["lead"]):
+            raise TeamNotFound("run not found")
+        qrow = db.execute(
+            """SELECT q.answer_event_id FROM user_questions q
+               JOIN events e ON e.id=q.event_id
+               WHERE q.event_id=? AND e.run_id=? AND e.kind='user_question'""",
+            (question_id, team_id),
+        ).fetchone()
+        if not qrow:
+            raise TeamNotFound("question not found")
+        if run["closed"]:
+            raise door.Refusal("run is closed")
+        limits = json.loads(run["limits"]) if run["limits"] else {}
+        started = run["window_started"] if run["window_started"] is not None else run["created"]
+        max_elapsed = limits.get("max_elapsed_seconds") if isinstance(limits, dict) else None
+        now = time.time()
+        if max_elapsed is not None and now - started >= max_elapsed:
+            raise door.Refusal("time limit reached")
+        actor = db.execute(
+            "SELECT 1 FROM participants WHERE run_id=? AND id=?", (team_id, run["lead"])
+        ).fetchone()
+        if not actor:
+            raise door.Refusal("lead is not a participant")
+        existing_id = qrow["answer_event_id"]
+        if existing_id is not None:
+            existing = db.execute(
+                "SELECT id,seq,body FROM events WHERE id=? AND run_id=? AND kind='user_answer'",
+                (existing_id, team_id),
+            ).fetchone()
+            if existing and existing["body"] == trimmed:
+                return {"ok": True, "teamId": team_id, "questionId": question_id,
+                        "eventId": existing["id"], "seq": existing["seq"], "idempotent": True}
+            raise door.Refusal("question already resolved")
+        event_id = uuid.uuid4().hex
+        db.execute(
+            """INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created)
+               VALUES(?,?,'user_answer',?,NULL,?,NULL,?,?)""",
+            (event_id, team_id, run["lead"], question_id, trimmed, now),
+        )
+        seq = db.execute("SELECT seq FROM events WHERE id=?", (event_id,)).fetchone()[0]
+        db.execute("UPDATE user_questions SET answer_event_id=? WHERE event_id=?", (event_id, question_id))
+        db.execute("UPDATE runs SET updated=? WHERE id=?", (now, team_id))
+        return {"ok": True, "teamId": team_id, "questionId": question_id,
+                "eventId": event_id, "seq": seq, "idempotent": False}
+
+
+def send_team_message(path, data):
+    allowed = {"teamId", "recipient", "body", "threadId", "assignmentId"}
+    if not {"teamId", "recipient", "body"}.issubset(data) or not set(data).issubset(allowed):
+        raise ValueError
+    team_id, recipient, body = data["teamId"], data["recipient"], data["body"]
+    thread_id = data.get("threadId")
+    assignment_id = data.get("assignmentId")
+    if (not named(team_id) or not named(recipient) or not isinstance(body, str)
+            or (thread_id is not None and not named(thread_id))
+            or (assignment_id is not None and not named(assignment_id))):
+        raise ValueError
+    trimmed = body.strip()
+    if not trimmed or len(trimmed) > MAX_ANSWER_CHARS:
+        raise ValueError
+    with team_writer(path) as db:
+        run = db.execute(
+            "SELECT lead,closed,limits,created,window_started FROM runs WHERE id=?", (team_id,)
+        ).fetchone()
+        if not run or not named(run["lead"]):
+            raise TeamNotFound("run not found")
+        if run["closed"]:
+            raise door.Refusal("run is closed")
+        limits = json.loads(run["limits"]) if run["limits"] else {}
+        started = run["window_started"] if run["window_started"] is not None else run["created"]
+        now = time.time()
+        max_elapsed = limits.get("max_elapsed_seconds") if isinstance(limits, dict) else None
+        if max_elapsed is not None and now - started >= max_elapsed:
+            raise door.Refusal("time limit reached")
+        max_messages = limits.get("max_messages") if isinstance(limits, dict) else None
+        if max_messages is not None:
+            count = db.execute(
+                f"SELECT count(*) FROM events WHERE run_id=? AND kind IN ({KINDS_SQL})",
+                (team_id, *KINDS),
+            ).fetchone()[0]
+            if count >= max_messages:
+                raise door.Refusal("message limit reached")
+        if not db.execute("SELECT 1 FROM participants WHERE run_id=? AND id=?", (team_id, run["lead"])).fetchone():
+            raise door.Refusal("lead is not a participant")
+        if not db.execute("SELECT 1 FROM participants WHERE run_id=? AND id=?", (team_id, recipient)).fetchone():
+            raise TeamNotFound("recipient not found")
+        if thread_id is not None and not db.execute(
+                "SELECT 1 FROM events WHERE run_id=? AND (id=? OR thread_id=?)",
+                (team_id, thread_id, thread_id)).fetchone():
+            raise TeamNotFound("thread not found")
+        if assignment_id is not None and not db.execute(
+                "SELECT 1 FROM assignments WHERE run_id=? AND id=?",
+                (team_id, assignment_id)).fetchone():
+            raise TeamNotFound("assignment not found")
+        event_id = uuid.uuid4().hex
+        eff_thread = thread_id or event_id
+        db.execute(
+            """INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created)
+               VALUES(?,?,'message',?,?,?,?,?,?)""",
+            (event_id, team_id, run["lead"], recipient, eff_thread, assignment_id, trimmed, now),
+        )
+        db.execute("INSERT INTO deliveries(event_id,recipient) VALUES(?,?)", (event_id, recipient))
+        seq = db.execute("SELECT seq FROM events WHERE id=?", (event_id,)).fetchone()[0]
+        db.execute("UPDATE runs SET updated=? WHERE id=?", (now, team_id))
+        return {"ok": True, "teamId": team_id, "eventId": event_id, "seq": seq,
+                "threadId": eff_thread, "recipient": recipient}
 
 
 def team_metadata(path, show_text=False):
@@ -133,8 +280,15 @@ def run_trace(path, run_id, after_seq=None):
                            "threadId": row["thread_id"] if named(row["thread_id"]) else None,
                            "assignmentId": row["assignment_id"] if named(row["assignment_id"]) else None,
                            "createdAt": row["created"], "source": "team"})
+        has_participants = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='participants'"
+        ).fetchone()
+        participants = ([row["id"] for row in db.execute(
+            "SELECT id FROM participants WHERE run_id=? ORDER BY id LIMIT 100", (run_id,))
+            if named(row["id"])] if has_participants else [])
         return {"runId": run["id"], "name": "Team " + run["id"][:8], "status": run["phase"],
-                "source": "team", "truncated": truncated, "tasks": tasks, "events": events}
+                "source": "team", "truncated": truncated, "participants": participants,
+                "tasks": tasks, "events": events}
 
 
 def thread_messages(path, team, thread):
@@ -156,10 +310,10 @@ def issue_console_key(db, name, profiles, public_profiles, expiry):
 
 
 class ConsoleState:
-    def __init__(self, inbox, local, team_db=None, show_text=False, keys_write=False, job_deny=False):
+    def __init__(self, inbox, local, team_db=None, show_text=False, keys_write=False, job_deny=False, team_write=False):
         self.inbox, self.local, self.team_db = inbox, local, team_db
         self.show_text = show_text
-        self.keys_write, self.job_deny = keys_write, job_deny
+        self.keys_write, self.job_deny, self.team_write = keys_write, job_deny, team_write
         self.bootstrap = secrets.token_urlsafe(24)
         self.bootstrap_until = time.monotonic() + BOOT_TTL
         self.attempts = 0
@@ -206,7 +360,7 @@ class ConsoleState:
         board, conversations, teams, threads, tasks, questions = team_metadata(self.team_db, self.show_text)
         return {"capabilities": {"teamBoard": board, "conversations": conversations, "keys": True,
                                  "doorway": True, "approval": False, "keysWrite": self.keys_write, "jobDeny": self.job_deny,
-                                 "conversationText": conversations and self.show_text}, "teams": teams,
+                                 "conversationText": conversations and self.show_text, "teamWrite": board and self.team_write}, "teams": teams,
                 "conversations": threads, "tasks": tasks, "questions": questions, "keys": keys, "jobs": jobs, "profiles": sorted(profiles)}
 
     @staticmethod
@@ -218,6 +372,10 @@ class ConsoleState:
                     (now,))]
 
     def mutate(self, path, data):
+        if path == "/decisions/resolve":
+            return resolve_decision(self.team_db, data)
+        if path == "/messages":
+            return send_team_message(self.team_db, data)
         if path == "/jobs/deny":
             if set(data) != {"id"} or not named(data["id"]):
                 raise ValueError
@@ -382,17 +540,20 @@ class Console(door.Doorway):
                 return self.fail(400, "invalid_request")
             session = self.server.state.exchange(data["code"])
             return self.respond(200, {"csrf": session[1]}, cookie=session[0]) if session else self.fail(401, "invalid_or_expired_code")
-        if self.path not in [API + p for p in ("/keys", "/keys/replace", "/keys/revoke", "/jobs/deny")]:
+        if self.path not in [API + p for p in ("/keys", "/keys/replace", "/keys/revoke", "/jobs/deny", "/decisions/resolve", "/messages")]:
             return self.fail(404, "not_found")
         if not self.session(mutation=True):
             return self.fail(403, "session_or_csrf_required")
         if (path == "/jobs/deny" and not self.server.state.job_deny
-                or path.startswith("/keys") and not self.server.state.keys_write):
+                or path.startswith("/keys") and not self.server.state.keys_write
+                or path in ("/decisions/resolve", "/messages") and not self.server.state.team_write):
             return self.fail(403, "mutation_disabled")
         try:
             return self.respond(200, self.server.state.mutate(path, self.payload()))
         except (ValueError, RecursionError):
             return self.fail(400, "invalid_request")
+        except TeamNotFound:
+            return self.fail(404, "not_found")
         except door.Refusal:
             return self.fail(409, "operation_not_available")
         except (OSError, sqlite3.Error):
@@ -416,6 +577,7 @@ def main():
     parser.add_argument("--show-conversation-text", action="store_true")
     parser.add_argument("--allow-key-management", action="store_true")
     parser.add_argument("--allow-job-denial", action="store_true")
+    parser.add_argument("--allow-team-writes", action="store_true")
     args = parser.parse_args()
     os.umask(0o077)
     try:
@@ -429,12 +591,14 @@ def main():
             raise door.Refusal("inbox and local state must be separate")
         if args.show_conversation_text and args.team_db is None:
             raise door.Refusal("conversation text requires an explicitly selected team database")
+        if args.allow_team_writes and args.team_db is None:
+            raise door.Refusal("team writes require an explicitly selected team database")
         if args.team_db:
             with team_reader(args.team_db):
                 pass
         with door.DoorwayServer(("127.0.0.1", args.port), Console) as server:
             server.authority = f"127.0.0.1:{server.server_port}"
-            server.state = ConsoleState(args.inbox_state, args.local_state, args.team_db, args.show_conversation_text, args.allow_key_management, args.allow_job_denial)
+            server.state = ConsoleState(args.inbox_state, args.local_state, args.team_db, args.show_conversation_text, args.allow_key_management, args.allow_job_denial, args.allow_team_writes)
             print(f"http://{server.authority}/console/\nOne-time code: {server.state.bootstrap}", flush=True)
             server.serve_forever()
     except (OSError, ValueError, sqlite3.Error, door.Refusal) as exc:

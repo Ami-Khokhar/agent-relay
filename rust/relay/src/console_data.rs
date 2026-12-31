@@ -233,12 +233,32 @@ pub(crate) fn run_trace(path: &Path, run_id: &str, after_seq: Option<i64>) -> Re
             "source": "team"
         }));
     }
+    let has_participants: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='participants')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    let mut participants = Vec::new();
+    if has_participants {
+        if let Ok(mut stmt) = db.prepare("SELECT id FROM participants WHERE run_id=? ORDER BY id LIMIT 100") {
+            if let Ok(rows) = stmt.query_map(params![run_id], |r| r.get::<_, String>(0)) {
+                for row in rows.flatten() {
+                    if crate::doorway_read::name(&row) {
+                        participants.push(json!(row));
+                    }
+                }
+            }
+        }
+    }
     Ok(json!({
         "runId": run.0,
         "name": format!("Team {}", &run_id[..run_id.len().min(8)]),
         "status": run.1,
         "source": "team",
         "truncated": truncated,
+        "participants": participants,
         "tasks": tasks,
         "events": events
     }))
@@ -311,6 +331,7 @@ pub(crate) fn summary(
     show_text: bool,
     keys_write: bool,
     job_deny: bool,
+    team_write: bool,
 ) -> Result<Value, String> {
     let inbox = crate::doorway_read::state(inbox)?;
     let local = crate::doorway_read::state(local)?;
@@ -355,7 +376,7 @@ pub(crate) fn summary(
     let mut profiles = advertised.to_vec();
     profiles.sort();
     Ok(
-        json!({"capabilities":{"teamBoard":available,"conversations":available,"keys":true,"doorway":true,"approval":false,"keysWrite":keys_write,"jobDeny":job_deny,"conversationText":available && show_text},"teams":teams,"conversations":threads,"tasks":tasks,"questions":questions,"keys":keys,"jobs":all,"profiles":profiles}),
+        json!({"capabilities":{"teamBoard":available,"conversations":available,"keys":true,"doorway":true,"approval":false,"keysWrite":keys_write,"jobDeny":job_deny,"conversationText":available && show_text,"teamWrite":available && team_write},"teams":teams,"conversations":threads,"tasks":tasks,"questions":questions,"keys":keys,"jobs":all,"profiles":profiles}),
     )
 }
 
