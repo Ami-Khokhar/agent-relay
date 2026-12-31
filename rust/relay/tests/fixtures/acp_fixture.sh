@@ -43,4 +43,13 @@ case "$mode" in
     exit 0
     ;;
 esac
-while IFS= read -r _ || exit 0; do :; done
+while IFS= read -r next || exit 0; do
+  case "$next" in
+    *'"method":"session/new"'*)
+      printf '%s\n' "$next" > "$pidfile.session_new"
+      nid=$(printf '%s\n' "$next" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*\([^,}]*\).*/\1/p')
+      [ -n "$nid" ] || nid=2
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"acp-session-fixture","configOptions":[{"id":"model","type":"select","currentValue":"fixture","options":[]}]}}\n' "$nid"
+      ;;
+  esac
+done
