@@ -40,6 +40,7 @@ struct Task {
     cancel: Arc<AtomicBool>,
     token: Option<String>,
     active: bool,
+    pid: Option<u32>,
     /// Launched over HTTP. A reload can change the registry entry while the task runs.
     http: bool,
     team_revoked: bool,
@@ -1086,7 +1087,7 @@ impl Engine {
             return Ok(false);
         }
         self.record_team(&data);
-        s.tasks.insert(entry.task_id.clone(), Task { data: data.clone(), request, team: None, cancel: Arc::new(AtomicBool::new(false)), token: None, active: false, http: false, team_revoked: false, delegator, policy, workspace, session_scope });
+        s.tasks.insert(entry.task_id.clone(), Task { data: data.clone(), request, team: None, cancel: Arc::new(AtomicBool::new(false)), token: None, active: false, pid: None, http: false, team_revoked: false, delegator, policy, workspace, session_scope });
         s.queue.push_back(entry.task_id.clone());
         self.drain(&mut s);
         Ok(true)
@@ -1420,6 +1421,11 @@ impl Engine {
                         ))
                     })
                     .flatten();
+                let record_pid = |pid: u32| {
+                    if let Some(t) = engine.state.lock().unwrap().tasks.get_mut(&id) {
+                        t.pid = Some(pid);
+                    }
+                };
                 let result = match pin {
                     Some(pin) => crate::doorway_pin::run(agent, &run_data, &pin, &cancel),
                     None => match team_evidence {
@@ -1430,6 +1436,7 @@ impl Engine {
                                 &token,
                                 &cancel,
                                 |pid| {
+                                    record_pid(pid);
                                     if let Err(error) = crate::team_execution::record_spawn(
                                         &engine.state_dir,
                                         &run_id,
@@ -1444,7 +1451,7 @@ impl Engine {
                                 },
                             )
                         }
-                        None => crate::adapter::run(&agent, &run_data, &token, &cancel),
+                        None => crate::adapter::run_observed(&agent, &run_data, &token, &cancel, record_pid),
                     },
                 };
                 let mut s = engine.state.lock().unwrap();
@@ -1452,6 +1459,7 @@ impl Engine {
                 if let Some(t) = s.tasks.get_mut(&id) {
                     t.token = None;
                     t.active = false;
+                    t.pid = None;
                     if !terminal(&t.data) {
                         let status = result["status"].as_str().unwrap_or("failed");
                         finished = Some(status.to_owned());
@@ -1510,6 +1518,10 @@ impl Engine {
                 }
             });
         }
+    }
+    pub(crate) fn sample_task_resources(&self, task_id: &str) -> Option<Value> {
+        let pid = self.state.lock().unwrap().tasks.get(task_id).and_then(|t| t.pid)?;
+        sample_pid_resources(pid)
     }
     pub fn submit_step(
         self: &Arc<Self>,
@@ -2329,6 +2341,7 @@ impl Engine {
                     cancel: cancel.clone(),
                     token: None,
                     active: false,
+                    pid: None,
                     http: false,
                     team_revoked: false,
                     delegator,
@@ -2539,6 +2552,55 @@ impl Engine {
     }
 }
 
+fn sample_pid_resources(pid: u32) -> Option<Value> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let rss_kb = status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmRSS:"))
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|n| n.parse::<u64>().ok())?;
+        let cpu_seconds = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                let after = stat.rsplit_once(") ")?.1;
+                let fields: Vec<&str> = after.split_whitespace().collect();
+                let utime: u64 = fields.get(11)?.parse().ok()?;
+                let stime: u64 = fields.get(12)?.parse().ok()?;
+                let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+                if hz > 0 {
+                    Some(((utime + stime) as f64) / (hz as f64))
+                } else {
+                    None
+                }
+            });
+        Some(json!({
+            "pid": pid,
+            "rssBytes": rss_kb.saturating_mul(1024),
+            "cpuSeconds": cpu_seconds,
+            "sampledAt": now(),
+        }))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let out = std::process::Command::new("/bin/ps")
+            .args(["-o", "rss=", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let rss_kb = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().ok()?;
+        Some(json!({
+            "pid": pid,
+            "rssBytes": rss_kb.saturating_mul(1024),
+            "cpuSeconds": Value::Null,
+            "sampledAt": now(),
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2550,6 +2612,7 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             token: None,
             active,
+            pid: None,
             http: false,
             team_revoked: false,
             delegator: "owner".into(),

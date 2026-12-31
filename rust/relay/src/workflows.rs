@@ -455,6 +455,10 @@ fn reset_step(s: &mut Value) {
     s["errorDetail"] = Value::Null;
     s["waitReason"] = Value::Null;
     s["waitDetail"] = Value::Null;
+    s["lastProgress"] = Value::Null;
+    s["resources"] = Value::Null;
+    s["timings"] = Value::Null;
+    s["usage"] = Value::Null;
 }
 
 fn reset_step_and_dependents(v: &mut Value, step_id: &str) {
@@ -495,13 +499,73 @@ fn public(v: &Value, detail: bool, summary: bool) -> Value {
         if !s["waitReason"].is_null() { x["waitReason"] = s["waitReason"].clone(); }
         if !s["waitDetail"].is_null() { x["waitDetail"] = s["waitDetail"].clone(); }
         if summary { let output = s["output"].as_str().unwrap_or(""); let line = output.lines().next(); x["outputChars"] = json!(output.chars().count()); x["firstLine"] = line.map(|l| if l.chars().count() > 200 { format!("{}…",l.chars().take(199).collect::<String>()) } else { l.to_string() }).map_or(Value::Null, |l| json!(l)); x["attemptTimes"] = s["attemptTimes"].clone(); }
-        else if detail { for key in ["taskIds","attemptTimes","output","errorDetail"] { if !s[key].is_null() { x[key] = s[key].clone(); } } }
+        else if detail { for key in ["taskIds","attemptTimes","output","errorDetail","lastProgress","resources","timings","usage"] { if !s[key].is_null() { x[key] = s[key].clone(); } } }
         if detail && matches!(status, "failed" | "skipped" | "cancelled") {
             x["recovery"] = step_recovery(wf_id, s, raw_steps);
         }
         x
     }).collect();
     out["steps"] = json!(steps);
+    if detail && raw_steps.iter().any(|s| !s["timings"].is_null() || !s["usage"].is_null()) {
+        let mut total_queue_ms: u64 = 0;
+        let mut total_runtime_ms: u64 = 0;
+        let mut has_queue = false;
+        let mut has_runtime = false;
+        let mut in_tok: u64 = 0;
+        let mut out_tok: u64 = 0;
+        let mut tot_tok: u64 = 0;
+        let mut cost_usd: f64 = 0.0;
+        let mut has_cost = false;
+        let mut steps_with_usage: usize = 0;
+        let mut steps_without_usage: usize = 0;
+        for s in raw_steps {
+            if let Some(q) = s["timings"]["queueMs"].as_u64() {
+                total_queue_ms = total_queue_ms.saturating_add(q);
+                has_queue = true;
+            }
+            if let Some(r) = s["timings"]["runtimeMs"].as_u64() {
+                total_runtime_ms = total_runtime_ms.saturating_add(r);
+                has_runtime = true;
+            }
+            if s["usage"]["available"] == true {
+                steps_with_usage += 1;
+                in_tok = in_tok.saturating_add(s["usage"]["inputTokens"].as_u64().unwrap_or(0));
+                out_tok = out_tok.saturating_add(s["usage"]["outputTokens"].as_u64().unwrap_or(0));
+                tot_tok = tot_tok.saturating_add(s["usage"]["totalTokens"].as_u64().unwrap_or(0));
+                if let Some(c) = s["usage"]["costUsd"].as_f64() {
+                    cost_usd += c;
+                    has_cost = true;
+                }
+            } else if !s["usage"].is_null() {
+                steps_without_usage += 1;
+            }
+        }
+        let mut usage_summary = if steps_with_usage > 0 {
+            json!({
+                "available": true,
+                "inputTokens": in_tok,
+                "outputTokens": out_tok,
+                "totalTokens": tot_tok,
+                "stepsWithUsage": steps_with_usage,
+                "stepsWithoutUsage": steps_without_usage,
+            })
+        } else {
+            json!({
+                "available": false,
+                "reason": "provider_usage_unavailable",
+                "stepsWithUsage": 0,
+                "stepsWithoutUsage": steps_without_usage,
+            })
+        };
+        if has_cost {
+            usage_summary["costUsd"] = json!(cost_usd);
+        }
+        out["summary"] = json!({
+            "queueMs": if has_queue { json!(total_queue_ms) } else { Value::Null },
+            "runtimeMs": if has_runtime { json!(total_runtime_ms) } else { Value::Null },
+            "usage": usage_summary,
+        });
+    }
     if detail && matches!(v["status"].as_str(), Some("failed" | "cancelled")) {
         let failed_steps: Vec<String> = raw_steps
             .iter()
@@ -604,6 +668,10 @@ fn reset_unfinished(v: &mut Value) {
                 s["errorDetail"] = Value::Null;
                 s["waitReason"] = Value::Null;
                 s["waitDetail"] = Value::Null;
+                s["lastProgress"] = Value::Null;
+                s["resources"] = Value::Null;
+                s["timings"] = Value::Null;
+                s["usage"] = Value::Null;
             }
         }
     }

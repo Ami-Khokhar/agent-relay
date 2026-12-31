@@ -691,6 +691,12 @@ contentType — never a body) into the worker input. The manifest counts
 toward the encoded-size validation at preview, admission and dispatch, and
 consumer grants are revoked when the task reaches a terminal state.
 
+Managed workflow steps in `GET /v1/workflows/{id}` report `lastProgress`,
+live/peak `resources` (`rssBytes`, `peakRssBytes`, `cpuSeconds`), `timings`
+(`queueMs`, `runtimeMs`), and provider-reported token `usage` (explicitly
+marked `{ "available": false, "reason": "provider_usage_unavailable" }` when
+the adapter reports none), plus an aggregated workflow `summary`.
+
 Workflows also accept an optional `maxPressure` (`"ok"` or `"warn"`). When
 host pressure exceeds `maxPressure`, ready steps pause in `waiting_pressure`
 with `waitReason: "host_pressure"` and `waitDetail` (verdict, reasons,
