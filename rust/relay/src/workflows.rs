@@ -341,10 +341,49 @@ fn public(v: &Value, detail: bool, summary: bool) -> Value {
         let mut x = json!({"id":s["id"],"agentId":s["agentId"],"needs":s.get("needs").cloned().unwrap_or(json!([])),"needsPolicy":s["needsPolicy"],"status":if s["status"] == "ready" { json!("pending") } else { s["status"].clone() },"attempts":s["attempts"],"startedAt":s["startedAt"],"finishedAt":s["finishedAt"]});
         if !s["error"].is_null() { x["error"] = s["error"].clone(); }
         if summary { let output = s["output"].as_str().unwrap_or(""); let line = output.lines().next(); x["outputChars"] = json!(output.chars().count()); x["firstLine"] = line.map(|l| if l.chars().count() > 200 { format!("{}…",l.chars().take(199).collect::<String>()) } else { l.to_string() }).map_or(Value::Null, |l| json!(l)); x["attemptTimes"] = s["attemptTimes"].clone(); }
-        else if detail { for key in ["taskIds","attemptTimes","output","errorDetail"] { if !s[key].is_null() { x[key] = s[key].clone(); } } }
+        else if detail { for key in ["taskIds","attemptTimes","output","errorDetail","lastProgress","resources","timings","usage"] { if !s[key].is_null() { x[key] = s[key].clone(); } } }
         x
     }).collect();
     out["steps"] = json!(steps);
+    if detail && v["steps"].as_array().into_iter().flatten().any(|s| !s["timings"].is_null() || !s["usage"].is_null()) {
+        let mut total_queue_ms: u64 = 0;
+        let mut total_runtime_ms: u64 = 0;
+        let mut has_queue = false;
+        let mut has_runtime = false;
+        let mut steps_with_usage: usize = 0;
+        let mut steps_without_usage: usize = 0;
+        for s in v["steps"].as_array().into_iter().flatten() {
+            if let Some(q) = s["timings"]["queueMs"].as_u64() {
+                total_queue_ms = total_queue_ms.saturating_add(q);
+                has_queue = true;
+            }
+            if let Some(r) = s["timings"]["runtimeMs"].as_u64() {
+                total_runtime_ms = total_runtime_ms.saturating_add(r);
+                has_runtime = true;
+            }
+            if s["usage"]["available"] == true { steps_with_usage += 1; }
+            else if !s["usage"].is_null() { steps_without_usage += 1; }
+        }
+        let mut usage_summary = if steps_with_usage > 0 {
+            json!({"available": true, "stepsWithUsage": steps_with_usage, "stepsWithoutUsage": steps_without_usage})
+        } else {
+            json!({"available": false, "reason": "provider_usage_unavailable", "stepsWithUsage": 0, "stepsWithoutUsage": steps_without_usage})
+        };
+        if steps_with_usage > 0 {
+            for key in ["inputTokens", "outputTokens", "totalTokens"] {
+                let values: Option<Vec<u64>> = v["steps"].as_array().into_iter().flatten().map(|s| s["usage"][key].as_u64()).collect();
+                usage_summary[key] = values.map_or(Value::Null, |v| json!(v.into_iter().fold(0u64, u64::saturating_add)));
+            }
+            let costs: Option<Vec<f64>> = v["steps"].as_array().into_iter().flatten().map(|s| s["usage"]["costUsd"].as_f64()).collect();
+            usage_summary["costUsd"] = costs.map_or(Value::Null, |v| json!(v.into_iter().sum::<f64>()));
+        }
+        out["summary"] = json!({
+            "queueMs": if has_queue { json!(total_queue_ms) } else { Value::Null },
+            "runtimeMs": if has_runtime { json!(total_runtime_ms) } else { Value::Null },
+            "usage": usage_summary,
+        });
+    }
+
     out
 }
 fn read_all() -> Result<(), String> {
@@ -420,6 +459,7 @@ fn reset_unfinished(v: &mut Value) {
                 s["output"] = Value::Null;
                 s["error"] = Value::Null;
                 s["errorDetail"] = Value::Null;
+                for key in ["lastProgress", "resources", "timings", "usage"] { s[key] = Value::Null; }
             }
         }
     }

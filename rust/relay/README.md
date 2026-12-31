@@ -691,6 +691,16 @@ contentType — never a body) into the worker input. The manifest counts
 toward the encoded-size validation at preview, admission and dispatch, and
 consumer grants are revoked when the task reaches a terminal state.
 
+Managed workflow steps in `GET /v1/workflows/{id}` report `lastProgress`,
+opt-in live/peak `resources` (`rssBytes`, `peakRssBytes`, `cpuSeconds`), `timings`
+(`queueMs`, `runtimeMs`), and provider-reported token `usage` (explicitly
+marked `{ "available": false, "reason": "provider_usage_unavailable" }` when
+the adapter reports none), plus an aggregated workflow `summary`. Set
+`AGENT_RELAY_WORKFLOW_RESOURCE_SAMPLING=1` on the daemon to sample process CPU
+and RAM; sampling is off by default. Missing usage fields remain null, including
+aggregates when any contributing task or step did not report the field.
+
+
 `POST /v1/tasks/preview` (and MCP `preview_task`) runs the same validation as
 admission with zero launches. It returns the effective identity from the
 agent view (provider/model/harness, adapter, readOnly/launchability), the

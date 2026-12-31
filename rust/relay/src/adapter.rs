@@ -27,10 +27,14 @@ fn response(v: Value) -> Value {
     if let Some(usage) = v.get("usage") {
         if !usage.as_object().is_some_and(|m| {
             m.iter().all(|(k, v)| {
-                matches!(k.as_str(), "inputTokens" | "outputTokens") && v.as_u64().is_some()
+                match k.as_str() {
+                    "inputTokens" | "outputTokens" | "totalTokens" => v.as_u64().is_some(),
+                    "costUsd" => v.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0),
+                    _ => false,
+                }
             })
         }) {
-            return failed("Adapter response usage must contain non-negative integer token counts");
+            return failed("Adapter response usage must contain non-negative token counts or cost");
         }
     }
     let mut result = json!({"status":v["status"],"output":v.get("output").and_then(Value::as_str).unwrap_or("")});
