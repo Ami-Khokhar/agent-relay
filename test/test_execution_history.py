@@ -1,10 +1,12 @@
 import os
 from pathlib import Path
 import sys
+import sqlite3
 import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+import execution_history
 from execution_history import ExecutionHistory
 
 
@@ -102,6 +104,58 @@ class ExecutionHistoryTest(unittest.TestCase):
         )
         self.assertIn("tasks_created", plan)
         self.assertNotIn("TEMP B-TREE", plan)
+
+
+
+    def test_filtered_tasks_migrates_legacy_indexes_and_uses_composite_index(self):
+        path = Path(self.temp.name) / "legacy.sqlite3"
+        db = sqlite3.connect(path)
+        db.execute(
+            "CREATE TABLE tasks ("
+            + ", ".join(
+                '"%s" %s'
+                % (f, "INTEGER" if f in {"depth", "runtimeMs", "inputChars", "outputChars", "inputTokens", "outputTokens"} else "TEXT")
+                + (" PRIMARY KEY" if f == "id" else "")
+                for f in execution_history._FIELDS
+            )
+            + ")"
+        )
+        db.execute('CREATE INDEX tasks_agentId ON tasks ("agentId")')
+        db.execute("INSERT INTO tasks(id,agentId,status,createdAt) VALUES('t1','a1','completed','2026-01-01T00:00:01Z')")
+        db.execute("INSERT INTO tasks(id,agentId,status,createdAt) VALUES('t2','a1','failed','2026-01-01T00:00:02Z')")
+        db.execute("INSERT INTO tasks(id,agentId,status,createdAt) VALUES('t3','a2','failed','2026-01-01T00:00:03Z')")
+        db.commit()
+        before_plan = " ".join(
+            row[3]
+            for row in db.execute(
+                'EXPLAIN QUERY PLAN SELECT id FROM tasks WHERE "agentId" = ? ORDER BY createdAt DESC, id DESC LIMIT 51',
+                ("a1",),
+            )
+        )
+        self.assertIn("TEMP B-TREE", before_plan)
+        db.close()
+
+        migrated = execution_history.ExecutionHistory(path)
+        try:
+            page = migrated.tasks({"agentId": "a1", "limit": "10"})
+            self.assertEqual([r["id"] for r in page["tasks"]], ["t2", "t1"])
+            for field, val in (("agentId", "a1"), ("status", "failed")):
+                plan = " ".join(
+                    row[3]
+                    for row in migrated._db.execute(
+                        f'EXPLAIN QUERY PLAN SELECT id FROM tasks WHERE "{field}" = ? ORDER BY createdAt DESC, id DESC LIMIT 51',
+                        (val,),
+                    )
+                )
+                self.assertIn(f"tasks_{field}_created", plan)
+                self.assertNotIn("TEMP B-TREE", plan)
+                legacy = migrated._db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+                    (f"tasks_{field}",),
+                ).fetchone()
+                self.assertIsNone(legacy)
+        finally:
+            migrated.close()
 
 
 if __name__ == "__main__":

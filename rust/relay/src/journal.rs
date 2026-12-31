@@ -220,7 +220,7 @@ impl Journal {
             "status",
         ] {
             db.execute_batch(&format!(
-                "CREATE INDEX IF NOT EXISTS \"tasks_{field}\" ON tasks (\"{field}\");"
+                "CREATE INDEX IF NOT EXISTS \"tasks_{field}_created\" ON tasks (\"{field}\", createdAt DESC, id DESC); DROP INDEX IF EXISTS \"tasks_{field}\";"
             ))
             .map_err(|e| e.to_string())?;
         }
@@ -1212,6 +1212,59 @@ mod tests {
                 .unwrap(),
             "interrupted"
         );
+        drop(db);
+        drop(j);
+        fs::remove_dir_all(p).unwrap();
+    }
+
+    #[test]
+    fn migrates_legacy_filter_indexes_to_composite_created_indexes() {
+        let p = dir();
+        {
+            let db = Connection::open(p.join("executions.sqlite3")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE tasks (id TEXT PRIMARY KEY, parentTaskId TEXT, rootTaskId TEXT, depth INTEGER, sessionId TEXT, agentId TEXT, workflowId TEXT, stepId TEXT, teamId TEXT, assignmentId TEXT, participantId TEXT, status TEXT, createdAt TEXT, startedAt TEXT, finishedAt TEXT, runtimeMs INTEGER, inputChars INTEGER, outputChars INTEGER, inputTokens INTEGER, outputTokens INTEGER);
+                 CREATE INDEX tasks_agentId ON tasks (\"agentId\");
+                 INSERT INTO tasks(id,agentId,status,createdAt) VALUES('t1','a1','completed','2026-01-01T00:00:01Z');
+                 INSERT INTO tasks(id,agentId,status,createdAt) VALUES('t2','a1','failed','2026-01-01T00:00:02Z');",
+            )
+            .unwrap();
+            let before_plan: String = db
+                .prepare("EXPLAIN QUERY PLAN SELECT id FROM tasks WHERE \"agentId\" = ? ORDER BY createdAt DESC, id DESC LIMIT 51")
+                .unwrap()
+                .query_map(["a1"], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join(" ");
+            assert!(before_plan.contains("TEMP B-TREE"), "expected temp b-tree before migration: {before_plan}");
+        }
+        let j = Journal::open(&p).unwrap();
+        let db = j.db.lock().unwrap();
+        for (field, val) in [("agentId", "a1"), ("status", "failed")] {
+            let plan: String = db
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN SELECT id FROM tasks WHERE \"{field}\" = ? ORDER BY createdAt DESC, id DESC LIMIT 51"
+                ))
+                .unwrap()
+                .query_map([val], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join(" ");
+            assert!(plan.contains(&format!("tasks_{field}_created")), "missing composite index for {field}: {plan}");
+            assert!(!plan.contains("TEMP B-TREE"), "unexpected temp b-tree for {field}: {plan}");
+            let legacy: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?)",
+                    [format!("tasks_{field}")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(!legacy, "legacy index tasks_{field} should be dropped");
+        }
+        let count: i64 = db.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 2);
         drop(db);
         drop(j);
         fs::remove_dir_all(p).unwrap();
