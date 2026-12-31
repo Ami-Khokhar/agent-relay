@@ -63,3 +63,85 @@ test('search keeps matching activity and the inspector shows event evidence', ()
   assert.doesNotMatch(filtered, /Kind<\/dt><dd>message/);
   assert.match(filtered, /assignment/);
 });
+
+test('mergeTrace deduplicates by stable event id and keeps ascending sequence order', () => {
+  const view = fixture();
+  const merged = vm.runInNewContext(`mergeTrace(fixture.trace, {
+    runId:'team1', name:'Team team1', status:'review', source:'team', truncated:false,
+    tasks:[{id:'task1', teamId:'team1', participant:'worker', status:'completed', updatedAt:5, dependencies:['setup']}],
+    events:[
+      {id:'e3', seq:3, kind:'message', actor:'worker', recipient:'lead', threadId:'thread1', assignmentId:null, createdAt:3, source:'team'},
+      {id:'e4', seq:4, kind:'artifact', actor:'worker', recipient:null, threadId:null, assignmentId:'task1', createdAt:4, source:'team'}
+    ]
+  })`, view.context);
+  assert.deepEqual(Array.from(merged.events, e => e.id), ['e1', 'e2', 'e3', 'e4']);
+  assert.equal(merged.status, 'review');
+  assert.equal(merged.tasks[0].status, 'completed');
+});
+
+test('incremental catchup uses after_seq, keeps historical selection stable, and recovers from stale errors', async () => {
+  const view = fixture();
+  const calls = [];
+  let failNext = false;
+  let scheduled = 0;
+  view.context.AbortSignal = AbortSignal;
+  view.context.setTimeout = () => ++scheduled;
+  view.context.clearTimeout = () => {};
+  view.context.navigator = {onLine: true};
+  view.context.fetch = async (url) => {
+    calls.push(url);
+    if (failNext) {
+      failNext = false;
+      return {ok: false, status: 503, json: async () => ({error: 'lab_unavailable'})};
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        runId: 'team1', name: 'Team team1', status: 'build', source: 'team', truncated: false,
+        tasks: [{id: 'task1', teamId: 'team1', participant: 'worker', status: 'running', updatedAt: 5, dependencies: ['dep0']}],
+        events: [
+          {id: 'e3', seq: 3, kind: 'message', actor: 'worker', recipient: 'lead', threadId: 'thread1', assignmentId: null, createdAt: 3, source: 'team'},
+          {id: 'e4', seq: 4, kind: 'artifact', actor: 'worker', recipient: null, threadId: null, assignmentId: 'task1', createdAt: 4, source: 'team'}
+        ]
+      })
+    };
+  };
+  vm.runInNewContext('selectedEvent="e2"', view.context);
+  await vm.runInNewContext('readTrace({incremental:true})', view.context);
+  assert.equal(calls[0], 'http://localhost/api/console/v1/trace/team1?after_seq=3');
+  assert.equal(vm.runInNewContext('selectedEvent', view.context), 'e2');
+  assert.equal(vm.runInNewContext('traceStatus', view.context), 'live');
+  const duringHistory = view.html();
+  assert.match(duringHistory, /2 newer events hidden/);
+  assert.doesNotMatch(duringHistory, />artifact</);
+
+  failNext = true;
+  await vm.runInNewContext('readTrace({incremental:true})', view.context);
+  assert.equal(calls[1], 'http://localhost/api/console/v1/trace/team1?after_seq=4');
+  assert.equal(vm.runInNewContext('traceStatus', view.context), 'stale');
+  assert.equal(vm.runInNewContext('traceLoad.data.events.length', view.context), 4);
+  assert.match(view.html(), /Stale/);
+
+  view.context.navigator = {onLine: false};
+  await vm.runInNewContext('readTrace({incremental:true})', view.context);
+  assert.equal(vm.runInNewContext('traceStatus', view.context), 'offline');
+  assert.match(view.html(), /Offline/);
+
+  view.context.navigator = {onLine: true};
+  await vm.runInNewContext('readTrace({incremental:true})', view.context);
+  assert.equal(vm.runInNewContext('traceStatus', view.context), 'live');
+  assert.equal(vm.runInNewContext('traceLoad.data.events.length', view.context), 4);
+
+  const beforePause = scheduled;
+  vm.runInNewContext('tracePaused=true', view.context);
+  await vm.runInNewContext('readTrace({incremental:true})', view.context);
+  assert.equal(vm.runInNewContext('traceStatus', view.context), 'paused');
+  assert.equal(scheduled, beforePause);
+
+  vm.runInNewContext('selectedEvent=null', view.context);
+  const latestHtml = view.html();
+  assert.match(latestHtml, /Agent lanes/);
+  assert.match(latestHtml, /Depends on: dep0/);
+  assert.match(latestHtml, /artifact/);
+});
