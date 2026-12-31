@@ -29,6 +29,26 @@ pub(crate) struct Console {
     release_installation: Option<PathBuf>,
     #[arg(long)]
     release_installed: Option<String>,
+    #[arg(skip)]
+    owner_token: Option<String>,
+}
+/// Parse a `/terminal/sessions/{sid}/{action}` suffix into (sid, action).
+fn term_route(suffix: &str) -> Option<(String, String)> {
+    let rest = suffix.strip_prefix("/terminal/sessions/")?;
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts.len() != 2 || !crate::doorway_read::name(parts[0]) {
+        return None;
+    }
+    Some((parts[0].to_owned(), parts[1].to_owned()))
+}
+fn query_params(path: &str) -> Vec<(String, String)> {
+    let Some((_, q)) = path.split_once('?') else { return Vec::new() };
+    q.split('&')
+        .filter_map(|p| p.split_once('=').map(|(k, v)| (k.to_owned(), v.to_owned())))
+        .collect()
+}
+fn term_forbidden(term: &crate::console_terminal::Terminals, sid: &str, data: &Value) -> bool {
+    !data["attachId"].as_str().is_some_and(|a| term.active(sid, a))
 }
 struct Request {
     method: String,
@@ -173,6 +193,7 @@ fn respond(stream: &mut TcpStream, code: u16, mime: &str, body: &[u8], cookie: O
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
         _ => "Service Unavailable",
     };
     let cookie=cookie.map(|v|format!("Set-Cookie: relay_console={v}; HttpOnly; SameSite=Strict; Path=/api/console/; Max-Age={}\r\n",if v.is_empty(){0}else{900})).unwrap_or_default();
@@ -199,6 +220,7 @@ fn handle(
     cfg: &Console,
     authority: &str,
     session: &mut crate::console_session::Session,
+    term: &crate::console_terminal::Terminals,
 ) {
     let Ok(req) = read_request(stream) else {
         fail(stream, 400, "invalid_request");
@@ -223,14 +245,30 @@ fn handle(
                 "text/css",
                 include_bytes!("../../../src/console/console.css").as_slice(),
             )),
+            "/console/vendor/xterm.js" => Some((
+                "text/javascript",
+                include_bytes!("../../../src/console/vendor/xterm.js").as_slice(),
+            )),
+            "/console/vendor/xterm.css" => Some((
+                "text/css",
+                include_bytes!("../../../src/console/vendor/xterm.css").as_slice(),
+            )),
             _ => None,
         };
         if let Some((mime, data)) = asset {
             respond(stream, 200, mime, data, None);
             return;
         }
-        let suffix = req.path.strip_prefix(API).unwrap_or("");
-        if suffix != "/session" && suffix != "/summary" && !suffix.starts_with("/conversations/") {
+        let pathname = req.path.split('?').next().unwrap_or(&req.path);
+        let suffix = pathname.strip_prefix(API).unwrap_or("");
+        let is_term_list = suffix == "/terminal/sessions";
+        let term_get = term_route(suffix).filter(|(_, a)| a == "output");
+        if !is_term_list
+            && term_get.is_none()
+            && suffix != "/session"
+            && suffix != "/summary"
+            && !suffix.starts_with("/conversations/")
+        {
             fail(stream, 404, "not_found");
             return;
         }
@@ -238,6 +276,36 @@ fn handle(
             fail(stream, 401, "session_required");
             return;
         };
+        if is_term_list {
+            let sessions = crate::console_terminal::list(cfg.owner_token.as_deref()).unwrap_or_default();
+            json_response(stream, 200, json!({"ok": true, "views": crate::console_terminal::AVAILABLE_VIEWS, "sessions": sessions}), None);
+            return;
+        }
+        if let Some((sid, _)) = term_get {
+            let params = query_params(&req.path);
+            let get = |k: &str| params.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+            if !get("attachId").is_some_and(|a| term.active(&sid, a)) {
+                fail(stream, 403, "forbidden");
+                return;
+            }
+            let digits = |k: &str, dflt: u64| -> Option<u64> {
+                match get(k) {
+                    None => Some(dflt),
+                    Some(v) if !v.is_empty() && v.len() <= 20 && v.bytes().all(|b| b.is_ascii_digit()) => v.parse().ok(),
+                    _ => None,
+                }
+            };
+            let (Some(cursor), Some(limit)) = (digits("cursor", 0), digits("limit", 4096)) else {
+                fail(stream, 400, "invalid_request");
+                return;
+            };
+            match crate::console_terminal::call(cfg.owner_token.as_deref(), json!({"op": "read", "sessionId": sid, "cursor": cursor, "limit": limit.min(8192)})) {
+                Ok(r) if r["ok"] == true => json_response(stream, 200, json!({"ok": true, "data": r["data"], "cursor": r["cursor"], "oldestOffset": r["oldestOffset"], "droppedBytes": r["droppedBytes"], "alive": r["alive"], "exitCode": r["exitCode"]}), None),
+                Ok(_) => fail(stream, 404, "not_found"),
+                Err(_) => fail(stream, 503, "terminal_unavailable"),
+            }
+            return;
+        }
         if suffix == "/session" {
             json_response(stream, 200, json!({"csrf":csrf}), None);
             return;
@@ -317,6 +385,87 @@ fn handle(
             Some((cookie, csrf)) => json_response(stream, 200, json!({"csrf":csrf}), Some(&cookie)),
             None => fail(stream, 401, "invalid_or_expired_code"),
         };
+        return;
+    }
+    if req.method == "POST" && term_route(suffix).is_some() {
+        let csrf = req.values("x-console-csrf");
+        if csrf.len() != 1
+            || req.cookie().and_then(|c| session.valid(c, Some(csrf[0]))).is_none()
+        {
+            fail(stream, 403, "session_or_csrf_required");
+            return;
+        }
+        let (sid, action) = term_route(suffix).unwrap();
+        let Some(data) = req.payload() else {
+            fail(stream, 400, "invalid_request");
+            return;
+        };
+        let tok = cfg.owner_token.as_deref();
+        match action.as_str() {
+            "attach" => {
+                let takeover = match data.get("takeover") {
+                    None => false,
+                    Some(v) => match v.as_bool() { Some(b) => b, None => { fail(stream, 400, "invalid_request"); return; } },
+                };
+                if data.as_object().is_some_and(|o| !o.keys().all(|k| k == "takeover")) {
+                    fail(stream, 400, "invalid_request");
+                    return;
+                }
+                let (code, body) = term.attach(tok, &sid, takeover);
+                json_response(stream, code, body, None);
+            }
+            "input" => {
+                let text = data["data"].as_str();
+                if term_forbidden(term, &sid, &data) {
+                    fail(stream, 403, "forbidden");
+                } else if text.is_none_or(|t| t.len() > 8192) {
+                    fail(stream, 400, "invalid_request");
+                } else {
+                    match crate::console_terminal::call(tok, json!({"op": "write", "sessionId": sid, "data": text.unwrap()})) {
+                        Ok(r) if r["ok"] == true => json_response(stream, 200, json!({"ok": true}), None),
+                        Ok(_) => fail(stream, 404, "not_found"),
+                        Err(_) => fail(stream, 503, "terminal_unavailable"),
+                    }
+                }
+            }
+            "resize" => {
+                let dims = (data["rows"].as_u64(), data["cols"].as_u64());
+                if term_forbidden(term, &sid, &data) {
+                    fail(stream, 403, "forbidden");
+                } else if !matches!(dims, (Some(1..=1000), Some(1..=1000))) {
+                    fail(stream, 400, "invalid_request");
+                } else {
+                    match crate::console_terminal::call(tok, json!({"op": "resize", "sessionId": sid, "rows": dims.0.unwrap(), "cols": dims.1.unwrap()})) {
+                        Ok(r) if r["ok"] == true => json_response(stream, 200, json!({"ok": true}), None),
+                        Ok(_) => fail(stream, 404, "not_found"),
+                        Err(_) => fail(stream, 503, "terminal_unavailable"),
+                    }
+                }
+            }
+            "detach" => {
+                let aid = data["attachId"].as_str().unwrap_or("");
+                if term.detach(&sid, aid) {
+                    json_response(stream, 200, json!({"ok": true, "detached": true}), None);
+                } else {
+                    fail(stream, 403, "forbidden");
+                }
+            }
+            "exit" => {
+                if term_forbidden(term, &sid, &data) {
+                    fail(stream, 403, "forbidden");
+                } else {
+                    match crate::console_terminal::call(tok, json!({"op": "stop", "sessionId": sid})) {
+                        Ok(r) if r["ok"] == true => {
+                            let _ = term.detach(&sid, data["attachId"].as_str().unwrap_or(""));
+                            json_response(stream, 200, json!({"ok": true, "exited": true, "reaped": true}), None);
+                        }
+                        Ok(_) => fail(stream, 404, "not_found"),
+                        Err(_) => fail(stream, 503, "terminal_unavailable"),
+                    }
+                }
+            }
+            _ => fail(stream, 404, "not_found"),
+        }
         return;
     }
     if req.method == "POST"
@@ -432,7 +581,7 @@ fn release_identity(cfg: &Console) -> Result<(PathBuf, String, String), String> 
     Ok((state, installation, installed))
 }
 
-pub(crate) fn serve(cfg: Console) -> Result<(), String> {
+pub(crate) fn serve(mut cfg: Console) -> Result<(), String> {
     if unsafe { libc::isatty(libc::STDOUT_FILENO) } != 1 {
         return Err("start the console manually in a private terminal".into());
     }
@@ -456,18 +605,22 @@ pub(crate) fn serve(cfg: Console) -> Result<(), String> {
     if let Some(path) = cfg.team_db.as_deref() {
         let _ = crate::console_data::team_reader(path)?;
     }
+    // Capture the owner token for session-service calls, then clear it from
+    // the environment so no child or later code path can read it back.
+    cfg.owner_token = crate::client::token().ok();
     std::env::remove_var("AGENT_RELAY_TOKEN");
     std::env::remove_var("A2A_RELAY_TOKEN");
     let listener = TcpListener::bind(("127.0.0.1", cfg.port)).map_err(|_| "cannot bind console")?;
     let authority = format!("127.0.0.1:{}", cfg.port);
     let mut session = crate::console_session::Session::new()?;
+    let term = crate::console_terminal::Terminals::new();
     println!(
         "http://{authority}/console/\nOne-time code: {}",
         session.bootstrap()
     );
     let _ = std::io::stdout().flush();
     for mut stream in listener.incoming().flatten() {
-        handle(&mut stream, &cfg, &authority, &mut session);
+        handle(&mut stream, &cfg, &authority, &mut session, &term);
     }
     Ok(())
 }

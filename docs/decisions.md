@@ -129,6 +129,7 @@ Read the matching prose section below before changing the named paths.
 | D120 | accepted | Team task identity stays stable across attempts; only one generation may commit, and unknown outcomes stay uncertain | `docs/team-recovery.md` |
 | D121 | accepted | ACP initialization uses a minimal stdio client over existing serde_json and trusts only advertised capabilities | `rust/relay/src/acp_client.rs`, `docs/acp/rust-sdk.md` |
 | D123 | accepted | Interactive harness sessions live in a separate owner-only local service; service death loses them | `rust/relay/src/session_service.rs` |
+| D125 | accepted | Session views default to verified chat else terminal, remember a view per configured agent ID, and live sessions take precedence | `rust/relay/src/session_view_preferences.rs` |
 | D126 | accepted | ACP stdio test sessions stay alive across viewer detach in the owner-only session service behind explicit opt-in | `rust/relay/src/acp_client.rs`, `rust/relay/src/session_service.rs`, `docs/session-service.md` |
 | D127 | accepted | ACP prompt turns stream one ordered prompt with bounded retained output, one cancel and fail-closed server requests | `rust/relay/src/acp_client.rs`, `rust/relay/tests/fixtures/acp_fixture.sh`, `docs/acp/rust-sdk.md` |
 | D129 | accepted | ACP permission requests become owner-scoped pending decisions answered once by the bound owner, with no auto-approval or permanent grant | `rust/relay/src/acp_client.rs`, `rust/relay/tests/fixtures/acp_fixture.sh`, `docs/acp/rust-sdk.md` |
@@ -1057,6 +1058,14 @@ remain maintainer responsibilities.
 **Decision:** `agent-relay sessions service` is an explicitly started foreground process that listens only on a 0700-dir/0600 Unix socket, checks peer uid, and requires the owner token on every request. It launches only an explicitly named registry command/args in an authorized workspace, strips all `AGENT_RELAY_*`/`A2A_RELAY_*` variables from the child environment, keeps `HOME`/`PATH`/harness account config with the harness, buffers output in a bounded ring, and reaps children on explicit stop. Sessions are memory-only: nothing auto-starts the service and a new service after service death starts empty.
 
 **Consequence:** Relay restarts and client disconnects do not disturb a live child, and stale socket files are rebound safely; native resume, capability reporting, renderers and checkpoints remain #948/#951/#953 and #895.
+
+## Session views default to verified chat else terminal, remember a view per configured agent ID, and live sessions take precedence
+
+**Context:** #984 adds a session view decision and preference layer before any harness proves a live chat binding. A view must not be assumed from a saved conversation ID or an unverified capability, two configured agents can share one harness command, and a stored preference must not override a session that is already live.
+
+**Decision:** The pure decision in `session_view_preferences::decide` resolves a new session to `chat` only when chat capability is verified, otherwise to `terminal` when terminal is supported, and otherwise to no view with reason `no_view_available` and no fallback launch. An explicit owner choice is stored as only the view name (`chat` or `terminal`) per stable configured agent ID in `<state>/session_view_preferences.json` (mode 0600, atomic rename), never transcripts, conversation IDs or secrets; a different agent ID never inherits it, even on the same harness command. A missing store is empty, and corrupt or invalid state fails closed with a reported error and is never silently reset or overwritten. If the remembered view is unavailable now, resolution returns the supported fallback with reason `preference_unavailable_fallback` and why the previous choice is unavailable. An existing live session binding takes precedence over any stored preference, returns its own view with reason `live_session`, and is neither overridden nor migrated. The decision and storage API never launches a session, service or process, and the console remains terminal-only until a verified chat integration lands.
+
+**Consequence:** #948 and #953 can consume one decision contract and one private preference store without adding GUI, onboarding prompts, HTTP routes or auto-start, and an unavailable remembered choice always says why it fell back.
 
 ## ACP stdio test sessions stay alive across viewer detach behind explicit opt-in
 

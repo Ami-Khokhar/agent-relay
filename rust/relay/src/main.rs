@@ -13,6 +13,7 @@ mod console_data;
 mod console_mutation;
 mod console_server;
 mod console_session;
+mod console_terminal;
 mod conversations;
 mod delivery;
 mod diagnostics;
@@ -88,6 +89,8 @@ mod session_capability;
 mod session_continuation;
 mod session_resume;
 mod session_service;
+#[allow(dead_code)]
+mod session_view_preferences;
 mod sessions;
 mod setup;
 mod skills;
