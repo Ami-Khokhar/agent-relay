@@ -70,13 +70,17 @@ function syncWave(){
 waveMedia.addEventListener('change',refreshWave);
 document.addEventListener('visibilitychange',refreshWave);
 
-const views={board:'Team Board',trace:'Run Trace',threads:'Conversations',keys:'API Keys',door:'Cloud Doorway'};
+const views={board:'Team Board',trace:'Run Trace',threads:'Conversations',keys:'API Keys',door:'Cloud Doorway',chat:'Chat',terminal:'Terminal'};
 const out=document.querySelector('#view'), dialog=document.querySelector('#keydialog'), nav=document.querySelector('#nav');
 const origin=location.origin;
 const loopback=location.protocol==='http:' && ['127.0.0.1','[::1]','localhost'].includes(location.hostname);
 let page='board', session=null, snapshot=null, selectedTeam=null, selectedThread=null, selectedThreadTeam=null, selectedRun=null, selectedTask=null;
 let loading=false, connectionError='', notice='', action=null, busy=false;
 let threadLoad=null, threadGeneration=0, sessionGeneration=0;
+let termSessions=null, termAttach=null, termConflict='', termObj=null, termEl=null, termTimer=0, termCursor=0, termLoading=false, termResizeFn=null;
+let chatAgents=null, chatAgentsLoading=false, chatStarting=false, chatSending=false, chatPrefBusy=false;
+let chatSession=null, chatTurn=null, chatEvents=[], chatCursor=0, chatStatus='idle', chatOutcome=null, chatStats=null, chatPermissions=[];
+let chatPollTimer=0, chatFallback=null, chatSessionList=null, chatSessionLoading=false;
 function clearThread(){threadLoad=null;threadGeneration++;}
 const esc=value=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const btn=(label,id,kind='',extra='')=>'<button type="button" class="btn '+kind+'" data-act="'+id+'" '+extra+'>'+label+'</button>';
@@ -97,7 +101,11 @@ function clearDialog(){
   // Clearing immediately prevents cancelled or revealed secrets remaining in the DOM.
   dialog.replaceChildren(); action=null;
 }
+function stopTerm(){if(termTimer)clearInterval(termTimer);termTimer=0;if(termResizeFn){removeEventListener('resize',termResizeFn);termResizeFn=null;}if(termObj){try{termObj.dispose();}catch(e){}termObj=null;termEl=null;}}
+function stopChatPoll(){if(chatPollTimer)clearTimeout(chatPollTimer);chatPollTimer=0;}
+function resetChat(){stopChatPoll();chatAgents=null;chatAgentsLoading=false;chatStarting=false;chatSending=false;chatPrefBusy=false;chatSession=null;chatTurn=null;chatEvents=[];chatCursor=0;chatStatus='idle';chatOutcome=null;chatStats=null;chatPermissions=[];chatFallback=null;chatSessionList=null;chatSessionLoading=false;}
 function signedOut(){
+  stopTerm();termAttach=null;termSessions=null;termConflict='';resetChat();
   sessionGeneration++;busy=false;loading=false;
   session=null; snapshot=null; selectedTeam=null; selectedThread=null; selectedThreadTeam=null; selectedRun=null; selectedTask=null; clearDialog();clearThread();
 }
@@ -114,7 +122,7 @@ async function api(path,method='GET',payload){
     cache:'no-store',credentials:'same-origin',redirect:'error',mode:'same-origin',referrerPolicy:'same-origin',
     signal:AbortSignal.timeout(8000)
   });
-  if(!res.ok) throw Object.assign(new Error('request-failed'),{status:res.status});
+  if(!res.ok){let data=null;try{data=await res.json();}catch(e){}throw Object.assign(new Error('request-failed'),{status:res.status,data});}
   if(res.status===204) return {};
   return res.json();
 }
@@ -237,10 +245,371 @@ function render(){
   out.innerHTML = !session ? err+connect()
     : loading&&!snapshot ? title(views[page])+controls+'<p role="status">Loading Relay state…</p>'
     : !snapshot ? title(views[page])+controls+err
-    : ({board,trace,threads:conversations,keys:apiKeys,door:doorway}[page])()+controls;
+    : ({board,trace,threads:conversations,keys:apiKeys,door:doorway,chat:chatView,terminal:terminalView}[page])()+controls;
   if(!notice) document.querySelector('#toast').textContent='';
   syncWave();
   paintThread();
+  paintTerminal();
+  paintChat();
+}
+function terminalView(){
+  const attached=termAttach?'Attached to pid '+termAttach.pid+' · '+esc(termAttach.sid):'Not attached';
+  return title('Terminal')+line('View an existing live session started by the local session service. Attaching never starts a process. Detach leaves the session running. Exit ends it. Structured chat unavailable: no documented same-session binding for this harness.')+
+    '<div class="actions">'+btn('Refresh sessions','term-refresh','quiet')+
+    btn('Detach','term-detach','quiet',termAttach?'':'disabled')+btn('Exit session','term-exit','danger',termAttach?'':'disabled')+'</div>'+
+    '<p role="status">'+attached+'</p><section id="term-list" aria-label="Live sessions"></section>'+
+    '<section id="term-box" class="terminal-box" aria-label="Terminal output"></section>';
+}
+async function loadTermSessions(){
+  if(termLoading||termSessions!==null) return;
+  termLoading=true;
+  try{const r=await api('terminal/sessions');termSessions=Array.isArray(r.sessions)?r.sessions:[];}
+  catch(e){termSessions=[];if(e.status===401){signedOut();connectionError='Session expired. Enter a new one-time launch code.';render();return;}}
+  finally{termLoading=false;}
+  paintTerminal();
+}
+function paintTerminal(){
+  if(page!=='terminal'||!out.querySelector('#term-box')) return;
+  const listNode=out.querySelector('#term-list');
+  if(termSessions===null){void loadTermSessions();}
+  else if(listNode){
+    // Session fields are escaped here; PTY output itself only ever goes to term.write.
+    listNode.innerHTML=termSessions.length?termSessions.map(s=>'<div class="term-session"><span>'+esc(s.agentId)+' · pid '+esc(s.pid)+' · '+(s.alive?'live':'exited')+' · '+esc(s.cwd)+' · views: '+esc((Array.isArray(s.availableViews)?s.availableViews.filter(v=>typeof v==='string'):[]).join(', ')||'terminal')+'</span><button type="button" class="btn" data-act="term-attach" data-sid="'+esc(s.sessionId)+'" '+(s.alive?'':'disabled')+'>Attach</button>'+(termConflict===s.sessionId?'<button type="button" class="btn" data-act="term-attach" data-sid="'+esc(s.sessionId)+'" data-takeover="1">Take over</button><span>Another writer is attached.</span>':'')+'</div>').join(''):'No live sessions. Start the session service and a session locally first.';
+  }
+  const box=out.querySelector('#term-box');
+  if(!termAttach){stopTerm();return;}
+  if(typeof Terminal==='undefined'){box.textContent='Terminal renderer unavailable.';return;}
+  if(termObj&&(termEl!==box||!document.contains(termEl))) stopTerm();
+  if(termObj) return;
+  const term=new Terminal({scrollback:1000,convertEol:false,allowProposedApi:false});
+  termObj=term;termEl=box;term.open(box);
+  const sid=termAttach.sid, aid=termAttach.attachId;
+  term.onData(data=>{if(termAttach&&termAttach.attachId===aid) void api('terminal/sessions/'+encodeURIComponent(sid)+'/input','POST',{attachId:aid,data}).catch(e=>{if(e.status===403){stopTerm();termAttach=null;render();}});});
+  const sendResize=()=>{if(termAttach&&termAttach.attachId===aid) void api('terminal/sessions/'+encodeURIComponent(sid)+'/resize','POST',{attachId:aid,rows:term.rows,cols:term.cols}).catch(()=>{});};
+  term.onResize(sendResize);
+  termResizeFn=sendResize;addEventListener('resize',sendResize);
+  sendResize();
+  termCursor=0;
+  const poll=async()=>{
+    if(!termAttach||termAttach.attachId!==aid) return;
+    try{
+      const r=await api('terminal/sessions/'+encodeURIComponent(sid)+'/output?attachId='+encodeURIComponent(aid)+'&cursor='+termCursor+'&limit=8192');
+      if(typeof r.data==='string'&&r.data) term.write(r.data);
+      if(typeof r.cursor==='number') termCursor=r.cursor;
+      if(r.alive===false){stopTerm();termAttach=null;termSessions=null;render();}
+    }catch(e){ if(e.status===403){stopTerm();termAttach=null;render();} }
+  };
+  termTimer=setInterval(poll,400); void poll();
+}
+function boundedText(value,max){
+  const s=typeof value==='string'?value:String(value??'');
+  return s.length>max?s.slice(0,max)+'…':s;
+}
+function saveChatSessionId(id){try{if(typeof sessionStorage!=='undefined'&&id) sessionStorage.setItem('relayConsoleChatSession',id);}catch(e){}}
+function clearChatSessionId(){try{if(typeof sessionStorage!=='undefined') sessionStorage.removeItem('relayConsoleChatSession');}catch(e){}}
+function storedChatSessionId(){try{return typeof sessionStorage!=='undefined'?sessionStorage.getItem('relayConsoleChatSession'):null;}catch(e){return null;}}
+function chatView(){
+  const options=chatAgents===null?'<option value="">Loading agents…</option>':
+    chatAgents.length?chatAgents.map(a=>'<option value="'+esc(a.agentId)+'">'+esc(a.agentId)+(a.chatConfigured?' · ACP configured':'')+'</option>').join(''):
+    '<option value="">No configured local agents</option>';
+  const fallback=chatFallback?'<div class="chat-fallback" role="status"><strong>Terminal-only fallback</strong><p>'+esc(chatFallback.why||'Structured chat is not verified for this agent.')+'</p><p class="muted">Reason: '+esc(chatFallback.reason||'chat_not_verified')+'</p><button type="button" class="btn" data-act="nav" data-page="terminal">Open Terminal view</button></div>':'';
+  const panel=chatSession?chatPanelHtml():'<p class="muted live-notice">No chat session open. Start one or resume a live session. A session accepts one prompt turn.</p>';
+  return title('Chat')+line('Structured chat streams ACP events only. It never reads terminal output.')+fallback+
+    '<section class="chat-start" aria-label="Start chat session"><form id="chat-start-form" class="chat-form">'+
+    '<label class="field">Configured agent<select id="chat-agent" name="agentId">'+options+'</select></label>'+
+    '<label class="field">Workspace path<input type="text" id="chat-cwd" name="cwd" required autocomplete="off" spellcheck="false" placeholder="/absolute/workspace"></label>'+
+    '<div class="actions"><button class="btn primary" type="submit"'+(chatStarting||chatAgentsLoading||!(chatAgents&&chatAgents.length)?' disabled':'')+'>Start chat session</button>'+
+    '<button type="button" class="btn quiet" data-act="chat-pref-chat">Prefer chat</button>'+
+    '<button type="button" class="btn quiet" data-act="chat-pref-terminal">Prefer terminal</button></div></form>'+
+    '<p class="muted" id="chat-pref-note" role="status"></p></section>'+
+    '<section id="chat-live" class="chat-live" aria-label="Live chat sessions"><h2>Live chat sessions</h2><div id="chat-sessions-list"></div></section>'+panel;
+}
+function chatPanelHtml(){
+  const sid=text(chatSession?.sessionId), agent=text(chatSession?.agentId);
+  const active=chatStatus==='running'||chatStatus==='starting';
+  const canSend=!chatTurn&&!chatSending&&chatStatus==='idle';
+  return '<section id="chat-panel" class="chat-panel" aria-label="Structured chat">'+
+    '<header class="between chat-head"><div><h2>Chat session</h2><p class="muted">'+esc(agent)+' · '+esc(sid)+'</p></div>'+
+    '<div class="actions chat-actions"><button type="button" class="btn" data-act="chat-cancel" id="chat-cancel"'+(active?'':' disabled')+'>Cancel turn</button>'+
+    '<button type="button" class="btn danger" data-act="chat-close">Close session</button></div></header>'+
+    '<p id="chat-status" class="chat-status" role="status" aria-live="polite"></p>'+
+    '<ol id="chat-messages" class="chat-messages" aria-live="polite" aria-relevant="additions text"></ol>'+
+    '<section id="chat-permissions" class="chat-permissions" aria-label="Owner permission decisions" aria-live="polite"></section>'+
+    '<form id="chat-prompt-form" class="chat-compose"><label class="field">Message<input type="text" id="chat-prompt" name="text" required maxlength="8192" autocomplete="off" placeholder="One prompt turn"></label>'+
+    '<button class="btn primary" type="submit" id="chat-send"'+(canSend?'':' disabled')+'>Send</button></form></section>';
+}
+function chatRenderMessages(list,prompt,events){
+  if(!list) return;
+  list.replaceChildren();
+  if(typeof prompt==='string'&&prompt){
+    const li=document.createElement('li');li.className='chat-message user';
+    const who=document.createElement('strong');who.textContent='You';
+    const body=document.createElement('p');body.className='chat-text';body.textContent=prompt;
+    li.append(who,body);list.append(li);
+  }
+  let assistant=null;
+  for(const ev of events||[]){
+    if(!ev||typeof ev!=='object') continue;
+    if(ev.kind==='text'&&typeof ev.text==='string'){
+      if(!assistant){
+        const li=document.createElement('li');li.className='chat-message assistant';
+        const who=document.createElement('strong');who.textContent='Assistant';
+        const body=document.createElement('p');body.className='chat-text';
+        li.append(who,body);list.append(li);
+        assistant={node:body,text:''};
+      }
+      assistant.text+=ev.text;assistant.node.textContent=assistant.text;
+    } else if(ev.kind==='tool'){
+      assistant=null;
+      const li=document.createElement('li');li.className='chat-message tool';
+      const details=document.createElement('details');details.className='tool-call';
+      const summary=document.createElement('summary');
+      const title=boundedText(ev.title,120)||'Tool call';
+      const status=boundedText(ev.status,40)||'update';
+      summary.textContent=title+' · '+status;
+      const body=document.createElement('div');body.className='tool-meta';
+      const idLine=document.createElement('code');idLine.textContent='Tool call: '+(boundedText(ev.toolCallId,160)||'unknown');
+      const statusLine=document.createElement('p');statusLine.textContent='Status: '+status;
+      body.append(idLine,statusLine);details.append(summary,body);li.append(details);list.append(li);
+    }
+  }
+  if(!list.childElementCount){
+    const li=document.createElement('li');li.className='muted chat-empty';li.textContent='No messages yet.';
+    list.append(li);
+  }
+}
+function chatRenderPermissions(container,decisions){
+  if(!container) return;
+  container.replaceChildren();
+  const list=Array.isArray(decisions)?decisions:[];
+  if(!list.length){const p=document.createElement('p');p.className='muted chat-empty';p.textContent='No permission requests for this session.';container.append(p);return;}
+  for(const d of list){
+    if(!d||typeof d!=='object') continue;
+    const card=document.createElement('div');card.className='permission-card '+text(d.status);
+    const heading=document.createElement('strong');
+    const tool=text(d.toolCall?.title)||text(d.toolCall?.toolCallId)||'tool request';
+    heading.textContent='Owner permission decision: '+boundedText(tool,120);
+    const status=document.createElement('p');status.className='muted';
+    status.textContent='Status: '+boundedText(text(d.status)||'pending',40)+(d.selectedOptionId?' · chosen '+boundedText(text(d.selectedOptionId),80):'');
+    card.append(heading,status);
+    if(d.status==='pending'){
+      const note=document.createElement('p');note.textContent='Choose one offered option. Relay never infers approval from chat text.';
+      const actions=document.createElement('div');actions.className='actions';
+      for(const option of Array.isArray(d.options)?d.options:[]){
+        if(!option||typeof option.optionId!=='string') continue;
+        const btn=document.createElement('button');btn.type='button';
+        btn.className='btn '+(text(option.kind).startsWith('allow')?'primary':'danger');
+        btn.dataset.act='chat-answer';btn.dataset.decision=text(d.decisionId);btn.dataset.option=option.optionId;
+        btn.textContent=boundedText(text(option.name)||option.optionId,80);
+        actions.append(btn);
+      }
+      card.append(note,actions);
+    }
+    container.append(card);
+  }
+}
+function chatRenderSessionList(container){
+  if(!container) return;
+  container.replaceChildren();
+  if(chatSessionList===null||chatSessionLoading){container.textContent='Loading live chat sessions…';return;}
+  const list=Array.isArray(chatSessionList)?chatSessionList:[];
+  if(!list.length){container.textContent='No live chat sessions. Start one above.';return;}
+  for(const s of list){
+    if(!s||typeof s.sessionId!=='string') continue;
+    const row=document.createElement('div');row.className='chat-session-row';
+    const label=document.createElement('span');
+    label.textContent=(text(s.agentId)||'agent')+' · pid '+text(String(s.pid??''))+' · '+(s.alive?'live':text(s.state)||'closed');
+    const btn=document.createElement('button');btn.type='button';btn.className='btn';
+    btn.dataset.act='chat-resume';btn.dataset.sid=s.sessionId;
+    btn.textContent=chatSession&&chatSession.sessionId===s.sessionId?'Reconnect':'Resume';
+    if(s.alive!==true) btn.disabled=true;
+    row.append(label,btn);container.append(row);
+  }
+}
+function paintChat(){
+  if(page!=='chat') return;
+  if(chatAgents===null&&!chatAgentsLoading) void loadChatAgents();
+  if(chatSessionList===null&&!chatSessionLoading) void loadChatSessions();
+  const sessionsNode=out.querySelector('#chat-sessions-list');
+  if(sessionsNode) chatRenderSessionList(sessionsNode);
+  const prefNote=out.querySelector('#chat-pref-note');
+  if(prefNote){
+    const picker=out.querySelector('#chat-agent');
+    const id=picker?.value||chatAgents?.[0]?.agentId||'';
+    const entry=(chatAgents||[]).find(a=>a&&a.agentId===id);
+    prefNote.textContent=entry?(entry.storedView?'Remembered view: '+entry.storedView+'. ':'No remembered view. ')+'Now: '+text(entry.decision?.view||'terminal')+' ('+text(entry.decision?.reason||'unknown')+').':'Select a configured local agent.';
+  }
+  const panel=out.querySelector('#chat-panel');
+  if(!panel) return;
+  const status=out.querySelector('#chat-status');
+  if(status){
+    const base={idle:'Ready for one prompt turn.',starting:'Starting turn…',running:'Streaming ACP events…',completed:'Turn completed.',cancelled:'Turn cancelled.',failed:'Turn failed.'}[chatStatus]||('Status: '+chatStatus);
+    const detail=chatOutcome?(chatOutcome.stopReason?' Stop reason: '+chatOutcome.stopReason+'.':chatOutcome.reason?' Reason: '+chatOutcome.reason+'.':''):'';
+    status.textContent=base+detail+(chatTurn&&chatStatus!=='idle'?' Start a new chat session for another turn.':'');
+  }
+  const cancel=out.querySelector('#chat-cancel');
+  if(cancel) cancel.disabled=!(chatStatus==='running'||chatStatus==='starting');
+  const send=out.querySelector('#chat-send');
+  if(send) send.disabled=!!(chatTurn||chatSending||chatStatus!=='idle');
+  const messages=out.querySelector('#chat-messages');
+  if(messages) chatRenderMessages(messages,text(chatTurn?.prompt),chatEvents);
+  const perms=out.querySelector('#chat-permissions');
+  if(perms) chatRenderPermissions(perms,chatPermissions);
+}
+async function loadChatAgents(force=false){
+  if(chatAgentsLoading||(!force&&chatAgents!==null)) return;
+  chatAgentsLoading=true;
+  const first=chatAgents===null;
+  try{const r=await api('chat/agents');chatAgents=Array.isArray(r.agents)?r.agents:[];}
+  catch(e){chatAgents=[];if(e.status===401){signedOut();connectionError='Session expired. Enter a new one-time launch code.';render();return;}}
+  finally{chatAgentsLoading=false;}
+  if(page==='chat'){if(first) render();else paintChat();}
+}
+async function loadChatSessions(){
+  if(chatSessionLoading||chatSessionList!==null) return;
+  chatSessionLoading=true;
+  try{const r=await api('chat/sessions');chatSessionList=Array.isArray(r.sessions)?r.sessions:[];}
+  catch(e){chatSessionList=[];if(e.status===401){signedOut();connectionError='Session expired. Enter a new one-time launch code.';render();return;}}
+  finally{chatSessionLoading=false;}
+  if(page==='chat') paintChat();
+}
+async function startChat(form){
+  if(chatStarting||chatSending) return;
+  const data=new FormData(form);
+  const agentId=text(data.get('agentId')).trim(), cwd=text(data.get('cwd')).trim();
+  if(!agentId||!cwd) return;
+  chatStarting=true;chatFallback=null;paintChat();
+  try{
+    const r=await api('chat/sessions','POST',{agentId,cwd});
+    if(!r?.session?.sessionId) throw new Error('bad-start');
+    chatSession=r.session;chatTurn=null;chatEvents=[];chatCursor=0;chatStatus='idle';chatOutcome=null;chatStats=null;chatPermissions=[];chatFallback=null;chatSessionList=null;
+    saveChatSessionId(chatSession.sessionId);
+    publishNotice('Chat session started with view '+text(r.view)+'.');
+  }catch(e){
+    if(e.status===401){signedOut();connectionError='Session expired. Enter a new one-time launch code.';}
+    else if(e.status===409&&e.data&&['chat_not_verified','terminal_view_preferred','view_unavailable'].includes(e.data.error)){
+      chatFallback={view:e.data.view||'terminal',reason:e.data.reason||e.data.error,why:text(e.data.why),availableViews:Array.isArray(e.data.availableViews)?e.data.availableViews:['terminal']};
+      stopChatPoll();chatSession=null;chatTurn=null;chatEvents=[];chatPermissions=[];chatStatus='idle';clearChatSessionId();publishNotice('');
+    } else publishNotice('Chat session could not start.');
+  }finally{
+    chatStarting=false;
+    if(page==='chat'){ if(chatFallback) render(); else paintChat(); }
+  }
+}
+async function resumeChatSession(sid){
+  if(!sid) return;
+  stopChatPoll();
+  try{
+    const r=await api('chat/sessions/'+encodeURIComponent(sid)+'/events?cursor=0');
+    if(!r||!r.session||typeof r.session.sessionId!=='string') throw new Error('bad-events');
+    chatSession=r.session;chatTurn=r.turn||null;chatEvents=Array.isArray(r.events)?r.events.slice():[];
+    chatCursor=typeof r.cursor==='number'?r.cursor:0;chatStatus=typeof r.status==='string'?r.status:'idle';
+    chatOutcome=r.outcome??null;chatStats=r.stats??null;chatFallback=null;chatPermissions=[];
+    saveChatSessionId(chatSession.sessionId);publishNotice('Reconnected to the existing chat session.');
+    render();void loadChatPermissions();
+    if(chatStatus==='running'||chatStatus==='starting') startChatPoll();
+  }catch(e){
+    if(e.status===401){signedOut();connectionError='Session expired. Enter a new one-time launch code.';render();}
+    else if(e.status===404){publishNotice('Chat session not found.');}
+    else publishNotice('Chat session could not be reconnected.');
+  }
+}
+function startChatPoll(){
+  stopChatPoll();
+  const sid=chatSession?.sessionId;if(!sid) return;
+  const tick=async()=>{
+    chatPollTimer=0;
+    if(!chatSession||chatSession.sessionId!==sid||page!=='chat') return;
+    try{
+      const r=await api('chat/sessions/'+encodeURIComponent(sid)+'/events?cursor='+chatCursor);
+      if(!chatSession||chatSession.sessionId!==sid) return;
+      if(r?.session) chatSession={...chatSession,...r.session};
+      if(r?.turn) chatTurn=r.turn;
+      if(typeof r?.status==='string') chatStatus=r.status;
+      chatOutcome=r?.outcome??null;chatStats=r?.stats??null;
+      if(Array.isArray(r?.events)){
+        for(const ev of r.events){if(ev&&Number.isInteger(ev.seq)&&ev.seq>chatCursor){chatEvents.push(ev);chatCursor=ev.seq;}}
+      }
+      if(typeof r?.cursor==='number'&&r.cursor>chatCursor) chatCursor=r.cursor;
+      paintChat();void loadChatPermissions();
+      if(chatStatus==='running'||chatStatus==='starting') chatPollTimer=setTimeout(tick,350);
+    }catch(e){
+      if(e.status===401){signedOut();connectionError='Session expired. Enter a new one-time launch code.';render();return;}
+      if(chatSession&&chatSession.sessionId===sid) chatPollTimer=setTimeout(tick,800);
+    }
+  };
+  chatPollTimer=setTimeout(tick,0);
+}
+async function loadChatPermissions(){
+  const sid=chatSession?.sessionId;if(!sid) return;
+  try{
+    const r=await api('chat/sessions/'+encodeURIComponent(sid)+'/permissions');
+    if(!chatSession||chatSession.sessionId!==sid) return;
+    if(Array.isArray(r.decisions)){chatPermissions=r.decisions;paintChat();}
+  }catch(e){if(e.status===401){signedOut();connectionError='Session expired. Enter a new one-time launch code.';render();}}
+}
+function chatIdempotencyKey(){
+  try{if(typeof crypto!=='undefined'&&typeof crypto.randomUUID==='function') return crypto.randomUUID();}catch(e){}
+  return 'turn-'+Date.now()+'-'+Math.random().toString(16).slice(2);
+}
+async function submitChat(form){
+  if(!chatSession||chatSending||chatTurn) return;
+  const input=form.elements?.text;
+  const value=text(input?.value).trim();
+  if(!value) return;
+  const sid=chatSession.sessionId;
+  chatSending=true;paintChat();
+  try{
+    const r=await api('chat/sessions/'+encodeURIComponent(sid)+'/turn','POST',{text:value,idempotencyKey:chatIdempotencyKey()});
+    if(!r?.turn) throw new Error('bad-turn');
+    chatTurn=r.turn;chatStatus=text(r.turn.status)||'running';chatEvents=[];chatCursor=0;chatOutcome=null;chatStats=null;
+    if(input) input.value='';publishNotice('');startChatPoll();void loadChatPermissions();
+  }catch(e){
+    if(e.status===401){signedOut();connectionError='Session expired. Enter a new one-time launch code.';}
+    else if(e.status===409) publishNotice('This session already used its one prompt turn. Start a new chat session.');
+    else if(e.status===400) publishNotice('Enter a message up to 8192 bytes.');
+    else publishNotice('Prompt was not sent.');
+  }finally{chatSending=false;if(page==='chat') paintChat();}
+}
+async function cancelChat(){
+  if(!chatSession) return;
+  const sid=chatSession.sessionId;
+  try{const r=await api('chat/sessions/'+encodeURIComponent(sid)+'/cancel','POST',{});publishNotice(r.cancelRequested?'Cancel requested.':'Turn already finished.');}
+  catch(e){if(e.status===401){signedOut();connectionError='Session expired. Enter a new one-time launch code.';render();return;}publishNotice('Cancel was not confirmed.');}
+  if(chatSession&&chatSession.sessionId===sid&&(chatStatus==='running'||chatStatus==='starting')&&!chatPollTimer) startChatPoll();
+  if(page==='chat') paintChat();
+}
+async function closeChat(){
+  const sid=chatSession?.sessionId;if(!sid) return;
+  stopChatPoll();
+  try{await api('chat/sessions/'+encodeURIComponent(sid)+'/close','POST',{});publishNotice('Chat session closed. The process was reaped.');}
+  catch(e){if(e.status===401){signedOut();connectionError='Session expired. Enter a new one-time launch code.';render();return;}publishNotice('Close was not confirmed.');}
+  chatSession=null;chatTurn=null;chatEvents=[];chatCursor=0;chatStatus='idle';chatOutcome=null;chatStats=null;chatPermissions=[];chatSessionList=null;clearChatSessionId();
+  if(page==='chat') render();
+}
+async function answerPermission(decisionId,optionId){
+  if(!chatSession||!decisionId||!optionId) return;
+  const sid=chatSession.sessionId;
+  try{
+    const r=await api('chat/sessions/'+encodeURIComponent(sid)+'/permissions/answer','POST',{decisionId,optionId});
+    publishNotice('Permission decision saved: '+text(r.decision?.selectedOptionId||optionId)+'.');
+    await loadChatPermissions();
+  }catch(e){
+    if(e.status===401){signedOut();connectionError='Session expired. Enter a new one-time launch code.';render();return;}
+    if(e.status===409){publishNotice('This permission request is no longer pending.');await loadChatPermissions();}
+    else publishNotice('Permission decision was not accepted.');
+  }
+}
+async function setChatPreference(view){
+  if(chatPrefBusy) return;
+  const picker=out.querySelector('#chat-agent');
+  const agentId=picker?.value||chatAgents?.[0]?.agentId||'';
+  if(!agentId) return;
+  chatPrefBusy=true;
+  try{await api('chat/preference','POST',{agentId,view});publishNotice('Remembered '+view+' view for '+agentId+'.');await loadChatAgents(true);}
+  catch(e){if(e.status===401){signedOut();connectionError='Session expired. Enter a new one-time launch code.';render();return;}
+    publishNotice(e.status===503?'View preference could not be saved. Repair or remove the preference file.':'View preference not saved.');}
+  finally{chatPrefBusy=false;if(page==='chat') paintChat();}
 }
 function activeThread(){
   if(!session||!snapshot?.capabilities.conversationText||page!=='threads') return null;
@@ -377,6 +746,32 @@ document.addEventListener('click',async ev=>{
     return;
   }
   if(act==='trace-task'){const run=snapshot.teams.find(t=>t.id===selectedRun)||snapshot.teams[0];selectedTask=snapshot.tasks.filter(t=>t.teamId===run?.id)[Number(r)]?.id||null;render();out.querySelector('.trace-task[aria-pressed=true]')?.focus();return;}
+  if(act==='term-refresh'){termSessions=null;render();return;}
+  if(act==='term-attach'&&b.dataset.sid){
+    const sid=b.dataset.sid;
+    try{
+      const r=await api('terminal/sessions/'+encodeURIComponent(sid)+'/attach','POST',{takeover:b.dataset.takeover==='1'});
+      if(typeof r.attachId!=='string'||!r.attachId) throw new Error('bad-attach');
+      stopTerm();termAttach={sid,attachId:r.attachId,pid:r.pid};termConflict='';termCursor=0;publishNotice('Attached.');
+    }catch(e){ if(e.status===409){termConflict=sid;publishNotice('Another writer is attached. Take over only if that viewer is gone.');} else if(e.status===401){signedOut();connectionError='Session expired. Enter a new one-time launch code.';} else publishNotice('Attach failed.'); }
+    render();return;
+  }
+  if(act==='term-detach'&&termAttach){
+    const a=termAttach;stopTerm();termAttach=null;
+    try{await api('terminal/sessions/'+encodeURIComponent(a.sid)+'/detach','POST',{attachId:a.attachId});publishNotice('Detached. The session keeps running.');}catch(e){publishNotice('Detach was not confirmed.');}
+    render();return;
+  }
+  if(act==='term-exit'&&termAttach){
+    const a=termAttach;stopTerm();termAttach=null;termSessions=null;
+    try{await api('terminal/sessions/'+encodeURIComponent(a.sid)+'/exit','POST',{attachId:a.attachId});publishNotice('Session exited.');}catch(e){publishNotice('Exit was not confirmed.');}
+    render();return;
+  }
+  if(act==='chat-pref-chat'){await setChatPreference('chat');return;}
+  if(act==='chat-pref-terminal'){await setChatPreference('terminal');return;}
+  if(act==='chat-resume'&&b.dataset.sid){await resumeChatSession(b.dataset.sid);return;}
+  if(act==='chat-cancel'){await cancelChat();return;}
+  if(act==='chat-close'){await closeChat();return;}
+  if(act==='chat-answer'&&b.dataset.decision&&b.dataset.option){await answerPermission(b.dataset.decision,b.dataset.option);return;}
   if(act==='load-text'){await readThread();return;}
   if(act==='all-threads'){clearThread();selectedTeam=null;selectedThread=null;selectedThreadTeam=null;render();out.querySelector('#thread-picker')?.focus();return;}
   if(act==='team-threads' && snapshot?.capabilities.conversations){selectedTeam=snapshot.teams[Number(r)]?.id||null;selectedThread=null;selectedThreadTeam=null;page='threads';render();out.querySelector('#thread-picker')?.focus();return;}
@@ -397,6 +792,7 @@ document.addEventListener('click',async ev=>{
   if(['create','replace','revoke','deny'].includes(act)) openAction(act,Number(r));
 });
 document.addEventListener('change',e=>{
+  if(e.target.id==='chat-agent'){if(page==='chat') paintChat();return;}
   if(!snapshot) return;
   if(e.target.id==='run-picker'){selectedRun=snapshot.teams[Number(e.target.value)]?.id||null;selectedTask=null;render();out.querySelector('#run-picker')?.focus();return;}
   if(e.target.id!=='thread-picker') return;
@@ -406,9 +802,11 @@ document.addEventListener('change',e=>{
 });
 document.addEventListener('submit',async ev=>{
   const form=ev.target;
-  if(!['connect-form','action-form'].includes(form.id)) return;
+  if(!['connect-form','action-form','chat-start-form','chat-prompt-form'].includes(form.id)) return;
   ev.preventDefault();
   if(form.id==='action-form'){await commit(form);return;}
+  if(form.id==='chat-start-form'){await startChat(form);return;}
+  if(form.id==='chat-prompt-form'){await submitChat(form);return;}
   if(!loopback||loading||session) return;
   const generation=sessionGeneration;
   const data=new FormData(form);
@@ -421,6 +819,17 @@ document.addEventListener('submit',async ev=>{
   if(session) await refresh(); else render();
 });
 dialog.addEventListener('cancel',ev=>{ev.preventDefault();if(!busy)clearDialog();});
+document.addEventListener('keydown',ev=>{
+  if(ev.key!=='Escape'||page!=='chat') return;
+  const open=typeof out.querySelectorAll==='function'?Array.from(out.querySelectorAll('#chat-panel details[open]')):[];
+  if(!open.length) return;
+  for(const details of open){
+    if(details) details.open=false;
+    const summary=details?.querySelector?.('summary');
+    if(summary&&typeof summary.focus==='function') summary.focus();
+  }
+  if(typeof ev.preventDefault==='function') ev.preventDefault();
+});
 addEventListener('pagehide',()=>{
   signedOut();render();
 });

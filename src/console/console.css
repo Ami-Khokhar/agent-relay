@@ -79,3 +79,34 @@ code,pre{white-space:pre-wrap;overflow-wrap:anywhere}
 .trace-run{margin-bottom:20px;display:flex;gap:14px;align-items:center}.trace-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:35px}.trace-layout h2{margin-bottom:12px}.trace-task{display:flex;width:100%;justify-content:space-between;gap:12px;padding:16px 10px;border:0;border-top:1px solid var(--line);background:transparent;color:var(--ink);text-align:left;overflow-wrap:anywhere}.trace-task[aria-pressed=true]{background:var(--wash);border-left:2px solid var(--blue)}.trace-detail{padding:18px;background:var(--wash);min-width:0}.trace-detail dl{grid-template-columns:max-content minmax(0,1fr)}@media(max-width:670px){.trace-layout{grid-template-columns:1fr;gap:20px}.appbar nav{overflow-x:auto;justify-content:flex-start;gap:20px}}
 main>.actions[aria-label="Local console session"]{margin-top:32px}
 @media(max-width:670px){.appbar nav{overflow:visible;flex-wrap:wrap;justify-content:flex-start;gap:0 20px;padding-bottom:6px}.appbar nav button{min-height:38px}}
+.terminal-box{height:420px;background:#111;padding:8px;overflow:hidden}
+.term-session{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:8px 0}
+/* Structured chat: compact list, bounded tool details, owner permission cards. */
+.chat-form{display:grid;gap:12px;max-width:560px}.chat-form .actions{margin-top:2px}
+.chat-live{margin-top:26px}.chat-session-row{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;padding:10px 0;border-top:1px solid var(--line);overflow-wrap:anywhere}
+.chat-panel{margin-top:30px;border:1px solid var(--line);border-radius:10px;background:#fffefa;padding:18px}
+.chat-head{align-items:flex-start;gap:12px}.chat-head h2{font-size:17px}.chat-actions{flex-wrap:wrap}
+.chat-status{margin:8px 0 12px;color:var(--muted);font-size:13px;overflow-wrap:anywhere}
+.chat-messages{list-style:none;padding:0;margin:0;display:grid;gap:12px}
+.chat-message{padding:10px 12px;border-radius:8px;background:var(--wash);min-width:0;overflow-wrap:anywhere}
+.chat-message.user{background:#eef3f5}.chat-message.tool{background:transparent;padding:0}
+.chat-message strong{display:block;font-size:12px;color:var(--muted);margin-bottom:3px}
+.chat-text{white-space:pre-wrap;overflow-wrap:anywhere}
+.tool-call{border:1px solid var(--line);border-radius:7px;background:#fffefa;padding:7px 10px}
+.tool-call>summary{font-weight:600;overflow-wrap:anywhere;padding:2px 0}
+.tool-meta{padding:7px 0 2px;font-size:12px;color:var(--muted);display:grid;gap:5px;overflow-wrap:anywhere}
+.chat-permissions{display:grid;gap:10px;margin:14px 0}
+.permission-card{border:1px solid #d6b98c;border-left:3px solid var(--amber);border-radius:7px;background:#fbf5e9;padding:12px 14px;overflow-wrap:anywhere}
+.permission-card.answered{border-color:var(--line);border-left-color:#648276;background:var(--wash)}
+.permission-card p{margin:5px 0 9px}.permission-card .actions{margin-top:8px}
+.chat-compose{display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap;margin-top:16px}
+.chat-compose .field{flex:1 1 240px;min-width:0}
+.chat-compose input[type=text],.chat-form input[type=text]{width:100%;min-width:0;padding:9px;border:1px solid var(--line);border-radius:5px;background:var(--paper);color:var(--ink)}
+.chat-fallback{border:1px solid #d6b98c;border-left:3px solid var(--amber);border-radius:7px;background:#fbf5e9;padding:12px 14px;margin-bottom:18px;overflow-wrap:anywhere}
+.chat-fallback p{margin:5px 0}.chat-empty{font-size:13px}
+@media(max-width:670px){
+  .chat-panel{padding:13px}.chat-head{display:block}.chat-actions{margin-top:9px}
+  .chat-form .field,.chat-compose .field{width:100%}
+  .chat-compose{display:grid;gap:8px}.chat-message{padding:9px 10px}
+  .chat-session-row{align-items:flex-start}
+}

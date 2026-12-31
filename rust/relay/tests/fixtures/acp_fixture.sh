@@ -43,7 +43,7 @@ case "$mode" in
     printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
     exit 0
     ;;
-  valid|concurrent|cancel_wait|large|permission|permission_twice|permission_cancel|permission_disconnect|disconnect)
+  valid|concurrent|cancel_wait|large|permission|permission_twice|permission_cancel|permission_disconnect|disconnect|unsafe)
     printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
     ;;
 esac
@@ -81,7 +81,7 @@ while IFS= read -r line || exit 0; do
   case "$line" in
     *'"method":"session/new"'*)
       case "$mode" in
-        valid|concurrent|cancel_wait|large|permission|permission_twice|permission_cancel|permission_disconnect|disconnect)
+        valid|concurrent|cancel_wait|large|permission|permission_twice|permission_cancel|permission_disconnect|disconnect|unsafe)
           printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-%s"}}\n' "$reqid" "$$" ;;
       esac
       ;;
@@ -97,6 +97,12 @@ while IFS= read -r line || exit 0; do
           emit "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tool-$$\",\"title\":\"read_file\",\"status\":\"completed\"}"
           reply_prompt "$reqid" end_turn ;;
         cancel_wait) prompt_id=$reqid; chunk partial ;;
+        unsafe)
+          esc='<script>alert(\"x\")</script> & \"quoted\"'
+          emit "{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"$esc\"}}"
+          emit '{"sessionUpdate":"tool_call","toolCallId":"tool-unsafe","title":"<img src=x onerror=alert(1)>","status":"<b>pending</b>"}'
+          emit '{"sessionUpdate":"tool_call_update","toolCallId":"tool-unsafe","title":"<img src=x onerror=alert(1)>","status":"<b>done</b>"}'
+          reply_prompt "$reqid" end_turn ;;
         large)
           xs=$(printf '%0129d' 0 | tr '0' 'x')
           i=0
