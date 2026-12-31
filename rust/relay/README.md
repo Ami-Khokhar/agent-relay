@@ -742,3 +742,15 @@ its exact pinned version after the source expires. Revoked references deny
 with `403`. The whole flow is proven end to end by
 `rust/relay/tests/large_handoff_e2e.rs` (five 50 KiB reports, a synthesis
 worker reading 8 KiB pages, an unrelated sixth reference denied).
+
+### Local PTY detach proof (Unix)
+
+Run `cargo run --manifest-path rust/relay/Cargo.toml --example pty_detach` from
+repository root. The local fixture increments an in-memory value in a real PTY
+child. The first viewer detaches, the owner resizes the PTY, and the second
+viewer checks the same PID, value, and new dimensions before a clean exit.
+Responses are limited to 1024 bytes and three seconds; failure kills and reaps
+the child. No model, network service, or production dispatch is involved.
+This is a single-process lifetime proof, not a persistent service: it does not
+support owner restarts, multiple simultaneous viewers, automatic replay,
+terminal rendering, or cross-harness subscription reuse.
