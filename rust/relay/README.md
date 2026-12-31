@@ -222,6 +222,8 @@ Cancelling a task (`DELETE /v1/tasks/{id}`, `POST /v1/tasks/{id}/cancel`, or MCP
 
 The same stdio connection exposes task resources and subscriptions. `initialize` advertises `resources.subscribe`, `resources/templates/list` returns the `relay://tasks/{taskId}` template, and a successful `delegate` result adds a `resource_link` content item with that URI beside the existing text and `structuredContent`. `resources/read` returns the same task JSON as `get_task` (input omitted by default), with one uniform error for missing and unauthorized tasks; `resources/list` is empty for legacy clients and returns the bundled skill resources in modern discovery mode. `resources/subscribe` adds a connection-local watch; when the task reaches `completed`, `failed`, `cancelled` or `timed_out`, the server sends one `notifications/resources/updated` carrying only the URI. A subscription to an already-terminal task sends one update after its acknowledgment, repeated subscriptions are deduplicated, and `resources/unsubscribe` stops the watch. Authorization is checked when subscribing and again before delivery, so revoked or out-of-scope access stops without an update. Watches use the `GET /v1/tasks/{id}?waitMs=` long wait in bounded chunks on background threads, at most 16 active per connection, so the MCP input loop keeps answering requests; closing stdin disconnects and stops them. The daemon reserves HTTP capacity for ordinary requests beside these watches (8 ordinary workers plus 16 watch workers), so blocking watches cannot starve requests such as status reads or cancellation. The task's effective `notify` mode filters these updates the same way it filters outcome alerts, so a `silent` task sends none and a `failure` task sends one only on failure; subscribing and reading still work for every mode. Tasks marked `stale` send no subscription update. Notifications are not replayed after disconnect; clients without subscriptions keep using `get_task` and `wait_task`, and clients that miss an update can read the task again or resubscribe while it remains available.
 
+A workflow can opt in to pressure notifications with `"pressureAlertAbove": "ok"` (alert at warn or critical) or `"warn"` (alert at critical). The session-scoped workflow event feed emits a `pressure_alert` with the threshold, verdict, reasons and sampledAt on crossing; another alert requires recovery to or below the threshold. Alerts do not change dispatch. The feed and crossing state are in memory and reset on restart.
+
 Workflow MCP tools are `run_workflow`, `get_workflow`, `list_workflows`, `cancel_workflow`, `resume_workflow`, and `wait_workflow_events`, which reads or long-polls `GET /v1/workflows/events`: one in-memory, ordered feed of run and step status changes per session, holding the newest 4096 events. A workflow spec contains a list of steps with `id`, `agentId`, and `input`, with optional dependencies (`needs`), fan-out (`foreach`), retries, repeat rules, and output matching. Inputs can reference outputs of ancestor steps with `{{stepId}}` or `{{stepId.output}}`; foreach steps also accept `{{item}}` and `{{index}}`. For example, submit a two-step pipeline where the second step consumes the first step's output:
 
 ```json
@@ -690,11 +692,6 @@ a small manifest of granted refs (refId, version, byteLen, truncated,
 contentType — never a body) into the worker input. The manifest counts
 toward the encoded-size validation at preview, admission and dispatch, and
 consumer grants are revoked when the task reaches a terminal state.
-
-Workflows also accept an optional `maxPressure` (`"ok"` or `"warn"`). When
-host pressure exceeds `maxPressure`, ready steps pause in `waiting_pressure`
-with `waitReason: "host_pressure"` and `waitDetail` (verdict, reasons,
-threshold), and resume automatically when capacity returns.
 
 `POST /v1/workflows/{id}/steps/{stepId}/retry` retries a single failed or
 cancelled workflow step and unblocks its skipped downstream dependents without

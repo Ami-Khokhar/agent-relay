@@ -105,6 +105,16 @@ pub(crate) fn record(run: &Value) {
     CHANGED.notify_all();
 }
 
+/// Publish a pressure crossing to the same session-scoped feed as status changes.
+pub(crate) fn pressure_alert(run: &Value, threshold: &str, reading: &Value) {
+    let mut feed = FEED.lock().unwrap_or_else(|e| e.into_inner());
+    feed.seq += 1;
+    let seq = feed.seq;
+    feed.events.push_back(json!({"seq":seq,"sessionId":run["sessionId"],"workflowId":run["id"],"type":"pressure_alert","threshold":threshold,"verdict":reading["verdict"],"reasons":reading["reasons"],"sampledAt":reading["sampledAt"]}));
+    while feed.events.len() > MAX_EVENTS { feed.events.pop_front(); }
+    CHANGED.notify_all();
+}
+
 /// The session's changes after `after`, waiting up to `wait` for the first one.
 fn wait_events(session: &str, after: u64, wait: Duration) -> Vec<Value> {
     let deadline = Instant::now() + wait;
@@ -161,6 +171,17 @@ pub(crate) fn route(query: &BTreeMap<String, String>) -> (u16, Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pressure_events_are_scoped_to_the_workflow_session() {
+        let run = json!({"id":"wf-pressure-scoped","sessionId":"pressure-owner"});
+        pressure_alert(&run, "ok", &json!({"verdict":"warn","reasons":["swap"],"sampledAt":"now"}));
+        let events = wait_events("pressure-owner", 0, Duration::ZERO);
+        let event = events.iter().find(|e| e["workflowId"] == "wf-pressure-scoped").unwrap();
+        assert_eq!(event["type"], "pressure_alert");
+        assert_eq!(event["reasons"], json!(["swap"]));
+        assert!(wait_events("pressure-other", 0, Duration::ZERO).is_empty());
+    }
 
     #[test]
     fn the_feed_drops_its_oldest_events_at_the_limit() {

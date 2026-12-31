@@ -298,17 +298,12 @@ pub fn start_guard() {
     });
 }
 
-fn verdict_rank(verdict: &str) -> i32 {
+pub(crate) fn verdict_rank(verdict: &str) -> i32 {
     match verdict {
         "ok" => 0,
         "warn" => 1,
         _ => 2,
     }
-}
-
-pub(crate) fn exceeds_threshold(reading: &Value, max_pressure: &str) -> bool {
-    let verdict = reading["verdict"].as_str().unwrap_or("ok");
-    verdict_rank(verdict) > verdict_rank(max_pressure)
 }
 
 pub fn snapshot() -> Value {
