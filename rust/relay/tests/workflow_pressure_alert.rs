@@ -111,124 +111,51 @@ fn start_server(root: &Path, registry: &Path, fake_sysctl: &Path) -> Server {
 }
 
 #[test]
-fn workflow_holds_ready_step_under_pressure_and_resumes_when_capacity_returns() {
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let root = std::env::temp_dir().join(format!("ar-855-pressure-{stamp}-{}", std::process::id()));
+fn pressure_crossings_notify_session_without_delaying_work() {
+    let root = std::env::temp_dir().join(format!("ar-alert-{}-{}", std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
     fs::create_dir_all(&root).unwrap();
-    let pressure_flag = root.join("high-swap");
-    let step2_ran = root.join("step2-ran");
-
-    // Fake sysctl that reports warn swap pressure (80% used) while pressure_flag exists, else ok.
-    let fake_sysctl = root.join("fake-sysctl.sh");
-    let sysctl_script = format!(
-        r#"#!/bin/sh
+    let flag = root.join("high");
+    let sysctl = root.join("sysctl");
+    fs::write(&sysctl, format!(r##"#!/bin/sh
 if [ "$2" = "vm.swapusage" ]; then
-  if [ -f "{}" ]; then
-    echo "total = 2048.00M  used = 1638.00M  free = 410.00M  (encrypted)"
-  else
-    echo "total = 2048.00M  used = 100.00M  free = 1948.00M  (encrypted)"
-  fi
-elif [ "$2" = "vm.memory_pressure" ]; then
-  echo "0"
-elif [ "$2" = "kern.memorystatus_level" ]; then
-  echo "50"
+  if [ -f "{}" ]; then echo 'total = 2048.00M used = 1638.00M free = 410.00M'; else echo 'total = 2048.00M used = 100.00M free = 1948.00M'; fi
+elif [ "$2" = "vm.memory_pressure" ]; then echo 0
+elif [ "$2" = "kern.memorystatus_level" ]; then echo 50
 fi
-"#,
-        pressure_flag.display()
-    );
-    fs::write(&fake_sysctl, sysctl_script).unwrap();
-    fs::set_permissions(&fake_sysctl, fs::Permissions::from_mode(0o755)).unwrap();
-
-    // Worker: step1 enables simulated swap pressure before returning; step2 writes step2_ran marker.
-    let worker = root.join("worker.sh");
-    let worker_script = format!(
-        r#"#!/bin/sh
-if [ "$1" = "step1" ]; then
-  touch "{}"
-  echo "step1-ok"
-else
-  touch "{}"
-  echo "step2-ok:$1"
-fi
-"#,
-        pressure_flag.display(),
-        step2_ran.display()
-    );
-    fs::write(&worker, worker_script).unwrap();
+"##, flag.display())).unwrap();
+    fs::set_permissions(&sysctl, fs::Permissions::from_mode(0o755)).unwrap();
+    let worker = root.join("worker");
+    fs::write(&worker, "#!/bin/sh\nsleep 4\necho done\n").unwrap();
     fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
-
     let registry = root.join("agents.json");
-    fs::write(
-        &registry,
-        json!({
-            "agents": [{
-                "id": "w",
-                "type": "command",
-                "command": worker,
-                "cwd": root
-            }]
-        })
-        .to_string(),
-    )
-    .unwrap();
-
-    let server = start_server(&root, &registry, &fake_sysctl);
+    fs::write(&registry, json!({"agents":[{"id":"w","type":"command","command":worker,"cwd":root}]}).to_string()).unwrap();
+    let server = start_server(&root, &registry, &sysctl);
     let port = server.port;
-
-    // Negative control: invalid maxPressure value is rejected with 400.
-    let (st, err) = http_json(port, "POST", "/v1/workflows", &json!({
-        "maxPressure": "critical",
-        "steps": [{"id": "a", "agentId": "w", "input": "step1"}]
-    }));
-    assert_eq!(st, 400, "{err}");
-
-    // Submit 2-step workflow with maxPressure: "ok".
-    let (st, created) = http_json(port, "POST", "/v1/workflows", &json!({
-        "name": "pressure-aware-swarm",
-        "maxPressure": "ok",
-        "steps": [
-            {"id": "step1", "agentId": "w", "input": "step1"},
-            {"id": "step2", "agentId": "w", "input": "{{ step1.output }}", "needs": ["step1"]}
-        ]
-    }));
-    assert!(matches!(st, 200 | 202), "{st} {created}");
-    assert_eq!(created["maxPressure"], "ok");
-    let wf_id = created["id"].as_str().unwrap().to_owned();
-
-    // Poll until step1 is completed and step2 is held in waiting_pressure.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut held = Value::Null;
-    while Instant::now() < deadline {
-        let (st, cur) = http_json(port, "GET", &format!("/v1/workflows/{wf_id}"), &Value::Null);
-        assert_eq!(st, 200, "{cur}");
-        if cur["steps"][1]["status"] == "waiting_pressure" {
-            held = cur;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(80));
-    }
-    assert_eq!(held["steps"][0]["status"], "completed", "{held}");
-    assert_eq!(held["steps"][1]["status"], "waiting_pressure", "{held}");
-    assert_eq!(held["steps"][1]["waitReason"], "host_pressure", "{held}");
-    assert_eq!(held["steps"][1]["waitDetail"]["maxPressure"], "ok", "{held}");
-    assert_eq!(held["steps"][1]["waitDetail"]["verdict"], "warn", "{held}");
-    assert!(!step2_ran.exists(), "step2 must not run while swap pressure is above maxPressure");
-
-    // Preview while under warn pressure also reports wouldWait=true for maxPressure="ok".
-    let (st, pv) = http_json(port, "POST", "/v1/workflows/preview", &json!({
-        "maxPressure": "ok",
-        "steps": [{"id": "a", "agentId": "w", "input": "hi"}]
-    }));
-    assert_eq!(st, 200, "{pv}");
-    assert_eq!(pv["pressure"]["wouldWait"], true, "{pv}");
-
-    // Release pressure: step2 should automatically resume and complete.
-    fs::remove_file(&pressure_flag).unwrap();
-    let (st, done) = http_json(port, "GET", &format!("/v1/workflows/{wf_id}/wait?waitMs=10000"), &Value::Null);
-    assert_eq!(st, 200, "{done}");
+    let spec = |threshold: Value, session: &str| json!({"sessionId":session,"pressureAlertAbove":threshold,"steps":[{"id":"a","agentId":"w","input":"go"}]});
+    assert_eq!(http_json(port, "POST", "/v1/workflows", &spec(json!("critical"), "bad")).0, 400);
+    let (status, created) = http_json(port, "POST", "/v1/workflows", &spec(json!("ok"), "lead"));
+    assert!(matches!(status, 200 | 202), "{created}");
+    let id = created["id"].as_str().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    fs::write(&flag, "high").unwrap();
+    let events = || http_json(port, "GET", "/v1/workflows/events?sessionId=lead", &Value::Null).1["events"].as_array().unwrap().iter().filter(|e| e["type"] == "pressure_alert").count();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while events() < 1 && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(50)); }
+    assert_eq!(events(), 1);
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(events(), 1, "repeated pressure must not repeat alert");
+    fs::remove_file(&flag).unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    fs::write(&flag, "high").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while events() < 2 && Instant::now() < deadline { std::thread::sleep(Duration::from_millis(50)); }
+    assert_eq!(events(), 2);
+    assert!(http_json(port, "GET", "/v1/workflows/events?sessionId=other", &Value::Null).1["events"].as_array().unwrap().is_empty());
+    let (_, done) = http_json(port, "GET", &format!("/v1/workflows/{id}/wait?waitMs=10000"), &Value::Null);
     assert_eq!(done["status"], "completed", "{done}");
-    assert_eq!(done["steps"][1]["status"], "completed", "{done}");
-    assert!(done["steps"][1].get("waitReason").is_none(), "{done}");
-    assert!(step2_ran.exists(), "step2 should have run after pressure cleared");
-    assert_eq!(done["steps"][1]["output"].as_str().unwrap().trim(), "step2-ok:step1-ok");
+    let (_, default_run) = http_json(port, "POST", "/v1/workflows", &json!({"sessionId":"default", "steps":[{"id":"a","agentId":"w","input":"go"}]}));
+    let default_id = default_run["id"].as_str().unwrap();
+    let (_, default_done) = http_json(port, "GET", &format!("/v1/workflows/{default_id}/wait?waitMs=10000"), &Value::Null);
+    assert_eq!(default_done["status"], "completed", "{default_done}");
+    assert!(http_json(port, "GET", "/v1/workflows/events?sessionId=default", &Value::Null).1["events"].as_array().unwrap().iter().all(|e| e["type"] != "pressure_alert"));
 }

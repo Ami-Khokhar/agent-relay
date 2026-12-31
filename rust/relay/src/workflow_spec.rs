@@ -20,7 +20,7 @@ fn templates(s: &str) -> Result<Vec<String>, String> {
 pub fn validate(spec: &Value) -> Result<(), String> {
     let obj = spec.as_object().ok_or("workflow must be an object")?;
     for k in obj.keys() {
-        if !["name", "sessionId", "requestId", "maxPressure", "steps"].contains(&k.as_str()) {
+        if !["name", "sessionId", "requestId", "pressureAlertAbove", "steps"].contains(&k.as_str()) {
             return Err(format!("Unknown workflow field: {k}"));
         }
     }
@@ -34,9 +34,9 @@ pub fn validate(spec: &Value) -> Result<(), String> {
             }
         }
     }
-    if let Some(mp) = obj.get("maxPressure").filter(|v| !v.is_null()) {
-        if !mp.as_str().is_some_and(|s| matches!(s, "ok" | "warn")) {
-            return Err("maxPressure must be one of ok or warn".into());
+    if let Some(v) = obj.get("pressureAlertAbove") {
+        if !matches!(v.as_str(), Some("ok" | "warn")) {
+            return Err("pressureAlertAbove must be ok or warn".into());
         }
     }
     let steps = obj
