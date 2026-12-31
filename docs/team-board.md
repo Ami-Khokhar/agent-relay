@@ -30,6 +30,21 @@ A spawned team task with a communicable participant receives `AGENT_RELAY_MCP_CO
 
 Use the [two-harness clarification pilot](two-harness-pilot.md) to verify that a real missing-fact review can finish without an owner forwarding messages.
 
+## Worker shell fallback
+
+When team MCP tools are unavailable, a worker launched by the native Relay can use the same scoped team API from its shell:
+
+```sh
+agent-relay team status
+agent-relay team inbox
+agent-relay team reply <request-event-id> "Here is the answer"
+agent-relay team send <participant-id> "Here is an update"
+```
+
+`status` shows the current team, your participant ID, and the other participant IDs. `inbox` returns pending messages addressed to you without acknowledging them; use the request's `id` to reply. A reply goes to the request author in the original thread, and a tracked request accepts only one reply. New messages are tied to your assignment. Commands print JSON.
+
+Relay adds the directory of the executable that launched the worker to the worker's `PATH`. The commands require the task-specific `AGENT_RELAY_URL`, `AGENT_RELAY_TEAM_ID`, `AGENT_RELAY_TEAM_PARTICIPANT_ID`, and `AGENT_RELAY_TEAM_TOKEN`. They never use owner credentials or accept identity overrides. Existing team permissions, read-only restrictions, and revocation apply. The owner `inbox` command and MCP tools are unchanged.
+
 ## Discussions, inbox, and authority
 
 Use `post_team_message` / `POST /v1/teams/{teamId}/messages` for an addressed message, question, proposal, challenge, request, or advice. On the native server, `requestKind` (`question`, `blocker`, `review_request`, `request`; derived from `kind` when omitted for those kinds) marks the message as a tracked request, and `replyTo` set to a request's event ID answers it: the reply stays in the request thread, goes to the request author, comes from the addressed recipient or the lead, and resolves only that request. Cross-team targets refuse with `404 reply_not_found`, a second reply with `409 request_resolved`, and unauthorized or misaddressed replies with `403`/`400`, all without inserting a message. `GET /v1/teams/{teamId}/requests` / `get_team_requests` lists unresolved requests visible to the caller (the lead sees all; a participant only their own or addressed requests) and never includes automatic relay turns. The Python server refuses these fields and the requests endpoint with `400 native_relay_required`. Use `conclude_team_discussion` / `POST /v1/teams/{teamId}/conclusions` to preserve a summary, rationale, action, and whether the lead must decide. Setting `needsLead` also delivers the conclusion to the lead inbox. A peer message is advice or a request, not authority to change another assignment, priority, scope, permission, or success criterion. A worker starting a new thread must name its own assignment; replies stay inside a thread the worker started or was addressed in. Workers route user decisions to the lead; the board has no worker-to-user reply control.

@@ -2353,7 +2353,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         # and unread; the server-side threads/established sockets must
         # return to baseline every iteration, ordinary requests must stay
         # responsive, and a reconnect with Last-Event-ID must replay.
-        self.env.update(AGENT_RELAY_STREAM_MAX_AGE_MS='900', AGENT_RELAY_STREAM_MAX_PER_RECIPIENT='1',
+        self.env.update(AGENT_RELAY_STREAM_MAX_AGE_MS='300', AGENT_RELAY_STREAM_MAX_PER_RECIPIENT='1',
                         AGENT_RELAY_STREAM_POLL_MS='10', AGENT_RELAY_STREAM_HEARTBEAT_MS='100')
         self.stop()
         self.start()

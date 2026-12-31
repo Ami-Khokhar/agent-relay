@@ -16,6 +16,48 @@ The first install builds the binaries locally. Configure your coding client to r
 
 **Existing Python installs** keep their runtime. To migrate, finish active work, close MCP clients and follow the [switch and switch-back instructions](docs/cutover-inventory.md#2-scriptsinstall-native-servicesh-native-service-installer). For a new Python installation use `bash scripts/install-service.sh --python`. See [native setup and limitations](rust/relay/README.md) before switching a machine that uses Cloud Doorway.
 
+### Compare launch paths
+
+All three paths listen on loopback by default. Check which path started the
+relay before you send a verification request.
+
+| Launch path | Runtime | Default port and override | Default state |
+|---|---|---|---|
+| `bash scripts/install-service.sh` | Rust for a fresh install on Linux and macOS. An existing Python service stays on Python. Use `--python` for a new Python install. | `43124`. Set `A2A_RELAY_PORT`, which takes precedence over `AGENT_RELAY_PORT`. | Rust uses `~/.local/state/agent-relay-native-service`. Python uses `~/.local/state/agent-relay`. |
+| `./install-native-service.sh install --token-file PATH --agents-file PATH` from an unpacked native package | Rust, in a separate service. | `43131`. Use `--port PORT`. This installer ignores port environment variables. | `~/.local/state/agent-relay-native-service`, with `XDG_STATE_HOME` set to its `xdg/` subdirectory. |
+| Manual `agent-relay serve` or `python3 src/server.py` | Rust or Python, depending on the command. | `43124`. Set `AGENT_RELAY_PORT`, which takes precedence over `A2A_RELAY_PORT`. | Rust uses `~/.local/state/agent-relay-native`. Python uses `~/.local/state/agent-relay`. |
+
+For a manual launch, set `AGENT_RELAY_STATE_DIR` to override the state directory.
+The alias `A2A_RELAY_STATE_DIR` has lower priority. Neither installer saves a
+caller-supplied state directory into the service. A rerun of
+`scripts/install-service.sh` leaves an existing native service unchanged, so it
+does not apply a new port to that service. The standalone `switch` command
+differs from `install`: it keeps the previous Python service's port and state.
+See the [cutover inventory](docs/cutover-inventory.md) and the
+[native package instructions](rust/relay/README.md#portable-native-archive).
+
+### Identify the responding runtime
+
+Call the unauthenticated health endpoint on the port you intend to verify.
+This request sends no token:
+
+```bash
+curl --noproxy '*' --silent --show-error --fail http://127.0.0.1:43124/healthz
+```
+
+- Rust returns `revision.commit` and a `schema` field. The commit is the one
+  recorded when the binary was built. It is `null` if the build could not
+  establish a clean revision.
+- Python returns `revision.commit`, `revision.short`, `revision.date`, and an
+  `update` field. Python records the checkout's commit when the server starts.
+  It returns `"unknown"` if it cannot read that commit.
+
+Compare `revision.commit` with `git rev-parse HEAD` in the checkout you are
+checking. Health responses do not authenticate the responding process. Set
+`AGENT_RELAY_URL` to the same endpoint before running a native verification
+client. The installed `~/.local/bin/agent-relay` wrapper can set its own relay
+settings, so use a directly built binary when checking a disposable endpoint.
+
 For longer projects, [agent teams](docs/team-board.md) add a lead-managed roster,
 durable assignments and addressed discussions, separate editing worktrees, and a
 read-only browser board at `/board/`. The user continues talking to the lead in
@@ -86,7 +128,7 @@ To run the Rust service manually without a service manager, build it with `cargo
 
 If the service is installed and the installer's bin directory (`~/.local/bin`) is on your `PATH`, `agent-relay info` reports what a person needs to know without touching the source tree: the relay URL, the artifact release page, the token path and the checkout in use.
 
-The HTTP API listens on `http://127.0.0.1:43124` by default. Every `/v1/` request needs the API token (see [Local security model](#local-security-model)); the relay creates it on first start at `~/.config/agent-relay/token`, and the MCP interface and `scripts/smoke.sh` read it from there. Start the MCP interface in a second process when the orchestrating client supports MCP:
+See [Compare launch paths](#compare-launch-paths) for the port and state directory of each service. Every `/v1/` request needs the API token (see [Local security model](#local-security-model)); the relay creates it on first start at `~/.config/agent-relay/token`, and the MCP interface and `scripts/smoke.sh` read it from there. Start the MCP interface in a second process when the orchestrating client supports MCP:
 
 ```bash
 ~/.local/bin/agent-relay mcp
@@ -139,7 +181,7 @@ bash scripts/install-service.sh --doctor  # report whether the artifact ports (4
 bash scripts/install-service.sh --uninstall
 ```
 
-The Python installer supervises the relay and, when the checkout contains `src/artifact_server.py`, the artifact service beside it (API on 43126, artifact content on 43127). A checkout without the artifact service prints where artifacts live and how to start them instead of omitting them. The installer writes an `agent-relay` command into `~/.local/bin`. If that directory is not on your `PATH` (the macOS default), it prints the `export PATH="$HOME/.local/bin:$PATH"` line to add. In one call, `agent-relay info` prints the relay URL the service was installed with, the artifact release page, the token path and the checkout the relay runs from. `--uninstall` removes the wrapper and services it installed and leaves a file it did not write. The command does not start the MCP server, so the registration blocks above keep their absolute `src/mcp_server.py` paths.
+The Python installer supervises the relay and, when the checkout contains `src/artifact_server.py`, the artifact service beside it (API on 43126, artifact content on 43127). A checkout without the artifact service prints where artifacts live and how to start them instead of omitting them. The installer writes an `agent-relay` command into `~/.local/bin`. If that directory is not on your `PATH` (the macOS default), it prints the `export PATH="$HOME/.local/bin:$PATH"` line to add. In one call, `agent-relay info` prints the relay URL the service was installed with, the artifact release page, the token path and the checkout the relay runs from. `--uninstall` removes the wrapper and services it installed and leaves a file it did not write. The command does not start the MCP server. Register the MCP server separately with the commands above. See [Compare launch paths](#compare-launch-paths) for the ports and state directories each installer uses.
 
 ### Choose delegation preferences
 

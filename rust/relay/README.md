@@ -51,10 +51,10 @@ After extracting the archive, a non-root owner can opt in to a separate user
 service with `./install-native-service.sh install --token-file /absolute/token
 --agents-file /absolute/agents.json`. Provide an owner-only token file and a
 native agent registry before running it. The package must remain at the same
-path. The service uses loopback port 43131 by default (`--port` overrides it),
-a separate native state directory, and a separate service identity. `agent-relay
-serve` run by hand is different: it still defaults to 43124, the Python relay's
-port. The installer needs `curl`, refuses a port that already answers, and then
+path. The service has a separate service identity. See
+[Compare launch paths](../../README.md#compare-launch-paths) for its port and
+state directory, and how they differ from the default installer and manual
+`serve`. The installer needs `curl`, refuses a port that already answers, and then
 waits about ten seconds for `GET /healthz`. If a service stays silent it says
 so and exits 3, leaving it installed; check its user service status. An answer
 does not prove that the daemon authenticates requests. Run `./install-native-service.sh uninstall` to remove
@@ -115,7 +115,7 @@ Owner API commands are unavailable when `AGENT_RELAY_WORKER_TOKEN`, `AGENT_RELAY
 
 ## Run the native daemon
 
-The Rust daemon is a separate, opt-in service. Build it, then launch `serve` with its own registry and state directory. This example creates a private temporary directory, generates a token, and uses `/bin/echo` as a local command agent. Keep the shell open while the daemon runs; the exported variables let a second shell configure clients for this daemon:
+To run the Rust daemon by hand, build it, then launch `serve` with its own registry and state directory. See [Compare launch paths](../../README.md#compare-launch-paths) for default ports and state directories. This example creates a private temporary directory, generates a token, and uses `/bin/echo` as a local command agent. Keep the shell open while the daemon runs; the exported variables let a second shell configure clients for this daemon:
 
 ```sh
 cargo build --locked
@@ -133,7 +133,7 @@ target/debug/agent-relay serve
 
 In a second shell, set `AGENT_RELAY_URL=http://127.0.0.1:43199` and `AGENT_RELAY_TOKEN` to the generated token to use this daemon.
 
-The daemon also accepts `AGENT_RELAY_MAX_BODY_BYTES` (default 1048576). `A2A_RELAY_*` aliases are supported for server settings. `GET /healthz` is unauthenticated and reports the `limits` in force, under the names src/server.py uses. The team board page under `/board/` is unauthenticated too: it is built into the binary and asks for the token itself. `AGENT_RELAY_MAX_WAIT_MS` (default 600000) bounds one wait; the daemon refuses to start unless it is a positive integer. Some limits are fixed here and differ from the Python defaults (`maxOutputBytes` 1048576, `maxWorkflows` 100 unfinished runs, `maxSteps` 64, `maxForEach` 32, `taskRetentionMs` null). `/v1/` endpoints require the configured token. Keep tasks and lifecycle state separate from the Python relay; inbox stores are shared when the daemon points at the Python relay's state directory: they do not coordinate tasks or share lifecycle. It has no autostart or cutover mechanism.
+The daemon also accepts `AGENT_RELAY_MAX_BODY_BYTES` (default 1048576). `A2A_RELAY_*` aliases are supported for server settings. `GET /healthz` is unauthenticated and reports the `limits` in force, under the names src/server.py uses. See [Identify the responding runtime](../../README.md#identify-the-responding-runtime) to read the runtime and revision. The team board page under `/board/` is unauthenticated too: it is built into the binary and asks for the token itself. `AGENT_RELAY_MAX_WAIT_MS` (default 600000) bounds one wait; the daemon refuses to start unless it is a positive integer. Some limits are fixed here and differ from the Python defaults (`maxOutputBytes` 1048576, `maxWorkflows` 100 unfinished runs, `maxSteps` 64, `maxForEach` 32, `taskRetentionMs` null). `/v1/` endpoints require the configured token. Keep tasks and lifecycle state separate from the Python relay; inbox stores are shared when the daemon points at the Python relay's state directory: they do not coordinate tasks or share lifecycle. It has no autostart or cutover mechanism.
 
 The Rust service implements a limited registry schema (`agents` with command/stdio/http targets and the supported fields in its validator). Unknown registry or agent fields are rejected. Delegation preferences are loaded and enforced by the daemon. Set `AGENT_RELAY_PREFERENCES_FILE` to select the preferences file; it defaults to `~/.config/agent-relay/delegation.json`. The native daemon supports team management, participant messaging, assignment dispatch, and team wake. Registry agents accept `communication` of `push`, `poll`, or `none`; HTTP agents default to `none`. A posted team message wakes the recipient when a prior dispatch recorded `after_seq`, and a reconcile loop repeats that wake. `communication: none` records one `wake_blocked` event and does not dispatch. Team views (the create response and `GET /v1/teams/{id}`) surface each participant's `communicationCapabilities` and `communicationDegraded` from the shared effective view, plus a team `warnings` entry for degraded participants, before any dispatch; `livePush` there is `unknown`, never claimed from configuration. Cloud integrations are unsupported by the native daemon. `GET /v1/pressure` reports the host reading, `POST /v1/workflows` refuses a new run at or above `AGENT_RELAY_ADMIT_BELOW`, and `POST /v1/pressure/kill` cancels active native workflows. When the pressure guard is enabled, the daemon stops active workflows after critical pressure holds for `AGENT_RELAY_PRESSURE_HOLD_MS`. The Python relay remains the full implementation; this daemon is not a drop-in replacement.
 
@@ -691,6 +691,16 @@ contentType — never a body) into the worker input. The manifest counts
 toward the encoded-size validation at preview, admission and dispatch, and
 consumer grants are revoked when the task reaches a terminal state.
 
+Managed workflow steps in `GET /v1/workflows/{id}` report `lastProgress`,
+opt-in live/peak `resources` (`rssBytes`, `peakRssBytes`, `cpuSeconds`), `timings`
+(`queueMs`, `runtimeMs`), and provider-reported token `usage` (explicitly
+marked `{ "available": false, "reason": "provider_usage_unavailable" }` when
+the adapter reports none), plus an aggregated workflow `summary`. Set
+`AGENT_RELAY_WORKFLOW_RESOURCE_SAMPLING=1` on the daemon to sample process CPU
+and RAM; sampling is off by default. Missing usage fields remain null, including
+aggregates when any contributing task or step did not report the field.
+
+
 `POST /v1/tasks/preview` (and MCP `preview_task`) runs the same validation as
 admission with zero launches. It returns the effective identity from the
 agent view (provider/model/harness, adapter, readOnly/launchability), the
@@ -742,3 +752,15 @@ its exact pinned version after the source expires. Revoked references deny
 with `403`. The whole flow is proven end to end by
 `rust/relay/tests/large_handoff_e2e.rs` (five 50 KiB reports, a synthesis
 worker reading 8 KiB pages, an unrelated sixth reference denied).
+
+### Local PTY detach proof (Unix)
+
+Run `cargo run --manifest-path rust/relay/Cargo.toml --example pty_detach` from
+repository root. The local fixture increments an in-memory value in a real PTY
+child. The first viewer detaches, the owner resizes the PTY, and the second
+viewer checks the same PID, value, and new dimensions before a clean exit.
+Responses are limited to 1024 bytes and three seconds; failure kills and reaps
+the child. No model, network service, or production dispatch is involved.
+This is a single-process lifetime proof, not a persistent service: it does not
+support owner restarts, multiple simultaneous viewers, automatic replay,
+terminal rendering, or cross-harness subscription reuse.
