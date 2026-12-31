@@ -2,7 +2,8 @@
 
 Issue #993 wires the verified local OpenCode ACP launch from
 [opencode](opencode.md) (#987) into the registered harness path in the
-owner-only session service. Requests still name only `agentId` and an
+owner-only session service. The combined ACP/PTY evidence and gaps are in the
+[compatibility matrix](compatibility-matrix.md) (#994). Requests still name only `agentId` and an
 authorized `cwd`; requests never supply command, args, env, prompt, model or
 permissions.
 
@@ -120,6 +121,7 @@ was started by this check, closed stdin and exited `0` after the reply.
   Auth-required handling was proven with fixture responses only.
 - No live PTY conversation was attached to or reused; PTY interoperability
   remains unsupported by design.
-- Session-service turns/streaming over the socket are not added by #993; the
-  session service still exposes lifecycle ops, while turns go through the
-  shared client. Windows is not verified.
+- Session-service turns/streaming over the socket were added later by #995 and
+  the combined fixture flow is covered by #994; real OpenCode prompt/model and
+  tool paths remain unverified (see [compatibility-matrix.md](compatibility-matrix.md)).
+  Windows is not verified.

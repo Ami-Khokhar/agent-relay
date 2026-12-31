@@ -5,7 +5,8 @@ shared client (`rust/relay/src/acp_client.rs`) and the new explicit profile
 module (`rust/relay/src/acp_harness.rs`). It follows the compatibility
 evidence in [antigravity.md](antigravity.md) (#988) and the shared turn,
 permission and MCP contracts in [scoped-mcp.md](scoped-mcp.md) and
-[rust-sdk.md](rust-sdk.md). OpenCode and the PTY backend are unchanged.
+[rust-sdk.md](rust-sdk.md). OpenCode and the PTY backend are unchanged. The combined ACP/PTY evidence and gaps are in the
+[compatibility matrix](compatibility-matrix.md) (#994).
 
 ## Registered profile
 

@@ -1,7 +1,9 @@
 # Session views (#953, #985, #995)
 
 Decision: terminal remains the fallback and no live chat/terminal switch is
-verified for a running PTY session. Since #995 the console offers a verified
+verified for a running PTY session (see the
+[ACP/PTY compatibility matrix](acp/compatibility-matrix.md), #994, for
+per-harness evidence). Since #995 the console offers a verified
 structured **chat** view for an explicitly configured ACP harness
 (`--acp-agent`); its handshake proves chat capability and its events come only
 from ACP, never from terminal scraping. The console Terminal view remains for
