@@ -74,12 +74,13 @@ absence after each path. Persistent-session tests cover a live child after
 initialize, explicit close/reap, a child that exits after initialize with no
 replay, and failed initialization cleanup. `rust/relay/tests/session_service_acp.rs`
 covers the service's explicit `--acp-agent` gate, detach/reattach, owner and
-workspace refusal, dead-child reporting, close/stop reap and clean shutdown. Not exercised: session setup, prompts, cancellation,
-updates, authentication, MCP, real harness or agent launch, relay runtime
-integration, console/UI, official SDK connection and process-group cleanup,
-client filesystem/terminal capabilities, unstable features, draft protocol v2
-and Windows cleanup. The fixture is a POSIX shell script; the proof runs on
-Unix.
+workspace refusal, dead-child reporting, close/stop reap and clean shutdown.
+Scoped Relay MCP payloads and the capability-gated `session/new` helper are in
+[scoped-mcp](scoped-mcp.md). Not exercised: prompts, cancellation, updates,
+authentication, real harness or agent launch, relay runtime integration,
+console/UI, official SDK connection and process-group cleanup, client
+filesystem/terminal capabilities, unstable features, draft protocol v2 and
+Windows cleanup. The fixture is a POSIX shell script; the proof runs on Unix.
 
 ## Commands
 ```sh
