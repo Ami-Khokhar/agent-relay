@@ -67,8 +67,15 @@ def main(argv):
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(__doc__.strip().splitlines()[0])
         print("usage: agent-relay <command>\ncommands: " +
-              ", ".join(sorted((*commands, "doorway-pin <agent-id> <absolute-cwd>", "sessions", "preferences", "status", "history", "usage", "inbox"))))
+              ", ".join(sorted((*commands, "doorway-pin <agent-id> <absolute-cwd>", "sessions", "preferences", "status", "history", "usage", "inbox", "tasks"))))
         return 0
+    if argv[0] == "tasks":
+        import task_cli
+        try:
+            return task_cli.main(argv[1:], _relay_url())
+        except (OSError, ValueError, mcp_server.RelayError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
     if argv[0] == "inbox":
         import inbox_cli
         try:
