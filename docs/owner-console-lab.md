@@ -70,3 +70,5 @@ Starting the console with `--allow-team-writes` (alongside `--team-db`) enables 
 ## Opt-in message composer
 
 With `--allow-team-writes`, Run Trace enables `POST /api/console/v1/messages` to send a message as the run's stored lead to a recorded participant, creating both the `message` event and its `deliveries` row in `teams.sqlite3`. Unsent drafts are kept in memory per run and are excluded from single-run JSON exports.
+
+The composer shows the selected project path, individual or team destination, effective audience and whether a conversation continues a shared thread or starts fresh from already authorized summary and trace reads. Selecting a project is display context only and never forwards the message. If a saved destination, recipient, thread or project becomes unavailable, the draft stays in place, sending is disabled and the user must choose explicitly; no fallback recipient is substituted.

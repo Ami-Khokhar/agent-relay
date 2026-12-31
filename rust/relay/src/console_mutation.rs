@@ -332,7 +332,9 @@ const MESSAGE_KINDS_SQL: &str = "'message','question','proposal','challenge','re
 pub(crate) fn send_team_message(team_db: &Path, data: &Value) -> Result<Value, Error> {
     let obj = data.as_object().ok_or(Error::Invalid)?;
     for key in obj.keys() {
-        if !["teamId", "recipient", "body", "threadId", "assignmentId"].contains(&key.as_str()) {
+        if !["teamId", "recipient", "body", "threadId", "assignmentId", "visibility"]
+            .contains(&key.as_str())
+        {
             return Err(Error::Invalid);
         }
     }
@@ -341,11 +343,17 @@ pub(crate) fn send_team_message(team_db: &Path, data: &Value) -> Result<Value, E
         .and_then(Value::as_str)
         .filter(|s| crate::doorway_read::name(s))
         .ok_or(Error::Invalid)?;
-    let recipient = obj
-        .get("recipient")
-        .and_then(Value::as_str)
-        .filter(|s| crate::doorway_read::name(s))
-        .ok_or(Error::Invalid)?;
+    let visibility = match obj.get("visibility") { None | Some(Value::Null) => "direct", Some(Value::String(s)) if s == "direct" || s == "team" => s.as_str(), _ => return Err(Error::Invalid) };
+    let recipient = match (visibility, obj.get("recipient")) {
+        ("team", None | Some(Value::Null)) => None,
+        ("team", Some(_)) => return Err(Error::Invalid),
+        (_, value) => Some(
+            value
+                .and_then(Value::as_str)
+                .filter(|s| crate::doorway_read::name(s))
+                .ok_or(Error::Invalid)?,
+        ),
+    };
     let trimmed = obj
         .get("body")
         .and_then(Value::as_str)
@@ -357,9 +365,11 @@ pub(crate) fn send_team_message(team_db: &Path, data: &Value) -> Result<Value, E
         Some(Value::String(s)) if crate::doorway_read::name(s) => Some(s.as_str()),
         _ => return Err(Error::Invalid),
     };
-    let assignment_id = match obj.get("assignmentId") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) if crate::doorway_read::name(s) => Some(s.as_str()),
+    let assignment_id = match (visibility, obj.get("assignmentId")) {
+        ("team", None | Some(Value::Null)) => None,
+        ("team", Some(_)) => return Err(Error::Invalid),
+        (_, None | Some(Value::Null)) => None,
+        (_, Some(Value::String(s))) if crate::doorway_read::name(s) => Some(s.as_str()),
         _ => return Err(Error::Invalid),
     };
     let mut db = team_writer(team_db)?;
@@ -415,26 +425,56 @@ pub(crate) fn send_team_message(team_db: &Path, data: &Value) -> Result<Value, E
     if !lead_exists {
         return Err(Error::Conflict);
     }
-    let recipient_exists: bool = tx
+    let has_visibility: bool = tx
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM participants WHERE run_id=? AND id=?)",
-            params![team_id, recipient],
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('events') WHERE name='visibility')",
+            [],
             |r| r.get(0),
         )
         .map_err(|_| Error::Unavailable)?;
-    if !recipient_exists {
-        return Err(Error::NotFound);
+    if !has_visibility {
+        tx.execute(
+            "ALTER TABLE events ADD COLUMN visibility TEXT NOT NULL DEFAULT 'direct'",
+            [],
+        )
+        .map_err(|_| Error::Unavailable)?;
     }
-    if let Some(tid) = thread_id {
+    if let Some(recipient) = recipient {
         let exists: bool = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM events WHERE run_id=? AND (id=? OR thread_id=?))",
-                params![team_id, tid, tid],
+                "SELECT EXISTS(SELECT 1 FROM participants WHERE run_id=? AND id=?)",
+                params![team_id, recipient],
                 |r| r.get(0),
             )
             .map_err(|_| Error::Unavailable)?;
         if !exists {
             return Err(Error::NotFound);
+        }
+    }
+    let mut eff_thread = thread_id.map(str::to_owned);
+    if let Some(tid) = thread_id {
+        if visibility == "team" {
+            let canonical: Option<String> = tx
+                .query_row(
+                    "SELECT e.thread_id FROM events e JOIN events r ON r.run_id=e.run_id AND r.id=e.thread_id WHERE e.run_id=? AND (e.id=? OR e.thread_id=?) AND e.visibility='team' AND r.visibility='team' AND e.thread_id IS NOT NULL AND e.thread_id<>'' LIMIT 1",
+                    params![team_id, tid, tid],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|_| Error::Unavailable)?;
+            let Some(canonical) = canonical else { return Err(Error::NotFound); };
+            eff_thread = Some(canonical);
+        } else {
+            let exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE run_id=? AND (id=? OR thread_id=?))",
+                    params![team_id, tid, tid],
+                    |r| r.get(0),
+                )
+                .map_err(|_| Error::Unavailable)?;
+            if !exists {
+                return Err(Error::NotFound);
+            }
         }
     }
     if let Some(aid) = assignment_id {
@@ -450,24 +490,26 @@ pub(crate) fn send_team_message(team_db: &Path, data: &Value) -> Result<Value, E
         }
     }
     let event_id = uuid::Uuid::new_v4().simple().to_string();
-    let eff_thread = thread_id.unwrap_or(&event_id);
+    let eff_thread = eff_thread.as_deref().unwrap_or(&event_id).to_owned();
     tx.execute(
-        "INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created) VALUES(?,?,'message',?,?,?,?,?,?)",
-        params![event_id, team_id, lead, recipient, eff_thread, assignment_id, trimmed, now],
+        "INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created,visibility) VALUES(?,?,'message',?,?,?,?,?,?,?)",
+        params![event_id, team_id, lead, recipient, eff_thread, assignment_id, trimmed, now, visibility],
     )
     .map_err(|_| Error::Unavailable)?;
-    tx.execute(
-        "INSERT INTO deliveries(event_id,recipient) VALUES(?,?)",
-        params![event_id, recipient],
-    )
-    .map_err(|_| Error::Unavailable)?;
+    if let Some(recipient) = recipient {
+        tx.execute(
+            "INSERT INTO deliveries(event_id,recipient) VALUES(?,?)",
+            params![event_id, recipient],
+        )
+        .map_err(|_| Error::Unavailable)?;
+    }
     let seq: i64 = tx
         .query_row("SELECT seq FROM events WHERE id=?", [&event_id], |r| r.get(0))
         .map_err(|_| Error::Unavailable)?;
     tx.execute("UPDATE runs SET updated=? WHERE id=?", params![now, team_id])
         .map_err(|_| Error::Unavailable)?;
     tx.commit().map_err(|_| Error::Unavailable)?;
-    Ok(json!({"ok":true,"teamId":team_id,"eventId":event_id,"seq":seq,"threadId":eff_thread,"recipient":recipient}))
+    Ok(json!({"ok":true,"teamId":team_id,"eventId":event_id,"seq":seq,"threadId":eff_thread,"recipient":recipient,"visibility":visibility}))
 }
 
 #[cfg(test)]

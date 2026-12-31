@@ -246,6 +246,106 @@ test('decision inbox enables resolve when teamWrite is true and handles success 
   assert.match(vm.runInNewContext('notice', view.context), /already resolved or the run is closed/);
 });
 
+test('composer shows nested project paths, destination, audience, shared threads, and responsive layouts', () => {
+  const view = fixture();
+  const css = fs.readFileSync(process.env.CONSOLE_STYLE || 'src/console/console.css', 'utf8');
+  assert.match(css, /\.composer-grid\{display:grid;grid-template-columns:minmax\(0,1fr\) minmax\(0,1fr\)/);
+  assert.match(css, /@media\(max-width:670px\)\{\.composer-grid\{grid-template-columns:1fr\}\}/);
+  const project = (id, name, parentId, path, pathIds, teamIds) => ({id, name, parentId, path, pathIds, participants: teamIds.length ? ['worker'] : [], teamIds, sessionIds: []});
+  view.context.fixture.projects = [
+    project('root', 'Root', null, 'Root', ['root'], []),
+    project('shared-a', 'Shared', 'root', 'Root / Shared', ['root', 'shared-a'], ['team1']),
+    project('shared-b', 'Shared', 'root', 'Root / Shared', ['root', 'shared-b'], ['team1']),
+    project('other', 'Shared', 'root', 'Root / Shared', ['root', 'other'], [])
+  ];
+  vm.runInNewContext(`
+    snapshot.capabilities.teamWrite = true;
+    snapshot.projects = fixture.projects;
+    snapshot.conversations = [{id:'thread-shared', teamId:'team1', status:'open', visibility:'team'}, {id:'thread-direct', teamId:'team1', status:'open', visibility:'direct'}];
+    traceLoad.data.participants = ['lead', 'worker', 'peer'];
+  `, view.context);
+  const html = view.html();
+  assert.match(html, /id="composer-project"/);
+  assert.match(html, /Root \/ Shared · shared-a/);
+  assert.match(html, /Root \/ Shared · shared-b/);
+  assert.doesNotMatch(html, /Root \/ Shared · other/);
+  assert.match(html, /No project selected/);
+  assert.match(html, /Individual · worker/);
+  assert.match(html, /Team · start fresh conversation/);
+  assert.match(html, /Team · existing shared thread thread-shared/);
+  assert.doesNotMatch(html, /thread-direct/);
+  assert.match(html, /Direct message addressed to worker/);
+  assert.match(html, /Starting a fresh conversation/);
+  view.handlers.change({target:{id:'composer-project', value:'shared-b'}});
+  assert.match(view.html(), /<strong>Root \/ Shared<\/strong> <span class="muted">· shared-b<\/span>/);
+  view.handlers.change({target:{id:'composer-destination', value:'direct:peer'}});
+  assert.match(view.html(), /Direct message addressed to peer\. Delivered only to that participant\./);
+  assert.match(view.html(), /Starting a fresh conversation/);
+  view.handlers.change({target:{id:'composer-destination', value:'team:thread-shared'}});
+  const shared = view.html();
+  assert.match(shared, /Existing conversation/);
+  assert.match(shared, /Existing shared thread thread-shared\. All run participants can read it: lead, worker, peer\./);
+});
+
+test('composer sends addressed, shared-thread and fresh team messages and never redirects stale drafts', async () => {
+  const view = fixture();
+  const requests = [];
+  Object.assign(view.context, {
+    AbortSignal, setTimeout: () => 1, clearTimeout: () => {}, navigator: {onLine: true},
+    FormData: class { constructor(form) { this._m = form._fields; } get(k) { return this._m[k]; } },
+    fetch: async (url, opts) => {
+      if (!url.includes('/messages')) return {ok: true, status: 200, json: async () => ({...view.context.fixture.trace, participants: ['lead', 'worker', 'peer']})};
+      requests.push({url, method: opts.method, body: JSON.parse(opts.body)});
+      return {ok: true, status: 200, json: async () => ({ok: true})};
+    }
+  });
+  const project = (id, pathIds) => ({id, name: 'Shared', parentId: 'root', path: 'Root / Shared', pathIds, participants: [], teamIds: ['team1'], sessionIds: []});
+  view.context.fixture.projects = [project('shared-a', ['root', 'shared-a']), project('shared-b', ['root', 'shared-b'])];
+  vm.runInNewContext(`
+    snapshot.capabilities.teamWrite = true;
+    snapshot.projects = fixture.projects;
+    snapshot.conversations = [{id:'thread-shared', teamId:'team1', status:'open', visibility:'team'}];
+    traceLoad.data.participants = ['lead', 'worker', 'peer'];
+  `, view.context);
+  await vm.runInNewContext('sendComposerMessage({_fields:{destination:"direct:peer",projectId:"",body:"Hi peer"}})', view.context);
+  assert.deepEqual(requests[0].body, {teamId: 'team1', recipient: 'peer', body: 'Hi peer'});
+  assert.equal(vm.runInNewContext('notice', view.context), 'Message sent to peer.');
+  await vm.runInNewContext('sendComposerMessage({_fields:{destination:"team:thread-shared",projectId:"shared-b",body:"Shared reply"}})', view.context);
+  assert.deepEqual(requests[1].body, {teamId: 'team1', visibility: 'team', threadId: 'thread-shared', body: 'Shared reply'});
+  assert.equal(vm.runInNewContext('notice', view.context), 'Reply sent to shared thread thread-shared.');
+  await vm.runInNewContext('sendComposerMessage({_fields:{destination:"team:new",projectId:"shared-a",body:"Fresh team note"}})', view.context);
+  assert.deepEqual(requests[2].body, {teamId: 'team1', visibility: 'team', body: 'Fresh team note'});
+  assert.equal(vm.runInNewContext('notice', view.context), 'Shared team message sent.');
+
+  // A destination or project that disappears blocks sending and preserves the draft text.
+  vm.runInNewContext(`composerDrafts.set('team1', {destination:'direct:ghost', recipient:'ghost', projectId:'', body:'Do not redirect'})`, view.context);
+  let html = view.html();
+  assert.match(html, /Saved destination is no longer available\. Your draft was kept and will not be sent elsewhere\./);
+  assert.match(html, /Do not redirect/);
+  assert.match(html, /<button class="btn primary" type="submit" disabled>Send message<\/button>/);
+  const count = requests.length;
+  await vm.runInNewContext('sendComposerMessage({_fields:{destination:"direct:ghost",projectId:"",body:"Do not redirect"}})', view.context);
+  assert.equal(requests.length, count);
+  assert.equal(vm.runInNewContext('composerDrafts.get("team1").body', view.context), 'Do not redirect');
+  assert.match(vm.runInNewContext('composerError', view.context), /Saved destination is no longer available/);
+  view.handlers.change({target:{id:'composer-destination', value:'direct:worker'}});
+  assert.equal(vm.runInNewContext('composerDrafts.get("team1").destination', view.context), 'direct:worker');
+  assert.equal(vm.runInNewContext('composerDrafts.get("team1").body', view.context), 'Do not redirect');
+  assert.doesNotMatch(view.html(), /id="composer-stale"/);
+  vm.runInNewContext(`snapshot.projects = snapshot.projects.filter(p => p.id !== 'shared-b'); composerDrafts.set('team1', {destination:'team:new', projectId:'shared-b', projectPath:'Root / Shared', body:'Project draft'})`, view.context);
+  html = view.html();
+  assert.match(html, /Saved project is no longer linked to this run\. Your draft was kept; choose a project or No project before sending\./);
+  assert.match(html, /<strong>Root \/ Shared<\/strong> <span class="muted">· shared-b<\/span>/);
+  assert.match(html, /<button class="btn primary" type="submit" disabled>Send message<\/button>/);
+  await vm.runInNewContext('sendComposerMessage({_fields:{destination:"team:new",projectId:"shared-b",body:"Project draft"}})', view.context);
+  assert.equal(requests.length, count);
+  assert.equal(vm.runInNewContext('composerDrafts.get("team1").body', view.context), 'Project draft');
+  view.handlers.change({target:{id:'composer-project', value:''}});
+  assert.equal(vm.runInNewContext('composerDrafts.get("team1").projectId', view.context), '');
+  assert.equal(vm.runInNewContext('composerDrafts.get("team1").body', view.context), 'Project draft');
+  assert.doesNotMatch(view.html(), /id="composer-stale"/);
+});
+
 test('activity message composer handles disabled state, per-run drafts, send, and error preservation', async () => {
   const view = fixture();
   // Disabled when teamWrite is false

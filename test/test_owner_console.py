@@ -343,6 +343,25 @@ class ConsoleTests(unittest.TestCase):
             (409, {"error": "operation_not_available"}),
         )
 
+    def test_console_project_summary_and_shared_thread_composer(self):
+        import sqlite3
+        with sqlite3.connect(self.teams) as db:
+            db.executescript("CREATE TABLE projects(id TEXT PRIMARY KEY, owner TEXT, name TEXT, parent_id TEXT, created REAL, updated REAL); CREATE TABLE project_participants(project_id TEXT, participant_id TEXT, kind TEXT, created REAL, PRIMARY KEY(project_id, participant_id)); CREATE TABLE project_links(project_id TEXT, kind TEXT, ref_id TEXT, created REAL, PRIMARY KEY(project_id, kind, ref_id)); INSERT INTO projects VALUES('root','owner','Root',NULL,1,1),('shared-a','owner','Shared','root',2,2),('shared-b','owner','Shared','root',3,3); INSERT INTO project_participants VALUES('shared-a','worker','agent',2),('shared-b','worker','agent',3);")
+            db.execute("INSERT INTO project_links VALUES('shared-a','team',?,2),('shared-b','team',?,3)", (self.team, self.team))
+        self.sign_in(); self.state.team_write = True
+        summary = self.call("GET", "/summary")[1]
+        self.assertEqual([(p['id'], p['path'], p['teamIds'], p['participants']) for p in summary['projects']], [('root', 'Root', [], []), ('shared-a', 'Root / Shared', [self.team], ['worker']), ('shared-b', 'Root / Shared', [self.team], ['worker'])])
+        self.assertEqual(self.call("POST", "/messages", {"teamId": self.team, "visibility": "team", "recipient": "worker", "body": "x"})[0], 400)
+        status, shared, _ = self.call("POST", "/messages", {"teamId": self.team, "visibility": "team", "body": "Shared update"})
+        self.assertEqual((status, shared['recipient'], shared['visibility'], shared['threadId']), (200, None, 'team', shared['eventId']))
+        status, reply, _ = self.call("POST", "/messages", {"teamId": self.team, "visibility": "team", "threadId": shared['threadId'], "body": "Reply"})
+        self.assertEqual((status, reply['threadId']), (200, shared['threadId']))
+        self.assertEqual(self.call("POST", "/messages", {"teamId": self.team, "visibility": "team", "threadId": self.thread, "body": "No"})[0], 404)
+        trace = self.call("GET", f"/trace/{self.team}")[1]
+        self.assertEqual([e['visibility'] for e in trace['events'] if e['id'] in (shared['eventId'], reply['eventId'])], ['team', 'team'])
+        summary = self.call("GET", "/summary")[1]
+        self.assertEqual([t for t in summary['conversations'] if t['id'] == shared['threadId']], [{"id": shared['threadId'], "teamId": self.team, "status": "open", "visibility": "team"}])
+
     def test_console_message_composer_requires_opt_in_and_auth_and_delivers(self):
         closed_team = self.store.create_run("done", "lead", [{"id": "worker", "agentId": "worker"}], None)["id"]
         self.store.close_run(closed_team, "lead", "finished")

@@ -80,3 +80,8 @@ code,pre{white-space:pre-wrap;overflow-wrap:anywhere}
 main>.actions[aria-label="Local console session"]{margin-top:32px}
 @media(max-width:670px){.appbar nav{overflow:visible;flex-wrap:wrap;justify-content:flex-start;gap:0 20px;padding-bottom:6px}.appbar nav button{min-height:38px}}
 .trace-composer{margin:0 0 24px;padding:18px;background:var(--wash);border-top:1px solid var(--line)}.trace-composer h2{margin-bottom:12px}
+.composer-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px}.composer-grid .selectfield{max-width:none;margin-bottom:0}
+.composer-path,.composer-selection,.composer-conversation,.composer-audience,.composer-note,.composer-stale{margin:0;overflow-wrap:anywhere}
+.composer-audience{padding:10px 12px;border:1px solid var(--line);border-radius:6px;background:var(--paper)}
+.composer-stale{color:var(--amber)}
+@media(max-width:670px){.composer-grid{grid-template-columns:1fr}}
