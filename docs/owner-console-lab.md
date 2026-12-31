@@ -60,3 +60,5 @@ not lab claims. No sending, rerunning, export, team mutations, or provider
 credit use is implemented by the console.
 
 The authenticated summary and Team Board show IDs for unanswered questions explicitly routed to the user by a team lead. With `--show-conversation-text`, they also show up to 2,000 characters of each question. Ask the lead about a question and answer through the existing team workflow; the console does not answer or approve it.
+
+`GET /api/console/v1/trace/{runId}` returns one run's assignment metadata and up to 200 team events in sequence order. Each event keeps `id`, `seq`, `kind`, `actor`, `recipient`, `threadId`, `assignmentId`, `createdAt` and `source: team`. Assignment text, message bodies and worker output stay out of this read. Runtime journal events (`task.*` on `/v1/events`) are a separate contract and are not projected here. Live reconnect, decision resolution and message export remain later work.

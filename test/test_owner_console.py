@@ -130,6 +130,39 @@ class ConsoleTests(unittest.TestCase):
         self.assertIsInstance(task["updatedAt"], (int, float))
         self.assertNotIn("private assignment", str(body))
 
+    def test_trace_projects_run_events_without_bodies_or_other_runs(self):
+        assignment = self.store.assign(self.team, "lead", "worker", "private assignment")
+        other = self.store.create_run("other objective", "lead", [{"id": "worker", "agentId": "worker"}], None)["id"]
+        self.store.assign(other, "lead", "worker", "other private assignment")
+        self.assertEqual(self.call("GET", f"/trace/{self.team}")[0], 401)
+        self.sign_in()
+        status, body, headers = self.call("GET", f"/trace/{self.team}")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual((body["runId"], body["source"], body["truncated"]), (self.team, "team", False))
+        self.assertEqual(body["tasks"][0]["id"], assignment)
+        self.assertEqual(body["tasks"][0]["participant"], "worker")
+        kinds = [event["kind"] for event in body["events"]]
+        self.assertIn("created", kinds)
+        self.assertIn("assignment", kinds)
+        self.assertIn("message", kinds)
+        assigned = next(event for event in body["events"] if event["kind"] == "assignment")
+        self.assertEqual((assigned["actor"], assigned["assignmentId"], assigned["recipient"]),
+                         ("lead", assignment, "worker"))
+        self.assertIsInstance(assigned["seq"], int)
+        self.assertIsInstance(assigned["createdAt"], (int, float))
+        self.assertEqual([event["seq"] for event in body["events"]],
+                         sorted(event["seq"] for event in body["events"]))
+        self.assertNotIn("private assignment", str(body))
+        self.assertNotIn("fictional private content", str(body))
+        self.assertTrue(all("body" not in event for event in body["events"]))
+        self.assertNotIn("other private assignment", str(body))
+        other_body = self.call("GET", f"/trace/{other}")[1]
+        self.assertEqual(other_body["runId"], other)
+        self.assertNotIn(assignment, str(other_body["events"]))
+        self.assertEqual(self.call("GET", "/trace/missingrun")[0], 404)
+        self.assertEqual(self.call("GET", "/trace/bad.id")[0], 404)
+
     def test_permission_expiry_replacement_and_one_time_reveal(self):
         self.sign_in()
         request = {"name": "demo", "profiles": ["toy"], "ttlSeconds": 300}

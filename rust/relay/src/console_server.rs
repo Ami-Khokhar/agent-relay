@@ -230,7 +230,7 @@ fn handle(
             return;
         }
         let suffix = req.path.strip_prefix(API).unwrap_or("");
-        if suffix != "/session" && suffix != "/summary" && !suffix.starts_with("/conversations/") {
+        if suffix != "/session" && suffix != "/summary" && !suffix.starts_with("/conversations/") && !suffix.starts_with("/trace/") {
             fail(stream, 404, "not_found");
             return;
         }
@@ -240,6 +240,18 @@ fn handle(
         };
         if suffix == "/session" {
             json_response(stream, 200, json!({"csrf":csrf}), None);
+            return;
+        }
+        if let Some(run) = suffix.strip_prefix("/trace/") {
+            if !crate::doorway_read::name(run) {
+                fail(stream, 404, "not_found");
+                return;
+            }
+            match cfg.team_db.as_deref().ok_or_else(|| "run not found".to_string()).and_then(|path| crate::console_data::run_trace(path, run)) {
+                Ok(value) => json_response(stream, 200, value, None),
+                Err(error) if error == "run not found" => fail(stream, 404, "not_found"),
+                Err(_) => fail(stream, 503, "lab_unavailable"),
+            };
             return;
         }
         if suffix == "/summary" {
