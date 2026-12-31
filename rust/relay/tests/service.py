@@ -5614,6 +5614,97 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(one['decision'], decision)
 
 
+    # --- #1008 settle project decisions ---
+    def test_project_decision_resolution_attribution_revision_replay_and_race(self):
+        project_a = self._project('Settle A')
+        project_b = self._project('Settle B')
+        reporter = self._participant(project_a, 'reporter')
+        peer = self._participant(project_a, 'peer')
+        outsider = self._participant(project_b, 'outsider')
+        base = '/v1/projects/%s/decisions' % project_a
+        other = '/v1/projects/%s/decisions' % project_b
+        for rid, question in (('human-1', 'Approve release?'), ('agent-1', 'Which branch?'),
+                              ('stale-1', 'Still open?'), ('race-1', 'Which colour?')):
+            self.assertEqual(self.request('POST', base, {'requestId': rid, 'question': question}, token=reporter)[0], 201)
+        self.assertEqual(self.request('POST', other, {'requestId': 'other-1', 'question': 'Other?'})[0], 201)
+        resolve = lambda rid, body, token=TOKEN, prefix=base: self.request(
+            'POST', prefix + '/' + rid + '/resolve', body, token=token)
+        # Direct human wording, revision, optional source reference and separate interpretation are exact.
+        wording = '  Approve — v1.2\nSecond line 🚀 café  '
+        human_body = {'answer': wording, 'revision': 1, 'sourceRef': 'mail:unavailable/42',
+                      'interpretation': 'Human approved only the stated release.'}
+        status, human = resolve('human-1', human_body)
+        self.assertEqual(status, 201, human)
+        r = human['resolution']
+        self.assertEqual(r['answer'], wording)
+        self.assertEqual((r['recorder'], r['recorderKind'], r['consent'], r['revision']),
+                         ('owner', 'human', 'direct_human', 1))
+        self.assertEqual((r['sourceRef'], r['interpretation']),
+                         ('mail:unavailable/42', 'Human approved only the stated release.'))
+        self.assertEqual((human['decision']['status'], human['decision']['resolution']), ('resolved', r))
+        status, replay = resolve('human-1', human_body)
+        self.assertEqual((status, replay['idempotent'], replay['resolution']), (200, True, r))
+        status, conflict = resolve('human-1', {'answer': 'Changed', 'revision': 1})
+        self.assertEqual((status, conflict['error']), (409, 'already_resolved'))
+        status, stale_replay = resolve('human-1', {'answer': wording, 'revision': 2})
+        self.assertEqual((status, stale_replay['error']), (409, 'stale_revision'))
+        # An agent records its own wording as agent-reported consent, never authenticated human input.
+        agent_body = {'answer': 'Use release branch\n🚀', 'revision': 1, 'interpretation': "Agent's summary."}
+        status, agent = resolve('agent-1', agent_body, token=reporter)
+        self.assertEqual(status, 201, agent)
+        r = agent['resolution']
+        self.assertEqual((r['answer'], r['recorder'], r['recorderKind'], r['consent']),
+                         ('Use release branch\n🚀', 'reporter', 'agent', 'agent_reported'))
+        self.assertEqual(r['interpretation'], "Agent's summary.")
+        self.assertNotIn('grantsProtectedApproval', r)
+        status, replay = resolve('agent-1', agent_body, token=reporter)
+        self.assertEqual((status, replay['idempotent']), (200, True))
+        status, second = resolve('agent-1', agent_body, token=peer)
+        self.assertEqual((status, second['error']), (409, 'already_resolved'))
+        # Forged attribution is refused; the agent still cannot change owner-only project state.
+        forged = dict(agent_body, recorder='owner', recorderKind='human', consent='direct_human')
+        self.assertEqual(resolve('stale-1', forged, token=reporter)[0], 400)
+        self.assertEqual(self.request('PATCH', '/v1/projects/' + project_a, {'name': 'Hijacked'}, token=reporter)[0], 403)
+        # Stale revision does not settle; cross-project tokens cannot settle or read.
+        status, stale = resolve('stale-1', {'answer': 'Yes', 'revision': 2}, token=reporter)
+        self.assertEqual((status, stale['error']), (409, 'stale_revision'))
+        self.assertEqual(resolve('stale-1', {'answer': 'Yes', 'revision': 1}, token=outsider)[0], 403)
+        self.assertEqual(resolve('stale-1', {'answer': 'Yes', 'revision': 1}, token=reporter, prefix=other)[0], 403)
+        status, settled = resolve('stale-1', {'answer': 'Yes', 'revision': 1}, token=reporter)
+        self.assertEqual(status, 201, settled)
+        # Simultaneous submissions: exactly one first valid resolution wins.
+        barrier = threading.Barrier(2)
+        outcomes = []
+        def submit(token, answer):
+            barrier.wait()
+            outcomes.append(resolve('race-1', {'answer': answer, 'revision': 1}, token=token))
+        threads = [threading.Thread(target=submit, args=(TOKEN, 'Blue')),
+                   threading.Thread(target=submit, args=(reporter, 'Green'))]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        self.assertEqual(sorted(code for code, _ in outcomes), [201, 409], outcomes)
+        winner = [body for code, body in outcomes if code == 201][0]['resolution']
+        loser = [body for code, body in outcomes if code == 409][0]
+        self.assertEqual(loser['error'], 'already_resolved')
+        status, race = self.request('GET', base + '/race-1', token=peer)
+        self.assertEqual(status, 200, race)
+        self.assertEqual(race['decision']['resolution'], winner)
+        # Lists hide settled items from pending and expose them in resolved/all views.
+        status, pending = self.request('GET', base, token=peer)
+        self.assertEqual((status, pending['decisions']), (200, []))
+        status, resolved = self.request('GET', base + '?status=resolved', token=peer)
+        self.assertEqual([d['requestId'] for d in resolved['decisions']], ['human-1', 'agent-1', 'stale-1', 'race-1'])
+        self.assertEqual(self.request('GET', base + '?status=all', token=peer)[1]['decisions'][0]['resolution'], human['resolution'])
+        self.assertEqual(self.request('GET', base + '?status=bad', token=peer)[0], 400)
+        # The first resolution and its attribution survive restart.
+        self.stop()
+        self.start()
+        status, after = self.request('GET', base + '/race-1', token=peer)
+        self.assertEqual((status, after['decision']['resolution']), (200, winner))
+        status, human_after = self.request('GET', base + '/human-1', token=TOKEN)
+        self.assertEqual(human_after['decision']['resolution'], human['resolution'])
+
+
 LEGACY_SECRET = 'synthetic-legacy-token-D1-702-marker'
 LEGACY_DEFAULT = {'profile': 'medium', 'mode': 'balanced', 'concurrency': 3,
                   'maxTasks': 6, 'maxDepth': 1, 'timeoutMs': 900000,
