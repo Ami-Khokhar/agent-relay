@@ -23,7 +23,7 @@ substitute for a type, test, or lint.
 | Teams, worktrees, wake | `rust/relay/src/teams.rs`, `rust/relay/src/team_*.rs` | `src/teams.py`, `src/team_*.py` | `cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay team_` and `python3 scripts/verify.py teams` |
 | Inbox and delivery | `rust/relay/src/delivery.rs` | `src/delivery.py`, `src/inbox_cli.py` | `cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay delivery::` and `python3 scripts/verify.py delivery` |
 | Artifacts | `artifactd` in `rust/src/`, and relay tools in `rust/relay/src/artifact_tools.rs` | `src/artifact_*.py` | `cargo test --locked --manifest-path rust/Cargo.toml` and `python3 scripts/verify.py artifacts` |
-| Console | `rust/relay/src/console_server.rs`, `rust/relay/src/console_data.rs` | `src/owner_console.py`, `src/console/` | `python3 rust/relay/tests/console.py`, `python3 scripts/verify.py doorway` and `node test/overlay.test.cjs` |
+| Console | `rust/relay/src/console_server.rs`, `rust/relay/src/console_data.rs` | `src/owner_console.py`, `src/console/` | `python3 rust/relay/tests/console.py`, `python3 scripts/verify.py doorway` and `node test/overlay.test.cjs` and `node test/console-trace.test.cjs` |
 | Doorway | `rust/relay/src/doorway_server.rs`, `rust/relay/src/doorway_dispatch.rs` | `src/funnel_doorway.py`, `src/doorway_*.py` | `python3 rust/relay/tests/parity.py -k DoorwayMcp` and `python3 scripts/verify.py doorway` |
 | Updater | `rust/relay/src/release_*.rs` | `src/safe_update.py`, `src/update_*.py` | `cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay release_activation::` and `python3 scripts/verify.py updates` |
 
