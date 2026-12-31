@@ -20,4 +20,27 @@ Foreground only; nothing auto-starts it. No network listener, UI, or sandbox cla
   socket; a live socket is refused. Clean exit unlinks the socket.
 - No restart after service death: sessions are memory-only; a new service
   starts empty and respawns nothing.
-Non-goals: arbitrary commands, persistence/resume, replay, isolation claims.
+- Capability and listing (#948): `GET /v1/sessions/{id}/capability?agentId=X`
+  gains `canAttach`, `interactiveSessionId`, `interactivePid`,
+  `actions:{attach,resume,recover:false}` and
+  `recovery:{available:false,reference:"#895"}`. `canAttach` is true only when
+  a valid non-revoked owner binding exists and a live `list` (queried at read
+  time, never inferred from an ID) shows exactly one `alive:true` session for
+  that agent in the bound canonical workspace. It is independent of native
+  resume support, so a live process can be attachable while `canResume` stays
+  false for an unsupported harness, and an exited resumable harness keeps
+  `canResume:true` with `canAttach:false`. `actions.resume` mirrors
+  `canResume` (explicit native resume only when supported and probe-validated).
+  Recovery stays a separate link to #895 and is never conflated with resume.
+- `GET /v1/sessions` keeps its `sessions` array unchanged and adds top-level
+  `interactive` (live service sessions only, each with
+  `actions:{attach:true,resume:false,recover:false}` and the #895 recovery
+  link; `resume:false` because an arbitrary service session has no validated
+  harness binding) and `recovery:{available:false,reference:"#895"}`.
+- Discovery is read-only: capability and listing send only `list` to the
+  owner socket (500 ms timeout). A missing/unreachable service, bad token or
+  bad reply reads as no live sessions, never an error, and never starts the
+  service or a session. Viewer detach and Relay restart do not stop service
+  sessions; temporary worker tasks keep their normal exit behavior.
+Non-goals: arbitrary commands, persistence/resume, replay, isolation claims,
+a renderer, or a recovery engine (#895 owns checkpoint recovery).

@@ -128,6 +128,7 @@ Read the matching prose section below before changing the named paths.
 | D119 | accepted | One diagnostics view separates caller, daemon and worker with a stable recovery action | `rust/relay/src/diagnostics.rs` |
 | D120 | accepted | Team task identity stays stable across attempts; only one generation may commit, and unknown outcomes stay uncertain | `docs/team-recovery.md` |
 | D123 | accepted | Interactive harness sessions live in a separate owner-only local service; service death loses them | `rust/relay/src/session_service.rs` |
+| D124 | accepted | Capability attach is proven live at read time; resume and #895 recovery stay separate | `rust/relay/src/session_capability.rs` |
 ## Team task identity is stable across attempts, and only the current generation commits
 
 **Context:** Work order 02B (#855) needs recovery, checkpoints, snapshots and lead-replacement notices (#879–#882) built on one foundation. Before #878 the native relay had no durable way to say which attempt was authorized after a retry or handoff, outcome was conflated with lifecycle status, and a late result from an old attempt could overwrite a successor because commit paths were bare updates. A lost connection also looked indistinguishable from a confirmed failure.
@@ -1046,3 +1047,11 @@ remain maintainer responsibilities.
 **Decision:** `agent-relay sessions service` is an explicitly started foreground process that listens only on a 0700-dir/0600 Unix socket, checks peer uid, and requires the owner token on every request. It launches only an explicitly named registry command/args in an authorized workspace, strips all `AGENT_RELAY_*`/`A2A_RELAY_*` variables from the child environment, keeps `HOME`/`PATH`/harness account config with the harness, buffers output in a bounded ring, and reaps children on explicit stop. Sessions are memory-only: nothing auto-starts the service and a new service after service death starts empty.
 
 **Consequence:** Relay restarts and client disconnects do not disturb a live child, and stale socket files are rebound safely; native resume, capability reporting, renderers and checkpoints remain #948/#951/#953 and #895.
+
+## Capability attach is proven live at read time; resume and #895 recovery stay separate
+
+**Context:** #948 must report what an owner can do with a bound harness session without treating a stored ID as proof a process lives, starting anything on a read, or conflating live attach, native resume and checkpoint recovery (#895).
+
+**Decision:** Capability and session listing query the owner session service with a read-only `list` at read time (short timeout, fail-closed to empty). `canAttach` requires a valid non-revoked owner binding plus exactly one `alive:true` service session for that agent in the bound canonical workspace, independent of resume support. `actions.resume` mirrors the existing probe-validated `canResume` only; listing items never offer resume without a validated binding. Both surfaces carry `recovery:{available:false,reference:"#895"}` and no recovery engine. Discovery never starts the service or a session.
+
+**Consequence:** A stale ID, exited session, changed workspace, missing service or duplicate match reads as not attachable with no error and no side effects; a live unsupported harness can still be listed as attachable while resume stays false.

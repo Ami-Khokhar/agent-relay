@@ -1,13 +1,65 @@
 use chrono::{SecondsFormat, Utc};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::Duration;
 
 pub const TIMEOUT_MS: u64 = 2000;
 const OWNER: &str = "owner";
 static LOCK: Mutex<()> = Mutex::new(());
 
+pub(crate) const RECOVERY_REFERENCE: &str = "#895";
+pub(crate) fn recovery() -> Value {
+    json!({"available": false, "reference": RECOVERY_REFERENCE})
+}
+/// Owner-only live list from the session service. Discovery only: sends
+/// exactly one `list`, never starts the service or a session, and any
+/// failure (missing socket, bad token, bad reply) reads as empty.
+pub(crate) fn live_sessions() -> Vec<Value> {
+    let Ok(token) = crate::client::token() else { return Vec::new() };
+    live_sessions_at(&crate::session_service::default_socket(), &token)
+}
+fn live_sessions_at(sock: &Path, token: &str) -> Vec<Value> {
+    let Ok(mut s) = UnixStream::connect(sock) else { return Vec::new() };
+    let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
+    let req = json!({"token": token, "op": "list"});
+    if s.write_all(format!("{req}\n").as_bytes()).is_err() { return Vec::new(); }
+    let Ok(clone) = s.try_clone() else { return Vec::new() };
+    let mut line = String::new();
+    if BufReader::new(clone).take(1024 * 1024).read_line(&mut line).is_err() { return Vec::new(); }
+    let Ok(v) = serde_json::from_str::<Value>(line.trim()) else { return Vec::new() };
+    if v["ok"] != true { return Vec::new(); }
+    v["sessions"].as_array().cloned().unwrap_or_default()
+}
+fn canon(p: &str) -> String {
+    std::fs::canonicalize(p).map(|c| c.to_string_lossy().into_owned()).unwrap_or_else(|_| p.to_owned())
+}
+/// The one live session attachable for this agent+workspace, or None.
+/// Liveness comes only from the service's `alive:true`; zero or
+/// multiple matches are both not attachable.
+pub(crate) fn match_live(sessions: &[Value], aid: &str, workspace: &str) -> Option<Value> {
+    let ws = canon(workspace);
+    let mut hits: Vec<&Value> = sessions.iter().filter(|s| {
+        s["alive"] == true && s["agentId"].as_str() == Some(aid)
+            && s["cwd"].as_str().is_some_and(|c| canon(c) == ws)
+    }).collect();
+    (hits.len() == 1).then(|| hits.pop().unwrap().clone())
+}
+/// Listing items for live service sessions only. `resume` stays false:
+/// arbitrary service sessions carry no validated harness binding.
+pub(crate) fn interactive_items(sessions: &[Value]) -> Vec<Value> {
+    let mut items: Vec<Value> = sessions.iter().filter(|s| s["alive"] == true).map(|s| json!({
+        "sessionId": s["sessionId"], "agentId": s["agentId"], "pid": s["pid"], "cwd": s["cwd"],
+        "alive": true, "createdAt": s["createdAt"],
+        "actions": {"attach": true, "resume": false, "recover": false}, "recovery": recovery(),
+    })).collect();
+    items.sort_by_key(|i| i["sessionId"].as_str().unwrap_or("").to_owned());
+    items
+}
 pub(crate) fn flags(agent: &Value) -> (bool, bool) {
     let r = &agent["sessionResume"];
     let ok = r["enabled"].as_bool().unwrap_or(false)
@@ -253,12 +305,25 @@ pub fn route(
             (_, Some(_)) => ("idle", "ok", true, false),
         };
         let checked = if probed { json!(now()) } else { Value::Null };
+        // Attach is a live-process question, independent of resume support:
+        // a valid non-revoked owner binding plus exactly one live service
+        // session for this agent in the bound (canonical) workspace.
+        let live_match = match bound.as_ref().filter(|b| b["revoked"] != true) {
+            Some(b) => match_live(&live_sessions(), aid, b["workspace"].as_str().unwrap_or("")),
+            None => None,
+        };
+        let can_attach = live_match.is_some();
         return (
             200,
             json!({
                 "sessionId": sid, "agentId": aid, "bound": bound.is_some(),
                 "revoked": bound.as_ref().is_some_and(|b| b["revoked"] == true), "supported": is_supported,
                 "canResume": resume, "canSteer": steer, "state": phase, "reason": reason,
+                "canAttach": can_attach,
+                "interactiveSessionId": live_match.as_ref().and_then(|s| s["sessionId"].as_str()),
+                "interactivePid": live_match.as_ref().and_then(|s| s["pid"].as_i64()),
+                "actions": {"attach": can_attach, "resume": resume, "recover": false},
+                "recovery": recovery(),
                 "harnessRef": bound.as_ref().filter(|b| b["revoked"] != true).map(|b| b["harnessRef"].as_str()),
                 "workspace": bound.as_ref().filter(|b| b["revoked"] != true).map(|b| b["workspace"].as_str()),
                 "revision": bound.as_ref().map(|b| b["revision"].as_i64()), "relayActiveTasks": active,
@@ -336,6 +401,58 @@ pub fn route(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn svc(id: &str, alive: bool, cwd: &str) -> Value {
+        json!({"sessionId": id, "agentId": "a1", "pid": 42, "cwd": cwd, "alive": alive, "createdAt": "t"})
+    }
+    #[test]
+    fn match_live_requires_unique_alive_match_in_workspace() {
+        let dir = std::env::temp_dir();
+        let ws = dir.to_string_lossy().into_owned();
+        let live = vec![svc("s1", true, &ws)];
+        assert_eq!(match_live(&live, "a1", &ws).unwrap()["sessionId"], "s1");
+        assert!(match_live(&live, "a1", "/no/such/ws").is_none(), "changed workspace");
+        assert!(match_live(&[svc("s1", false, &ws)], "a1", &ws).is_none(), "exited");
+        assert!(match_live(&live, "other", &ws).is_none(), "wrong agent");
+        assert!(match_live(&[], "a1", &ws).is_none(), "stale/unknown id");
+        let dup = vec![svc("s1", true, &ws), svc("s2", true, &ws)];
+        assert!(match_live(&dup, "a1", &ws).is_none(), "multiple matches");
+    }
+    #[test]
+    fn interactive_items_omit_exited_and_never_offer_resume_or_recovery() {
+        let ws = std::env::temp_dir().to_string_lossy().into_owned();
+        let items = interactive_items(&[svc("s1", true, &ws), svc("s2", false, &ws)]);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["actions"], json!({"attach": true, "resume": false, "recover": false}));
+        assert_eq!(items[0]["recovery"], json!({"available": false, "reference": "#895"}));
+    }
+    #[test]
+    fn live_sessions_at_sends_only_list_and_fails_closed() {
+        use std::os::unix::net::UnixListener;
+        let dir = std::env::temp_dir().join(format!("cap948-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("s.sock");
+        let _ = std::fs::remove_file(&sock);
+        assert!(live_sessions_at(&sock, "tok").is_empty(), "missing socket reads empty");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let seen = std::sync::Arc::new(Mutex::new(String::new()));
+        let seen2 = seen.clone();
+        let th = std::thread::spawn(move || {
+            let mut line = String::new();
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = BufReader::new(s.try_clone().unwrap()).read_line(&mut line);
+                *seen2.lock().unwrap() = line.clone();
+                let _ = s.write_all(b"{\"ok\":true,\"sessions\":[{\"sessionId\":\"s1\",\"agentId\":\"a1\",\"pid\":7,\"cwd\":\"/w\",\"alive\":true,\"createdAt\":\"t\"}]}\n");
+            }
+        });
+        let got = live_sessions_at(&sock, "tok");
+        th.join().unwrap();
+        assert_eq!(got.len(), 1);
+        let req: Value = serde_json::from_str(seen.lock().unwrap().trim()).unwrap();
+        assert_eq!(req["op"], "list", "discovery must send only list: {req}");
+        assert_eq!(req["token"], "tok");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn probe_can_steer_requires_matching_busy_probe() {
