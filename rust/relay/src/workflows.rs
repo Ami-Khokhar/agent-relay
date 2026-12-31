@@ -332,19 +332,194 @@ fn python_history(id: &str) -> Result<Option<Value>, String> {
 fn err(code: &str, message: &str) -> Value {
     json!({"error":code,"message":message})
 }
+fn downstream_dependents(steps: &[Value], root_id: &str) -> Vec<String> {
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut out: Vec<String> = Vec::new();
+    visited.insert(root_id.to_owned());
+    loop {
+        let mut added = false;
+        for s in steps {
+            let sid = s["id"].as_str().unwrap_or("");
+            if sid.is_empty() || visited.contains(sid) {
+                continue;
+            }
+            let depends = s["needs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|dep| visited.contains(dep));
+            if depends {
+                visited.insert(sid.to_owned());
+                out.push(sid.to_owned());
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    out
+}
+
+fn step_recovery(workflow_id: &str, step: &Value, all_steps: &[Value]) -> Value {
+    let step_id = step["id"].as_str().unwrap_or("");
+    let status = step["status"].as_str().unwrap_or("");
+    let error = step["error"].as_str().unwrap_or("");
+    let completed_preserved = all_steps.iter().filter(|s| s["status"] == "completed").count();
+    let retry_path = format!("/v1/workflows/{workflow_id}/steps/{step_id}/retry");
+    let affected_dependents: Vec<String> = downstream_dependents(all_steps, step_id)
+        .into_iter()
+        .filter(|dep_id| {
+            all_steps
+                .iter()
+                .find(|s| s["id"] == dep_id.as_str())
+                .is_some_and(|s| s["status"] != "completed")
+        })
+        .collect();
+    let blocked_by: Vec<String> = step["needs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|dep_id| {
+            all_steps
+                .iter()
+                .find(|s| s["id"] == *dep_id)
+                .is_some_and(|s| s["status"] != "completed")
+        })
+        .map(str::to_owned)
+        .collect();
+
+    let permanent_input = error.contains("command_input_too_large")
+        || error.contains("role_input_too_large")
+        || error.contains("unresolved template reference");
+    let permanent_config = error.contains("read_only_unsupported")
+        || error.contains("cwd_not_allowed")
+        || error.contains("cwd_required")
+        || error.contains("unknown_agent")
+        || error.contains("invalid_options");
+
+    let (reason, retry_safe, next_action) = if status == "skipped" || error == "dependency_not_completed" {
+        let hint = blocked_by
+            .first()
+            .map(|u| format!("Retry failed upstream step '{u}' first: POST /v1/workflows/{workflow_id}/steps/{u}/retry"))
+            .unwrap_or_else(|| format!("POST /v1/workflows/{workflow_id}/resume"));
+        ("dependency_not_completed", false, hint)
+    } else if permanent_input {
+        (
+            if error.is_empty() { "input_error" } else { error },
+            false,
+            "Reduce input size or pass inputReferences; verify with POST /v1/workflows/preview".to_owned(),
+        )
+    } else if permanent_config {
+        (
+            if error.is_empty() { "config_error" } else { error },
+            false,
+            "Fix step restriction or agent config; verify with POST /v1/workflows/preview".to_owned(),
+        )
+    } else {
+        (
+            if error.is_empty() { status } else { error },
+            true,
+            format!("POST {retry_path}"),
+        )
+    };
+
+    let mut rec = json!({
+        "reason": reason,
+        "retrySafe": retry_safe,
+        "nextAction": next_action,
+        "retryPath": retry_path,
+        "completedStepsPreserved": completed_preserved,
+        "affectedDependents": affected_dependents,
+    });
+    if !blocked_by.is_empty() {
+        rec["blockedBy"] = json!(blocked_by);
+    }
+    rec
+}
+
+fn reset_step(s: &mut Value) {
+    s["status"] = json!("pending");
+    s["attempts"] = json!(0);
+    s["_retries"] = json!(0);
+    s["startedAt"] = Value::Null;
+    s["finishedAt"] = Value::Null;
+    s["attemptTimes"] = json!([]);
+    s["taskIds"] = json!([]);
+    s["_current"] = json!([]);
+    s["_outputDeps"] = json!([]);
+    s["output"] = Value::Null;
+    s["error"] = Value::Null;
+    s["errorDetail"] = Value::Null;
+}
+
+fn reset_step_and_dependents(v: &mut Value, step_id: &str) {
+    v["status"] = json!("queued");
+    v["finishedAt"] = Value::Null;
+    v["error"] = Value::Null;
+    v["_cancel"] = json!(false);
+    let targets: HashSet<String> = {
+        let steps = v["steps"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let mut set: HashSet<String> = downstream_dependents(steps, step_id).into_iter().collect();
+        set.insert(step_id.to_owned());
+        set
+    };
+    if let Some(steps) = v["steps"].as_array_mut() {
+        for s in steps {
+            let sid = s["id"].as_str().unwrap_or("");
+            if targets.contains(sid) && s["status"] != "completed" {
+                reset_step(s);
+            }
+        }
+    }
+}
+
 fn public(v: &Value, detail: bool, summary: bool) -> Value {
+    let wf_id = v["id"].as_str().unwrap_or("");
+    let raw_steps = v["steps"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let mut out = json!({"id":v["id"],"name":v.get("name").filter(|x| !x.is_null()).cloned().unwrap_or(json!("workflow")),"status":v["status"],"sessionId":v["sessionId"],"createdAt":v["createdAt"],"startedAt":v["startedAt"],"finishedAt":v["finishedAt"]});
     if !v["error"].is_null() {
         out["error"] = v["error"].clone();
     }
-    let steps: Vec<Value> = v["steps"].as_array().into_iter().flatten().map(|s| {
-        let mut x = json!({"id":s["id"],"agentId":s["agentId"],"needs":s.get("needs").cloned().unwrap_or(json!([])),"needsPolicy":s["needsPolicy"],"status":if s["status"] == "ready" { json!("pending") } else { s["status"].clone() },"attempts":s["attempts"],"startedAt":s["startedAt"],"finishedAt":s["finishedAt"]});
+    let steps: Vec<Value> = raw_steps.iter().map(|s| {
+        let status = s["status"].as_str().unwrap_or("pending");
+        let mut x = json!({"id":s["id"],"agentId":s["agentId"],"needs":s.get("needs").cloned().unwrap_or(json!([])),"needsPolicy":s["needsPolicy"],"status":if status == "ready" { json!("pending") } else { s["status"].clone() },"attempts":s["attempts"],"startedAt":s["startedAt"],"finishedAt":s["finishedAt"]});
         if !s["error"].is_null() { x["error"] = s["error"].clone(); }
         if summary { let output = s["output"].as_str().unwrap_or(""); let line = output.lines().next(); x["outputChars"] = json!(output.chars().count()); x["firstLine"] = line.map(|l| if l.chars().count() > 200 { format!("{}…",l.chars().take(199).collect::<String>()) } else { l.to_string() }).map_or(Value::Null, |l| json!(l)); x["attemptTimes"] = s["attemptTimes"].clone(); }
         else if detail { for key in ["taskIds","attemptTimes","output","errorDetail"] { if !s[key].is_null() { x[key] = s[key].clone(); } } }
+        if detail && matches!(status, "failed" | "skipped" | "cancelled") {
+            x["recovery"] = step_recovery(wf_id, s, raw_steps);
+        }
         x
     }).collect();
     out["steps"] = json!(steps);
+    if detail && matches!(v["status"].as_str(), Some("failed" | "cancelled")) {
+        let failed_steps: Vec<String> = raw_steps
+            .iter()
+            .filter(|s| s["status"] == "failed")
+            .filter_map(|s| s["id"].as_str().map(str::to_owned))
+            .collect();
+        let skipped_steps: Vec<String> = raw_steps
+            .iter()
+            .filter(|s| s["status"] == "skipped")
+            .filter_map(|s| s["id"].as_str().map(str::to_owned))
+            .collect();
+        let completed_preserved = raw_steps.iter().filter(|s| s["status"] == "completed").count();
+        let resume_path = format!("/v1/workflows/{wf_id}/resume");
+        let next_action = failed_steps
+            .first()
+            .map(|sid| format!("POST /v1/workflows/{wf_id}/steps/{sid}/retry"))
+            .unwrap_or_else(|| format!("POST {resume_path}"));
+        out["recovery"] = json!({
+            "failedSteps": failed_steps,
+            "skippedSteps": skipped_steps,
+            "completedStepsPreserved": completed_preserved,
+            "resumePath": resume_path,
+            "nextAction": next_action,
+        });
+    }
     out
 }
 fn read_all() -> Result<(), String> {
@@ -737,6 +912,132 @@ pub fn route(
     let Some(id) = path.strip_prefix("/v1/workflows/") else {
         return (404, err("not_found", "Workflow not found"));
     };
+    if let Some((wf_id, step_rest)) = id.split_once("/steps/") {
+        let Some(step_id) = step_rest.strip_suffix("/retry") else {
+            return (404, err("not_found", "Workflow step route not found"));
+        };
+        if step_id.is_empty() || step_id.contains('/') {
+            return (404, err("not_found", "Step not found"));
+        }
+        if method != "POST" {
+            return (405, json!({"error":"method_not_allowed"}));
+        }
+        let run = match load(wf_id) {
+            Some(run) => run,
+            None => match python_history(wf_id) {
+                Ok(Some(v)) => {
+                    let run = Arc::new(Mutex::new(v));
+                    runs().lock().unwrap().insert(wf_id.to_string(), run.clone());
+                    run
+                }
+                Ok(None) => return (404, err("not_found", "Workflow not found")),
+                Err(e) => return (500, err("python_workflow_import_error", &e)),
+            },
+        };
+        if run.lock().unwrap()["_python_history"] == true {
+            return (
+                409,
+                err(
+                    "python_workflow_read_only",
+                    "Python workflow history cannot be resumed or changed by the native relay",
+                ),
+            );
+        }
+        let _admission = ADMISSION.lock().unwrap();
+        if live().lock().unwrap().contains(wf_id) {
+            return (
+                409,
+                err(
+                    "workflow_active",
+                    "The workflow is still running; cancel it before retrying a step",
+                ),
+            );
+        }
+        let v = run.lock().unwrap();
+        if ["queued", "running"].contains(&v["status"].as_str().unwrap_or("")) {
+            return (
+                409,
+                err(
+                    "workflow_active",
+                    "The workflow is still running; cancel it before retrying a step",
+                ),
+            );
+        }
+        let step_info = v["steps"]
+            .as_array()
+            .and_then(|steps| steps.iter().find(|s| s["id"] == step_id))
+            .map(|s| {
+                (
+                    s["status"].as_str().unwrap_or("").to_owned(),
+                    s["needsPolicy"] == "any",
+                    s["needs"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>(),
+                )
+            });
+        let Some((step_status, any_policy, needs)) = step_info else {
+            return (404, err("not_found", "Step not found"));
+        };
+        if step_status == "completed" {
+            return (
+                409,
+                err(
+                    "step_already_completed",
+                    "Step is already completed and does not need retry",
+                ),
+            );
+        }
+        let dep_statuses: Vec<(&str, &str)> = needs
+            .iter()
+            .filter_map(|dep_id| {
+                v["steps"]
+                    .as_array()
+                    .and_then(|steps| steps.iter().find(|s| s["id"] == dep_id.as_str()))
+                    .map(|s| (dep_id.as_str(), s["status"].as_str().unwrap_or("")))
+            })
+            .collect();
+        let deps_satisfied = if any_policy {
+            dep_statuses.iter().any(|(_, st)| *st == "completed")
+        } else {
+            dep_statuses.iter().all(|(_, st)| *st == "completed")
+        };
+        if !needs.is_empty() && !deps_satisfied {
+            let dep = dep_statuses
+                .iter()
+                .find(|(_, st)| *st != "completed")
+                .map(|(id, _)| *id)
+                .unwrap_or("upstream");
+            return (
+                409,
+                err(
+                    "dependency_not_completed",
+                    &format!(
+                        "Step {step_id} depends on unfinished step {dep}; retry {dep} first or resume the workflow"
+                    ),
+                ),
+            );
+        }
+        drop(v);
+        if let Some(refusal) = crate::pressure::should_refuse(&crate::pressure::snapshot()) {
+            return (503, refusal);
+        }
+        if active_count() >= MAX_ACTIVE {
+            return (503, json!({"error":"workflow_capacity_reached"}));
+        }
+        let mut v = run.lock().unwrap();
+        reset_step_and_dependents(&mut v, step_id);
+        if let Err(e) = persist(&v) {
+            return (500, err("persistence_error", &e));
+        }
+        let response = public(&v, true, false);
+        drop(v);
+        spawn(engine.clone(), run.clone(), wf_id.to_string());
+        return (202, response);
+    }
     let resume = id.ends_with("/resume");
     if resume && method != "POST" {
         return (404, err("not_found", "Workflow not found"));
