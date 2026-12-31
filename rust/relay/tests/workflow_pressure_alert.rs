@@ -136,6 +136,7 @@ fi
     let (status, created) = http_json(port, "POST", "/v1/workflows", &spec(json!("ok"), "lead"));
     assert!(matches!(status, 200 | 202), "{created}");
     let id = created["id"].as_str().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
     fs::write(&flag, "high").unwrap();
     let events = || http_json(port, "GET", "/v1/workflows/events?sessionId=lead", &Value::Null).1["events"].as_array().unwrap().iter().filter(|e| e["type"] == "pressure_alert").count();
     let deadline = Instant::now() + Duration::from_secs(3);

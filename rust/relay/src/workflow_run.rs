@@ -102,13 +102,13 @@ fn cancel(engine: &Arc<Engine>, ids: &[Value]) {
     }
 }
 
-fn observe_pressure(run: &Value, threshold: &str, reading: &Value, above: &mut bool) {
+fn observe_pressure(run: &Value, threshold: &str, reading: &Value, above: &mut Option<bool>) {
     let now = crate::pressure::verdict_rank(reading["verdict"].as_str().unwrap_or("ok"))
         > crate::pressure::verdict_rank(threshold);
-    if now && !*above {
+    if now && *above == Some(false) {
         crate::workflow_events::pressure_alert(run, threshold, reading);
     }
-    *above = now;
+    *above = Some(now);
 }
 
 pub fn run(engine: Arc<Engine>, run: Arc<Mutex<Value>>) {
@@ -118,7 +118,7 @@ pub fn run(engine: Arc<Engine>, run: Arc<Mutex<Value>>) {
             v["startedAt"] = json!(stamp());
         }
     });
-    let mut pressure_above = false;
+    let mut pressure_above = None;
     loop {
         let snapshot = run.lock().unwrap().clone();
         let steps = snapshot["steps"].as_array().cloned().unwrap_or_default();
