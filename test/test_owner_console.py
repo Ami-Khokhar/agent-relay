@@ -342,3 +342,37 @@ class ConsoleTests(unittest.TestCase):
             self.call("POST", "/decisions/resolve", {**payload, "answer": "Hold until Monday"})[:2],
             (409, {"error": "operation_not_available"}),
         )
+
+    def test_console_message_composer_requires_opt_in_and_auth_and_delivers(self):
+        closed_team = self.store.create_run("done", "lead", [{"id": "worker", "agentId": "worker"}], None)["id"]
+        self.store.close_run(closed_team, "lead", "finished")
+        self.sign_in()
+
+        payload = {"teamId": self.team, "recipient": "worker", "body": "Please run tests"}
+        # Read-only default refuses messages.
+        self.assertEqual(self.call("POST", "/messages", payload)[:2], (403, {"error": "mutation_disabled"}))
+
+        self.state.team_write = True
+        # Negative auth controls.
+        self.assertEqual(self.call("POST", "/messages", payload, extra={"Cookie": "relay_console=wrong"})[0], 403)
+        self.assertEqual(self.call("POST", "/messages", payload, extra={"X-Console-CSRF": "wrong"})[0], 403)
+        self.assertEqual(self.call("POST", "/messages", payload, extra={"Origin": "http://127.0.0.1:9999"})[0], 403)
+
+        # Invalid payload, unknown team/recipient/thread, and closed run.
+        self.assertEqual(self.call("POST", "/messages", {**payload, "body": "   "})[0], 400)
+        self.assertEqual(self.call("POST", "/messages", {**payload, "extra": 1})[0], 400)
+        self.assertEqual(self.call("POST", "/messages", {**payload, "teamId": "missing"})[0], 404)
+        self.assertEqual(self.call("POST", "/messages", {**payload, "recipient": "ghost"})[0], 404)
+        self.assertEqual(self.call("POST", "/messages", {**payload, "threadId": "missing"})[0], 404)
+        self.assertEqual(self.call("POST", "/messages", {"teamId": closed_team, "recipient": "worker", "body": "late"})[0], 409)
+
+        # Valid send records event + delivery visible in trace and worker inbox.
+        status, sent, _ = self.call("POST", "/messages", payload)
+        self.assertEqual(status, 200, sent)
+        self.assertTrue(sent["ok"])
+        self.assertEqual((sent["teamId"], sent["recipient"]), (self.team, "worker"))
+        trace = self.call("GET", f"/trace/{self.team}")[1]
+        self.assertIn("worker", trace["participants"])
+        self.assertIn(sent["eventId"], [e["id"] for e in trace["events"]])
+        inbox_ids = [item["id"] for item in self.store.list_inbox(self.team, "worker")]
+        self.assertIn(sent["eventId"], inbox_ids)

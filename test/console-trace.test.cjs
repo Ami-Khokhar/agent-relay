@@ -245,3 +245,70 @@ test('decision inbox enables resolve when teamWrite is true and handles success 
   await vm.runInNewContext('commit({_fields:{answer:"Hold"}, querySelectorAll(){return [];}})', view.context);
   assert.match(vm.runInNewContext('notice', view.context), /already resolved or the run is closed/);
 });
+
+test('activity message composer handles disabled state, per-run drafts, send, and error preservation', async () => {
+  const view = fixture();
+  // Disabled when teamWrite is false
+  assert.match(view.html(), /Send message \(disabled\)/);
+  assert.match(view.html(), /--allow-team-writes/);
+
+  const requests = [];
+  let nextStatus = 200;
+  let nextBody = {ok: true, teamId: 'team1', eventId: 'm1', seq: 4, threadId: 'm1', recipient: 'worker'};
+  view.context.AbortSignal = AbortSignal;
+  view.context.setTimeout = () => 1;
+  view.context.clearTimeout = () => {};
+  view.context.navigator = {onLine: true};
+  view.context.FormData = class {
+    constructor(form) { this._m = form._fields; }
+    get(k) { return this._m[k]; }
+  };
+  view.context.fetch = async (url, opts) => {
+    requests.push({url, method: opts.method, headers: opts.headers, body: opts.body});
+    if (url.includes('/trace/team1')) {
+      return {
+        ok: true, status: 200,
+        json: async () => ({
+          ...view.context.fixture.trace,
+          participants: ['lead', 'worker'],
+          events: [{id: 'm1', seq: 4, kind: 'message', actor: 'lead', recipient: 'worker', threadId: 'm1', assignmentId: null, createdAt: 4, source: 'team'}]
+        })
+      };
+    }
+    return {ok: nextStatus === 200, status: nextStatus, json: async () => nextBody};
+  };
+
+  vm.runInNewContext(`
+    snapshot.capabilities.teamWrite = true;
+    traceLoad.data.participants = ['lead', 'worker'];
+    composerDrafts.set('team1', {recipient: 'worker', body: 'unsent-secret-draft'});
+    composerDrafts.set('team2', {recipient: 'other', body: 'other-run-draft'});
+  `, view.context);
+
+  const enabledHtml = view.html();
+  assert.match(enabledHtml, /id="composer-form"/);
+  assert.match(enabledHtml, /unsent-secret-draft/);
+  assert.doesNotMatch(enabledHtml, /other-run-draft/);
+
+  // Drafts are excluded from run export
+  const exported = JSON.stringify(vm.runInNewContext('buildRunExport(traceLoad.data, "2026-12-31T00:00:00.000Z")', view.context));
+  assert.ok(!exported.includes('unsent-secret-draft'));
+
+  // Error (409) preserves draft and displays alert
+  nextStatus = 409;
+  nextBody = {error: 'operation_not_available'};
+  await vm.runInNewContext('sendComposerMessage({_fields:{recipient:"worker", body:"Keep me"}})', view.context);
+  assert.equal(requests[0].url, 'http://localhost/api/console/v1/messages');
+  assert.equal(requests[0].headers['X-Console-CSRF'], 'csrf');
+  assert.equal(vm.runInNewContext('composerDrafts.get("team1").body', view.context), 'Keep me');
+  assert.match(view.html(), /run is closed or reached its message limit/);
+
+  // Success (200) clears draft for team1, leaves team2 draft intact, and catches up trace
+  nextStatus = 200;
+  nextBody = {ok: true, teamId: 'team1', eventId: 'm1', seq: 4, threadId: 'm1', recipient: 'worker'};
+  await vm.runInNewContext('sendComposerMessage({_fields:{recipient:"worker", body:"Check status"}})', view.context);
+  assert.equal(vm.runInNewContext('composerDrafts.has("team1")', view.context), false);
+  assert.equal(vm.runInNewContext('composerDrafts.get("team2").body', view.context), 'other-run-draft');
+  assert.equal(vm.runInNewContext('notice', view.context), 'Message sent to worker.');
+  assert.ok(vm.runInNewContext('traceLoad.data.events.some(e => e.id === "m1")', view.context));
+});

@@ -137,7 +137,8 @@ class ConsoleTests(unittest.TestCase):
                                       ('/keys/replace', {'name': 'synthetic', 'revision': '0' * 64, 'ttlSeconds': 300}),
                                       ('/keys/revoke', {'name': 'synthetic', 'revision': '0' * 64}),
                                       ('/jobs/deny', {'id': 'synthetic-job'}),
-                                      ('/decisions/resolve', {'teamId': 'team1', 'questionId': 'q1', 'answer': 'nope'})]:
+                                      ('/decisions/resolve', {'teamId': 'team1', 'questionId': 'q1', 'answer': 'nope'}),
+                                      ('/messages', {'teamId': 'team1', 'recipient': 'worker', 'body': 'nope'})]:
                     status, _, body = request('POST', api + path, payload, {'Origin': origin, 'Cookie': cookie, 'X-Console-CSRF': csrf})
                     self.assertEqual(status, 403, body)
                     self.assertEqual(json.loads(body), {'error': 'mutation_disabled'})
@@ -188,6 +189,7 @@ class ConsoleTests(unittest.TestCase):
                     CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, run_id TEXT NOT NULL,
                         kind TEXT NOT NULL, actor TEXT NOT NULL, recipient TEXT, thread_id TEXT, assignment_id TEXT, body TEXT NOT NULL, created REAL NOT NULL);
                     CREATE TABLE user_questions(event_id TEXT PRIMARY KEY, answer_event_id TEXT);
+                    CREATE TABLE deliveries(event_id TEXT NOT NULL, recipient TEXT NOT NULL, acknowledged REAL, PRIMARY KEY(event_id, recipient));
                     INSERT INTO runs VALUES('team1','ship','lead','build',NULL,1,0,'{}',1,1,1);
                     INSERT INTO participants VALUES('team1','lead','lead'),('team1','worker','worker');
                     INSERT INTO assignments VALUES('task1','team1','worker',1,'[]',1);
@@ -257,6 +259,24 @@ class ConsoleTests(unittest.TestCase):
                 answers = [e for e in json.loads(body)['events'] if e['kind'] == 'user_answer']
                 self.assertEqual(len(answers), 1)
                 self.assertEqual(answers[0]['id'], first['eventId'])
+
+                # Message composer write path: unauthorized, unknown recipient, and valid send
+                self.assertEqual(request('POST', api + '/messages',
+                                         {'teamId': 'team1', 'recipient': 'worker', 'body': 'hi'},
+                                         {'Origin': origin, 'Cookie': cookie})[0], 403)
+                self.assertEqual(request('POST', api + '/messages',
+                                         {'teamId': 'team1', 'recipient': 'ghost', 'body': 'hi'},
+                                         auth)[0], 404)
+                status, _, body = request('POST', api + '/messages',
+                                          {'teamId': 'team1', 'recipient': 'worker', 'body': 'Check status'}, auth)
+                self.assertEqual(status, 200, body)
+                sent = json.loads(body)
+                self.assertEqual(sent['recipient'], 'worker')
+                status, _, body = request('GET', api + '/trace/team1', headers={'Cookie': cookie})
+                self.assertEqual(status, 200, body)
+                trace_after = json.loads(body)
+                self.assertIn('worker', trace_after['participants'])
+                self.assertIn(sent['eventId'], [e['id'] for e in trace_after['events']])
             finally:
                 proc.terminate()
                 proc.wait(timeout=5)
