@@ -127,8 +127,19 @@ fn optional_name(value: Option<String>) -> Value {
         None => Value::Null,
     }
 }
+pub(crate) fn parse_after_seq(query: &str) -> Result<i64, String> {
+    let value = query
+        .strip_prefix("after_seq=")
+        .ok_or_else(|| "invalid_request".to_string())?;
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid_request".into());
+    }
+    value
+        .parse::<i64>()
+        .map_err(|_| "invalid_request".to_string())
+}
 /// Bounded read-only run events. Bodies stay out of this projection.
-pub(crate) fn run_trace(path: &Path, run_id: &str) -> Result<Value, String> {
+pub(crate) fn run_trace(path: &Path, run_id: &str, after_seq: Option<i64>) -> Result<Value, String> {
     if !crate::doorway_read::name(run_id) {
         return Err("run not found".into());
     }
@@ -153,28 +164,57 @@ pub(crate) fn run_trace(path: &Path, run_id: &str) -> Result<Value, String> {
             tasks.push(json!({"id":id,"teamId":team,"participant":participant,"status":status.unwrap_or_else(|| "not_started".into()),"updatedAt":updated,"dependencies":dependencies}));
         }
     }
-    let mut stmt = db.prepare("SELECT seq,id,kind,actor,recipient,thread_id,assignment_id,created FROM events WHERE run_id=? ORDER BY seq DESC LIMIT 201").map_err(|_| "invalid team database")?;
-    let rows = stmt.query_map(params![run_id], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, Option<String>>(3)?,
-            r.get::<_, Option<String>>(4)?,
-            r.get::<_, Option<String>>(5)?,
-            r.get::<_, Option<String>>(6)?,
-            r.get::<_, f64>(7)?,
-        ))
-    }).map_err(|_| "invalid events")?;
-    let mut newest = Vec::new();
-    for row in rows {
-        newest.push(row.map_err(|_| "invalid events")?);
+    let mut ordered = Vec::new();
+    if let Some(cursor) = after_seq {
+        let mut stmt = db
+            .prepare("SELECT seq,id,kind,actor,recipient,thread_id,assignment_id,created FROM events WHERE run_id=? AND seq>? ORDER BY seq ASC LIMIT 201")
+            .map_err(|_| "invalid events")?;
+        let rows = stmt
+            .query_map(params![run_id, cursor], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, f64>(7)?,
+                ))
+            })
+            .map_err(|_| "invalid events")?;
+        for row in rows {
+            ordered.push(row.map_err(|_| "invalid events")?);
+        }
+    } else {
+        let mut stmt = db
+            .prepare("SELECT seq,id,kind,actor,recipient,thread_id,assignment_id,created FROM events WHERE run_id=? ORDER BY seq DESC LIMIT 201")
+            .map_err(|_| "invalid events")?;
+        let rows = stmt
+            .query_map(params![run_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, f64>(7)?,
+                ))
+            })
+            .map_err(|_| "invalid events")?;
+        for row in rows {
+            ordered.push(row.map_err(|_| "invalid events")?);
+        }
     }
-    let truncated = newest.len() > 200;
-    newest.truncate(200);
-    newest.reverse();
+    let truncated = ordered.len() > 200;
+    ordered.truncate(200);
+    if after_seq.is_none() {
+        ordered.reverse();
+    }
     let mut events = Vec::new();
-    for (seq, id, kind, actor, recipient, thread, assignment, created) in newest {
+    for (seq, id, kind, actor, recipient, thread, assignment, created) in ordered {
         if !crate::doorway_read::name(&id) || !crate::doorway_read::name(&kind) {
             continue;
         }
@@ -344,7 +384,7 @@ mod tests {
         let messages = thread_messages(&path, "team1", "thread1", true).unwrap();
         assert_eq!(messages["messages"].as_array().unwrap().len(), 2);
         assert_eq!(messages["messages"][0]["actor"], "unknown");
-        let trace = run_trace(&path, "team1").unwrap();
+        let trace = run_trace(&path, "team1", None).unwrap();
         assert_eq!(trace["runId"], "team1");
         assert_eq!(trace["source"], "team");
         assert_eq!(trace["truncated"], false);
@@ -358,7 +398,22 @@ mod tests {
         assert!(!encoded.contains("hello"));
         assert!(!encoded.contains("private assignment"));
         assert!(!encoded.contains("sensitive question"));
-        assert!(run_trace(&path, "missing").is_err());
+        let delta = run_trace(&path, "team1", Some(3)).unwrap();
+        let delta_seqs = delta["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| event["seq"].as_i64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(delta_seqs, vec![4, 6]);
+        let empty = run_trace(&path, "team1", Some(6)).unwrap();
+        assert_eq!(empty["events"].as_array().unwrap().len(), 0);
+        assert_eq!(parse_after_seq("after_seq=0").unwrap(), 0);
+        assert_eq!(parse_after_seq("after_seq=42").unwrap(), 42);
+        for bad in ["", "after_seq=", "after_seq=-1", "after_seq=abc", "foo=1", "after_seq=1&after_seq=2"] {
+            assert!(parse_after_seq(bad).is_err(), "{bad} should fail");
+        }
+        assert!(run_trace(&path, "missing", None).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -229,8 +229,15 @@ fn handle(
             respond(stream, 200, mime, data, None);
             return;
         }
-        let suffix = req.path.strip_prefix(API).unwrap_or("");
-        if suffix != "/session" && suffix != "/summary" && !suffix.starts_with("/conversations/") && !suffix.starts_with("/trace/") {
+        let (route, query) = match req.path.split_once('?') {
+            Some((path, q)) => (path, Some(q)),
+            None => (req.path.as_str(), None),
+        };
+        let suffix = route.strip_prefix(API).unwrap_or("");
+        let is_trace = suffix.starts_with("/trace/");
+        if (!is_trace && query.is_some())
+            || (suffix != "/session" && suffix != "/summary" && !suffix.starts_with("/conversations/") && !is_trace)
+        {
             fail(stream, 404, "not_found");
             return;
         }
@@ -247,7 +254,22 @@ fn handle(
                 fail(stream, 404, "not_found");
                 return;
             }
-            match cfg.team_db.as_deref().ok_or_else(|| "run not found".to_string()).and_then(|path| crate::console_data::run_trace(path, run)) {
+            let after_seq = match query {
+                Some(q) => match crate::console_data::parse_after_seq(q) {
+                    Ok(cursor) => Some(cursor),
+                    Err(_) => {
+                        fail(stream, 400, "invalid_request");
+                        return;
+                    }
+                },
+                None => None,
+            };
+            match cfg
+                .team_db
+                .as_deref()
+                .ok_or_else(|| "run not found".to_string())
+                .and_then(|path| crate::console_data::run_trace(path, run, after_seq))
+            {
                 Ok(value) => json_response(stream, 200, value, None),
                 Err(error) if error == "run not found" => fail(stream, 404, "not_found"),
                 Err(_) => fail(stream, 503, "lab_unavailable"),
