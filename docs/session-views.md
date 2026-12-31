@@ -1,7 +1,13 @@
-# Session views (#953)
+# Session views (#953, #985, #995)
 
-Decision: **terminal-only**. No harness on this host proves a documented conversation API that addresses the same live PTY session without launching a duplicate process, scraping terminal text, exporting an account, or routing the model through Relay. The Console Terminal view is the only session view
-rendered today.
+Decision: terminal remains the fallback and no live chat/terminal switch is
+verified for a running PTY session. Since #995 the console offers a verified
+structured **chat** view for an explicitly configured ACP harness
+(`--acp-agent`); its handshake proves chat capability and its events come only
+from ACP, never from terminal scraping. The console Terminal view remains for
+PTY sessions and is the fallback when chat is unknown, unsupported or a stored
+chat preference is unavailable. A live session still exposes only its own view
+(`live_session`) and is never switched live.
 
 ## Harness investigation (this host, `--help`/`--version < /dev/null`)
 
@@ -19,18 +25,23 @@ No probe was run against a live harness session and no model call was made.
 
 ## Contract
 
-`GET /api/console/v1/terminal/sessions` now returns a top-level `"views": ["terminal"]`, and every session carries `"availableViews": ["terminal"]`. All pre-existing fields are unchanged.
-The GUI lists each session's views and shows "Structured chat unavailable:
-no documented same-session binding for this harness" instead of a switch.
-Listing is discovery only: it never launches a process.
+`GET /api/console/v1/terminal/sessions` returns a top-level `"views": ["terminal"]`
+and `"availableViews": ["terminal"]` for PTY sessions. When a verified ACP chat
+session is listed, it carries `"availableViews": ["chat"]` and the top-level
+views include `chat`; all pre-existing fields are unchanged. The GUI lists each
+session's views honestly and keeps "Structured chat unavailable" for PTY
+sessions instead of showing an unverified live switch. Listing is discovery
+only: it never launches a process. Verified chat start, streaming, preferences
+and terminal-only fallback for the console are documented in
+`docs/console-chat.md`.
 
 ## Preference and access
 
 The view decision and local preference layer lives in
-`rust/relay/src/session_view_preferences.rs`; the console still reports
-`"views": ["terminal"]` and `"availableViews": ["terminal"]` and shows
-"Structured chat unavailable" until a verified chat integration lands. The
-decision and storage API never starts a session, service or process.
+`rust/relay/src/session_view_preferences.rs`. The console chat routes consume
+`load_preferences`/`decide`/`resolve_for` per configured agent ID and persist
+explicit choices with `remember_view` (`docs/console-chat.md`). The decision
+and storage API itself never starts a session, service or process.
 
 A new session defaults to `chat` only when the agent's chat capability is
 **verified**. Unknown or unsupported chat falls back to supported `terminal`.

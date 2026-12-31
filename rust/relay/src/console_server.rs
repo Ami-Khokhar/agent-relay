@@ -41,6 +41,29 @@ fn term_route(suffix: &str) -> Option<(String, String)> {
     }
     Some((parts[0].to_owned(), parts[1].to_owned()))
 }
+/// Parse `/chat/sessions/{sid}/{events|permissions}` for GET routes.
+fn chat_session_get(suffix: &str) -> Option<(String, &'static str)> {
+    let rest = suffix.strip_prefix("/chat/sessions/")?;
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts.len() != 2 || !crate::doorway_read::name(parts[0]) {
+        return None;
+    }
+    let action = match parts[1] { "events" => "events", "permissions" => "permissions", _ => return None };
+    Some((parts[0].to_owned(), action))
+}
+/// Parse `/chat/sessions/{sid}/{turn|cancel|close|permissions/answer}` for POST routes.
+fn chat_session_post(suffix: &str) -> Option<(String, &'static str)> {
+    let rest = suffix.strip_prefix("/chat/sessions/")?;
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts.len() == 2 && crate::doorway_read::name(parts[0]) {
+        let action = match parts[1] { "turn" => "turn", "cancel" => "cancel", "close" => "close", _ => return None };
+        return Some((parts[0].to_owned(), action));
+    }
+    if parts.len() == 3 && crate::doorway_read::name(parts[0]) && parts[1] == "permissions" && parts[2] == "answer" {
+        return Some((parts[0].to_owned(), "answer"));
+    }
+    None
+}
 fn query_params(path: &str) -> Vec<(String, String)> {
     let Some((_, q)) = path.split_once('?') else { return Vec::new() };
     q.split('&')
@@ -263,8 +286,11 @@ fn handle(
         let suffix = pathname.strip_prefix(API).unwrap_or("");
         let is_term_list = suffix == "/terminal/sessions";
         let term_get = term_route(suffix).filter(|(_, a)| a == "output");
+        let chat_get = chat_session_get(suffix);
+        let is_chat_get = suffix == "/chat/agents" || suffix == "/chat/sessions" || chat_get.is_some();
         if !is_term_list
             && term_get.is_none()
+            && !is_chat_get
             && suffix != "/session"
             && suffix != "/summary"
             && !suffix.starts_with("/conversations/")
@@ -278,7 +304,46 @@ fn handle(
         };
         if is_term_list {
             let sessions = crate::console_terminal::list(cfg.owner_token.as_deref()).unwrap_or_default();
-            json_response(stream, 200, json!({"ok": true, "views": crate::console_terminal::AVAILABLE_VIEWS, "sessions": sessions}), None);
+            let has_chat = sessions.iter().any(|s| s["availableViews"].as_array().is_some_and(|v| v.iter().any(|x| x == "chat")));
+            let views = if has_chat { json!(["chat", "terminal"]) } else { json!(crate::console_terminal::AVAILABLE_VIEWS) };
+            json_response(stream, 200, json!({"ok": true, "views": views, "sessions": sessions}), None);
+            return;
+        }
+        let tok = cfg.owner_token.as_deref();
+        if suffix == "/chat/agents" {
+            match crate::console_chat::agents(tok) {
+                Ok(value) => json_response(stream, 200, value, None),
+                Err((code, error)) => fail(stream, code, &error),
+            }
+            return;
+        }
+        if suffix == "/chat/sessions" {
+            match crate::console_chat::list_sessions(tok) {
+                Ok(value) => json_response(stream, 200, value, None),
+                Err((code, error)) => fail(stream, code, &error),
+            }
+            return;
+        }
+        if let Some((sid, action)) = chat_get {
+            match action {
+                "events" => {
+                    let params = query_params(&req.path);
+                    let cursor = match params.iter().find(|(n, _)| n == "cursor").map(|(_, v)| v.as_str()) {
+                        None => 0,
+                        Some(v) if !v.is_empty() && v.len() <= 20 && v.bytes().all(|b| b.is_ascii_digit()) => v.parse().unwrap_or(0),
+                        _ => { fail(stream, 400, "invalid_request"); return; }
+                    };
+                    match crate::console_chat::events(tok, &sid, cursor) {
+                        Ok(value) => json_response(stream, 200, value, None),
+                        Err((code, error)) => fail(stream, code, &error),
+                    }
+                }
+                "permissions" => match crate::console_chat::permissions(tok, &sid) {
+                    Ok(value) => json_response(stream, 200, value, None),
+                    Err((code, error)) => fail(stream, code, &error),
+                },
+                _ => fail(stream, 404, "not_found"),
+            }
             return;
         }
         if let Some((sid, _)) = term_get {
@@ -385,6 +450,47 @@ fn handle(
             Some((cookie, csrf)) => json_response(stream, 200, json!({"csrf":csrf}), Some(&cookie)),
             None => fail(stream, 401, "invalid_or_expired_code"),
         };
+        return;
+    }
+    if req.method == "POST"
+        && (suffix == "/chat/sessions" || suffix == "/chat/preference" || chat_session_post(suffix).is_some())
+    {
+        let csrf = req.values("x-console-csrf");
+        if csrf.len() != 1
+            || req.cookie().and_then(|c| session.valid(c, Some(csrf[0]))).is_none()
+        {
+            fail(stream, 403, "session_or_csrf_required");
+            return;
+        }
+        let Some(data) = req.payload() else {
+            fail(stream, 400, "invalid_request");
+            return;
+        };
+        let tok = cfg.owner_token.as_deref();
+        if suffix == "/chat/sessions" {
+            let (code, body) = crate::console_chat::start_session(tok, &data);
+            json_response(stream, code, body, None);
+            return;
+        }
+        if suffix == "/chat/preference" {
+            match crate::console_chat::preference(tok, &data) {
+                Ok(value) => json_response(stream, 200, value, None),
+                Err((code, error)) => fail(stream, code, &error),
+            }
+            return;
+        }
+        let (sid, action) = chat_session_post(suffix).unwrap();
+        let result = match action {
+            "turn" => crate::console_chat::submit_turn(tok, &sid, &data),
+            "cancel" => crate::console_chat::cancel(tok, &sid, &data),
+            "close" => crate::console_chat::close(tok, &sid, &data),
+            "answer" => crate::console_chat::answer(tok, &sid, &data),
+            _ => Err((404, "not_found".into())),
+        };
+        match result {
+            Ok(value) => json_response(stream, 200, value, None),
+            Err((code, error)) => fail(stream, code, &error),
+        }
         return;
     }
     if req.method == "POST" && term_route(suffix).is_some() {

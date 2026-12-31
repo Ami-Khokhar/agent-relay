@@ -3,10 +3,10 @@
 //! default; a service started with `--acp-agent <id>` runs only that
 //! configured agent as a persistent ACP stdio session. Sessions live only in
 //! this process; service death loses them (no restart).
-use crate::acp_client::{AcpInitialization, AcpSession};
+use crate::acp_client::{AcpInitialization, AcpPermissionError, AcpSession, AcpStreamStats, AcpTurnError, AcpTurnEvent, AcpTurnOutcome, AcpTurnPoll};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::{CString, OsString},
     io::{BufRead, BufReader, Write},
     os::unix::{
@@ -19,12 +19,15 @@ use std::{
     process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        mpsc, Arc, Mutex,
     },
     time::{Duration, Instant},
 };
 const CAP: usize = 64 * 1024;
 const ACP_INIT_TIMEOUT: Duration = Duration::from_secs(5);
+const ACP_TURN_START_TIMEOUT: Duration = Duration::from_secs(5);
+const CHAT_TEXT_MAX: usize = 8192;
+const CHAT_KEY_MAX: usize = 256;
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_signal(_: libc::c_int) { STOP.store(true, Ordering::SeqCst) }
 
@@ -123,7 +126,7 @@ impl SessionBackend for PtyBackend {
         Ok(Arc::new(PtyChild { pid, master, exit: Mutex::new(None) }))
     }
 }
-struct AcpChild { session: AcpSession }
+struct AcpChild { session: Arc<AcpSession> }
 impl BackendChild for AcpChild {
     fn pid(&self) -> i32 { self.session.pid() as i32 }
     fn fd(&self) -> i32 { -1 }
@@ -132,13 +135,64 @@ impl BackendChild for AcpChild {
     fn poll_exit(&self) -> Option<i32> { self.session.poll_exit() }
     fn terminate_and_reap(&self) -> i32 { self.session.terminate_and_reap() }
 }
-fn spawn_acp(spec: &SpawnSpec) -> Result<(Arc<dyn BackendChild>, AcpInitialization), String> {
+fn spawn_acp(spec: &SpawnSpec) -> Result<(Arc<dyn BackendChild>, Arc<AcpSession>, AcpInitialization), String> {
     let mut command = Command::new(resolve_program(spec));
     command.args(&spec.args).current_dir(&spec.cwd).env_clear();
     for (key, value) in &spec.env { command.env(key, value); }
-    let session = AcpSession::start(&mut command, ACP_INIT_TIMEOUT).map_err(|e| e.to_string())?;
+    let session = Arc::new(AcpSession::start(&mut command, ACP_INIT_TIMEOUT).map_err(|e| e.to_string())?);
     let initialization = session.initialization().clone();
-    Ok((Arc::new(AcpChild { session }), initialization))
+    Ok((Arc::new(AcpChild { session: Arc::clone(&session) }), session, initialization))
+}
+
+struct TurnRecord {
+    turn_id: String, session_id: String, prompt: String, idempotency_key: Option<String>,
+    events: Vec<Value>, next_seq: u64, status: String, outcome: Option<Value>,
+    stats: Option<Value>, cancel_requested: bool,
+}
+impl TurnRecord {
+    fn view(&self) -> Value {
+        json!({"turnId": self.turn_id, "sessionId": self.session_id, "prompt": self.prompt,
+            "status": self.status, "outcome": self.outcome, "stats": self.stats,
+            "cancelRequested": self.cancel_requested})
+    }
+}
+struct TurnSlot { state: Mutex<TurnRecord> }
+fn stats_json(stats: AcpStreamStats) -> Value {
+    json!({"retainedEvents": stats.retained_events, "retainedTextBytes": stats.retained_text_bytes,
+        "droppedTextBytes": stats.dropped_text_bytes, "droppedEvents": stats.dropped_events,
+        "permissionRequestsDenied": stats.permission_requests_denied,
+        "permissionRequestsPending": stats.permission_requests_pending})
+}
+fn outcome_json(outcome: &AcpTurnOutcome) -> (String, Value) {
+    match outcome {
+        AcpTurnOutcome::Completed { stop_reason, stats } => ("completed".into(),
+            json!({"kind": "completed", "stopReason": stop_reason, "stats": stats_json(*stats)})),
+        AcpTurnOutcome::Cancelled { stop_reason, stats } => ("cancelled".into(),
+            json!({"kind": "cancelled", "stopReason": stop_reason, "stats": stats_json(*stats)})),
+        AcpTurnOutcome::Failed { reason, stats } => ("failed".into(),
+            json!({"kind": "failed", "reason": reason, "stats": stats_json(*stats)})),
+    }
+}
+fn turn_error_code(error: &AcpTurnError) -> &'static str {
+    match error {
+        AcpTurnError::SessionAlreadyUsed => "session_already_used",
+        AcpTurnError::DuplicateSubmit { .. } => "duplicate_submit",
+        AcpTurnError::InvalidCwd => "invalid_cwd",
+        AcpTurnError::TimedOut { phase: "prompt", .. } => "turn_timeout",
+        AcpTurnError::TimedOut { .. } => "turn_start_timeout",
+        AcpTurnError::Io(_) => "io_error",
+        AcpTurnError::Protocol(_) => "protocol_error",
+    }
+}
+fn permission_error_code(error: AcpPermissionError) -> &'static str {
+    match error {
+        AcpPermissionError::Unauthorized => "unauthorized",
+        AcpPermissionError::UnknownDecision => "unknown_decision",
+        AcpPermissionError::UnknownOption => "unknown_option",
+        AcpPermissionError::AlreadyAnswered => "already_answered",
+        AcpPermissionError::Cancelled => "cancelled",
+        AcpPermissionError::Stale => "stale",
+    }
 }
 
 #[derive(Default)]
@@ -154,6 +208,7 @@ struct Session {
     id: String, agent: String, cwd: String, created: String,
     child: Arc<dyn BackendChild>, ring: Arc<Mutex<Ring>>,
     transport: &'static str, acp_protocol: Option<u16>, closed: AtomicBool,
+    acp: Option<Arc<AcpSession>>, turn: Mutex<Option<Arc<TurnSlot>>>,
 }
 fn sanitize_env(agent: &Value) -> Vec<(OsString, OsString)> {
     let relay = |k: &std::ffi::OsStr| { let k = k.to_string_lossy(); k.starts_with("AGENT_RELAY_") || k.starts_with("A2A_RELAY_") };
@@ -183,7 +238,7 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
     { let _ = stream; Some(unsafe { libc::geteuid() }) }
 }
 fn err(e: &str) -> Value { json!({"ok": false, "error": e}) }
-struct Service { backend: Arc<dyn SessionBackend>, acp_agent: Option<String>, sessions: Mutex<HashMap<String, Arc<Session>>> }
+struct Service { backend: Arc<dyn SessionBackend>, acp_agent: Option<String>, verified_acp: Mutex<HashSet<String>>, sessions: Mutex<HashMap<String, Arc<Session>>> }
 impl Service {
     fn session(&self, id: &str) -> Result<Arc<Session>, Value> {
         self.sessions.lock().unwrap().get(id).cloned().ok_or_else(|| err("unknown_session"))
@@ -217,11 +272,19 @@ impl Service {
                "alive": exit.is_none() && !closed, "createdAt": s.created, "retainedBytes": r.data.len(),
                "oldestOffset": r.oldest(), "totalBytes": r.total});
         if let Some(version) = s.acp_protocol { v["protocolVersion"] = json!(version); }
+        if s.transport == "acp-stdio" { v["chatCapability"] = json!("verified"); }
         v
     }
     fn handle(&self, req: &Value) -> Value {
         match req["op"].as_str().unwrap_or("") {
             "start" => self.start(req),
+            "chat-agents" => self.chat_agents(),
+            "chat-start" => self.start_chat(req),
+            "chat-turn" => self.chat_turn(req),
+            "chat-events" => self.chat_events(req),
+            "chat-cancel" => self.chat_cancel(req),
+            "chat-permissions" => self.chat_permissions(req),
+            "chat-answer" => self.chat_answer(req),
             "list" => { let m = self.sessions.lock().unwrap(); json!({"ok": true, "sessions": m.values().map(|s| self.view(s)).collect::<Vec<_>>()}) }
             "read" => self.read(req),
             "write" => match self.bound_session(req) {
@@ -253,23 +316,29 @@ impl Service {
             _ => err("unknown_op"),
         }
     }
-    fn start(&self, req: &Value) -> Value {
-        let (Some(agent_id), Some(cwd_s)) = (req["agentId"].as_str(), req["cwd"].as_str()) else { return err("invalid_request"); };
-        if !Path::new(cwd_s).is_absolute() { return err("cwd_not_allowed"); }
-        let agents = match crate::service::load_registry() { Ok((a, _)) => a, Err(_) => return err("registry_unavailable") };
-        let Some(agent) = agents.iter().find(|a| a["id"] == agent_id) else { return err("unknown_agent"); };
-        if agent["type"] == "http" || agent["command"].as_str().is_none_or(|c| c.is_empty()) { return err("unsupported_agent"); }
+    fn prepare_agent(&self, req: &Value) -> Result<(String, String, SpawnSpec), Value> {
+        let (Some(agent_id), Some(cwd_s)) = (req["agentId"].as_str(), req["cwd"].as_str()) else { return Err(err("invalid_request")); };
+        if !Path::new(cwd_s).is_absolute() { return Err(err("cwd_not_allowed")); }
+        let agents = match crate::service::load_registry() { Ok((a, _)) => a, Err(_) => return Err(err("registry_unavailable")) };
+        let Some(agent) = agents.iter().find(|a| a["id"] == agent_id) else { return Err(err("unknown_agent")); };
+        if agent["type"] == "http" || agent["command"].as_str().is_none_or(|c| c.is_empty()) { return Err(err("unsupported_agent")); }
         let cwd = match crate::engine::resolve_cwd(agent, &json!(cwd_s)) {
-            Ok(c) => c, Err((_, v)) => return err(v["error"].as_str().unwrap_or("cwd_not_allowed")),
+            Ok(c) => c, Err((_, v)) => return Err(err(v["error"].as_str().unwrap_or("cwd_not_allowed"))),
         };
         let spec = SpawnSpec { command: agent["command"].as_str().unwrap().into(), args: agent["args"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default(), cwd: PathBuf::from(&cwd), env: sanitize_env(agent) };
+        Ok((agent_id.to_owned(), cwd, spec))
+    }
+    fn start(&self, req: &Value) -> Value {
+        let (agent_id, cwd, spec) = match self.prepare_agent(req) { Ok(v) => v, Err(e) => return e };
         let id = format!("sess-{}", uuid::Uuid::new_v4());
-        if self.acp_agent.as_deref() == Some(agent_id) {
-            let (child, initialization) = match spawn_acp(&spec) { Ok(v) => v, Err(_) => return err("acp_initialize_failed") };
+        if self.acp_agent.as_deref() == Some(agent_id.as_str()) {
+            let (child, acp, initialization) = match spawn_acp(&spec) { Ok(v) => v, Err(_) => return err("acp_initialize_failed") };
+            self.verified_acp.lock().unwrap().insert(agent_id.clone());
             let pid = child.pid();
-            let s = Arc::new(Session { id: id.clone(), agent: agent_id.into(), cwd, created: chrono::Utc::now().to_rfc3339(),
+            let s = Arc::new(Session { id: id.clone(), agent: agent_id, cwd, created: chrono::Utc::now().to_rfc3339(),
                 child, ring: Arc::new(Mutex::new(Ring::default())), transport: "acp-stdio",
-                acp_protocol: Some(initialization.protocol_version), closed: AtomicBool::new(false) });
+                acp_protocol: Some(initialization.protocol_version), closed: AtomicBool::new(false),
+                acp: Some(acp), turn: Mutex::new(None) });
             self.sessions.lock().unwrap().insert(id.clone(), s);
             return json!({"ok": true, "sessionId": id, "pid": pid, "transport": "acp-stdio",
                 "state": "initialized", "protocolVersion": initialization.protocol_version});
@@ -278,11 +347,207 @@ impl Service {
         let ring = Arc::new(Mutex::new(Ring::default()));
         let (fd, r2) = (child.fd(), ring.clone());
         std::thread::spawn(move || { let mut buf = [0u8; 4096]; loop { let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) }; if n <= 0 { break; } r2.lock().unwrap().push(&buf[..n as usize]); } });
-        let s = Arc::new(Session { id: id.clone(), agent: agent_id.into(), cwd, created: chrono::Utc::now().to_rfc3339(),
-            child, ring, transport: "pty", acp_protocol: None, closed: AtomicBool::new(false) });
+        let s = Arc::new(Session { id: id.clone(), agent: agent_id, cwd, created: chrono::Utc::now().to_rfc3339(),
+            child, ring, transport: "pty", acp_protocol: None, closed: AtomicBool::new(false),
+            acp: None, turn: Mutex::new(None) });
         let pid = s.child.pid();
         self.sessions.lock().unwrap().insert(id.clone(), s);
         json!({"ok": true, "sessionId": id, "pid": pid, "transport": "pty"})
+    }
+    fn chat_agents(&self) -> Value {
+        let agents = match crate::service::load_registry() { Ok((a, _)) => a, Err(_) => return err("registry_unavailable") };
+        let verified = self.verified_acp.lock().unwrap();
+        let list: Vec<Value> = agents.iter().filter_map(|agent| {
+            let id = agent["id"].as_str()?;
+            if agent["type"] == "http" || agent["command"].as_str().is_none_or(|c| c.is_empty()) { return None; }
+            let configured = self.acp_agent.as_deref() == Some(id);
+            let capability = if configured {
+                if verified.contains(id) { "verified" } else { "unknown" }
+            } else { "unsupported" };
+            Some(json!({"agentId": id, "chatConfigured": configured, "chatCapability": capability, "terminal": true}))
+        }).collect();
+        json!({"ok": true, "agents": list})
+    }
+    fn start_chat(&self, req: &Value) -> Value {
+        let (agent_id, cwd, spec) = match self.prepare_agent(req) { Ok(v) => v, Err(e) => return e };
+        if self.acp_agent.as_deref() != Some(agent_id.as_str()) { return err("chat_not_verified"); }
+        let (child, acp, initialization) = match spawn_acp(&spec) { Ok(v) => v, Err(_) => return err("acp_initialize_failed") };
+        self.verified_acp.lock().unwrap().insert(agent_id.clone());
+        let pid = child.pid();
+        let id = format!("sess-{}", uuid::Uuid::new_v4());
+        let s = Arc::new(Session { id: id.clone(), agent: agent_id.clone(), cwd: cwd.clone(), created: chrono::Utc::now().to_rfc3339(),
+            child, ring: Arc::new(Mutex::new(Ring::default())), transport: "acp-stdio",
+            acp_protocol: Some(initialization.protocol_version), closed: AtomicBool::new(false),
+            acp: Some(acp), turn: Mutex::new(None) });
+        self.sessions.lock().unwrap().insert(id.clone(), s);
+        json!({"ok": true, "sessionId": id, "agentId": agent_id, "cwd": cwd, "pid": pid, "transport": "acp-stdio",
+            "state": "initialized", "protocolVersion": initialization.protocol_version, "chatCapability": "verified"})
+    }
+    fn chat_turn(&self, req: &Value) -> Value {
+        let s = match self.bound_session(req) { Ok(s) => s, Err(e) => return e };
+        if s.transport != "acp-stdio" { return err("unsupported_op"); }
+        if s.closed.load(Ordering::SeqCst) { return err("session_closed"); }
+        let Some(acp) = s.acp.clone() else { return err("unsupported_op"); };
+        let Some(text) = req["text"].as_str() else { return err("invalid_request"); };
+        if text.trim().is_empty() || text.len() > CHAT_TEXT_MAX { return err("invalid_request"); }
+        let key = match req.get("idempotencyKey") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(k)) if !k.is_empty() && k.len() <= CHAT_KEY_MAX => Some(k.clone()),
+            _ => return err("invalid_request"),
+        };
+        let slot = {
+            let mut guard = s.turn.lock().unwrap();
+            if let Some(existing) = guard.as_ref() {
+                let st = existing.state.lock().unwrap();
+                let code = match (&key, &st.idempotency_key) {
+                    (Some(a), Some(b)) if a == b => "duplicate_submit",
+                    _ => "session_already_used",
+                };
+                return err(code);
+            }
+            let slot = Arc::new(TurnSlot { state: Mutex::new(TurnRecord {
+                turn_id: String::new(), session_id: String::new(), prompt: text.to_string(),
+                idempotency_key: key.clone(), events: Vec::new(), next_seq: 0,
+                status: "starting".into(), outcome: None, stats: None, cancel_requested: false,
+            }) });
+            *guard = Some(Arc::clone(&slot));
+            slot
+        };
+        let (tx, rx) = mpsc::channel::<Result<(String, String), String>>();
+        let thread_slot = Arc::clone(&slot);
+        let owner = req["token"].as_str().unwrap_or("").to_owned();
+        let agent = s.agent.clone();
+        let cwd = s.cwd.clone();
+        let text_thread = text.to_string();
+        let key_thread = key.clone();
+        std::thread::spawn(move || {
+            let accepted = acp.start_turn(Path::new(&cwd), &text_thread, key_thread.as_deref(), ACP_TURN_START_TIMEOUT, &owner, &agent);
+            let mut turn = match accepted {
+                Ok(turn) => {
+                    let (sid, tid) = (turn.session_id().to_string(), turn.turn_id().to_string());
+                    {
+                        let mut st = thread_slot.state.lock().unwrap();
+                        st.session_id = sid.clone(); st.turn_id = tid.clone(); st.status = "running".into();
+                    }
+                    let _ = tx.send(Ok((sid, tid)));
+                    turn
+                }
+                Err(error) => {
+                    let code = turn_error_code(&error);
+                    {
+                        let mut st = thread_slot.state.lock().unwrap();
+                        st.status = "failed".into();
+                        st.outcome = Some(json!({"kind": "failed", "reason": code}));
+                    }
+                    let _ = tx.send(Err(code.to_string()));
+                    return;
+                }
+            };
+            let mut cancel_sent = false;
+            loop {
+                let cancel = {
+                    let st = thread_slot.state.lock().unwrap();
+                    st.cancel_requested && !cancel_sent
+                };
+                if cancel {
+                    match turn.cancel() {
+                        Ok(sent) => { cancel_sent = cancel_sent || sent; }
+                        Err(_) => { cancel_sent = true; }
+                    }
+                }
+                match turn.next(Duration::from_millis(50)) {
+                    Ok(AcpTurnPoll::Event(event)) => {
+                        let mut st = thread_slot.state.lock().unwrap();
+                        st.next_seq += 1;
+                        let seq = st.next_seq;
+                        let ev = match event {
+                            AcpTurnEvent::Text { text, truncated } => json!({"seq": seq, "kind": "text", "text": text, "truncated": truncated}),
+                            AcpTurnEvent::ToolStatus { tool_call_id, title, status } => json!({"seq": seq, "kind": "tool", "toolCallId": tool_call_id, "title": title, "status": status}),
+                        };
+                        st.events.push(ev);
+                    }
+                    Ok(AcpTurnPoll::Finished(outcome)) => {
+                        let (status, outcome_value) = outcome_json(&outcome);
+                        let mut st = thread_slot.state.lock().unwrap();
+                        st.status = status;
+                        if let Some(stats) = outcome_value.get("stats") { st.stats = Some(stats.clone()); }
+                        st.outcome = Some(outcome_value);
+                        break;
+                    }
+                    Err(AcpTurnError::TimedOut { .. }) => continue,
+                    Err(error) => {
+                        let code = turn_error_code(&error);
+                        let mut st = thread_slot.state.lock().unwrap();
+                        st.status = "failed".into();
+                        st.outcome = Some(json!({"kind": "failed", "reason": code}));
+                        break;
+                    }
+                }
+            }
+        });
+        match rx.recv_timeout(ACP_TURN_START_TIMEOUT + Duration::from_secs(2)) {
+            Ok(Ok(_)) => {
+                let st = slot.state.lock().unwrap();
+                json!({"ok": true, "turn": st.view()})
+            }
+            Ok(Err(code)) => err(&code),
+            Err(_) => err("turn_start_timeout"),
+        }
+    }
+    fn chat_events(&self, req: &Value) -> Value {
+        let s = match self.bound_session(req) { Ok(s) => s, Err(e) => return e };
+        if s.transport != "acp-stdio" { return err("unsupported_op"); }
+        let slot = match s.turn.lock().unwrap().clone() {
+            Some(slot) => slot,
+            None => return json!({"ok": true, "session": self.view(&s), "turn": null, "events": [],
+                "cursor": 0, "status": "idle", "outcome": null, "stats": null}),
+        };
+        let cursor = req["cursor"].as_u64().unwrap_or(0);
+        let (turn, events, cursor_out, status, outcome, stats) = {
+            let st = slot.state.lock().unwrap();
+            let events: Vec<Value> = st.events.iter()
+                .filter(|event| event["seq"].as_u64().unwrap_or(0) > cursor).cloned().collect();
+            let next = events.last().and_then(|e| e["seq"].as_u64()).unwrap_or(cursor);
+            (st.view(), events, next, st.status.clone(), st.outcome.clone(), st.stats.clone())
+        };
+        json!({"ok": true, "session": self.view(&s), "turn": turn, "events": events,
+            "cursor": cursor_out, "status": status, "outcome": outcome, "stats": stats})
+    }
+    fn chat_cancel(&self, req: &Value) -> Value {
+        let s = match self.bound_session(req) { Ok(s) => s, Err(e) => return e };
+        if s.transport != "acp-stdio" { return err("unsupported_op"); }
+        let slot = match s.turn.lock().unwrap().clone() {
+            Some(slot) => slot,
+            None => return err("no_active_turn"),
+        };
+        let mut st = slot.state.lock().unwrap();
+        if st.outcome.is_some() || matches!(st.status.as_str(), "completed" | "cancelled" | "failed") {
+            return json!({"ok": true, "cancelRequested": false, "status": st.status});
+        }
+        st.cancel_requested = true;
+        json!({"ok": true, "cancelRequested": true, "status": st.status})
+    }
+    fn chat_permissions(&self, req: &Value) -> Value {
+        let s = match self.bound_session(req) { Ok(s) => s, Err(e) => return e };
+        if s.transport != "acp-stdio" { return err("unsupported_op"); }
+        let Some(acp) = s.acp.clone() else { return err("unsupported_op"); };
+        let token = req["token"].as_str().unwrap_or("");
+        match acp.permission_decisions(token) {
+            Ok(decisions) => json!({"ok": true, "sessionId": s.id, "decisions": decisions}),
+            Err(e) => err(permission_error_code(e)),
+        }
+    }
+    fn chat_answer(&self, req: &Value) -> Value {
+        let s = match self.bound_session(req) { Ok(s) => s, Err(e) => return e };
+        if s.transport != "acp-stdio" { return err("unsupported_op"); }
+        let Some(acp) = s.acp.clone() else { return err("unsupported_op"); };
+        let Some(decision_id) = req["decisionId"].as_str().filter(|v| !v.is_empty()) else { return err("invalid_request"); };
+        let Some(option_id) = req["optionId"].as_str().filter(|v| !v.is_empty()) else { return err("invalid_request"); };
+        let token = req["token"].as_str().unwrap_or("");
+        match acp.answer_permission(token, decision_id, option_id) {
+            Ok(decision) => json!({"ok": true, "decision": decision}),
+            Err(e) => err(permission_error_code(e)),
+        }
     }
     fn read(&self, req: &Value) -> Value {
         let s = match self.bound_session(req) { Ok(s) => s, Err(e) => return e };
@@ -312,7 +577,7 @@ pub fn run(socket: Option<PathBuf>, acp_agent: Option<String>) -> Result<(), Str
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
     unsafe { libc::signal(libc::SIGTERM, handler); libc::signal(libc::SIGINT, handler); }
-    let svc = Service { backend: Arc::new(PtyBackend), acp_agent, sessions: Mutex::new(HashMap::new()) };
+    let svc = Service { backend: Arc::new(PtyBackend), acp_agent, verified_acp: Mutex::new(HashSet::new()), sessions: Mutex::new(HashMap::new()) };
     let euid = unsafe { libc::geteuid() };
     let result = (|| loop {
         if STOP.load(Ordering::SeqCst) { break Ok(()); }

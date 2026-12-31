@@ -4,8 +4,12 @@ The local console Terminal view attaches to an already-live #944 session. It nev
   same-origin under the existing CSP. `scrollback: 1000`,
   `convertEol: false`, `allowProposedApi: false`. PTY bytes reach the screen
   only via `term.write(data)`; no clipboard API, no OSC 52, no HTML injection.
-- **Views:** the list response carries `"views": ["terminal"]` and each
-  session `"availableViews": ["terminal"]` (see `docs/session-views.md`).
+- **Views:** PTY sessions carry `"availableViews": ["terminal"]` and a
+  PTY-only list reports `"views": ["terminal"]`. Verified ACP chat sessions list
+  `"availableViews": ["chat"]` and add `chat` to the top-level views; the
+  console now offers the verified structured chat view (see
+  `docs/console-chat.md`, `docs/session-views.md`) and keeps terminal as the
+  fallback. No live chat/terminal switch is shown for a running session.
 - **Attach:** `GET /api/console/v1/terminal/sessions` lists live sessions.
   `POST .../attach {takeover?}` keeps one in-memory `attachId` per session.
   A second writer gets `409 writer_conflict` unless it explicitly takes
@@ -28,4 +32,4 @@ agent-relay sessions service &   # start a registry session via its socket
 agent-relay console --inbox-state <inbox> --local-state <local> --port 43130
 # open http://127.0.0.1:43130/console/ , enter the one-time code, open Terminal
 ```
-Attach, type, resize, detach (child keeps running), reattach, then exit. Gaps: polling output (no push), one writer per session, no GUI session creation or structured chat.
+Attach, type, resize, detach (child keeps running), reattach, then exit. Gaps: polling output (no push), one writer per session, no GUI terminal session creation; structured chat for a configured ACP harness is covered in `docs/console-chat.md`.

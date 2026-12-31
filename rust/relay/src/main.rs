@@ -9,6 +9,7 @@ mod artifact_delivery;
 mod artifact_tools;
 mod autostart;
 mod client;
+mod console_chat;
 mod console_data;
 mod console_mutation;
 mod console_server;

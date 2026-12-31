@@ -83,7 +83,8 @@ pub(crate) fn list(token: Option<&str>) -> Result<Vec<Value>, String> {
     let project = |s: &Value| {
         let mut o: serde_json::Map<String, Value> =
             pick.iter().map(|k| (k.to_string(), s[*k].clone())).collect();
-        o.insert("availableViews".into(), json!(AVAILABLE_VIEWS));
+        let views: Vec<&str> = if s["transport"] == "acp-stdio" { vec!["chat"] } else { AVAILABLE_VIEWS.to_vec() };
+        o.insert("availableViews".into(), json!(views));
         Value::Object(o)
     };
     Ok(reply["sessions"].as_array().cloned().unwrap_or_default().iter().map(project).collect())
