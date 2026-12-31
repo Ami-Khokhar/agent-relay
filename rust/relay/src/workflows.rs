@@ -424,6 +424,123 @@ fn reset_unfinished(v: &mut Value) {
         }
     }
 }
+fn preview_workflow(engine: &Arc<crate::engine::Engine>, body: &Value) -> (u16, Value) {
+    if let Err(e) = crate::workflow_spec::validate(body) {
+        return (400, err("invalid_request", &e));
+    }
+    let steps = body["steps"].as_array().unwrap();
+    let pressure_snap = crate::pressure::snapshot();
+    let pressure_refusal = crate::pressure::should_refuse(&pressure_snap);
+    let mut step_previews = Vec::with_capacity(steps.len());
+    let mut blocked_steps: Vec<String> = Vec::new();
+    let mut external_transfers: Vec<String> = Vec::new();
+    let mut all_unknowns: Vec<String> = Vec::new();
+
+    for (position, step) in steps.iter().enumerate() {
+        let mut step_clone = step.clone();
+        if let Err((code, message)) = crate::workflow_spec::step_fields(&mut step_clone, position) {
+            return (400, err(code, &message));
+        }
+        let step_id = step["id"].as_str().unwrap_or("").to_owned();
+        let agent_id = step["agentId"].as_str().unwrap_or("").to_owned();
+        let raw_input = step["input"].as_str().unwrap_or("");
+        let input_dynamic = raw_input.contains("{{");
+        let foreach_count = step["foreach"].as_array().map_or(1, Vec::len);
+
+        let mut task_body = json!({"agentId": agent_id, "input": raw_input});
+        for key in ["cwd", "options", "readOnly", "timeoutMs"] {
+            if let Some(v) = step.get(key).filter(|v| !v.is_null()) {
+                task_body[key] = v.clone();
+            }
+        }
+        let (st, pv) = crate::engine::preview_task(engine, &task_body, &None);
+        if st == 404 {
+            blocked_steps.push(step_id.clone());
+            step_previews.push(json!({
+                "stepId": step_id,
+                "agentId": agent_id,
+                "needs": step.get("needs").cloned().unwrap_or(json!([])),
+                "foreachCount": foreach_count,
+                "inputDynamic": input_dynamic,
+                "canRun": false,
+                "refusal": {
+                    "code": "unknown_agent",
+                    "message": format!("Step {step_id} names an agent that is not registered: {agent_id}")
+                },
+                "unknowns": ["agent"],
+            }));
+            if !all_unknowns.iter().any(|u| u == "agent") {
+                all_unknowns.push("agent".to_owned());
+            }
+            continue;
+        }
+        let step_can_run = pv["canRun"] == true;
+        if !step_can_run {
+            blocked_steps.push(step_id.clone());
+        }
+        if pv["outbound"]["externalTransfer"] == true {
+            external_transfers.push(step_id.clone());
+        }
+        let mut step_unknowns: Vec<String> = pv["unknowns"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        if input_dynamic && !step_unknowns.iter().any(|u| u == "templateExpandedSize") {
+            step_unknowns.push("templateExpandedSize".to_owned());
+        }
+        for u in &step_unknowns {
+            if !all_unknowns.iter().any(|x| x == u) {
+                all_unknowns.push(u.clone());
+            }
+        }
+        let mut entry = json!({
+            "stepId": step_id,
+            "agentId": agent_id,
+            "needs": step.get("needs").cloned().unwrap_or(json!([])),
+            "foreachCount": foreach_count,
+            "inputDynamic": input_dynamic,
+            "canRun": step_can_run,
+            "adapter": pv["adapter"],
+            "identity": pv["identity"],
+            "actualBytes": pv["actualBytes"],
+            "allowedBytes": pv["allowedBytes"],
+            "overBy": pv["overBy"],
+            "restrictions": pv["restrictions"],
+            "outbound": pv["outbound"],
+            "delivery": pv["delivery"],
+            "supportedAlternatives": pv["supportedAlternatives"],
+            "unknowns": step_unknowns,
+        });
+        if !pv["refusal"].is_null() {
+            entry["refusal"] = pv["refusal"].clone();
+        }
+        step_previews.push(entry);
+    }
+
+    let can_run = blocked_steps.is_empty() && pressure_refusal.is_none();
+    (
+        200,
+        json!({
+            "canRun": can_run,
+            "previewOnly": true,
+            "name": body.get("name").filter(|v| !v.is_null()).cloned().unwrap_or(json!("workflow")),
+            "stepCount": steps.len(),
+            "blockedSteps": blocked_steps,
+            "externalTransfers": external_transfers,
+            "unknowns": all_unknowns,
+            "pressure": {
+                "verdict": pressure_snap["verdict"],
+                "admitBelow": pressure_snap["admitBelow"],
+                "wouldRefuse": pressure_refusal.is_some(),
+                "refusal": pressure_refusal,
+            },
+            "steps": step_previews,
+        }),
+    )
+}
 pub fn route(
     engine: &Arc<crate::engine::Engine>,
     method: &str,
@@ -600,6 +717,14 @@ pub fn route(
             200,
             json!({"workflows":list.iter().map(|v| public(v,false,false)).collect::<Vec<_>>() }),
         );
+    }
+    // Ahead of the id routes, which would read "preview" as a run id.
+    if path == "/v1/workflows/preview" {
+        return if method == "POST" {
+            preview_workflow(engine, body)
+        } else {
+            (405, json!({"error":"method_not_allowed"}))
+        };
     }
     // Ahead of the id routes, which would read "events" as a run id.
     if path == "/v1/workflows/events" {

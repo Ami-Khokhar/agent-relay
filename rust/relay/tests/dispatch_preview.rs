@@ -253,3 +253,108 @@ fn task_preview_verifies_restrictions_flags_unknowns_and_launches_nothing() {
     // Zero tasks launched across all previews.
     assert_eq!(task_count(port), 0);
 }
+
+fn workflow_count(port: u16) -> usize {
+    let (st, v) = http_json(port, "GET", "/v1/workflows", &Value::Null);
+    assert_eq!(st, 200, "{v}");
+    v["workflows"].as_array().map_or(0, Vec::len)
+}
+
+#[test]
+fn workflow_preview_checks_every_step_reports_external_transfers_and_launches_nothing() {
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("ar-855-wf-preview-{stamp}-{}", std::process::id()));
+    let allowed = root.join("allowed");
+    fs::create_dir_all(&allowed).unwrap();
+    let worker = root.join("worker.sh");
+    fs::write(&worker, "#!/bin/sh\necho ok\n").unwrap();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let registry = root.join("agents.json");
+    fs::write(
+        &registry,
+        json!({
+            "agents": [
+                {
+                    "id": "plain",
+                    "type": "command",
+                    "command": worker,
+                    "cwd": allowed
+                },
+                {
+                    "id": "ro-args",
+                    "type": "command",
+                    "command": worker,
+                    "cwd": allowed,
+                    "harness": "pi",
+                    "provider": "local",
+                    "model": "qwen-2.5",
+                    "readOnly": {"args": ["--read-only"]}
+                },
+                {
+                    "id": "remote",
+                    "type": "http",
+                    "url": "http://127.0.0.1:9/agent?key=secret-never-shown",
+                    "provider": "hosted"
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let server = start_server(&root, &registry);
+    let port = server.port;
+
+    // 1. Negative control: oversized step + unsupported readOnly step + unknown agent are all reported at once.
+    let big = "x".repeat(2048);
+    let (st, pv) = http_json(port, "POST", "/v1/workflows/preview", &json!({
+        "name": "bad-swarm",
+        "steps": [
+            {"id": "ok-step", "agentId": "ro-args", "input": "gather", "readOnly": true},
+            {"id": "oversized", "agentId": "plain", "input": big, "needs": ["ok-step"]},
+            {"id": "bad-ro", "agentId": "plain", "input": "check", "readOnly": true},
+            {"id": "missing", "agentId": "ghost", "input": "hi"}
+        ]
+    }));
+    assert_eq!(st, 200, "{pv}");
+    assert_eq!(pv["canRun"], false, "{pv}");
+    assert_eq!(pv["previewOnly"], true);
+    assert_eq!(pv["stepCount"], 4);
+    assert_eq!(pv["blockedSteps"], json!(["oversized", "bad-ro", "missing"]), "{pv}");
+    assert_eq!(pv["steps"][0]["canRun"], true);
+    assert_eq!(pv["steps"][1]["canRun"], false);
+    assert_eq!(pv["steps"][1]["refusal"]["code"], "command_input_too_large");
+    assert!(pv["steps"][1]["overBy"].as_u64().unwrap() > 0);
+    assert_eq!(pv["steps"][2]["canRun"], false);
+    assert_eq!(pv["steps"][2]["refusal"]["code"], "read_only_unsupported");
+    assert_eq!(pv["steps"][3]["canRun"], false);
+    assert_eq!(pv["steps"][3]["refusal"]["code"], "unknown_agent");
+
+    // 2. Positive case: valid swarm with dynamic template step and remote HTTP step.
+    let (st, pv) = http_json(port, "POST", "/v1/workflows/preview", &json!({
+        "name": "good-swarm",
+        "steps": [
+            {"id": "gather", "agentId": "ro-args", "input": "collect metrics", "readOnly": true, "cwd": allowed},
+            {"id": "synth", "agentId": "plain", "input": "combine: {{ gather.output }}", "needs": ["gather"]},
+            {"id": "publish", "agentId": "remote", "input": "summary: {{ synth.output }}", "needs": ["synth"]}
+        ]
+    }));
+    assert_eq!(st, 200, "{pv}");
+    assert_eq!(pv["canRun"], true, "{pv}");
+    assert_eq!(pv["blockedSteps"], json!([]));
+    assert_eq!(pv["externalTransfers"], json!(["publish"]));
+    assert_eq!(pv["steps"][0]["inputDynamic"], false);
+    assert_eq!(pv["steps"][1]["inputDynamic"], true);
+    assert!(pv["steps"][1]["unknowns"].as_array().unwrap().iter().any(|v| v == "templateExpandedSize"));
+    assert_eq!(pv["steps"][2]["outbound"]["externalApprovalRequired"], true);
+    assert!(!pv.to_string().contains("secret-never-shown"));
+
+    // 3. Invalid workflow spec still returns 400.
+    let (st, _) = http_json(port, "POST", "/v1/workflows/preview", &json!({"steps": []}));
+    assert_eq!(st, 400);
+
+    // Zero workflows or tasks created across all previews.
+    assert_eq!(workflow_count(port), 0);
+    assert_eq!(task_count(port), 0);
+}
