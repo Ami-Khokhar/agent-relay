@@ -5,6 +5,7 @@ from fnmatch import fnmatchcase
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -229,12 +230,78 @@ def modules(target):
     return names
 
 
+def changed_checks(raw):
+    """Return recommended commands for one repository-relative changed path."""
+    path = Path(raw)
+    if path.is_absolute():
+        try:
+            raw = path.resolve().relative_to(ROOT).as_posix()
+        except ValueError:
+            return []
+    path = os.path.normpath(raw).replace(os.sep, "/")
+    if path == ".." or path.startswith("../") or not raw:
+        return []
+
+    def under(*prefixes):
+        return any(path == prefix or path.startswith(prefix + "/") for prefix in prefixes)
+
+    relay = [
+        "cargo test --locked --manifest-path rust/relay/Cargo.toml",
+        NATIVE_BUILD,
+        "python3 scripts/verify.py native",
+    ]
+    artifact = ["cargo test --locked --manifest-path rust/Cargo.toml"]
+    if under("rust/relay"):
+        return relay
+    if path in ("rust", "rust/build_revision.rs"):
+        return relay + artifact
+    if path in ("rust/Cargo.toml", "rust/Cargo.lock", "rust/build.rs"):
+        return artifact
+    if under("rust/src", "rust/tests"):
+        return artifact
+    if under("skills/agent-relay", "src/console", "src/team_board") or path == "pyproject.toml":
+        if path.startswith("src/console/"):
+            return relay + ["node test/overlay.test.cjs"]
+        return relay
+    if (under("src") and path.endswith(".py")) or fnmatchcase(path, "test/test_*.py"):
+        try:
+            modules(path)
+        except ValueError:
+            return []
+        return [f"python3 scripts/verify.py {shlex.quote(path)}"]
+    return []
+
+
+def print_changed_checks(paths):
+    commands = ["python3 scripts/verify.py fast"]
+    unknown = []
+    for path in paths:
+        checks = changed_checks(path)
+        if not checks:
+            unknown.append(path)
+        commands.extend(checks)
+    print("Suggested verification commands (none were run):")
+    for command in dict.fromkeys(commands):
+        print(f"  {command}")
+    for path in unknown:
+        print(f"Unmapped path: {path}. Choose checks from docs/development.md.", file=sys.stderr)
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("targets", nargs="*", default=["fast"], help=", ".join([*GROUPS, "native"]))
+    parser.add_argument("targets", nargs="*", default=None, help=", ".join([*GROUPS, "native"]))
     parser.add_argument("-k", metavar="TEXT", help="filter by test name")
+    parser.add_argument("--changed", nargs="+", metavar="PATH",
+                        help="print suggested checks for changed paths without running them")
     args = parser.parse_args()
     os.chdir(ROOT)
+    if args.changed is not None:
+        if args.targets or args.k is not None:
+            parser.error("run --changed without targets or -k")
+        return print_changed_checks(args.changed)
+    if not args.targets:
+        args.targets = ["fast"]
     sys.path[:0] = [str(ROOT / "test"), str(ROOT)]
     started = time.monotonic()
     if args.targets == ["native"]:
@@ -253,6 +320,9 @@ def main():
         if drift:
             for item in drift:
                 print(item, file=sys.stderr)
+            print("fast is a subset: documentation or native team schema drift check failed. "
+                  "Python tests, Rust Cargo tests and native smoke tests did not run.",
+                  file=sys.stderr)
             return 1
     try:
         selected = set().union(*(modules(target) for target in args.targets))
@@ -266,6 +336,14 @@ def main():
     suite = loader.loadTestsFromNames(sorted(names))
     if not suite.countTestCases():
         parser.error("no tests matched")
+    if "fast" in args.targets:
+        checks = ["Python syntax", "documentation drift"]
+        if (ROOT / "scripts" / "generate_team_schemas.py").is_file():
+            checks.append("native team schema drift")
+        print(f"fast is a subset. Passed: {', '.join(checks)}.")
+        filtered = f" filtered by -k {args.k!r}" if args.k else ""
+        print(f"Running Python tests{filtered}: {', '.join(sorted(names))}.")
+        print("This verification does not run Rust Cargo tests or native smoke tests.", flush=True)
     result = unittest.TextTestRunner().run(suite)
     executed = result.testsRun - len(result.skipped)
     if not executed:
