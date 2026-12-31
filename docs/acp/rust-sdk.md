@@ -65,6 +65,46 @@ parent keeps draining stdout so a live child cannot block on a full pipe; the
 session never replays `initialize` or respawns a dead child. The original
 one-shot `initialize` keeps its existing close-on-return behaviour.
 
+## Single prompt turn
+`AcpSession::start_turn(cwd, text, idempotency_key, timeout)` is the single-turn
+interface over one initialized session. It requires an absolute `cwd`, sends
+`session/new` with `cwd`, empty `mcpServers` and no client filesystem or
+terminal capabilities (initialize keeps `clientCapabilities: {}`), then sends
+exactly one `session/prompt` with `[{"type":"text","text":...}]`. The session
+gate rejects a duplicate submit with the same idempotency key
+(`DuplicateSubmit`) or any second submit (`SessionAlreadyUsed`) before writing
+anything, including after the turn finishes or disconnects.
+
+`AcpPromptTurn::next(timeout)` exposes streamed events in arrival order:
+`agent_message_chunk` text and `tool_call`/`tool_call_update` tool status
+(`toolCallId`, bounded `title` and `status`). `AcpTurnPoll::Finished` is only
+returned after the prompt response arrives, or as an explicit failed outcome
+when stdout closes mid-turn. The client never reconnects, replays
+`session/prompt`, relaunches the child, or implements client `fs/*` or
+`terminal/*` methods.
+
+Retained output is bounded per turn: at most `MAX_RETAINED_EVENTS` (128)
+events and `MAX_RETAINED_TEXT_BYTES` (16 KiB) of response text. Tool fields are
+capped at 256 bytes. Oversize chunks are truncated on a UTF-8 boundary and
+later chunks are dropped with explicit `dropped_events`, `dropped_text_bytes`,
+`retained_events`, `retained_text_bytes` and `truncated` accounting while the
+reader keeps draining the pipe and the prompt response still completes.
+
+`AcpPromptTurn::cancel()` sends at most one `session/cancel` notification for
+the active session and returns whether it wrote one. After a response, EOF or a
+prior cancel it is a safe `false` no-op. A turn whose stop reason is `cancelled`
+(or that was cancelled) reports `AcpTurnOutcome::Cancelled`; a JSON-RPC prompt
+error or mid-turn disconnect reports `Failed` (disconnect is explicitly
+uncertain). `AcpSession::start_turn` remains single-use, so no second prompt is
+sent after a completed or cancelled turn.
+
+Server-to-client requests never block the pipe and stay fail-closed:
+`session/request_permission` is answered with JSON-RPC error code `-32001`
+("permission requests are not supported by this client") and counted in
+`permission_requests_denied`; no option is approved and no client tool runs.
+Any other server request is answered with JSON-RPC error `-32601`; unknown
+notifications are ignored. Owner-routed permission decisions remain #992.
+
 ## Proven and not exercised
 Tests in `rust/relay/src/acp_client.rs` use disposable temp folders and cover:
 valid handshake with advertised capabilities; minimal and explicit-false
@@ -72,14 +112,20 @@ responses leaving every optional capability `Unknown`; unsupported version
 `2`; malformed shape and invalid JSON replies; timeout; and child exit or
 absence after each path. Persistent-session tests cover a live child after
 initialize, explicit close/reap, a child that exits after initialize with no
-replay, and failed initialization cleanup. `rust/relay/tests/session_service_acp.rs`
-covers the service's explicit `--acp-agent` gate, detach/reattach, owner and
-workspace refusal, dead-child reporting, close/stop reap and clean shutdown. Not exercised: session setup, prompts, cancellation,
-updates, authentication, MCP, real harness or agent launch, relay runtime
-integration, console/UI, official SDK connection and process-group cleanup,
-client filesystem/terminal capabilities, unstable features, draft protocol v2
-and Windows cleanup. The fixture is a POSIX shell script; the proof runs on
-Unix.
+replay, and failed initialization cleanup. Turn tests cover ordered text/tool
+events and final stop reason; session/new absolute cwd and no client
+filesystem/terminal capability; isolated concurrent sessions; duplicate submit
+writes one prompt; one `session/cancel`, cancelled outcome, live child and
+reap; bounded large output with exact dropped accounting; fail-closed
+permission error reply; and uncertain disconnect with one prompt and no
+replay. `rust/relay/tests/session_service_acp.rs` covers the service's explicit
+`--acp-agent` gate, detach/reattach, owner and workspace refusal, dead-child
+reporting, close/stop reap and clean shutdown. Not exercised: authentication,
+MCP, real harness or agent launch, relay runtime integration, console/UI,
+owner-routed permission decisions (#992), official SDK connection and
+process-group cleanup, client filesystem/terminal capabilities, unstable
+features, draft protocol v2, GUI/provider-specific logic and Windows cleanup.
+The fixture is a POSIX shell script; the proof runs on Unix.
 
 ## Commands
 ```sh

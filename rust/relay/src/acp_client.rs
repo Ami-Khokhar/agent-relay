@@ -1,27 +1,39 @@
 //! Minimal ACP v1 client over a local stdio child process.
 //!
 //! This module initializes a connection, normalizes the negotiated
-//! capabilities, and can keep that initialized child alive for the session
-//! service. It does not send prompts or launch a configured relay agent from
-//! a request.
+//! capabilities, keeps that initialized child alive for the session service,
+//! and runs one prompt turn (`session/new`, one `session/prompt`, streamed
+//! updates, cancellation, bounded retained output and final outcome).
 //!
 //! The official `agent-client-protocol` crate is not a dependency: its
 //! unconditional `serde_json/preserve_order` feature changes this crate's
 //! canonical JSON ordering. See `docs/acp/rust-sdk.md`.
 
 use serde_json::{json, Map, Value};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// The only stable ACP protocol version this client speaks.
 pub const SUPPORTED_PROTOCOL_VERSION: u16 = 1;
 
 const REQUEST_ID: u64 = 1;
+const SESSION_NEW_ID: u64 = 2;
+const PROMPT_ID: u64 = 3;
 const CHILD_EXIT_GRACE: Duration = Duration::from_millis(500);
+const PERMISSION_DENIED_CODE: i64 = -32001;
+const METHOD_NOT_FOUND_CODE: i64 = -32601;
+/// Maximum retained streamed response text per turn.
+pub const MAX_RETAINED_TEXT_BYTES: usize = 16 * 1024;
+/// Maximum retained streamed events per turn.
+pub const MAX_RETAINED_EVENTS: usize = 128;
+const MAX_TOOL_FIELD_BYTES: usize = 256;
+const MAX_ERROR_BYTES: usize = 512;
 
 /// An optional ACP capability is only trusted when the peer advertises it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -190,6 +202,175 @@ pub fn initialize(
     exchange(&mut child, timeout)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpTurnEvent {
+    Text { text: String, truncated: bool },
+    ToolStatus { tool_call_id: String, title: Option<String>, status: Option<String> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AcpStreamStats {
+    pub retained_events: usize,
+    pub retained_text_bytes: usize,
+    pub dropped_text_bytes: u64,
+    pub dropped_events: u64,
+    pub permission_requests_denied: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpTurnOutcome {
+    Completed { stop_reason: String, stats: AcpStreamStats },
+    Cancelled { stop_reason: Option<String>, stats: AcpStreamStats },
+    Failed { reason: String, stats: AcpStreamStats },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpTurnPoll { Event(AcpTurnEvent), Finished(AcpTurnOutcome) }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpTurnError {
+    SessionAlreadyUsed,
+    DuplicateSubmit { idempotency_key: String },
+    InvalidCwd,
+    TimedOut { phase: &'static str, timeout: Duration },
+    Io(String),
+    Protocol(String),
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> (&str, usize) {
+    if text.len() <= max_bytes { return (text, 0); }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) { end -= 1; }
+    (&text[..end], text.len() - end)
+}
+
+fn bounded_string(text: &str, max_bytes: usize) -> String {
+    truncate_utf8(text, max_bytes).0.to_string()
+}
+
+#[derive(Debug, Default)]
+struct AcpInbox {
+    events: VecDeque<AcpTurnEvent>,
+    responses: HashMap<u64, Value>,
+    eof: bool,
+    turn_finished: bool,
+    session_id: Option<String>,
+    stats: AcpStreamStats,
+}
+
+impl AcpInbox {
+    fn push_text(&mut self, text: &str) {
+        if self.stats.retained_events >= MAX_RETAINED_EVENTS {
+            self.stats.dropped_events += 1;
+            self.stats.dropped_text_bytes += text.len() as u64;
+            return;
+        }
+        let remaining = MAX_RETAINED_TEXT_BYTES.saturating_sub(self.stats.retained_text_bytes);
+        if remaining == 0 {
+            self.stats.dropped_events += 1;
+            self.stats.dropped_text_bytes += text.len() as u64;
+            return;
+        }
+        let (kept, dropped) = truncate_utf8(text, remaining);
+        if kept.is_empty() {
+            self.stats.dropped_events += 1;
+            self.stats.dropped_text_bytes += text.len() as u64;
+            return;
+        }
+        self.stats.retained_events += 1;
+        self.stats.retained_text_bytes += kept.len();
+        self.stats.dropped_text_bytes += dropped as u64;
+        self.events.push_back(AcpTurnEvent::Text { text: kept.to_string(), truncated: dropped > 0 });
+    }
+
+    fn push_tool(&mut self, update: &Map<String, Value>) {
+        if self.stats.retained_events >= MAX_RETAINED_EVENTS {
+            self.stats.dropped_events += 1;
+            return;
+        }
+        let field = |key: &str| update.get(key).and_then(Value::as_str).map(|v| bounded_string(v, MAX_TOOL_FIELD_BYTES));
+        self.stats.retained_events += 1;
+        self.events.push_back(AcpTurnEvent::ToolStatus {
+            tool_call_id: field("toolCallId").unwrap_or_default(),
+            title: field("title"),
+            status: field("status"),
+        });
+    }
+}
+
+#[derive(Debug)]
+struct AcpShared {
+    inbox: Mutex<AcpInbox>,
+    ready: Condvar,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+}
+
+impl AcpShared {
+    fn new(stdin: Arc<Mutex<Option<ChildStdin>>>) -> Self {
+        Self { inbox: Mutex::new(AcpInbox::default()), ready: Condvar::new(), stdin }
+    }
+
+    fn reply_error(&self, id: &Value, code: i64, message: &str) {
+        let reply = json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}});
+        if let Ok(mut guard) = self.stdin.lock() {
+            if let Some(stdin) = guard.as_mut() {
+                if let Ok(mut line) = serde_json::to_string(&reply) {
+                    line.push('\n');
+                    let _ = stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush());
+                }
+            }
+        }
+    }
+
+    fn mark_eof(&self) {
+        self.inbox.lock().unwrap().eof = true;
+        self.ready.notify_all();
+    }
+
+    fn handle_message(&self, message: Value) {
+        let Some(object) = message.as_object() else { return; };
+        if let Some(method) = object.get("method").and_then(Value::as_str) {
+            if let Some(id) = object.get("id") {
+                if method == "session/request_permission" {
+                    self.inbox.lock().unwrap().stats.permission_requests_denied += 1;
+                    self.reply_error(id, PERMISSION_DENIED_CODE, "permission requests are not supported by this client");
+                } else {
+                    self.reply_error(id, METHOD_NOT_FOUND_CODE, "client method not supported");
+                }
+            } else if method == "session/update" {
+                self.record_update(object.get("params"));
+            }
+            return;
+        }
+        let Some(id) = object.get("id").and_then(Value::as_u64) else { return; };
+        if id != SESSION_NEW_ID && id != PROMPT_ID { return; }
+        let mut inbox = self.inbox.lock().unwrap();
+        if id == PROMPT_ID { inbox.turn_finished = true; }
+        inbox.responses.insert(id, message);
+        self.ready.notify_all();
+    }
+
+    fn record_update(&self, params: Option<&Value>) {
+        let Some(params) = params.and_then(Value::as_object) else { return; };
+        let Some(update) = params.get("update").and_then(Value::as_object) else { return; };
+        let mut inbox = self.inbox.lock().unwrap();
+        let Some(expected) = inbox.session_id.as_deref() else { return; };
+        if inbox.turn_finished || params.get("sessionId").and_then(Value::as_str) != Some(expected) { return; }
+        match update.get("sessionUpdate").and_then(Value::as_str) {
+            Some("agent_message_chunk") => {
+                let content = update.get("content").and_then(Value::as_object);
+                let text = content
+                    .filter(|c| c.get("type").and_then(Value::as_str) == Some("text"))
+                    .and_then(|c| c.get("text"))
+                    .and_then(Value::as_str);
+                if let Some(text) = text { inbox.push_text(text); }
+            }
+            Some("tool_call") | Some("tool_call_update") => inbox.push_tool(update),
+            _ => {}
+        }
+    }
+}
+
 /// A persistent ACP v1 session over one stdio child.
 ///
 /// A successful [`AcpSession::start`] keeps the initialized child and its
@@ -200,10 +381,18 @@ pub fn initialize(
 pub struct AcpSession {
     pid: u32,
     child: Mutex<Child>,
-    stdin: Mutex<Option<ChildStdin>>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    shared: Arc<AcpShared>,
+    turn: Mutex<TurnGate>,
     initialization: AcpInitialization,
     exit: Mutex<Option<i32>>,
     reader: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+#[derive(Debug, Default)]
+struct TurnGate {
+    used: bool,
+    idempotency_key: Option<String>,
 }
 
 fn exit_code(status: ExitStatus) -> i32 {
@@ -275,6 +464,9 @@ impl AcpSession {
             )));
         }
 
+        let stdin = Arc::new(Mutex::new(Some(stdin)));
+        let shared = Arc::new(AcpShared::new(Arc::clone(&stdin)));
+        let reader_shared = Arc::clone(&shared);
         let (sender, receiver) = mpsc::channel();
         let reader = std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
@@ -285,12 +477,20 @@ impl AcpSession {
                 Err(error) => Err(format!("cannot read reply: {error}")),
             };
             let _ = sender.send(first);
-            // Keep the pipe drained so a live child never blocks on stdout.
+            // Keep draining stdout, routing turn updates and answering server
+            // requests fail-closed so a live child never blocks on the pipe.
             loop {
-                let mut ignored = String::new();
-                match reader.read_line(&mut ignored) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => {
+                        reader_shared.mark_eof();
+                        break;
+                    }
+                    Ok(_) => {
+                        if let Ok(message) = serde_json::from_str::<Value>(&line) {
+                            reader_shared.handle_message(message);
+                        }
+                    }
                 }
             }
         });
@@ -310,13 +510,15 @@ impl AcpSession {
             Ok(initialization) => Ok(Self {
                 pid,
                 child: Mutex::new(child),
-                stdin: Mutex::new(Some(stdin)),
+                stdin,
+                shared,
+                turn: Mutex::new(TurnGate::default()),
                 initialization,
                 exit: Mutex::new(None),
                 reader: Mutex::new(Some(reader)),
             }),
             Err(error) => {
-                drop(stdin);
+                let _ = shared.stdin.lock().unwrap().take();
                 kill_and_wait_child(&mut child);
                 let _ = reader.join();
                 Err(error)
@@ -357,6 +559,57 @@ impl AcpSession {
 
     pub fn is_alive(&self) -> bool {
         self.poll_exit().is_none()
+    }
+
+    fn write_json(&self, value: &Value) -> Result<(), String> {
+        let mut line = serde_json::to_string(value).map_err(|error| format!("cannot encode request: {error}"))?;
+        line.push('\n');
+        let mut guard = self.stdin.lock().map_err(|_| "child stdin lock is poisoned".to_string())?;
+        let stdin = guard.as_mut().ok_or_else(|| "ACP child stdin is closed".to_string())?;
+        stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush()).map_err(|error| format!("cannot write request: {error}"))
+    }
+
+    fn wait_response(&self, id: u64, phase: &'static str, timeout: Duration) -> Result<Value, AcpTurnError> {
+        let deadline = Instant::now() + timeout;
+        let mut inbox = self.shared.inbox.lock().unwrap();
+        loop {
+            if let Some(response) = inbox.responses.remove(&id) { return Ok(response); }
+            if inbox.eof { return Err(AcpTurnError::Protocol("ACP child closed stdout before replying".into())); }
+            let now = Instant::now();
+            if now >= deadline { return Err(AcpTurnError::TimedOut { phase, timeout }); }
+            inbox = self.shared.ready.wait_timeout(inbox, deadline - now).unwrap().0;
+        }
+    }
+
+    /// Start the one prompt turn allowed on this session: `session/new` with an
+    /// absolute cwd, then exactly one `session/prompt` with one text block. A
+    /// duplicate or later submit is refused locally and writes nothing.
+    pub fn start_turn(&self, cwd: &Path, text: &str, idempotency_key: Option<&str>, timeout: Duration) -> Result<AcpPromptTurn<'_>, AcpTurnError> {
+        if !cwd.is_absolute() { return Err(AcpTurnError::InvalidCwd); }
+        let cwd = cwd.to_str().ok_or(AcpTurnError::InvalidCwd)?;
+        let key = idempotency_key.map(str::to_string);
+        {
+            let mut gate = self.turn.lock().unwrap();
+            if gate.used {
+                if let (Some(requested), Some(stored)) = (&key, &gate.idempotency_key) {
+                    if requested == stored { return Err(AcpTurnError::DuplicateSubmit { idempotency_key: requested.clone() }); }
+                }
+                return Err(AcpTurnError::SessionAlreadyUsed);
+            }
+            gate.used = true;
+            gate.idempotency_key = key;
+        }
+        if self.poll_exit().is_some() { return Err(AcpTurnError::Protocol("ACP session child is not alive".into())); }
+        let request = json!({"jsonrpc": "2.0", "id": SESSION_NEW_ID, "method": "session/new", "params": {"cwd": cwd, "mcpServers": []}});
+        self.write_json(&request).map_err(AcpTurnError::Io)?;
+        let response = self.wait_response(SESSION_NEW_ID, "session/new", timeout)?;
+        if let Some(message) = rpc_error_message(&response) { return Err(AcpTurnError::Protocol(format!("session/new failed: {message}"))); }
+        let session_id = response.get("result").and_then(Value::as_object).and_then(|r| r.get("sessionId")).and_then(Value::as_str)
+            .filter(|v| !v.is_empty()).ok_or_else(|| AcpTurnError::Protocol("session/new reply has no sessionId".into()))?.to_string();
+        self.shared.inbox.lock().unwrap().session_id = Some(session_id.clone());
+        let request = json!({"jsonrpc": "2.0", "id": PROMPT_ID, "method": "session/prompt", "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": text}]}});
+        self.write_json(&request).map_err(AcpTurnError::Io)?;
+        Ok(AcpPromptTurn { session: self, session_id, cancel_requested: false, cancel_sent: false, outcome: None })
     }
 
     fn finish_reader(&self) {
@@ -400,6 +653,91 @@ impl AcpSession {
         *self.exit.lock().unwrap() = Some(code);
         self.finish_reader();
         code
+    }
+}
+
+pub struct AcpPromptTurn<'a> {
+    session: &'a AcpSession,
+    session_id: String,
+    cancel_requested: bool,
+    cancel_sent: bool,
+    outcome: Option<AcpTurnOutcome>,
+}
+
+fn rpc_error_message(response: &Value) -> Option<String> {
+    let error = response.get("error")?;
+    let code = error.get("code").and_then(Value::as_i64).map_or_else(|| "unknown".to_string(), |c| c.to_string());
+    let message = error.get("message").and_then(Value::as_str).unwrap_or("no message");
+    Some(bounded_string(&format!("JSON-RPC error {code}: {message}"), MAX_ERROR_BYTES))
+}
+
+fn outcome_from_response(response: &Value, cancel_requested: bool, stats: AcpStreamStats) -> AcpTurnOutcome {
+    if let Some(reason) = rpc_error_message(response) { return AcpTurnOutcome::Failed { reason, stats }; }
+    let Some(result) = response.get("result").and_then(Value::as_object) else {
+        return AcpTurnOutcome::Failed { reason: "prompt response has no result object".into(), stats };
+    };
+    let Some(stop_reason) = result.get("stopReason").and_then(Value::as_str) else {
+        return AcpTurnOutcome::Failed { reason: "prompt response has no stopReason".into(), stats };
+    };
+    let stop_reason = bounded_string(stop_reason, MAX_TOOL_FIELD_BYTES);
+    if cancel_requested || stop_reason == "cancelled" {
+        AcpTurnOutcome::Cancelled { stop_reason: Some(stop_reason), stats }
+    } else {
+        AcpTurnOutcome::Completed { stop_reason, stats }
+    }
+}
+
+impl<'a> AcpPromptTurn<'a> {
+    pub fn session_id(&self) -> &str { &self.session_id }
+
+    /// Wait for the next streamed event or final outcome, events always first.
+    pub fn next(&mut self, timeout: Duration) -> Result<AcpTurnPoll, AcpTurnError> {
+        let deadline = Instant::now() + timeout;
+        let mut inbox = self.session.shared.inbox.lock().unwrap();
+        loop {
+            if let Some(event) = inbox.events.pop_front() { return Ok(AcpTurnPoll::Event(event)); }
+            if self.outcome.is_none() {
+                if let Some(response) = inbox.responses.remove(&PROMPT_ID) {
+                    self.outcome = Some(outcome_from_response(&response, self.cancel_requested, inbox.stats));
+                } else if inbox.eof {
+                    self.outcome = Some(AcpTurnOutcome::Failed {
+                        reason: "ACP child disconnected before prompt response; outcome uncertain".into(),
+                        stats: inbox.stats,
+                    });
+                }
+            }
+            if let Some(outcome) = &self.outcome { return Ok(AcpTurnPoll::Finished(outcome.clone())); }
+            let now = Instant::now();
+            if now >= deadline { return Err(AcpTurnError::TimedOut { phase: "prompt", timeout }); }
+            inbox = self.session.shared.ready.wait_timeout(inbox, deadline - now).unwrap().0;
+        }
+    }
+
+    /// Drain events until the final outcome arrives or the timeout expires.
+    pub fn finish(mut self, timeout: Duration) -> Result<AcpTurnOutcome, AcpTurnError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match self.next(remaining)? {
+                AcpTurnPoll::Event(_) => {}
+                AcpTurnPoll::Finished(outcome) => return Ok(outcome),
+            }
+        }
+    }
+
+    /// Send at most one `session/cancel` for the active session. Returns true
+    /// when written; false is a safe no-op after cancel, response or EOF.
+    pub fn cancel(&mut self) -> Result<bool, AcpTurnError> {
+        if self.cancel_sent || self.outcome.is_some() { return Ok(false); }
+        {
+            let inbox = self.session.shared.inbox.lock().unwrap();
+            if inbox.responses.contains_key(&PROMPT_ID) || inbox.eof { return Ok(false); }
+        }
+        let notification = json!({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": self.session_id}});
+        self.session.write_json(&notification).map_err(AcpTurnError::Io)?;
+        self.cancel_sent = true;
+        self.cancel_requested = true;
+        Ok(true)
     }
 }
 
@@ -760,5 +1098,164 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(300));
         assert!(started.elapsed() < Duration::from_secs(2), "timeout did not fire promptly: {:?}", started.elapsed());
         assert_child_gone(&pidfile);
+    }
+
+    const T5: Duration = Duration::from_secs(5);
+    fn request_lines(pidfile: &Path) -> Vec<String> {
+        fs::read_to_string(pidfile.with_extension("pid.requests")).unwrap_or_default().lines().map(str::to_string).collect()
+    }
+    fn count_method(lines: &[String], method: &str) -> usize {
+        let needle = format!("\"method\":\"{method}\"");
+        lines.iter().filter(|line| line.contains(&needle)).count()
+    }
+    fn start_mode(label: &str, mode: &str) -> (TempDir, AcpSession, PathBuf) {
+        let dir = TempDir::new(label);
+        let (mut command, pidfile) = fixture_command(&dir.0, mode);
+        (dir, AcpSession::start(&mut command, T5).unwrap(), pidfile)
+    }
+    fn close(session: &AcpSession, pidfile: &Path) { session.terminate_and_reap(); assert_child_gone(pidfile); }
+    fn text_event(text: String) -> AcpTurnEvent { AcpTurnEvent::Text { text, truncated: false } }
+    fn tool_event(id: &str, status: &str) -> AcpTurnEvent {
+        AcpTurnEvent::ToolStatus { tool_call_id: id.into(), title: Some("read_file".into()), status: Some(status.into()) }
+    }
+    fn drive_turn(turn: &mut AcpPromptTurn<'_>, secs: u64) -> (Vec<AcpTurnEvent>, AcpTurnOutcome) {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        let mut events = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match turn.next(remaining).unwrap() {
+                AcpTurnPoll::Event(event) => events.push(event),
+                AcpTurnPoll::Finished(outcome) => return (events, outcome),
+            }
+        }
+    }
+
+    #[test]
+    fn turn_streams_in_order_refuses_duplicate_and_advertises_no_client_fs() {
+        let (dir, session, pidfile) = start_mode("turn_valid", "valid");
+        let pid = session.pid();
+        let mut turn = session.start_turn(&dir.0, "hello prompt", Some("ui-1"), T5).unwrap();
+        let (events, outcome) = drive_turn(&mut turn, 5);
+        assert_eq!(events, vec![
+            text_event(format!("chunk-{pid}-a ")), tool_event(&format!("tool-{pid}"), "pending"),
+            text_event(format!("chunk-{pid}-b")), tool_event(&format!("tool-{pid}"), "completed"),
+        ]);
+        let AcpTurnOutcome::Completed { stop_reason, stats } = outcome else { panic!("{outcome:?}") };
+        assert_eq!(stop_reason, "end_turn");
+        assert_eq!((stats.retained_events, stats.retained_text_bytes), (4, format!("chunk-{pid}-a ").len() + format!("chunk-{pid}-b").len()));
+        assert_eq!((stats.dropped_text_bytes, stats.dropped_events, stats.permission_requests_denied), (0, 0, 0));
+        assert_eq!(turn.session_id(), format!("sess-{pid}"));
+        assert_eq!(
+            session.start_turn(&dir.0, "again", Some("ui-1"), Duration::from_secs(1)).err(),
+            Some(AcpTurnError::DuplicateSubmit { idempotency_key: "ui-1".into() })
+        );
+        assert_eq!(session.start_turn(&dir.0, "again", Some("other"), Duration::from_secs(1)).err(), Some(AcpTurnError::SessionAlreadyUsed));
+        assert_eq!(session.start_turn(&dir.0, "again", None, Duration::from_secs(1)).err(), Some(AcpTurnError::SessionAlreadyUsed));
+        let lines = request_lines(&pidfile);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!((count_method(&lines, "initialize"), count_method(&lines, "session/new"), count_method(&lines, "session/prompt")), (1, 1, 1));
+        let cwd = dir.0.to_str().unwrap();
+        assert!(lines[0].contains("\"clientCapabilities\":{}") && lines[1].contains(&format!("\"cwd\":\"{cwd}\"")) && lines[1].contains("\"mcpServers\":[]"));
+        assert!(lines[2].contains(&format!("\"sessionId\":\"sess-{pid}\"")) && lines[2].contains("\"text\":\"hello prompt\""));
+        for line in &lines {
+            for bad in ["\"fs\":", "\"terminal\":", "readTextFile", "writeTextFile", "createTerminal", "request_permission"] {
+                assert!(!line.contains(bad), "forbidden client capability {bad} in {line}");
+            }
+        }
+        close(&session, &pidfile);
+    }
+
+    #[test]
+    fn concurrent_sessions_keep_events_and_ids_isolated() {
+        let (dir_a, session_a, pidfile_a) = start_mode("conc_a", "concurrent");
+        let (dir_b, session_b, pidfile_b) = start_mode("conc_b", "concurrent");
+        let (pid_a, pid_b) = (session_a.pid(), session_b.pid());
+        let mut turn_a = session_a.start_turn(&dir_a.0, "prompt-a", Some("a"), T5).unwrap();
+        let mut turn_b = session_b.start_turn(&dir_b.0, "prompt-b", Some("b"), T5).unwrap();
+        let ((events_a, outcome_a), (events_b, outcome_b)) = std::thread::scope(|scope| {
+            let a = scope.spawn(|| drive_turn(&mut turn_a, 5));
+            let b = scope.spawn(|| drive_turn(&mut turn_b, 5));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        let text_of = |events: &[AcpTurnEvent]| events.iter().filter_map(|e| match e { AcpTurnEvent::Text { text, .. } => Some(text.clone()), _ => None }).collect::<Vec<_>>();
+        assert_eq!(text_of(&events_a), vec![format!("chunk-{pid_a}-a "), format!("chunk-{pid_a}-b")]);
+        assert_eq!(text_of(&events_b), vec![format!("chunk-{pid_b}-a "), format!("chunk-{pid_b}-b")]);
+        for outcome in [&outcome_a, &outcome_b] {
+            let AcpTurnOutcome::Completed { stop_reason, .. } = outcome else { panic!("{outcome:?}") };
+            assert_eq!(stop_reason, "end_turn");
+        }
+        assert_ne!(turn_a.session_id(), turn_b.session_id());
+        close(&session_a, &pidfile_a);
+        close(&session_b, &pidfile_b);
+    }
+
+    #[test]
+    fn cancel_sends_one_session_cancel_and_returns_cancelled_outcome() {
+        let (dir, session, pidfile) = start_mode("turn_cancel", "cancel_wait");
+        let mut turn = session.start_turn(&dir.0, "long prompt", Some("cancel-1"), T5).unwrap();
+        assert_eq!(turn.next(T5).unwrap(), AcpTurnPoll::Event(text_event("partial".into())));
+        assert_eq!((turn.cancel().unwrap(), turn.cancel().unwrap()), (true, false));
+        let (events, outcome) = drive_turn(&mut turn, 5);
+        assert!(events.is_empty());
+        let AcpTurnOutcome::Cancelled { stop_reason, .. } = outcome else { panic!("{outcome:?}") };
+        assert_eq!(stop_reason.as_deref(), Some("cancelled"));
+        assert_eq!(turn.cancel().unwrap(), false);
+        assert!(process_exists(session.pid()), "cancelled turn killed its live child");
+        let lines = request_lines(&pidfile);
+        assert_eq!((count_method(&lines, "session/cancel"), count_method(&lines, "session/prompt")), (1, 1), "{lines:?}");
+        assert_eq!(session.start_turn(&dir.0, "second", Some("cancel-2"), T5).err(), Some(AcpTurnError::SessionAlreadyUsed));
+        assert_eq!(count_method(&request_lines(&pidfile), "session/prompt"), 1);
+        close(&session, &pidfile);
+        assert_eq!(fs::read_to_string(pidfile.with_extension("pid.initializes")).unwrap_or_default().lines().count(), 1);
+    }
+
+    #[test]
+    fn large_output_is_bounded_with_exact_dropped_accounting() {
+        let (dir, session, pidfile) = start_mode("turn_large", "large");
+        let mut turn = session.start_turn(&dir.0, "large prompt", Some("large-1"), T5).unwrap();
+        let (events, outcome) = drive_turn(&mut turn, 10);
+        let retained: usize = events.iter().map(|e| if let AcpTurnEvent::Text { text, .. } = e { text.len() } else { 0 }).sum();
+        let truncated = events.iter().filter(|e| matches!(e, AcpTurnEvent::Text { truncated: true, .. })).count();
+        assert_eq!((events.len(), retained, truncated), (MAX_RETAINED_EVENTS, MAX_RETAINED_TEXT_BYTES, 1));
+        let AcpTurnOutcome::Completed { stop_reason, stats } = outcome else { panic!("{outcome:?}") };
+        assert_eq!(stop_reason, "end_turn");
+        assert_eq!((stats.retained_events, stats.retained_text_bytes), (MAX_RETAINED_EVENTS, MAX_RETAINED_TEXT_BYTES));
+        assert_eq!(stats.dropped_text_bytes, 200 * 129 - MAX_RETAINED_TEXT_BYTES as u64);
+        assert_eq!(stats.dropped_events, (200 - MAX_RETAINED_EVENTS) as u64);
+        assert_eq!(count_method(&request_lines(&pidfile), "session/prompt"), 1);
+        close(&session, &pidfile);
+    }
+
+    #[test]
+    fn permission_request_is_denied_fail_closed_and_turn_completes() {
+        let (dir, session, pidfile) = start_mode("turn_permission", "permission");
+        let mut turn = session.start_turn(&dir.0, "needs permission", Some("perm-1"), T5).unwrap();
+        let (events, outcome) = drive_turn(&mut turn, 5);
+        assert_eq!(events, vec![text_event("denied".into())]);
+        let AcpTurnOutcome::Completed { stop_reason, stats } = outcome else { panic!("{outcome:?}") };
+        assert_eq!((stop_reason.as_str(), stats.permission_requests_denied), ("end_turn", 1));
+        let reply_text = fs::read_to_string(pidfile.with_extension("pid.permission")).unwrap();
+        let reply: Value = serde_json::from_str(reply_text.trim()).unwrap();
+        assert_eq!((reply["id"].clone(), reply["error"]["code"].clone()), (json!("perm-1"), json!(PERMISSION_DENIED_CODE)));
+        assert!(reply.get("result").is_none() && !reply_text.contains("allow"), "client approved: {reply_text}");
+        close(&session, &pidfile);
+    }
+
+    #[test]
+    fn disconnect_mid_turn_is_uncertain_and_never_replays() {
+        let (dir, session, pidfile) = start_mode("turn_disconnect", "disconnect");
+        let pid = session.pid();
+        let mut turn = session.start_turn(&dir.0, "drop mid-turn", Some("drop-1"), T5).unwrap();
+        let (events, outcome) = drive_turn(&mut turn, 5);
+        assert_eq!(events, vec![text_event("partial".into())]);
+        let AcpTurnOutcome::Failed { reason, .. } = outcome else { panic!("{outcome:?}") };
+        assert!(reason.contains("disconnected") && reason.contains("uncertain"), "{reason}");
+        assert_eq!(session.start_turn(&dir.0, "replay", Some("drop-2"), T5).err(), Some(AcpTurnError::SessionAlreadyUsed));
+        let lines = request_lines(&pidfile);
+        assert_eq!((count_method(&lines, "session/new"), count_method(&lines, "session/prompt")), (1, 1), "{lines:?}");
+        assert_eq!(session.pid(), pid);
+        assert_eq!(fs::read_to_string(pidfile.with_extension("pid.initializes")).unwrap_or_default().lines().count(), 1);
+        close(&session, &pidfile);
+        assert_eq!(count_method(&request_lines(&pidfile), "session/prompt"), 1);
     }
 }
