@@ -19,7 +19,7 @@ printf '1\n' >> "$pidfile.initializes"
 id=$(printf '%s\n' "$request" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*\([^,}]*\).*/\1/p')
 [ -n "$id" ] || id=1
 case "$mode" in
-  advertised)
+  advertised|chat|chat_cancel|auth_required|auth_required_on_prompt)
     printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true},"mcpCapabilities":{"http":true},"sessionCapabilities":{"list":{}},"auth":{"logout":{}}},"agentInfo":{"name":"acp-fixture","version":"1.0.0"}}}\n' "$id"
     ;;
   minimal)
@@ -84,22 +84,26 @@ while IFS= read -r line || exit 0; do
       case "$mode" in
         advertised)
           printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"acp-session-fixture","configOptions":[{"id":"model","type":"select","currentValue":"fixture","options":[]}]}}\n' "$reqid" ;;
-        valid|concurrent|cancel_wait|large|permission|permission_twice|permission_cancel|permission_disconnect|disconnect)
+        auth_required)
+          printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Authentication required"}}\n' "$reqid" ;;
+        valid|concurrent|cancel_wait|large|permission|permission_twice|permission_cancel|permission_disconnect|disconnect|chat|chat_cancel|auth_required_on_prompt)
           printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-%s"}}\n' "$reqid" "$$" ;;
       esac
       ;;
     *'"method":"session/cancel"'*)
-      case "$mode" in cancel_wait) reply_prompt "$prompt_id" cancelled ;; esac
+      case "$mode" in cancel_wait|chat_cancel) reply_prompt "$prompt_id" cancelled ;; esac
       ;;
     *'"method":"session/prompt"'*)
       case "$mode" in
-        valid|concurrent)
+        valid|concurrent|chat)
           chunk "chunk-$$-a "
           emit "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"tool-$$\",\"title\":\"read_file\",\"status\":\"pending\"}"
           chunk "chunk-$$-b"
           emit "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"tool-$$\",\"title\":\"read_file\",\"status\":\"completed\"}"
           reply_prompt "$reqid" end_turn ;;
-        cancel_wait) prompt_id=$reqid; chunk partial ;;
+        cancel_wait|chat_cancel) prompt_id=$reqid; chunk partial ;;
+        auth_required_on_prompt)
+          printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"Authentication required"}}\n' "$reqid" ;;
         large)
           xs=$(printf '%0129d' 0 | tr '0' 'x')
           i=0
