@@ -87,6 +87,7 @@ mod session_continuation;
 mod session_resume;
 mod sessions;
 mod setup;
+mod shared_requests;
 mod skills;
 mod task_resources;
 mod tasks;

@@ -1874,6 +1874,12 @@ fn route_team_participant(
                     .as_secs_f64(),
             )
         }
+        Some((run, _))
+            if method == "GET"
+                && path.starts_with(&format!("/v1/teams/{run}/shared-requests/")) =>
+        {
+            crate::shared_requests::route_read(method, path, team_state)
+        }
         _ => (403, json!({"error":"forbidden"})),
     }
 }

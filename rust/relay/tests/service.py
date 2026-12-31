@@ -5440,6 +5440,109 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertNotIn('error', response)
         self.assertIn('mcp echo', json.dumps(response))
 
+    # --- #945 owner shared requests ---
+    def _shared_count(self):
+        db_path = Path(self.tmp.name) / 'teams.sqlite3'
+        with sqlite3.connect(db_path) as db:
+            exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='shared_requests'").fetchone()
+            return db.execute('SELECT COUNT(*) FROM shared_requests').fetchone()[0] if exists else 0
+
+    def _mint(self, run_id, participant):
+        status, minted = self.request('POST', '/v1/teams/' + run_id + '/credentials', {'participantId': participant})
+        self.assertEqual(status, 201, minted)
+        return minted['token']
+
+    def test_shared_request_unicode_round_trip_and_revision(self):
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        run_id = store.create_run('Shared request', 'lead', [{'id': 'codex', 'agentId': 'echo'}])['id']
+        base = '/v1/teams/' + run_id + '/shared-requests'
+        text = '  leading emoji \U0001F680 combining e\u0301 RTL \u0645\u0631\u062D\u0628\u0627\t tabbed\nsecond line trailing  \n'
+        status, created = self.request('POST', base, {'text': text})
+        self.assertEqual(status, 201, created)
+        self.assertNotIn(text.strip(), json.dumps(created))
+        self.assertEqual(created['revision'], 1)
+        self.assertTrue(created['reference'].endswith('/shared-requests/' + created['id']))
+        status, got = self.request('GET', base + '/' + created['id'])
+        self.assertEqual(status, 200, got)
+        self.assertEqual(got['author'], 'owner')
+        self.assertEqual(got['authorKind'], 'owner')
+        self.assertEqual(got['currentRevision']['text'], text)
+        self.assertEqual(got['revisions'][0]['text'], text)
+        revised = ' corrected\nwording '
+        status, rev = self.request('POST', base + '/' + created['id'] + '/revisions', {'text': revised})
+        self.assertEqual(status, 201, rev)
+        self.assertEqual(rev['revision'], 2)
+        self.assertEqual(rev['previousRevisionId'], created['revisionId'])
+        self.assertNotIn(revised.strip(), json.dumps(rev))
+        status, got = self.request('GET', base + '/' + created['id'])
+        self.assertEqual([r['text'] for r in got['revisions']], [text, revised])
+        self.assertEqual(got['revisions'][1]['previousRevisionId'], created['revisionId'])
+        self.assertEqual(got['currentRevision']['revision'], 2)
+        self.assertEqual(got['currentRevision']['text'], revised)
+        status, lst = self.request('GET', base + '/' + created['id'] + '/revisions')
+        self.assertEqual(status, 200)
+        self.assertEqual([r['text'] for r in lst['revisions']], [text, revised])
+        # artifact/event surface the compact reference, never the text
+        with sqlite3.connect(Path(self.tmp.name) / 'teams.sqlite3') as db:
+            arts = db.execute("SELECT actor,kind,uri FROM artifacts WHERE run_id=?", (run_id,)).fetchall()
+            ev_bodies = [r[0] for r in db.execute("SELECT body FROM events WHERE run_id=? AND kind='artifact'", (run_id,))]
+        self.assertTrue(any(a[0] == 'owner' and a[1] == 'owner_request' and a[2] == created['reference'] for a in arts), arts)
+        self.assertTrue(ev_bodies and all(text not in b and revised not in b for b in ev_bodies), ev_bodies)
+        for bad in ({}, {'text': ''}, {'text': 3}, {'author': 'codex', 'text': 'x'}, {'actor': 'owner', 'text': 'x'}, {'authorKind': 'owner', 'text': 'x'}, {'runId': run_id, 'text': 'x'}, {'messages': ['x'], 'text': 'x'}):
+            self.assertEqual(self.request('POST', base, bad)[0], 400, bad)
+        self.assertEqual(self._shared_count(), 1)
+
+    def test_shared_request_participant_refused_and_no_auto_publish(self):
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        run_id = store.create_run('No auto publish', 'lead', [{'id': 'codex', 'agentId': 'echo'}])['id']
+        base = '/v1/teams/' + run_id + '/shared-requests'
+        self.assertEqual(self._shared_count(), 0)
+        status, _ = self.request('POST', '/v1/teams/' + run_id + '/messages', {'recipientId': 'codex', 'body': 'ordinary message'})
+        self.assertEqual(status, 200)
+        self.assertEqual(self._shared_count(), 0)
+        codex = self._mint(run_id, 'codex')
+        self.assertEqual(self.request('POST', base, {'text': 'forged owner text'}, token=codex)[0], 403)
+        status, created = self.request('POST', base, {'text': 'owner original'})
+        self.assertEqual(status, 201, created)
+        self.assertEqual(self.request('POST', base + '/' + created['id'] + '/revisions', {'text': 'forged revision'}, token=codex)[0], 403)
+        self.assertEqual(self.request('POST', base + '/' + created['id'] + '/revisions', {'text': 'x', 'author': 'codex'})[0], 400)
+        # participant read of same run allowed
+        status, got = self.request('GET', base + '/' + created['id'], token=codex)
+        self.assertEqual(status, 200, got)
+        self.assertEqual(got['currentRevision']['text'], 'owner original')
+        status, view = self.request('GET', '/v1/teams/' + run_id, token=codex)
+        self.assertEqual(status, 200, view)
+        self.assertTrue(any(a.get('uri') == got['reference'] for a in view['team']['artifacts']), view)
+        # agent quoting owner text stays an agent-attributed message, no new shared row
+        assignment_id = store.assign(run_id, 'lead', 'codex', 'Quote fixture')
+        status, sent = self.request('POST', '/v1/teams/' + run_id + '/messages', {'recipientId': 'lead', 'body': 'owner original', 'assignmentId': assignment_id}, token=codex)
+        self.assertEqual(status, 200, sent)
+        quoted = [e for e in sent['team']['events'] if e['body'] == 'owner original']
+        self.assertTrue(quoted and all(e['actor'] == 'codex' for e in quoted), sent)
+        self.assertEqual(self._shared_count(), 1)
+
+    def test_shared_request_cross_run_and_closed(self):
+        store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
+        run_a = store.create_run('Run A', 'lead', [{'id': 'codex', 'agentId': 'echo'}])['id']
+        run_b = store.create_run('Run B', 'lead', [{'id': 'codex', 'agentId': 'echo'}])['id']
+        base_a = '/v1/teams/' + run_a + '/shared-requests'
+        base_b = '/v1/teams/' + run_b + '/shared-requests'
+        status, created = self.request('POST', base_a, {'text': 'run A text'})
+        self.assertEqual(status, 201, created)
+        rid = created['id']
+        self.assertEqual(self.request('GET', base_b + '/' + rid)[0], 404)
+        self.assertEqual(self.request('POST', base_b + '/' + rid + '/revisions', {'text': 'cross'})[0], 404)
+        token_b = self._mint(run_b, 'codex')
+        self.assertEqual(self.request('GET', base_a + '/' + rid, token=token_b)[0], 403)
+        self.assertEqual(self.request('POST', '/v1/teams/no-such-run/shared-requests', {'text': 'x'})[0], 404)
+        self.assertEqual(self.request('GET', base_a + '/missing')[0], 404)
+        self.assertEqual(self.request('POST', '/v1/teams/' + run_a + '/close', {'summary': 'Done'})[0], 200)
+        self.assertEqual(self.request('POST', base_a, {'text': 'too late'})[0], 409)
+        self.assertEqual(self.request('POST', base_a + '/' + rid + '/revisions', {'text': 'too late'})[0], 409)
+        status, got = self.request('GET', base_a + '/' + rid)
+        self.assertEqual(status, 200, got)
+        self.assertEqual(got['currentRevision']['text'], 'run A text')
+
 
 LEGACY_SECRET = 'synthetic-legacy-token-D1-702-marker'
 LEGACY_DEFAULT = {'profile': 'medium', 'mode': 'balanced', 'concurrency': 3,
