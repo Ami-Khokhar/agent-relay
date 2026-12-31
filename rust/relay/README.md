@@ -691,6 +691,12 @@ contentType — never a body) into the worker input. The manifest counts
 toward the encoded-size validation at preview, admission and dispatch, and
 consumer grants are revoked when the task reaches a terminal state.
 
+`POST /v1/workflows/{id}/steps/{stepId}/retry` retries a single failed or
+cancelled workflow step and unblocks its skipped downstream dependents without
+re-running completed steps. Failed, skipped, and cancelled steps in
+`GET /v1/workflows/{id}` include a `recovery` block with `reason`, `retrySafe`,
+`nextAction`, `completedStepsPreserved`, and `affectedDependents`.
+
 `POST /v1/workflows/preview` runs the same preview across every step of a
 workflow spec before creating a run or launching any worker. It returns
 `canRun`, `blockedSteps`, `externalTransfers`, per-step sizing/restrictions/
