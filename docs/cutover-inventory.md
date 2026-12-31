@@ -118,8 +118,8 @@ moves without this document changing with it.
 
 - **Current command:** in compatibility mode `~/.local/bin/agent-relay` runs `src/cli.py` with `info`,
   `doorway-pin`, `sessions`, `preferences`, `status`, `history`, `usage`,
-  `inbox`.
-- **Rust replacement:** the `agent-relay` binary has all eight, plus `serve`,
+  `inbox`, `tasks`.
+- **Rust replacement:** the `agent-relay` binary has all nine, plus `serve`,
   `mcp`, `setup`, `inspect`, `release`, `console`, `doorway`, `diagnose`.
   `diagnose` reports caller connectivity, daemon health and one worker's
   readiness with a safe next action; it never starts a relay by itself. `setup`
