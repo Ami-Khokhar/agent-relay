@@ -1053,3 +1053,11 @@ remain maintainer responsibilities.
 **Decision:** Projects are rows in `teams.sqlite3` keyed by a stable ID (caller-supplied or generated), scoped to the local `owner`, with `name`, optional `parent_id`, and timestamps. Owner-only routes create, list, read, rename and move them. Reads compute a display path from the parent chain and return the IDs along it. Moves reject self-parenting, descendant cycles and parents owned by another scope. Flat `projectId` values already present in `events.sqlite3` or `peers.sqlite3` stay readable as legacy root projects and usable as parents without rewriting those stores. Nesting is a display placement and grants no permission.
 
 **Consequence:** Later project participants, decisions and composer views reuse these stable IDs and parent paths. A project cannot grant a participant access to a parent or sibling, and no new agent tools are introduced by placement.
+
+## Project participants are explicit memberships with project-scoped credentials and references
+
+**Context:** #1009 needed projects to move between empty, solo, peer and team use without a lead or team role, and without rewriting history or inheriting team access. Removing a member has to stop later reads and deliveries.
+
+**Decision:** Membership lives in `project_participants`; adding a member mints a hashed project-scoped credential in `project_credentials`, and removing deletes both rows without touching decisions, threads, authors, links or deliveries. A credential reaches only its own project's read and inbox routes. The owner sends explicit project deliveries to one or all current participants. Team runs and sessions are attached as `project_links` references only: linking validates the referenced ID, grants no access to it, and does not alter team execution, dispatch, messages or permissions.
+
+**Consequence:** Membership changes preserve existing record IDs and wording. A removed member's old credential is refused on project and inbox reads, broadcast deliveries exclude removed members, and separately authorized team access still works when project membership is removed. No sibling, parent or linked resource becomes implicitly visible.

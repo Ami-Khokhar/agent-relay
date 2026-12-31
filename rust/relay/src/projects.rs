@@ -26,7 +26,7 @@ fn now() -> Result<f64, (u16, Value)> {
         .map_err(|_| err(500, "internal_error"))
 }
 
-fn open_database(state: &Path, create: bool) -> Result<Option<Connection>, (u16, Value)> {
+pub(crate) fn open_database(state: &Path, create: bool) -> Result<Option<Connection>, (u16, Value)> {
     let path = state.join("teams.sqlite3");
     if !create {
         if !path.exists() {
