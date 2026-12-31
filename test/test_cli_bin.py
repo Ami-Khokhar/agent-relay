@@ -371,6 +371,39 @@ class SetupPrintsArtifactsTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("self-test passed", result.stdout)
 
+    def test_native_setup_works_without_python_and_python_flag_rejects_missing_python(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = os.path.join(os.path.realpath(tmp), "checkout")
+            shutil.copytree(os.path.join(ROOT, "config"), os.path.join(checkout, "config"))
+            no_python_bin = os.path.join(tmp, "bin")
+            os.makedirs(no_python_bin)
+            for tool in ("bash", "cat", "cp", "dirname", "grep", "ln", "mkdir", "uname"):
+                src_tool = shutil.which(tool)
+                if src_tool:
+                    os.symlink(src_tool, os.path.join(no_python_bin, tool))
+            env = {
+                "HOME": tmp,
+                "PATH": no_python_bin,
+                "AGENT_RELAY_SOURCE": checkout,
+            }
+            setup = os.path.join(ROOT, "skills", "agent-relay", "scripts", "setup.sh")
+            native = subprocess.run(
+                ["bash", setup], env=env, cwd=tmp,
+                capture_output=True, text=True, timeout=60)
+            self.assertEqual(native.returncode, 0, native.stderr)
+            self.assertTrue(os.path.isfile(os.path.join(tmp, ".config", "agent-relay", "agents.json")))
+            self.assertIn("self-test skipped (python3 not found; native runtime)", native.stdout)
+            self.assertIn(f'command = "{tmp}/.local/bin/agent-relay"', native.stdout)
+            self.assertIn('args = ["mcp"]', native.stdout)
+            self.assertIn(f"{tmp}/.local/share/agent-relay-native/artifactd serve", native.stdout)
+            self.assertNotIn("artifact_server.py", native.stdout)
+            # Negative control: --python still requires Python 3.9+.
+            legacy = subprocess.run(
+                ["bash", setup, "--python"], env=env, cwd=tmp,
+                capture_output=True, text=True, timeout=60)
+            self.assertEqual(legacy.returncode, 1)
+            self.assertIn("Python 3.9 or newer is required", legacy.stderr)
+
     def test_setup_warns_when_the_self_test_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             checkout = os.path.join(os.path.realpath(tmp), "checkout")
