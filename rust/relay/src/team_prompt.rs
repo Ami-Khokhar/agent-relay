@@ -155,6 +155,7 @@ pub fn build(
         "Return concrete results, evidence, blockers, and any question for the lead.".to_owned();
     if communication != "none" {
         trailer.push_str(" At each turn boundary read new team messages with get_team_inbox (unreadOnly: true) using AGENT_RELAY_TEAM_ID. It returns immediately; an empty read is not evidence of silence. Do not wait for messages.");
+        trailer.push_str(" If team MCP tools are unavailable, use the shell: agent-relay team status, agent-relay team inbox, agent-relay team reply <request-event-id> \"<text>\", and agent-relay team send <participant-id> \"<text>\".");
     }
     let budget = limit
         .saturating_sub(2048 + header.len() + trailer.len())
