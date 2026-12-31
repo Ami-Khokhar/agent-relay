@@ -298,7 +298,7 @@ pub fn start_guard() {
     });
 }
 
-fn verdict_rank(verdict: &str) -> i32 {
+pub(crate) fn verdict_rank(verdict: &str) -> i32 {
     match verdict {
         "ok" => 0,
         "warn" => 1,

@@ -480,6 +480,9 @@ fn public(v: &Value, detail: bool, summary: bool) -> Value {
     let wf_id = v["id"].as_str().unwrap_or("");
     let raw_steps = v["steps"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let mut out = json!({"id":v["id"],"name":v.get("name").filter(|x| !x.is_null()).cloned().unwrap_or(json!("workflow")),"status":v["status"],"sessionId":v["sessionId"],"createdAt":v["createdAt"],"startedAt":v["startedAt"],"finishedAt":v["finishedAt"]});
+    if !v["pressureAlertAbove"].is_null() {
+        out["pressureAlertAbove"] = v["pressureAlertAbove"].clone();
+    }
     if !v["error"].is_null() {
         out["error"] = v["error"].clone();
     }
