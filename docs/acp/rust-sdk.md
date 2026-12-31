@@ -98,12 +98,55 @@ error or mid-turn disconnect reports `Failed` (disconnect is explicitly
 uncertain). `AcpSession::start_turn` remains single-use, so no second prompt is
 sent after a completed or cancelled turn.
 
-Server-to-client requests never block the pipe and stay fail-closed:
-`session/request_permission` is answered with JSON-RPC error code `-32001`
-("permission requests are not supported by this client") and counted in
-`permission_requests_denied`; no option is approved and no client tool runs.
 Any other server request is answered with JSON-RPC error `-32601`; unknown
-notifications are ignored. Owner-routed permission decisions remain #992.
+notifications are ignored. A malformed `session/request_permission`, a request
+for the wrong session or one with no active turn is still answered fail-closed
+with JSON-RPC error `-32001` and counted in `permission_requests_denied`; no
+option is approved and no client tool runs.
+
+## Owner-scoped permission decisions
+No pre-existing console decision store existed in this tree, so #992 introduces
+the smallest scoped permission decision registry in `AcpSession` for #995 to
+link to the console decision surface. When the child sends
+`session/request_permission` during a turn, the reader records a pending
+decision and writes nothing to the child. Each record carries an opaque unique
+`decisionId`, the bound owner digest, canonical workspace, agent, ACP
+`sessionId`, `turnId`, the harness JSON-RPC request id preserved verbatim, safe
+tool metadata (`toolCallId` and bounded `title`), the offered options
+preserved verbatim (`optionId`, `name`, `kind`), status (`pending`, `answered`,
+`cancelled` or `stale`) and the selected option id when answered. Records never
+contain the owner credential or its digest.
+
+Owner authorization uses the existing owner credential and binding: the
+authenticated owner path supplies the owner credential to `start_turn` and the
+turn retains only a SHA-256 digest for comparison. `permission_decisions` and
+`answer_permission` require that same non-empty credential; a wrong or missing
+credential is refused as `Unauthorized`, writes nothing to the child and leaves
+the decision pending. In the session service, peer uid plus owner token remain
+the only authority check; turns are not yet exposed over its socket, so the
+registry is exercised through `AcpSession`. No second auth path, token fallback
+or token storage is added. There is no chat or free-text approval path: only an
+explicit structured `answer_permission(decisionId, optionId)` can decide.
+
+Answer validation accepts only an `optionId` actually offered for that request;
+unknown option ids are refused (`UnknownOption`) and leave the decision pending.
+A valid answer writes exactly one JSON-RPC result to the same harness request:
+`{"jsonrpc":"2.0","id":<requestId>,"result":{"outcome":{"outcome":"selected","optionId":"<id>"}}}`.
+A repeated answer (same or different option) is refused as `AlreadyAnswered`
+and never writes a second response. Selecting an offered `allow_always` option
+is a one-time selection returned for that request only: the client stores no
+grant and never auto-approves a later request, which stays pending until the
+owner answers again. The fixture tests both a second request in the same turn
+and a later fresh session.
+
+Cancelling a turn with a pending permission marks the decision `cancelled`,
+writes the ACP-specified `{"outcome":{"outcome":"cancelled"}}` result so the
+child is not left blocked, and refuses every late answer as `Cancelled`; no
+option is approved and no tool runs. A child disconnect/EOF or a turn ending
+with a pending decision marks it `stale`; a late answer is refused as `Stale`
+with no write, replay or relaunch. Decision ids are unique per session, and an
+answer cannot cross sessions, owners, turns or request ids
+(`UnknownDecision`/`Unauthorized`).
 
 ## Proven and not exercised
 Tests in `rust/relay/src/acp_client.rs` use disposable temp folders and cover:
@@ -120,12 +163,17 @@ reap; bounded large output with exact dropped accounting; fail-closed
 permission error reply; and uncertain disconnect with one prompt and no
 replay. `rust/relay/tests/session_service_acp.rs` covers the service's explicit
 `--acp-agent` gate, detach/reattach, owner and workspace refusal, dead-child
-reporting, close/stop reap and clean shutdown. Not exercised: authentication,
-MCP, real harness or agent launch, relay runtime integration, console/UI,
-owner-routed permission decisions (#992), official SDK connection and
-process-group cleanup, client filesystem/terminal capabilities, unstable
-features, draft protocol v2, GUI/provider-specific logic and Windows cleanup.
-The fixture is a POSIX shell script; the proof runs on Unix.
+reporting, close/stop reap and clean shutdown. Permission tests cover allow,
+deny, repeated answer, wrong owner/missing credential, unknown option and
+verbatim choices, cancel with late answer, stale answer after disconnect,
+one-time `allow_always` with a later request still pending, and cross-session
+isolation, all through the deterministic fixture with no real harness. Not
+exercised: authentication beyond owner credential comparison, MCP, real harness
+or agent launch, relay runtime integration, console/UI, session-service socket
+turn or permission ops, official SDK connection and process-group cleanup,
+client filesystem/terminal capabilities, unstable features, draft protocol v2,
+GUI/provider-specific logic and Windows cleanup. The fixture is a POSIX shell
+script; the proof runs on Unix.
 
 ## Commands
 ```sh
