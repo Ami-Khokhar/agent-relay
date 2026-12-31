@@ -248,7 +248,7 @@ function render(){
 }
 function terminalView(){
   const attached=termAttach?'Attached to pid '+termAttach.pid+' · '+esc(termAttach.sid):'Not attached';
-  return title('Terminal')+line('View an existing live session started by the local session service. Attaching never starts a process. Detach leaves the session running. Exit ends it.')+
+  return title('Terminal')+line('View an existing live session started by the local session service. Attaching never starts a process. Detach leaves the session running. Exit ends it. Structured chat unavailable: no documented same-session binding for this harness.')+
     '<div class="actions">'+btn('Refresh sessions','term-refresh','quiet')+
     btn('Detach','term-detach','quiet',termAttach?'':'disabled')+btn('Exit session','term-exit','danger',termAttach?'':'disabled')+'</div>'+
     '<p role="status">'+attached+'</p><section id="term-list" aria-label="Live sessions"></section>'+
@@ -268,7 +268,7 @@ function paintTerminal(){
   if(termSessions===null){void loadTermSessions();}
   else if(listNode){
     // Session fields are escaped here; PTY output itself only ever goes to term.write.
-    listNode.innerHTML=termSessions.length?termSessions.map(s=>'<div class="term-session"><span>'+esc(s.agentId)+' · pid '+esc(s.pid)+' · '+(s.alive?'live':'exited')+' · '+esc(s.cwd)+'</span><button type="button" class="btn" data-act="term-attach" data-sid="'+esc(s.sessionId)+'" '+(s.alive?'':'disabled')+'>Attach</button>'+(termConflict===s.sessionId?'<button type="button" class="btn" data-act="term-attach" data-sid="'+esc(s.sessionId)+'" data-takeover="1">Take over</button><span>Another writer is attached.</span>':'')+'</div>').join(''):'No live sessions. Start the session service and a session locally first.';
+    listNode.innerHTML=termSessions.length?termSessions.map(s=>'<div class="term-session"><span>'+esc(s.agentId)+' · pid '+esc(s.pid)+' · '+(s.alive?'live':'exited')+' · '+esc(s.cwd)+' · views: '+esc((Array.isArray(s.availableViews)?s.availableViews.filter(v=>typeof v==='string'):[]).join(', ')||'terminal')+'</span><button type="button" class="btn" data-act="term-attach" data-sid="'+esc(s.sessionId)+'" '+(s.alive?'':'disabled')+'>Attach</button>'+(termConflict===s.sessionId?'<button type="button" class="btn" data-act="term-attach" data-sid="'+esc(s.sessionId)+'" data-takeover="1">Take over</button><span>Another writer is attached.</span>':'')+'</div>').join(''):'No live sessions. Start the session service and a session locally first.';
   }
   const box=out.querySelector('#term-box');
   if(!termAttach){stopTerm();return;}

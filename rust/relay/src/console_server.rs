@@ -278,7 +278,7 @@ fn handle(
         };
         if is_term_list {
             let sessions = crate::console_terminal::list(cfg.owner_token.as_deref()).unwrap_or_default();
-            json_response(stream, 200, json!({"ok": true, "sessions": sessions}), None);
+            json_response(stream, 200, json!({"ok": true, "views": crate::console_terminal::AVAILABLE_VIEWS, "sessions": sessions}), None);
             return;
         }
         if let Some((sid, _)) = term_get {

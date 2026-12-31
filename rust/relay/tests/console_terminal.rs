@@ -169,7 +169,7 @@ fn console_terminal_attach_takeover_detach_exit_and_auth() {
     let page = http(port, "GET", "/console/", None, None, None, Some(""));
     assert!(page.body.contains("/console/vendor/xterm.js"), "index missing xterm script");
     let client = http(port, "GET", "/console/console.js", None, None, None, Some("")).body;
-    for good in ["term.write", "scrollback:1000", "allowProposedApi:false"] {
+    for good in ["term.write", "scrollback:1000", "allowProposedApi:false", "availableViews", "Structured chat unavailable"] {
         assert!(client.contains(good), "console.js missing {good}");
     }
     for bad in ["navigator.clipboard", "execCommand"] {
@@ -188,6 +188,15 @@ fn console_terminal_attach_takeover_detach_exit_and_auth() {
     assert_eq!(list.status, 200, "{}", list.body);
     assert!(list.body.contains(&sid) && list.body.contains(&pid.to_string()), "{}", list.body);
     assert!(!list.body.contains("command"), "list must not leak launch command: {}", list.body);
+    assert_eq!(list.json()["views"], json!(["terminal"]));
+    let listed = list.json()["sessions"].as_array().unwrap().clone();
+    assert_eq!(listed.len(), 1, "{}", list.body);
+    assert_eq!(listed[0]["sessionId"], json!(sid));
+    assert_eq!(listed[0]["availableViews"], json!(["terminal"]), "unsupported session must expose only the terminal view");
+    let list2 = http(port, "GET", &format!("{api}/terminal/sessions"), None, Some(&cookie), None, None);
+    assert_eq!(list2.json()["sessions"].as_array().unwrap().len(), 1, "listing must never launch a process: {}", list2.body);
+    assert!(alive(pid));
+    assert_eq!(http(port, "GET", &format!("{api}/terminal/sessions"), None, Some("relay_console=bogus"), None, None).status, 401);
     let a1 = post(&format!("{term}/attach"), json!({}));
     assert_eq!(a1.status, 200, "{}", a1.body);
     let aid1 = a1.json()["attachId"].as_str().unwrap().to_owned();
@@ -219,6 +228,8 @@ fn console_terminal_attach_takeover_detach_exit_and_auth() {
     let d = post(&format!("{term}/detach"), json!({"attachId": aid2}));
     assert_eq!((d.status, d.json()["detached"].clone()), (200, json!(true)));
     assert_eq!(post(&format!("{term}/input"), json!({"attachId": aid2, "data": "inc\n"})).status, 403);
+    assert_eq!(post(&format!("{term}/resize"), json!({"attachId": aid2, "rows": 10, "cols": 10})).status, 403);
+    assert_eq!(http(port, "GET", &format!("{term}/output?attachId={aid2}"), None, Some(&cookie), None, None).status, 403);
     assert!(alive(pid), "child died on detach");
     let a3 = post(&format!("{term}/attach"), json!({}));
     assert_eq!(a3.json()["pid"], json!(pid));
