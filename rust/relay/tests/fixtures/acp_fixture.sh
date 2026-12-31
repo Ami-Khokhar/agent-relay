@@ -7,8 +7,14 @@ set -eu
 pidfile=$1
 mode=$2
 printf '%s\n' "$$" > "$pidfile"
+case "$mode" in
+  exit_immediately)
+    exit 0
+    ;;
+esac
 IFS= read -r request || exit 0
 printf '%s\n' "$request" > "$pidfile.request"
+printf '1\n' >> "$pidfile.initializes"
 id=$(printf '%s\n' "$request" | sed -n 's/.*"id"[[:space:]]*:[[:space:]]*\([^,}]*\).*/\1/p')
 [ -n "$id" ] || id=1
 case "$mode" in
@@ -31,6 +37,10 @@ case "$mode" in
     printf 'not json\n'
     ;;
   timeout)
+    ;;
+  exit_after_init)
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+    exit 0
     ;;
 esac
 while IFS= read -r _ || exit 0; do :; done

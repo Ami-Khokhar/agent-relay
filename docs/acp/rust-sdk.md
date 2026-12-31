@@ -52,12 +52,29 @@ path the client closes the child's stdin, gives it a 500 ms grace period, then
 kills and reaps it. On timeout it kills and reaps before returning and joins the
 reply reader.
 
+## Persistent initialized session
+`AcpSession::start(&mut Command, Duration)` in `rust/relay/src/acp_client.rs` is
+the companion used by the session service (`docs/session-service.md`). It sends
+the same ACP v1 `initialize` request, validates the reply with the same parser
+and capability normalization, then keeps the child and its stdin open instead
+of tearing it down. `pid()`, `initialization()`, `poll_exit()` and
+`is_alive()` expose the bound child without sending further requests.
+`terminate_and_reap()` closes stdin, terminates a live child with SIGTERM then
+SIGKILL after a bounded wait, reaps it and joins the stdout drain thread. The
+parent keeps draining stdout so a live child cannot block on a full pipe; the
+session never replays `initialize` or respawns a dead child. The original
+one-shot `initialize` keeps its existing close-on-return behaviour.
+
 ## Proven and not exercised
 Tests in `rust/relay/src/acp_client.rs` use disposable temp folders and cover:
 valid handshake with advertised capabilities; minimal and explicit-false
 responses leaving every optional capability `Unknown`; unsupported version
 `2`; malformed shape and invalid JSON replies; timeout; and child exit or
-absence after each path. Not exercised: session setup, prompts, cancellation,
+absence after each path. Persistent-session tests cover a live child after
+initialize, explicit close/reap, a child that exits after initialize with no
+replay, and failed initialization cleanup. `rust/relay/tests/session_service_acp.rs`
+covers the service's explicit `--acp-agent` gate, detach/reattach, owner and
+workspace refusal, dead-child reporting, close/stop reap and clean shutdown. Not exercised: session setup, prompts, cancellation,
 updates, authentication, MCP, real harness or agent launch, relay runtime
 integration, console/UI, official SDK connection and process-group cleanup,
 client filesystem/terminal capabilities, unstable features, draft protocol v2

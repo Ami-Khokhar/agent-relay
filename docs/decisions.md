@@ -129,6 +129,7 @@ Read the matching prose section below before changing the named paths.
 | D120 | accepted | Team task identity stays stable across attempts; only one generation may commit, and unknown outcomes stay uncertain | `docs/team-recovery.md` |
 | D121 | accepted | ACP initialization uses a minimal stdio client over existing serde_json and trusts only advertised capabilities | `rust/relay/src/acp_client.rs`, `docs/acp/rust-sdk.md` |
 | D123 | accepted | Interactive harness sessions live in a separate owner-only local service; service death loses them | `rust/relay/src/session_service.rs` |
+| D126 | accepted | ACP stdio test sessions stay alive across viewer detach in the owner-only session service behind explicit opt-in | `rust/relay/src/acp_client.rs`, `rust/relay/src/session_service.rs`, `docs/session-service.md` |
 ## Team task identity is stable across attempts, and only the current generation commits
 
 **Context:** Work order 02B (#855) needs recovery, checkpoints, snapshots and lead-replacement notices (#879–#882) built on one foundation. Before #878 the native relay had no durable way to say which attempt was authorized after a retry or handoff, outcome was conflated with lifecycle status, and a late result from an old attempt could overwrite a successor because commit paths were bare updates. A lost connection also looked indistinguishable from a confirmed failure.
@@ -1054,3 +1055,11 @@ remain maintainer responsibilities.
 **Decision:** `agent-relay sessions service` is an explicitly started foreground process that listens only on a 0700-dir/0600 Unix socket, checks peer uid, and requires the owner token on every request. It launches only an explicitly named registry command/args in an authorized workspace, strips all `AGENT_RELAY_*`/`A2A_RELAY_*` variables from the child environment, keeps `HOME`/`PATH`/harness account config with the harness, buffers output in a bounded ring, and reaps children on explicit stop. Sessions are memory-only: nothing auto-starts the service and a new service after service death starts empty.
 
 **Consequence:** Relay restarts and client disconnects do not disturb a live child, and stale socket files are rebound safely; native resume, capability reporting, renderers and checkpoints remain #948/#951/#953 and #895.
+
+## ACP stdio test sessions stay alive across viewer detach behind explicit opt-in
+
+**Context:** #944 established the owner-only local session service with PTY sessions, and #986 proved ACP v1 `initialize` over stdio. #989 needs one configured local test harness to keep an initialized ACP connection alive across GUI/client disconnects without enabling production harnesses by default or letting requests supply commands.
+
+**Decision:** `agent-relay sessions service --acp-agent <agentId>` explicitly opts one registry agent into ACP stdio mode; without the flag every agent keeps PTY behaviour. The service launches only that registry `command`+`args` in an authorized canonical workspace, sends ACP v1 `initialize` once through the `acp_client` persistent client, and keeps the child and pipes alive in memory. Every session remains bound to owner, canonical workspace, configured agent and session ID; optional `agentId`/`cwd`/`workspace` fields must match the bound session. A dead child is reported as `state: "dead"`, `alive: false` with its exit code and is never relaunched, respawned or replayed. `stop`/`close` reaps the child and marks the session closed; clean service shutdown reaps all owned children. No client command, TCP listener, auto-start, prompts or streaming are added.
+
+**Consequence:** A viewer can disconnect and reattach to the same session ID and pid without another `initialize`, while wrong owner or workspace requests leave the child untouched. Existing PTY sessions keep their behaviour, production harnesses remain opt-in, and service death still loses memory-only sessions.

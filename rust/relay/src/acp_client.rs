@@ -1,8 +1,9 @@
-//! Minimal ACP v1 client proof over a local stdio child process.
+//! Minimal ACP v1 client over a local stdio child process.
 //!
-//! This module only initializes a connection and normalizes the negotiated
-//! capabilities. It does not start a session, send prompts, or launch a
-//! configured relay agent; those remain later slices.
+//! This module initializes a connection, normalizes the negotiated
+//! capabilities, and can keep that initialized child alive for the session
+//! service. It does not send prompts or launch a configured relay agent from
+//! a request.
 //!
 //! The official `agent-client-protocol` crate is not a dependency: its
 //! unconditional `serde_json/preserve_order` feature changes this crate's
@@ -11,8 +12,9 @@
 use serde_json::{json, Map, Value};
 use std::fmt;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The only stable ACP protocol version this client speaks.
@@ -186,6 +188,230 @@ pub fn initialize(
         .map_err(|error| AcpInitializeError::Protocol(format!("cannot spawn child: {error}")))?;
     let mut child = ChildGuard::new(child);
     exchange(&mut child, timeout)
+}
+
+/// A persistent ACP v1 session over one stdio child.
+///
+/// A successful [`AcpSession::start`] keeps the initialized child and its
+/// stdin open until [`AcpSession::terminate_and_reap`] or drop. The session
+/// never sends another request, never replays `initialize` and never spawns a
+/// replacement child after it exits.
+#[derive(Debug)]
+pub struct AcpSession {
+    pid: u32,
+    child: Mutex<Child>,
+    stdin: Mutex<Option<ChildStdin>>,
+    initialization: AcpInitialization,
+    exit: Mutex<Option<i32>>,
+    reader: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+fn exit_code(status: ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        code
+    } else {
+        status.signal().map_or(-1, |signal| 128 + signal)
+    }
+}
+
+fn kill_and_wait_child(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+impl AcpSession {
+    /// Spawn the command, complete ACP v1 `initialize`, and keep the child
+    /// alive. On failure the child is killed and reaped before returning.
+    pub fn start(
+        command: &mut Command,
+        timeout: Duration,
+    ) -> Result<Self, AcpInitializeError> {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| AcpInitializeError::Protocol(format!("cannot spawn child: {error}")))?;
+        let pid = child.id();
+        let Some(mut stdin) = child.stdin.take() else {
+            kill_and_wait_child(&mut child);
+            return Err(AcpInitializeError::Protocol(
+                "child stdin is unavailable".into(),
+            ));
+        };
+        let Some(stdout) = child.stdout.take() else {
+            drop(stdin);
+            kill_and_wait_child(&mut child);
+            return Err(AcpInitializeError::Protocol(
+                "child stdout is unavailable".into(),
+            ));
+        };
+
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": REQUEST_ID,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": SUPPORTED_PROTOCOL_VERSION,
+                "clientCapabilities": {}
+            }
+        });
+        let mut line = match serde_json::to_string(&request) {
+            Ok(line) => line,
+            Err(error) => {
+                drop(stdin);
+                kill_and_wait_child(&mut child);
+                return Err(AcpInitializeError::Protocol(format!(
+                    "cannot encode request: {error}"
+                )));
+            }
+        };
+        line.push('\n');
+        if let Err(error) = stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush()) {
+            drop(stdin);
+            kill_and_wait_child(&mut child);
+            return Err(AcpInitializeError::Protocol(format!(
+                "cannot write initialize request: {error}"
+            )));
+        }
+
+        let (sender, receiver) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut reply = String::new();
+            let first = match reader.read_line(&mut reply) {
+                Ok(0) => Err("child closed stdout before replying".to_string()),
+                Ok(_) => Ok(reply),
+                Err(error) => Err(format!("cannot read reply: {error}")),
+            };
+            let _ = sender.send(first);
+            // Keep the pipe drained so a live child never blocks on stdout.
+            loop {
+                let mut ignored = String::new();
+                match reader.read_line(&mut ignored) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        let received = receiver.recv_timeout(timeout);
+        let outcome = match received {
+            Ok(Ok(reply)) => parse_reply(&reply),
+            Ok(Err(message)) => Err(AcpInitializeError::Protocol(message)),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                Err(AcpInitializeError::Timeout { timeout })
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(AcpInitializeError::Protocol(
+                "reply reader stopped without a reply".into(),
+            )),
+        };
+        match outcome {
+            Ok(initialization) => Ok(Self {
+                pid,
+                child: Mutex::new(child),
+                stdin: Mutex::new(Some(stdin)),
+                initialization,
+                exit: Mutex::new(None),
+                reader: Mutex::new(Some(reader)),
+            }),
+            Err(error) => {
+                drop(stdin);
+                kill_and_wait_child(&mut child);
+                let _ = reader.join();
+                Err(error)
+            }
+        }
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn initialization(&self) -> &AcpInitialization {
+        &self.initialization
+    }
+
+    /// Return the child exit code once it has exited, reaping it on first notice.
+    pub fn poll_exit(&self) -> Option<i32> {
+        if let Some(code) = *self.exit.lock().unwrap() {
+            return Some(code);
+        }
+        let result = {
+            let mut child = self.child.lock().unwrap();
+            child.try_wait()
+        };
+        match result {
+            Ok(Some(status)) => {
+                let code = exit_code(status);
+                *self.exit.lock().unwrap() = Some(code);
+                Some(code)
+            }
+            Ok(None) => None,
+            Err(_) => {
+                *self.exit.lock().unwrap() = Some(-1);
+                Some(-1)
+            }
+        }
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.poll_exit().is_none()
+    }
+
+    fn finish_reader(&self) {
+        if let Some(reader) = self.reader.lock().unwrap().take() {
+            let _ = reader.join();
+        }
+    }
+
+    /// Close stdin, terminate the child if it stays alive, reap it, and join
+    /// the stdout reader. Repeated calls return the first recorded exit code.
+    pub fn terminate_and_reap(&self) -> i32 {
+        if let Some(code) = self.poll_exit() {
+            let _ = self.stdin.lock().unwrap().take();
+            self.finish_reader();
+            return code;
+        }
+        let _ = self.stdin.lock().unwrap().take();
+        if let Some(code) = self.poll_exit() {
+            self.finish_reader();
+            return code;
+        }
+        unsafe {
+            libc::kill(self.pid as libc::pid_t, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(code) = self.poll_exit() {
+                self.finish_reader();
+                return code;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let code = {
+            let mut child = self.child.lock().unwrap();
+            let _ = child.kill();
+            child.wait().ok().map_or(-1, exit_code)
+        };
+        *self.exit.lock().unwrap() = Some(code);
+        self.finish_reader();
+        code
+    }
+}
+
+impl Drop for AcpSession {
+    fn drop(&mut self) {
+        if self.poll_exit().is_none() {
+            self.terminate_and_reap();
+        } else {
+            let _ = self.stdin.lock().unwrap().take();
+            self.finish_reader();
+        }
+    }
 }
 
 struct ChildGuard {
@@ -463,6 +689,63 @@ mod tests {
             let (mut command, pidfile) = fixture_command(&dir.0, mode);
             let error = initialize(&mut command, Duration::from_secs(5)).unwrap_err();
             assert!(matches!(error, AcpInitializeError::Protocol(_)), "unexpected error for {mode}: {error:?}");
+            assert_child_gone(&pidfile);
+        }
+    }
+
+    #[test]
+    fn persistent_session_stays_alive_and_close_reaps_child() {
+        let dir = TempDir::new("persistent_alive");
+        let (mut command, pidfile) = fixture_command(&dir.0, "advertised");
+        let session = AcpSession::start(&mut command, Duration::from_secs(5)).unwrap();
+        assert_eq!(session.initialization().protocol_version, SUPPORTED_PROTOCOL_VERSION);
+        assert_eq!(session.initialization().capabilities.load_session, CapabilityState::Advertised);
+        let pid = fs::read_to_string(&pidfile).unwrap().trim().parse::<u32>().unwrap();
+        assert_eq!(session.pid(), pid);
+        assert!(session.is_alive());
+        assert!(process_exists(pid));
+        let init_count = || fs::read_to_string(pidfile.with_extension("pid.initializes")).unwrap_or_default().lines().count();
+        assert_eq!(init_count(), 1);
+        assert_eq!(session.poll_exit(), None);
+        assert_eq!(init_count(), 1);
+        let code = session.terminate_and_reap();
+        assert_child_gone(&pidfile);
+        assert_eq!(init_count(), 1);
+        assert!(code != -1);
+        assert_eq!(session.terminate_and_reap(), code);
+    }
+
+    #[test]
+    fn persistent_session_reports_dead_child_without_replaying() {
+        let dir = TempDir::new("persistent_dead");
+        let (mut command, pidfile) = fixture_command(&dir.0, "exit_after_init");
+        let session = AcpSession::start(&mut command, Duration::from_secs(5)).unwrap();
+        let pid = session.pid();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(code) = session.poll_exit() {
+                assert_eq!(code, 0);
+                break;
+            }
+            assert!(Instant::now() < deadline, "fixture did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!session.is_alive());
+        assert!(!process_exists(pid));
+        let init_count = fs::read_to_string(pidfile.with_extension("pid.initializes")).unwrap_or_default().lines().count();
+        assert_eq!(init_count, 1);
+        assert_eq!(session.terminate_and_reap(), 0);
+        let init_count = fs::read_to_string(pidfile.with_extension("pid.initializes")).unwrap_or_default().lines().count();
+        assert_eq!(init_count, 1);
+    }
+
+    #[test]
+    fn persistent_session_failed_initialize_cleans_up_child() {
+        for mode in ["unsupported", "exit_immediately"] {
+            let dir = TempDir::new(&format!("persistent_fail_{mode}"));
+            let (mut command, pidfile) = fixture_command(&dir.0, mode);
+            let error = AcpSession::start(&mut command, Duration::from_millis(400)).unwrap_err();
+            assert!(matches!(error, AcpInitializeError::Protocol(_) | AcpInitializeError::Timeout { .. } | AcpInitializeError::UnsupportedProtocolVersion { .. }), "unexpected error for {mode}: {error:?}");
             assert_child_gone(&pidfile);
         }
     }

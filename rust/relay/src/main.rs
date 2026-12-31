@@ -405,6 +405,9 @@ enum Session {
     Service {
         #[arg(long)]
         socket: Option<std::path::PathBuf>,
+        /// Run only this configured agent as a persistent ACP stdio session
+        #[arg(long)]
+        acp_agent: Option<String>,
     },
     Create { name: String },
     List { name: Option<String> },
@@ -1055,10 +1058,10 @@ fn run_with(
         Command::Sessions { action } => {
             // The service authenticates every request itself; it must also start
             // under a sanitized operator environment that carries relay vars.
-            if let Session::Service { socket } = action { return session_service::run(socket); }
+            if let Session::Service { socket, acp_agent } = action { return session_service::run(socket, acp_agent); }
             owner()?;
             match action {
-                Session::Service { socket } => return session_service::run(socket),
+                Session::Service { socket, acp_agent } => return session_service::run(socket, acp_agent),
                 Session::Create { name } => (
                     client::request("POST", "/v1/sessions", Some(&json!({"name":name})))?,
                     false,
