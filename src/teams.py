@@ -119,6 +119,12 @@ class TeamStore:
                 db.execute("ALTER TABLE dispatch_provenance ADD COLUMN branch TEXT")
             if "worktree" not in dcolumns:
                 db.execute("ALTER TABLE dispatch_provenance ADD COLUMN worktree TEXT")
+            db.execute("CREATE INDEX IF NOT EXISTS events_run_seq ON events(run_id, seq)")
+            db.execute("CREATE INDEX IF NOT EXISTS events_conclusion_thread ON events(run_id, thread_id) WHERE kind='conclusion' AND thread_id IS NOT NULL")
+            db.execute("CREATE INDEX IF NOT EXISTS deliveries_recipient_pending ON deliveries(recipient, event_id) WHERE acknowledged IS NULL")
+            db.execute("CREATE INDEX IF NOT EXISTS assignments_run ON assignments(run_id, updated, id)")
+            db.execute("CREATE INDEX IF NOT EXISTS attempts_run ON attempts(run_id, created, id)")
+            db.execute("CREATE INDEX IF NOT EXISTS artifacts_run ON artifacts(run_id, created, id)")
             db.execute("PRAGMA user_version=7")
             db.execute("INSERT OR IGNORE INTO deliveries(event_id,recipient) SELECT id,recipient FROM events WHERE recipient IS NOT NULL")
             for row in db.execute("SELECT id,limits FROM runs").fetchall():
