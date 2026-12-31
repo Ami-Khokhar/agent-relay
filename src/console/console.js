@@ -177,6 +177,26 @@ function mergeTrace(existing,incoming){
   const events=[...byId.values()].sort((a,b)=>a.seq-b.seq||(a.id<b.id?-1:a.id>b.id?1:0));
   return {...incoming,truncated:Boolean(existing?.truncated||incoming.truncated),events};
 }
+function buildRunExport(traceData,exportedAt=new Date().toISOString()){
+  return {
+    schema:'agent-relay.console.run-trace.v1',
+    exportedAt,
+    run:{id:traceData.runId,name:traceData.name,status:traceData.status,source:traceData.source,truncated:Boolean(traceData.truncated)},
+    tasks:traceData.tasks.filter(t=>t.teamId===traceData.runId).map(t=>({id:t.id,participant:t.participant,status:t.status,updatedAt:t.updatedAt,dependencies:t.dependencies.slice()})),
+    events:traceData.events.map(e=>({id:e.id,seq:e.seq,kind:e.kind,actor:e.actor,recipient:e.recipient,threadId:e.threadId,assignmentId:e.assignmentId,createdAt:e.createdAt,source:e.source}))
+  };
+}
+function downloadRunExport(traceData){
+  const payload=JSON.stringify(buildRunExport(traceData),null,2);
+  const safeId=String(traceData.runId).replace(/[^A-Za-z0-9_-]/g,'_').slice(0,64)||'run';
+  const blob=new Blob([payload],{type:'application/json'});
+  const url=URL.createObjectURL(blob);
+  const a=document.createElement('a');
+  a.href=url;a.download='agent-relay-trace-'+safeId+'.json';
+  document.body.append(a);a.click();a.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),0);
+  publishNotice('Exported run trace JSON (metadata only; secrets and other runs excluded).');
+}
 function scheduleTracePoll(){
   stopTracePoll();
   if(!session||!snapshot||page!=='trace'||tracePaused||document.hidden) return;
@@ -247,7 +267,11 @@ function board(){
   const available=snapshot.capabilities.teamBoard;
   const linked=t=>snapshot.capabilities.conversations && snapshot.conversations.some(c=>c.teamId===t.id);
   const teams=!available?line('Team Board is not available in this Relay runtime.'):snapshot.teams.map((t,i)=>row(t.name,t.status,pairs([['Team',t.id]])+(linked(t)?btn('Open conversations','team-threads','','data-row="'+i+'"'):''))).join('')||line('No teams are recorded.');
-  const questions=(snapshot.questions||[]).map(q=>row('Team question','Awaiting your answer',pairs([['Team',q.teamId],['Question ID',q.id],...(q.question===undefined?[]:[['Question',q.question]])])+line(q.question===undefined?'Question text is hidden. Ask the team lead about this question and answer through the team workflow.':'Answer through the team workflow.'),true)).join('');
+  const questions=(snapshot.questions||[]).map(q=>{
+    const runTasks=(snapshot.tasks||[]).filter(t=>t.teamId===q.teamId);
+    const affected=runTasks.length?[...new Set(runTasks.map(t=>t.participant))].join(', '):'None recorded';
+    return row('Decision needed · '+q.teamId,'Awaiting decision',pairs([['Team',q.teamId],['Request ID',q.id],...(q.question===undefined?[]:[['Question',q.question]]),['Affected participants',affected]])+line(q.question===undefined?'Question text is hidden unless conversation text is enabled. Resolve through local Relay CLI or MCP; console write API is not enabled.':'Resolve through local Relay CLI or MCP; console write API is not enabled.')+'<div class="actions">'+btn('Inspect in Run Trace','question-trace','quiet','data-team="'+esc(q.teamId)+'" data-id="'+esc(q.id)+'"')+'<button type="button" class="btn" disabled>Resolve in console (API unavailable)</button></div>',true);
+  }).join('');
   const pending=snapshot.capabilities.doorway?snapshot.jobs.filter(j=>j.source==='local'&&j.status==='pending'):[];
   return boardTitle+'<div class="board-spread"><div class="board-work"><section class="priority"><h2>Needs you</h2>'+questions+
     (snapshot.capabilities.doorway?(pending.length?pending.map(j=>row(j.profile,'Pending local review',pairs([['Job',j.id]])+btn('Open Cloud Doorway','nav','','data-page="door"'),true)).join(''):line('No jobs are waiting for local review.')):line('Cloud Doorway is not available in this Relay runtime.'))+
@@ -276,11 +300,15 @@ function trace(){
   const list=tasks.map((t,i)=>'<button type="button" class="trace-task" data-act="trace-task" data-row="'+i+'" aria-pressed="'+(t===task)+'"><strong>'+esc(t.participant)+'</strong>'+state(t.status)+'</button>').join('');
   const detail=task?'<section class="trace-detail" aria-label="Selected task"><h2>Selected task</h2>'+pairs([['Assignment',task.id],['Participant',task.participant],['Status',task.status.replaceAll('_',' ')],['Updated',new Date(task.updatedAt*1000).toLocaleString()],['Depends on',task.dependencies.join(', ')||'None recorded']])+'</section>':'';
   const activity=visible.map(event=>'<button type="button" class="trace-event" data-act="trace-event" data-id="'+esc(event.id)+'" aria-pressed="'+(current && event.id===current.id)+'"><strong>'+esc(event.kind)+'</strong><span>'+esc(event.actor)+'</span></button>').join('');
-  const inspector=current?'<section class="trace-detail" aria-label="Selected event"><h2>Selected event</h2>'+pairs([['Event',current.id],['Sequence',String(current.seq)],['Kind',current.kind],['Actor',current.actor],['Recipient',current.recipient||'None recorded'],['Thread',current.threadId||'None recorded'],['Assignment',current.assignmentId||'None recorded'],['Created',new Date(current.createdAt*1000).toLocaleString()],['Source',current.source]])+'</section>':line(loaded?.error|| (traceQuery?'No matching events.':loaded?'No events are recorded for this run.':'Loading run events…'));
+  const resumedEvent=current&&(current.kind==='user_question'||current.kind==='user_answer')?events.find(e=>e.seq>current.seq&&e.kind!=='user_question'&&e.kind!=='user_answer'):null;
+  const inspectorFields=current?[['Event',current.id],['Sequence',String(current.seq)],['Kind',current.kind],['Actor',current.actor],['Recipient',current.recipient||'None recorded'],['Thread',current.threadId||'None recorded'],['Assignment',current.assignmentId||'None recorded'],['Created',new Date(current.createdAt*1000).toLocaleString()],['Source',current.source],...(current.kind==='user_question'||current.kind==='user_answer'?[['Observed resumption',resumedEvent?'Observed at #'+resumedEvent.seq+' ('+resumedEvent.kind+')':'No — worker waiting for next execution event']]:[])]:[];
+  const inspector=current?'<section class="trace-detail" aria-label="Selected event"><h2>Selected event</h2>'+pairs(inspectorFields)+'</section>':line(loaded?.error|| (traceQuery?'No matching events.':loaded?'No events are recorded for this run.':'Loading run events…'));
   const hiddenCount=inspecting?events.filter(event=>event.seq>chosen.seq).length:0;
   const history=inspecting?'<p class="trace-history" role="status">Inspecting history ('+hiddenCount+' newer '+(hiddenCount===1?'event':'events')+' hidden). Later events stay hidden until you return to Latest.</p>'+btn('Latest','trace-latest','quiet'):'';
   const statusLabel={live:'Live',paused:'Paused',stale:'Stale',offline:'Offline',error:'Error',idle:'Connecting'}[traceStatus]||'Connecting';
-  const liveControls='<div class="trace-controls" role="status" aria-label="Trace stream status">'+state(statusLabel,traceStatus==='stale'||traceStatus==='offline'||traceStatus==='error')+btn(tracePaused?'Resume live':'Pause live','trace-pause','quiet')+btn(traceStatus==='stale'||traceStatus==='offline'||traceStatus==='error'?'Reconnect':'Sync now','trace-reconnect','quiet')+(loaded?.error?'<span class="muted">'+esc(loaded.error)+'</span>':'')+'</div>';
+  const pendingDecisions=(snapshot.questions||[]).filter(q=>q.teamId===run.id);
+  const blockerBanner=pendingDecisions.length?'<div class="trace-blocker" role="status" aria-label="Pending decisions">'+state(pendingDecisions.length+(pendingDecisions.length===1?' decision needed':' decisions needed'),true)+pendingDecisions.map(q=>btn('Open '+esc(q.id),'trace-event','quiet','data-id="'+esc(q.id)+'"')).join('')+'<button type="button" class="btn" disabled>Resolve in console (API unavailable)</button></div>':'';
+  const liveControls='<div class="trace-controls" role="status" aria-label="Trace stream status">'+state(statusLabel,traceStatus==='stale'||traceStatus==='offline'||traceStatus==='error')+btn(tracePaused?'Resume live':'Pause live','trace-pause','quiet')+btn(traceStatus==='stale'||traceStatus==='offline'||traceStatus==='error'?'Reconnect':'Sync now','trace-reconnect','quiet')+btn('Export run JSON','trace-export','quiet',loaded?.data?'':'disabled')+(loaded?.error?'<span class="muted">'+esc(loaded.error)+'</span>':'')+'</div>';
   const laneOrder=[];const laneMap=new Map();
   for(const event of visible){
     if(!laneMap.has(event.actor)){laneOrder.push(event.actor);laneMap.set(event.actor,[]);}
@@ -293,7 +321,7 @@ function trace(){
   }).join('');
   const truncated=loaded?.data?.truncated?line('Only the 200 most recent events are shown for this run.'):'';
   const emptyTasks=traceQuery?'No matching tasks.':snapshot.tasks.length>=200?'No tasks for this run are in the displayed records.':'No tasks are recorded for this run.';
-  return title('Run Trace')+picker+search+'<p class="trace-run">'+esc(run.name)+' '+state(loaded?.data?.status||run.status)+'</p>'+liveControls+history+(lanes?'<section class="trace-lanes" aria-label="Agent lanes"><h2>Agent lanes</h2>'+lanes+'</section>':'')+'<div class="trace-layout"><section aria-label="Run tasks"><h2>Tasks</h2>'+(list||line(emptyTasks))+(snapshot.tasks.length>=200?line('Only the 200 most recently updated assignments are shown across runs.'): '')+'</section>'+detail+'</div><div class="trace-layout"><section aria-label="Run activity"><h2>Activity</h2>'+(activity||line(loaded?.error|| (traceQuery?'No matching events.':'No events are recorded for this run.')))+truncated+'</section>'+inspector+'</div>';
+  return title('Run Trace')+picker+search+'<p class="trace-run">'+esc(run.name)+' '+state(loaded?.data?.status||run.status)+'</p>'+blockerBanner+liveControls+history+(lanes?'<section class="trace-lanes" aria-label="Agent lanes"><h2>Agent lanes</h2>'+lanes+'</section>':'')+'<div class="trace-layout"><section aria-label="Run tasks"><h2>Tasks</h2>'+(list||line(emptyTasks))+(snapshot.tasks.length>=200?line('Only the 200 most recently updated assignments are shown across runs.'): '')+'</section>'+detail+'</div><div class="trace-layout"><section aria-label="Run activity"><h2>Activity</h2>'+(activity||line(loaded?.error|| (traceQuery?'No matching events.':'No events are recorded for this run.')))+truncated+'</section>'+inspector+'</div>';
 }
 function conversations(){
   if(!snapshot.capabilities.conversations) return title('Conversations')+line('Thread metadata is not available in this Relay runtime.');
@@ -475,6 +503,8 @@ document.addEventListener('click',async ev=>{
   if(act==='trace-latest'){selectedEvent=null;render();out.querySelector('[data-act=trace-latest]')?.focus();return;}
   if(act==='trace-pause'){tracePaused=!tracePaused;if(tracePaused){stopTracePoll();if(traceLoad?.data) traceStatus='paused';render();}else{traceStatus=traceLoad?.data?'live':'idle';render();await readTrace({incremental:Boolean(traceLoad?.data)});}return;}
   if(act==='trace-reconnect'){await readTrace({incremental:Boolean(traceLoad?.data)});return;}
+  if(act==='trace-export'){if(traceLoad?.data) downloadRunExport(traceLoad.data);return;}
+  if(act==='question-trace'){selectedRun=b.dataset.team||null;selectedTask=null;clearTrace();selectedEvent=b.dataset.id||null;page='trace';render();await readTrace();return;}
   if(act==='load-text'){await readThread();return;}
   if(act==='all-threads'){clearThread();selectedTeam=null;selectedThread=null;selectedThreadTeam=null;render();out.querySelector('#thread-picker')?.focus();return;}
   if(act==='team-threads' && snapshot?.capabilities.conversations){selectedTeam=snapshot.teams[Number(r)]?.id||null;selectedThread=null;selectedThreadTeam=null;page='threads';render();out.querySelector('#thread-picker')?.focus();return;}
