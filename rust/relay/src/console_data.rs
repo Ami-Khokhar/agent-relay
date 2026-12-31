@@ -61,7 +61,60 @@ pub(crate) fn team_reader(path: &Path) -> Result<Connection, String> {
     }
     Ok(db)
 }
-fn metadata(path: &Path, show_text: bool) -> Result<(Vec<Value>, Vec<Value>, Vec<Value>, Vec<Value>), String> {
+fn table_exists(db: &Connection, name: &str) -> bool {
+    db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)", [name], |r| r.get(0)).unwrap_or(false)
+}
+fn column_exists(db: &Connection, table: &str, column: &str) -> bool {
+    db.query_row(&format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1)"), [column], |r| r.get(0)).unwrap_or(false)
+}
+fn project_segment(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 128 && value.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.~:-".contains(&c))
+}
+fn projects(db: &Connection) -> Vec<Value> {
+    use std::collections::{HashMap, HashSet};
+    if !table_exists(db, "projects") { return Vec::new(); }
+    let mut rows = Vec::new();
+    if let Ok(mut stmt) = db.prepare("SELECT id,name,parent_id FROM projects WHERE owner='owner' ORDER BY created,id LIMIT 200") {
+        if let Ok(iter) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))) {
+            for row in iter.flatten() { rows.push(row); }
+        }
+    }
+    let mut participants: HashMap<String, Vec<String>> = HashMap::new();
+    if table_exists(db, "project_participants") {
+        if let Ok(mut stmt) = db.prepare("SELECT project_id,participant_id FROM project_participants ORDER BY participant_id LIMIT 2000") {
+            if let Ok(iter) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                for (project, participant) in iter.flatten() { if project_segment(&participant) { participants.entry(project).or_default().push(participant); } }
+            }
+        }
+    }
+    let mut teams: HashMap<String, Vec<String>> = HashMap::new();
+    let mut sessions: HashMap<String, Vec<String>> = HashMap::new();
+    if table_exists(db, "project_links") {
+        if let Ok(mut stmt) = db.prepare("SELECT project_id,kind,ref_id FROM project_links ORDER BY ref_id LIMIT 2000") {
+            if let Ok(iter) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))) {
+                for (project, kind, reference) in iter.flatten() {
+                    if !project_segment(&reference) { continue; }
+                    if kind == "team" { teams.entry(project).or_default().push(reference); }
+                    else if kind == "session" { sessions.entry(project).or_default().push(reference); }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (id, name, parent_id) in &rows {
+        let (mut names, mut ids, mut seen, mut cursor) = (vec![name.clone()], vec![id.clone()], HashSet::from([id.as_str()]), parent_id.as_deref());
+        while let Some(parent) = cursor {
+            if !seen.insert(parent) { break; }
+            let Some((_, parent_name, next)) = rows.iter().find(|(row_id, _, _)| row_id == parent).map(|(_, n, p)| (n.as_str(), n.as_str(), p.as_deref())) else { break; };
+            names.push(parent_name.to_owned()); ids.push(parent.to_owned()); cursor = next;
+        }
+        names.reverse(); ids.reverse();
+        out.push(json!({"id": id, "name": name, "parentId": parent_id, "path": names.join(" / "), "pathIds": ids,
+            "participants": participants.get(id).cloned().unwrap_or_default(), "teamIds": teams.get(id).cloned().unwrap_or_default(), "sessionIds": sessions.get(id).cloned().unwrap_or_default()}));
+    }
+    out
+}
+fn metadata(path: &Path, show_text: bool) -> Result<(Vec<Value>, Vec<Value>, Vec<Value>, Vec<Value>, Vec<Value>), String> {
     let db = team_reader(path)?;
     let mut stmt = db
         .prepare("SELECT id,phase FROM runs ORDER BY updated DESC LIMIT 40")
@@ -78,7 +131,8 @@ fn metadata(path: &Path, show_text: bool) -> Result<(Vec<Value>, Vec<Value>, Vec
             );
         }
     }
-    let sql = format!("SELECT run_id,thread_id,MAX(CASE WHEN kind='conclusion' THEN 1 ELSE 0 END) FROM events WHERE thread_id IS NOT NULL AND kind IN ({KINDS}) GROUP BY run_id,thread_id ORDER BY MAX(seq) DESC LIMIT 100");
+    let team_visible = if column_exists(&db, "events", "visibility") { "MAX(CASE WHEN visibility='team' THEN 1 ELSE 0 END)" } else { "0" };
+    let sql = format!("SELECT run_id,thread_id,MAX(CASE WHEN kind='conclusion' THEN 1 ELSE 0 END),{team_visible} FROM events WHERE thread_id IS NOT NULL AND kind IN ({KINDS}) GROUP BY run_id,thread_id ORDER BY MAX(seq) DESC LIMIT 100");
     let mut stmt = db.prepare(&sql).map_err(|_| "invalid team database")?;
     let rows = stmt
         .query_map([], |r| {
@@ -86,14 +140,15 @@ fn metadata(path: &Path, show_text: bool) -> Result<(Vec<Value>, Vec<Value>, Vec
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
             ))
         })
         .map_err(|_| "invalid threads")?;
     let mut threads = Vec::new();
     for row in rows {
-        let (team, id, concluded) = row.map_err(|_| "invalid threads")?;
+        let (team, id, concluded, shared) = row.map_err(|_| "invalid threads")?;
         if crate::doorway_read::name(&team) && crate::doorway_read::name(&id) {
-            threads.push(json!({"id":id,"teamId":team,"status":if concluded != 0 {"concluded"} else {"open"}}));
+            threads.push(json!({"id":id,"teamId":team,"status":if concluded != 0 {"concluded"} else {"open"},"visibility":if shared != 0 {"team"} else {"direct"}}));
         }
     }
     let mut stmt = db.prepare("SELECT a.id,a.run_id,a.participant_id,a.updated,a.dependencies, (SELECT status FROM attempts t WHERE t.assignment_id=a.id AND t.assignment_revision=a.revision ORDER BY t.updated DESC,t.id DESC LIMIT 1) FROM assignments a WHERE a.run_id IN (SELECT id FROM runs ORDER BY updated DESC LIMIT 40) ORDER BY a.updated DESC,a.id LIMIT 200").map_err(|_| "invalid assignments")?;
@@ -119,7 +174,7 @@ fn metadata(path: &Path, show_text: bool) -> Result<(Vec<Value>, Vec<Value>, Vec
             questions.push(item);
         }
     }
-    Ok((teams, threads, tasks, questions))
+    Ok((teams, threads, tasks, questions, projects(&db)))
 }
 fn optional_name(value: Option<String>) -> Value {
     match value.filter(|item| crate::doorway_read::name(item)) {
@@ -164,11 +219,11 @@ pub(crate) fn run_trace(path: &Path, run_id: &str, after_seq: Option<i64>) -> Re
             tasks.push(json!({"id":id,"teamId":team,"participant":participant,"status":status.unwrap_or_else(|| "not_started".into()),"updatedAt":updated,"dependencies":dependencies}));
         }
     }
+    let visibility = if column_exists(&db, "events", "visibility") { "visibility" } else { "'direct'" };
     let mut ordered = Vec::new();
     if let Some(cursor) = after_seq {
-        let mut stmt = db
-            .prepare("SELECT seq,id,kind,actor,recipient,thread_id,assignment_id,created FROM events WHERE run_id=? AND seq>? ORDER BY seq ASC LIMIT 201")
-            .map_err(|_| "invalid events")?;
+        let sql = format!("SELECT seq,id,kind,actor,recipient,thread_id,assignment_id,created,{visibility} FROM events WHERE run_id=? AND seq>? ORDER BY seq ASC LIMIT 201");
+        let mut stmt = db.prepare(&sql).map_err(|_| "invalid events")?;
         let rows = stmt
             .query_map(params![run_id, cursor], |r| {
                 Ok((
@@ -180,6 +235,7 @@ pub(crate) fn run_trace(path: &Path, run_id: &str, after_seq: Option<i64>) -> Re
                     r.get::<_, Option<String>>(5)?,
                     r.get::<_, Option<String>>(6)?,
                     r.get::<_, f64>(7)?,
+                    r.get::<_, String>(8)?,
                 ))
             })
             .map_err(|_| "invalid events")?;
@@ -187,9 +243,8 @@ pub(crate) fn run_trace(path: &Path, run_id: &str, after_seq: Option<i64>) -> Re
             ordered.push(row.map_err(|_| "invalid events")?);
         }
     } else {
-        let mut stmt = db
-            .prepare("SELECT seq,id,kind,actor,recipient,thread_id,assignment_id,created FROM events WHERE run_id=? ORDER BY seq DESC LIMIT 201")
-            .map_err(|_| "invalid events")?;
+        let sql = format!("SELECT seq,id,kind,actor,recipient,thread_id,assignment_id,created,{visibility} FROM events WHERE run_id=? ORDER BY seq DESC LIMIT 201");
+        let mut stmt = db.prepare(&sql).map_err(|_| "invalid events")?;
         let rows = stmt
             .query_map(params![run_id], |r| {
                 Ok((
@@ -201,6 +256,7 @@ pub(crate) fn run_trace(path: &Path, run_id: &str, after_seq: Option<i64>) -> Re
                     r.get::<_, Option<String>>(5)?,
                     r.get::<_, Option<String>>(6)?,
                     r.get::<_, f64>(7)?,
+                    r.get::<_, String>(8)?,
                 ))
             })
             .map_err(|_| "invalid events")?;
@@ -214,7 +270,7 @@ pub(crate) fn run_trace(path: &Path, run_id: &str, after_seq: Option<i64>) -> Re
         ordered.reverse();
     }
     let mut events = Vec::new();
-    for (seq, id, kind, actor, recipient, thread, assignment, created) in ordered {
+    for (seq, id, kind, actor, recipient, thread, assignment, created, visibility) in ordered {
         if !crate::doorway_read::name(&id) || !crate::doorway_read::name(&kind) {
             continue;
         }
@@ -230,7 +286,8 @@ pub(crate) fn run_trace(path: &Path, run_id: &str, after_seq: Option<i64>) -> Re
             "threadId": optional_name(thread),
             "assignmentId": optional_name(assignment),
             "createdAt": created,
-            "source": "team"
+            "source": "team",
+            "visibility": if visibility == "team" { "team" } else { "direct" }
         }));
     }
     let has_participants: bool = db
@@ -372,11 +429,11 @@ pub(crate) fn summary(
     );
     let info = team_db.and_then(|p| metadata(p, show_text).ok());
     let available = info.is_some();
-    let (teams, threads, tasks, questions) = info.unwrap_or_default();
+    let (teams, threads, tasks, questions, projects) = info.unwrap_or_default();
     let mut profiles = advertised.to_vec();
     profiles.sort();
     Ok(
-        json!({"capabilities":{"teamBoard":available,"conversations":available,"keys":true,"doorway":true,"approval":false,"keysWrite":keys_write,"jobDeny":job_deny,"conversationText":available && show_text,"teamWrite":available && team_write},"teams":teams,"conversations":threads,"tasks":tasks,"questions":questions,"keys":keys,"jobs":all,"profiles":profiles}),
+        json!({"capabilities":{"teamBoard":available,"conversations":available,"keys":true,"doorway":true,"approval":false,"keysWrite":keys_write,"jobDeny":job_deny,"conversationText":available && show_text,"teamWrite":available && team_write},"teams":teams,"conversations":threads,"projects":projects,"tasks":tasks,"questions":questions,"keys":keys,"jobs":all,"profiles":profiles}),
     )
 }
 
@@ -393,9 +450,10 @@ mod tests {
         let db = Connection::open(&path).unwrap();
         db.execute_batch("CREATE TABLE runs(id TEXT,phase TEXT,updated INTEGER,closed INTEGER); CREATE TABLE events(seq INTEGER,id TEXT,run_id TEXT,thread_id TEXT,kind TEXT,actor TEXT,recipient TEXT,assignment_id TEXT,body TEXT,created REAL); CREATE TABLE user_questions(event_id TEXT,answer_event_id TEXT); CREATE TABLE assignments(id TEXT,run_id TEXT,participant_id TEXT,updated REAL,dependencies TEXT,revision INTEGER); CREATE TABLE attempts(id TEXT,assignment_id TEXT,assignment_revision INTEGER,updated REAL,status TEXT); INSERT INTO runs VALUES('team1','running',1,0); INSERT INTO runs VALUES('done','complete',0,1); INSERT INTO events VALUES(5,'q-closed','done',NULL,'user_question','lead',NULL,NULL,'too late',5); INSERT INTO user_questions VALUES('q-closed',NULL); INSERT INTO assignments VALUES('task1','team1','worker',1,'[]',1); INSERT INTO events VALUES(1,'m1','team1','thread1','message','bad actor','agent',NULL,'hello',1); INSERT INTO events VALUES(2,'m2','team1','thread1','conclusion','agent',NULL,NULL,'done',2); INSERT INTO events VALUES(3,'m3','team1','thread1','secret','agent',NULL,NULL,'private',3); INSERT INTO events VALUES(4,'q1','team1',NULL,'user_question','lead',NULL,NULL,'sensitive question',4); INSERT INTO user_questions VALUES('q1',NULL); INSERT INTO events VALUES(6,'asg1','team1',NULL,'assignment','lead','worker','task1','private assignment',6);").unwrap();
         drop(db);
-        let (teams, threads, tasks, questions) = metadata(&path, false).unwrap();
+        let (teams, threads, tasks, questions, projects) = metadata(&path, false).unwrap();
+        assert!(projects.is_empty());
         assert_eq!(questions, [json!({"id":"q1","teamId":"team1"})]);
-        let (_, _, _, questions) = metadata(&path, true).unwrap();
+        let (_, _, _, questions, _) = metadata(&path, true).unwrap();
         assert_eq!(questions[0]["question"], "sensitive question");
         assert_eq!(tasks[0]["status"], "not_started");
         assert_eq!(tasks[0]["participant"], "worker");

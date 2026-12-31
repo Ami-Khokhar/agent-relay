@@ -43,6 +43,46 @@ KINDS = ("message", "question", "proposal", "challenge", "request", "advice", "c
 KINDS_SQL = ",".join("?" for _ in KINDS)
 
 
+def table_exists(db, name):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+def column_exists(db, table, column):
+    return any(row["name"] == column for row in db.execute(f"PRAGMA table_info({table})"))
+
+
+def project_segment(value):
+    return isinstance(value, str) and 0 < len(value) <= 128 and all(c.isalnum() or c in "_.~:-" for c in value)
+
+
+def project_summaries(db):
+    if not table_exists(db, "projects"):
+        return []
+    rows = [(r["id"], r["name"], r["parent_id"] if project_segment(r["parent_id"]) else None)
+            for r in db.execute("SELECT id,name,parent_id FROM projects WHERE owner='owner' ORDER BY created,id LIMIT 200")
+            if isinstance(r["id"], str) and 0 < len(r["id"]) <= 128 and "/" not in r["id"] and isinstance(r["name"], str) and r["name"]]
+    by_id = {rid: (name, parent) for rid, name, parent in rows}
+    participants, teams, sessions = {}, {}, {}
+    if table_exists(db, "project_participants"):
+        for r in db.execute("SELECT project_id,participant_id FROM project_participants ORDER BY participant_id LIMIT 2000"):
+            if project_segment(r["participant_id"]):
+                participants.setdefault(r["project_id"], []).append(r["participant_id"])
+    if table_exists(db, "project_links"):
+        for r in db.execute("SELECT project_id,kind,ref_id FROM project_links ORDER BY ref_id LIMIT 2000"):
+            if project_segment(r["ref_id"]) and r["kind"] in ("team", "session"):
+                (teams if r["kind"] == "team" else sessions).setdefault(r["project_id"], []).append(r["ref_id"])
+    out = []
+    for rid, name, parent in rows:
+        names, ids, seen, cursor = [name], [rid], {rid}, parent
+        while cursor and cursor not in seen and cursor in by_id:
+            seen.add(cursor); found = by_id[cursor]
+            names.append(found[0]); ids.append(cursor); cursor = found[1]
+        names.reverse(); ids.reverse()
+        out.append({"id": rid, "name": name, "parentId": parent, "path": " / ".join(names), "pathIds": ids,
+                    "participants": participants.get(rid, []), "teamIds": teams.get(rid, []), "sessionIds": sessions.get(rid, [])})
+    return out
+
+
 @contextlib.contextmanager
 def team_reader(path):
     if path is None or path.name != "teams.sqlite3" or path.is_symlink() or not path.is_file():
@@ -137,13 +177,23 @@ def resolve_decision(path, data):
 
 
 def send_team_message(path, data):
-    allowed = {"teamId", "recipient", "body", "threadId", "assignmentId"}
-    if not {"teamId", "recipient", "body"}.issubset(data) or not set(data).issubset(allowed):
+    allowed = {"teamId", "recipient", "body", "threadId", "assignmentId", "visibility"}
+    visibility = data.get("visibility") or "direct"
+    if (not isinstance(visibility, str) or visibility not in ("direct", "team")
+            or not {"teamId", "body"}.issubset(data) or not set(data).issubset(allowed)):
         raise ValueError
-    team_id, recipient, body = data["teamId"], data["recipient"], data["body"]
+    team_id, body = data["teamId"], data["body"]
     thread_id = data.get("threadId")
     assignment_id = data.get("assignmentId")
-    if (not named(team_id) or not named(recipient) or not isinstance(body, str)
+    if visibility == "team":
+        if data.get("recipient") is not None or data.get("assignmentId") is not None:
+            raise ValueError
+        recipient = None
+    else:
+        recipient = data.get("recipient")
+        if not named(recipient):
+            raise ValueError
+    if (not named(team_id) or not isinstance(body, str)
             or (thread_id is not None and not named(thread_id))
             or (assignment_id is not None and not named(assignment_id))):
         raise ValueError
@@ -174,28 +224,40 @@ def send_team_message(path, data):
                 raise door.Refusal("message limit reached")
         if not db.execute("SELECT 1 FROM participants WHERE run_id=? AND id=?", (team_id, run["lead"])).fetchone():
             raise door.Refusal("lead is not a participant")
-        if not db.execute("SELECT 1 FROM participants WHERE run_id=? AND id=?", (team_id, recipient)).fetchone():
+        if not column_exists(db, "events", "visibility"):
+            db.execute("ALTER TABLE events ADD COLUMN visibility TEXT NOT NULL DEFAULT 'direct'")
+        if recipient is not None and not db.execute(
+                "SELECT 1 FROM participants WHERE run_id=? AND id=?", (team_id, recipient)).fetchone():
             raise TeamNotFound("recipient not found")
-        if thread_id is not None and not db.execute(
-                "SELECT 1 FROM events WHERE run_id=? AND (id=? OR thread_id=?)",
-                (team_id, thread_id, thread_id)).fetchone():
-            raise TeamNotFound("thread not found")
+        eff_thread = thread_id
+        if thread_id is not None:
+            if visibility == "team":
+                row = db.execute("""SELECT e.thread_id FROM events e JOIN events r ON r.run_id=e.run_id AND r.id=e.thread_id
+                    WHERE e.run_id=? AND (e.id=? OR e.thread_id=?) AND e.visibility='team' AND r.visibility='team'
+                    AND e.thread_id IS NOT NULL AND e.thread_id<>'' LIMIT 1""", (team_id, thread_id, thread_id)).fetchone()
+                if not row:
+                    raise TeamNotFound("thread not found")
+                eff_thread = row["thread_id"]
+            elif not db.execute("SELECT 1 FROM events WHERE run_id=? AND (id=? OR thread_id=?)",
+                                (team_id, thread_id, thread_id)).fetchone():
+                raise TeamNotFound("thread not found")
         if assignment_id is not None and not db.execute(
                 "SELECT 1 FROM assignments WHERE run_id=? AND id=?",
                 (team_id, assignment_id)).fetchone():
             raise TeamNotFound("assignment not found")
         event_id = uuid.uuid4().hex
-        eff_thread = thread_id or event_id
+        eff_thread = eff_thread or event_id
         db.execute(
-            """INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created)
-               VALUES(?,?,'message',?,?,?,?,?,?)""",
-            (event_id, team_id, run["lead"], recipient, eff_thread, assignment_id, trimmed, now),
+            """INSERT INTO events(id,run_id,kind,actor,recipient,thread_id,assignment_id,body,created,visibility)
+               VALUES(?,?,'message',?,?,?,?,?,?,?)""",
+            (event_id, team_id, run["lead"], recipient, eff_thread, assignment_id, trimmed, now, visibility),
         )
-        db.execute("INSERT INTO deliveries(event_id,recipient) VALUES(?,?)", (event_id, recipient))
+        if recipient is not None:
+            db.execute("INSERT INTO deliveries(event_id,recipient) VALUES(?,?)", (event_id, recipient))
         seq = db.execute("SELECT seq FROM events WHERE id=?", (event_id,)).fetchone()[0]
         db.execute("UPDATE runs SET updated=? WHERE id=?", (now, team_id))
         return {"ok": True, "teamId": team_id, "eventId": event_id, "seq": seq,
-                "threadId": eff_thread, "recipient": recipient}
+                "threadId": eff_thread, "recipient": recipient, "visibility": visibility}
 
 
 def team_metadata(path, show_text=False):
@@ -214,13 +276,16 @@ def team_metadata(path, show_text=False):
                          (SELECT id FROM runs ORDER BY updated DESC LIMIT 40)
                          ORDER BY a.updated DESC,a.id LIMIT 200""")
                      if named(row["id"]) and named(row["run_id"]) and named(row["participant_id"])]
+            shared = "MAX(CASE WHEN visibility='team' THEN 1 ELSE 0 END)" if column_exists(db, "events", "visibility") else "0"
             threads = [{"id": row["thread_id"], "teamId": row["run_id"],
-                        "status": "concluded" if row["concluded"] else "open"}
+                        "status": "concluded" if row["concluded"] else "open",
+                        "visibility": "team" if row["shared"] else "direct"}
                        for row in db.execute(f"""SELECT run_id,thread_id,
-                           MAX(CASE WHEN kind='conclusion' THEN 1 ELSE 0 END) AS concluded
+                           MAX(CASE WHEN kind='conclusion' THEN 1 ELSE 0 END) AS concluded,{shared} AS shared
                            FROM events WHERE thread_id IS NOT NULL AND kind IN ({KINDS_SQL})
                            GROUP BY run_id,thread_id ORDER BY MAX(seq) DESC LIMIT 100""", KINDS)
                        if named(row["thread_id"]) and named(row["run_id"])]
+            projects = project_summaries(db)
             questions = [{"id": row["id"], "teamId": row["run_id"],
                           **({"question": row["question"]} if show_text else {})}
                          for row in db.execute("""SELECT e.id,e.run_id,substr(e.body,1,2000) AS question
@@ -230,8 +295,8 @@ def team_metadata(path, show_text=False):
                              ORDER BY e.seq DESC LIMIT 100""")
                          if named(row["id"]) and named(row["run_id"])]
     except (door.Refusal, OSError, sqlite3.Error, ValueError, TypeError):
-        return False, False, [], [], [], []
-    return True, True, teams, threads, tasks, questions
+        return False, False, [], [], [], [], []
+    return True, True, teams, threads, tasks, questions, projects
 
 
 def parse_after_seq(query):
@@ -259,13 +324,14 @@ def run_trace(path, run_id, after_seq=None):
                       AND t.assignment_revision=a.revision ORDER BY t.updated DESC,t.id DESC LIMIT 1) AS status
                      FROM assignments a WHERE a.run_id=? ORDER BY a.updated DESC,a.id LIMIT 200""", (run_id,))
                  if named(row["id"]) and named(row["run_id"]) and named(row["participant_id"])]
+        visibility = "visibility" if column_exists(db, "events", "visibility") else "'direct'"
         if after_seq is None:
-            rows = db.execute("""SELECT seq,id,kind,actor,recipient,thread_id,assignment_id,created
+            rows = db.execute(f"""SELECT seq,id,kind,actor,recipient,thread_id,assignment_id,created,{visibility} AS visibility
                                  FROM events WHERE run_id=? ORDER BY seq DESC LIMIT 201""", (run_id,)).fetchall()
             truncated = len(rows) > 200
             ordered = reversed(rows[:200])
         else:
-            rows = db.execute("""SELECT seq,id,kind,actor,recipient,thread_id,assignment_id,created
+            rows = db.execute(f"""SELECT seq,id,kind,actor,recipient,thread_id,assignment_id,created,{visibility} AS visibility
                                  FROM events WHERE run_id=? AND seq>? ORDER BY seq ASC LIMIT 201""",
                               (run_id, after_seq)).fetchall()
             truncated = len(rows) > 200
@@ -279,7 +345,8 @@ def run_trace(path, run_id, after_seq=None):
                            "recipient": row["recipient"] if named(row["recipient"]) else None,
                            "threadId": row["thread_id"] if named(row["thread_id"]) else None,
                            "assignmentId": row["assignment_id"] if named(row["assignment_id"]) else None,
-                           "createdAt": row["created"], "source": "team"})
+                           "createdAt": row["created"], "source": "team",
+                           "visibility": "team" if row["visibility"] == "team" else "direct"})
         has_participants = db.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='participants'"
         ).fetchone()
@@ -357,11 +424,11 @@ class ConsoleState:
             local = self.jobs(db, now, "local")
         local_ids = {j["id"] for j in local}
         jobs = local + [job for job in inbox if job["id"] not in local_ids]
-        board, conversations, teams, threads, tasks, questions = team_metadata(self.team_db, self.show_text)
+        board, conversations, teams, threads, tasks, questions, projects = team_metadata(self.team_db, self.show_text)
         return {"capabilities": {"teamBoard": board, "conversations": conversations, "keys": True,
                                  "doorway": True, "approval": False, "keysWrite": self.keys_write, "jobDeny": self.job_deny,
                                  "conversationText": conversations and self.show_text, "teamWrite": board and self.team_write}, "teams": teams,
-                "conversations": threads, "tasks": tasks, "questions": questions, "keys": keys, "jobs": jobs, "profiles": sorted(profiles)}
+                "conversations": threads, "projects": projects, "tasks": tasks, "questions": questions, "keys": keys, "jobs": jobs, "profiles": sorted(profiles)}
 
     @staticmethod
     def jobs(db, now, source):

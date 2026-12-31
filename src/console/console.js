@@ -131,6 +131,9 @@ function parseSummary(data){
     || !['teams','conversations','keys','jobs','profiles'].every(k=>Array.isArray(data[k]))) throw new Error('bad-summary');
   // A shape error disables all mutations instead of displaying fabricated empty/current state.
   const has=(o,...fields)=>!!o && fields.every(f=>typeof o[f]==='string' && o[f].length>0);
+  const projects=data.projects===undefined?[]:data.projects;
+  if(!Array.isArray(projects)||!projects.every(p=>has(p,'id','name','path')&&(p.parentId===null||typeof p.parentId==='string')&&Array.isArray(p.pathIds)&&p.pathIds.every(x=>typeof x==='string')&&Array.isArray(p.participants)&&p.participants.every(x=>typeof x==='string')&&Array.isArray(p.teamIds)&&p.teamIds.every(x=>typeof x==='string')&&Array.isArray(p.sessionIds)&&p.sessionIds.every(x=>typeof x==='string'))) throw new Error('bad-summary');
+  data.projects=projects;
   if(!data.teams.every(t=>has(t,'id','name','status')) ||
     !data.conversations.every(c=>has(c,'id','teamId','status')) ||
     (data.tasks!==undefined && (!Array.isArray(data.tasks) || !data.tasks.every(t=>has(t,'id','teamId','participant','status') && Number.isFinite(t.updatedAt) && Array.isArray(t.dependencies) && t.dependencies.every(d=>typeof d==='string')))) ||
@@ -169,7 +172,7 @@ function parseTrace(data){
   if(!data || typeof data!=='object' || !named(data.runId) || !named(data.name) || !named(data.status) || data.source!=='team' || typeof data.truncated!=='boolean' || !Array.isArray(data.tasks) || !Array.isArray(data.events)) throw new Error('bad-trace');
   if(data.participants!==undefined && (!Array.isArray(data.participants) || !data.participants.every(named))) throw new Error('bad-trace');
   if(!data.tasks.every(t=>named(t.id)&&named(t.teamId)&&named(t.participant)&&named(t.status)&&Number.isFinite(t.updatedAt)&&Array.isArray(t.dependencies)&&t.dependencies.every(d=>typeof d==='string'))) throw new Error('bad-trace');
-  if(!data.events.every(e=>named(e.id)&&Number.isSafeInteger(e.seq)&&named(e.kind)&&named(e.actor)&&e.source==='team'&&Number.isFinite(e.createdAt)&&(e.recipient===null||named(e.recipient))&&(e.threadId===null||named(e.threadId))&&(e.assignmentId===null||named(e.assignmentId))&&e.body===undefined)) throw new Error('bad-trace');
+  if(!data.events.every(e=>named(e.id)&&Number.isSafeInteger(e.seq)&&named(e.kind)&&named(e.actor)&&e.source==='team'&&Number.isFinite(e.createdAt)&&(e.recipient===null||named(e.recipient))&&(e.threadId===null||named(e.threadId))&&(e.assignmentId===null||named(e.assignmentId))&&(e.visibility===undefined||e.visibility==='direct'||e.visibility==='team')&&e.body===undefined)) throw new Error('bad-trace');
   return data;
 }
 function mergeTrace(existing,incoming){
@@ -286,6 +289,56 @@ function board(){
 function matchesTrace(value){
   return !traceQuery || String(value||'').toLowerCase().includes(traceQuery);
 }
+function composerModel(run,draft){
+  const participants=(traceLoad?.data?.participants&&traceLoad.data.participants.length)?traceLoad.data.participants:[...new Set((snapshot.tasks||[]).filter(t=>t.teamId===run.id).map(t=>t.participant))];
+  const addressees=participants.filter(p=>p!=='lead');
+  const recipients=addressees.length?addressees:participants;
+  const shared=(snapshot.conversations||[]).filter(c=>c.teamId===run.id&&c.visibility==='team');
+  const projects=(snapshot.projects||[]).filter(p=>Array.isArray(p.teamIds)&&p.teamIds.includes(run.id));
+  const destinations=[...recipients.map(r=>({value:'direct:'+r,label:'Individual · '+r})),{value:'team:new',label:'Team · start fresh conversation'},...shared.map(t=>({value:'team:'+t.id,label:'Team · existing shared thread '+t.id}))];
+  const values=destinations.map(d=>d.value);
+  const saved=draft||{};
+  let destination=Object.prototype.hasOwnProperty.call(saved,'destination')?saved.destination:(saved.recipient?'direct:'+saved.recipient:'');
+  const explicit=destination!=='';
+  const staleDestination=explicit&&!values.includes(destination);
+  if(!explicit) destination=values[0]||'';
+  let projectId=Object.prototype.hasOwnProperty.call(saved,'projectId')?saved.projectId:(projects.length===1?projects[0].id:'');
+  const staleProject=projectId!==''&&!projects.some(p=>p.id===projectId);
+  const project=projects.find(p=>p.id===projectId)||(staleProject?{id:projectId,path:saved.projectPath||'Unavailable project'}:null);
+  const audience=destination.startsWith('direct:')
+    ?'Direct message addressed to '+destination.slice(7)+'. Delivered only to that participant.'
+    :destination==='team:new'
+      ?'Team-visible shared conversation. All run participants can read it: '+(participants.join(', ')||'none recorded')+'.'
+      :'Existing shared thread '+destination.slice(5)+'. All run participants can read it: '+(participants.join(', ')||'none recorded')+'.';
+  const existing=destination.startsWith('team:')&&destination!=='team:new';
+  return {participants,destinations,values,destination,staleDestination,projectId,staleProject,project,projects,audience,existing};
+}
+function composerView(run,runStatus){
+  const model=composerModel(run,composerDrafts.get(run.id));
+  const draft=composerDrafts.get(run.id)||{};
+  const chosen=model.destinations.find(d=>d.value===model.destination);
+  const stale=model.staleDestination||model.staleProject;
+  const destinations=model.destinations.map(d=>'<option value="'+esc(d.value)+'" '+(d.value===model.destination?'selected':'')+'>'+esc(d.label)+'</option>').join('')+(model.staleDestination?'<option value="" selected disabled>Unavailable destination</option>':'');
+  const projects='<option value="" '+(model.projectId===''?'selected':'')+'>No project</option>'+model.projects.map(p=>'<option value="'+esc(p.id)+'" '+(p.id===model.projectId?'selected':'')+'>'+esc(p.path)+' · '+esc(p.id)+'</option>').join('')+(model.staleProject?'<option value="'+esc(model.projectId)+'" selected disabled>Unavailable project</option>':'');
+  const path=model.project?'<strong>'+esc(model.project.path)+'</strong> <span class="muted">· '+esc(model.project.id)+'</span>':'<strong>No project selected</strong>';
+  const staleMessage=model.staleDestination?'Saved destination is no longer available. Your draft was kept and will not be sent elsewhere.':model.staleProject?'Saved project is no longer linked to this run. Your draft was kept; choose a project or No project before sending.':'';
+  const canCompose=snapshot.capabilities.teamWrite===true && runStatus!=='complete' && model.participants.length>0;
+  const composeReason=snapshot.capabilities.teamWrite!==true?'Messaging is disabled until the local console is started with --allow-team-writes.':runStatus==='complete'?'Messaging is disabled for completed runs.':'No recipients are recorded for this run.';
+  return '<section class="trace-composer" aria-label="Send message"><h2>Send message</h2>'+
+    (canCompose
+      ?'<form id="composer-form"><div class="composer-grid"><label class="field selectfield">Project context<select id="composer-project" name="projectId">'+projects+'</select></label><label class="field selectfield">Destination<select id="composer-destination" name="destination">'+destinations+'</select></label></div>'+
+        '<p class="composer-path" id="composer-project-path"><span class="muted">Project path</span> '+path+'</p>'+
+        '<p class="composer-selection" id="composer-destination-label"><span class="muted">Destination</span> <strong>'+esc(chosen?chosen.label:'Unavailable destination')+'</strong></p>'+
+        '<p class="composer-conversation" id="composer-conversation"><span class="muted">Conversation</span> <strong>'+(model.existing?'Existing conversation':'Starting a fresh conversation')+'</strong></p>'+
+        '<p class="composer-audience" id="composer-audience" role="status"><span class="muted">Effective audience</span> '+esc(model.audience)+'</p>'+
+        '<p class="muted composer-note">Project selection is display context only. Sending uses this run destination and forwards nothing automatically.</p>'+
+        '<label class="field">Message<textarea id="composer-body" name="body" required maxlength="2000" rows="3" autocomplete="off">'+esc(draft.body||'')+'</textarea></label>'+
+        (stale?'<p role="alert" id="composer-stale" class="composer-stale">'+esc(staleMessage)+'</p>':'')+
+        (composerError?'<p role="alert" id="composer-error">'+esc(composerError)+'</p>':'')+
+        '<div class="actions"><button class="btn primary" type="submit" '+((busy||stale)?'disabled':'')+'>Send message</button></div></form>'
+      :line(composeReason)+'<div class="actions"><button type="button" class="btn" disabled>Send message (disabled)</button></div>')+
+    '</section>';
+}
 function trace(){
   if(!snapshot.capabilities.teamBoard || !snapshot.tasks) return title('Run Trace')+line('Run metadata is not available in this Relay runtime.');
   const run=snapshot.teams.find(t=>t.id===selectedRun)||snapshot.teams[0];
@@ -306,7 +359,7 @@ function trace(){
   const detail=task?'<section class="trace-detail" aria-label="Selected task"><h2>Selected task</h2>'+pairs([['Assignment',task.id],['Participant',task.participant],['Status',task.status.replaceAll('_',' ')],['Updated',new Date(task.updatedAt*1000).toLocaleString()],['Depends on',task.dependencies.join(', ')||'None recorded']])+'</section>':'';
   const activity=visible.map(event=>'<button type="button" class="trace-event" data-act="trace-event" data-id="'+esc(event.id)+'" aria-pressed="'+(current && event.id===current.id)+'"><strong>'+esc(event.kind)+'</strong><span>'+esc(event.actor)+'</span></button>').join('');
   const resumedEvent=current&&(current.kind==='user_question'||current.kind==='user_answer')?events.find(e=>e.seq>current.seq&&e.kind!=='user_question'&&e.kind!=='user_answer'):null;
-  const inspectorFields=current?[['Event',current.id],['Sequence',String(current.seq)],['Kind',current.kind],['Actor',current.actor],['Recipient',current.recipient||'None recorded'],['Thread',current.threadId||'None recorded'],['Assignment',current.assignmentId||'None recorded'],['Created',new Date(current.createdAt*1000).toLocaleString()],['Source',current.source],...(current.kind==='user_question'||current.kind==='user_answer'?[['Observed resumption',resumedEvent?'Observed at #'+resumedEvent.seq+' ('+resumedEvent.kind+')':'No — worker waiting for next execution event']]:[])]:[];
+  const inspectorFields=current?[['Event',current.id],['Sequence',String(current.seq)],['Kind',current.kind],...(current.kind==='message'?[['Visibility',current.visibility==='team'?'team (shared thread)':'direct (addressed)']]:[]),['Actor',current.actor],['Recipient',current.recipient||'None recorded'],['Thread',current.threadId||'None recorded'],['Assignment',current.assignmentId||'None recorded'],['Created',new Date(current.createdAt*1000).toLocaleString()],['Source',current.source],...(current.kind==='user_question'||current.kind==='user_answer'?[['Observed resumption',resumedEvent?'Observed at #'+resumedEvent.seq+' ('+resumedEvent.kind+')':'No — worker waiting for next execution event']]:[])]:[];
   const inspector=current?'<section class="trace-detail" aria-label="Selected event"><h2>Selected event</h2>'+pairs(inspectorFields)+'</section>':line(loaded?.error|| (traceQuery?'No matching events.':loaded?'No events are recorded for this run.':'Loading run events…'));
   const hiddenCount=inspecting?events.filter(event=>event.seq>chosen.seq).length:0;
   const history=inspecting?'<p class="trace-history" role="status">Inspecting history ('+hiddenCount+' newer '+(hiddenCount===1?'event':'events')+' hidden). Later events stay hidden until you return to Latest.</p>'+btn('Latest','trace-latest','quiet'):'';
@@ -327,18 +380,8 @@ function trace(){
   }).join('');
   const truncated=loaded?.data?.truncated?line('Only the 200 most recent events are shown for this run.'):'';
   const emptyTasks=traceQuery?'No matching tasks.':snapshot.tasks.length>=200?'No tasks for this run are in the displayed records.':'No tasks are recorded for this run.';
-  const rawParticipants=(loaded?.data?.participants&&loaded.data.participants.length)?loaded.data.participants:[...new Set(sourceTasks.map(t=>t.participant))];
-  const recipients=rawParticipants.filter(p=>p!=='lead').length?rawParticipants.filter(p=>p!=='lead'):rawParticipants;
-  const draft=composerDrafts.get(run.id)||{recipient:'',body:''};
-  const chosenRecipient=recipients.includes(draft.recipient)?draft.recipient:(recipients[0]||'');
   const runStatus=loaded?.data?.status||run.status;
-  const canCompose=snapshot.capabilities.teamWrite===true && runStatus!=='complete' && recipients.length>0;
-  const composeReason=snapshot.capabilities.teamWrite!==true?'Messaging is disabled until the local console is started with --allow-team-writes.':runStatus==='complete'?'Messaging is disabled for completed runs.':'No recipients are recorded for this run.';
-  const composer='<section class="trace-composer" aria-label="Send message"><h2>Send message</h2>'+
-    (canCompose
-      ?'<form id="composer-form"><label class="field selectfield">Recipient<select id="composer-recipient" name="recipient">'+recipients.map(r=>'<option value="'+esc(r)+'" '+(r===chosenRecipient?'selected':'')+'>'+esc(r)+'</option>').join('')+'</select></label><label class="field">Message<textarea id="composer-body" name="body" required maxlength="2000" rows="3" autocomplete="off">'+esc(draft.body)+'</textarea></label>'+(composerError?'<p role="alert" id="composer-error">'+esc(composerError)+'</p>':'')+'<div class="actions"><button class="btn primary" type="submit" '+(busy?'disabled':'')+'>Send message</button></div></form>'
-      :line(composeReason)+'<div class="actions"><button type="button" class="btn" disabled>Send message (disabled)</button></div>')+
-    '</section>';
+  const composer=composerView(run,runStatus);
   return title('Run Trace')+picker+search+'<p class="trace-run">'+esc(run.name)+' '+state(runStatus)+'</p>'+blockerBanner+liveControls+history+(lanes?'<section class="trace-lanes" aria-label="Agent lanes"><h2>Agent lanes</h2>'+lanes+'</section>':'')+'<div class="trace-layout"><section aria-label="Run tasks"><h2>Tasks</h2>'+(list||line(emptyTasks))+(snapshot.tasks.length>=200?line('Only the 200 most recently updated assignments are shown across runs.'): '')+'</section>'+detail+'</div><div class="trace-layout"><section aria-label="Run activity"><h2>Activity</h2>'+(activity||line(loaded?.error|| (traceQuery?'No matching events.':'No events are recorded for this run.')))+truncated+'</section>'+inspector+'</div>'+composer;
 }
 function conversations(){
@@ -467,23 +510,41 @@ async function sendComposerMessage(form){
   if(!run) return;
   const generation=sessionGeneration;
   const data=new FormData(form);
-  const recipient=text(data.get('recipient')).trim();
-  const body=text(data.get('body')).trim();
-  composerDrafts.set(run.id,{recipient,body:text(data.get('body'))});
-  if(!recipient || !body || body.length>2000){composerError='Select a recipient and enter a message up to 2000 characters.';render();return;}
+  const rawBody=text(data.get('body'));
+  const body=rawBody.trim();
+  const prev=composerDrafts.get(run.id)||{};
+  const current=composerModel(run,prev);
+  let destination=data.get('destination');
+  if(destination===undefined||destination===null||destination===''){
+    const legacyRecipient=text(data.get('recipient')).trim();
+    destination=legacyRecipient?'direct:'+legacyRecipient:(current.destination||'');
+  }else destination=text(destination);
+  const projectField=data.get('projectId');
+  const projectId=projectField===undefined||projectField===null?current.projectId:text(projectField);
+  const model=composerModel(run,{destination,projectId,projectPath:prev.projectPath});
+  const saved={...prev,destination,projectId,projectPath:model.project?.path||prev.projectPath||'',body:rawBody};
+  if(destination.startsWith('direct:')) saved.recipient=destination.slice(7); else delete saved.recipient;
+  composerDrafts.set(run.id,saved);
+  if(model.staleDestination){composerError='Saved destination is no longer available. Your draft was kept; choose a destination before sending.';render();return;}
+  if(!destination || !model.values.includes(destination)){composerError='Select a destination and enter a message up to 2000 characters.';render();return;}
+  if(model.staleProject){composerError='Saved project is no longer linked to this run. Your draft was kept; choose a project or No project before sending.';render();return;}
+  if(!body || body.length>2000){composerError='Select a destination and enter a message up to 2000 characters.';render();return;}
   composerError='';
+  const payload={teamId:run.id,body};
+  if(destination.startsWith('direct:')) payload.recipient=destination.slice(7);
+  else {payload.visibility='team';if(destination!=='team:new') payload.threadId=destination.slice(5);}
   busy=true;render();
   try{
-    const res=await api('messages','POST',{teamId:run.id,recipient,body});
+    const res=await api('messages','POST',payload);
     if(generation!==sessionGeneration) return;
     if(res?.ok!==true) throw new Error('bad-response');
     composerDrafts.delete(run.id);
-    publishNotice('Message sent to '+recipient+'.');
+    publishNotice(payload.recipient?'Message sent to '+payload.recipient+'.':payload.threadId?'Reply sent to shared thread '+payload.threadId+'.':'Shared team message sent.');
   }catch(e){
     if(generation!==sessionGeneration) return;
     if(e.status===401){signedOut();connectionError='Session expired. Enter a new one-time launch code.';}
     else if(e.status===403) composerError='Messaging is disabled or unauthorized.';
-    else if(e.status===404) composerError='Run or recipient was not found.';
+    else if(e.status===404) composerError='Run, recipient, or conversation was not found.';
     else if(e.status===409) composerError='Message could not be sent because the run is closed or reached its message limit.';
     else composerError='Message was not confirmed. Your draft was kept so you can review and retry.';
   }finally{
@@ -616,7 +677,23 @@ document.addEventListener('click',async ev=>{
 document.addEventListener('change',e=>{
   if(!snapshot) return;
   if(e.target.id==='run-picker'){selectedRun=snapshot.teams[Number(e.target.value)]?.id||null;selectedTask=null;composerError='';clearTrace();render();readTrace();out.querySelector('#run-picker')?.focus();return;}
-  if(e.target.id==='composer-recipient'){const run=snapshot.teams.find(t=>t.id===selectedRun)||snapshot.teams[0];if(run){const prev=composerDrafts.get(run.id)||{recipient:'',body:''};composerDrafts.set(run.id,{...prev,recipient:e.target.value});}return;}
+  if(e.target.id==='composer-project'||e.target.id==='composer-destination'){
+    const run=snapshot.teams.find(t=>t.id===selectedRun)||snapshot.teams[0];
+    if(!run) return;
+    const prev=composerDrafts.get(run.id)||{};
+    const model=composerModel(run,prev);
+    const destination=prev.destination!==undefined?prev.destination:model.destination;
+    const projectId=prev.projectId!==undefined?prev.projectId:model.projectId;
+    if(e.target.id==='composer-project'){
+      const selected=(snapshot.projects||[]).find(p=>p.id===e.target.value);
+      composerDrafts.set(run.id,{...prev,destination,recipient:destination.startsWith('direct:')?destination.slice(7):undefined,projectId:e.target.value,projectPath:selected?selected.path:''});
+    }else{
+      if(!model.values.includes(e.target.value)) return;
+      const value=e.target.value;
+      composerDrafts.set(run.id,{...prev,destination:value,recipient:value.startsWith('direct:')?value.slice(7):undefined,projectId,projectPath:prev.projectPath||model.project?.path||''});
+    }
+    composerError='';render();return;
+  }
   if(e.target.id!=='thread-picker') return;
   const item=snapshot.conversations.filter(c=>!selectedTeam||c.teamId===selectedTeam)[Number(e.target.value)];
   if(!item) return;
@@ -640,7 +717,17 @@ document.addEventListener('submit',async ev=>{
   if(session) await refresh(); else render();
 });
 document.addEventListener('input',e=>{
-  if(e.target.id==='composer-body'){const run=snapshot.teams.find(t=>t.id===selectedRun)||snapshot.teams[0];if(run){const prev=composerDrafts.get(run.id)||{recipient:'',body:''};composerDrafts.set(run.id,{...prev,body:e.target.value});}return;}
+  if(e.target.id==='composer-body'){
+    const run=snapshot.teams.find(t=>t.id===selectedRun)||snapshot.teams[0];
+    if(run){
+      const prev=composerDrafts.get(run.id)||{};
+      const model=composerModel(run,prev);
+      const destination=prev.destination!==undefined?prev.destination:model.destination;
+      const projectId=prev.projectId!==undefined?prev.projectId:model.projectId;
+      composerDrafts.set(run.id,{...prev,destination,recipient:destination.startsWith('direct:')?destination.slice(7):undefined,projectId,projectPath:prev.projectPath||model.project?.path||'',body:e.target.value});
+    }
+    return;
+  }
   if(e.target.id!=='trace-search') return;
   traceQuery=e.target.value.trim().toLowerCase();
   render();

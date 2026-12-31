@@ -190,6 +190,12 @@ class ConsoleTests(unittest.TestCase):
                         kind TEXT NOT NULL, actor TEXT NOT NULL, recipient TEXT, thread_id TEXT, assignment_id TEXT, body TEXT NOT NULL, created REAL NOT NULL);
                     CREATE TABLE user_questions(event_id TEXT PRIMARY KEY, answer_event_id TEXT);
                     CREATE TABLE deliveries(event_id TEXT NOT NULL, recipient TEXT NOT NULL, acknowledged REAL, PRIMARY KEY(event_id, recipient));
+                    CREATE TABLE projects(id TEXT PRIMARY KEY, owner TEXT, name TEXT, parent_id TEXT, created REAL, updated REAL);
+                    CREATE TABLE project_participants(project_id TEXT, participant_id TEXT, kind TEXT, created REAL, PRIMARY KEY(project_id, participant_id));
+                    CREATE TABLE project_links(project_id TEXT, kind TEXT, ref_id TEXT, created REAL, PRIMARY KEY(project_id, kind, ref_id));
+                    INSERT INTO projects VALUES('root','owner','Root',NULL,1,1),('shared-a','owner','Shared','root',2,2),('shared-b','owner','Shared','root',3,3);
+                    INSERT INTO project_participants VALUES('shared-a','worker','agent',2),('shared-b','worker','agent',3);
+                    INSERT INTO project_links VALUES('shared-a','team','team1',2),('shared-b','team','team1',3);
                     INSERT INTO runs VALUES('team1','ship','lead','build',NULL,1,0,'{}',1,1,1);
                     INSERT INTO participants VALUES('team1','lead','lead'),('team1','worker','worker');
                     INSERT INTO assignments VALUES('task1','team1','worker',1,'[]',1);
@@ -277,6 +283,36 @@ class ConsoleTests(unittest.TestCase):
                 trace_after = json.loads(body)
                 self.assertIn('worker', trace_after['participants'])
                 self.assertIn(sent['eventId'], [e['id'] for e in trace_after['events']])
+                self.assertEqual([e['visibility'] for e in trace_after['events'] if e['id'] == sent['eventId']], ['direct'])
+
+                # Two same-named nested projects remain distinct in the composer summary; shared threads are explicit.
+                status, _, body = request('GET', api + '/summary', headers={'Cookie': cookie})
+                self.assertEqual(status, 200, body)
+                summary = json.loads(body)
+                self.assertEqual([(p['id'], p['path'], p['teamIds'], p['participants']) for p in summary['projects']],
+                                 [('root', 'Root', [], []), ('shared-a', 'Root / Shared', ['team1'], ['worker']),
+                                  ('shared-b', 'Root / Shared', ['team1'], ['worker'])])
+                self.assertEqual(request('POST', api + '/messages',
+                                         {'teamId': 'team1', 'visibility': 'team', 'recipient': 'worker', 'body': 'x'}, auth)[0], 400)
+                status, _, body = request('POST', api + '/messages',
+                                          {'teamId': 'team1', 'visibility': 'team', 'body': 'Shared update'}, auth)
+                self.assertEqual(status, 200, body)
+                shared = json.loads(body)
+                self.assertEqual((shared['recipient'], shared['visibility'], shared['threadId']), (None, 'team', shared['eventId']))
+                status, _, body = request('POST', api + '/messages',
+                                          {'teamId': 'team1', 'visibility': 'team', 'threadId': shared['threadId'], 'body': 'Reply'}, auth)
+                self.assertEqual(status, 200, body)
+                self.assertEqual(json.loads(body)['threadId'], shared['threadId'])
+                # A direct thread cannot be continued as a shared team thread.
+                self.assertEqual(request('POST', api + '/messages',
+                                         {'teamId': 'team1', 'visibility': 'team', 'threadId': sent['threadId'], 'body': 'No'}, auth)[0], 404)
+                status, _, body = request('GET', api + '/trace/team1', headers={'Cookie': cookie})
+                trace_after = json.loads(body)
+                self.assertEqual([e['visibility'] for e in trace_after['events'] if e['id'] in (sent['eventId'], shared['eventId'])],
+                                 ['direct', 'team'])
+                status, _, body = request('GET', api + '/summary', headers={'Cookie': cookie})
+                threads = [t for t in json.loads(body)['conversations'] if t['id'] == shared['threadId']]
+                self.assertEqual(threads, [{'id': shared['threadId'], 'teamId': 'team1', 'status': 'open', 'visibility': 'team'}])
             finally:
                 proc.terminate()
                 proc.wait(timeout=5)
