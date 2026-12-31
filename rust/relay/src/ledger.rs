@@ -22,37 +22,172 @@ const FIELDS: [(&str, &str); 7] = [
     ("status", "status"),
 ];
 
-fn empty() -> Value {
-    let statuses: serde_json::Map<String, Value> =
-        STATUSES.iter().map(|s| (s.to_string(), json!(0))).collect();
-    json!({"taskCount":0,"byStatus":statuses,"runtimeMs":0,"inputChars":0,"outputChars":0,"inputTokens":0,"outputTokens":0,"inputTokensMissing":0,"outputTokensMissing":0})
+#[derive(Default, Clone)]
+struct UsageTotals {
+    task_count: i64,
+    by_status: [i64; 7],
+    runtime_ms: i64,
+    input_chars: i64,
+    output_chars: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    input_tokens_missing: i64,
+    output_tokens_missing: i64,
 }
-fn add(result: &mut Value, row: &Value) -> Result<(), String> {
-    result["taskCount"] = json!(result["taskCount"].as_i64().unwrap() + 1);
-    let status = row["status"].as_str().ok_or("invalid status in ledger")?;
-    let count = result["byStatus"][status]
-        .as_i64()
-        .ok_or("invalid status in ledger")?;
-    result["byStatus"][status] = json!(count + 1);
-    for key in [
-        "runtimeMs",
-        "inputChars",
-        "outputChars",
-        "inputTokens",
-        "outputTokens",
-    ] {
-        if let Some(n) = row[key].as_i64() {
-            result[key] = json!(result[key]
-                .as_i64()
-                .unwrap()
-                .checked_add(n)
-                .ok_or("usage overflow")?);
-        } else if key.ends_with("Tokens") {
-            let missing = format!("{key}Missing");
-            result[&missing] = json!(result[&missing].as_i64().unwrap() + 1);
+
+impl UsageTotals {
+    #[allow(clippy::too_many_arguments)]
+    fn add_bucket(
+        &mut self,
+        status_idx: usize,
+        count: i64,
+        runtime_ms: i64,
+        input_chars: i64,
+        output_chars: i64,
+        input_tokens: i64,
+        output_tokens: i64,
+        input_tokens_missing: i64,
+        output_tokens_missing: i64,
+    ) -> Result<(), String> {
+        self.task_count = self.task_count.checked_add(count).ok_or("usage overflow")?;
+        self.by_status[status_idx] = self.by_status[status_idx]
+            .checked_add(count)
+            .ok_or("usage overflow")?;
+        self.runtime_ms = self
+            .runtime_ms
+            .checked_add(runtime_ms)
+            .ok_or("usage overflow")?;
+        self.input_chars = self
+            .input_chars
+            .checked_add(input_chars)
+            .ok_or("usage overflow")?;
+        self.output_chars = self
+            .output_chars
+            .checked_add(output_chars)
+            .ok_or("usage overflow")?;
+        self.input_tokens = self
+            .input_tokens
+            .checked_add(input_tokens)
+            .ok_or("usage overflow")?;
+        self.output_tokens = self
+            .output_tokens
+            .checked_add(output_tokens)
+            .ok_or("usage overflow")?;
+        self.input_tokens_missing = self
+            .input_tokens_missing
+            .checked_add(input_tokens_missing)
+            .ok_or("usage overflow")?;
+        self.output_tokens_missing = self
+            .output_tokens_missing
+            .checked_add(output_tokens_missing)
+            .ok_or("usage overflow")?;
+        Ok(())
+    }
+
+    fn to_value(&self) -> Value {
+        let mut statuses = serde_json::Map::with_capacity(STATUSES.len());
+        for (i, s) in STATUSES.iter().enumerate() {
+            statuses.insert((*s).to_string(), json!(self.by_status[i]));
+        }
+        json!({
+            "taskCount": self.task_count,
+            "byStatus": statuses,
+            "runtimeMs": self.runtime_ms,
+            "inputChars": self.input_chars,
+            "outputChars": self.output_chars,
+            "inputTokens": self.input_tokens,
+            "outputTokens": self.output_tokens,
+            "inputTokensMissing": self.input_tokens_missing,
+            "outputTokensMissing": self.output_tokens_missing,
+        })
+    }
+}
+
+fn sum_i64(row: &rusqlite::Row<'_>, idx: usize) -> Result<i64, String> {
+    match row.get_ref(idx).map_err(|e| e.to_string())? {
+        ValueRef::Null => Ok(0),
+        ValueRef::Integer(n) => Ok(n),
+        ValueRef::Real(_) => Err("usage overflow".into()),
+        _ => Err("invalid ledger value".into()),
+    }
+}
+
+fn query_usage(db: &Connection, where_sql: &str, args: &[String]) -> Result<Value, String> {
+    let sql = format!(
+        "SELECT status, agentId, workflowId, teamId, COUNT(*),          COALESCE(SUM(runtimeMs), 0), COALESCE(SUM(inputChars), 0), COALESCE(SUM(outputChars), 0),          COALESCE(SUM(inputTokens), 0), COALESCE(SUM(outputTokens), 0),          SUM(CASE WHEN inputTokens IS NULL THEN 1 ELSE 0 END),          SUM(CASE WHEN outputTokens IS NULL THEN 1 ELSE 0 END)          FROM tasks{where_sql} GROUP BY status, agentId, workflowId, teamId"
+    );
+    let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
+    let mut rows = stmt
+        .query(rusqlite::params_from_iter(args.iter()))
+        .map_err(|e| e.to_string())?;
+    let mut totals = UsageTotals::default();
+    let mut groups: [BTreeMap<String, UsageTotals>; 3] = Default::default();
+    while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        let status: Option<String> = row.get(0).map_err(|e| e.to_string())?;
+        let status_idx = status
+            .as_deref()
+            .and_then(|s| STATUSES.iter().position(|known| *known == s))
+            .ok_or("invalid status in ledger")?;
+        let agent_id: Option<String> = row.get(1).map_err(|e| e.to_string())?;
+        let workflow_id: Option<String> = row.get(2).map_err(|e| e.to_string())?;
+        let team_id: Option<String> = row.get(3).map_err(|e| e.to_string())?;
+        let count = sum_i64(row, 4)?;
+        let runtime_ms = sum_i64(row, 5)?;
+        let input_chars = sum_i64(row, 6)?;
+        let output_chars = sum_i64(row, 7)?;
+        let input_tokens = sum_i64(row, 8)?;
+        let output_tokens = sum_i64(row, 9)?;
+        let input_tokens_missing = sum_i64(row, 10)?;
+        let output_tokens_missing = sum_i64(row, 11)?;
+
+        totals.add_bucket(
+            status_idx,
+            count,
+            runtime_ms,
+            input_chars,
+            output_chars,
+            input_tokens,
+            output_tokens,
+            input_tokens_missing,
+            output_tokens_missing,
+        )?;
+        for (i, key) in [agent_id, workflow_id, team_id].into_iter().enumerate() {
+            if let Some(key) = key {
+                groups[i].entry(key).or_default().add_bucket(
+                    status_idx,
+                    count,
+                    runtime_ms,
+                    input_chars,
+                    output_chars,
+                    input_tokens,
+                    output_tokens,
+                    input_tokens_missing,
+                    output_tokens_missing,
+                )?;
+            }
         }
     }
-    Ok(())
+    let mut result = json!({"totals": totals.to_value()});
+    for (i, (field, name)) in [
+        ("agentId", "byAgent"),
+        ("workflowId", "byWorkflow"),
+        ("teamId", "byTeam"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        result[*name] = Value::Array(
+            groups[i]
+                .iter()
+                .map(|(k, v)| {
+                    let mut val = v.to_value();
+                    val[*field] = json!(k);
+                    val
+                })
+                .collect(),
+        );
+    }
+    Ok(result)
 }
 
 pub fn query(kind: &str, filters: &BTreeMap<String, String>) -> Result<Value, String> {
@@ -135,11 +270,20 @@ pub fn query(kind: &str, filters: &BTreeMap<String, String>) -> Result<Value, St
             args.push(v.clone());
         }
     }
-    if kind == "tasks" {
-        if let Some(c) = cursor {
-            clauses.push(
-                "(COALESCE(createdAt, '') < ? OR (COALESCE(createdAt, '') = ? AND id < ?))".into(),
-            );
+    if kind == "usage" {
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", clauses.join(" AND "))
+        };
+        return query_usage(&db, &where_sql, &args);
+    }
+    if let Some(c) = cursor {
+        if c[0].is_empty() {
+            clauses.push("((createdAt IS NULL OR createdAt = '') AND id < ?)".into());
+            args.push(c[1].clone());
+        } else {
+            clauses.push("(createdAt < ? OR (createdAt = ? AND id < ?) OR createdAt IS NULL)".into());
             args.extend([c[0].clone(), c[0].clone(), c[1].clone()]);
         }
     }
@@ -148,20 +292,16 @@ pub fn query(kind: &str, filters: &BTreeMap<String, String>) -> Result<Value, St
         sql.push_str(" WHERE ");
         sql.push_str(&clauses.join(" AND "));
     }
-    if kind == "tasks" {
-        sql.push_str(&format!(
-            " ORDER BY COALESCE(createdAt, '') DESC, id DESC LIMIT {}",
-            limit + 1
-        ));
-    }
+    sql.push_str(&format!(
+        " ORDER BY createdAt DESC, id DESC LIMIT {}",
+        limit + 1
+    ));
     let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
     let names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
     let mut rows = stmt
         .query(rusqlite::params_from_iter(args.iter()))
         .map_err(|e| e.to_string())?;
     let mut data = Vec::new();
-    let mut totals = empty();
-    let mut groups: [BTreeMap<String, Value>; 3] = Default::default();
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
         let mut obj = serde_json::Map::new();
         for (i, name) in names.iter().enumerate() {
@@ -174,74 +314,73 @@ pub fn query(kind: &str, filters: &BTreeMap<String, String>) -> Result<Value, St
             };
             obj.insert(name.clone(), v);
         }
-        let record = Value::Object(obj);
-        if kind == "tasks" {
-            data.push(record);
-        } else {
-            add(&mut totals, &record)?;
-            for (i, field) in ["agentId", "workflowId", "teamId"].iter().enumerate() {
-                if let Some(key) = record[*field].as_str() {
-                    add(
-                        groups[i].entry(key.to_string()).or_insert_with(empty),
-                        &record,
-                    )?;
-                }
-            }
-        }
+        data.push(Value::Object(obj));
     }
-    if kind == "tasks" {
-        let next = if data.len() > limit {
-            let row = &data[limit - 1];
-            Some(
-                URL_SAFE.encode(
-                    serde_json::to_vec(&json!([
-                        row["createdAt"].as_str().unwrap_or(""),
-                        row["id"]
-                    ]))
-                    .map_err(|e| e.to_string())?,
-                ),
-            )
-        } else {
-            None
-        };
-        data.truncate(limit);
-        return Ok(json!({"tasks":data,"nextCursor":next}));
-    }
-    let mut result = json!({"totals":totals});
-    for (i, (field, name)) in [
-        ("agentId", "byAgent"),
-        ("workflowId", "byWorkflow"),
-        ("teamId", "byTeam"),
-    ]
-    .iter()
-    .enumerate()
-    {
-        result[*name] = Value::Array(
-            groups[i]
-                .iter()
-                .map(|(k, v)| {
-                    let mut v = v.clone();
-                    v[*field] = json!(k);
-                    v
-                })
-                .collect(),
-        );
-    }
-    Ok(result)
+    let next = if data.len() > limit {
+        let row = &data[limit - 1];
+        Some(
+            URL_SAFE.encode(
+                serde_json::to_vec(&json!([
+                    row["createdAt"].as_str().unwrap_or(""),
+                    row["id"]
+                ]))
+                .map_err(|e| e.to_string())?,
+            ),
+        )
+    } else {
+        None
+    };
+    data.truncate(limit);
+    Ok(json!({"tasks": data, "nextCursor": next}))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn usage_counts_missing_tokens() {
-        let mut total = empty();
-        add(&mut total, &json!({"status":"completed", "runtimeMs":5, "inputChars":3, "outputChars":null, "inputTokens":null, "outputTokens":7})).unwrap();
-        assert_eq!(total["taskCount"], 1);
-        assert_eq!(total["byStatus"]["completed"], 1);
+    fn usage_counts_missing_tokens_and_groups_dimensions() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE tasks(id TEXT PRIMARY KEY, agentId TEXT, workflowId TEXT, teamId TEXT, status TEXT, createdAt TEXT, runtimeMs INTEGER, inputChars INTEGER, outputChars INTEGER, inputTokens INTEGER, outputTokens INTEGER);
+             INSERT INTO tasks VALUES('t1','codex','wf1','team1','completed','2026-01-01T00:00:01Z',5,3,NULL,NULL,7);
+             INSERT INTO tasks VALUES('t2','codex',NULL,'team1','failed','2026-01-01T00:00:02Z',10,4,8,12,NULL);
+             INSERT INTO tasks VALUES('t3','echo','wf1',NULL,'completed','2026-01-01T00:00:03Z',2,1,2,3,4);",
+        )
+        .unwrap();
+        let res = query_usage(&db, "", &[]).unwrap();
+        let total = &res["totals"];
+        assert_eq!(total["taskCount"], 3);
+        assert_eq!(total["byStatus"]["completed"], 2);
+        assert_eq!(total["byStatus"]["failed"], 1);
+        assert_eq!(total["runtimeMs"], 17);
+        assert_eq!(total["inputTokens"], 15);
+        assert_eq!(total["outputTokens"], 11);
         assert_eq!(total["inputTokensMissing"], 1);
-        assert_eq!(total["outputTokensMissing"], 0);
-        assert_eq!(total["outputTokens"], 7);
+        assert_eq!(total["outputTokensMissing"], 1);
+        assert_eq!(res["byAgent"].as_array().unwrap().len(), 2);
+        assert_eq!(res["byWorkflow"][0]["workflowId"], "wf1");
+        assert_eq!(res["byWorkflow"][0]["taskCount"], 2);
+        assert_eq!(res["byTeam"][0]["teamId"], "team1");
+        assert_eq!(res["byTeam"][0]["taskCount"], 2);
+    }
+    #[test]
+    fn usage_rejects_invalid_status_and_overflow() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE tasks(id TEXT PRIMARY KEY, agentId TEXT, workflowId TEXT, teamId TEXT, status TEXT, runtimeMs INTEGER, inputChars INTEGER, outputChars INTEGER, inputTokens INTEGER, outputTokens INTEGER);
+             INSERT INTO tasks VALUES('t1','codex',NULL,NULL,'bogus',1,1,1,1,1);",
+        )
+        .unwrap();
+        assert!(query_usage(&db, "", &[]).is_err());
+
+        let db2 = Connection::open_in_memory().unwrap();
+        db2.execute_batch(
+            "CREATE TABLE tasks(id TEXT PRIMARY KEY, agentId TEXT, workflowId TEXT, teamId TEXT, status TEXT, runtimeMs INTEGER, inputChars INTEGER, outputChars INTEGER, inputTokens INTEGER, outputTokens INTEGER);
+             INSERT INTO tasks VALUES('t1','codex',NULL,NULL,'completed',9223372036854775807,0,0,0,0);
+             INSERT INTO tasks VALUES('t2','echo',NULL,NULL,'completed',1,0,0,0,0);",
+        )
+        .unwrap();
+        assert!(query_usage(&db2, "", &[]).is_err());
     }
     #[test]
     fn rejects_invalid_filters_before_open() {

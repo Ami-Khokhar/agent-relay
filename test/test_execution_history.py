@@ -81,5 +81,28 @@ class ExecutionHistoryTest(unittest.TestCase):
                 self.history.tasks(invalid)
 
 
+    def test_pagination_across_null_created_at_and_index_usage(self):
+        self.history.record(self.task("t1", createdAt="2026-01-01T00:00:02Z"))
+        self.history.record(self.task("t2", createdAt="2026-01-01T00:00:01Z"))
+        self.history.record(self.task("t3", createdAt=None))
+        self.history.record(self.task("t0", createdAt=None))
+        seen = []
+        cursor = None
+        while True:
+            page = self.history.tasks({"limit": "1", **({"cursor": cursor} if cursor else {})})
+            seen.extend(row["id"] for row in page["tasks"])
+            cursor = page["nextCursor"]
+            if cursor is None:
+                break
+        self.assertEqual(seen, ["t1", "t2", "t3", "t0"])
+        plan = " ".join(
+            row[3] for row in self.history._db.execute(
+                "EXPLAIN QUERY PLAN SELECT id FROM tasks ORDER BY createdAt DESC, id DESC LIMIT 51"
+            )
+        )
+        self.assertIn("tasks_created", plan)
+        self.assertNotIn("TEMP B-TREE", plan)
+
+
 if __name__ == "__main__":
     unittest.main()

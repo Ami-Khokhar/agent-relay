@@ -130,11 +130,15 @@ class ExecutionHistory:
         selected, limit, cursor = _filters(filters)
         where, args = self._where(selected)
         if cursor:
-            where += (" AND " if where else " WHERE ") + '(COALESCE(createdAt, \'\') < ? OR (COALESCE(createdAt, \'\') = ? AND id < ?))'
-            args.extend([cursor[0], cursor[0], cursor[1]])
+            if cursor[0] == "":
+                where += (" AND " if where else " WHERE ") + "((createdAt IS NULL OR createdAt = '') AND id < ?)"
+                args.append(cursor[1])
+            else:
+                where += (" AND " if where else " WHERE ") + "(createdAt < ? OR (createdAt = ? AND id < ?) OR createdAt IS NULL)"
+                args.extend([cursor[0], cursor[0], cursor[1]])
         with self._lock:
             columns = ", ".join('"%s"' % field for field in _FIELDS)
-            rows = self._db.execute("SELECT " + columns + " FROM tasks" + where + " ORDER BY COALESCE(createdAt, '') DESC, id DESC LIMIT ?", args + [limit + 1]).fetchall()
+            rows = self._db.execute("SELECT " + columns + " FROM tasks" + where + " ORDER BY createdAt DESC, id DESC LIMIT ?", args + [limit + 1]).fetchall()
         next_cursor = None
         if len(rows) > limit:
             row = rows[limit - 1]
@@ -147,26 +151,37 @@ class ExecutionHistory:
         def empty():
             return {"taskCount": 0, "byStatus": {s: 0 for s in sorted(_STATUSES)}, "runtimeMs": 0, "inputChars": 0, "outputChars": 0, "inputTokens": 0, "outputTokens": 0, "inputTokensMissing": 0, "outputTokensMissing": 0}
 
-        def add(result, row):
-            result["taskCount"] += 1
-            result["byStatus"][row["status"]] += 1
-            for key in ("runtimeMs", "inputChars", "outputChars", "inputTokens", "outputTokens"):
-                if row[key] is not None:
-                    result[key] += row[key]
-                elif key in ("inputTokens", "outputTokens"):
-                    result[key + "Missing"] += 1
+        def add_bucket(result, row):
+            result["taskCount"] += row[4]
+            result["byStatus"][row[0]] += row[4]
+            result["runtimeMs"] += row[5]
+            result["inputChars"] += row[6]
+            result["outputChars"] += row[7]
+            result["inputTokens"] += row[8]
+            result["outputTokens"] += row[9]
+            result["inputTokensMissing"] += row[10]
+            result["outputTokensMissing"] += row[11]
 
-        dimensions = (("agentId", "byAgent"), ("workflowId", "byWorkflow"), ("teamId", "byTeam"))
+        dimensions = ((1, "agentId", "byAgent"), (2, "workflowId", "byWorkflow"), (3, "teamId", "byTeam"))
         totals = empty()
-        groups = {name: {} for _, name in dimensions}
+        groups = {name: {} for _, _, name in dimensions}
+        sql = (
+            "SELECT status, agentId, workflowId, teamId, COUNT(*), "
+            "COALESCE(SUM(runtimeMs), 0), COALESCE(SUM(inputChars), 0), COALESCE(SUM(outputChars), 0), "
+            "COALESCE(SUM(inputTokens), 0), COALESCE(SUM(outputTokens), 0), "
+            "SUM(CASE WHEN inputTokens IS NULL THEN 1 ELSE 0 END), "
+            "SUM(CASE WHEN outputTokens IS NULL THEN 1 ELSE 0 END) "
+            "FROM tasks" + where + " GROUP BY status, agentId, workflowId, teamId"
+        )
         with self._lock:
-            for row in self._db.execute("SELECT * FROM tasks" + where, args):
-                add(totals, row)
-                for field, name in dimensions:
-                    if row[field] is not None:
-                        group = groups[name].setdefault(row[field], empty())
-                        add(group, row)
+            for row in self._db.execute(sql, args):
+                add_bucket(totals, row)
+                for idx, _, name in dimensions:
+                    key = row[idx]
+                    if key is not None:
+                        group = groups[name].setdefault(key, empty())
+                        add_bucket(group, row)
         result = {"totals": totals}
-        for field, name in dimensions:
+        for _, field, name in dimensions:
             result[name] = [{field: key, **group} for key, group in sorted(groups[name].items())]
         return result
