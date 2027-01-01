@@ -285,7 +285,7 @@ pub fn route_as(
             return Ok(err(409, "run_closed", "Closed team runs cannot be changed"));
         }
         let limits: Value = serde_json::from_str(&limits)?;
-        let answers_request = actor == lead && reply_to.is_some();
+        let answers_request = actor == lead && reply_to.is_some() && request_kind.is_none();
         if !answers_request
             && limits["max_elapsed_seconds"]
                 .as_f64()
@@ -333,6 +333,7 @@ pub fn route_as(
         }
         let mut effective_thread: Option<String> = thread.map(str::to_owned);
         let mut effective_assignment: Option<String> = assignment.map(str::to_owned);
+        let mut asked: Option<String> = None;
         if let Some(target_id) = reply_to {
             let target: Option<ReplyTarget> = db
                 .query_row(
@@ -402,6 +403,7 @@ pub fn route_as(
             if effective_assignment.is_none() {
                 effective_assignment = t_assignment;
             }
+            asked = t_recipient;
         }
         if actor != lead {
             if let Some(t) = &effective_thread {
@@ -451,8 +453,8 @@ pub fn route_as(
             "INSERT INTO deliveries(event_id,recipient) VALUES(?,?)",
             params![eid, recipient],
         )?;
-        if let Some(request) = reply_to {
-            acknowledge(&db, id, request, actor, time)?;
+        if let (Some(request), Some(asked)) = (reply_to, asked) {
+            acknowledge(&db, id, request, &asked, time)?;
         }
         db.execute("UPDATE runs SET updated=? WHERE id=?", params![time, id])?;
         let mut team = crate::teams::snapshot(&db, id, true)?.unwrap_or(Value::Null);

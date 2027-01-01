@@ -162,16 +162,10 @@ pub fn route(method: &str, path: &str, body: &Value, state: &Path) -> (u16, Valu
         let eid = uuid::Uuid::new_v4().simple().to_string();
         let t = now();
         let mut thread: Option<&str> = None;
-        let mut recipient: Option<String> = None;
+        let mut recipient: Option<&str> = None;
         let (kind, text) = if answer {
             let q = parts[2];
-            let row: Option<(Option<String>, String)> = db
-                .query_row(
-                    "SELECT q.answer_event_id,e.actor FROM user_questions q JOIN events e ON e.id=q.event_id WHERE q.event_id=? AND e.run_id=?",
-                    params![q, id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
+            let row:Option<Option<String>>=db.query_row("SELECT answer_event_id FROM user_questions WHERE event_id=? AND event_id IN (SELECT id FROM events WHERE run_id=?)",params![q,id],|r|r.get(0)).optional()?;
             match row {
                 None => {
                     return Ok(error(
@@ -180,14 +174,14 @@ pub fn route(method: &str, path: &str, body: &Value, state: &Path) -> (u16, Valu
                         "User question was not found",
                     ))
                 }
-                Some((Some(_), _)) => {
+                Some(Some(_)) => {
                     return Ok(error(
                         409,
                         "question_resolved",
                         "User question already has an answer",
                     ))
                 }
-                Some((None, asker)) => recipient = Some(asker),
+                Some(None) => recipient = Some(&lead),
             };
             thread = Some(q);
             ("user_answer", get("answer").to_owned())
@@ -223,7 +217,7 @@ pub fn route(method: &str, path: &str, body: &Value, state: &Path) -> (u16, Valu
                     }
                     thread = Some(th);
                     if body["needsLead"].as_bool() == Some(true) {
-                        recipient = Some(lead);
+                        recipient = Some(&lead);
                     }
                     ("conclusion",json!({"summary":get("summary"),"rationale":get("rationale"),"action":body.get("action"),"needs_lead":body["needsLead"].as_bool().unwrap_or(false)}).to_string())
                 }

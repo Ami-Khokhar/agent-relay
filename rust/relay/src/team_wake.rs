@@ -53,7 +53,7 @@ pub(crate) fn answer_requests(
     run: &str,
 ) -> rusqlite::Result<HashSet<String>> {
     db.prepare(
-        "SELECT a.id,a.revision,e.id FROM runs r JOIN events e ON e.run_id=r.id JOIN deliveries d ON d.event_id=e.id JOIN assignments a ON a.run_id=r.id AND a.participant_id=d.recipient WHERE r.id=? AND d.acknowledged IS NULL AND (e.kind='user_answer' OR (e.reply_to IS NOT NULL AND e.actor=r.lead))",
+        "SELECT a.id,a.revision,e.id FROM runs r JOIN events e ON e.run_id=r.id JOIN deliveries d ON d.event_id=e.id JOIN assignments a ON a.run_id=r.id AND a.participant_id=d.recipient WHERE r.id=? AND d.acknowledged IS NULL AND e.reply_to IS NOT NULL AND e.actor=r.lead AND e.created-COALESCE(r.window_started,r.created)>=json_extract(r.limits,'$.max_elapsed_seconds')",
     )?
     .query_map([run], |r| {
         let (assignment, revision, event) = (r.get::<_, String>(0)?, r.get(1)?, r.get::<_, String>(2)?);
@@ -172,10 +172,9 @@ pub fn wake(
             .unwrap_or_default()
             .into_iter()
             .filter(|event| {
-                let kind = event["kind"].as_str().unwrap_or("");
                 let event_id = event["id"].as_str().unwrap_or("");
                 event["acknowledged"].is_null()
-                    && (kind == "user_answer" || MESSAGE_KINDS.contains(&kind))
+                    && MESSAGE_KINDS.contains(&event["kind"].as_str().unwrap_or(""))
                     && event["seq"].as_i64().unwrap_or(0) > after_seq
                     && late_answers.as_ref().is_none_or(|requests| {
                         requests.contains(&request_id(run_id, assignment_id, revision, event_id))

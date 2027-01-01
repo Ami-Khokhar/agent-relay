@@ -201,10 +201,10 @@ impl Relay {
 
     fn a_day_passes(&self, team: &str) {
         self.teams_db()
-            .execute(
-                "UPDATE runs SET created=created-86400,window_started=window_started-86400 WHERE id=?",
-                [team],
-            )
+            .execute_batch(&format!(
+                "UPDATE runs SET created=created-86400,window_started=window_started-86400 WHERE id='{team}';
+                 UPDATE events SET created=created-86400 WHERE run_id='{team}';"
+            ))
             .unwrap();
     }
 
@@ -320,6 +320,24 @@ impl Relay {
             .as_str()
             .unwrap()
             .to_owned()
+    }
+
+    fn ask(&self, team: &str, token: &str, recipient: &str, question: &str) -> String {
+        let assignment = self.view(team)["assignments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["participant_id"] != recipient)
+            .unwrap()["id"]
+            .clone();
+        let (status, asked) = self.api(
+            "POST",
+            &format!("/v1/teams/{team}/messages"),
+            token,
+            Some(json!({"recipientId":recipient,"body":question,"kind":"question","assignmentId":assignment})),
+        );
+        assert_eq!(status, 200, "{asked}");
+        event(&self.view(team), question)["id"].as_str().unwrap().to_owned()
     }
 
     fn ready(&self, worker: &str) -> Value {
@@ -452,16 +470,20 @@ fn only_an_answer_passes_the_time_limit() {
         .as_str()
         .unwrap()
         .to_owned();
+    let worker = relay.credential(&team, "worker");
+    let request = relay.ask(&team, &worker, "lead", "Is this enough?");
     relay.a_day_passes(&team);
     relay.ok(
         "POST",
         &format!("{base}/questions/{question}"),
         Some(json!({"answer":"Linux"})),
     );
-    assert_eq!(relay.unread(&team, OWNER)[0]["body"], "Linux");
+    assert_eq!(relay.unread(&team, OWNER).last().unwrap()["body"], "Linux");
 
     for (action, body) in [
         ("messages", json!({"recipientId":"worker","body":"One more thing"})),
+        ("messages", json!({"recipientId":"worker","body":"More","replyTo":request,"kind":"request"})),
+        ("messages", json!({"recipientId":"worker","body":"More","replyTo":request,"requestKind":"question"})),
         ("assignments", json!({"participantId":"peer","assignment":"More","purpose":"research"})),
         ("dispatch", json!({"assignmentId":assignment,"requestId":"late"})),
         ("questions", json!({"question":"Another one?"})),
@@ -487,69 +509,75 @@ fn only_an_answer_passes_the_time_limit() {
 #[test]
 fn a_late_answer_starts_the_idle_asker_once() {
     let mut relay = Relay::start();
-    let (asked_lead, assignment) = relay.finished_team("quick");
-    let base = format!("/v1/teams/{asked_lead}");
-    let worker = relay.credential(&asked_lead, "worker");
-    let messages = format!("{base}/messages");
-    let (status, asked) = relay.api(
-        "POST",
-        &messages,
-        &worker,
-        Some(json!({"recipientId":"lead","body":"Which version?","kind":"question","assignmentId":assignment})),
-    );
-    assert_eq!(status, 200, "{asked}");
-    let question = event(&relay.view(&asked_lead), "Which version?")["id"].clone();
+    let (team, assignment) = relay.finished_team("quick");
+    let worker = relay.credential(&team, "worker");
+    let question = relay.ask(&team, &worker, "lead", "Which version?");
     let claimed = relay.ok("POST", "/v1/inbox/claim", Some(json!({"recipient":"lead"})));
     let receipt = claimed["items"][0]["receipt"].clone();
+    let questions = format!("/v1/teams/{team}/questions");
+    relay.ok("POST", &questions, Some(json!({"question":"The worker needs a version"})));
+    let for_owner = event(&relay.view(&team), "The worker needs a version")["id"].clone();
 
-    let (asked_owner, _) = relay.finished_team("quick");
-    let asker = relay.credential(&asked_owner, "worker");
-
-    for team in [&asked_lead, &asked_owner] {
-        relay.a_day_passes(team);
-    }
+    relay.a_day_passes(&team);
     relay
         .teams_db()
         .execute_batch(&format!(
-            "INSERT INTO events(id,run_id,kind,actor,body,created) VALUES('asked','{asked_owner}','user_question','worker','Which platform?',1);
-             INSERT INTO user_questions(event_id) VALUES('asked');
-             INSERT INTO events(id,run_id,kind,actor,recipient,body,created) VALUES('new work','{asked_owner}','message','lead','worker','One more thing',1);
+            "INSERT INTO events(id,run_id,kind,actor,recipient,body,created) VALUES('new work','{team}','message','lead','worker','One more thing',unixepoch());
              INSERT INTO deliveries(event_id,recipient) VALUES('new work','worker');"
         ))
         .unwrap();
+    let messages = format!("/v1/teams/{team}/messages");
     let late = json!({"recipientId":"lead","body":"Anyone?","assignmentId":assignment});
     let (status, refused) = relay.api("POST", &messages, &worker, Some(late));
     assert_eq!((status, &refused["error"]), (409, &json!("time_limit")));
 
     relay.ok(
         "POST",
+        &format!("{questions}/{}", for_owner.as_str().unwrap()),
+        Some(json!({"answer":"Version 2"})),
+    );
+    relay.ok(
+        "POST",
         &messages,
         Some(json!({"recipientId":"worker","replyTo":question,"body":EXACT})),
     );
-    relay.ok(
-        "POST",
-        &format!("/v1/teams/{asked_owner}/questions/asked"),
-        Some(json!({"answer":EXACT})),
-    );
-    for (team, token) in [(&asked_lead, &worker), (&asked_owner, &asker)] {
-        let woken = relay.completed_attempts(team, 2);
-        let words = json!(EXACT).to_string();
-        assert!(woken[1]["prompt"].as_str().unwrap().contains(&words), "{woken:?}");
-        let unread = relay.unread(team, token);
-        assert_eq!(unread.iter().filter(|e| e["body"] == EXACT).count(), 1, "{unread:?}");
-    }
-    assert_eq!(relay.unread(&asked_lead, OWNER), Vec::<Value>::new());
+    let woken = relay.completed_attempts(&team, 2);
+    let words = json!(EXACT).to_string();
+    assert!(woken[1]["prompt"].as_str().unwrap().contains(&words), "{woken:?}");
+    let unread = relay.unread(&team, &worker);
+    assert_eq!(unread.iter().filter(|e| e["body"] == EXACT).count(), 1, "{unread:?}");
+    let for_lead = relay.unread(&team, OWNER);
+    assert_eq!(for_lead.len(), 1, "{for_lead:?}");
+    assert_eq!(for_lead[0]["body"], "Version 2");
     relay.ok(
         "POST",
         "/v1/inbox/ack",
-        Some(json!({"recipient":"lead","surface":"team","sourceId":asked_lead,"id":question,"receipt":receipt})),
+        Some(json!({"recipient":"lead","surface":"team","sourceId":team,"id":question,"receipt":receipt})),
     );
 
     relay.restart();
     two_wake_rounds();
-    for team in [&asked_lead, &asked_owner] {
-        relay.completed_attempts(team, 2);
-    }
+    relay.completed_attempts(&team, 2);
+}
+
+#[test]
+fn an_answer_from_before_the_time_limit_starts_nobody_after_it() {
+    let mut relay = Relay::start();
+    let (team, assignment) = relay.create_team("shell");
+    let task = relay.dispatch(&team, &assignment, "shell");
+    let worker = relay.context("shell")["AGENT_RELAY_TEAM_TOKEN"].clone();
+    let question = relay.ask(&team, &worker, "lead", "Which version?");
+    relay.ok(
+        "POST",
+        &format!("/v1/teams/{team}/messages"),
+        Some(json!({"recipientId":"worker","replyTo":question,"body":"Version 2"})),
+    );
+    relay.a_day_passes(&team);
+    relay.finish("shell", &task);
+    relay.restart();
+    two_wake_rounds();
+    relay.completed_attempts(&team, 1);
+    assert_eq!(relay.unread(&team, &relay.credential(&team, "worker"))[1]["body"], "Version 2");
 }
 
 #[test]
@@ -594,6 +622,28 @@ fn a_message_the_worker_replied_to_or_acknowledged_starts_no_second_run() {
         two_wake_rounds();
         assert_eq!(relay.attempts(&team).len(), 1, "{command}");
     }
+}
+
+#[test]
+fn a_question_that_the_lead_answered_for_a_busy_teammate_starts_no_run_for_it() {
+    let relay = Relay::start();
+    let (team, assignment) = relay.create_team("shell");
+    relay.ok(
+        "POST",
+        &format!("/v1/teams/{team}/assignments"),
+        Some(json!({"participantId":"peer","assignment":"Review the project","purpose":"research"})),
+    );
+    let task = relay.dispatch(&team, &assignment, "shell");
+    let peer = relay.credential(&team, "peer");
+    let question = relay.ask(&team, &peer, "worker", "Which version?");
+    relay.ok(
+        "POST",
+        &format!("/v1/teams/{team}/messages"),
+        Some(json!({"recipientId":"peer","replyTo":question,"body":"Version 2"})),
+    );
+    relay.finish("shell", &task);
+    two_wake_rounds();
+    relay.completed_attempts(&team, 1);
 }
 
 #[test]
