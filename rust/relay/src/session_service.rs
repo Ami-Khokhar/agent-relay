@@ -1,6 +1,3 @@
-//! Owner-only local session service (#944): one explicitly selected registered
-//! interactive harness per session, in a Unix PTY, behind a Unix socket.
-//! Sessions live only in this process; service death loses them (no restart).
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -140,10 +137,14 @@ pub fn default_socket() -> PathBuf {
         .map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state/agent-relay"));
     dir.join("sessions.sock")
 }
+fn wait_for_whole_messages(stream: &UnixStream) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+}
 fn peer_uid(stream: &UnixStream) -> Option<u32> {
     #[cfg(target_os = "macos")]
-    // egid must be non-null: passing NULL segfaults on current macOS.
-    unsafe { let (mut uid, mut gid): (libc::uid_t, libc::gid_t) = (0, 0); (libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) == 0).then_some(uid) }
+    unsafe { let (mut uid, mut required_gid): (libc::uid_t, libc::gid_t) = (0, 0); (libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut required_gid) == 0).then_some(uid) }
     #[cfg(target_os = "linux")]
     unsafe {
         let mut cred: libc::ucred = std::mem::zeroed();
@@ -241,10 +242,7 @@ pub fn run(socket: Option<PathBuf>) -> Result<(), String> {
         if STOP.load(Ordering::SeqCst) { break Ok(()); }
         match listener.accept() {
             Ok((mut stream, _)) => {
-                // macOS hands the listener's O_NONBLOCK to the accepted stream, which cuts a reply at the socket buffer.
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                wait_for_whole_messages(&stream);
                 let resp = if peer_uid(&stream) != Some(euid) { err("unauthorized") } else {
                     let mut line = String::new();
                     if let Ok(clone) = stream.try_clone() { let _ = BufReader::new(clone).read_line(&mut line); }
