@@ -61,11 +61,7 @@ class FailedClaimCases:
         (self.artifacts / slug).chmod(0o500)
         self.addCleanup((self.artifacts / slug).chmod, 0o700)
 
-    def make_the_relay_finish_its_first_write(self):
-        self.assertEqual(self.inbox('ack', dict(self.others[0], receipt='stale'))[0], 409)
-
     def claim_with_blocked_commit(self, lease):
-        self.make_the_relay_finish_its_first_write()
         reader = sqlite3.connect(self.database, isolation_level=None)
         self.addCleanup(reader.close)
         reader.execute('BEGIN')

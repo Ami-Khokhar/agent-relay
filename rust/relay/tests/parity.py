@@ -587,8 +587,6 @@ class TaskFieldParity(unittest.TestCase):
                  {'readOnly': True, 'input': '--write'},
                  {'readOnly': True, 'input': '--write', 'agentId': 'separated'},
                  {'readOnly': True, 'agentId': 'plain'},
-                 {'readOnly': True, 'agentId': 'sandboxed', 'input': '--write'},
-                 {'readOnly': True, 'agentId': 'sandboxed', 'cwd': str(allowed / 'inner')},
                  # An empty cwd must not turn the relay's own directory into an allowed root.
                  {'agentId': 'rootless', 'cwd': str(relay.folder)}]
         seen = []
@@ -604,6 +602,18 @@ class TaskFieldParity(unittest.TestCase):
         del replay['readOnly']
         self.assertEqual(relay.submit(**replay)[1].get('id'), first)
         self.assertEqual(relay.submit(**dict(replay, cwd=str(allowed)))[0], 409)
+
+    def test_a_sandboxed_agent_is_read_only_only_where_the_sandbox_exists(self):
+        relay = self.start(self.agents)
+        status, task = relay.submit(agentId='sandboxed', input='--write', readOnly=True)
+        if SANDBOX:
+            task = relay.wait_task(task['id'])
+            self.assertEqual((task['status'], json.loads(task['output'])),
+                             ('completed', [str(self.root / 'home'), ['--write']]))
+        else:
+            self.assertEqual((status, task), (400, {
+                'error': 'read_only_unsupported',
+                'message': 'agent sandboxed runs read-only tasks under sandbox-exec, which is available on macOS only'}))
 
     def test_read_only_and_restricted_parents_get_what_python_gives(self):
         relay = self.start(self.agents)

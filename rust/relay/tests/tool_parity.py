@@ -1,4 +1,5 @@
 """Each MCP tool and route still answers what the Python service answered, frozen in fixtures/python-answers.json."""
+import errno
 import json
 import os
 import queue
@@ -401,7 +402,7 @@ class ArtifactTools(ToolParity):
         seen = [self.refusal(name, args) for name, args in cases]
         seen.append(self.refusal('list_artifacts', {}, {'AGENT_ARTIFACTS_URL': 'http://127.0.0.1:1'}))
         self.assertEqual(seen[-1]['error'], 'relay_unreachable')
-        assert_python_answer(self, 'artifact refusals', seen, TMP=self.tmp)
+        assert_python_answer(self, 'artifact refusals', seen, TMP=self.tmp, ECONNREFUSED=f'Errno {errno.ECONNREFUSED}')
 
     def test_no_credential_is_sent_and_odd_replies_read_like_python(self):
         replies = {'status': 200, 'body': b'{}'}
