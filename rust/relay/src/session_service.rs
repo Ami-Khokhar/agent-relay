@@ -1,8 +1,3 @@
-//! Owner-only local session service (#944, #989): one explicitly selected
-//! registered harness per session behind a Unix socket. PTY sessions are the
-//! default; a service started with `--acp-agent <id>` runs only that
-//! configured agent as a persistent ACP stdio session. Sessions live only in
-//! this process; service death loses them (no restart).
 use crate::acp_client::{AcpInitialization, AcpSession};
 use serde_json::{json, Value};
 use std::{
@@ -169,10 +164,14 @@ pub fn default_socket() -> PathBuf {
         .map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/state/agent-relay"));
     dir.join("sessions.sock")
 }
+fn wait_for_whole_messages(stream: &UnixStream) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+}
 fn peer_uid(stream: &UnixStream) -> Option<u32> {
     #[cfg(target_os = "macos")]
-    // egid must be non-null: passing NULL segfaults on current macOS.
-    unsafe { let (mut uid, mut gid): (libc::uid_t, libc::gid_t) = (0, 0); (libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) == 0).then_some(uid) }
+    unsafe { let (mut uid, mut required_gid): (libc::uid_t, libc::gid_t) = (0, 0); (libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut required_gid) == 0).then_some(uid) }
     #[cfg(target_os = "linux")]
     unsafe {
         let mut cred: libc::ucred = std::mem::zeroed();
@@ -301,6 +300,9 @@ impl Service {
                "exitCode": exit, "state": Self::state(&s, exit), "transport": s.transport})
     }
 }
+fn handle_unless_ignored(signal: libc::c_int, handler: libc::sighandler_t) {
+    unsafe { if libc::signal(signal, handler) == libc::SIG_IGN { libc::signal(signal, libc::SIG_IGN); } }
+}
 pub fn run(socket: Option<PathBuf>, acp_agent: Option<String>) -> Result<(), String> {
     let path = socket.unwrap_or_else(default_socket);
     if let Some(p) = path.parent() { if !p.as_os_str().is_empty() { std::fs::DirBuilder::new().recursive(true).mode(0o700).create(p).map_err(|e| e.to_string())?; } }
@@ -314,22 +316,15 @@ pub fn run(socket: Option<PathBuf>, acp_agent: Option<String>) -> Result<(), Str
     let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
     unsafe {
         libc::signal(libc::SIGTERM, handler); libc::signal(libc::SIGINT, handler);
-        // An ACP child leads its own process group, so the signal of a closed terminal or Ctrl-\ reaches only this process.
-        for signal in [libc::SIGHUP, libc::SIGQUIT] {
-            // `nohup` starts the service with SIGHUP ignored: keep it ignored.
-            if libc::signal(signal, handler) == libc::SIG_IGN { libc::signal(signal, libc::SIG_IGN); }
-        }
     }
+    for terminal_signal in [libc::SIGHUP, libc::SIGQUIT] { handle_unless_ignored(terminal_signal, handler); }
     let svc = Service { backend: Arc::new(PtyBackend), acp_agent, sessions: Mutex::new(HashMap::new()) };
     let euid = unsafe { libc::geteuid() };
     let result = (|| loop {
         if STOP.load(Ordering::SeqCst) { break Ok(()); }
         match listener.accept() {
             Ok((mut stream, _)) => {
-                // macOS hands the listener's O_NONBLOCK to the accepted stream, which cuts a reply at the socket buffer.
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                wait_for_whole_messages(&stream);
                 let resp = if peer_uid(&stream) != Some(euid) { err("unauthorized") } else {
                     let mut line = String::new();
                     if let Ok(clone) = stream.try_clone() { let _ = BufReader::new(clone).read_line(&mut line); }

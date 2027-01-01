@@ -409,12 +409,11 @@ struct History {
 }
 #[derive(Subcommand)]
 enum Session {
-    /// Run the owner-only local session service in the foreground
+    #[command(about = "Run the owner-only local session service in the foreground")]
     Service {
         #[arg(long)]
         socket: Option<std::path::PathBuf>,
-        /// Run only this configured agent as a persistent ACP stdio session
-        #[arg(long)]
+        #[arg(long, help = "Run only this configured agent as a persistent ACP stdio session")]
         acp_agent: Option<String>,
     },
     Create { name: String },
@@ -1086,8 +1085,6 @@ fn run_with(
             )
         }
         Command::Sessions { action } => {
-            // The service authenticates every request itself; it must also start
-            // under a sanitized operator environment that carries relay vars.
             if let Session::Service { socket, acp_agent } = action { return session_service::run(socket, acp_agent); }
             owner()?;
             match action {

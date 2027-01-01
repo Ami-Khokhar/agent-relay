@@ -1,10 +1,3 @@
-//! Minimal ACP v1 client over a local stdio child process.
-//!
-//! This module initializes a connection, normalizes the negotiated
-//! capabilities, and can keep that initialized child alive for the session
-//! service. It does not send prompts or launch a configured relay agent from
-//! a request.
-//!
 //! The official `agent-client-protocol` crate is not a dependency: its
 //! unconditional `serde_json/preserve_order` feature changes this crate's
 //! canonical JSON ordering. See `docs/acp/rust-sdk.md`.
@@ -26,6 +19,7 @@ pub const SUPPORTED_PROTOCOL_VERSION: u16 = 1;
 const REQUEST_ID: u64 = 1;
 const CHILD_EXIT_GRACE: Duration = Duration::from_millis(500);
 const KILL_WAIT: Duration = Duration::from_secs(2);
+const NOT_REAPED_YET: i32 = -1;
 
 /// An optional ACP capability is only trusted when the peer advertises it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -175,11 +169,6 @@ impl fmt::Display for AcpInitializeError {
 
 impl std::error::Error for AcpInitializeError {}
 
-/// Spawn `command`, send ACP v1 `initialize`, and return the negotiated result.
-///
-/// The command's stdin and stdout are connected to the client. On every exit
-/// path the child is closed, given a short grace period to exit, then killed
-/// with its process group and reaped.
 pub fn initialize(
     command: &mut Command,
     timeout: Duration,
@@ -195,12 +184,6 @@ pub fn initialize(
     exchange(&mut child, timeout)
 }
 
-/// A persistent ACP v1 session over one stdio child.
-///
-/// A successful [`AcpSession::start`] keeps the initialized child and its
-/// stdin open until [`AcpSession::terminate_and_reap`] or drop. The session
-/// never sends another request, never replays `initialize` and never spawns a
-/// replacement child after it exits.
 #[derive(Debug)]
 pub struct AcpSession {
     pid: u32,
@@ -219,14 +202,10 @@ fn exit_code(status: ExitStatus) -> i32 {
     }
 }
 
-/// The child leads its own process group, so this also stops its descendants.
 fn kill_group(pid: u32) {
     unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL); }
 }
 
-/// Kill the child, even if it left its process group, and that group. Then reap
-/// the child. The wait is bounded: the kernel can hold a killed child, for
-/// example while it closes a terminal.
 fn kill_and_wait_child(child: &mut Child) {
     let _ = child.kill();
     kill_group(child.id());
@@ -236,14 +215,12 @@ fn kill_and_wait_child(child: &mut Child) {
     }
 }
 
-/// Child stdout that reads as EOF once the reader is stopped. A descendant that
-/// left the process group can hold the pipe open, so its own EOF may never come.
-struct ReplyPipe {
+struct StoppableStdout {
     stdout: ChildStdout,
     stopped: UnixStream,
 }
 
-impl Read for ReplyPipe {
+impl Read for StoppableStdout {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         let mut ready = [self.stopped.as_raw_fd(), self.stdout.as_raw_fd()]
             .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
@@ -266,14 +243,22 @@ struct ReplyReader {
     stop: UnixStream,
 }
 
-/// The two ends that stop a [`ReplyReader`]: the handle's and the pipe's.
+fn drain_so_the_child_never_blocks(reader: &mut impl BufRead) {
+    loop {
+        let mut ignored = String::new();
+        match reader.read_line(&mut ignored) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+}
+
 fn stop_pair() -> Result<(UnixStream, UnixStream), AcpInitializeError> {
     UnixStream::pair()
         .map_err(|error| AcpInitializeError::Protocol(format!("cannot create the reader stop socket: {error}")))
 }
 
 impl ReplyReader {
-    /// Stop the thread and join it. It only waits in `ReplyPipe`, so this returns promptly.
     fn finish(self) {
         let _ = self.stop.shutdown(Shutdown::Both);
         let _ = self.thread.join();
@@ -281,8 +266,6 @@ impl ReplyReader {
 }
 
 impl AcpSession {
-    /// Spawn the command, complete ACP v1 `initialize`, and keep the child
-    /// alive. On failure the child is killed and reaped before returning.
     pub fn start(
         command: &mut Command,
         timeout: Duration,
@@ -340,7 +323,7 @@ impl AcpSession {
 
         let (sender, receiver) = mpsc::channel();
         let thread = std::thread::spawn(move || {
-            let mut reader = BufReader::new(ReplyPipe { stdout, stopped });
+            let mut reader = BufReader::new(StoppableStdout { stdout, stopped });
             let mut reply = String::new();
             let first = match reader.read_line(&mut reply) {
                 Ok(0) => Err("child closed stdout before replying".to_string()),
@@ -348,14 +331,7 @@ impl AcpSession {
                 Err(error) => Err(format!("cannot read reply: {error}")),
             };
             let _ = sender.send(first);
-            // Keep the pipe drained so a live child never blocks on stdout.
-            loop {
-                let mut ignored = String::new();
-                match reader.read_line(&mut ignored) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
-                }
-            }
+            drain_so_the_child_never_blocks(&mut reader);
         });
         let reader = ReplyReader { thread, stop };
 
@@ -396,7 +372,6 @@ impl AcpSession {
         &self.initialization
     }
 
-    /// Return the child exit code once it has exited, reaping it on first notice.
     pub fn poll_exit(&self) -> Option<i32> {
         if let Some(code) = *self.exit.lock().unwrap() {
             return Some(code);
@@ -430,10 +405,6 @@ impl AcpSession {
         }
     }
 
-    /// Close stdin, terminate the child if it stays alive, reap it, kill what is
-    /// left of its process group, and stop the stdout reader. Repeated calls
-    /// return the first recorded exit code. The result is -1 when the kernel has
-    /// not ended the killed child yet; `poll_exit` then reaps it later.
     pub fn terminate_and_reap(&self) -> i32 {
         if let Some(code) = self.poll_exit() {
             let _ = self.stdin.lock().unwrap().take();
@@ -461,7 +432,7 @@ impl AcpSession {
         }
         kill_and_wait_child(&mut self.child.lock().unwrap());
         self.finish_reader();
-        self.poll_exit().unwrap_or(-1)
+        self.poll_exit().unwrap_or(NOT_REAPED_YET)
     }
 }
 
@@ -549,7 +520,7 @@ fn exchange(
 
     let (sender, receiver) = mpsc::channel();
     let thread = std::thread::spawn(move || {
-        let mut reader = BufReader::new(ReplyPipe { stdout, stopped });
+        let mut reader = BufReader::new(StoppableStdout { stdout, stopped });
         let mut reply = String::new();
         match reader.read_line(&mut reply) {
             Ok(0) => {
@@ -835,15 +806,12 @@ mod tests {
         assert_child_gone(&pidfile);
     }
 
-    /// Fails instead of hanging when `run` does not return in time.
     fn within<T: Send + 'static>(limit: Duration, run: impl FnOnce() -> T + Send + 'static) -> T {
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(move || { let _ = sender.send(run()); });
         receiver.recv_timeout(limit).expect("the call is still blocked at its deadline")
     }
 
-    /// The descendant in the child's process group is gone. The one that left the
-    /// group still holds stdout, which shows that nothing waited for it.
     fn assert_only_detached_holder_left(pidfile: &Path) {
         assert_child_gone(pidfile);
         assert_child_gone(&pidfile.with_extension("pid.holder"));

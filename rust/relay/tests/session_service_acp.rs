@@ -229,8 +229,8 @@ fn acp_descendants_holding_stdout_leave_other_sessions_processes_and_readers_cle
         let r = req(&sock, &start).unwrap_or_else(|e| panic!("{mode}: start got no reply: {e}"));
         if mode == "hold_stdout_timeout" {
             assert_eq!(r, json!({"ok": false, "error": "acp_initialize_failed"}));
-            // The service allows 5 seconds for initialize.
-            assert!(started.elapsed() < Duration::from_secs(8), "start took {:?}", started.elapsed());
+            let initialize_limit = Duration::from_secs(5);
+            assert!(started.elapsed() < initialize_limit + Duration::from_secs(3), "start took {:?}", started.elapsed());
         } else {
             assert_eq!(r["ok"], true, "{mode}: {r}");
             let closing = Instant::now();
@@ -241,7 +241,6 @@ fn acp_descendants_holding_stdout_leave_other_sessions_processes_and_readers_cle
         let pid_in = |suffix: &str| pid_text(&dir.join(format!("cycle{cycle}.pid{suffix}"))).parse::<i32>().unwrap();
         wait_gone(pid_in(""), mode);
         wait_gone(pid_in(".holder"), mode);
-        // This one left the process group, so it still holds stdout. Nothing may wait for it.
         assert!(alive(pid_in(".detached")), "{mode}: the detached holder ended early");
         let end = Instant::now() + Duration::from_secs(2);
         while thread_count(service_pid) != threads {
@@ -254,7 +253,6 @@ fn acp_descendants_holding_stdout_leave_other_sessions_processes_and_readers_cle
     assert_eq!(call(&sock, tok(json!({"op":"close","sessionId":other})))["reaped"], true);
     wait_gone(other_pid, "other session");
 }
-/// The service command as a shell starts it: terminal signals at their default, or ignored as `nohup` does.
 fn command_with_terminal_signals(disposition: libc::sighandler_t) -> Command {
     let mut c = Command::new(bin());
     unsafe { c.pre_exec(move || { for signal in [libc::SIGHUP, libc::SIGQUIT] { libc::signal(signal, disposition); } Ok(()) }); }

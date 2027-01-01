@@ -109,7 +109,6 @@ fn session_service_survives_client_close_and_relay_restart_env_resize_and_stop()
     assert_eq!(r["ok"], true, "{r}");
     let (id, pid) = (r["sessionId"].as_str().unwrap().to_owned(), r["pid"].as_i64().unwrap() as i32);
     assert!(alive(pid));
-    // Sanitized env reaches harness; account config + HOME/PATH preserved.
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let dump = fs::read_to_string(dir.join("env.txt")).unwrap_or_default();
@@ -123,7 +122,6 @@ fn session_service_survives_client_close_and_relay_restart_env_resize_and_stop()
     assert!(dump.contains("HOME=") && dump.contains("PATH=") && dump.contains("HARNESS_ACCOUNT=keep-me"), "{dump}");
     call(&sock, tok(json!({"op": "write", "sessionId": id, "data": "inc\n"})));
     wait_contains(&sock, &id, "value=1");
-    // A real Relay process stops and restarts; the session service and child are unaffected.
     let mut relay = start_relay(&dir);
     relay.kill().unwrap(); relay.wait().unwrap();
     let mut relay = start_relay(&dir);
@@ -131,13 +129,11 @@ fn session_service_survives_client_close_and_relay_restart_env_resize_and_stop()
     assert_eq!(list["sessions"][0]["pid"], pid); assert_eq!(list["sessions"][0]["alive"], true);
     assert!(read_all(&sock, &id).contains("value=1"));
     relay.kill().unwrap(); relay.wait().unwrap();
-    // Reattach: same owner writes/reads same session; resize takes effect.
     assert_eq!(call(&sock, tok(json!({"op": "resize", "sessionId": id, "rows": 40, "cols": 100})))["ok"], true);
     call(&sock, tok(json!({"op": "write", "sessionId": id, "data": "size\n"})));
     wait_contains(&sock, &id, "SIZE 40 100");
     call(&sock, tok(json!({"op": "write", "sessionId": id, "data": "inc\n"})));
     wait_contains(&sock, &id, "value=2");
-    // Explicit stop reaps the child.
     let stop = call(&sock, tok(json!({"op": "stop", "sessionId": id})));
     assert_eq!((stop["stopped"].clone(), stop["reaped"].clone()), (json!(true), json!(true)));
     assert!(!alive(pid), "pid still exists after stop (zombie or running)");
@@ -178,7 +174,6 @@ fn session_service_bounded_socket_cleanup_and_no_respawn() {
     let first = call(&sock, tok(json!({"op": "read", "sessionId": id, "cursor": 0, "limit": 100})));
     assert!(first["data"].as_str().unwrap().len() <= 100);
     assert!(first["droppedBytes"].as_u64().unwrap() > 0, "{first}");
-    // A second service on the live socket refuses.
     let mut dup = Command::new(bin()).args(["sessions", "service", "--socket", sock.to_str().unwrap()])
         .env("AGENT_RELAY_TOKEN", TOKEN).env("AGENT_RELAY_AGENTS_FILE", &reg)
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
@@ -190,14 +185,12 @@ fn session_service_bounded_socket_cleanup_and_no_respawn() {
     assert!(!status.success());
     let mut err = String::new(); dup.stderr.as_mut().unwrap().read_to_string(&mut err).unwrap();
     assert!(err.contains("already running"), "{err}");
-    // SIGKILL leaves the socket; a fresh service rebinds it and respawns nothing.
     svc.0.as_mut().unwrap().kill().unwrap(); svc.0.as_mut().unwrap().wait().unwrap();
     assert!(sock.exists());
     let _svc2 = start_service(&dir, &reg, &sock, Stdio::null());
     assert_eq!(call(&sock, tok(json!({"op": "list"})))["sessions"].as_array().unwrap().len(), 0);
     unsafe { libc::kill(pid, libc::SIGKILL); }
 }
-/// On failure, kills the harness children first: macOS cannot end a service that is closing a PTY its child still holds.
 struct KillOnPanic(Vec<i32>);
 impl Drop for KillOnPanic { fn drop(&mut self) { if std::thread::panicking() { for pid in &self.0 { unsafe { libc::kill(*pid, libc::SIGKILL); } } } } }
 #[test]
@@ -217,8 +210,8 @@ fn session_service_read_refuses_a_future_cursor_and_keeps_other_sessions_usable(
         let list = call(&sock, tok(json!({"op": "list"})));
         let s = list["sessions"].as_array().unwrap().iter().find(|s| s["sessionId"] == id.as_str()).unwrap();
         let (oldest, end) = (s["oldestOffset"].as_u64().unwrap(), s["totalBytes"].as_u64().unwrap());
-        // The state line is the fixture's last output, so nothing moves the offsets after it.
-        if read(end.saturating_sub(9)).unwrap()["data"] == "value=0\r\n" { break (oldest, end); }
+        let last_output_arrived = read(end.saturating_sub(9)).unwrap()["data"] == "value=0\r\n";
+        if last_output_arrived { break (oldest, end); }
         assert!(Instant::now() < deadline, "flood not fully read: {s}"); std::thread::sleep(Duration::from_millis(50));
     };
     assert!(oldest > 0);
