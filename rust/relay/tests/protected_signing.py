@@ -16,8 +16,7 @@ SCRIPT = ROOT / 'scripts/protected-sign-release.py'
 SEED = '11' * 32
 PUBLIC = 'd04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737'
 FILES = {'agent-relay': (b'agent', 0o755), 'artifactd': (b'artifact', 0o755),
-         'LICENSE': (b'license', 0o644), 'README.txt': (b'readme', 0o644),
-         'install-native-service.sh': (b'script', 0o755)}
+         'LICENSE': (b'license', 0o644), 'README.txt': (b'readme', 0o644)}
 
 
 class ProtectedSigning(unittest.TestCase):

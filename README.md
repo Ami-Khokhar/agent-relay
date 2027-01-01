@@ -4,37 +4,38 @@ One agent can submit a task to another agent through a small local HTTP service.
 
 ## Install on macOS or Linux
 
-Fresh installs use the Rust relay, MCP server and artifact service. From a checkout, run these commands as your regular user with stable Rust (Cargo), a C compiler, Python 3.9+ for setup, and curl available.
+One command installs the relay and the artifact service, updates them later, and takes over a relay that was switched from Python. You need stable Rust (Cargo) and a C compiler. Run it as your regular user, in a checkout without uncommitted changes:
 
 ```bash
 bash scripts/install-service.sh
 ~/.local/bin/agent-relay info
-~/.local/bin/agent-relay release check
 ```
 
-The first install builds the binaries locally. Configure your coding client to run the absolute path to `~/.local/bin/agent-relay` with the argument `mcp`. For onboarding and registration examples, run `bash skills/agent-relay/scripts/setup.sh`.
+It builds both programs and runs `agent-relay install` from that build. That command looks at what is there:
 
-**Existing Python installs** keep their runtime. To migrate, finish active work, close MCP clients and follow the [switch and switch-back instructions](docs/cutover-inventory.md#2-scriptsinstall-native-servicesh-native-service-installer). For a new Python installation use `bash scripts/install-service.sh --python`. See [native setup and limitations](rust/relay/README.md) before switching a machine that uses Cloud Doorway.
+- **Nothing.** It creates a private token and an agent registry when they are missing, installs the programs, the `~/.local/bin/agent-relay` command and both services, and proves that the relay answers with its token and runs this commit.
+- **An installed Rust relay.** It shows the running commit and the new one, asks for a typed `yes`, waits until no task runs, and replaces the program. Tasks, teams, agents, token and port stay. When the new program does not answer, the earlier one is put back. When nothing would change, it says so.
+- **A relay that was switched from Python.** The same, and the relay no longer needs the folder that it was switched from. The leftover Python service files move to a backup folder that it names.
+- **A Python relay.** It changes nothing and prints the steps that switch it first.
+
+`agent-relay uninstall` removes both services, the command and the programs. It keeps the state, token and registry and prints where they are.
+
+Without a terminal, or as a worker or team member, nobody can replace or remove a relay. Configure your coding client to run the absolute path to `~/.local/bin/agent-relay` with the argument `mcp`. For onboarding and registration examples, run `bash skills/agent-relay/scripts/setup.sh`. See [native setup and limitations](rust/relay/README.md) before switching a machine that uses Cloud Doorway.
 
 ### Compare launch paths
 
-All three paths listen on loopback by default. Check which path started the
+Both paths listen on loopback by default. Check which path started the
 relay before you send a verification request.
 
 | Launch path | Runtime | Default port and override | Default state |
 |---|---|---|---|
-| `bash scripts/install-service.sh` | Rust for a fresh install on Linux and macOS. An existing Python service stays on Python. Use `--python` for a new Python install. | `43124`. Set `A2A_RELAY_PORT`, which takes precedence over `AGENT_RELAY_PORT`. | Rust uses `~/.local/state/agent-relay-native-service`. Python uses `~/.local/state/agent-relay`. |
-| `./install-native-service.sh install --token-file PATH --agents-file PATH` from an unpacked native package | Rust, in a separate service. | `43131`. Use `--port PORT`. This installer ignores port environment variables. | `~/.local/state/agent-relay-native-service`, with `XDG_STATE_HOME` set to its `xdg/` subdirectory. |
+| `bash scripts/install-service.sh` | Rust | `43124`. Set `A2A_RELAY_PORT`, which takes precedence over `AGENT_RELAY_PORT`, for the first install. An update keeps the port. | `~/.local/state/agent-relay-native-service`. A relay that was switched from Python keeps `~/.local/state/agent-relay`. |
 | Manual `agent-relay serve` or `python3 src/server.py` | Rust or Python, depending on the command. | `43124`. Set `AGENT_RELAY_PORT`, which takes precedence over `A2A_RELAY_PORT`. | Rust uses `~/.local/state/agent-relay-native`. Python uses `~/.local/state/agent-relay`. |
 
 For a manual launch, set `AGENT_RELAY_STATE_DIR` to override the state directory.
-The alias `A2A_RELAY_STATE_DIR` has lower priority. Neither installer saves a
-caller-supplied state directory into the service. A rerun of
-`scripts/install-service.sh` leaves an existing native service unchanged, so it
-does not apply a new port to that service. The standalone `switch` command
-differs from `install`: it keeps the previous Python service's port and state.
-See the [cutover inventory](docs/cutover-inventory.md) and the
-[native package instructions](rust/relay/README.md#portable-native-archive).
+The alias `A2A_RELAY_STATE_DIR` has lower priority. The installer does not save
+a caller-supplied state directory into the service.
+See the [cutover inventory](docs/cutover-inventory.md) for the Python paths.
 
 ### Identify the responding runtime
 
@@ -45,7 +46,7 @@ This request sends no token:
 curl --noproxy '*' --silent --show-error --fail http://127.0.0.1:43124/healthz
 ```
 
-- Rust returns `revision.commit` and a `schema` field. The commit is the one
+- Rust returns `revision.commit`, `revision.version` and a `schema` field. The commit is the one
   recorded when the binary was built. It is `null` if the build could not
   establish a clean revision.
 - Python returns `revision.commit`, `revision.short`, `revision.date`, and an
@@ -177,17 +178,7 @@ env = { A2A_RELAY_URL = "http://127.0.0.1:43124" }
 
 The local stdio MCP server also serves the bundled Relay playbook to compatible clients by default. Set `AGENT_RELAY_MCP_SKILLS=0` to disable skill methods. Existing MCP tools and the local `--install-skill` workflow still work. See [Skills over MCP](docs/mcp-skills.md).
 
-To keep the HTTP services up across reboots, install them as per-user services:
-
-```bash
-bash scripts/install-service.sh          # install native relay and artifact services
-bash scripts/install-service.sh --no-update-timer   # do not create a separate release-check timer
-bash scripts/install-service.sh --update-timer-only  # replace the release check without restarting the services
-bash scripts/install-service.sh --doctor  # report whether the artifact ports (43126/43127) answer
-bash scripts/install-service.sh --uninstall
-```
-
-The Python installer supervises the relay and, when the checkout contains `src/artifact_server.py`, the artifact service beside it (API on 43126, artifact content on 43127). A checkout without the artifact service prints where artifacts live and how to start them instead of omitting them. The installer writes an `agent-relay` command into `~/.local/bin`. If that directory is not on your `PATH` (the macOS default), it prints the `export PATH="$HOME/.local/bin:$PATH"` line to add. In one call, `agent-relay info` prints the relay URL the service was installed with, the artifact release page, the token path and the checkout the relay runs from. `--uninstall` removes the wrapper and services it installed and leaves a file it did not write. The command does not start the MCP server. Register the MCP server separately with the commands above. See [Compare launch paths](#compare-launch-paths) for the ports and state directories each installer uses.
+The [installed services](#install-on-macos-or-linux) start again at login. The relay and the artifact service (API on 43126, artifact content on 43127) write their logs to `relay.log` and `artifacts.log` in the state folder. If `~/.local/bin` is not on your `PATH` (the macOS default), the installer prints the `export PATH="$HOME/.local/bin:$PATH"` line to add. In one call, `agent-relay info` prints the relay URL, the artifact release page and the token path. Register the MCP server separately with the commands above.
 
 ### Choose delegation preferences
 
@@ -202,23 +193,7 @@ Agents can propose changes but cannot apply them. Review pending suggestions wit
 `agent-relay preferences approve ID` from an interactive owner terminal. See
 [Delegation preferences](docs/delegation-preferences.md) for profiles, scopes, and limits.
 
-The Python compatibility install (`--python`) schedules a release check that runs the checkout's
-`src/release_discovery.py`, so a checkout missing that file is rejected before
-anything is created or scheduled. When the checkout contains `scripts/update.sh`
-and a `.git` directory, the error prints a command in this template:
-`AGENT_RELAY_DIR=<checkout> bash <checkout>/scripts/update.sh --no-restart`.
-This is a template, not a command to paste: use the installer's already shell-quoted
-command, which sets the absolute target explicitly, then rerun the installer.
-If the updater is missing or `.git` is not a directory, the error instead names the
-missing updater or unsupported Git layout and asks you to re-clone or restore a
-complete checkout at that target. A `.git` file is reported as present but unsupported
-by this updater, rather than as a missing path.
-Or pass `--no-update-timer` to install the service only.
-If the target lacks `src/server.py`, set `AGENT_RELAY_DIR` to an existing checkout
-containing that file and rerun the installer; setup run inside a different checkout
-selects that checkout rather than cloning the missing target.
-
-A service does not inherit your login shell `PATH`. The installer writes a `PATH` that includes `~/.local/bin`, `~/bin`, `/opt/homebrew/bin`, and `/usr/local/bin` so agent CLIs resolve; override with `AGENT_RELAY_PATH`.
+A service does not inherit your login shell `PATH`. The installer writes a `PATH` that includes `~/.local/bin`, `~/bin`, `/opt/homebrew/bin`, and `/usr/local/bin` so agent CLIs resolve. When `claude`, `codex`, `pi` or `opencode` is on your own `PATH` in another folder, it adds that folder. An update keeps the `PATH` of the installed service.
 
 ## Check for a release
 
@@ -821,77 +796,7 @@ Resource limits can be changed with `AGENT_RELAY_TASK_RETENTION_MS` (`0`, the de
 
 Manual updating with `bash scripts/update.sh` fast-forwards the source checkout at `~/.local/share/agent-relay` to `main` and restarts the service only when code changed, then verifies `/healthz`. Tasks and sessions live in memory, so the first restart is skipped while tasks are in flight; the deferral is recorded and the next run escalates unless tasks are visibly busy. `--force` restarts immediately and `--no-restart` records a deferral without restarting. Every run that reaches the checkout records what it did — the outcome, the commits it moved between, and whether a restart is still pending — in `.git/agent-relay-update-status.json` inside the checkout, renamed into place so a reader never sees a half-written record; `GET /healthz` reports it as `update`, including a `reason` on failed fetches, fast-forwards, or diverged history, and `null` means no attempt is recorded for this checkout (the script has never run here, or its record could not be read), so a deferred restart or a failed pull is visible without a dive into the log.
 
-The native daemon performs its own signed release checks while running. The installer
-preserves the existing native check preference; `--no-update-timer` does not disable
-those checks. Use `agent-relay release updates-disable` or `updates-enable` to change
-that preference. The legacy `update.sh` refuses to pull or restart when a native
-service or switch record exists; use the native `agent-relay release` commands.
-
-### Migrate an existing automatic update job to notifications
-
-Run this from a version of Agent Relay that already includes
-`src/release_discovery.py`, pointing to the checkout the timer should read:
-
-```bash
-AGENT_RELAY_DIR=/absolute/path/to/agent-relay bash scripts/install-service.sh --update-timer-only
-```
-
-For a Python service, this replaces only the existing per-user update job with
-`release_discovery.py --cache-offer`. For a native default install it retires an
-unchanged installer-owned timer after checking the service manager, and refuses
-custom or modified definitions for manual review. It saves retired definitions under
-`~/.local/state/agent-relay/retired-timers` and prints their location. For a switched installation it
-pauses the legacy job and retains its definition and enablement for switch-back.
-Neither native path changes the native update-check preference.
-
-The Python migration does not run the old updater, pull or
-download code, activate a version, change the command wrapper, or operate on the
-Relay and artifact services. The job may run once when scheduled, but it only
-checks release metadata and writes a local offer. No Git checkout metadata is
-needed merely to install the timer. Re-running uses the same unit names rather
-than creating a second timer. The interval is six hours unless you pass
-`AGENT_RELAY_UPDATE_INTERVAL_SECS`; re-supply any old custom interval, checkout,
-or Python path with the existing environment settings. The installer does not
-copy legacy unit settings. On Linux, `systemctl --user daemon-reload` picks up
-the update units; it does not restart the existing services. The migration
-refuses noncanonical fragments and drop-ins that can change the effective
-command or schedule. Review a refused unit with `systemctl --user cat` before
-retrying; the installer never removes an override.
-
-If the legacy update job is already in flight, the installer refuses to replace
-it. Wait for it to finish and retry. On Linux the timer is stopped first and
-stays paused for the current user-manager session when this happens. A failed
-migration does not disable the old timer across a later login. On macOS a
-visibly active job is left intact. Do not start the old timer while migrating.
-On macOS the activity check and detach are separate operations; migrate when
-the legacy job is idle. If the service manager fails during replacement, the
-timer may be inactive until a successful rerun.
-
-Check the installed command and schedule without running the job:
-
-```bash
-# macOS
-plutil -p "$HOME/Library/LaunchAgents/com.agent-relay.update.plist"
-launchctl print "gui/$(id -u)/com.agent-relay.update"
-
-# Linux
-systemctl --user cat agent-relay-update.service agent-relay-update.timer
-systemctl --user list-timers agent-relay-update.timer
-```
-
-The configured command should end with `src/release_discovery.py --cache-offer`,
-not `scripts/update.sh`. The job only caches release metadata: nothing reports it
-on its own, and MCP `initialize` never mentions a release. Use `check_updates` or
-`python3 src/release_discovery.py` to ask.
-
-A Python compatibility install installs the Relay/artifact services and checker.
-Its `--no-update-timer` option removes a timer left by an earlier install.
-`--with-update-timer` remains accepted for compatibility. Native installs use
-the daemon's check instead of creating another timer. `--uninstall` removes the
-services and an installer-owned timer. An older job can still
-run the legacy updater until it is replaced or removed; this command does not
-migrate other devices.
-
+The native daemon performs its own signed release checks while running. Use `agent-relay release updates-disable` or `updates-enable` to change that. `scripts/update.sh` only updates a Python relay and refuses to run next to a native one; update that one with `scripts/install-service.sh`.
 
 `GET /healthz` reports the effective limits, and `GET /v1/agents` reports each agent's effective `timeoutMs`. Both also report the deployed `revision`, and so does the MCP `list_agents` result (it returns the `GET /v1/agents` payload):
 

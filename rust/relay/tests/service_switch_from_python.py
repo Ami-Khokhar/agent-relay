@@ -6,132 +6,19 @@ import json
 import os
 from pathlib import Path
 import platform as host
-import plistlib
-import shlex
 import shutil
 import signal
-import socketserver
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 import urllib.request
 
+from earlier_installers import write_python
+from fake_services import Services
 from helper import BINARY, ROOT, close_admission, free_port
 
-OLD_SERVICE = '''import http.server, json, os, signal, socket, subprocess, sys, urllib.error, urllib.request
-config = os.path.expanduser("~/.config/agent-relay/")
-with socket.socket() as probe:
-    probe.bind(("127.0.0.1", 0))
-    port = probe.getsockname()[1]
-relay = subprocess.Popen([%r, "serve"], env={
-    "AGENT_RELAY_STATE_DIR": os.path.expanduser("~/.local/state/agent-relay"), **os.environ,
-    "AGENT_RELAY_PORT": str(port), "AGENT_RELAY_TOKEN_FILE": config + "token",
-    "AGENT_RELAY_AGENTS_FILE": config + "agents.json"})
-signal.signal(signal.SIGTERM, lambda *_: sys.exit())
-
-class Front(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-        headers = {name: self.headers[name] for name in ("Authorization", "Content-Type") if name in self.headers}
-        request = urllib.request.Request("http://127.0.0.1:%%d%%s" %% (port, self.path), body or None, headers)
-        try:
-            answer = urllib.request.urlopen(request)
-        except urllib.error.HTTPError as error:
-            answer = error
-        body = answer.read()
-        if self.path == "/healthz":
-            health = {**json.loads(body), "registry": config + "agents.json"}
-            del health["schema"]
-            body = json.dumps(health).encode()
-        self.send_response(answer.status)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-    do_POST = do_GET
-
-try:
-    http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["A2A_RELAY_PORT"])), Front).serve_forever()
-finally:
-    relay.terminate()
-    relay.wait()
-''' % str(BINARY)
-
-
-def old_checkout(root):
-    (source := root / 'checkout/src').mkdir(parents=True)
-    (source / 'server.py').write_text(OLD_SERVICE)
-    (source / 'cli.py').touch()
-    (source / 'release_discovery.py').touch()
-    return source.parent
-
-
-class Services:
-    """launchctl and systemctl for one temporary HOME: it really starts and stops the relays."""
-    def __init__(self, home, platform):
-        self.home, self.mac = home, platform == 'Darwin'
-        self.running, self.disabled, self.log, self.extra = {}, set(), [], {}
-        self.broken, self.kill_caller = False, None
-
-    def definition(self, name):
-        return self.home / (f'Library/LaunchAgents/{name}.plist' if self.mac else f'.config/systemd/user/{name}')
-
-    def start(self, name):
-        if name in self.running or 'update' in name or 'artifacts' in name:
-            self.running.setdefault(name, None)
-            return
-        env = {'HOME': str(self.home), 'PATH': '/usr/bin:/bin'}
-        if self.mac:
-            data = plistlib.loads(self.definition(name).read_bytes())
-            command, cwd = data['ProgramArguments'], data['WorkingDirectory']
-            env.update(data['EnvironmentVariables'])
-        else:
-            for line in self.definition(name).read_text().splitlines():
-                key, _, value = line.partition('=')
-                if key == 'ExecStart':
-                    command = shlex.split(value.replace('%%', '%'))
-                elif key == 'WorkingDirectory':
-                    cwd = value.replace('%%', '%')
-                elif key == 'Environment':
-                    pair = shlex.split(value.replace('%%', '%'))[0].split('=', 1)
-                    env[pair[0]] = pair[1]
-        self.running[name] = subprocess.Popen(command, env=dict(env, **self.extra), cwd=cwd, stdout=subprocess.DEVNULL,
-                                              stderr=subprocess.DEVNULL)
-
-    def stop(self, name):
-        if child := self.running.pop(name, None):
-            child.terminate()
-            child.wait(timeout=8)
-
-    def handle(self, args, caller):
-        self.log.append(' '.join(args))
-        words = [a for a in args if a not in ('--user', '--quiet', '--now')]
-        verb = words[0]
-        name = words[-1].rsplit('/', 1)[-1].removesuffix('.plist') if len(words) > 1 else ''
-        native = 'native' in name
-        if verb in ('print', 'is-active', 'is-enabled'):
-            return 0 if name in self.running else 1
-        if verb in ('bootstrap', 'load', 'enable') and native and self.kill_caller:
-            os.kill(caller, self.kill_caller)
-            self.kill_caller = None
-            return 1
-        if verb in ('bootstrap', 'load') or (verb == 'enable' and not self.mac):
-            if self.mac and name in self.disabled:
-                return 1
-            self.disabled.discard(name)
-            if not (native and self.broken):  # "broken": accepted by the manager, never answers
-                self.start(name)
-        elif verb in ('bootout', 'unload'):
-            self.stop(name)
-        elif verb == 'enable':
-            self.disabled.discard(name)
-        elif verb == 'disable':
-            self.disabled.add(name)
-            if not self.mac:
-                self.stop(name)
-        return 0
 
 class SwitchFromPython(unittest.TestCase):
     def test_switch_and_switch_back(self):
@@ -159,50 +46,17 @@ class SwitchFromPython(unittest.TestCase):
         shutil.copy2(ROOT / 'scripts/install-native-service.sh', installer)
         shutil.copy2(BINARY, package / 'agent-relay')
 
-        services = Services(home, platform)
-        control = Path(tempfile.mkdtemp(dir=root)) / 's'
-
-        class Handler(socketserver.StreamRequestHandler):
-            def handle(self):
-                data = json.loads(self.rfile.readline())
-                status = services.handle(data['args'], data['caller'])
-                disabled = [f'"{name}" => disabled' for name in services.disabled]
-                self.wfile.write(json.dumps([status, disabled]).encode() + b'\n')
-
-        server = socketserver.UnixStreamServer(str(control), Handler)
-        self.addCleanup(server.server_close)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-
-        self.addCleanup(server.shutdown)
-        self.addCleanup(lambda: [services.stop(name) for name in list(services.running)])
-
-        (fake := root / 'fake-bin').mkdir()
-        (fake / 'python3').symlink_to(sys.executable)
-
-        def command(name, body): (fake / name).write_text(body), (fake / name).chmod(0o755)
-        command('uname', f'#!/bin/sh\necho {platform}\n')
-        for name in ('launchctl', 'systemctl'):
-            command(name, f'#!{sys.executable}\nimport json, os, socket, sys\ns = socket.socket(socket.AF_UNIX)\n'
-                    f's.connect({str(control)!r})\n'
-                    "s.sendall(json.dumps({'args': sys.argv[1:], 'caller': os.getppid()}).encode() + b'\\n')\n"
-                    "status, disabled = json.loads(s.makefile('rb').readline())\n"
-                    "print(*disabled if sys.argv[1] == 'print-disabled' else [], sep='\\n')\nsys.exit(status)\n")
+        services = Services(self, root, home, platform)
         port = free_port()
-        self.assertNotEqual(port, 43124)
-        env = {'HOME': str(home), 'PATH': f'{fake}:/usr/bin:/bin', 'A2A_RELAY_PORT': str(port),
-               'AGENT_RELAY_DIR': str(old_checkout(root)), 'AGENT_RELAY_RUNTIME': 'python',
-               'AGENT_RELAY_PYTHON': sys.executable}
+        env = services.environment()
         def run(*args):
             return subprocess.run([str(installer), *args], env=env, capture_output=True, text=True, timeout=90)
 
-        installed = subprocess.run(['bash', str(ROOT / 'scripts/install-service.sh')], env=env,
-                                   capture_output=True, text=True, timeout=30)
-        self.assertEqual(installed.returncode, 0, installed.stderr)
+        for name in write_python(home, port, mac=services.mac):
+            services.start(name)
         python_id, timer_id, native_id = (
             ('com.agent-relay', 'com.agent-relay.update', 'com.agent-relay.native.switched') if platform == 'Darwin'
             else ('agent-relay.service', 'agent-relay-update.timer', 'agent-relay-native-switched.service'))
-        if platform == 'Linux':
-            services.start(timer_id)
         self.assertIn(timer_id, services.running)
         unit, native_unit = services.definition(python_id), services.definition(native_id)
         original, state = unit.read_bytes(), home / '.local/state/agent-relay'
@@ -276,7 +130,7 @@ class SwitchFromPython(unittest.TestCase):
         refused('No Python service definition')
         unit.write_bytes(original.replace(b'server.py', b'server.py --extra', 1) if platform == 'Linux'
                          else original.replace(b'<key>RunAtLoad</key>', b'<key>Nice</key><integer>1</integer><key>RunAtLoad</key>'))
-        refused('is not what scripts/install-service.sh writes')
+        refused('is not what the Python installer wrote')
         unit.write_bytes(original)
         busy = submit('wait')
         refused('1 running')

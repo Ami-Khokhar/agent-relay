@@ -1,67 +1,55 @@
 # Launch-path cutover inventory (#705, part of #698/#564)
 
-New service installs on Linux and macOS use Rust. Existing Python services stay on Python until an owner explicitly switches them. The sections below describe the Python compatibility paths alongside their native equivalents.
+Every service install on Linux and macOS uses Rust. Existing Python services stay on Python until their owner switches them. The sections below describe the Python paths alongside their Rust equivalents.
 
-Run `bash scripts/install-service.sh` from the checkout. The installer builds `agent-relay` and `artifactd`, keeps the package in `~/.local/share/agent-relay-native`, and installs a CLI wrapper in `~/.local/bin`. The default service port is 43124. The MCP command is `agent-relay mcp`. Choose `--python` for a fresh compatibility installation. Fresh native installs use OpenSSL to generate a private owner token when one is missing. The installer and CLI wrapper do not need Python.
+Run `bash scripts/install-service.sh` from the checkout. It builds `agent-relay` and `artifactd` and runs `agent-relay install`, which keeps the programs in `~/.local/share/agent-relay-native` and writes the `~/.local/bin/agent-relay` command. The default service port is 43124. The MCP command is `agent-relay mcp`. Nothing in it needs Python.
 
 "Missing" means: not found in `rust/` and the native scripts, or not listed by
 the built program's `--help`. `test/test_cutover_inventory.py` pins behaviour in
 a temporary `HOME` and some facts read from source, so that it fails if a path
 moves without this document changing with it.
 
-## 1. scripts/install-service.sh (Python compatibility mode)
+## 1. scripts/install-service.sh (the Python service)
 
-- **Current command:** `bash scripts/install-service.sh --python [--no-update-timer | --with-update-timer | --update-timer-only | --doctor | --uninstall]`.
-  Defaults: update timer on (every 21600s), relay port 43124, artifact ports
-  43126 and 43127. It installs launchd `com.agent-relay` (running
-  `src/server.py`) and `com.agent-relay.artifacts` when the checkout has the
-  artifact server, or the systemd `--user` equivalents. It also installs the
-  `~/.local/bin/agent-relay` wrapper for `src/cli.py`.
-- **Rust replacement:** `agent-relay serve` runs the daemon by hand.
-  `scripts/install-native-service.sh` (section 2) installs it as a service.
-- **State location:** checkout `${AGENT_RELAY_DIR:-~/.local/share/agent-relay}`;
-  relay state `${AGENT_RELAY_STATE_DIR:-~/.local/state/agent-relay}`;
+- **Current command:** none. Earlier versions of this script installed launchd
+  `com.agent-relay` (running `src/server.py`), `com.agent-relay.artifacts` and a
+  release check timer, or the systemd `--user` equivalents, on relay port 43124
+  and artifact ports 43126 and 43127. Those services keep running.
+- **Rust replacement:** `bash scripts/install-service.sh`, which runs
+  `agent-relay install`; `agent-relay uninstall` removes it. For a Python service
+  it changes nothing and prints the steps of section 2.
+- **State location:** Python: relay state `~/.local/state/agent-relay`;
   token `~/.config/agent-relay/token`; registry
   `~/.config/agent-relay/agents.json`, else checkout `config/agents.json`;
-  logs `~/.local/state/agent-relay/relay.log` and `artifacts.log`.
+  logs `~/.local/state/agent-relay/relay.log` and `artifacts.log`. Rust: the same
+  token and registry, and state and logs in
+  `~/.local/state/agent-relay-native-service`. A switched relay keeps its state folder.
 - **Missing behavior:** the daemon itself differs from `src/server.py`.
   - The checkout registry fallback needs a binary that is still inside its
     checkout. An installed binary needs the user registry or a named one.
-  - Its default state directory is `~/.local/state/agent-relay-native`, so it
-    does not see Python history unless it is pointed at the Python directory.
+  - Started by hand, its default state directory is
+    `~/.local/state/agent-relay-native`, so it does not see Python history unless
+    it is pointed at the Python directory.
   - `/healthz` has no `update` field. Python's value is what `update.sh`
     recorded in its checkout, and that script does not update the native binary.
   - `allowInsecureHttp: true` and unknown registry fields stop it at startup.
-- **Smoke command:** `HOME=$(mktemp -d) AGENT_RELAY_DIR=$HOME/missing bash scripts/install-service.sh --doctor`
-  (read-only). The installer only warns on an unknown flag and continues
-  (pinned).
-
-## 2. scripts/install-native-service.sh (native service installer)
-
-- **Current command:** the default installer calls the packaged service installer with `--artifacts --port 43124` on fresh installs.
-- **Rust replacement:** direct installation from the unpacked package uses
-  `./install-native-service.sh install --token-file PATH --agents-file PATH [--port PORT] [--artifacts]`
-  and `... uninstall`, run from the archive that `scripts/package-native.sh`
-  builds (`agent-relay` and `artifactd`). The default port is 43131. The
-  installer waits about ten seconds for `GET /healthz` of each service it
-  installed, says whether it answers and exits 3 if one does not. It needs
-  `curl`, and refuses a port that already answers.
-- **State location:** launchd `~/Library/LaunchAgents/com.agent-relay.native.plist`
-  or systemd `~/.config/systemd/user/agent-relay-native.service`; daemon state
-  `~/.local/state/agent-relay-native-service`, with its `xdg` subdirectory set
-  as `XDG_STATE_HOME`; token and registry are the files named on the command
-  line. With `--artifacts`, also
-  `~/Library/LaunchAgents/com.agent-relay.native.artifacts.plist` or
-  `~/.config/systemd/user/agent-relay-native-artifacts.service`, running
-  `artifactd serve` on its default ports and state folder (section 8).
-- **Missing behavior:** it refuses to replace an existing definition, so
-  reinstall is uninstall then install. It has no doctor, and its health check
-  does not authenticate. It installs no CLI wrapper
-  and no timer, and the artifact service only when `--artifacts` is given.
-  `install` does not carry over Python state; `switch` keeps it. The published
-  release 0.3.1 carries no native archive, so the owner has to build one.
 - **Smoke command:** `python3 rust/relay/tests/service_install.py` (temporary
   `HOME` and a fake service manager).
+
+## 2. scripts/install-native-service.sh (switch from Python)
+
+- **Current command:** `./install-native-service.sh switch` and `switch-back`, next
+  to a built `agent-relay`.
+- **Rust replacement:** none. It goes with the Python service. After a switch,
+  `bash scripts/install-service.sh` from the newest commit takes the relay over.
+- **State location:** launchd `com.agent-relay.native.switched` or systemd
+  `agent-relay-native-switched.service`; the record and the copies of the database
+  files in `~/.local/state/agent-relay-switch`. The takeover moves the record and
+  the Python service files to a `replaced` folder in the relay's state folder, so
+  `switch-back` is not possible after it.
+- **Missing behavior:** it installs no artifact service; the takeover does.
+- **Smoke command:** `python3 rust/relay/tests/service_switch_from_python.py`
+  (temporary `HOME` and a fake service manager).
 - **Switch from section 1:** `./install-native-service.sh switch` serves the same
   port, token, registry and state folder (made 0700) with the native relay, under
   `com.agent-relay.native.switched`, and `switch-back` restores Python. It stops
@@ -116,7 +104,7 @@ moves without this document changing with it.
 - **Current command:** in compatibility mode `~/.local/bin/agent-relay` runs `src/cli.py` with `info`,
   `sessions`, `preferences`, `status`, `history`, `usage`, `inbox`, `tasks`.
 - **Rust replacement:** the `agent-relay` binary has all eight, plus `serve`,
-  `mcp`, `setup`, `inspect`, `release`, `console`, `doorway`, `diagnose`.
+  `mcp`, `setup`, `install`, `uninstall`, `inspect`, `release`, `console`, `doorway`, `diagnose`.
   `diagnose` reports caller connectivity, daemon health and one worker's
   readiness with a safe next action; it never starts a relay by itself. `setup`
   links `~/.local/bin/agent-relay` to the binary it runs from.
@@ -184,12 +172,10 @@ moves without this document changing with it.
 
 ## 7. Timers (scheduled release check)
 
-- **Current command:** installed by section 1 unless `--no-update-timer`:
-  launchd `com.agent-relay.update` or systemd `agent-relay-update.timer`,
-  every 21600s, running `python3 src/release_discovery.py --cache-offer`. It
-  reads release metadata only. `--update-timer-only` moves an old timer without
-  restarting the services, and refuses while the timer job is running or its
-  state is unknown.
+- **Current command:** none. Earlier installers created launchd
+  `com.agent-relay.update` or systemd `agent-relay-update.timer`, every 21600s,
+  running `python3 src/release_discovery.py --cache-offer`. It reads release
+  metadata only.
 - **Rust replacement:** there is no timer. The daemon from `agent-relay serve`
   runs its own check thread for signed releases, about once a day. It does
   nothing while no trust key is configured. `agent-relay release check` is a
@@ -200,19 +186,17 @@ moves without this document changing with it.
   check writes `release-notices.sqlite3` (section 3).
 - **Missing behavior:** with the compiled keys empty, a normal Rust install
   never checks for updates. The native check also stops when the daemon is stopped.
-- **Migration:** on a native install, `bash scripts/install-service.sh --update-timer-only`
-  checks ownership and manager state, then backs up and retires the old installer timer.
-  A switched installation keeps the paused Python job for switch-back. Native release
-  preferences are independent of the timer. Use `agent-relay release updates-disable`
-  to disable native checks. The checkout updater refuses to pull or restart a native service.
+- **Migration:** `agent-relay install` stops the timer of an earlier native
+  installer and the one of a switched relay, and moves their files to a backup
+  folder. Native release preferences are independent of the timer. Use
+  `agent-relay release updates-disable` to disable native checks.
 - **Smoke command:** `HOME=$(mktemp -d) agent-relay release updates` for the
-  Rust notice view. The Python timer defaults are pinned by
-  `test_python_installer_defaults_are_unchanged`.
+  Rust notice view.
 
 ## 8. Artifacts (artifact service)
 
-- **Current command:** `python3 src/artifact_server.py`, installed beside the
-  relay by section 1. API port 43126; untrusted HTML is served from a second
+- **Current command:** `python3 src/artifact_server.py`, a service on machines with
+  the Python relay. API port 43126; untrusted HTML is served from a second
   origin on 43127 (`AGENT_ARTIFACTS_CONTENT_PORT`).
 - **Rust replacement:** `artifactd serve` (`rust/`), with the same ports and the
   same default store, and a CLI (`artifactd publish|list|inbox|reply|...`). The
@@ -220,14 +204,12 @@ moves without this document changing with it.
 - **State location:** `${AGENT_ARTIFACTS_DIR:-${XDG_STATE_HOME:-~/.local/state}/agent-relay/artifacts}`.
   The native service sets its own `XDG_STATE_HOME` (section 2), so it reads a
   different store unless `AGENT_ARTIFACTS_DIR` points at this one. The
-  `artifactd` service of section 2 sets neither variable, so it uses the Python
+  installed `artifactd` service sets neither variable, so it uses the Python
   service's store: the same `<slug>/artifact.json` and
   `<slug>/versions/N.html` files and the same `flock` on `.lock`
   (`rust/src/store.rs`, `src/artifact_store.py`). Nothing is migrated. The
-  installer refuses while either port answers, so stop the Python artifact
-  service first.
-- **Missing behavior:** `artifactd` is installed as a service only with
-  `--artifacts`.
+  takeover of a switched relay stops the Python artifact service first.
+- **Missing behavior:** none known.
 - **Smoke command:** `cargo test --locked --manifest-path rust/Cargo.toml`; on a
   real install, `curl -sS http://127.0.0.1:43126/healthz`.
 

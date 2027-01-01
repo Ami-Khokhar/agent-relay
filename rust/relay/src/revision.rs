@@ -11,3 +11,7 @@ pub(crate) fn commit() -> Option<&'static str> {
         None
     }
 }
+
+pub(crate) fn report() -> serde_json::Value {
+    serde_json::json!({"commit": commit(), "version": crate::owner_tools::installed_version().ok()})
+}

@@ -195,12 +195,13 @@ pub(crate) fn create_snapshot_at(
     transaction_id: &str,
     revision: &str,
     identity_digest: &str,
+    current: u32,
     candidate_data_schema: u32,
     candidate_reads: &[u32],
     agents_json: Option<&Path>,
     prior_executable: Option<&Path>,
 ) -> Result<Value, String> {
-    create_snapshot_with_space(journal, data, transaction_id, revision, identity_digest, candidate_data_schema, candidate_reads, agents_json, prior_executable, |p| free_space(p))
+    create_snapshot_with_space(journal, data, transaction_id, revision, identity_digest, current, candidate_data_schema, candidate_reads, agents_json, prior_executable, |p| free_space(p))
 }
 
 pub(crate) fn create_snapshot_with_space<F: Fn(&Path) -> Result<u64, String>>(
@@ -209,6 +210,7 @@ pub(crate) fn create_snapshot_with_space<F: Fn(&Path) -> Result<u64, String>>(
     transaction_id: &str,
     revision: &str,
     identity_digest: &str,
+    current: u32,
     candidate_data_schema: u32,
     candidate_reads: &[u32],
     agents_json: Option<&Path>,
@@ -221,7 +223,6 @@ pub(crate) fn create_snapshot_with_space<F: Fn(&Path) -> Result<u64, String>>(
     if revision.len() != 40 || !revision.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
         return Err("invalid revision for snapshot".into());
     }
-    let current = crate::release_schema::CURRENT_DATA_SCHEMA;
     if !crate::release_schema::requires_snapshot(candidate_data_schema, candidate_reads, current) {
         return Ok(json!({"skipped": true, "reason": "backward_compatible", "dataSchema": current, "candidateDataSchema": candidate_data_schema}));
     }
@@ -433,7 +434,7 @@ mod tests {
             Self { root, state, agents }
         }
         fn create(&self, candidate_schema: u32, reads: &[u32]) -> Result<Value, String> {
-            create_snapshot_with_space(&self.state, &self.state, "tx-1", &"a".repeat(40), "digest-1", candidate_schema, reads, Some(&self.agents), None, |_| Ok(u64::MAX))
+            create_snapshot_with_space(&self.state, &self.state, "tx-1", &"a".repeat(40), "digest-1", 1, candidate_schema, reads, Some(&self.agents), None, |_| Ok(u64::MAX))
         }
     }
     impl Drop for Fixture {
@@ -566,7 +567,7 @@ mod tests {
     #[test]
     fn insufficient_space_refuses_before_writing() {
         let f = Fixture::new();
-        let err = create_snapshot_with_space(&f.state, &f.state, "tx-1", &"a".repeat(40), "digest-1", 2, &[2], Some(&f.agents), None, |_| Ok(0)).unwrap_err();
+        let err = create_snapshot_with_space(&f.state, &f.state, "tx-1", &"a".repeat(40), "digest-1", 1, 2, &[2], Some(&f.agents), None, |_| Ok(0)).unwrap_err();
         assert!(err.contains("insufficient_space_for_snapshot"), "{err}");
         assert!(!snapshot_dir(&f.state, "tx-1").join("manifest.json").exists());
     }
@@ -659,7 +660,7 @@ mod tests {
         fs::rename(f.state.join("executions.sqlite3"), runtime.join("executions.sqlite3")).unwrap();
         fs::write(runtime.join("app-schema.json"), b"{\"schema\":1}\n").unwrap();
         fs::write(runtime.join("intake-queue.sqlite3"), b"queued").unwrap();
-        create_snapshot_at(&f.state, &runtime, "tx-runtime", &"a".repeat(40), "digest-1", 2, &[2], Some(&f.agents), None).unwrap();
+        create_snapshot_at(&f.state, &runtime, "tx-runtime", &"a".repeat(40), "digest-1", 1, 2, &[2], Some(&f.agents), None).unwrap();
         let manifest = verify_snapshot(&f.state, "tx-runtime").unwrap();
         let paths: Vec<&str> = manifest["entries"].as_array().unwrap().iter().map(|e| e["path"].as_str().unwrap()).collect();
         assert!(paths.contains(&"executions.sqlite3"));

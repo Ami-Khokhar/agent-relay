@@ -336,26 +336,15 @@ class ServiceInspectionTest(_Case):
         self.assertEqual(unit.read_bytes(), before)
 
     def test_installer_output_is_discovered_with_custom_or_relative_xdg_home(self):
-        stubs = self.fixture.home / "stubs"
-        stubs.mkdir()
-        for name, text in (("uname", "#!/bin/sh\necho Linux\n"),
-                           ("systemctl", "#!/bin/sh\nexit 0\n")):
-            stub = stubs / name
-            stub.write_text(text)
-            stub.chmod(0o755)
-        script = Path(__file__).resolve().parents[1] / "scripts" / "install-service.sh"
         installer_root = self.fixture.home / "checkout-alias"
         installer_root.symlink_to(self.repo, target_is_directory=True)
+        unit = self.fixture.home / ".config" / "systemd" / "user" / "agent-relay.service"
+        unit.parent.mkdir(parents=True)
+        unit.write_text("[Service]\nWorkingDirectory=%s\nEnvironment=PATH=/usr/bin:/bin\n"
+                        "Environment=A2A_RELAY_PORT=43124\nExecStart=%s %s\n"
+                        % (self.repo.resolve(), sys.executable, self.repo.resolve() / "src" / "server.py"))
         for configured in (str(self.fixture.home / "custom-config"), "relative-config"):
-            with self.subTest(configured=configured), patch.dict(os.environ, {
-                    "XDG_CONFIG_HOME": configured, "AGENT_RELAY_DIR": str(installer_root.resolve()),
-                    "AGENT_RELAY_RUNTIME": "python",
-                    "AGENT_RELAY_PYTHON": sys.executable,
-                    "PATH": str(stubs) + ":/usr/bin:/bin"}):
-                installed = subprocess.run(["bash", str(script), "--no-update-timer"],
-                                           capture_output=True, text=True)
-                self.assertEqual(installed.returncode, 0, installed.stderr)
-                unit = self.fixture.home / ".config" / "systemd" / "user" / "agent-relay.service"
+            with self.subTest(configured=configured), patch.dict(os.environ, {"XDG_CONFIG_HOME": configured}):
                 before = unit.read_bytes()
                 receipt = update_service.inspect_service(installer_root)
                 self.assertEqual(receipt["path"], str(unit))

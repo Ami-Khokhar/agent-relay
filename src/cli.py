@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """agent-relay command-line entry point.
 
-Installed into ~/.local/bin by scripts/install-service.sh (add that directory
-to PATH to run it by name); the wrapper execs this file with the checkout's
+The Python service's command in ~/.local/bin execs this file with the checkout's
 python. Each subcommand answers a question a person asks after installing the
 relay; the HTTP API itself stays in src/server.py.
 """
@@ -24,8 +23,8 @@ CHECKOUT = Path(__file__).resolve().parent.parent
 
 
 def _relay_url():
-    # The installer's wrapper sets AGENT_RELAY_PORT, so this names the port the
-    # service was installed with; an explicit relay URL still wins.
+    # The command in ~/.local/bin sets AGENT_RELAY_PORT, so this names the port of
+    # the service; an explicit relay URL still wins.
     explicit = server._env("AGENT_RELAY_URL", "A2A_RELAY_URL")
     if explicit:
         return explicit.rstrip("/")

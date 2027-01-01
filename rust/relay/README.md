@@ -1,6 +1,6 @@
 # Native Rust relay client
 
-The Rust runtime is the default for new service installs on Linux and macOS. Run `bash scripts/install-service.sh` from the checkout root. Existing Python installations keep their runtime until explicitly switched.
+Every service install on Linux and macOS uses the Rust runtime. Run `bash scripts/install-service.sh` from the checkout root to install or update it; [the main README](../../README.md#install-on-macos-or-linux) says what it does in each case. A Python relay keeps running until its owner switches it.
 
 ## Build and check
 
@@ -31,8 +31,8 @@ Run `./agent-relay setup` from the directory where the package will stay. It:
 From the repository root, run `scripts/package-native.sh --output-dir DIR` to
 build a host release with the locked Cargo dependencies and write a tarball plus
 its SHA-256 checksum. The archive contains the `agent-relay` and `artifactd`
-(crate in `rust/`) binaries, the service installer, license, usage notes, and
-checksums for its contents. Use `--debug` for a development build.
+(crate in `rust/`) binaries, license, usage notes, and checksums for its
+contents. Use `--debug` for a development build.
 The binaries do not require Python at runtime; they require a compatible host OS,
 architecture, and system libraries. Building does not install or start a service.
 
@@ -47,52 +47,25 @@ A release check accepts a candidate with or without `artifactd`, so an older
 release stays a valid target; the trusted manifest and the package must agree.
 A relay built before `artifactd` was added refuses a package that has it.
 
-After extracting the archive, a non-root owner can opt in to a separate user
-service with `./install-native-service.sh install --token-file /absolute/token
---agents-file /absolute/agents.json`. Provide an owner-only token file and a
-native agent registry before running it. The package must remain at the same
-path. The service has a separate service identity. See
-[Compare launch paths](../../README.md#compare-launch-paths) for its port and
-state directory, and how they differ from the default installer and manual
-`serve`. The installer needs `curl`, refuses a port that already answers, and then
-waits about ten seconds for `GET /healthz`. If a service stays silent it says
-so and exits 3, leaving it installed; check its user service status. An answer
-does not prove that the daemon authenticates requests. Run `./install-native-service.sh uninstall` to remove
-the service definition while retaining credentials and state.
+After extracting the archive, `./agent-relay install` installs it as your relay,
+or replaces the running one after your typed yes. It copies the package to
+`~/.local/share/agent-relay-native`, so the extracted folder is not needed
+afterwards. `scripts/install-service.sh` does the same with a build of the
+checkout. A build with uncommitted changes names no commit and is refused. The
+artifact service runs on loopback ports 43126 and 43127, or on the ports in
+`AGENT_ARTIFACTS_PORT` and `AGENT_ARTIFACTS_CONTENT_PORT` at the first install.
+It uses artifactd's default state folder and lock, which are the Python
+artifact service's, so published artifacts are there without a migration. The
+relay service keeps its own `XDG_STATE_HOME`, so a relay that was never switched
+from Python does not read this store.
 
-Add `--artifacts` to the install command to also run `artifactd serve` as its
-own user service (`com.agent-relay.native.artifacts` or
-`agent-relay-native-artifacts.service`), on loopback ports 43126 and 43127. It
-uses artifactd's default state folder and lock, which are the Python artifact
-service's, so published artifacts are there without a migration. The installer
-refuses while either port is in use: stop the Python artifact service first
-(`launchctl bootout gui/$(id -u)/com.agent-relay.artifacts`, or `systemctl
---user disable --now agent-relay-artifacts.service`; on macOS it returns at the
-next login until its plist is removed). `artifactd` does not yet check the
-`Host` header (#776), which the Python server does. The native relay service
-keeps its own `XDG_STATE_HOME`, so it does not read this store. To add the
-service to an existing install, run `uninstall` and install again. `uninstall`
-removes both services.
+launchd labels and systemd units belong to your user account, not to `HOME`. So
+Relay stops, starts or restarts a loaded service only when the service manager
+says that it comes from the definition file under this `HOME`. Otherwise it
+refuses and changes nothing.
 
-`./install-native-service.sh switch` moves the `scripts/install-service.sh`
-service to this binary and `switch-back` restores it; after an interrupted run,
-use `switch-back`. Section 2 of `docs/cutover-inventory.md` has the details.
-
-For a manual switch, retain the old extracted package, token file, registry,
-port, and native state; back up the state before changing binaries. Stop and
-uninstall the native service with the old package's installer, then run the new
-package's installer with the same token, registry, and port. Check the user
-service status and authenticate before relying on it. If the new install fails,
-remove its service definition with its installer if it remains, then reinstall
-from the old package and verify the service and retained history. A rollback
-of the executable does not reverse any state changes or guarantee compatibility
-between versions; restore a suitable backup if needed. The included lifecycle
-test defaults to the same binary at both paths. To exercise two specific builds,
-run `RELAY_PREVIOUS_NATIVE_BINARY=/absolute/old/agent-relay
-AGENT_RELAY_NATIVE_BIN=/absolute/new/agent-relay python3
-rust/relay/tests/service_switch.py`; the previous binary must be distinct.
-This disposable test checks history across that particular switch and rollback;
-it does not establish general cross-version compatibility.
+A Python relay moves to this runtime with `scripts/install-native-service.sh
+switch`; section 2 of `docs/cutover-inventory.md` has the details.
 
 ## Configuration
 

@@ -13,7 +13,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 FILES = {"agent-relay": "100755", "artifactd": "100755", "LICENSE": "100644",
-         "README.txt": "100644", "install-native-service.sh": "100755", "SHA256SUMS": "100644"}
+         "README.txt": "100644", "SHA256SUMS": "100644"}
 LIMIT = 512 * 1024 * 1024
 
 

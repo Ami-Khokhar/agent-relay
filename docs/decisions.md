@@ -19,7 +19,7 @@ Read the matching prose section below before changing the named paths.
 | D010 | accepted | Feedback drafts have one length bound: the published field caps | — |
 | D011 | accepted | `?tag=` is a repeatable all-match filter, and `model`/`tags` stay listing-only metadata | — |
 | D012 | accepted | Worker launchability uses an unlocked admission check | — |
-| D013 | accepted | The release-check timer can migrate independently of Relay services | — |
+| D013 | superseded | The release-check timer can migrate independently of Relay services | — |
 | D014 | accepted | A failed foreach step keeps its JSON array output | — |
 | D015 | accepted | A resume continues the change feed instead of replaying it | — |
 | D016 | accepted | prepare-activation proves the checkout against the stage receipt's source commit | `scripts/update.sh`, `test/test_safe_update_acceptance.py` |
@@ -47,13 +47,13 @@ Read the matching prose section below before changing the named paths.
 | D038 | accepted | Workflow summary previews stay bounded and selectors are checked before waiting | — |
 | D039 | accepted | Service inspection validates the executable the manager launches | — |
 | D040 | accepted | No MCP call waits unless the caller asks for a wait | — |
-| D041 | accepted | The update check runs when the session loads, and the last attempt is a record, not a log line | `scripts/update.sh`, `scripts/install-service.sh` |
+| D041 | accepted | The update check runs when the session loads, and the last attempt is a record, not a log line | `scripts/update.sh` |
 | D042 | accepted | A running MCP server says when the install changed under it, and never restarts itself | `src/server.py` |
 | D043 | accepted | Systemd environment inspection preserves logical directives | — |
 | D044 | accepted | Fresh instructions keep their original bound and invalid commit metadata stays unknown | — |
 | D045 | accepted | The local commit reader supports full SHA-256 IDs too | — |
 | D046 | accepted | needsPolicy changes admission, not the run outcome | — |
-| D047 | accepted | The installer writes one command into the per-user bin directory | `src/cli.py` |
+| D047 | superseded | The installer writes one command into the per-user bin directory | `src/cli.py` |
 | D048 | accepted | The installed command reports the port it was installed with, and install never replaces a foreign file | — |
 | D049 | accepted | Malformed task and workflow text is refused before a codec can turn it into a 500 | — |
 | D050 | accepted | Every write to a live task dict holds LOCK | — |
@@ -122,7 +122,7 @@ Read the matching prose section below before changing the named paths.
 | D113 | accepted | Peer delivery stores outbound rows with local events and deduplicates before ack | — |
 | D114 | accepted | The accepting Relay is the only writer of a remote task | — |
 | D115 | accepted | Workspace reads stay on demand and fall back to the durable inbox | — |
-| D116 | accepted | A native update always needs an approval of the exact release | `rust/relay/src/release_activation.rs` |
+| D116 | accepted | A native update always needs an approval of the exact release, and D144 adds the typed yes | `rust/relay/src/release_activation.rs` |
 | D117 | accepted | Continuation discovery offers fresh first and never exposes a harness reference | `rust/relay/src/session_continuation.rs` |
 | D118 | accepted | Harness setup discovers locally and writes only on owner confirmation | `rust/relay/src/harness_setup.rs` |
 | D119 | accepted | One diagnostics view separates caller, daemon and worker with a stable recovery action | `rust/relay/src/diagnostics.rs` |
@@ -133,6 +133,8 @@ Read the matching prose section below before changing the named paths.
 | D150 | accepted | Work joins its project by the folder it runs in, and the project grants nothing | `rust/relay/src/project_folders.rs` |
 | D148 | accepted | Relay has no public entrance | — |
 | D154 | accepted | One function changes the state of a task | `rust/relay/src/engine/task_state.rs` |
+| D144 | accepted | One command installs, updates and takes over the relay | `rust/relay/src/install.rs`, `rust/relay/src/service_definition.rs` |
+| D145 | accepted | Relay orders only a service that comes from the definition it read | `rust/relay/src/service_manager.rs` |
 ## Team task identity is stable across attempts, and only the current generation commits
 
 **Context:** Work order 02B (#855) needs recovery, checkpoints, snapshots and lead-replacement notices (#879–#882) built on one foundation. Before #878 the native relay had no durable way to say which attempt was authorized after a retry or handoff, outcome was conflated with lifecycle status, and a late result from an old attempt could overwrite a successor because commit paths were bare updates. A lost connection also looked indistinguishable from a confirmed failure.
@@ -1104,3 +1106,18 @@ remain maintainer responsibilities.
 **Decision:** `Engine::admit` takes a task in and `Engine::change_state` is the only way to change its state. It knows which states can follow each other, writes the state and does all that follows. A task that ended cannot change again. `TaskData` can be read everywhere, but only `task_state.rs` can write it, so a second place does not compile.
 
 **Consequence:** Whatever must follow a change of state belongs in `change_state`. Only an end wakes the callers that wait, because they wait for the end. This also holds for a task that an update holds back: `wait_for_end` treats it as open until it is cancelled, refused or ended (#1076). Relay makes room by dropping the results that ended first, so a reader still finds a long task that has just ended. An entry in the stored queue is not a task yet: it keeps its own states in `intake_queue.rs`, and `Engine::cancel_stored` cancels it. Nothing waits across a restart, so `Journal::open` still records unfinished work as `interrupted` by itself.
+## One command installs, updates and takes over the relay
+
+**Context:** Three shell scripts installed the relay, each with its own service text. None of them could replace a running relay, and a relay that was switched from Python had no way forward at all (#1066).
+
+**Decision:** `agent-relay install` decides from what it finds: nothing, an installed Rust relay, a switched one or a Python one. `scripts/install-service.sh` only builds the checkout and calls it. A replacement runs through the transaction of the package updater, which also journals a changed service definition, so a failure or a crash restores the program and the definition together. A typed `yes` of the owner in a terminal approves a build of the owner's own checkout. This extends "A native update always needs an approval of the exact release": a signed release still needs its own approval, and `apply-native` cannot apply a checkout build. The service text has one writer, for launchd and systemd, for the relay and the artifact service, and the same code recognises what earlier installers wrote. This supersedes "The release-check timer can migrate independently of Relay services" and "The installer writes one command into the per-user bin directory".
+
+**Consequence:** A new Python service cannot be installed any more. After the takeover of a switched relay, `switch-back` is not possible, and the old service files are in a backup folder in the state folder. A build with uncommitted changes names no commit, so it cannot be installed.
+
+## Relay orders only a service that comes from the definition it read
+
+**Context:** launchd labels and systemd units belong to the user account, not to `HOME`. A program or a test with another `HOME` could stop the owner's real relay by its label (#1066).
+
+**Decision:** One function gives orders to launchd and systemd. Before it stops, starts or restarts a loaded service, it asks the service manager which file that service comes from. When that is not the file Relay read, it refuses and changes nothing. A debug build reaches no real service manager.
+
+**Consequence:** No caller can forget the proof. A service that was loaded from another path has to be removed by hand.

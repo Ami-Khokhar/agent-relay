@@ -1736,7 +1736,7 @@ impl Engine {
             let agents: Vec<Value> = agents.into_iter().map(listing).collect();
             return (
                 200,
-                json!({"agents":agents,"revision":{"commit":crate::revision::commit()}}),
+                json!({"agents":agents,"revision":crate::revision::report()}),
             );
         }
         if let Some(rest) = path.strip_prefix("/v1/agents/") {
@@ -1774,7 +1774,7 @@ impl Engine {
             entry["readiness"] = self.readiness_for(&agent);
             return (
                 200,
-                json!({"agent":entry,"revision":{"commit":crate::revision::commit()}}),
+                json!({"agent":entry,"revision":crate::revision::report()}),
             );
         }
         if method == "GET" && path == "/v1/status" {

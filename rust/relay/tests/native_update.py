@@ -25,12 +25,12 @@ import unittest
 import urllib.error
 import urllib.request
 
+from earlier_installers import shown, write_native, write_native_artifacts
 from helper import BINARY, ROOT, TARGET, Relay, free_port
 
-INSTALLER = ROOT / 'scripts/install-native-service.sh'
 PREVIOUS_BINARY = os.environ.get('RELAY_PREVIOUS_NATIVE_BINARY')
-FILES = (('agent-relay', 0o755), ('LICENSE', 0o644), ('README.txt', 0o644),
-         ('install-native-service.sh', 0o755), ('SHA256SUMS', 0o644))
+SERVICE = 'com.agent-relay.native' if sys.platform == 'darwin' else 'agent-relay-native.service'
+FILES = (('agent-relay', 0o755), ('LICENSE', 0o644), ('README.txt', 0o644), ('SHA256SUMS', 0o644))
 
 
 def write_private(path, data, mode=0o600):
@@ -38,14 +38,13 @@ def write_private(path, data, mode=0o600):
     path.chmod(mode)
 
 
-def make_package(directory, binary):
+def make_package(directory, binary, **more):
     directory.mkdir(mode=0o700)
     directory.chmod(0o700)
-    files = {'agent-relay': binary, 'LICENSE': b'fixture license\n',
-             'README.txt': b'fixture readme\n', 'install-native-service.sh': INSTALLER.read_bytes()}
+    files = {'agent-relay': binary, 'LICENSE': b'fixture license\n', 'README.txt': b'fixture readme\n', **more}
     files['SHA256SUMS'] = ''.join(f'{hashlib.sha256(v).hexdigest()}  {k}\n' for k, v in files.items()).encode()
-    for name, mode in FILES:
-        write_private(directory / name, files[name], mode)
+    for name, data in files.items():
+        write_private(directory / name, data, 0o755 if name in ('agent-relay', 'artifactd') else 0o644)
 
 
 def probe_revision(binary):
@@ -164,16 +163,8 @@ class NativeUpdate(unittest.TestCase):
                         status, output = 0, ''
                         if args[:2] == ['--user', 'restart'] or args[:1] == ['kickstart']:
                             status, output = restart()
-                        elif args[:3] == ['--user', 'show', 'agent-relay-native.service']:
-                            output = 'not-found\n' if active[0] is None else 'loaded\n'
-                        elif args[:3] in (['--user', 'enable', '--now'], ['--user', 'disable', '--now']):
-                            (start_active if 'enable' in args else stop_active)()
-                        elif args[:1] == ['bootstrap']:
-                            start_active()
-                        elif args[:1] == ['bootout']:
-                            stop_active()
-                        elif args[:1] == ['print'] and args[-1].endswith('/com.agent-relay.native'):
-                            status = 0 if active[0] is not None else 1
+                        else:
+                            output = shown(home, SERVICE)
                         self.wfile.write(json.dumps({'status': status, 'output': output}).encode() + b'\n')
 
                 server = socketserver.UnixStreamServer(str(control), Manager)
@@ -202,10 +193,8 @@ class NativeUpdate(unittest.TestCase):
                            AGENT_RELAY_URL=f'http://127.0.0.1:{port}', AGENT_RELAY_TOKEN='fixture-owner-token',
                            AGENT_RELAY_TEST_SERVICE_MANAGER=str(manager))
                 try:
-                    installed = subprocess.run([str(old_package / 'install-native-service.sh'), 'install',
-                                                '--token-file', str(token), '--agents-file', str(agents),
-                                                '--port', str(port)], env=env, capture_output=True, text=True, timeout=15)
-                    self.assertEqual(installed.returncode, 0, installed.stderr)
+                    write_native(home, old_package / 'agent-relay', port, token, agents)
+                    start_active()
                     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
                     def request(method, path, body=None):
@@ -343,8 +332,6 @@ class NativeUpdate(unittest.TestCase):
                         submit('after interrupted activation recovery')
                         self.assertTrue(any('restart' in ' '.join(a) or 'kickstart' in ' '.join(a) for a in manager_log))
                 finally:
-                    subprocess.run([str(old_package / 'install-native-service.sh'), 'uninstall'],
-                                   env=env, capture_output=True, text=True, timeout=15)
                     stop_active()
                     server.shutdown()
                     thread.join(timeout=5)
@@ -469,6 +456,7 @@ class NativeFixture:
         write_private(self.agents, json.dumps({'agents': [{'id': 'echo', 'type': 'command', 'command': '/bin/echo'}]}))
         self.service_port = free_port()
         self.daemon_port = free_port() if use_proxy else self.service_port
+        self.artifact_ports = (free_port(), free_port())
         self.proxy = _LoopbackProxy(self.service_port, self.daemon_port) if use_proxy else None
         self.fake_bin = root / 'fake-bin'
         self.fake_bin.mkdir()
@@ -503,16 +491,8 @@ class NativeFixture:
                         outer.start_active()
                         if outer.on_restart is not None:
                             outer.on_restart()
-                elif args[:3] == ['--user', 'show', 'agent-relay-native.service']:
-                    output = 'not-found\n' if outer.active[0] is None else 'loaded\n'
-                elif args[:3] in (['--user', 'enable', '--now'], ['--user', 'disable', '--now']):
-                    (outer.start_active if 'enable' in args else outer.stop_active)()
-                elif args[:1] == ['bootstrap']:
-                    outer.start_active()
-                elif args[:1] == ['bootout']:
-                    outer.stop_active()
-                elif args[:1] == ['print'] and args[-1].endswith('/com.agent-relay.native'):
-                    status = 0 if outer.active[0] is not None else 1
+                else:
+                    output = shown(outer.home, SERVICE)
                 self.wfile.write(json.dumps({'status': status, 'output': output}).encode() + b'\n')
         self.server = socketserver.UnixStreamServer(str(self.control), Manager)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -565,22 +545,19 @@ class NativeFixture:
                     child.kill()
                     child.wait(timeout=5)
     def install(self, artifacts=False):
-        result = subprocess.run([str(self.old_package / 'install-native-service.sh'), 'install', '--token-file', str(self.token),
-                                 '--agents-file', str(self.agents), '--port', str(self.service_port)] + (['--artifacts'] if artifacts else []),
-                                env=self.env, capture_output=True, text=True, timeout=15)
-        self.test.assertEqual(result.returncode, 0, result.stderr)
+        write_native(self.home, self.installed, self.service_port, self.token, self.agents)
+        self.start_active()
+        if artifacts:
+            write_native_artifacts(self.home, self.old_package / 'artifactd', *self.artifact_ports)
+            self.artifact_manager(['restart'])
     def cleanup(self):
-        try:
-            subprocess.run([str(self.old_package / 'install-native-service.sh'), 'uninstall'],
-                           env=self.env, capture_output=True, text=True, timeout=15)
-        finally:
-            self.stop_active()
-            if self.proxy is not None:
-                self.proxy.close()
-            self.server.shutdown()
-            self.thread.join(timeout=5)
-            self.server.server_close()
-            self.test.assertTrue(all(child.poll() is not None for child in self.children))
+        self.stop_active()
+        if self.proxy is not None:
+            self.proxy.close()
+        self.server.shutdown()
+        self.thread.join(timeout=5)
+        self.server.server_close()
+        self.test.assertTrue(all(child.poll() is not None for child in self.children))
     def request(self, method, path, body=None):
         req = urllib.request.Request(f'http://127.0.0.1:{self.service_port}{path}', method=method,
             headers={'Authorization': 'Bearer fixture-owner-token', 'Content-Type': 'application/json'},

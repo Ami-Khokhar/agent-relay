@@ -77,21 +77,20 @@ chmod 755 "$scratch/$name/agent-relay"
 cp "$artifactd" "$scratch/$name/artifactd"
 chmod 755 "$scratch/$name/artifactd"
 cp "$repo/LICENSE" "$scratch/$name/LICENSE"
-cp "$repo/scripts/install-native-service.sh" "$scratch/$name/install-native-service.sh"
-chmod 755 "$scratch/$name/install-native-service.sh"
 cat > "$scratch/$name/README.txt" <<'EOF'
 Agent Relay native package
 
 Run ./agent-relay --help or ./artifactd --help for available commands
 (./artifactd serve starts the artifact service). This archive does not install
 or start a service. The native executables do not require Python at runtime.
-Use ./install-native-service.sh --help for opt-in per-user service setup.
+Run ./agent-relay install to install or update your relay and artifact services,
+and ./agent-relay uninstall to remove them.
 
 This host-built package requires a compatible operating system, architecture,
 and system libraries. Configure owner credentials and any external agents
 separately. See https://github.com/Ami-Khokhar/agent-relay for documentation.
 EOF
-(cd "$scratch/$name" && checksum agent-relay artifactd LICENSE README.txt install-native-service.sh > SHA256SUMS)
+(cd "$scratch/$name" && checksum agent-relay artifactd LICENSE README.txt > SHA256SUMS)
 (cd "$scratch" && COPYFILE_DISABLE=1 tar -czf "$name.tar.gz" "$name")
 (cd "$scratch" && checksum "$name.tar.gz" > "$name.tar.gz.sha256")
 # Link into place without overwriting an existing package.

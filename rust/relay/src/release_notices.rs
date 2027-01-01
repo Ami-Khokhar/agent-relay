@@ -314,7 +314,7 @@ fn resolve_owner_state_dir() -> Result<PathBuf, String> {
     if let Some(home) = std::env::var_os("HOME") {
         let home = PathBuf::from(home);
         if home.is_absolute() {
-            if let Some(state) = crate::release_native_service::configured_notice_state(&home)? {
+            if let Some(state) = crate::service_definition::configured_notice_state(&home)? {
                 return Ok(state);
             }
         } else if !home.as_os_str().is_empty() {

@@ -1,135 +1,33 @@
 //! Inspect and restart only the installer's native artifact service.
-use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
+use crate::{service_definition::Artifacts, service_manager::Order};
+use serde_json::Value;
 use std::{
-    fs::OpenOptions,
     io::Read,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     time::{Duration, Instant},
 };
 
-fn template(binary: &str, kind: &str) -> Result<String, String> {
-    if binary.chars().any(char::is_control) || !Path::new(binary).is_absolute() {
-        return Err("invalid artifact service executable".into());
+pub(crate) fn inspect(home: &Path, binary: &Path, kind: &str) -> Result<Option<Artifacts>, String> {
+    let service = crate::service_definition::installed_artifacts(home, kind)?;
+    if service.as_ref().is_some_and(|service| service.program != binary) {
+        return Err("the artifact service runs another program".into());
     }
-    match kind {
-        "systemd" => {
-            if binary.contains('$') {
-                return Err("unsupported artifact service expansion".into());
-            }
-            let binary = binary
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('%', "%%");
-            Ok(format!("# installed by agent-relay native service installer v1\n[Unit]\nDescription=Agent Relay native artifact service\n[Service]\nExecStart=\"{binary}\" serve\nEnvironment=\"AGENT_ARTIFACTS_HOST=127.0.0.1\"\nEnvironment=\"AGENT_ARTIFACTS_PORT=43126\"\nEnvironment=\"AGENT_ARTIFACTS_CONTENT_PORT=43127\"\nUnsetEnvironment=AGENT_ARTIFACTS_ALLOW_REMOTE\nRestart=on-failure\n[Install]\nWantedBy=default.target\n"))
-        }
-        "launchd" => {
-            let binary = binary
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-                .replace('"', "&quot;")
-                .replace('\'', "&apos;");
-            Ok(format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!--\n# installed by agent-relay native service installer v1\n-->\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>com.agent-relay.native.artifacts</string>\n<key>ProgramArguments</key><array><string>{binary}</string><string>serve</string></array>\n<key>EnvironmentVariables</key><dict>\n<key>AGENT_ARTIFACTS_HOST</key><string>127.0.0.1</string>\n<key>AGENT_ARTIFACTS_PORT</key><string>43126</string>\n<key>AGENT_ARTIFACTS_CONTENT_PORT</key><string>43127</string>\n<key>AGENT_ARTIFACTS_ALLOW_REMOTE</key><string></string>\n</dict><key>RunAtLoad</key><true/><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n</dict></plist>\n"))
-        }
-        _ => Err("unsupported service manager".into()),
-    }
-}
-
-pub(crate) fn inspect(home: &Path, binary: &Path, kind: &str) -> Result<Option<Value>, String> {
-    if !home.is_absolute() || !binary.is_absolute() {
-        return Err("artifact service paths must be absolute".into());
-    }
-    let (relative, label) = match kind {
-        "systemd" => (
-            ".config/systemd/user/agent-relay-native-artifacts.service",
-            "agent-relay-native-artifacts.service",
-        ),
-        "launchd" => (
-            "Library/LaunchAgents/com.agent-relay.native.artifacts.plist",
-            "com.agent-relay.native.artifacts",
-        ),
-        _ => return Err("unsupported service manager".into()),
-    };
-    let path = home.join(relative);
-    match std::fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err("cannot inspect artifact service definition".into()),
-        Ok(_) => {}
-    }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path)
-        .map_err(|_| "cannot open artifact service definition")?;
-    let meta = file
-        .metadata()
-        .map_err(|_| "cannot inspect artifact service definition")?;
-    if !meta.is_file()
-        || meta.uid() != unsafe { libc::geteuid() }
-        || meta.mode() & 0o077 != 0
-        || meta.len() > 8192
-    {
-        return Err("unsafe artifact service definition".into());
-    }
-    let binary = binary
-        .to_str()
-        .ok_or("invalid artifact service executable")?;
-    let mut raw = Vec::new();
-    file.take(8193)
-        .read_to_end(&mut raw)
-        .map_err(|_| "cannot read artifact service definition")?;
-    if raw != template(binary, kind)?.as_bytes() {
-        return Err("unsupported artifact service definition".into());
-    }
-    Ok(Some(
-        json!({"kind":kind,"label":label,"path":path.to_str().ok_or("invalid artifact service path")?,"digest":format!("{:x}", Sha256::digest(&raw))}),
-    ))
-}
-
-fn restart_with(
-    home: &Path,
-    binary: &Path,
-    receipt: &Value,
-    mut run: impl FnMut(&[String]) -> Result<(), String>,
-) -> Result<(), String> {
-    let kind = receipt["kind"]
-        .as_str()
-        .ok_or("invalid artifact service receipt")?;
-    if inspect(home, binary, kind)?.as_ref() != Some(receipt) {
-        return Err("artifact service definition changed; recovery required".into());
-    }
-    let uid = unsafe { libc::geteuid() };
-    if uid == 0 {
-        return Err("per-user service requires a non-root owner".into());
-    }
-    let args = match kind {
-        "systemd" => vec![
-            "--user".into(),
-            "restart".into(),
-            "agent-relay-native-artifacts.service".into(),
-        ],
-        "launchd" => vec![
-            "kickstart".into(),
-            "-k".into(),
-            format!("gui/{uid}/com.agent-relay.native.artifacts"),
-        ],
-        _ => return Err("unsupported service manager".into()),
-    };
-    run(&args)?;
-    if inspect(home, binary, kind)?.as_ref() != Some(receipt) {
-        return Err("artifact service definition changed; recovery required".into());
-    }
-    Ok(())
+    Ok(service)
 }
 
 pub(crate) fn restart(home: &Path, binary: &Path, receipt: &Value) -> Result<(), String> {
-    let systemd = receipt["kind"] == "systemd";
-    let manager = crate::release_native_restart::manager_for(systemd)?;
-    restart_with(home, binary, receipt, |args| {
-        crate::release_native_restart::run(&manager, args, systemd)
-    })
+    let kind = receipt["kind"].as_str().ok_or("invalid artifact service receipt")?;
+    let unchanged = || -> Result<Artifacts, String> {
+        inspect(home, binary, kind)?
+            .filter(|service| &service.receipt() == receipt)
+            .ok_or_else(|| "artifact service definition changed; recovery required".into())
+    };
+    unchanged()?.job.order(Order::Restart, &mut crate::service_manager::manager(kind))?;
+    unchanged().map(|_| ())
+}
+
+fn health_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}/healthz")
 }
 
 fn check(url: &str, commit: Option<&str>, timeout: Duration) -> Result<(), String> {
@@ -165,13 +63,13 @@ fn check(url: &str, commit: Option<&str>, timeout: Duration) -> Result<(), Strin
     Ok(())
 }
 
-pub(crate) fn prior_revision() -> Option<String> {
+pub(crate) fn prior_revision(port: u16) -> Option<String> {
     let agent = ureq::AgentBuilder::new()
         .try_proxy_from_env(false)
         .redirects(0)
         .timeout(Duration::from_secs(1))
         .build();
-    let response = agent.get("http://127.0.0.1:43126/healthz").call().ok()?;
+    let response = agent.get(&health_url(port)).call().ok()?;
     let mut raw = Vec::new();
     response
         .into_reader()
@@ -195,10 +93,7 @@ pub(crate) fn prior_revision() -> Option<String> {
         .map(str::to_owned)
 }
 
-pub(crate) fn healthy(commit: &str, timeout: Duration) -> Result<(), String> {
-    wait_health(Some(commit), timeout)
-}
-pub(crate) fn wait_health(commit: Option<&str>, timeout: Duration) -> Result<(), String> {
+pub(crate) fn wait_health(port: u16, commit: Option<&str>, timeout: Duration) -> Result<(), String> {
     if commit.is_some_and(|commit| {
         commit.len() != 40
             || !commit
@@ -214,7 +109,7 @@ pub(crate) fn wait_health(commit: Option<&str>, timeout: Duration) -> Result<(),
             return Err("artifact service did not become healthy with the target revision".into());
         }
         if check(
-            "http://127.0.0.1:43126/healthz",
+            &health_url(port),
             commit,
             remaining.min(Duration::from_secs(1)),
         )
@@ -234,53 +129,10 @@ pub(crate) fn wait_health(commit: Option<&str>, timeout: Duration) -> Result<(),
 mod tests {
     use super::*;
     use std::{
-        fs,
         io::{Read, Write},
         net::TcpListener,
-        os::unix::fs::{symlink, PermissionsExt},
         thread,
     };
-
-    #[test]
-    fn inspection_accepts_only_the_unchanged_installer_template() {
-        let root = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(format!("artifact-service-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&root).unwrap();
-        let binary = root.join("package/artifactd");
-        for kind in ["systemd", "launchd"] {
-            assert!(inspect(&root, &binary, kind).unwrap().is_none());
-            let path = if kind == "systemd" {
-                root.join(".config/systemd/user/agent-relay-native-artifacts.service")
-            } else {
-                root.join("Library/LaunchAgents/com.agent-relay.native.artifacts.plist")
-            };
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            let definition = template(binary.to_str().unwrap(), kind).unwrap();
-            fs::write(&path, &definition).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-            let receipt = inspect(&root, &binary, kind).unwrap().unwrap();
-            assert!(inspect(&root, &root.join("elsewhere"), kind).is_err());
-            if unsafe { libc::geteuid() } != 0 {
-                let mut invoked = false;
-                assert!(restart_with(&root, &binary, &receipt, |_| {
-                    invoked = true;
-                    fs::write(&path, format!("{definition}# changed\n")).unwrap();
-                    Ok(())
-                })
-                .is_err());
-                assert!(invoked);
-            }
-            fs::write(&path, &definition).unwrap();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-            assert!(inspect(&root, &binary, kind).is_err());
-            fs::remove_file(&path).unwrap();
-            symlink(&binary, &path).unwrap();
-            assert!(inspect(&root, &binary, kind).is_err());
-        }
-        fs::remove_dir_all(root).unwrap();
-    }
 
     #[test]
     fn health_requires_success_and_the_expected_revision() {

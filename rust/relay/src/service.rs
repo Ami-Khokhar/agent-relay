@@ -2399,7 +2399,7 @@ pub fn run() -> Result<(), String> {
                     } else if path == "/healthz" && method == "GET" {
                         (
                             200,
-                            json!({"ok":true,"revision":{"commit":crate::revision::commit()},"schema":crate::release_schema::CURRENT_DATA_SCHEMA,"limits":engine.limits(max, max_role_prompt())}),
+                            json!({"ok":true,"revision":crate::revision::report(),"schema":crate::release_schema::CURRENT_DATA_SCHEMA,"limits":engine.limits(max, max_role_prompt())}),
                         )
                     } else if !path.starts_with("/v1/") {
                         (404, json!({"error":"not_found"}))

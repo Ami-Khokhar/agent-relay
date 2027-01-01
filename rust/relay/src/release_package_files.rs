@@ -102,7 +102,8 @@ pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
-const REQUIRED_SUMS: [&str; 4] = [BIN, "LICENSE", "README.txt", "install-native-service.sh"];
+pub(crate) const RETIRED_INSTALLER: &str = "install-native-service.sh";
+const REQUIRED_SUMS: [&str; 3] = [BIN, "LICENSE", "README.txt"];
 const SUMS_LIMIT: usize = 64 * 1024;
 
 fn read_checksums(dir: &Path) -> Result<String, String> {
@@ -156,7 +157,7 @@ fn parse_checksums(text: &str) -> Result<Vec<(String, String)>, String> {
             return Err("package checksum inventory is incomplete".into());
         }
     }
-    let optional = entries.iter().filter(|(n, _)| n.as_str() == ARTIFACTD).count();
+    let optional = entries.iter().filter(|(n, _)| [ARTIFACTD, RETIRED_INSTALLER].contains(&n.as_str())).count();
     if entries.len() != REQUIRED_SUMS.len() + optional {
         return Err("package checksum inventory lists unexpected files".into());
     }

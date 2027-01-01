@@ -858,8 +858,7 @@ class ReleaseUpdates(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, out.decode(errors='replace'))
         self.assertIn(b'Consent recorded', out)
     # ---------- release download ----------
-    PACKAGE = ('agent-relay', 'artifactd', 'LICENSE', 'README.txt',
-               'install-native-service.sh', 'SHA256SUMS')
+    PACKAGE = ('agent-relay', 'artifactd', 'LICENSE', 'README.txt', 'SHA256SUMS')
 
     def approve_package(self, approve=True, files=PACKAGE):
         """Publish a real archive and approve it for the binary's own installation,

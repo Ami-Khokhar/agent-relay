@@ -30,11 +30,14 @@ pub(crate) fn checkout(executable: &std::path::Path) -> Option<std::path::PathBu
 /// Write a new token file where `token` will read it, as src/server.py does on first run.
 /// An existing file is never touched: `token` decides whether it is safe to use.
 pub(crate) fn create_token_file() -> Result<(), String> {
-    use std::os::unix::fs::DirBuilderExt;
     if token_from_environment().is_some() {
         return Ok(());
     }
-    let path = token_path().ok_or("relay token unavailable")?;
+    create_token_at(&token_path().ok_or("relay token unavailable")?)
+}
+
+pub(crate) fn create_token_at(path: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt;
     let failed = |e: std::io::Error| format!("cannot create the token file {}: {e}", path.display());
     let folder = path.parent().ok_or("relay token unavailable")?;
     // Only the token's own folder is private; folders above it get the usual mode.
@@ -46,7 +49,7 @@ pub(crate) fn create_token_file() -> Result<(), String> {
         .map_err(failed)?;
     let value = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(crate::doorway_lifecycle::random::<32>()?);
-    write_new(&path, &format!("{value}\n")).map_err(failed)
+    write_new(path, &format!("{value}\n")).map_err(failed)
 }
 
 /// Creates a private file with all of its text, or leaves the one that is there. A reader, such as
@@ -342,6 +345,7 @@ pub fn task_request(
         owner_token()?
     };
     send_request(
+        &base_url()?,
         method,
         path,
         body,
@@ -364,6 +368,24 @@ pub(crate) fn owner_request(
     body: Option<&serde_json::Value>,
     timeout: Duration,
 ) -> Result<serde_json::Value, RequestError> {
+    check_owner_path(path)?;
+    let credential = owner_token()?;
+    send_request(&base_url()?, method, path, body, credential, timeout)
+}
+
+pub(crate) fn owner_request_to(
+    base: &Url,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+    timeout: Duration,
+) -> Result<serde_json::Value, RequestError> {
+    check_owner_path(path)?;
+    send_request(base, method, path, body, token.into(), timeout)
+}
+
+fn check_owner_path(path: &str) -> Result<(), RequestError> {
     if [
         "AGENT_RELAY_WORKER_TOKEN",
         "AGENT_RELAY_TEAM_TOKEN",
@@ -382,7 +404,7 @@ pub(crate) fn owner_request(
     {
         return Err("invalid relay path".into());
     }
-    send_request(method, path, body, owner_token()?, timeout)
+    Ok(())
 }
 
 /// The owner's token. A first run has none until the relay it starts on demand creates it.
@@ -411,13 +433,13 @@ fn refused(error: &ureq::Error) -> bool {
 }
 
 fn send_request(
+    base: &Url,
     method: &str,
     path: &str,
     body: Option<&serde_json::Value>,
     credential: String,
     timeout: Duration,
 ) -> Result<serde_json::Value, RequestError> {
-    let base = base_url()?;
     let url = base.join(path).map_err(|_| "invalid relay path")?;
     if url.origin() != base.origin() {
         return Err("invalid relay path".into());
@@ -436,7 +458,7 @@ fn send_request(
     };
     let mut response = send();
     // Only a refused connection is sent again: not a byte of it reached a relay.
-    if matches!(&response, Err(e) if refused(e)) && start_relay(&base)? {
+    if matches!(&response, Err(e) if refused(e)) && start_relay(base)? {
         response = send();
     }
     let response = match response {
@@ -688,6 +710,7 @@ pub fn team_request(
         return Err("empty team token".into());
     }
     send_request(
+        &base_url()?,
         method,
         path,
         body,

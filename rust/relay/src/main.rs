@@ -29,6 +29,7 @@ mod events;
 mod feedback;
 mod file_lock;
 mod history_git;
+mod install;
 mod harness_setup;
 mod peer_delivery;
 mod peers;
@@ -55,8 +56,6 @@ mod release_identity;
 mod release_manifest;
 pub(crate) mod release_metadata;
 pub(crate) mod release_verify;
-mod release_native_restart;
-mod release_native_service;
 mod release_notices;
 mod release_package_operations;
 mod release_package_files;
@@ -70,6 +69,8 @@ mod readiness;
 mod revision;
 mod sandbox;
 mod service;
+mod service_definition;
+mod service_manager;
 mod session_capability;
 mod session_continuation;
 mod session_resume;
@@ -166,6 +167,13 @@ enum Command {
         #[arg(long)]
         configure: bool,
     },
+    #[command(about = "Install this build as your relay service, or replace the running one after your yes")]
+    Install {
+        #[arg(long, default_value_t = 120, help = "How long the new relay may take to answer")]
+        wait_seconds: u64,
+    },
+    #[command(about = "Stop and remove the relay, the artifact service, the command and the program; keep your data")]
+    Uninstall,
     Preferences(preferences_cli::Preferences),
     /// Preview, submit, poll, wait on, and save task outputs without a shell wrapper
     Tasks(tasks::TasksCli),
@@ -887,6 +895,14 @@ fn run_with(c: Cli) -> Result<(), String> {
                 setup::run(install_skill)?;
             }
             return Ok(());
+        }
+        Command::Install { wait_seconds } => {
+            owner()?;
+            return install::install(native_wait(wait_seconds)?);
+        }
+        Command::Uninstall => {
+            owner()?;
+            return install::uninstall();
         }
         Command::Mcp => {
             let participant = match std::env::var_os("AGENT_RELAY_TEAM_TOKEN") {

@@ -287,7 +287,7 @@ revocation list.
 
 An existing installation cannot discover a signed release while compiled
 trust is empty. The first trusted build is installed by the owner through
-the existing manual native package install. That package is the first
+`scripts/install-service.sh`. That package is the first
 binary that may carry a provisioned public key. Production key
 provisioning and the first live publish remain a separate maintainer
 action. `rust/relay/tests/release_rehearsal.py` exercises publishing and

@@ -16,7 +16,7 @@
 #
 # Flags:
 #   --install-skill      same as AGENT_RELAY_INSTALL_SKILL=1
-#   --python             print instructions for the legacy Python runtime
+#   --python             print instructions for an existing Python relay
 set -euo pipefail
 
 REPO_URL="${AGENT_RELAY_REPO:-https://github.com/Ami-Khokhar/agent-relay.git}"
@@ -35,7 +35,7 @@ case "$RUNTIME" in
   ""|auto|native|python) ;;
   *) echo "error: AGENT_RELAY_RUNTIME must be auto, native, or python" >&2; exit 1 ;;
 esac
-# Match the service installer's runtime selection, including existing wrappers.
+# An existing Python relay keeps its registration; everything else gets the Rust relay.
 case "$(uname -s)" in
   Linux)
     legacy_unit="$HOME/.config/systemd/user/agent-relay.service"
@@ -176,13 +176,15 @@ if [ "$RUNTIME" = python ]; then
   MCP_ARG="$SRC/src/mcp_server.py"
   START_CMD="python3 $SRC/src/server.py"
   PREFERENCES_CMD="python3 $SRC/src/cli.py preferences configure"
-  INSTALL_CMD="AGENT_RELAY_DIR=$(printf %q "$SRC") bash $(printf %q "$SRC/scripts/install-service.sh") --python"
+  SERVICE_STEP="start the relay (a new service is always the Rust relay, from scripts/install-service.sh):"
+  INSTALL_CMD="$START_CMD"
 else
   MCP_PROGRAM="$HOME/.local/bin/agent-relay"
   MCP_ARG="mcp"
   START_CMD="$MCP_PROGRAM serve"
   PREFERENCES_CMD="$MCP_PROGRAM preferences configure"
-  INSTALL_CMD="AGENT_RELAY_RUNTIME=native AGENT_RELAY_DIR=$(printf %q "$SRC") bash $(printf %q "$SRC/scripts/install-service.sh")"
+  SERVICE_STEP="install and start the service (the same command updates it later):"
+  INSTALL_CMD="bash $(printf %q "$SRC/scripts/install-service.sh")"
 fi
 MCP_CMD="\"$MCP_PROGRAM\" \"$MCP_ARG\""
 
@@ -199,8 +201,7 @@ elif [ -f "$SRC/src/artifact_server.py" ]; then
   ARTIFACTS_BLOCK="Artifacts (HTML review pages; no MCP registration):
   URL: http://127.0.0.1:43126   content: http://127.0.0.1:43127
   state: ${XDG_STATE_HOME:-$HOME/.local/state}/agent-relay/artifacts
-  start now: $PYTHON $SRC/src/artifact_server.py
-  keep it running: bash $SRC/scripts/install-service.sh --python"
+  start now: $PYTHON $SRC/src/artifact_server.py"
 else
   ARTIFACTS_BLOCK="Artifacts (HTML review pages; no MCP registration):
   not in this checkout ($SRC/src/artifact_server.py is missing); refresh it to add them.
@@ -214,7 +215,7 @@ Next steps:
   #      $USER_CONFIG
   #    (or $SRC/config/agents.json)
   #    or run agent-relay setup --configure to discover local pi/opencode harnesses
-  # 2. install and start the service:
+  # 2. $SERVICE_STEP
   $INSTALL_CMD
   # 3. configure delegation preferences:
   $PREFERENCES_CMD

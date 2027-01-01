@@ -94,7 +94,7 @@ class RustReplacementPin(unittest.TestCase):
                    dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
         listed = done.stdout.split("commands: ", 1)[1]
         python = {item.split()[0] for item in listed.split(", ")}
-        extras = {"serve", "mcp", "setup", "inspect", "release", "console", "doorway", "diagnose", "team"}
+        extras = {"serve", "mcp", "setup", "inspect", "release", "console", "doorway", "diagnose", "team", "install", "uninstall"}
         self.assertEqual(rust_commands(), python | extras)
         for name in python | extras:
             self.assertIn(f"`{name}`", doc_text())
@@ -122,24 +122,15 @@ class RustReplacementPin(unittest.TestCase):
         gaps = {
             "`PRODUCTION_PUBLIC_KEYS` is empty": not re.search(
                 r"PRODUCTION_PUBLIC_KEYS:[^=]*= &\[\];", rust),
-            "installed as a service only with `--artifacts`":
-                "artifactd" in read("scripts/install-service.sh"),
         }
         self.assertIn('cp "$artifactd" "$scratch/$name/artifactd"', package)
-        self.assertIn("--artifacts) artifacts=1",
-                      read("scripts/install-native-service.sh"))
         for phrase, present in gaps.items():
             with self.subTest(gap=phrase):
                 self.assertFalse(present, f"update the inventory: {phrase}")
                 self.assertIn(phrase, doc_text())
 
-    def test_default_ports_that_collide_are_the_ones_listed(self):
-        installer = read("scripts/install-native-service.sh")
-        self.assertIn("port=43131\n", installer)
-        self.assertIn("/healthz", installer)
-        self.assertIn("The default port is 43131", doc_text())
-        self.assertIn("waits about ten seconds for `GET /healthz`", doc_text())
-        self.assertIn("switch|switch-back) ;;", installer)
+    def test_the_switch_script_only_switches(self):
+        self.assertIn("  switch|switch-back) ", read("scripts/install-native-service.sh"))
         self.assertIn("`./install-native-service.sh switch`", doc_text())
 
     def test_nothing_else_uses_the_consoles_default_port(self):
@@ -151,59 +142,6 @@ class RustReplacementPin(unittest.TestCase):
                  for path in (ROOT / folder).rglob("*")
                  if path.is_file() and port.encode() in path.read_bytes()}
         self.assertEqual(users, consoles)
-
-
-class InstallServicePin(unittest.TestCase):
-    def test_doctor_is_read_only_and_unknown_argument_only_warns(self):
-        # Gap pinned: a mistyped flag warns and the run continues, unlike
-        # cli.py (exit 2) and update.sh (exit 2).
-        with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp) / "home"
-            home.mkdir()
-            env = base_env(home)
-            env["AGENT_RELAY_RUNTIME"] = "python"
-            env["AGENT_RELAY_DIR"] = str(home / "missing-checkout")
-            result = run(["bash", ROOT / "scripts/install-service.sh",
-                          "--bogus-typo", "--doctor"], env)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("warning: unknown argument: --bogus-typo", result.stderr)
-            self.assertIn("artifact service: not present", result.stdout)
-            self.assertEqual(list(home.rglob("*")), [],
-                             "--doctor must not create anything in HOME")
-
-    def test_install_refuses_foreign_or_symlinked_agent_relay_command(self):
-        for kind in ("foreign", "symlink"):
-            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
-                home = Path(tmp) / "home"
-                checkout = Path(tmp) / "checkout"
-                (checkout / "src").mkdir(parents=True)
-                (checkout / "src/server.py").write_text("# fixture\n", encoding="utf-8")
-                command = home / ".local/bin/agent-relay"
-                command.parent.mkdir(parents=True)
-                original = "#!/bin/sh\necho foreign not from the installer\n"
-                if kind == "symlink":
-                    command.symlink_to("/bin/true")
-                else:
-                    command.write_text(original, encoding="utf-8")
-                env = base_env(home)
-                env["AGENT_RELAY_DIR"] = str(checkout)
-                result = run(["bash", ROOT / "scripts/install-service.sh"], env)
-                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertIn("refusing to replace", result.stderr)
-                if kind == "symlink":
-                    self.assertTrue(command.is_symlink())
-                else:
-                    self.assertEqual(command.read_text(encoding="utf-8"), original)
-                self.assertFalse((home / "Library/LaunchAgents").exists())
-                self.assertFalse((home / ".config/systemd").exists())
-
-    def test_python_installer_defaults_are_unchanged(self):
-        text = (ROOT / "scripts/install-service.sh").read_text(encoding="utf-8")
-        self.assertIn("WITH_UPDATE_TIMER=1", text)
-        self.assertIn("21600", text)
-        self.assertIn("43124", text)
-        self.assertIn("43126", text)
-        self.assertIn('RUNTIME="${AGENT_RELAY_RUNTIME:-auto}"', text)
 
 
 class UpdateScriptPin(unittest.TestCase):
@@ -317,58 +255,6 @@ class OnboardingPin(unittest.TestCase):
             self.assertIn("src/mcp_server.py", result.stdout)
             self.assertFalse((home / "Library/LaunchAgents").exists())
             self.assertFalse((home / ".config/systemd").exists())
-
-
-class PythonRuntimePin(unittest.TestCase):
-    def test_python_installer_installs_python_runtime(self):
-        # Explicitly exercise the legacy path in a temp HOME with fake
-        # service managers, so no real service manager is touched.
-        with tempfile.TemporaryDirectory() as tmp:
-            home = Path(tmp) / "home"
-            home.mkdir()
-            fakebin = Path(tmp) / "fakebin"
-            fakebin.mkdir()
-            manager_log = Path(tmp) / "manager.log"
-            manager_log.write_text("", encoding="utf-8")
-            shim = '#!/bin/sh\nprintf "%s\\n" "$0 $*" >> "$FAKE_MANAGER_LOG"\n'
-            for name in ("launchctl", "systemctl"):
-                tool = fakebin / name
-                tool.write_text(shim, encoding="utf-8")
-                tool.chmod(0o755)
-            env = base_env(home)
-            env["AGENT_RELAY_DIR"] = str(ROOT)
-            env["FAKE_MANAGER_LOG"] = str(manager_log)
-            env["PATH"] = f"{fakebin}{os.pathsep}{env.get('PATH', '')}"
-            result = run(["bash", ROOT / "scripts/install-service.sh", "--python"], env)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            definitions = {}
-            for folder in (home / "Library/LaunchAgents",
-                           home / ".config/systemd/user"):
-                if folder.is_dir():
-                    for path in folder.iterdir():
-                        if path.is_file():
-                            definitions[path.name] = path.read_text(encoding="utf-8")
-            self.assertTrue(definitions,
-                            "default install wrote no service/unit in temp HOME")
-            joined = "\n".join(definitions.values())
-            self.assertIn(str(ROOT / "src/server.py"), joined)
-            self.assertIn("release_discovery.py", joined)
-            self.assertNotIn("agent-relay-native", joined)
-            wrapper = home / ".local/bin/agent-relay"
-            self.assertTrue(wrapper.is_file(),
-                            "default install wrote no agent-relay command")
-            # The installer %q-escapes the checkout path in the wrapper.
-            wrapper_text = wrapper.read_text(encoding="utf-8").replace("\\ ", " ")
-            self.assertIn(str(ROOT / "src/cli.py"), wrapper_text)
-            self.assertNotIn("native", wrapper_text)
-            info = run([wrapper, "info"], env)
-            self.assertEqual(info.returncode, 0, info.stdout + info.stderr)
-            self.assertIn("relay: http://127.0.0.1:43124", info.stdout)
-            self.assertIn(f"token: {home}/.config/agent-relay/token", info.stdout)
-            self.assertIn(f"checkout: {ROOT}", info.stdout)
-            manager = manager_log.read_text(encoding="utf-8")
-            self.assertIn("agent-relay", manager)
-            self.assertNotIn("native", manager)
 
 
 if __name__ == "__main__":

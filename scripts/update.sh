@@ -50,7 +50,7 @@ for native in "$HOME/.local/state/agent-relay-switch/record.json" \
   "$HOME/.config/systemd/user/agent-relay-native.service" \
   "$HOME/Library/LaunchAgents/com.agent-relay.native.plist"; do
   if [ -e "$native" ] || [ -L "$native" ]; then
-    echo "error: native service or switch record exists at $native; use agent-relay release for native updates and scripts/install-service.sh --update-timer-only to migrate a legacy timer" >&2
+    echo "error: native service or switch record exists at $native; run scripts/install-service.sh to update it" >&2
     exit 1
   fi
 done
@@ -106,14 +106,14 @@ restart_service() {
     if [ -f "$PLIST" ]; then
       launchctl kickstart -k "gui/$(id -u)/$LABEL"
     else
-      echo "warning: no $PLIST; start the relay manually or run scripts/install-service.sh" >&2
+      echo "warning: no $PLIST; start the relay manually" >&2
       return 1
     fi
   else
     if systemctl --user cat agent-relay.service >/dev/null 2>&1; then
       systemctl --user restart agent-relay.service
     else
-      echo "warning: no agent-relay systemd user unit; start the relay manually or run scripts/install-service.sh" >&2
+      echo "warning: no agent-relay systemd user unit; start the relay manually" >&2
       return 1
     fi
   fi

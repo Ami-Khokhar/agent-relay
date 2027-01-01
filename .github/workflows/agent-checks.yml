@@ -36,16 +36,16 @@ jobs:
             exit 0
           fi
           git diff --name-only --no-renames HEAD^1 HEAD > "$RUNNER_TEMP/paths"
-          if grep -Eq '^(rust/|skills/agent-relay/|config/agents\.example\.json$|pyproject\.toml$|scripts/(package-native|install-native-service)\.sh|\.github/workflows/agent-checks\.yml)' "$RUNNER_TEMP/paths"; then
+          if grep -Eq '^(rust/|skills/agent-relay/|config/agents\.example\.json$|pyproject\.toml$|scripts/(package-native|install-native-service|install-service)\.sh|\.github/workflows/agent-checks\.yml)' "$RUNNER_TEMP/paths"; then
             echo 'rust=true' >> "$GITHUB_OUTPUT"
           fi
-          if grep -Eq '^(rust/relay/|rust/build_revision\.rs$|skills/agent-relay/|config/agents\.example\.json$|pyproject\.toml$|scripts/(package-native|install-native-service)\.sh|\.github/workflows/agent-checks\.yml)' "$RUNNER_TEMP/paths"; then
+          if grep -Eq '^(rust/relay/|rust/build_revision\.rs$|skills/agent-relay/|config/agents\.example\.json$|pyproject\.toml$|scripts/(package-native|install-native-service|install-service)\.sh|\.github/workflows/agent-checks\.yml)' "$RUNNER_TEMP/paths"; then
             echo 'relay=true' >> "$GITHUB_OUTPUT"
           fi
           if grep -Eq '^rust/relay/src/release_package_(files|swap|swap_tests)\.rs$' "$RUNNER_TEMP/paths"; then
             echo 'package_swap=true' >> "$GITHUB_OUTPUT"
           fi
-          if grep -Eq '^(scripts/(package-native|install-native-service)\.sh|rust/relay/tests/(package|service_install)\.py)$' "$RUNNER_TEMP/paths"; then
+          if grep -Eq '^(scripts/(package-native|install-native-service|install-service)\.sh|rust/relay/tests/(package|service_install|fake_services|earlier_installers)\.py)$' "$RUNNER_TEMP/paths"; then
             echo 'package=true' >> "$GITHUB_OUTPUT"
           fi
           if grep -Eq '^(src/server\.py|test/(relay_helpers|test_(readonly|queued_reload))\.py|scripts/verify\.py|\.github/workflows/agent-checks\.yml)' "$RUNNER_TEMP/paths"; then
@@ -128,7 +128,8 @@ jobs:
           python3 scripts/verify.py native
           python3 rust/relay/tests/package.py NativePackage.test_configured_target_cannot_select_stale_binary
           python3 rust/relay/tests/service_install.py
-          python3 rust/relay/tests/service_switch.py
+          python3 rust/relay/tests/service_switch_from_python.py
+          python3 rust/relay/tests/service_switch_native_update.py
           python3 rust/relay/tests/parity.py
           python3 rust/relay/tests/service.py
 
@@ -149,6 +150,7 @@ jobs:
         if: needs.fast.outputs.package == 'true'
         run: |
           python3 rust/relay/tests/package.py
+          cargo build --locked --manifest-path rust/relay/Cargo.toml
           python3 rust/relay/tests/service_install.py
       - name: Test native package swap on macOS
         if: needs.fast.outputs.package_swap == 'true'

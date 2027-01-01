@@ -1,0 +1,704 @@
+use crate::{
+    release_consent::{prepare_state, prompt},
+    release_identity::binding::{package_hashes, PACKAGE_FILES},
+    release_package_files::{self as files, ARTIFACTD, BIN, RETIRED_INSTALLER},
+    release_package_operations::{self as update, Endpoint},
+    service_definition::{self as services, exists, Artifacts, Config, Service, MARKER},
+    service_manager::{manager, Job, Manager, Order},
+};
+use serde_json::Value;
+use std::{
+    fmt::Display,
+    fs,
+    io::{self, IsTerminal, Write},
+    net::TcpStream,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+const PACKAGE: &str = ".local/share/agent-relay-native";
+const COMMAND: &str = ".local/bin/agent-relay";
+const AGENT_PROGRAMS: [&str; 4] = ["claude", "codex", "pi", "opencode"];
+const EARLIER_TIMER: &str = "installed by agent-relay native default timer v1";
+const EARLIER_COMMANDS: [&str; 2] = [
+    "# installed by agent-relay native default installer v1",
+    "# switched by agent-relay native installer",
+];
+const ANSWER_LIMIT: Duration = Duration::from_secs(5);
+
+fn say(text: impl Display) {
+    let _ = writeln!(io::stdout(), "{text}");
+}
+
+fn confirm() -> Result<(), String> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err("this needs your typed yes in a terminal; nothing was changed".into());
+    }
+    if prompt("Type yes to continue: ")?.trim() != "yes" {
+        return Err("not confirmed; nothing was changed".into());
+    }
+    Ok(())
+}
+
+fn uninterrupted<T>(work: impl FnOnce() -> T) -> T {
+    let signals = [libc::SIGINT, libc::SIGHUP, libc::SIGTERM];
+    let earlier = signals.map(|signal| unsafe { libc::signal(signal, libc::SIG_IGN) });
+    let result = work();
+    for (signal, handler) in signals.into_iter().zip(earlier) {
+        unsafe { libc::signal(signal, handler) };
+    }
+    result
+}
+
+fn short(commit: &str) -> &str {
+    commit.get(..12).unwrap_or(commit)
+}
+
+struct Build {
+    package: PathBuf,
+    commit: &'static str,
+}
+
+impl Build {
+    fn this() -> Result<Self, String> {
+        let program = std::env::current_exe()
+            .and_then(fs::canonicalize)
+            .map_err(|e| format!("cannot find this program: {e}"))?;
+        let package = program.parent().ok_or("cannot find this program's folder")?.to_path_buf();
+        if let Some((missing, _)) = PACKAGE_FILES.iter().find(|(name, _)| !package.join(name).is_file()) {
+            return Err(format!(
+                "{} has no {missing}, so it is not a complete build; run scripts/install-service.sh in a checkout",
+                package.display()
+            ));
+        }
+        let commit = crate::revision::commit()
+            .ok_or("this build names no commit, because its source had changes that are not committed; commit them and run scripts/install-service.sh again")?;
+        Ok(Self { package, commit })
+    }
+    fn revision(&self) -> Value {
+        crate::revision::report()
+    }
+}
+
+struct Running {
+    commit: Option<String>,
+    version: Option<String>,
+}
+
+impl Running {
+    fn ask(relay: &Config) -> Result<Option<Self>, String> {
+        match Endpoint::of(relay)?.send("GET", "/v1/agents", None, ANSWER_LIMIT) {
+            Ok(answer) => {
+                let text = |key: &str| answer["revision"][key].as_str().map(str::to_owned);
+                Ok(Some(Self { commit: text("commit"), version: text("version") }))
+            }
+            Err(e) if e.transport => Ok(None),
+            Err(e) => Err(format!("port {} does not accept the relay's token: {}", relay.port, e.message)),
+        }
+    }
+    fn describe(&self) -> String {
+        let commit = self.commit.as_deref().map_or("an unnamed commit".into(), |c| format!("commit {}", short(c)));
+        self.version.as_ref().map_or(commit.clone(), |version| format!("version {version}, {commit}"))
+    }
+}
+
+struct Machine {
+    home: PathBuf,
+    kind: &'static str,
+    manager: Manager,
+    wait: Duration,
+    backup: Option<PathBuf>,
+}
+
+pub(crate) fn install(wait: Duration) -> Result<(), String> {
+    let build = Build::this()?;
+    let mut machine = Machine::this(wait)?;
+    machine.finish_interrupted()?;
+    match machine.installed()? {
+        Some(relay) => machine.update(&build, relay),
+        None => machine.install_new(&build),
+    }
+}
+
+pub(crate) fn uninstall() -> Result<(), String> {
+    let mut machine = Machine::this(Duration::from_secs(120))?;
+    machine.finish_interrupted()?;
+    machine.uninstall()
+}
+
+impl Machine {
+    fn this(wait: Duration) -> Result<Self, String> {
+        if unsafe { libc::geteuid() } == 0 {
+            return Err("run this as the relay's owner, not as root".into());
+        }
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|home| home.is_absolute())
+            .ok_or("HOME must be an absolute path")?;
+        let kind = services::host_kind()?;
+        Ok(Self { home, kind, manager: manager(kind), wait, backup: None })
+    }
+
+    fn package(&self) -> PathBuf {
+        self.home.join(PACKAGE)
+    }
+
+    fn installed(&mut self) -> Result<Option<Config>, String> {
+        for service in [Service::Relay, Service::SwitchedRelay, Service::Artifacts] {
+            service.job(&self.home, self.kind).is_loaded(&mut self.manager)?;
+        }
+        services::installed_relay(&self.home, self.kind)
+    }
+
+    fn finish_interrupted(&mut self) -> Result<(), String> {
+        if !update::is_interrupted(&self.home) {
+            return Ok(());
+        }
+        say("An earlier update was interrupted. It is finished or undone first.");
+        confirm()?;
+        let recovered = uninterrupted(|| update::recover_interrupted(&self.home, self.kind, self.wait))?;
+        say(format!("Earlier update: {}.", recovered["phase"].as_str().unwrap_or("cleared").replace('_', " ")));
+        Ok(())
+    }
+
+    fn keep(&mut self, relay: &Config, path: &Path) -> Result<(), String> {
+        let folder = match &self.backup {
+            Some(folder) => folder.clone(),
+            None => {
+                let time = chrono::Utc::now().format("%Y%m%d-%H%M%S-%f").to_string();
+                let folder = relay.state.join("replaced").join(time);
+                prepare_state(&folder)?;
+                self.backup.insert(folder).clone()
+            }
+        };
+        let name = path.file_name().ok_or("cannot name the replaced file")?;
+        fs::rename(path, folder.join(name))
+            .map_err(|e| format!("cannot move {} to {}: {e}", path.display(), folder.display()))
+    }
+
+    fn install_new(&mut self, build: &Build) -> Result<(), String> {
+        let python = Service::PythonRelay.job(&self.home, self.kind).path;
+        if exists(&python) {
+            return Err(format!(
+                "this machine runs the Python relay ({}); nothing was changed. Switch it first, in a checkout of this repository:\n  git checkout 3947264c\n  scripts/package-native.sh --output-dir /tmp/agent-relay-switch\n  cd /tmp/agent-relay-switch && tar -xzf agent-relay-native-*.tar.gz && cd agent-relay-native-*/\n  ./install-native-service.sh switch\nKeep that folder until this installer has run again from the newest commit.",
+                python.display()
+            ));
+        }
+        let port = crate::client::relay_port();
+        let port: u16 = port.parse().ok().filter(|n| *n > 0).ok_or_else(|| format!("{port} is not a port"))?;
+        if answers(port) {
+            return Err(format!("something already answers on port {port}, and no service on this machine started it; stop it, then run this again. Nothing was changed."));
+        }
+        let token = crate::client::token_path().ok_or("cannot find a place for the relay's token")?;
+        crate::client::create_token_at(&token)?;
+        crate::setup::registry(&self.home)?;
+        let agents = crate::service::registry_path()?;
+        let real = |path: &Path| fs::canonicalize(path).map_err(|e| format!("cannot read {}: {e}", path.display()));
+        let (state, xdg) = self.used_state();
+        prepare_state(&state)?;
+        let relay = Config::new(&self.home, self.kind, port, self.package().join(BIN), state, xdg, real(&token)?, real(&agents)?, &self.search_path(None))?;
+        self.start(build, None, &relay)?;
+        self.complete(build, &relay, &relay)
+    }
+
+    fn used_state(&self) -> (PathBuf, PathBuf) {
+        let [separate, shared] = services::state_folders(&self.home);
+        let started = |folder: &Path| fs::metadata(folder.join("app-schema.json")).and_then(|m| m.modified()).ok();
+        if started(&shared.0) > started(&separate.0) { shared } else { separate }
+    }
+
+    fn search_path(&self, current: Option<&str>) -> String {
+        let home = self.home.display();
+        let standard = format!("{home}/.local/bin:{home}/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
+        with_agent_programs(current.unwrap_or(&standard), &std::env::var("PATH").unwrap_or_default())
+    }
+
+    fn update(&mut self, build: &Build, relay: Config) -> Result<(), String> {
+        let wanted = Config::new(
+            &self.home, self.kind, relay.port, self.package().join(BIN), relay.state.clone(), relay.xdg.clone(),
+            relay.token_file.clone(), relay.agents.clone(), &self.search_path(relay.search.as_deref()),
+        )?;
+        let running = Running::ask(&relay)?;
+        let replaces = relay.text != wanted.text
+            || running.as_ref().is_none_or(|running| running.commit.as_deref() != Some(build.commit));
+        let extras = self.extras(build, &relay, &wanted)?;
+        if !replaces && extras.is_empty() {
+            say(format!("Agent Relay already runs from commit {} on port {}. Nothing was changed.", short(build.commit), relay.port));
+            return Ok(());
+        }
+        say(match &running {
+            Some(running) => format!("Running now: {} on port {}", running.describe(), relay.port),
+            None => format!("Installed on port {}, but it does not run now", relay.port),
+        });
+        say(format!("This build:  version {}, commit {}", build.revision()["version"].as_str().unwrap_or("unknown"), short(build.commit)));
+        for extra in &extras {
+            say(format!("Also: {extra}"));
+        }
+        if running.is_some() && replaces {
+            say("Running tasks finish first. A program that does not start is replaced by the one that runs now.");
+        }
+        say("Tasks, teams, agents, token and port stay as they are.");
+        confirm()?;
+        if !replaces {
+            return self.complete(build, &relay, &wanted);
+        }
+        match running {
+            Some(Running { commit: Some(_), .. }) => self.replace_running(build, &relay, &wanted)?,
+            running => {
+                match running {
+                    Some(_) => wait_until_idle(&relay)?,
+                    None => update::prove_stopped(&relay)?,
+                }
+                self.start(build, Some(&relay), &wanted)?;
+            }
+        }
+        self.complete(build, &relay, &wanted)
+    }
+
+    fn extras(&self, build: &Build, relay: &Config, wanted: &Config) -> Result<Vec<String>, String> {
+        let mut extras = Vec::new();
+        let artifacts = self.wanted_artifacts(wanted)?;
+        if !self.artifacts_run(&artifacts, build)? {
+            extras.push("the artifact service is installed or renewed".into());
+        }
+        if fs::read_to_string(self.home.join(COMMAND)).ok().as_ref() != Some(&command_text(wanted)) && self.command_is_ours(relay) {
+            extras.push(format!("the command ~/{COMMAND} is written"));
+        }
+        let mut leftovers: Vec<_> = self.leftovers().into_iter().map(|job| job.label).collect();
+        if exists(&services::switch_record(&self.home)) {
+            leftovers.push("the record of the switch from Python".into());
+        }
+        if !leftovers.is_empty() {
+            extras.push(format!("moved to a backup folder: {}", leftovers.join(", ")));
+        }
+        Ok(extras)
+    }
+
+    fn replace_running(&mut self, build: &Build, relay: &Config, wanted: &Config) -> Result<(), String> {
+        wait_until_idle(relay)?;
+        let moves = relay.binary != wanted.binary;
+        let package = if moves { self.package() } else { relay.xdg.join("agent-relay/update/candidate") };
+        let kept = moves && self.set_aside(relay, &package)?;
+        let result = copy_package(&build.package, &package)
+            .and_then(|()| wanted.check(&self.home))
+            .and_then(|()| self.hand_over(build, relay, wanted, &package));
+        let needed = update::is_interrupted(&self.home) || (moves && result.is_ok());
+        if !needed {
+            self.put_back(&package, kept)?;
+        }
+        result
+    }
+
+    fn set_aside(&mut self, relay: &Config, package: &Path) -> Result<bool, String> {
+        let present = exists(package);
+        if present {
+            self.keep(relay, package)?;
+        }
+        Ok(present)
+    }
+
+    fn put_back(&mut self, package: &Path, kept: bool) -> Result<(), String> {
+        let failed = |e: io::Error| format!("cannot put back {}: {e}", package.display());
+        if exists(package) {
+            fs::remove_dir_all(package).map_err(failed)?;
+        }
+        if let (true, Some(folder)) = (kept, self.backup.take()) {
+            fs::rename(folder.join(package.file_name().unwrap_or_default()), package).map_err(failed)?;
+            let _ = fs::remove_dir(folder);
+        }
+        Ok(())
+    }
+
+    fn hand_over(&self, build: &Build, relay: &Config, wanted: &Config, package: &Path) -> Result<(), String> {
+        loop {
+            let result = uninterrupted(|| {
+                update::update_from_checkout(&self.home, relay, wanted, build.commit, package, self.wait).or_else(|failure| {
+                    if update::is_interrupted(&self.home) {
+                        update::recover_interrupted(&self.home, self.kind, self.wait).map_err(|e| format!("{failure}; {e}"))?;
+                    }
+                    Err(failure)
+                })
+            });
+            let Err(failure) = result else { return Ok(()) };
+            if failure == update::DEFERRED {
+                wait_until_idle(relay)?;
+                continue;
+            }
+            let commit = Running::ask(wanted)?.and_then(|running| running.commit);
+            if wanted.definition().is_in_place() && commit.as_deref() == Some(build.commit) {
+                say(format!("The new relay runs, but: {failure}"));
+                return Ok(());
+            }
+            let reason = match failure.as_str() {
+                update::ROLLED_BACK => format!("it did not answer within {} seconds, so the earlier one was put back", self.wait.as_secs()),
+                _ => failure,
+            };
+            return Err(format!(
+                "the new relay was not installed: {reason}. Running now: {}. Log: {}",
+                commit.map_or("nothing".into(), |c| format!("commit {}", short(&c))),
+                wanted.log().display()
+            ));
+        }
+    }
+
+    fn start(&mut self, build: &Build, earlier: Option<&Config>, relay: &Config) -> Result<(), String> {
+        let package = self.package();
+        let copies = build.package != package;
+        let kept = copies && self.set_aside(relay, &package)?;
+        let result = uninterrupted(|| {
+            if copies {
+                copy_package(&build.package, &package)?;
+            }
+            relay.check(&self.home)?;
+            match earlier {
+                Some(earlier) => earlier.definition().replace_with(&relay.definition(), &mut self.manager)?,
+                None => relay.definition().place(&mut self.manager)?,
+            }
+            prove(relay, build, self.wait)
+        });
+        let Err(failure) = result else { return Ok(()) };
+        if relay.definition().is_in_place() {
+            relay.definition().withdraw(&mut self.manager)?;
+        }
+        if copies {
+            self.put_back(&package, kept)?;
+        }
+        if let Some(earlier) = earlier {
+            earlier.definition().place(&mut self.manager)?;
+        }
+        Err(format!("the relay was not installed: {failure}. Log: {}", relay.log().display()))
+    }
+
+    fn complete(&mut self, build: &Build, earlier: &Config, relay: &Config) -> Result<(), String> {
+        prove(relay, build, self.wait)?;
+        let revision = build.revision();
+        say(format!(
+            "Agent Relay version {}, commit {} runs on port {} and answers with its token.",
+            revision["version"].as_str().unwrap_or("unknown"),
+            short(build.commit),
+            relay.port
+        ));
+        let mut problems = Vec::new();
+        for step in [
+            self.complete_package(build, relay),
+            self.install_artifacts(build, relay),
+            self.write_command(earlier, relay),
+            self.retire_leftovers(relay),
+        ] {
+            problems.extend(step.err());
+        }
+        if let Some(backup) = &self.backup {
+            say(format!("Replaced files were moved to {}", backup.display()));
+        }
+        say(format!("State: {}\nAgents: {}\nLog: {}", relay.state.display(), relay.agents.display(), relay.log().display()));
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("the relay runs, but {}", problems.join("; and ")))
+        }
+    }
+
+    fn complete_package(&mut self, build: &Build, relay: &Config) -> Result<(), String> {
+        let package = self.package();
+        let same = |name: &str| fs::read(build.package.join(name)).ok() == fs::read(package.join(name)).ok();
+        if !exists(&package.join(ARTIFACTD)) {
+            copy(&build.package.join(ARTIFACTD), &package.join(ARTIFACTD), 0o755)?;
+            files::sync_checksums(&package, ARTIFACTD, &package_hashes(&build.package)?[ARTIFACTD])?;
+        }
+        for (name, _) in PACKAGE_FILES.iter().filter(|(_, mode)| *mode == "100644") {
+            if same(BIN) && same(ARTIFACTD) && !same(name) {
+                copy(&build.package.join(name), &package.join(name), 0o644)?;
+            }
+        }
+        for name in [RETIRED_INSTALLER, ".default-install"] {
+            if exists(&package.join(name)) {
+                self.keep(relay, &package.join(name))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn wanted_artifacts(&self, relay: &Config) -> Result<Artifacts, String> {
+        let (port, content_port) = match services::installed_artifacts(&self.home, self.kind)? {
+            Some(installed) => (installed.port, installed.content_port),
+            None => {
+                let port = artifacts_port("AGENT_ARTIFACTS_PORT", 43126)?;
+                (port, artifacts_port("AGENT_ARTIFACTS_CONTENT_PORT", port.saturating_add(1))?)
+            }
+        };
+        Artifacts::new(&self.home, relay, &self.package().join(ARTIFACTD), port, content_port)
+    }
+
+    fn artifacts_run(&self, wanted: &Artifacts, build: &Build) -> Result<bool, String> {
+        Ok(wanted.definition().is_in_place()
+            && crate::release_artifact_service::wait_health(wanted.port, Some(build.commit), Duration::from_secs(1)).is_ok())
+    }
+
+    fn install_artifacts(&mut self, build: &Build, relay: &Config) -> Result<(), String> {
+        let wanted = self.wanted_artifacts(relay)?;
+        if self.artifacts_run(&wanted, build)? {
+            return Ok(());
+        }
+        let earlier = services::installed_artifacts(&self.home, self.kind)?;
+        let python = Service::PythonArtifacts.job(&self.home, self.kind);
+        let replaces_python = exists(&python.path);
+        let manager = &mut self.manager;
+        let started = uninterrupted(|| {
+            if replaces_python {
+                python.order(Order::Stop, manager)?;
+            }
+            if let Some(port) = [wanted.port, wanted.content_port].into_iter().find(|port| earlier.is_none() && answers(*port)) {
+                return Err(format!("another program uses port {port}"));
+            }
+            match &earlier {
+                Some(earlier) => earlier.definition().replace_with(&wanted.definition(), manager)?,
+                None => wanted.definition().place(manager)?,
+            }
+            crate::release_artifact_service::wait_health(wanted.port, Some(build.commit), Duration::from_secs(10))
+        });
+        if let Err(failure) = started {
+            if wanted.definition().is_in_place() {
+                wanted.definition().withdraw(manager)?;
+            }
+            if let Some(earlier) = earlier {
+                earlier.definition().place(manager)?;
+            }
+            if replaces_python {
+                python.order(Order::Start, manager)?;
+            }
+            return Err(format!("the artifact service was not installed: {failure}"));
+        }
+        say(format!("The artifact service runs on port {}.", wanted.port));
+        if replaces_python { self.retire(relay, &python) } else { Ok(()) }
+    }
+
+    fn command_is_ours(&self, earlier: &Config) -> bool {
+        let command = self.home.join(COMMAND);
+        if let Ok(target) = fs::read_link(&command) {
+            return target == earlier.binary || target == self.package().join(BIN);
+        }
+        !exists(&command) || is_installed_command(&command) || crate::setup::python_wrapper(&command)
+    }
+
+    fn write_command(&mut self, earlier: &Config, relay: &Config) -> Result<(), String> {
+        let command = self.home.join(COMMAND);
+        if !self.command_is_ours(earlier) {
+            say(format!("Left {}: it belongs to something else. The relay's program is {}", command.display(), relay.binary.display()));
+            return Ok(());
+        }
+        let folder = command.parent().ok_or("cannot find the command's folder")?;
+        fs::create_dir_all(folder).map_err(|e| format!("cannot create {}: {e}", folder.display()))?;
+        put(&command, 0o755, |path| fs::write(path, command_text(relay)))?;
+        say(format!("Command: {}", command.display()));
+        crate::setup::warn_about_path(folder);
+        Ok(())
+    }
+
+    fn leftovers(&self) -> Vec<Job> {
+        let taken_over = exists(&services::switch_record(&self.home));
+        let mut jobs: Vec<Job> = Vec::new();
+        for service in [Service::PythonRelay, Service::PythonTimer, Service::PythonCheck] {
+            let job = service.job(&self.home, self.kind);
+            let timer = || fs::read_to_string(&job.path).is_ok_and(|text| text.contains(EARLIER_TIMER));
+            if exists(&job.path) && !jobs.iter().any(|known| known.path == job.path) && (taken_over || timer()) {
+                jobs.push(job);
+            }
+        }
+        jobs
+    }
+
+    fn retire(&mut self, relay: &Config, job: &Job) -> Result<(), String> {
+        job.order(Order::Stop, &mut self.manager)?;
+        self.keep(relay, &job.path)?;
+        job.forget(&mut self.manager)
+    }
+
+    fn retire_leftovers(&mut self, relay: &Config) -> Result<(), String> {
+        for job in self.leftovers() {
+            self.retire(relay, &job)?;
+        }
+        let record = services::switch_record(&self.home);
+        if exists(&record) {
+            self.keep(relay, &record)?;
+        }
+        Ok(())
+    }
+
+    fn uninstall(&mut self) -> Result<(), String> {
+        let relay = self.installed()?;
+        let artifacts = services::installed_artifacts(&self.home, self.kind)?;
+        let python = Service::PythonRelay.job(&self.home, self.kind).path;
+        let Some(relay) = relay else {
+            return Err(match exists(&python) {
+                true => format!("this machine runs the Python relay ({}), which this command does not remove; nothing was changed", python.display()),
+                false => "no relay service is installed; nothing was changed".into(),
+            });
+        };
+        let running = Running::ask(&relay)?;
+        say(format!("This stops and removes the relay on port {}, the artifact service, the command and the program.", relay.port));
+        say("Running tasks finish first. Tasks, teams, token and agents are kept.");
+        confirm()?;
+        if running.is_some() {
+            wait_until_idle(&relay)?;
+        }
+        let command = self.home.join(COMMAND);
+        let ours = exists(&command) && self.command_is_ours(&relay);
+        uninterrupted(|| {
+            relay.definition().withdraw(&mut self.manager)?;
+            if let Some(artifacts) = artifacts {
+                artifacts.definition().withdraw(&mut self.manager)?;
+            }
+            if exists(&services::switch_record(&self.home)) {
+                let python = Service::PythonArtifacts.job(&self.home, self.kind);
+                if exists(&python.path) {
+                    self.retire(&relay, &python)?;
+                }
+            }
+            self.retire_leftovers(&relay)?;
+            if ours {
+                fs::remove_file(&command).map_err(|e| format!("cannot remove {}: {e}", command.display()))?;
+            }
+            self.put_back(&self.package(), false)
+        })?;
+        say("Agent Relay was removed.");
+        if let Some(backup) = &self.backup {
+            say(format!("Earlier service files: {}", backup.display()));
+        }
+        if relay.binary != self.package().join(BIN) {
+            say(format!("Left the program this relay ran: {}", relay.binary.display()));
+        }
+        say(format!("Kept: state {}\n      token {}\n      agents {}", relay.state.display(), relay.token_file.display(), relay.agents.display()));
+        Ok(())
+    }
+}
+
+fn answers(port: u16) -> bool {
+    TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(1)).is_ok()
+}
+
+fn artifacts_port(name: &str, default: u16) -> Result<u16, String> {
+    let Some(text) = crate::client::env_first(&[name]) else { return Ok(default) };
+    text.parse().ok().filter(|port| *port > 0).ok_or_else(|| format!("{name}={text} is not a port"))
+}
+
+fn with_agent_programs(search: &str, mine: &str) -> String {
+    AGENT_PROGRAMS.iter().fold(search.to_owned(), |search, program| match (find(&search, program), find(mine, program)) {
+        (None, Some(folder)) => format!("{search}:{folder}"),
+        _ => search,
+    })
+}
+
+fn find(search: &str, program: &str) -> Option<String> {
+    search.split(':').filter(|folder| folder.starts_with('/')).find_map(|folder| {
+        let file = fs::metadata(Path::new(folder).join(program)).ok()?;
+        (file.is_file() && file.permissions().mode() & 0o111 != 0).then(|| folder.to_owned())
+    })
+}
+
+fn put(path: &Path, mode: u32, write: impl FnOnce(&Path) -> io::Result<()>) -> Result<(), String> {
+    let partial = path.with_file_name(format!(".{}.partial", path.file_name().unwrap_or_default().to_string_lossy()));
+    let _ = fs::remove_file(&partial);
+    write(&partial)
+        .and_then(|()| fs::set_permissions(&partial, fs::Permissions::from_mode(mode)))
+        .and_then(|()| fs::File::open(&partial)?.sync_all())
+        .and_then(|()| fs::rename(&partial, path))
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+fn copy(from: &Path, to: &Path, mode: u32) -> Result<(), String> {
+    put(to, mode, |path| fs::copy(from, path).map(|_| ()))
+}
+
+fn copy_package(from: &Path, to: &Path) -> Result<(), String> {
+    let partial = to.with_extension("partial");
+    let _ = fs::remove_dir_all(&partial);
+    prepare_state(&partial)?;
+    for (name, mode) in PACKAGE_FILES {
+        copy(&from.join(name), &partial.join(name), if mode == "100755" { 0o755 } else { 0o644 })?;
+    }
+    package_hashes(&partial)?;
+    let _ = fs::remove_dir_all(to);
+    fs::rename(&partial, to).map_err(|e| format!("cannot write {}: {e}", to.display()))
+}
+
+fn prove(relay: &Config, build: &Build, wait: Duration) -> Result<(), String> {
+    let mut endpoint = Endpoint::of(relay)?;
+    let deadline = Instant::now() + wait;
+    loop {
+        match endpoint.send("GET", "/v1/agents", None, ANSWER_LIMIT) {
+            Ok(answer) if answer["revision"] == build.revision() => return Ok(()),
+            Ok(_) => return Err(format!("another build answers on port {}", relay.port)),
+            Err(e) if !e.transport => return Err(format!("port {} does not accept the relay's token: {}", relay.port, e.message)),
+            Err(_) if Instant::now() >= deadline => {
+                return Err(format!("it did not answer on port {} within {} seconds", relay.port, wait.as_secs()))
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+}
+
+fn wait_until_idle(relay: &Config) -> Result<(), String> {
+    let mut endpoint = Endpoint::of(relay)?;
+    let mut told = false;
+    loop {
+        match endpoint.send("GET", update::IDLE, None, ANSWER_LIMIT) {
+            Ok(answer) if answer["idle"] == true => return Ok(()),
+            Ok(answer) if !told => {
+                let count = |key: &str| answer[key].as_u64().unwrap_or(0);
+                say(format!(
+                    "Waiting for {} running and {} queued tasks and {} workflows to finish. Ctrl-C stops waiting and changes nothing.",
+                    count("active"), count("queued"), count("workflows")
+                ));
+                told = true;
+            }
+            Ok(_) => {}
+            Err(e) if e.code.as_deref() == Some("not_found") => {
+                return Err("the running relay is too old to say whether a task runs; stop it when none does, then run this again. Nothing was changed.".into())
+            }
+            Err(e) => return Err(format!("the running relay stopped answering: {}; nothing was changed", e.message)),
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+fn command_text(relay: &Config) -> String {
+    let quote = |path: &Path| crate::release_download::quote(&path.to_string_lossy());
+    let port = relay.port;
+    format!(
+        "#!/bin/sh\n# {MARKER}\nexec env AGENT_RELAY_PORT={port} AGENT_RELAY_TOKEN_FILE={} AGENT_RELAY_AGENTS_FILE={} AGENT_RELAY_STATE_DIR={} XDG_STATE_HOME={} {} \"$@\"\n",
+        quote(&relay.token_file), quote(&relay.agents), quote(&relay.state), quote(&relay.xdg), quote(&relay.binary)
+    )
+}
+
+pub(crate) fn is_installed_command(command: &Path) -> bool {
+    let text = fs::read_to_string(command).unwrap_or_default();
+    let second = text.lines().nth(1).unwrap_or_default();
+    second.strip_prefix("# ") == Some(MARKER) || EARLIER_COMMANDS.contains(&second)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_programs_of_the_installing_shell_join_the_service_path_once() {
+        let root = std::env::temp_dir().join(format!("relay-install-{}", uuid::Uuid::new_v4()));
+        let folder = |name: &str, programs: &[&str]| {
+            let folder = root.join(name);
+            fs::create_dir_all(&folder).unwrap();
+            for program in programs {
+                fs::write(folder.join(program), "").unwrap();
+                fs::set_permissions(folder.join(program), fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            folder.to_str().unwrap().to_owned()
+        };
+        let (standard, shell) = (folder("standard", &["codex"]), folder("shell", &["claude", "codex", "pi"]));
+        fs::write(root.join("standard/claude"), "not executable").unwrap();
+        let joined = with_agent_programs(&standard, &format!("relative:{shell}"));
+        assert_eq!(joined, format!("{standard}:{shell}"));
+        assert_eq!(with_agent_programs(&joined, &shell), joined);
+        assert_eq!(with_agent_programs(&standard, "/nowhere"), standard);
+        fs::remove_dir_all(root).unwrap();
+    }
+}

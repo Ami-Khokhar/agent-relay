@@ -142,7 +142,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let _ = fs::remove_file(temp);
     result
 }
-fn prompt(message: &str) -> Result<String, String> {
+pub(crate) fn prompt(message: &str) -> Result<String, String> {
     print!("{message}");
     io::stdout().flush().map_err(|e| e.to_string())?;
     let mut answer = String::new();

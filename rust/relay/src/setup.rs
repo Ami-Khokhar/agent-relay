@@ -28,7 +28,7 @@ fn create(path: &Path, text: &str, mode: u32) -> Result<bool, String> {
     Ok(true)
 }
 
-fn registry(home: &Path) -> Result<bool, String> {
+pub(crate) fn registry(home: &Path) -> Result<bool, String> {
     if let Ok(path) = crate::service::registry_path() {
         let named = crate::client::env_first(&["AGENT_RELAY_AGENTS_FILE", "A2A_AGENTS_FILE"]);
         let how = named.map_or("present", |_| "named by the environment");
@@ -54,8 +54,8 @@ fn registry(home: &Path) -> Result<bool, String> {
     Ok(created)
 }
 
-/// The command of scripts/install-service.sh, told apart from a stranger's file as it does.
-fn python_wrapper(command: &Path) -> bool {
+/// The command that the Python installer wrote, told apart from a stranger's file.
+pub(crate) fn python_wrapper(command: &Path) -> bool {
     let text = std::fs::read_to_string(command).unwrap_or_default();
     let mut lines = text.lines();
     lines.next() == Some("#!/bin/sh")
@@ -73,6 +73,8 @@ fn command(home: &Path, executable: &Path) -> Result<bool, String> {
     let mut changed = false;
     if std::fs::canonicalize(&command).is_ok_and(|target| target == executable) {
         println!("command present: {shown}");
+    } else if crate::install::is_installed_command(&command) {
+        println!("command present: {shown} (written by agent-relay install)");
     } else if std::fs::symlink_metadata(&command).is_ok() {
         let what = if python_wrapper(&command) {
             "it is the Python relay's command"
@@ -87,6 +89,11 @@ fn command(home: &Path, executable: &Path) -> Result<bool, String> {
         println!("command installed: {shown} -> {}", executable.display());
         changed = true;
     }
+    warn_about_path(&folder);
+    Ok(changed)
+}
+
+pub(crate) fn warn_about_path(folder: &Path) {
     let path = std::env::var_os("PATH").unwrap_or_default();
     if !std::env::split_paths(&path).any(|entry| entry == folder) {
         println!(
@@ -95,7 +102,6 @@ fn command(home: &Path, executable: &Path) -> Result<bool, String> {
             folder.display()
         );
     }
-    Ok(changed)
 }
 
 /// Copies the skill this binary embeds into each client's skill folder, file by file.

@@ -86,9 +86,8 @@ bash skills/agent-relay/scripts/setup.sh --install-skill   # also link the skill
 
 It verifies Python 3.9+, locates an existing checkout or clones the repo to a stable
 per-user path, scaffolds the registry, runs a self-test, and prints copy-paste MCP
-registration for each client. Fresh installations use the native runtime; existing Python
-services retain Python instructions. Use `--python` or `AGENT_RELAY_RUNTIME=python`
-to select Python explicitly. `--install-skill` symlinks `skills/agent-relay` into
+registration for each client. New installations use the Rust relay; an existing Python
+service keeps its Python instructions. `--install-skill` symlinks `skills/agent-relay` into
 `~/.claude/skills/`, `~/.codex/skills/`, and `~/.agents/skills/`.
 
 Override with env vars: `AGENT_RELAY_SOURCE` (use an existing checkout),
@@ -200,42 +199,17 @@ Install and start the per-user service:
 bash scripts/install-service.sh
 ```
 
-On a fresh supported host this installs the native runtime and `~/.local/bin/agent-relay`.
-Existing Python services keep their runtime; use `--python` or
-`AGENT_RELAY_RUNTIME=python` to select Python explicitly. The HTTP service is the core;
-`~/.local/bin/agent-relay mcp` starts it on demand when needed. `agent-relay info`
-prints the relay URL, artifact release page, token path and checkout in use.
+This builds the checkout and installs the relay, the artifact service and
+`~/.local/bin/agent-relay`. The same command updates an installed relay: it shows the
+running and the new commit, asks the owner for a typed `yes` in a terminal, waits until no
+task runs, and puts the earlier program back when the new one does not answer. Only the
+owner can run it, so ask the owner instead of running it as a worker. For a Python relay it
+changes nothing and prints the steps that switch it first. `agent-relay uninstall` removes
+the services and keeps the data. `agent-relay info` prints the relay URL, artifact release
+page, token path and checkout in use.
 
-To update a source checkout, run `bash
-~/.local/share/agent-relay/scripts/update.sh` (or `scripts/update.sh` from the checkout):
-it fast-forwards the checkout and restarts the service only when the code changed. The
-first restart is deferred while tasks are in flight (or while the relay cannot report
-counts), and the next run restarts unless tasks are visibly busy. The installer schedules
-a metadata-only release check every 6 hours and when the session loads. It stores a
-bounded offer in the private local cache. MCP sessions are never told about it on
-their own; `check_updates` fetches the newest release and bounded
-release notes only when explicitly called. These checks do not install releases or restart
-the service. When the checkout lacks `src/release_discovery.py`, the installer rejects it
-before creating or scheduling anything. If `scripts/update.sh` and a `.git` directory
-exist in that checkout, the installer prints a command with this template:
-`AGENT_RELAY_DIR=<checkout> bash <checkout>/scripts/update.sh --no-restart`.
-Do not paste the template: use the installer's already shell-quoted command, which names
-the absolute target, then rerun the installer. When the updater is missing or `.git` is
-not a directory, the error names the missing updater or unsupported Git layout and asks
-you to re-clone or restore a complete checkout there. A `.git` file is reported as present
-but unsupported by this updater, not as a missing path. Or pass `--no-update-timer` to
-install the relay service only. If the target lacks `src/server.py`, point
-`AGENT_RELAY_DIR` at an existing checkout containing it and rerun the installer; setup run
-inside another checkout selects that checkout rather than cloning the target.
-Older installed timers can still run the legacy updater. From a complete checkout,
-`AGENT_RELAY_DIR=/absolute/path/to/agent-relay bash scripts/install-service.sh --update-timer-only`
-replaces just the scheduled job with a metadata check. It does not update the
-checkout or restart either Relay service. If an old job is active, let it finish
-then retry; on Linux the old timer may be left paused. Re-supply a custom
-`AGENT_RELAY_UPDATE_INTERVAL_SECS` if needed. Use the README's read-only manager
-commands to verify the job.
-`--no-update-timer` still removes the timer during a normal service install
-(`--with-update-timer` remains accepted).
+MCP sessions are never told about a release on their own; `check_updates` fetches the
+newest release and bounded release notes only when explicitly called.
 
 Register the MCP server in the orchestrating client after installing the service.
 The setup script prints these for your checkout:

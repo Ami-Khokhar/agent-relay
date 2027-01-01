@@ -11,8 +11,12 @@ import unittest
 import urllib.error
 import urllib.request
 
+from earlier_installers import shown
 from helper import BINARY, Artifactd, artifactd_binary
-from native_update import PREVIOUS_BINARY, NativeFixture, NativeUpdateRegressions, probe_revision, write_private
+import native_update
+from native_update import PREVIOUS_BINARY, SERVICE, NativeFixture, probe_revision, write_private
+
+ARTIFACTS = 'com.agent-relay.native.artifacts' if SERVICE == 'com.agent-relay.native' else 'agent-relay-native-artifacts.service'
 
 
 class ArtifactUpdate(unittest.TestCase):
@@ -62,34 +66,30 @@ class ArtifactUpdate(unittest.TestCase):
                     starts.append(installed.read_bytes())
                     if not (fail_new[0] and (starts[-1] == new_artifact or fail_new[0] == "all")):
                         env = dict(HOME=str(fixture.home), PATH='/usr/bin:/bin',
-                                   AGENT_ARTIFACTS_HOST='127.0.0.1', AGENT_ARTIFACTS_PORT='43126',
-                                   AGENT_ARTIFACTS_CONTENT_PORT='43127',
+                                   AGENT_ARTIFACTS_HOST='127.0.0.1', AGENT_ARTIFACTS_PORT=str(fixture.artifact_ports[0]),
+                                   AGENT_ARTIFACTS_CONTENT_PORT=str(fixture.artifact_ports[1]),
                                    AGENT_ARTIFACTS_DIR=str(fixture.root / 'artifacts'))
                         artifact_process[0] = subprocess.Popen([str(installed), 'serve'], env=env,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                elif 'show' in args:
-                    return 0, 'loaded\n' if artifact_process[0] else 'not-found\n'
-                elif args[0] == 'print':
-                    return (0 if artifact_process[0] else 1), ''
-                return 0, ''
+                return 0, shown(fixture.home, ARTIFACTS)
 
             fixture.artifact_manager = manager
             try:
                 fixture.install(artifacts=True)
                 fixture.wait_ready()
                 fixture.write_release()
-                NativeUpdateRegressions.approve_candidate(self, fixture, '1.2.3', schema=1)
+                native_update.NativeUpdateRegressions.approve_candidate(self, fixture, '1.2.3', schema=1)
                 yield fixture, installed, old_artifact, new_artifact, starts, fail_new
             finally:
                 fixture.cleanup()
                 stop()
 
-    def health(self):
+    def health(self, fixture):
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             try:
-                with opener.open('http://127.0.0.1:43126/healthz', timeout=1) as response:
+                with opener.open(f'http://127.0.0.1:{fixture.artifact_ports[0]}/healthz', timeout=1) as response:
                     return json.load(response)
             except (OSError, urllib.error.URLError):
                 time.sleep(0.05)
@@ -102,7 +102,7 @@ class ArtifactUpdate(unittest.TestCase):
             self.assertEqual(json.loads(applied.stdout)['phase'], 'activated')
             self.assertEqual(installed.read_bytes(), new)
             self.assertEqual(starts[-1], new)
-            self.assertTrue(self.health()['revision']['commit'])
+            self.assertTrue(self.health(fixture)['revision']['commit'])
             self.assertIn(f'{hashlib.sha256(new).hexdigest()}  artifactd',
                           (fixture.old_package / 'SHA256SUMS').read_text())
             self.assertEqual(fixture.installed.read_bytes(), fixture.candidate_bytes)
@@ -117,7 +117,7 @@ class ArtifactUpdate(unittest.TestCase):
             self.assertIn('artifact', result.stderr.lower())
             self.assertEqual(starts[-2:], [new, old])
             self.assertEqual(installed.read_bytes(), old)
-            self.assertTrue(self.health()['revision']['commit'])
+            self.assertTrue(self.health(fixture)['revision']['commit'])
             self.assertEqual(fixture.installed.read_bytes(), fixture.candidate_bytes)
             self.assertEqual(fixture.wait_ready(fixture.target_commit), fixture.target_commit)
             self.assertIn(f'{hashlib.sha256(old).hexdigest()}  artifactd',
@@ -149,7 +149,7 @@ class ArtifactUpdate(unittest.TestCase):
             self.assertEqual(installed.read_bytes(), new)
             self.assertIn(f'{hashlib.sha256(new).hexdigest()}  artifactd', sums.read_text())
             self.assertEqual(starts[-1], new)
-            self.assertTrue(self.health()['revision']['commit'])
+            self.assertTrue(self.health(fixture)['revision']['commit'])
             self.assertEqual(fixture.installed.read_bytes(), fixture.candidate_bytes)
 
     def test_failed_rollback_health_keeps_transaction_for_recovery(self):
@@ -166,5 +166,9 @@ class ArtifactUpdate(unittest.TestCase):
                                  check=None, timeout=60)
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(installed.read_bytes(), old)
-            self.assertTrue(self.health()['ok'])
+            self.assertTrue(self.health(fixture)['ok'])
             self.assertFalse((fixture.update_dir / 'transaction.json').exists())
+
+
+if __name__ == '__main__':
+    unittest.main()

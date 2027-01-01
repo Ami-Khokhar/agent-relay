@@ -2,21 +2,19 @@
 import contextlib
 import json
 from pathlib import Path
-import socketserver
+import shutil
 import subprocess
-import sys
 import tempfile
-import threading
 import time
 import unittest
 import urllib.request
 
+from earlier_installers import write_python
+from fake_services import Services
 from helper import BINARY, ROOT, free_port
-from native_update import NativeFixture, NativeUpdateRegressions
-from service_switch_from_python import Services, old_checkout
+import native_update
 
 
-@unittest.skipUnless(sys.platform.startswith('linux'), 'fixture provides only a Linux service manager')
 class SwitchedNativeUpdate(unittest.TestCase):
     def test_update_and_switch_back(self):
         # The switch installer and manager execute real processes, confined to this HOME.
@@ -25,35 +23,16 @@ class SwitchedNativeUpdate(unittest.TestCase):
             fixture_root = root / 'release'
             fixture_root.mkdir(mode=0o700)
             old = BINARY.read_bytes()
-            fixture = NativeFixture(self, fixture_root, old, old + b'\n# switched update fixture\n')
+            fixture = native_update.NativeFixture(self, fixture_root, old, old + b'\n# switched update fixture\n')
             home = root / 'home'
             (config := home / '.config/agent-relay').mkdir(parents=True)
             (config / 'agents.json').write_text(json.dumps({'agents': [
                 {'id': 'echo', 'type': 'command', 'command': '/bin/echo'}]}))
             package = fixture.old_package
-            services = Services(home, 'Linux')
-            control = root / 'switch.sock'
-
-            class Handler(socketserver.StreamRequestHandler):
-                def handle(self):
-                    data = json.loads(self.rfile.readline())
-                    status = services.handle(data['args'], data['caller'])
-                    self.wfile.write(json.dumps([status, []]).encode() + b'\n')
-
-            server = socketserver.UnixStreamServer(str(control), Handler)
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-            fake = root / 'bin'
-            fake.mkdir()
-            (fake / 'python3').symlink_to(sys.executable)
-            manager = fake / 'systemctl'
-            manager.write_text(f'#!{sys.executable}\nimport json, os, socket, sys\n'
-                f's = socket.socket(socket.AF_UNIX)\ns.connect({str(control)!r})\n'
-                "s.sendall(json.dumps({'args': sys.argv[1:], 'caller': os.getppid()}).encode() + b'\\n')\n"
-                "status, _ = json.loads(s.makefile('rb').readline())\nsys.exit(status)\n")
-            manager.chmod(0o755)
+            services = Services(self, root, home)
             port = free_port()
-            env = {'HOME': str(home), 'PATH': f'{fake}:/usr/bin:/bin', 'A2A_RELAY_PORT': str(port),
-                   'AGENT_RELAY_DIR': str(old_checkout(root)), 'AGENT_RELAY_RUNTIME': 'python', 'AGENT_RELAY_PYTHON': sys.executable}
+            env = services.environment()
+            shutil.copy2(ROOT / 'scripts/install-native-service.sh', package / 'install-native-service.sh')
             installer = package / 'install-native-service.sh'
             def run(*args):
                 return subprocess.run([str(installer), *args], env=env, capture_output=True, text=True, timeout=90)
@@ -77,11 +56,12 @@ class SwitchedNativeUpdate(unittest.TestCase):
                 task = request('/v1/tasks', {'agentId': 'echo', 'input': text})['id']
                 wait(lambda: request('/v1/tasks/' + task)['status'] == 'completed')
                 return task
-            python_id, native_id = 'agent-relay.service', 'agent-relay-native-switched.service'
+            python_id, native_id, other_id = (
+                ('com.agent-relay', 'com.agent-relay.native.switched', 'com.agent-relay.native') if services.mac
+                else ('agent-relay.service', 'agent-relay-native-switched.service', 'agent-relay-native.service'))
             try:
-                installed = subprocess.run(['bash', str(ROOT / 'scripts/install-service.sh')], env=env,
-                                           capture_output=True, text=True, timeout=30)
-                self.assertEqual(installed.returncode, 0, installed.stderr)
+                for name in write_python(home, port):
+                    services.start(name)
                 wait(lambda: 'schema' not in request('/healthz'))
                 first = submit('before switch')
                 switched = run('switch')
@@ -91,18 +71,13 @@ class SwitchedNativeUpdate(unittest.TestCase):
                 original = native_unit.read_bytes()
                 fixture.installed = package / 'agent-relay'
                 fixture.service_port = port
-                fixture.env.update(HOME=str(home), PATH=f'{fake}:/usr/bin:/bin',
-                    AGENT_RELAY_URL=f'http://127.0.0.1:{port}',
-                    AGENT_RELAY_TOKEN=(config / 'token').read_text().strip())
-                # Release commands use their own fake manager, which restarts this exact switched unit.
-                fixture.env['AGENT_RELAY_TEST_SERVICE_MANAGER'] = str(fixture.manager)
-                fixture.start_active = lambda: (services.stop(native_id), services.start(native_id))
-                fixture.stop_active = lambda: services.stop(native_id)
+                fixture.env.update(env, AGENT_RELAY_URL=f'http://127.0.0.1:{port}',
+                                   AGENT_RELAY_TOKEN=(config / 'token').read_text().strip())
                 fixture.write_release('1.3.0')
-                NativeUpdateRegressions.approve_candidate(self, fixture, '1.3.0', schema=1)
+                native_update.NativeUpdateRegressions.approve_candidate(self, fixture, '1.3.0', schema=1)
                 # A changed definition and an ordinary native unit must both be refused without restarting.
                 for conflict in ('changed', 'ordinary'):
-                    other = services.definition('agent-relay-native.service')
+                    other = services.definition(other_id)
                     if conflict == 'changed':
                         native_unit.write_bytes(original + b'\n# tampered\n')
                     else:
@@ -137,8 +112,6 @@ class SwitchedNativeUpdate(unittest.TestCase):
             finally:
                 for name in list(services.running):
                     services.stop(name)
-                server.shutdown()
-                server.server_close()
                 fixture.server.shutdown()
                 fixture.thread.join(timeout=5)
                 fixture.server.server_close()
