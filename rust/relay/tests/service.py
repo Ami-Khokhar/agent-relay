@@ -3456,6 +3456,67 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
             self.assertEqual(outcomes[branch['id']], ('cancelled', 0))
             self.assertEqual(db.execute('SELECT count(*) FROM task_outcomes WHERE taskId=?', (info['child'],)).fetchone()[0], 1)
 
+    def delegated_children(self):
+        self._wait_for(self.branch_file.exists, 'the parent to delegate')
+        return json.loads(self.branch_file.read_text())
+
+    def test_an_agent_that_waits_for_a_queued_child_hears_at_once_that_its_parent_was_cancelled(self):
+        parent = self.submit('cancel-branch', 'parent work')
+        child = self.delegated_children()['child']
+        self.assertEqual(self.request('GET', '/v1/tasks/' + child)[1]['status'], 'queued')
+        call = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                'params': {'name': 'wait_task', 'arguments': {'taskId': child, 'maxWaitMs': 20000}}}
+        mcp = subprocess.Popen([str(BIN), 'mcp'], env=self.env, text=True,
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(mcp.wait)
+        self.addCleanup(mcp.stdin.close)
+        self.addCleanup(mcp.stdout.close)
+        mcp.stdin.write(json.dumps(call) + '\n')
+        mcp.stdin.flush()
+        heard = {}
+
+        def hear(name, answer):
+            value = answer()
+            heard[name] = (time.monotonic(), value)
+        waiters = [threading.Thread(target=hear, args=args) for args in [
+            ('http', lambda: self.request('GET', '/v1/tasks/%s?waitMs=20000' % child, timeout=25)[1]),
+            ('mcp', lambda: json.loads(mcp.stdout.readline())['result']['structuredContent'])]]
+        for waiter in waiters:
+            waiter.start()
+        time.sleep(.5)
+        self.assertEqual(heard, {}, 'nothing has happened to the child yet')
+        self.assertEqual(self.request('DELETE', '/v1/tasks/' + parent['id'])[1]['status'], 'cancelled')
+        cancelled = time.monotonic()
+        for waiter in waiters:
+            waiter.join()
+        for name, (at, value) in heard.items():
+            self.assertEqual((value['status'], value['cancelledBy']), ('cancelled', parent['id']), name)
+            self.assertLess(at - cancelled, 1, name)
+
+    def test_cancelling_a_task_cancels_the_children_that_an_update_holds_back(self):
+        first = self.submit('slow', 'first')
+        self.wait(first, ('running',))
+        parent = self.submit('cancel-branch', 'parent work')
+        revision = self.request('GET', '/healthz', token=None)[1]['revision']['commit']
+        update = {'transactionId': 'held', 'revision': revision}
+        hold = self.request('POST', '/v1/admin/update/drain', {**update, 'requestId': 'one'})[1]
+        self.request('DELETE', '/v1/tasks/' + first['id'])
+        children = self.delegated_children()
+        held = [children[name] for name in ('quick', 'child', 'remote')]
+
+        def states():
+            return [self.request('GET', '/v1/tasks/' + task)[1]['status'] for task in held]
+        self.assertEqual(states(), ['queued'] * 3)
+        self.request('DELETE', '/v1/tasks/' + parent['id'])
+        self.assertEqual(states(), ['cancelled'] * 3)
+        release = {**update, 'capability': hold['capability']}
+        self.assertEqual(self.request('DELETE', '/v1/admin/update/drain', release)[0], 200)
+        self.assertEqual(self.wait(self.submit('echo', 'after the update'))['status'], 'completed')
+        self.assertEqual(states(), ['cancelled'] * 3)
+        self.stop()
+        self.start()
+        self.assertEqual(states(), ['cancelled'] * 3)
+
     def test_alert_batching_routine_held_urgent_immediate(self):
         def alerts(token=TOKEN):
             return self.request('GET', '/v1/alerts', token=token)

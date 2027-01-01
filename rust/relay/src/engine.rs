@@ -4,11 +4,14 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::AtomicBool,
         Arc, Condvar, Mutex, RwLock,
     },
     time::{Duration, Instant},
 };
+
+mod task_state;
+use task_state::TaskData;
 
 #[derive(Clone, Copy)]
 pub struct TeamContext<'a> {
@@ -35,7 +38,7 @@ struct TeamAdmission {
 }
 
 struct Task {
-    data: Value,
+    data: TaskData,
     request: Value,
     team: Option<TeamAdmission>,
     cancel: Arc<AtomicBool>,
@@ -49,6 +52,7 @@ struct Task {
     policy: Option<Value>,
     workspace: Option<String>,
     session_scope: Option<String>,
+    stored_children: Vec<String>,
 }
 struct State {
     tasks: HashMap<String, Task>,
@@ -83,7 +87,6 @@ impl Drop for SessionReservation {
         let mut s = self.engine.state.lock().unwrap_or_else(|e| e.into_inner());
         s.reserved.remove(&self.session);
         self.engine.drain(&mut s);
-        self.engine.changed.notify_all();
     }
 }
 enum TeamWrite {
@@ -951,7 +954,6 @@ impl Engine {
         let mut data = entry.request();
         let Some(obj) = data.as_object_mut() else { return Err("invalid stored task".into()); };
         obj.insert("id".into(), json!(entry.task_id));
-        obj.insert("status".into(), json!("queued"));
         obj.insert("createdAt".into(), json!(entry.receipt_at));
         for k in ["startedAt", "finishedAt", "output", "error", "usage", "durableQueued", "inputChars", "outputTruncated"] { obj.remove(k); }
         let mut request = entry.submission_request();
@@ -974,14 +976,12 @@ impl Engine {
         if s.tasks.contains_key(&entry.task_id) { return Ok(true); }
         // Cancellation holds the state lock too, so it finds either this entry or the task.
         if !matches!(self.intake.get_entry(&entry.task_id), Ok(Some(e)) if e.status == "transferred") { return Ok(false); }
-        if let Err(e) = self.journal.record(&data, &delegator) {
+        let task = Task { data: TaskData::queued(data), request, team: None, cancel: Arc::new(AtomicBool::new(false)), token: None, active: false, pid: None, http: false, team_revoked: false, delegator, policy, workspace, session_scope, stored_children: vec![] };
+        if let Err(e) = self.admit(&mut s, task) {
             eprintln!("relay: intake transfer {} not adopted, the next drain retries it: {e}", entry.task_id);
             return Ok(false);
         }
         crate::project_folders::log_failure(&entry.task_id, &project);
-        self.record_team(&data);
-        s.tasks.insert(entry.task_id.clone(), Task { data: data.clone(), request, team: None, cancel: Arc::new(AtomicBool::new(false)), token: None, active: false, pid: None, http: false, team_revoked: false, delegator, policy, workspace, session_scope });
-        s.queue.push_back(entry.task_id.clone());
         self.drain(&mut s);
         Ok(true)
     }
@@ -1199,22 +1199,8 @@ impl Engine {
                 .get(&id)
                 .and_then(|t| cancelled_ancestor(&s.tasks, t.data["parentTaskId"].as_str()));
             if let Some(cancelled_by) = blocked_by {
-                if let Some(task) = s.tasks.get_mut(&id) {
-                    if task.data["status"] == "queued" {
-                        task.token = None;
-                        if task.data.get("teamId").is_some() {
-                            task.team_revoked = true;
-                        }
-                        task.cancel.store(true, Ordering::SeqCst);
-                        task.data["status"] = json!("cancelled");
-                        task.data["finishedAt"] = json!(now());
-                        task.data["cancelledBy"] = json!(cancelled_by);
-                        task.data["cancellationConfirmed"] = json!(true);
-                        self.record_team(&task.data);
-                        if self.journal.record(&task.data, &task.delegator).is_err() {
-                            eprintln!("relay: failed to record task transition");
-                        }
-                    }
+                if let Some(task) = s.tasks.get_mut(&id).filter(|t| t.data["status"] == "queued") {
+                    self.cancel_task(task, &cancelled_by);
                 }
                 continue;
             }
@@ -1239,26 +1225,17 @@ impl Engine {
                 }),
             };
             if let Some(error) = refusal {
-                task.data["status"] = json!("failed");
-                task.data["finishedAt"] = json!(now());
-                task.data["error"] = json!(error);
-                self.record_team(&task.data);
-                if self.journal.record(&task.data, &task.delegator).is_err() {
-                    eprintln!("relay: failed to record task transition");
-                }
-                let _ = self.intake.update_task_status(&id, "failed");
-                revoke_consumer_references(self, &id);
-                self.changed.notify_all();
+                self.change_state(task, "failed", json!({"error": error}));
                 continue;
             }
             let agent = agent.cloned().unwrap_or(Value::Null);
             let team_role = task.team.as_ref().map(|team| team.role.clone());
+            let mut details = json!({});
             // The record names what runs: a reload may have replaced the default instructions.
             if let Some(role) = agent.get("_role").filter(|_| team_role.is_none()) {
-                record_role(&mut task.data, role);
+                record_role(&mut details, role);
             }
-            task.data["status"] = json!("running");
-            task.data["startedAt"] = json!(now());
+            self.change_state(task, "running", details);
             // As in src/server.py, a read-only task gets no worker capability, so it cannot
             // delegate work that is not read-only. A team's token is its scoped message channel.
             task.token = (task.data["readOnly"] != true || task.data.get("teamId").is_some())
@@ -1268,15 +1245,10 @@ impl Engine {
             task.http = agent["type"] == "http";
             let data = task.data.clone();
             let cancel = task.cancel.clone();
-            let delegator = task.delegator.clone();
-            self.record_team(&data);
             if let Some(session) = data["sessionId"].as_str() {
                 if crate::sessions::touch(session).is_err() {
                     eprintln!("relay: failed to update session");
                 }
-            }
-            if self.journal.record(&data, &delegator).is_err() {
-                eprintln!("relay: failed to record task transition");
             }
             s.active += 1;
             // The prompt of a team attempt already holds its participant's instructions, so the
@@ -1342,58 +1314,44 @@ impl Engine {
                 let mut s = engine.state.lock().unwrap();
                 let mut finished: Option<String> = None;
                 if let Some(t) = s.tasks.get_mut(&id) {
-                    t.token = None;
                     t.active = false;
                     t.pid = None;
                     if !terminal(&t.data) {
-                        let status = result["status"].as_str().unwrap_or("failed");
-                        finished = Some(status.to_owned());
-                        t.data["status"] = json!(status);
-                        t.data["finishedAt"] = json!(now());
+                        let status = result["status"].as_str().unwrap_or("failed").to_owned();
+                        let mut details = json!({"finishedAt": now()});
                         for key in ["output", "outputTruncated", "error", "usage"] {
                             if let Some(v) = result.get(key) {
-                                t.data[key] = v.clone();
+                                details[key] = v.clone();
                             }
                         }
                         // Publish before the terminal transition is journalled below,
                         // so outputObjectId never names incomplete content. A store
                         // failure leaves the task completed in memory only (#871 opt-in).
                         if status == "completed" && engine.output_store.is_persistent() {
-                            if let Some(output) = t.data.get("output").cloned() {
-                                let bytes = match &output {
+                            if let Some(output) = details.get("output") {
+                                let bytes = match output {
                                     Value::String(s) => s.clone().into_bytes(),
                                     other => other.to_string().into_bytes(),
                                 };
-                                let attempt = t.data["attemptId"].as_str().unwrap_or(id.as_str()).to_owned();
-                                let truncated = t.data["outputTruncated"] == true;
-                                let delegator = t.delegator.clone();
-                                match engine.output_store.publish(&id, &attempt, &delegator, &bytes, truncated) {
-                                    Ok(m) => { t.data["outputObjectId"] = json!(m.object_id); }
+                                let attempt = t.data["attemptId"].as_str().unwrap_or(id.as_str());
+                                let truncated = details["outputTruncated"] == true;
+                                match engine.output_store.publish(&id, attempt, &t.delegator, &bytes, truncated) {
+                                    Ok(m) => { details["outputObjectId"] = json!(m.object_id); }
                                     Err(e) => eprintln!("relay: failed to store output for task {id}: {e}"),
                                 }
                             }
                         }
-                        engine.record_team(&t.data);
-                        if engine.journal.record(&t.data, &t.delegator).is_err() {
-                            eprintln!("relay: failed to record task transition");
-                        }
-                        if let Some(st) = t.data["status"].as_str() { let _ = engine.intake.update_task_status(&id, st); }
-                        if finished.is_some() { revoke_consumer_references(&engine, &id); }
+                        engine.change_state(t, &status, details);
                         // Under the state lock, so no observer can see this
                         // terminal status before its readiness evidence lands.
-                        engine.readiness.record_execution(&agent, status, crate::readiness::now_ms());
+                        engine.readiness.record_execution(&agent, &status, crate::readiness::now_ms());
+                        finished = Some(status);
                     } else if t.data["status"] == "cancelled" {
-                        if !t.http {
-                            t.data["cancellationConfirmed"] = json!(true);
-                        }
-                        if result["status"] != "cancelled" {
-                            t.data["lateResultSuppressed"] = json!(true);
-                        }
+                        t.data.run_returned_after_cancel(!t.http, result["status"] != "cancelled");
                     }
                 }
                 s.active -= 1;
                 engine.drain(&mut s);
-                engine.changed.notify_all();
                 drop(s);
                 if matches!(
                     finished.as_deref(),
@@ -2150,7 +2108,6 @@ impl Engine {
                 data["rootTaskId"] = json!(id);
                 data["depth"] = json!(0);
             }
-            data["status"] = json!("queued");
             data["notify"] = json!(notify_mode);
             data["urgency"] = json!(body
                 .get("urgency")
@@ -2166,6 +2123,7 @@ impl Engine {
                     Err(e) => return e,
                 }
             }
+            let data = TaskData::queued(data);
             if queue_for_barrier {
                 let submitter = worker_id
                     .as_ref()
@@ -2178,12 +2136,15 @@ impl Engine {
                 let client_task_id = body["requestId"].as_str().map(str::to_owned).unwrap_or_else(|| id.clone());
                 let fp = crate::intake_queue::fingerprint(&request);
                 let receipt_at = data["createdAt"].as_str().unwrap_or("").to_owned();
-                let stored = json!({"data":data,"request":request}).to_string();
+                let stored = json!({"data":*data,"request":request}).to_string();
                 return match self.intake.enqueue(&submitter, &workspace_id, &client_task_id, &fp, &stored, &id, &receipt_at) {
                     Ok(enq) => {
                         // A replay returns the original task; consumer refs
                         // minted above for this fresh id are throwaway.
                         if enq.replay && enq.task_id != id { revoke_consumer_references(self, &id); }
+                        if let Some(parent) = worker_id.as_ref().and_then(|parent| s.tasks.get_mut(parent)) {
+                            parent.stored_children.push(enq.task_id.clone());
+                        }
                         let shape = self.intake.current_entry(&enq.task_id).ok().flatten().map(|e| e.visible()).or_else(|| self.intake.get_dedupe_by_task(&enq.task_id).ok().flatten().map(|e| e.visible())).unwrap_or_else(|| visible(&data, false));
                         (if enq.replay { 200 } else { 202 }, shape)
                     }
@@ -2219,51 +2180,39 @@ impl Engine {
                 }
             }
             let delegator = worker_id.clone().unwrap_or_else(|| "owner".into());
-            if self.journal.record(&data, &delegator).is_err() {
+            let accepted = visible(&data, false);
+            let task = Task {
+                data,
+                request,
+                team: match context {
+                    RouteContext::Team(team) => Some(TeamAdmission {
+                        role: team.role.cloned().unwrap_or(Value::Null),
+                        channel: entry["communication"] != "none",
+                    }),
+                    _ => None,
+                },
+                cancel: Arc::new(AtomicBool::new(false)),
+                token: None,
+                active: false,
+                pid: None,
+                http: false,
+                team_revoked: false,
+                delegator,
+                policy,
+                workspace,
+                session_scope,
+                stored_children: vec![],
+            };
+            if self.admit(&mut s, task).is_err() {
                 revoke_consumer_references(self, &id);
                 let _ = self.intake.release_reservation(&id);
                 return (500, json!({"error":"journal_error"}));
             }
             crate::project_folders::log_failure(&id, &project);
-            self.record_team(&data);
-            let cancel = Arc::new(AtomicBool::new(false));
-            s.tasks.insert(
-                id.clone(),
-                Task {
-                    data: data.clone(),
-                    request,
-                    team: match context {
-                        RouteContext::Team(team) => Some(TeamAdmission {
-                            role: team.role.cloned().unwrap_or(Value::Null),
-                            channel: entry["communication"] != "none",
-                        }),
-                        _ => None,
-                    },
-                    cancel: cancel.clone(),
-                    token: None,
-                    active: false,
-                    pid: None,
-                    http: false,
-                    team_revoked: false,
-                    delegator,
-                    policy,
-                    workspace,
-                    session_scope,
-                },
-            );
-            s.queue.push_back(id.clone());
             drop(admission);
             self.drain(&mut s);
             if let Some(ms) = body["waitMs"].as_u64() {
-                let deadline = Instant::now() + Duration::from_millis(ms);
-                while s.tasks.get(&id).is_some_and(|t| !terminal(&t.data)) {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        break;
-                    }
-                    let (next, _) = self.changed.wait_timeout(s, remaining).unwrap();
-                    s = next;
-                }
+                s = self.wait_for_end(s, &id, ms);
                 return s
                     .tasks
                     .get(&id)
@@ -2271,7 +2220,7 @@ impl Engine {
                         (200, waited(&t.data, false, Some(ms)))
                     });
             }
-            return (202, visible(&data, false));
+            return (202, accepted);
         }
         if path == "/v1/tasks" && method == "GET" {
             let s = self.state.lock().unwrap();
@@ -2329,7 +2278,7 @@ impl Engine {
                         if worker_id.as_ref().is_some_and(|w| entry.request()["parentTaskId"] != *w) {
                             (403, json!({"error":"forbidden"}))
                         } else if cancel_request {
-                            match self.intake.cancel_entry(id, &now()) {
+                            match self.cancel_stored(id) {
                                 Ok(Some(cancelled)) if cancelled.status == "cancelled" => (200, cancelled.visible()),
                                 Ok(_) => (200, entry.visible()),
                                 Err(m) => (500, json!({"error":"intake_unavailable","message":m})),
@@ -2354,7 +2303,6 @@ impl Engine {
                 let order = subtree_ids(&s, id);
                 let wanted: std::collections::HashSet<&str> =
                     order.iter().map(String::as_str).collect();
-                let finished = now();
                 let mut stale = Vec::new();
                 let mut result = Value::Null;
                 for task_id in &order {
@@ -2363,41 +2311,13 @@ impl Engine {
                     };
                     if terminal(&t.data) {
                         if task_id != id && t.data["status"] != "cancelled" {
-                            t.data["stale"] = json!(true);
-                            t.data["supersededBy"] = json!(id);
+                            t.data.supersede(id);
                             stale.push(task_id.clone());
                         }
                     } else {
-                        let was_running = t.data["status"] == "running";
-                        t.token = None;
-                        if t.data.get("teamId").is_some() {
-                            t.team_revoked = true;
-                        }
-                        t.cancel.store(true, Ordering::SeqCst);
-                        t.data["status"] = json!("cancelled");
-                        t.data["finishedAt"] = json!(finished.clone());
-                        t.data["cancelledBy"] = json!(id);
-                        if was_running {
-                            t.data["cancellation"] = json!(if t.http {
-                                "request_only"
-                            } else {
-                                "process_signal"
-                            });
-                            t.data["cancellationConfirmed"] = json!(false);
-                            if t.http {
-                                // No remote kill exists: the HTTP request may
-                                // still run to completion at the adapter.
-                                t.data["remoteRequestMayStillRun"] = json!(true);
-                            }
-                        } else {
-                            t.data["cancellationConfirmed"] = json!(true);
-                        }
-                        self.record_team(&t.data);
-                        if self.journal.record(&t.data, &t.delegator).is_err() {
-                            eprintln!("relay: failed to record task transition");
-                        }
-                        let _ = self.intake.update_task_status(task_id, "cancelled");
+                        self.cancel_task(t, id);
                     }
+                    self.cancel_stored_children(t);
                     if task_id == id {
                         result = visible(&t.data, false);
                     }
@@ -2407,9 +2327,7 @@ impl Engine {
                         eprintln!("relay: failed to mark stale outcomes: {e}");
                     }
                 }
-                for task_id in &order { revoke_consumer_references(self, task_id); }
                 s.queue.retain(|queued| !wanted.contains(queued.as_str()));
-                self.changed.notify_all();
                 return (200, result);
             }
             if !cancel && method == "GET" {
@@ -2425,15 +2343,7 @@ impl Engine {
                     return (400, json!({"error":"invalid_wait"}));
                 }
                 if let Some(ms) = query.get("waitMs").and_then(|v| v.parse::<u64>().ok()) {
-                    let deadline = Instant::now() + Duration::from_millis(ms);
-                    while s.tasks.get(id).is_some_and(|t| !terminal(&t.data)) {
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
-                            break;
-                        }
-                        let (next, _) = self.changed.wait_timeout(s, remaining).unwrap();
-                        s = next;
-                    }
+                    s = self.wait_for_end(s, id, ms);
                 }
                 let include_output = !query.get("includeOutput").is_some_and(|v| v == "false");
                 return s
@@ -2506,8 +2416,13 @@ fn sample_pid_resources(pid: u32) -> Option<Value> {
 mod tests {
     use super::*;
     fn task(id: &str, root: &str, status: &str, active: bool) -> Task {
+        task_with(id, root, status, active, json!({}))
+    }
+    fn task_with(id: &str, root: &str, status: &str, active: bool, fields: Value) -> Task {
+        let mut data = json!({"id":id,"rootTaskId":root,"status":status,"createdAt":id});
+        data.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
         Task {
-            data: json!({"id":id,"rootTaskId":root,"status":status,"createdAt":id}),
+            data: TaskData::fixture(data),
             request: json!({}),
             team: None,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -2520,6 +2435,7 @@ mod tests {
             policy: None,
             workspace: None,
             session_scope: None,
+            stored_children: vec![],
         }
     }
     #[test]
@@ -2560,9 +2476,7 @@ mod tests {
         // Over HTTP nothing could keep the promise.
         engine.set_agents(vec![json!({"id":"echo","type":"http","url":"http://127.0.0.1:9/"})]);
         let mut s = engine.state.lock().unwrap();
-        let mut queued = task("t", "t", "queued", false);
-        queued.data["agentId"] = json!("echo");
-        queued.data["readOnly"] = json!(true);
+        let queued = task_with("t", "t", "queued", false, json!({"agentId":"echo","readOnly":true}));
         s.tasks.insert("t".into(), queued);
         s.queue.push_back("t".into());
         engine.drain(&mut s);
@@ -2681,9 +2595,8 @@ mod tests {
                 ("queued", "closed", "queued"),
                 ("other", "other", "running"),
             ] {
-                let mut t = task(id, id, status, status == "running");
-                t.data["teamId"] = json!(run);
-                t.data["participantId"] = json!("worker");
+                let scope = json!({"teamId":run,"participantId":"worker"});
+                let mut t = task_with(id, id, status, status == "running", scope);
                 t.token = Some(id.to_owned());
                 state.tasks.insert(id.to_owned(), t);
             }
@@ -2695,7 +2608,7 @@ mod tests {
             // A queued task may start after closure and receive a fresh token.
             let mut state = engine.state.lock().unwrap();
             let queued = state.tasks.get_mut("queued").unwrap();
-            queued.data["status"] = json!("running");
+            engine.change_state(queued, "running", json!({}));
             queued.token = Some("fresh".to_owned());
         }
         assert!(engine.team_scope("fresh").is_none());
@@ -2706,9 +2619,8 @@ mod tests {
         // A task dispatched after reopening has a new, valid credential.
         {
             let mut state = engine.state.lock().unwrap();
-            let mut t = task("new", "new", "running", true);
-            t.data["teamId"] = json!("closed");
-            t.data["participantId"] = json!("worker");
+            let scope = json!({"teamId":"closed","participantId":"worker"});
+            let mut t = task_with("new", "new", "running", true, scope);
             t.token = Some("new".into());
             state.tasks.insert("new".into(), t);
         }
@@ -2716,31 +2628,119 @@ mod tests {
         drop(engine);
         std::fs::remove_dir_all(dir).unwrap();
     }
+    fn reserved_key(engine: &Engine, id: &str) {
+        engine.intake.reserve_normal("owner", "", id, "", id, &now(), "{}").unwrap();
+    }
+    fn granted_result(engine: &Engine, reader: &str) -> String {
+        let store = engine.output_store();
+        let output = store.publish("source", "source", "owner", b"report", false).unwrap();
+        store.create_consumer_reference(&output.object_id, reader).unwrap().ref_id
+    }
+    fn readable(engine: &Engine, reference: &str) -> bool {
+        engine.output_store().resolve(reference, &crate::output_store::Principal::owner()).is_ok()
+    }
     #[test]
-    fn drain_cancels_queued_child_of_cancelled_parent_without_starting_it() {
+    fn a_queued_child_of_a_cancelled_parent_ends_like_any_other_task() {
         let dir = std::env::temp_dir().join(format!("relay-drain-{}", uuid::Uuid::new_v4()));
         let journal = crate::journal::Journal::open(&dir).unwrap();
         let engine = Engine::new(vec![], journal, &dir).unwrap();
+        let fields = json!({"parentTaskId":"parent","agentId":"missing"});
         {
             let mut state = engine.state.lock().unwrap();
-            let mut parent = task("parent", "parent", "cancelled", false);
-            parent.data["finishedAt"] = json!("2024-01-01T00:00:00Z");
-            let mut child = task("child", "parent", "queued", false);
-            child.data["parentTaskId"] = json!("parent");
-            child.data["agentId"] = json!("missing");
-            state.tasks.insert("parent".into(), parent);
-            state.tasks.insert("child".into(), child);
+            state.tasks.insert("parent".into(), task("parent", "parent", "cancelled", false));
+            state.tasks.insert("child".into(), task_with("child", "parent", "queued", false, fields));
             state.queue.push_back("child".into());
+        }
+        reserved_key(&engine, "child");
+        let granted = granted_result(&engine, "child");
+        let waiter = std::thread::spawn({
+            let engine = engine.clone();
+            move || {
+                let wait = BTreeMap::from([("waitMs".to_owned(), "5000".to_owned())]);
+                let (_, heard) = engine.route("GET", "/v1/tasks/child", &wait, json!({}), None);
+                (heard, Instant::now())
+            }
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!waiter.is_finished());
+        let cancelled = {
+            let mut state = engine.state.lock().unwrap();
             engine.drain(&mut state);
-            let child = state.tasks.get("child").unwrap();
-            assert_eq!(child.data["status"], "cancelled");
-            assert_eq!(child.data["cancelledBy"], "parent");
-            assert_eq!(child.data["cancellationConfirmed"], true);
             assert_eq!(state.active, 0);
             assert!(state.queue.is_empty());
-        }
+            Instant::now()
+        };
+        let (heard, at) = waiter.join().unwrap();
+        assert!(at - cancelled < Duration::from_millis(100), "{:?}", at - cancelled);
+        assert_eq!(
+            [&heard["status"], &heard["cancelledBy"], &heard["cancellationConfirmed"]],
+            [&json!("cancelled"), &json!("parent"), &json!(true)]
+        );
+        assert_eq!(engine.journal.task_status("child").unwrap().as_deref(), Some("cancelled"));
+        assert_eq!(engine.intake.get_dedupe_by_task("child").unwrap().unwrap().status, "cancelled");
+        assert!(!readable(&engine, &granted));
         drop(engine);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn a_cancelled_parent_takes_its_stored_children_with_it() {
+        let dir = std::env::temp_dir().join(format!("relay-stored-child-{}", uuid::Uuid::new_v4()));
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let agents = json!([{"id":"lead","type":"command","command":"/bin/true","delegateTo":["echo"]}, {"id":"echo","type":"command","command":"/bin/true"}]);
+        let engine = Engine::new(agents.as_array().unwrap().clone(), journal, &dir).unwrap();
+        for parent in ["parent", "other"] {
+            let mut running = task_with(parent, parent, "running", true, json!({"agentId":"lead"}));
+            running.token = Some(parent.to_owned());
+            engine.state.lock().unwrap().tasks.insert(parent.into(), running);
+        }
+        let outputs = engine.output_store();
+        let report = outputs.publish("source", "source", "owner", b"report", false).unwrap();
+        engine.update_gate.lock().barrier = Some(json!({"transactionId":"tx1"}));
+        let [held, in_transfer, of_another] = ["parent", "parent", "other"].map(|parent| {
+            let shared = outputs.create_reference(&report.object_id, "task", parent, "owner").unwrap();
+            let request = json!({"agentId":"echo","input":"hi","inputReferences":[shared.ref_id]});
+            let (status, child) = engine.route("POST", "/v1/tasks", &BTreeMap::new(), request, Some(parent));
+            assert_eq!((status, &child["durableQueued"]), (202, &json!(true)), "{child}");
+            let text = |value: &Value| value.as_str().unwrap().to_owned();
+            (text(&child["id"]), text(&child["inputReferenceBindings"][0]["refId"]))
+        });
+        engine.intake.commit_transfer(&in_transfer.0, "xfer", &now(), "{}").unwrap();
+        let in_hand = engine.intake.get_entry(&in_transfer.0).unwrap().unwrap();
+        let children = [&held, &in_transfer, &of_another];
+        let granted = || children.map(|(_, reference)| readable(&engine, reference));
+        assert_eq!(granted(), [true; 3]);
+        engine.route("DELETE", "/v1/tasks/parent", &BTreeMap::new(), json!({}), None);
+        let states = || children.map(|(id, _)| engine.route("GET", &format!("/v1/tasks/{id}"), &BTreeMap::new(), json!({}), None).1["status"].clone());
+        assert_eq!(states(), ["cancelled", "cancelled", "queued"]);
+        assert_eq!(granted(), [false, false, true]);
+        assert!(!engine.adopt_entry(&in_hand).unwrap(), "the drain already held this entry when its parent was cancelled");
+        engine.update_gate.lock().barrier = None;
+        assert_eq!(engine.drain_intake(), 1);
+        assert_eq!(states()[..2], ["cancelled", "cancelled"]);
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn a_task_that_ended_has_no_credential_and_cannot_change_again() {
+        let dir = std::env::temp_dir().join(format!("relay-ended-{}", uuid::Uuid::new_v4()));
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let engine = Engine::new(vec![], journal, &dir).unwrap();
+        for ended in ["completed", "failed", "timed_out", "cancelled"] {
+            let mut ending = task_with(ended, ended, "running", true, json!({"teamId":"run"}));
+            ending.token = Some("token".into());
+            engine.change_state(&mut ending, ended, json!({}));
+            assert!(ending.token.is_none());
+            let stopped = (ending.cancel.load(std::sync::atomic::Ordering::SeqCst), ending.team_revoked);
+            assert_eq!(stopped, (ended == "cancelled", ended == "cancelled"));
+            let recorded = ending.data.clone();
+            for next in ["queued", "running", "completed", "failed", "timed_out", "cancelled"] {
+                engine.change_state(&mut ending, next, json!({"error":"late"}));
+                assert_eq!(*ending.data, recorded, "{ended} to {next}");
+            }
+            assert_eq!(engine.journal.task_status(ended).unwrap().as_deref(), Some(ended));
+        }
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
     }
     #[test]
     fn barrier_submission_is_durable_queued_and_cancellable() {
@@ -2951,8 +2951,7 @@ mod tests {
         let journal = crate::journal::Journal::open(&dir).unwrap();
         let cwd = std::fs::canonicalize(&dir).unwrap().to_str().unwrap().to_owned();
         let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/true","allowedRoots":[cwd],"delegateTo":["echo"]})], journal, &dir).unwrap();
-        let mut parent = task("parent", "parent", "running", true);
-        parent.data["agentId"] = json!("echo");
+        let parent = task_with("parent", "parent", "running", true, json!({"agentId":"echo"}));
         engine.state.lock().unwrap().tasks.insert("parent".into(), parent);
         for (submitter, id, scope) in [("worker:parent", "child", None), ("owner", "own", Some(&cwd))] {
             let mut request = json!({"agentId":"echo","input":"hi","cwd":cwd});
@@ -3102,8 +3101,7 @@ mod tests {
             .insert("a".into(), task("a", "a", "completed", false));
         s.tasks.insert("b".into(), task("b", "a", "running", true));
         assert!(!make_room(&mut s, 2));
-        s.tasks.get_mut("b").unwrap().data["status"] = json!("completed");
-        s.tasks.get_mut("b").unwrap().active = false;
+        s.tasks.insert("b".into(), task("b", "a", "completed", false));
         assert!(make_room(&mut s, 2));
         assert!(s.tasks.is_empty());
     }
@@ -3125,13 +3123,8 @@ mod tests {
         let engine = Arc::new(Engine::new(vec![agent], journal, &dir).unwrap());
         {
             let mut s = engine.state.lock().unwrap();
-            let mut t = task("task-id", "task-id", "queued", false);
-            t.data["agentId"] = json!("sh");
-            t.data["teamId"] = json!("run");
-            t.data["attemptId"] = json!("attempt");
-            t.data["assignmentId"] = json!("assignment");
-            t.data["input"] = json!("");
-            t.data["timeoutMs"] = json!(10000);
+            let fields = json!({"agentId":"sh","teamId":"run","attemptId":"attempt","assignmentId":"assignment","input":"","timeoutMs":10000});
+            let t = task_with("task-id", "task-id", "queued", false, fields);
             s.tasks.insert("task-id".into(), t);
             s.queue.push_back("task-id".into());
             engine.drain(&mut s);
@@ -3190,10 +3183,8 @@ mod tests {
         let engine = Arc::new(Engine::new(vec![agent], journal, &dir).unwrap());
         {
             let mut s = engine.state.lock().unwrap();
-            let mut t = task("free-task", "free-task", "queued", false);
-            t.data["agentId"] = json!("true");
-            t.data["input"] = json!("");
-            t.data["timeoutMs"] = json!(5000);
+            let fields = json!({"agentId":"true","input":"","timeoutMs":5000});
+            let t = task_with("free-task", "free-task", "queued", false, fields);
             s.tasks.insert("free-task".into(), t);
             s.queue.push_back("free-task".into());
             engine.drain(&mut s);

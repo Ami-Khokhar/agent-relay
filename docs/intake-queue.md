@@ -53,6 +53,7 @@ and only then returns `202` with `"durableQueued": true`.
     durably (entry + dedupe) and returns the cancelled shape. A cancelled
     entry is never dispatched by the drain (D4). The same applies to an
     `ambiguous` entry and to a transfer the engine has not adopted yet.
+    Cancelling the task that submitted an entry cancels the entry with it.
 - A foreign/invalid update state (barrier without a transaction id) still
   fails closed with the previous refusal instead of queueing.
 

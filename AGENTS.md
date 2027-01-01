@@ -18,7 +18,7 @@ substitute for a type, test, or lint.
 | Surface | Rust | Python compatibility | Verify |
 |---|---|---|---|
 | CLI | `rust/relay/src/main.rs`, `rust/relay/src/client.rs` | `src/cli.py` | `cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay client::` and `python3 scripts/verify.py core` |
-| Tasks, queue, adapters, pressure | `rust/relay/src/engine.rs`, `rust/relay/src/tasks.rs`, `rust/relay/src/adapter.rs`, `rust/relay/src/pressure.rs` | `src/server.py` | `cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay engine::` and `python3 scripts/verify.py core` |
+| Tasks, queue, adapters, pressure | `rust/relay/src/engine.rs`, `rust/relay/src/engine/task_state.rs`, `rust/relay/src/tasks.rs`, `rust/relay/src/adapter.rs`, `rust/relay/src/pressure.rs` | `src/server.py` | `cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay engine::` and `python3 scripts/verify.py core` |
 | MCP | `rust/relay/src/mcp.rs`, `rust/relay/src/skills.rs` | `src/mcp_server.py`, `src/mcp_skills.py` | `cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay mcp::` and `python3 scripts/verify.py mcp` |
 | Teams, worktrees, wake, board | `rust/relay/src/teams.rs`, `rust/relay/src/team_*.rs`, `rust/relay/src/web/board/` | `src/teams.py`, `src/team_*.py` | `cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay team_` and `python3 scripts/verify.py teams` |
 | Inbox and delivery | `rust/relay/src/delivery.rs` | `src/delivery.py`, `src/inbox_cli.py` | `cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay delivery::` and `python3 scripts/verify.py delivery` |
