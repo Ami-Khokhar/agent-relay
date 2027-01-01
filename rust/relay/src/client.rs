@@ -153,7 +153,7 @@ pub(crate) fn base_url() -> Result<Url, String> {
     validate_base_url(&relay_address())
 }
 
-fn validate_base_url(raw: &str) -> Result<Url, String> {
+pub(crate) fn validate_base_url(raw: &str) -> Result<Url, String> {
     let mut u = Url::parse(raw).map_err(|_| "invalid relay URL")?;
     // `localhost` is never resolved, so no resolver or hosts file picks where the token goes.
     let address = match u.host() {

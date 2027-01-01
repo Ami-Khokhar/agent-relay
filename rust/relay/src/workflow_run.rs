@@ -7,6 +7,89 @@ use std::{
     time::Duration,
 };
 
+fn parse_rfc3339_ms(s: Option<&str>) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(s?).ok().map(|dt| dt.timestamp_millis())
+}
+
+fn summarize_step_timings(tasks: &[(u16, Value)]) -> Value {
+    let mut queue_ms: u64 = 0;
+    let mut runtime_ms: u64 = 0;
+    let mut has_queue = false;
+    let mut has_runtime = false;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    for (_, t) in tasks {
+        let created = parse_rfc3339_ms(t["createdAt"].as_str());
+        let started = parse_rfc3339_ms(t["startedAt"].as_str());
+        let finished = parse_rfc3339_ms(t["finishedAt"].as_str());
+        if let (Some(c), Some(s)) = (created, started) {
+            queue_ms = queue_ms.saturating_add(s.saturating_sub(c).max(0) as u64);
+            has_queue = true;
+        }
+        if let Some(s) = started {
+            let end = finished.unwrap_or(now_ms);
+            runtime_ms = runtime_ms.saturating_add(end.saturating_sub(s).max(0) as u64);
+            has_runtime = true;
+        }
+    }
+    json!({
+        "queueMs": if has_queue { json!(queue_ms) } else { Value::Null },
+        "runtimeMs": if has_runtime { json!(runtime_ms) } else { Value::Null },
+    })
+}
+
+fn summarize_step_usage(tasks: &[(u16, Value)]) -> Value {
+    let reported = tasks.iter().filter(|(_, t)| t["usage"].as_object().is_some_and(|u| !u.is_empty())).count();
+    if reported == 0 {
+        return json!({"available": false, "reason": "provider_usage_unavailable"});
+    }
+    let mut out = json!({"available": true, "reportedByTasks": reported, "totalTasks": tasks.len()});
+    for key in ["inputTokens", "outputTokens", "totalTokens"] {
+        let values: Option<Vec<u64>> = tasks.iter().map(|(_, t)| t["usage"][key].as_u64()).collect();
+        out[key] = values.map_or(Value::Null, |v| json!(v.into_iter().fold(0u64, u64::saturating_add)));
+    }
+    let costs: Option<Vec<f64>> = tasks.iter().map(|(_, t)| t["usage"]["costUsd"].as_f64()).collect();
+    out["costUsd"] = costs.map_or(Value::Null, |v| json!(v.into_iter().sum::<f64>()));
+    out
+}
+
+fn sample_step_resources(engine: &Engine, tasks: &[(u16, Value)], prev: &Value) -> Value {
+    let mut total_rss: u64 = 0;
+    let mut total_cpu: f64 = 0.0;
+    let mut has_cpu = false;
+    let mut sampled: usize = 0;
+    let mut sampled_at = Value::Null;
+    for (_, t) in tasks {
+        let Some(tid) = t["id"].as_str() else { continue };
+        if let Some(r) = engine.sample_task_resources(tid) {
+            sampled += 1;
+            total_rss = total_rss.saturating_add(r["rssBytes"].as_u64().unwrap_or(0));
+            if let Some(c) = r["cpuSeconds"].as_f64() {
+                total_cpu += c;
+                has_cpu = true;
+            }
+            sampled_at = r["sampledAt"].clone();
+        }
+    }
+    let prev_peak = prev["peakRssBytes"].as_u64().unwrap_or(0);
+    if sampled > 0 {
+        let peak = prev_peak.max(total_rss);
+        json!({
+            "available": true,
+            "rssBytes": total_rss,
+            "peakRssBytes": peak,
+            "cpuSeconds": if has_cpu { json!(total_cpu) } else { Value::Null },
+            "sampledAt": sampled_at,
+        })
+    } else if prev["available"] == true {
+        prev.clone()
+    } else {
+        json!({
+            "available": false,
+            "reason": "process_metrics_unavailable",
+        })
+    }
+}
+
 fn stamp() -> String {
     chrono::Utc::now().to_rfc3339()
 }
@@ -346,12 +429,37 @@ pub fn run(engine: Arc<Engine>, run: Arc<Mutex<Value>>) {
                     });
                     continue;
                 }
-                if tasks
+                let sampled_res = if std::env::var("AGENT_RELAY_WORKFLOW_RESOURCE_SAMPLING").as_deref() == Ok("1") {
+                    sample_step_resources(&engine, &tasks, &step["resources"])
+                } else {
+                    json!({"available": false, "reason": "sampling_disabled"})
+                };
+                let timings_now = summarize_step_timings(&tasks);
+                let completed_tasks = tasks
                     .iter()
-                    .any(|(_, t)| !task_terminal(t["status"].as_str().unwrap_or("")))
-                {
+                    .filter(|(_, t)| task_terminal(t["status"].as_str().unwrap_or("")))
+                    .count();
+                let active_tasks = tasks.len().saturating_sub(completed_tasks);
+                if active_tasks > 0 {
+                    let progress = json!({
+                        "phase": "running",
+                        "activeTasks": active_tasks,
+                        "completedTasks": completed_tasks,
+                        "totalTasks": tasks.len(),
+                        "updatedAt": stamp(),
+                    });
+                    let mut v = run.lock().unwrap();
+                    if v["status"] != "cancelled" && v["_cancel"] != true {
+                        let s = &mut v["steps"][i];
+                        s["lastProgress"] = progress;
+                        s["timings"] = timings_now;
+                        if sampled_res["available"] == true {
+                            s["resources"] = sampled_res;
+                        }
+                    }
                     continue;
                 }
+                let final_usage = summarize_step_usage(&tasks);
                 save(&run, |v| {
                     let s = &mut v["steps"][i];
                     let failure = tasks.iter().find(|(_, t)| {
@@ -413,6 +521,16 @@ pub fn run(engine: Arc<Engine>, run: Arc<Mutex<Value>>) {
                     {
                         last["finishedAt"] = json!(stamp());
                     }
+                    s["timings"] = timings_now;
+                    s["usage"] = final_usage;
+                    s["resources"] = sampled_res;
+                    s["lastProgress"] = json!({
+                        "phase": s["status"],
+                        "activeTasks": 0,
+                        "completedTasks": tasks.len(),
+                        "totalTasks": tasks.len(),
+                        "updatedAt": stamp(),
+                    });
                     if terminal(s["status"].as_str().unwrap_or("")) {
                         s["finishedAt"] = json!(stamp());
                     }
