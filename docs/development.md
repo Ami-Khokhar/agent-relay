@@ -225,8 +225,6 @@ overload a laptop and make timing tests fail. These steps are optional:
 - Limit each build. Put a `.cargo/config.toml` with `[build]` and `jobs = 3` in
   the folder that holds the worktrees, outside the repository. Cargo reads it
   for every worktree below that folder.
-- Share compiled dependencies. Install [sccache](https://github.com/mozilla/sccache)
-  and add `rustc-wrapper = "sccache"` to the same file.
 - Keep a separate target folder for each worktree. The Python checks read the
   binary from their own checkout, so a shared folder can test the wrong code.
 - Delete `rust/relay/target` and `rust/target` when a worktree is finished.
