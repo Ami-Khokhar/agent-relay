@@ -243,23 +243,10 @@ impl IntakeQueue {
     pub(crate) fn mark_dispatched(&self, task_id: &str) -> Result<(), String> {
         self.with_tx(|db| { db.execute("UPDATE transfers SET state='dispatched' WHERE task_id=?1", params![task_id]).and_then(|_| Self::forget_input(db, task_id)).map_err(EnqueueError::from_sql) }).map_err(EnqueueError::message)
     }
-    pub(crate) fn mark_failed(&self, task_id: &str, reason: &str) -> Result<(), String> {
+    pub(crate) fn refuse(&self, task_id: &str, reason: &str) -> Result<(), String> {
         self.with_tx(|db| {
             // A cancellation that landed first stands.
-            if db.execute("UPDATE entries SET status='failed', failure=?2 WHERE task_id=?1 AND status='queued'", params![task_id, reason]).map_err(EnqueueError::from_sql)? == 0 { return Ok(()); }
-            Self::forget_input(db, task_id).map_err(EnqueueError::from_sql)?;
-            db.execute("UPDATE dedupe SET status='failed', updated_at=?2 WHERE task_id=?1", params![task_id, now_rfc3339()]).map_err(EnqueueError::from_sql)?;
-            Ok(())
-        }).map_err(EnqueueError::message)
-    }
-    /// Close a committed transfer that failed drain-time revalidation. No
-    /// task was launched (journal has no record), so the entry is failed with
-    /// the exact reason like an ordinarily queued rejection; the transfer row
-    /// is retired from `committed` so later drains cannot adopt it.
-    pub(crate) fn reject_transfer(&self, task_id: &str, reason: &str) -> Result<(), String> {
-        self.with_tx(|db| {
-            // A cancellation that landed first stands.
-            if db.execute("UPDATE entries SET status='failed', failure=?2 WHERE task_id=?1 AND status='transferred'", params![task_id, reason]).map_err(EnqueueError::from_sql)? == 0 { return Ok(()); }
+            if db.execute("UPDATE entries SET status='failed', failure=?2 WHERE task_id=?1 AND status IN ('queued','transferred')", params![task_id, reason]).map_err(EnqueueError::from_sql)? == 0 { return Ok(()); }
             Self::forget_input(db, task_id).map_err(EnqueueError::from_sql)?;
             db.execute("UPDATE transfers SET state='ambiguous' WHERE task_id=?1", params![task_id]).map_err(EnqueueError::from_sql)?;
             db.execute("UPDATE dedupe SET status='failed', updated_at=?2 WHERE task_id=?1", params![task_id, now_rfc3339()]).map_err(EnqueueError::from_sql)?;
@@ -426,7 +413,7 @@ mod tests {
         let dir = tmp(); let q = IntakeQueue::open(&dir).unwrap(); let r = req("x"); let at = "2026-01-01T00:00:00+00:00";
         q.enqueue("owner", "", "k", &fingerprint(&r), &r.to_string(), "t1", at).unwrap();
         q.cancel_entry("t1", at).unwrap();
-        q.mark_failed("t1", "unknown_agent").unwrap();
+        q.refuse("t1", "unknown_agent").unwrap();
         assert_eq!(q.get_entry("t1").unwrap().unwrap().visible()["status"], json!("cancelled"));
         assert_eq!(q.get_dedupe_by_task("t1").unwrap().unwrap().status, "cancelled");
         std::fs::remove_dir_all(dir).ok();
@@ -471,8 +458,8 @@ mod tests {
             assert!(on_disk(&prompt), "a queued entry must survive a restart");
             match end {
                 "dispatched" => { q.commit_transfer(end, "x1", at, &wrapped(&prompt)).unwrap(); assert!(on_disk(&prompt)); q.mark_dispatched(end).unwrap(); }
-                "failed" => q.mark_failed(end, "unknown_agent").unwrap(),
-                "rejected" => { q.commit_transfer(end, "x2", at, &wrapped(&prompt)).unwrap(); q.reject_transfer(end, "unknown_agent").unwrap(); }
+                "failed" => q.refuse(end, "unknown_agent").unwrap(),
+                "rejected" => { q.commit_transfer(end, "x2", at, &wrapped(&prompt)).unwrap(); q.refuse(end, "unknown_agent").unwrap(); }
                 _ => { q.cancel_entry(end, at).unwrap(); }
             }
             assert!(!on_disk(&prompt), "{end} entry kept its prompt");

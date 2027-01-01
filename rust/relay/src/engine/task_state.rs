@@ -112,8 +112,21 @@ impl Engine {
         let entry = self.intake.cancel_entry(id, &now())?;
         if entry.as_ref().is_some_and(|e| e.status == "cancelled") {
             revoke_consumer_references(self, id);
+            self.changed.notify_all();
         }
         Ok(entry)
+    }
+
+    pub(super) fn refuse_stored(&self, id: &str, reason: &str) {
+        eprintln!("relay: stored task {id} refused: {reason}");
+        let _waiters = self.state.lock().unwrap();
+        revoke_consumer_references(self, id);
+        let _ = self.intake.refuse(id, reason);
+        self.changed.notify_all();
+    }
+
+    pub(super) fn stored_task(&self, id: &str) -> Option<Value> {
+        Some(self.intake.current_entry(id).ok()??.visible())
     }
 
     pub(super) fn cancel_stored_children(&self, parent: &mut Task) {
@@ -130,7 +143,10 @@ impl Engine {
         id: &str,
         wait_ms: u64,
     ) -> MutexGuard<'a, State> {
-        let open = |s: &mut State| s.tasks.get(id).is_some_and(|t| !terminal(&t.data));
+        let open = |s: &mut State| match s.tasks.get(id) {
+            Some(task) => !terminal(&task.data),
+            None => self.stored_task(id).is_some_and(|task| !terminal(&task)),
+        };
         let limit = Duration::from_millis(wait_ms);
         self.changed.wait_timeout_while(s, limit, open).unwrap().0
     }

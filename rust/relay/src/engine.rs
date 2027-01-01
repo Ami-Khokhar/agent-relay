@@ -270,19 +270,19 @@ fn make_room(s: &mut State, capacity: usize) -> bool {
     if s.tasks.len() < capacity {
         return true;
     }
-    let mut trees: HashMap<&str, (bool, usize)> = HashMap::new();
+    let mut trees: HashMap<&str, (bool, usize, Option<&str>)> = HashMap::new();
     for task in s.tasks.values() {
         if let Some(root) = task.data["rootTaskId"].as_str() {
-            let (ended, size) = trees.entry(root).or_insert((true, 0));
+            let (ended, size, last) = trees.entry(root).or_insert((true, 0, None));
             *ended &= terminal(&task.data) && !task.active;
             *size += 1;
+            *last = (*last).max(task.data["finishedAt"].as_str());
         }
     }
-    let created = |root| s.tasks.get(root).and_then(|t| t.data["createdAt"].as_str());
     let mut oldest: BinaryHeap<_> = trees
         .into_iter()
-        .filter(|(_, (ended, _))| *ended)
-        .map(|(root, (_, size))| Reverse((created(root), root, size)))
+        .filter(|(_, (ended, _, _))| *ended)
+        .map(|(root, (_, size, last))| Reverse((last, root, size)))
         .collect();
     let mut left = s.tasks.len();
     let mut dropped = HashSet::new();
@@ -943,10 +943,9 @@ fn strip_output(mut v: Value) -> Value {
     }
     v
 }
-fn waited(data: &Value, include: bool, ms: Option<u64>) -> Value {
-    let mut result = visible(data, include);
+fn waited(mut result: Value, ms: Option<u64>) -> Value {
     if let Some(ms) = ms {
-        if !terminal(data) {
+        if !terminal(&result) {
             result["waitExpired"] = json!(true);
             result["waitedMs"] = json!(ms);
             result["hint"]=json!("The wait expired before the task finished. Call wait_task again with the same taskId, or repeat this request.");
@@ -1073,9 +1072,7 @@ impl Engine {
                         // like an ordinarily queued entry; a restart must not
                         // bypass revocation, cancellation or compatibility.
                         if let Some(reason) = self.intake_reject_reason(&entry) {
-                            eprintln!("relay: committed intake transfer {task_id} rejected: {reason}");
-                            revoke_consumer_references(self, &task_id);
-                            let _ = self.intake.reject_transfer(&task_id, &reason);
+                            self.refuse_stored(&task_id, &reason);
                             continue;
                         }
                         match self.adopt_entry(&entry) {
@@ -1091,9 +1088,7 @@ impl Engine {
         let entries = self.intake.list_queued(1000).unwrap_or_default();
         for entry in entries {
             if let Some(reason) = self.intake_reject_reason(&entry) {
-                eprintln!("relay: intake entry {} rejected: {}", entry.task_id, reason);
-                revoke_consumer_references(self, &entry.task_id);
-                let _ = self.intake.mark_failed(&entry.task_id, &reason);
+                self.refuse_stored(&entry.task_id, &reason);
                 continue;
             }
             let transfer_id = uuid::Uuid::new_v4().to_string();
@@ -2255,7 +2250,7 @@ impl Engine {
                     .tasks
                     .get(&id)
                     .map_or((404, json!({"error":"unknown_task"})), |t| {
-                        (200, waited(&t.data, false, Some(ms)))
+                        (200, waited(visible(&t.data, false), Some(ms)))
                     });
             }
             return (202, accepted);
@@ -2310,32 +2305,27 @@ impl Engine {
             let cancel_request = (cancel && method == "POST") || (!cancel && method == "DELETE");
             let _dispatch = cancel_request.then(crate::session_resume::lock_dispatch);
             let mut s = self.state.lock().unwrap();
-            if !s.tasks.contains_key(id) {
-                return match self.intake.current_entry(id) {
+            if let Some(task) = s.tasks.get(id) {
+                if worker_id.as_ref().is_some_and(|parent| task.data["parentTaskId"] != *parent) {
+                    return (403, json!({"error":"forbidden"}));
+                }
+            } else {
+                match self.intake.current_entry(id) {
                     Ok(Some(entry)) => {
                         if worker_id.as_ref().is_some_and(|w| entry.request()["parentTaskId"] != *w) {
-                            (403, json!({"error":"forbidden"}))
-                        } else if cancel_request {
-                            match self.cancel_stored(id) {
+                            return (403, json!({"error":"forbidden"}));
+                        }
+                        if cancel_request {
+                            return match self.cancel_stored(id) {
                                 Ok(Some(cancelled)) if cancelled.status == "cancelled" => (200, cancelled.visible()),
                                 Ok(_) => (200, entry.visible()),
                                 Err(m) => (500, json!({"error":"intake_unavailable","message":m})),
-                            }
-                        } else if !cancel && method == "GET" {
-                            (200, entry.visible())
-                        } else {
-                            (404, json!({"error":"not_found"}))
+                            };
                         }
                     }
-                    Ok(None) => (404, json!({"error":"unknown_task"})),
-                    Err(m) => (500, json!({"error":"intake_unavailable","message":m})),
-                };
-            }
-            if worker_id
-                .as_ref()
-                .is_some_and(|parent| s.tasks[id].data["parentTaskId"] != *parent)
-            {
-                return (403, json!({"error":"forbidden"}));
+                    Ok(None) => return (404, json!({"error":"unknown_task"})),
+                    Err(m) => return (500, json!({"error":"intake_unavailable","message":m})),
+                }
             }
             if cancel_request {
                 let order = subtree_ids(&s, id);
@@ -2384,17 +2374,14 @@ impl Engine {
                     s = self.wait_for_end(s, id, ms);
                 }
                 let include_output = !query.get("includeOutput").is_some_and(|v| v == "false");
-                return s
-                    .tasks
-                    .get(id)
-                    .map_or((404, json!({"error":"unknown_task"})), |t| {
-                        let v = waited(
-                            &t.data,
-                            query.get("includeInput").is_some_and(|v| v == "true"),
-                            query.get("waitMs").and_then(|v| v.parse().ok()),
-                        );
-                        (200, if include_output { v } else { strip_output(v) })
-                    });
+                let include_input = query.get("includeInput").is_some_and(|v| v == "true");
+                let found = match s.tasks.get(id) {
+                    Some(task) => Some(visible(&task.data, include_input)),
+                    None => self.stored_task(id),
+                };
+                let Some(found) = found else { return (404, json!({"error":"unknown_task"})) };
+                let v = waited(found, query.get("waitMs").and_then(|v| v.parse().ok()));
+                return (200, if include_output { v } else { strip_output(v) });
             }
         }
         (404, json!({"error":"not_found"}))
@@ -2813,6 +2800,67 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
     #[test]
+    fn a_waiter_hears_how_a_held_task_ended() {
+        let dir = std::env::temp_dir().join(format!("relay-held-wait-{}", uuid::Uuid::new_v4()));
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let agents = ["echo", "gone"].map(|id| json!({"id":id,"type":"command","command":"/bin/cat"}));
+        let engine = Engine::new(agents.to_vec(), journal, &dir).unwrap();
+        for worker in ["parent", "stranger"] {
+            let mut running = task_with(worker, worker, "running", true, json!({"agentId":"echo"}));
+            running.token = Some(worker.to_owned());
+            engine.state.lock().unwrap().tasks.insert(worker.into(), running);
+        }
+        let hold = |agent: &str| {
+            engine.update_gate.lock().barrier = Some(json!({"transactionId":"tx1"}));
+            let (status, held) = engine.route("POST", "/v1/tasks", &BTreeMap::new(), json!({"agentId":agent,"input":"hi"}), None);
+            assert_eq!((status, &held["durableQueued"]), (202, &json!(true)), "{held}");
+            format!("/v1/tasks/{}", held["id"].as_str().unwrap())
+        };
+        let wait = |ms: u64| BTreeMap::from([("waitMs".to_owned(), ms.to_string())]);
+        let heard_after = |path: &str, end: &dyn Fn()| {
+            let waiter = std::thread::spawn({
+                let (engine, path, wait) = (engine.clone(), path.to_owned(), wait(20_000));
+                move || engine.route("GET", &path, &wait, json!({}), None).1
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!waiter.is_finished());
+            let since = Instant::now();
+            end();
+            let task = waiter.join().unwrap();
+            assert!(since.elapsed() < Duration::from_secs(5), "{:?}", since.elapsed());
+            task
+        };
+        let release = || {
+            engine.update_gate.lock().barrier = None;
+            engine.drain_intake();
+        };
+
+        let held = hold("echo");
+        let (status, still_held) = engine.route("GET", &held, &wait(50), json!({}), None);
+        assert_eq!(
+            (status, &still_held["status"], &still_held["waitExpired"], &still_held["inputChars"]),
+            (200, &json!("queued"), &json!(true), &json!(2))
+        );
+        let began = Instant::now();
+        assert_eq!(engine.route("GET", &held, &wait(5000), json!({}), Some("stranger")).0, 403);
+        assert_eq!(engine.route("GET", &held, &wait(0), json!({}), None).0, 400);
+        assert!(began.elapsed() < Duration::from_secs(1));
+        let cancelled = heard_after(&held, &|| {
+            engine.route("DELETE", &held, &BTreeMap::new(), json!({}), None);
+        });
+        assert_eq!(cancelled["status"], "cancelled");
+
+        let ended = heard_after(&hold("echo"), &release);
+        assert!(terminal(&ended) && ended["startedAt"].is_string(), "{ended}");
+
+        let held = hold("gone");
+        engine.set_agents(agents[..1].to_vec());
+        let refused = heard_after(&held, &release);
+        assert_eq!([&refused["status"], &refused["failure"]], [&json!("failed"), &json!("unknown_agent")]);
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
     fn normal_retry_crosses_restart_through_durable_dedupe() {
         let dir = std::env::temp_dir().join(format!("relay-dedupe-restart-{}", uuid::Uuid::new_v4()));
         let agents = || vec![json!({"id":"echo","type":"command","command":"/bin/true"})];
@@ -3176,6 +3224,21 @@ mod tests {
         assert_eq!(ids(&s), ["1", "5"]);
         assert!(!make_room(&mut s, 2));
         assert_eq!((ids(&s), s.queue.len()), (vec!["1", "5"], 1));
+    }
+    #[test]
+    fn the_result_that_ended_last_is_dropped_last() {
+        let ended = |id: &str, at: &str| task_with(id, id, "completed", false, json!({"finishedAt":at}));
+        let child = task_with("2-child", "2", "completed", false, json!({"finishedAt":"2027-01-01T04"}));
+        let mut s = stored(vec![
+            ended("1", "2027-01-01T05"),
+            ended("2", "2027-01-01T02"),
+            child,
+            ended("3", "2027-01-01T03"),
+        ]);
+        assert!(make_room(&mut s, 4));
+        assert_eq!(ids(&s), ["1", "2", "2-child"]);
+        assert!(make_room(&mut s, 2));
+        assert_eq!(ids(&s), ["1"]);
     }
     #[test]
     fn team_local_task_records_real_spawned_process_group() {
