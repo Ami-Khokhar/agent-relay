@@ -961,12 +961,15 @@ mod tests {
     fn non_utf8_changed_path_fails_closed() {
         use std::os::unix::ffi::OsStringExt;
         let f = fixture();
-        let name = std::ffi::OsString::from_vec(b"bad-\xff.key".to_vec());
-        fs::write(f.target.join(&name), "secret").unwrap();
+        let blob = sh(&f.target, &["rev-parse", "HEAD:.env"]);
+        let mut staged = format!("100644,{blob},").into_bytes();
+        staged.extend(b"bad-\xff.key");
         let status = std::process::Command::new("git").current_dir(&f.target)
-            .arg("add").arg(&name).status().unwrap();
+            .args(["update-index", "--add", "--cacheinfo"])
+            .arg(std::ffi::OsString::from_vec(staged)).status().unwrap();
         assert!(status.success());
-        assert!(capture(&f.state, "run-1", &f.target, "periodic", &opts(1000.0)).is_err());
+        let refused = capture(&f.state, "run-1", &f.target, "periodic", &opts(1000.0)).unwrap_err();
+        assert_eq!(refused.1["message"], "git output is not UTF-8");
         assert!(list(&f.state, "run-1").unwrap().is_empty());
         fs::remove_dir_all(&f.root).unwrap();
     }
