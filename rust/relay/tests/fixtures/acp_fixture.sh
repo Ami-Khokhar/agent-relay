@@ -5,6 +5,7 @@
 # to <mode>. Every mode waits for stdin EOF or the parent's kill.
 # The hold_stdout modes first start two descendants that keep stdout open: one in
 # this process group (<pid-file>.holder) and one outside it (<pid-file>.detached).
+# The leave_group mode ignores SIGTERM and moves itself to the client's process group.
 set -eu
 pidfile=$1
 mode=$2
@@ -47,6 +48,10 @@ case "$mode" in
     printf 'not json\n'
     ;;
   timeout|hold_stdout_timeout)
+    ;;
+  leave_group)
+    trap '' TERM
+    exec perl -e 'setpgrp(0, getpgrp(getppid())) or die; $| = 1; print "{\"jsonrpc\":\"2.0\",\"id\":$ARGV[0],\"result\":{\"protocolVersion\":1}}\n"; sleep 60' "$id"
     ;;
   exit_after_init|hold_stdout_exit)
     printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"

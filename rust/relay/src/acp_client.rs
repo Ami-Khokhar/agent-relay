@@ -224,9 +224,11 @@ fn kill_group(pid: u32) {
     unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL); }
 }
 
-/// Kill the child's process group and reap the child. The wait is bounded: the
-/// kernel can hold a killed child, for example while it closes a terminal.
+/// Kill the child, even if it left its process group, and that group. Then reap
+/// the child. The wait is bounded: the kernel can hold a killed child, for
+/// example while it closes a terminal.
 fn kill_and_wait_child(child: &mut Child) {
+    let _ = child.kill();
     kill_group(child.id());
     let deadline = Instant::now() + KILL_WAIT;
     while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
@@ -773,6 +775,17 @@ mod tests {
         assert_eq!(init_count(), 1);
         assert!(code != -1);
         assert_eq!(session.terminate_and_reap(), code);
+    }
+
+    #[test]
+    fn a_child_that_left_its_process_group_is_still_killed_on_close() {
+        let dir = TempDir::new("leave_group");
+        let (mut command, pidfile) = fixture_command(&dir.0, "leave_group");
+        let session = AcpSession::start(&mut command, Duration::from_secs(5)).unwrap();
+        let pid = session.pid() as libc::pid_t;
+        assert_ne!(unsafe { libc::getpgid(pid) }, pid, "the fixture did not leave its group");
+        assert_eq!(session.terminate_and_reap(), 128 + libc::SIGKILL);
+        assert_child_gone(&pidfile);
     }
 
     #[test]

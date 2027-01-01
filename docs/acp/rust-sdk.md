@@ -49,7 +49,7 @@ accepts only version `1`.
 under `/bin/sh`, records its PID and request, answers from a scripted mode and
 waits for stdin EOF. It uses no harness, network or provider. On every exit
 path the client closes the child's stdin, gives it a 500 ms grace period, then
-kills its process group and reaps it. On timeout it kills and reaps before
+kills it with its process group and reaps it. On timeout it kills and reaps before
 returning. Then it stops and joins the reply reader.
 
 Cleanup never waits for stdout EOF, because a descendant can hold stdout open
@@ -82,7 +82,8 @@ responses leaving every optional capability `Unknown`; unsupported version
 absence after each path. Persistent-session tests cover a live child after
 initialize, explicit close/reap, a child that exits after initialize with no
 replay, and failed initialization cleanup. Both clients are tested with
-descendants that hold stdout open, inside and outside the process group.
+descendants that hold stdout open, inside and outside the process group, and the
+persistent client with a child that left its own group.
 `rust/relay/tests/session_service_acp.rs` covers the service's explicit `--acp-agent` gate, detach/reattach, owner and
 workspace refusal, dead-child reporting, close/stop reap, clean shutdown, and
 repeated close, exit and timeout cycles with such descendants. Not exercised: a
