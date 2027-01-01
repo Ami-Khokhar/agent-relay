@@ -6,9 +6,13 @@ to work in the repo. [GLOSSARY.md](GLOSSARY.md) defines the terms.
 
 ## What it is for
 
-Agent Relay is a local service that gives several coding agents one shared place to work.
-Claude, Codex, pi, OpenCode and others can share context, talk to each other and split work
-there. The owner does not carry messages between them.
+Agent Relay is an environment that enables agents to work together better, and enables people to
+work better with agents. It is a local service with one shared place for both.
+
+- **For agents:** Claude, Codex, pi, OpenCode and others share context, talk to each other and
+  split work there.
+- **For people:** they do not carry messages between agents. They see what is done, what is stuck
+  and what needs a decision.
 
 Relay holds the tasks, messages, decisions and permissions. The agents do the thinking. Their
 own tools run the work.
