@@ -5,8 +5,8 @@ use the standard library. Integration tests need Git, temporary files, child
 processes and loopback sockets. Use synthetic fixtures and leave installed
 services alone.
 
-Use [verify-work](../.agents/skills/verify-work/SKILL.md) to check the
-requested outcome and product quality before delivery.
+Use [verify-work](../.agents/skills/verify-work/SKILL.md) to judge whether a
+change is good, and not only correct, before you build it and before delivery.
 
 ## First feedback
 
@@ -149,7 +149,7 @@ stay required when the change touches what Python still owns or shares:
 
 Report the exact command, the observed behavior or output, pass/fail counts,
 and every skip or gap (platform, missing binary, unverified environment) so a
-reviewer can judge the evidence. See [verify-work](../.agents/skills/verify-work/SKILL.md).
+reviewer can judge the evidence.
 
 ## Where to start
 
