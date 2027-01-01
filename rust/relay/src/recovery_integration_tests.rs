@@ -124,7 +124,7 @@ fn worktree_snapshot_expiry_drives_one_deduped_lead_loss_reminder() {
     assert_eq!(status, 201, "{created}");
     let run = created["team"]["id"].as_str().unwrap().to_owned();
     let agent = json!({"cwd": source.to_string_lossy()});
-    let (worktree, _branch) = crate::team_worktree::provision(
+    let (worktree, branch) = crate::team_worktree::provision(
         &state,
         &run,
         "worker",
@@ -136,6 +136,10 @@ fn worktree_snapshot_expiry_drives_one_deduped_lead_loss_reminder() {
     )
     .unwrap();
     fs::write(worktree.join("work.txt"), "edited").unwrap();
+    let db = rusqlite::Connection::open(state.join("teams.sqlite3")).unwrap();
+    db.execute("INSERT INTO attempts(id,run_id,assignment_id,assignment_revision,request_id,prompt,purpose,status,created,updated,outcome) VALUES('attempt-1',?1,'assignment-1',1,'req','p','implementation','failed',0,0,'failed')", [&run]).unwrap();
+    db.execute("INSERT INTO dispatch_provenance(run_id,assignment_id,assignment_revision,source_repo,branch,worktree,created) VALUES(?1,'assignment-1',1,?2,?3,?4,0)", rusqlite::params![run, source.to_string_lossy(), branch, worktree.to_string_lossy()]).unwrap();
+    drop(db);
 
     let snapshot = crate::team_snapshot::capture_for_event(
         &state,

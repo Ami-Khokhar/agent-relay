@@ -27,6 +27,29 @@ class TeamDeliveryTests(unittest.TestCase):
             self.assertTrue(store.finish_delivery(run, event, 'worker-b', receipt, 'ack'))
             self.assertEqual(store.delivery_items('worker-b'), [])
 
+    def test_pending_item_status_follows_thread_conclusion(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, 'team.db')
+            store, run = team(path)
+            opened = store.post_message(run, 'lead', 'worker-b', 'Review')
+            other = store.post_message(run, 'lead', 'worker-b', 'Unrelated')
+            store.conclude(run, 'lead', opened, 'Looks good', 'Checked the change')
+            items = {item['id']: item['status'] for item in store.delivery_items('worker-b')}
+            self.assertEqual(items[opened], 'concluded')
+            self.assertEqual(items[other], 'open')
+
+    def test_peek_limit_keeps_the_oldest_pending_items(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, 'team.db')
+            store, run = team(path)
+            first = store.post_message(run, 'lead', 'worker-b', 'First')
+            second = store.post_message(run, 'lead', 'worker-b', 'Second')
+            third = store.post_message(run, 'lead', 'worker-b', 'Third')
+            limited = store.delivery_items('worker-b', 2)
+            self.assertEqual([item['id'] for item in limited], [first, second])
+            self.assertEqual([item['id'] for item in store.delivery_items('worker-b')],
+                             [first, second, third])
+
     def test_migration_and_native_ack(self):
         with tempfile.TemporaryDirectory() as root:
             path = os.path.join(root, 'team.db')

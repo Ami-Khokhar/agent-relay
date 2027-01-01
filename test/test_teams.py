@@ -398,3 +398,15 @@ class TeamTests(unittest.TestCase):
     events = [event for event in store.get_run(rid)["events"] if event["kind"] == "resume_blocked"]
     self.assertEqual(len(events), 1)
     self.assertEqual(json.loads(events[0]["body"])["reason"], "checkpoint_missing")
+
+ def test_secondary_indexes_are_created_and_used_by_planner(self):
+  with tempfile.TemporaryDirectory() as root:
+   path = os.path.join(root, "teams.sqlite3")
+   store, run = team(path)
+   store.post_message(run, "lead", "worker-b", "hello")
+   with sqlite3.connect(path) as db:
+    names = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    for expected in ("events_run_seq", "events_conclusion_thread", "deliveries_recipient_pending", "assignments_run", "attempts_run", "artifacts_run"):
+     self.assertIn(expected, names)
+    plan = " ".join(r[3] for r in db.execute("EXPLAIN QUERY PLAN SELECT * FROM events WHERE run_id=? ORDER BY seq", (run,)))
+    self.assertIn("events_run_seq", plan)

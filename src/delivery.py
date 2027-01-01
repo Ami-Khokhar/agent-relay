@@ -18,7 +18,7 @@ def request(store, action, body):
             raise ValueError('Invalid limit or fields')
         if isinstance(lease, bool) or not isinstance(lease, int) or not 2 <= lease <= 300:
             raise ValueError('Invalid lease')
-        items = store.delivery_items(recipient) + artifact_store.delivery_items('@' + recipient)
+        items = store.delivery_items(recipient, None if action == 'claim' else limit) + artifact_store.delivery_items('@' + recipient)
         items.sort(key=lambda item: (item['created'], item['surface'], str(item['id'])))
         result = []
         for item in items:

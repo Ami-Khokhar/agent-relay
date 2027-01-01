@@ -1,6 +1,45 @@
 use rusqlite::{Connection, OpenFlags};
 use std::{path::Path, time::Duration};
 
+const SECONDARY_INDEXES: &[(&str, &str, &[&str], &str)] = &[
+    (
+        "events",
+        "events_run_seq",
+        &["run_id", "seq"],
+        "CREATE INDEX IF NOT EXISTS events_run_seq ON events(run_id, seq)",
+    ),
+    (
+        "events",
+        "events_conclusion_thread",
+        &["run_id", "thread_id", "kind"],
+        "CREATE INDEX IF NOT EXISTS events_conclusion_thread ON events(run_id, thread_id) WHERE kind='conclusion' AND thread_id IS NOT NULL",
+    ),
+    (
+        "deliveries",
+        "deliveries_recipient_pending",
+        &["recipient", "event_id", "acknowledged"],
+        "CREATE INDEX IF NOT EXISTS deliveries_recipient_pending ON deliveries(recipient, event_id) WHERE acknowledged IS NULL",
+    ),
+    (
+        "assignments",
+        "assignments_run",
+        &["run_id", "updated", "id"],
+        "CREATE INDEX IF NOT EXISTS assignments_run ON assignments(run_id, updated, id)",
+    ),
+    (
+        "attempts",
+        "attempts_run",
+        &["run_id", "created", "id"],
+        "CREATE INDEX IF NOT EXISTS attempts_run ON attempts(run_id, created, id)",
+    ),
+    (
+        "artifacts",
+        "artifacts_run",
+        &["run_id", "created", "id"],
+        "CREATE INDEX IF NOT EXISTS artifacts_run ON artifacts(run_id, created, id)",
+    ),
+];
+
 fn open(path: impl AsRef<Path>, mode: OpenFlags) -> rusqlite::Result<Connection> {
     let db = Connection::open_with_flags(path, mode | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
     db.busy_timeout(Duration::from_secs(10))?;
@@ -15,7 +54,22 @@ pub fn open_write(path: impl AsRef<Path>) -> rusqlite::Result<Connection> {
     let db = open(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     ensure_event_columns(&db)?;
     ensure_attempt_columns(&db)?;
+    ensure_indexes(&db)?;
     Ok(db)
+}
+
+fn table_columns(db: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = db.prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    rows.collect()
+}
+
+fn index_exists(db: &Connection, name: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+        [name],
+        |r| r.get(0),
+    )
 }
 
 /// Additive, idempotent migration for attempt identity (#878). Old rows keep
@@ -33,13 +87,23 @@ fn ensure_attempt_columns(db: &Connection) -> rusqlite::Result<()> {
     if !exists {
         return Ok(());
     }
+    let current = table_columns(db, "attempts")?;
+    let already_migrated = [
+        "worker",
+        "authorization_generation",
+        "outcome",
+        "replaces_attempt_id",
+        "superseded_at",
+    ]
+    .iter()
+    .all(|name| current.iter().any(|c| c == name))
+        && index_exists(db, "attempts_one_successor")?;
+    if already_migrated {
+        return Ok(());
+    }
     db.execute_batch("BEGIN IMMEDIATE")?;
     let result = (|| {
-        let columns: Vec<String> = {
-            let mut stmt = db.prepare("SELECT name FROM pragma_table_info('attempts')")?;
-            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            rows.collect::<Result<_, _>>()?
-        };
+        let columns = table_columns(db, "attempts")?;
         let has = |name: &str| columns.iter().any(|c| c == name);
         if !has("worker") {
             db.execute("ALTER TABLE attempts ADD COLUMN worker TEXT", [])?;
@@ -105,6 +169,10 @@ fn ensure_event_columns(db: &Connection) -> rusqlite::Result<()> {
     if !exists {
         return Ok(());
     }
+    let current = table_columns(db, "events")?;
+    if current.iter().any(|c| c == "request_kind") && current.iter().any(|c| c == "reply_to") {
+        return Ok(());
+    }
     db.execute_batch("BEGIN IMMEDIATE")?;
     let result = (|| {
         for name in ["request_kind", "reply_to"] {
@@ -122,6 +190,44 @@ fn ensure_event_columns(db: &Connection) -> rusqlite::Result<()> {
              AND kind IN ('question','request','blocker','review_request')",
             [],
         )?;
+        Ok::<(), rusqlite::Error>(())
+    })();
+    match result {
+        Ok(()) => db.execute_batch("COMMIT"),
+        Err(e) => {
+            let _ = db.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+fn ensure_indexes(db: &Connection) -> rusqlite::Result<()> {
+    let count: i64 = db.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('events_run_seq','events_conclusion_thread','deliveries_recipient_pending','assignments_run','attempts_run','artifacts_run')",
+        [],
+        |r| r.get(0),
+    )?;
+    if count as usize == SECONDARY_INDEXES.len() {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    for &(table, name, req_cols, ddl) in SECONDARY_INDEXES {
+        if index_exists(db, name)? {
+            continue;
+        }
+        let cols = table_columns(db, table)?;
+        if !cols.is_empty() && req_cols.iter().all(|req| cols.iter().any(|c| c == req)) {
+            missing.push(ddl);
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    db.execute_batch("BEGIN IMMEDIATE")?;
+    let result = (|| {
+        for ddl in missing {
+            db.execute(ddl, [])?;
+        }
         Ok::<(), rusqlite::Error>(())
     })();
     match result {
@@ -242,6 +348,47 @@ mod tests {
         symlink(&target, &link).unwrap();
         assert!(open_read(&link).is_err());
         assert!(open_write(&link).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn write_open_creates_secondary_indexes_and_skips_write_lock_when_current() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("teams.sqlite3");
+        {
+            let db = Connection::open(&path).unwrap();
+            db.execute_batch(include_str!("team_schema.sql")).unwrap();
+            for &(_, name, _, _) in SECONDARY_INDEXES {
+                db.execute(&format!("DROP INDEX IF EXISTS {name}"), []).unwrap();
+            }
+        }
+        let db = open_write(&path).unwrap();
+        for &(_, name, _, _) in SECONDARY_INDEXES {
+            assert!(index_exists(&db, name).unwrap(), "missing index {name}");
+        }
+        let plan: String = db
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT * FROM events WHERE run_id='r1' ORDER BY seq",
+                [],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("events_run_seq"), "unexpected plan: {plan}");
+
+        // Hold an exclusive write lock on a second connection with zero busy timeout
+        // on the probe connection: current schema open_write must not start a write tx.
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let probe = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+        probe.busy_timeout(Duration::from_millis(0)).unwrap();
+        ensure_event_columns(&probe).unwrap();
+        ensure_attempt_columns(&probe).unwrap();
+        ensure_indexes(&probe).unwrap();
+        writer.execute_batch("ROLLBACK").unwrap();
+        drop(probe);
+        drop(writer);
+        drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

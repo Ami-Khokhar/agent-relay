@@ -2,9 +2,12 @@
 
 Local runtime that lets one owner delegate new tasks across coding-agent
 harnesses, keep addressed team and artifact messages, and retain authority over
-assignment, consent, and updates. Python in `src/` is the full relay on `main`.
-The native binary in `rust/relay/` is an opt-in client and daemon, not a drop-in
-replacement. `rust/` is the separate artifact daemon `artifactd`.
+assignment, consent, and updates. Fresh installs on Linux and macOS use the Rust
+relay in `rust/relay/`. Install it with `bash scripts/install-service.sh`.
+Python in `src/` remains the compatibility relay for existing Python installs
+and for new installs that use `bash scripts/install-service.sh --python`.
+The artifact daemon `artifactd`, built from `rust/Cargo.toml` and `rust/src/`,
+is a separate service from the relay.
 
 Non-goals: resume a native harness session by default, public bind without an
 explicit operator choice, silent update activation, and treating a comment as a
@@ -12,17 +15,22 @@ substitute for a type, test, or lint.
 
 ## Ownership
 
-| Surface | Owner | Verify |
-|---|---|---|
-| Tasks, queue, adapters, pressure | `src/server.py`, `src/cli.py` | `python3 scripts/verify.py core` |
-| MCP | `src/mcp_server.py`, `src/mcp_skills.py` | `python3 scripts/verify.py mcp` |
-| Teams, worktrees, wake | `src/teams.py`, `src/team_*.py` | `python3 scripts/verify.py teams` |
-| Inbox / delivery | `src/delivery.py`, `src/inbox_cli.py` | `python3 scripts/verify.py delivery` |
-| Artifacts | `src/artifact_*.py`, `rust/` | `python3 scripts/verify.py artifacts` and `cargo test --locked --manifest-path rust/Cargo.toml` |
-| Console | `src/owner_console.py`, `src/console/` | `python3 scripts/verify.py doorway` and `node test/overlay.test.cjs` |
-| Doorway | `src/funnel_doorway.py`, `src/doorway_*.py` | `python3 scripts/verify.py doorway` |
-| Updater | `src/safe_update.py`, `src/update_*.py` | `python3 scripts/verify.py updates` |
-| Native relay | `rust/relay/` | `python3 scripts/verify.py native` after `cargo build --locked --manifest-path rust/relay/Cargo.toml` |
+| Surface | Rust | Python compatibility | Verify |
+|---|---|---|---|
+| CLI | `rust/relay/src/main.rs`, `rust/relay/src/client.rs` | `src/cli.py` | `cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay client::` and `python3 scripts/verify.py core` |
+| Tasks, queue, adapters, pressure | `rust/relay/src/engine.rs`, `rust/relay/src/tasks.rs`, `rust/relay/src/adapter.rs`, `rust/relay/src/pressure.rs` | `src/server.py` | `cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay engine::` and `python3 scripts/verify.py core` |
+| MCP | `rust/relay/src/mcp.rs`, `rust/relay/src/skills.rs` | `src/mcp_server.py`, `src/mcp_skills.py` | `cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay mcp::` and `python3 scripts/verify.py mcp` |
+| Teams, worktrees, wake | `rust/relay/src/teams.rs`, `rust/relay/src/team_*.rs` | `src/teams.py`, `src/team_*.py` | `cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay team_` and `python3 scripts/verify.py teams` |
+| Inbox and delivery | `rust/relay/src/delivery.rs` | `src/delivery.py`, `src/inbox_cli.py` | `cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay delivery::` and `python3 scripts/verify.py delivery` |
+| Artifacts | `artifactd` in `rust/src/`, and relay tools in `rust/relay/src/artifact_tools.rs` | `src/artifact_*.py` | `cargo test --locked --manifest-path rust/Cargo.toml` and `python3 scripts/verify.py artifacts` |
+| Console | `rust/relay/src/console_server.rs`, `rust/relay/src/console_data.rs` | `src/owner_console.py`, `src/console/` | `python3 rust/relay/tests/console.py`, `python3 scripts/verify.py doorway` and `node test/overlay.test.cjs` and `node test/console-trace.test.cjs` |
+| Doorway | `rust/relay/src/doorway_server.rs`, `rust/relay/src/doorway_dispatch.rs` | `src/funnel_doorway.py`, `src/doorway_*.py` | `python3 rust/relay/tests/parity.py -k DoorwayMcp` and `python3 scripts/verify.py doorway` |
+| Updater | `rust/relay/src/release_*.rs` | `src/safe_update.py`, `src/update_*.py` | `cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay release_activation::` and `python3 scripts/verify.py updates` |
+
+Build the relay with `cargo build --locked --manifest-path rust/relay/Cargo.toml`
+before running `python3 scripts/verify.py native` or the console and Doorway
+tests above. The console and Doorway tests read the checkout's default
+`rust/relay/target/debug/agent-relay`. Set `RELAY_NATIVE_BINARY` to use another binary.
 
 Cutover state lives in [decisions](docs/decisions.md) (`D079`, `D080`,
 `D081`). Do not assume native parity with Python.
@@ -39,12 +47,18 @@ Cutover state lives in [decisions](docs/decisions.md) (`D079`, `D080`,
 ## First change
 
 1. Check `git status -sb` and the intended PR base. Find the behavior in the
-   [development map](docs/development.md) and read its nearest test. Follow
-   [source](src/AGENTS.md) and [test](test/AGENTS.md) guidance when editing there.
+   ownership table or the [development map](docs/development.md) and read its
+   nearest test. Native CLI commands start in
+   [the Rust entry point](rust/relay/src/main.rs), and native MCP requests go to
+   [the Rust MCP server](rust/relay/src/mcp.rs). For Python changes, follow
+   [source guidance](src/AGENTS.md). Follow [test guidance](test/AGENTS.md)
+   when writing tests.
 2. From the repo root run `python3 scripts/verify.py fast`. Reproduce a single
    case with a file and a name, for example
    `python3 scripts/verify.py test/test_native_worker.py -k queued_registry`.
-   Native changes use `python3 scripts/verify.py native`.
+   For a native change, build with
+   `cargo build --locked --manifest-path rust/relay/Cargo.toml`, then run
+   `python3 scripts/verify.py native` and the owning Rust tests from the table.
 3. Cover the change with a failing behavior test. Run the owning group after
    editing, for example `python3 scripts/verify.py src/funnel_doorway.py`.
 4. Before shipping run `python3 scripts/ci_tests.py` and `git diff --check`.

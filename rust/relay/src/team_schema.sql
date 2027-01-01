@@ -8,3 +8,9 @@ CREATE TABLE IF NOT EXISTS deliveries(event_id TEXT NOT NULL, recipient TEXT NOT
 CREATE TABLE IF NOT EXISTS artifacts(id TEXT PRIMARY KEY, run_id TEXT NOT NULL, actor TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, uri TEXT NOT NULL, created REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS user_questions(event_id TEXT PRIMARY KEY, answer_event_id TEXT);
 CREATE TABLE IF NOT EXISTS dispatch_provenance(run_id TEXT NOT NULL, assignment_id TEXT NOT NULL, assignment_revision INTEGER NOT NULL, source_repo TEXT, base_commit TEXT, branch TEXT, worktree TEXT, after_seq INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL, PRIMARY KEY(run_id,assignment_id,assignment_revision));
+CREATE INDEX IF NOT EXISTS events_run_seq ON events(run_id, seq);
+CREATE INDEX IF NOT EXISTS events_conclusion_thread ON events(run_id, thread_id) WHERE kind='conclusion' AND thread_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS deliveries_recipient_pending ON deliveries(recipient, event_id) WHERE acknowledged IS NULL;
+CREATE INDEX IF NOT EXISTS assignments_run ON assignments(run_id, updated, id);
+CREATE INDEX IF NOT EXISTS attempts_run ON attempts(run_id, created, id);
+CREATE INDEX IF NOT EXISTS artifacts_run ON artifacts(run_id, created, id);

@@ -121,6 +121,128 @@ fn metadata(path: &Path, show_text: bool) -> Result<(Vec<Value>, Vec<Value>, Vec
     }
     Ok((teams, threads, tasks, questions))
 }
+fn optional_name(value: Option<String>) -> Value {
+    match value.filter(|item| crate::doorway_read::name(item)) {
+        Some(item) => json!(item),
+        None => Value::Null,
+    }
+}
+pub(crate) fn parse_after_seq(query: &str) -> Result<i64, String> {
+    let value = query
+        .strip_prefix("after_seq=")
+        .ok_or_else(|| "invalid_request".to_string())?;
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid_request".into());
+    }
+    value
+        .parse::<i64>()
+        .map_err(|_| "invalid_request".to_string())
+}
+/// Bounded read-only run events. Bodies stay out of this projection.
+pub(crate) fn run_trace(path: &Path, run_id: &str, after_seq: Option<i64>) -> Result<Value, String> {
+    if !crate::doorway_read::name(run_id) {
+        return Err("run not found".into());
+    }
+    let db = team_reader(path)?;
+    let run = db
+        .query_row(
+            "SELECT id,phase FROM runs WHERE id=?",
+            params![run_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .map_err(|_| "run not found")?;
+    if !crate::doorway_read::name(&run.0) || !crate::doorway_read::name(&run.1) {
+        return Err("run not found".into());
+    }
+    let mut stmt = db.prepare("SELECT a.id,a.run_id,a.participant_id,a.updated,a.dependencies, (SELECT status FROM attempts t WHERE t.assignment_id=a.id AND t.assignment_revision=a.revision ORDER BY t.updated DESC,t.id DESC LIMIT 1) FROM assignments a WHERE a.run_id=? ORDER BY a.updated DESC,a.id LIMIT 200").map_err(|_| "invalid assignments")?;
+    let rows = stmt.query_map(params![run_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, f64>(3)?, r.get::<_, String>(4)?, r.get::<_, Option<String>>(5)?))).map_err(|_| "invalid assignments")?;
+    let mut tasks = Vec::new();
+    for row in rows {
+        let (id, team, participant, updated, deps, status) = row.map_err(|_| "invalid assignments")?;
+        let dependencies: Vec<String> = serde_json::from_str(&deps).map_err(|_| "invalid dependencies")?;
+        if crate::doorway_read::name(&id) && crate::doorway_read::name(&team) && crate::doorway_read::name(&participant) {
+            tasks.push(json!({"id":id,"teamId":team,"participant":participant,"status":status.unwrap_or_else(|| "not_started".into()),"updatedAt":updated,"dependencies":dependencies}));
+        }
+    }
+    let mut ordered = Vec::new();
+    if let Some(cursor) = after_seq {
+        let mut stmt = db
+            .prepare("SELECT seq,id,kind,actor,recipient,thread_id,assignment_id,created FROM events WHERE run_id=? AND seq>? ORDER BY seq ASC LIMIT 201")
+            .map_err(|_| "invalid events")?;
+        let rows = stmt
+            .query_map(params![run_id, cursor], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, f64>(7)?,
+                ))
+            })
+            .map_err(|_| "invalid events")?;
+        for row in rows {
+            ordered.push(row.map_err(|_| "invalid events")?);
+        }
+    } else {
+        let mut stmt = db
+            .prepare("SELECT seq,id,kind,actor,recipient,thread_id,assignment_id,created FROM events WHERE run_id=? ORDER BY seq DESC LIMIT 201")
+            .map_err(|_| "invalid events")?;
+        let rows = stmt
+            .query_map(params![run_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, f64>(7)?,
+                ))
+            })
+            .map_err(|_| "invalid events")?;
+        for row in rows {
+            ordered.push(row.map_err(|_| "invalid events")?);
+        }
+    }
+    let truncated = ordered.len() > 200;
+    ordered.truncate(200);
+    if after_seq.is_none() {
+        ordered.reverse();
+    }
+    let mut events = Vec::new();
+    for (seq, id, kind, actor, recipient, thread, assignment, created) in ordered {
+        if !crate::doorway_read::name(&id) || !crate::doorway_read::name(&kind) {
+            continue;
+        }
+        let actor = actor
+            .filter(|item| crate::doorway_read::name(item))
+            .unwrap_or_else(|| "unknown".into());
+        events.push(json!({
+            "id": id,
+            "seq": seq,
+            "kind": kind,
+            "actor": actor,
+            "recipient": optional_name(recipient),
+            "threadId": optional_name(thread),
+            "assignmentId": optional_name(assignment),
+            "createdAt": created,
+            "source": "team"
+        }));
+    }
+    Ok(json!({
+        "runId": run.0,
+        "name": format!("Team {}", &run_id[..run_id.len().min(8)]),
+        "status": run.1,
+        "source": "team",
+        "truncated": truncated,
+        "tasks": tasks,
+        "events": events
+    }))
+}
 /// Returns no conversation text unless explicitly enabled by the caller.
 pub(crate) fn thread_messages(
     path: &Path,
@@ -248,7 +370,7 @@ mod tests {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         let path = dir.join("teams.sqlite3");
         let db = Connection::open(&path).unwrap();
-        db.execute_batch("CREATE TABLE runs(id TEXT,phase TEXT,updated INTEGER,closed INTEGER); CREATE TABLE events(seq INTEGER,id TEXT,run_id TEXT,thread_id TEXT,kind TEXT,actor TEXT,body TEXT); CREATE TABLE user_questions(event_id TEXT,answer_event_id TEXT); CREATE TABLE assignments(id TEXT,run_id TEXT,participant_id TEXT,updated REAL,dependencies TEXT,revision INTEGER); CREATE TABLE attempts(id TEXT,assignment_id TEXT,assignment_revision INTEGER,updated REAL,status TEXT); INSERT INTO runs VALUES('team1','running',1,0); INSERT INTO runs VALUES('done','complete',0,1); INSERT INTO events VALUES(5,'q-closed','done',NULL,'user_question','lead','too late'); INSERT INTO user_questions VALUES('q-closed',NULL); INSERT INTO assignments VALUES('task1','team1','worker',1,'[]',1); INSERT INTO events VALUES(1,'m1','team1','thread1','message','bad actor','hello'); INSERT INTO events VALUES(2,'m2','team1','thread1','conclusion','agent','done'); INSERT INTO events VALUES(3,'m3','team1','thread1','secret','agent','private'); INSERT INTO events VALUES(4,'q1','team1',NULL,'user_question','lead','sensitive question'); INSERT INTO user_questions VALUES('q1',NULL);").unwrap();
+        db.execute_batch("CREATE TABLE runs(id TEXT,phase TEXT,updated INTEGER,closed INTEGER); CREATE TABLE events(seq INTEGER,id TEXT,run_id TEXT,thread_id TEXT,kind TEXT,actor TEXT,recipient TEXT,assignment_id TEXT,body TEXT,created REAL); CREATE TABLE user_questions(event_id TEXT,answer_event_id TEXT); CREATE TABLE assignments(id TEXT,run_id TEXT,participant_id TEXT,updated REAL,dependencies TEXT,revision INTEGER); CREATE TABLE attempts(id TEXT,assignment_id TEXT,assignment_revision INTEGER,updated REAL,status TEXT); INSERT INTO runs VALUES('team1','running',1,0); INSERT INTO runs VALUES('done','complete',0,1); INSERT INTO events VALUES(5,'q-closed','done',NULL,'user_question','lead',NULL,NULL,'too late',5); INSERT INTO user_questions VALUES('q-closed',NULL); INSERT INTO assignments VALUES('task1','team1','worker',1,'[]',1); INSERT INTO events VALUES(1,'m1','team1','thread1','message','bad actor','agent',NULL,'hello',1); INSERT INTO events VALUES(2,'m2','team1','thread1','conclusion','agent',NULL,NULL,'done',2); INSERT INTO events VALUES(3,'m3','team1','thread1','secret','agent',NULL,NULL,'private',3); INSERT INTO events VALUES(4,'q1','team1',NULL,'user_question','lead',NULL,NULL,'sensitive question',4); INSERT INTO user_questions VALUES('q1',NULL); INSERT INTO events VALUES(6,'asg1','team1',NULL,'assignment','lead','worker','task1','private assignment',6);").unwrap();
         drop(db);
         let (teams, threads, tasks, questions) = metadata(&path, false).unwrap();
         assert_eq!(questions, [json!({"id":"q1","teamId":"team1"})]);
@@ -262,6 +384,36 @@ mod tests {
         let messages = thread_messages(&path, "team1", "thread1", true).unwrap();
         assert_eq!(messages["messages"].as_array().unwrap().len(), 2);
         assert_eq!(messages["messages"][0]["actor"], "unknown");
+        let trace = run_trace(&path, "team1", None).unwrap();
+        assert_eq!(trace["runId"], "team1");
+        assert_eq!(trace["source"], "team");
+        assert_eq!(trace["truncated"], false);
+        assert_eq!(trace["tasks"][0]["id"], "task1");
+        let events = trace["events"].as_array().unwrap();
+        assert_eq!(events.iter().map(|event| event["seq"].as_i64().unwrap()).collect::<Vec<_>>(), vec![1, 2, 3, 4, 6]);
+        assert_eq!(events[0]["actor"], "unknown");
+        assert_eq!(events[4]["assignmentId"], "task1");
+        assert_eq!(events[4]["recipient"], "worker");
+        let encoded = trace.to_string();
+        assert!(!encoded.contains("hello"));
+        assert!(!encoded.contains("private assignment"));
+        assert!(!encoded.contains("sensitive question"));
+        let delta = run_trace(&path, "team1", Some(3)).unwrap();
+        let delta_seqs = delta["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| event["seq"].as_i64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(delta_seqs, vec![4, 6]);
+        let empty = run_trace(&path, "team1", Some(6)).unwrap();
+        assert_eq!(empty["events"].as_array().unwrap().len(), 0);
+        assert_eq!(parse_after_seq("after_seq=0").unwrap(), 0);
+        assert_eq!(parse_after_seq("after_seq=42").unwrap(), 42);
+        for bad in ["", "after_seq=", "after_seq=-1", "after_seq=abc", "foo=1", "after_seq=1&after_seq=2"] {
+            assert!(parse_after_seq(bad).is_err(), "{bad} should fail");
+        }
+        assert!(run_trace(&path, "missing", None).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 }

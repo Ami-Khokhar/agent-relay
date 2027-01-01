@@ -5,6 +5,7 @@ from fnmatch import fnmatchcase
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -150,24 +151,55 @@ def check_schema(root):
     return []
 
 
-def native_binary():
+def native_target_dir():
+    target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "rust/relay/target")
+    return target if target.is_absolute() else ROOT / target
+
+
+def prepare_native_binary():
     override = os.environ.get("AGENT_RELAY_NATIVE_BIN")
     if override:
         path = Path(override)
-        return path if path.is_file() else None
-    target_dir = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "rust/relay/target"))
-    path = target_dir / "debug" / "agent-relay"
-    return path if path.is_file() else None
+        if not path.is_file():
+            print(
+                f"native relay binary missing: AGENT_RELAY_NATIVE_BIN={override} is not a file. "
+                f"Fix the path, or unset it to rebuild the checkout-local binary with {NATIVE_BUILD}",
+                file=sys.stderr,
+            )
+            return None
+        print(f"native binary: {path.resolve()} (explicit AGENT_RELAY_NATIVE_BIN; checkout freshness not established)", flush=True)
+        return path
+    target = native_target_dir()
+    binary = target / "debug" / "agent-relay"
+    command = [*NATIVE_BUILD.split(), "--bin", "agent-relay"]
+    try:
+        build = subprocess.run(command, cwd=ROOT, env={**os.environ, "CARGO_TARGET_DIR": str(target)},
+                               capture_output=True, text=True)
+        detail = (build.stderr or build.stdout).strip()
+        failed = build.returncode != 0
+    except OSError as exc:
+        detail, failed = str(exc), True
+    if failed:
+        print(
+            f"native rebuild failed; refusing to smoke-test the existing binary {binary}\n{detail}\n"
+            f"fix the build, then rerun: CARGO_TARGET_DIR={target} {NATIVE_BUILD}",
+            file=sys.stderr,
+        )
+        return None
+    if not binary.is_file():
+        print(
+            f"native rebuild finished but {binary} does not exist; refusing to smoke-test another binary\n"
+            f"rerun: CARGO_TARGET_DIR={target} {NATIVE_BUILD}",
+            file=sys.stderr,
+        )
+        return None
+    print(f"native binary: {binary} (rebuilt from this checkout; freshness established)", flush=True)
+    return binary
 
 
 def run_native(pattern):
-    binary = native_binary()
+    binary = prepare_native_binary()
     if binary is None:
-        print(
-            "native relay binary missing: build a checkout-local debug binary with "
-            f"`{NATIVE_BUILD}` (or set AGENT_RELAY_NATIVE_BIN / CARGO_TARGET_DIR)",
-            file=sys.stderr,
-        )
         return 1
     env = {
         **os.environ,
@@ -229,12 +261,78 @@ def modules(target):
     return names
 
 
+def changed_checks(raw):
+    """Return recommended commands for one repository-relative changed path."""
+    path = Path(raw)
+    if path.is_absolute():
+        try:
+            raw = path.resolve().relative_to(ROOT).as_posix()
+        except ValueError:
+            return []
+    path = os.path.normpath(raw).replace(os.sep, "/")
+    if path == ".." or path.startswith("../") or not raw:
+        return []
+
+    def under(*prefixes):
+        return any(path == prefix or path.startswith(prefix + "/") for prefix in prefixes)
+
+    relay = [
+        "cargo test --locked --manifest-path rust/relay/Cargo.toml",
+        NATIVE_BUILD,
+        "python3 scripts/verify.py native",
+    ]
+    artifact = ["cargo test --locked --manifest-path rust/Cargo.toml"]
+    if under("rust/relay"):
+        return relay
+    if path in ("rust", "rust/build_revision.rs"):
+        return relay + artifact
+    if path in ("rust/Cargo.toml", "rust/Cargo.lock", "rust/build.rs"):
+        return artifact
+    if under("rust/src", "rust/tests"):
+        return artifact
+    if under("skills/agent-relay", "src/console", "src/team_board") or path == "pyproject.toml":
+        if path.startswith("src/console/"):
+            return relay + ["node test/overlay.test.cjs"]
+        return relay
+    if (under("src") and path.endswith(".py")) or fnmatchcase(path, "test/test_*.py"):
+        try:
+            modules(path)
+        except ValueError:
+            return []
+        return [f"python3 scripts/verify.py {shlex.quote(path)}"]
+    return []
+
+
+def print_changed_checks(paths):
+    commands = ["python3 scripts/verify.py fast"]
+    unknown = []
+    for path in paths:
+        checks = changed_checks(path)
+        if not checks:
+            unknown.append(path)
+        commands.extend(checks)
+    print("Suggested verification commands (none were run):")
+    for command in dict.fromkeys(commands):
+        print(f"  {command}")
+    for path in unknown:
+        print(f"Unmapped path: {path}. Choose checks from docs/development.md.", file=sys.stderr)
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("targets", nargs="*", default=["fast"], help=", ".join([*GROUPS, "native"]))
+    parser.add_argument("targets", nargs="*", default=None, help=", ".join([*GROUPS, "native"]))
     parser.add_argument("-k", metavar="TEXT", help="filter by test name")
+    parser.add_argument("--changed", nargs="+", metavar="PATH",
+                        help="print suggested checks for changed paths without running them")
     args = parser.parse_args()
     os.chdir(ROOT)
+    if args.changed is not None:
+        if args.targets or args.k is not None:
+            parser.error("run --changed without targets or -k")
+        return print_changed_checks(args.changed)
+    if not args.targets:
+        args.targets = ["fast"]
     sys.path[:0] = [str(ROOT / "test"), str(ROOT)]
     started = time.monotonic()
     if args.targets == ["native"]:
@@ -253,6 +351,9 @@ def main():
         if drift:
             for item in drift:
                 print(item, file=sys.stderr)
+            print("fast is a subset: documentation or native team schema drift check failed. "
+                  "Python tests, Rust Cargo tests and native smoke tests did not run.",
+                  file=sys.stderr)
             return 1
     try:
         selected = set().union(*(modules(target) for target in args.targets))
@@ -266,6 +367,14 @@ def main():
     suite = loader.loadTestsFromNames(sorted(names))
     if not suite.countTestCases():
         parser.error("no tests matched")
+    if "fast" in args.targets:
+        checks = ["Python syntax", "documentation drift"]
+        if (ROOT / "scripts" / "generate_team_schemas.py").is_file():
+            checks.append("native team schema drift")
+        print(f"fast is a subset. Passed: {', '.join(checks)}.")
+        filtered = f" filtered by -k {args.k!r}" if args.k else ""
+        print(f"Running Python tests{filtered}: {', '.join(sorted(names))}.")
+        print("This verification does not run Rust Cargo tests or native smoke tests.", flush=True)
     result = unittest.TextTestRunner().run(suite)
     executed = result.testsRun - len(result.skipped)
     if not executed:

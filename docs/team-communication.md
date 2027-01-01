@@ -78,6 +78,10 @@ Only the lead assigns work and changes scope. A participant may ask, propose, ch
 
 A participant credential is scoped to one run and one participant. It cannot list runs or perform lead operations. The human owner remains final authority and can stop, close, or overrule any run. No message, approval, or acknowledgment transfers authority; only the owner's explicit act does.
 
+## Shared owner requests
+
+The owner may explicitly share selected original request text with a run. `POST /v1/teams/{runId}/shared-requests` with `{"text": "..."}` records that exact text, byte-for-byte, and returns a compact reference (`relay://teams/{runId}/shared-requests/{id}`) backed by an `owner_request` artifact and event that carry no text. `POST .../shared-requests/{id}/revisions` adds a linked revision without changing the original. Only the owner credential may write. The owner and authenticated participants of the same run may read (`GET .../shared-requests/{id}`). Nothing publishes a conversation automatically, and an agent quoting the text in a team message stays attributed to that agent.
+
 ## Communication capability and delivery
 
 Each agent declares `communication` in the registry: `push`, `poll`, or `none`. The default is `poll` for spawned `command` and `stdio` adapters. HTTP adapters only accept `none`; their task transport does not distribute participant credentials.

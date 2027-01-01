@@ -118,12 +118,13 @@ moves without this document changing with it.
 
 - **Current command:** in compatibility mode `~/.local/bin/agent-relay` runs `src/cli.py` with `info`,
   `doorway-pin`, `sessions`, `preferences`, `status`, `history`, `usage`,
-  `inbox`.
-- **Rust replacement:** the `agent-relay` binary has all eight, plus `serve`,
+  `inbox`, `tasks`.
+- **Rust replacement:** the `agent-relay` binary has all nine, plus `serve`,
   `mcp`, `setup`, `inspect`, `release`, `console`, `doorway`, `diagnose`.
   `diagnose` reports caller connectivity, daemon health and one worker's
   readiness with a safe next action; it never starts a relay by itself. `setup`
   links `~/.local/bin/agent-relay` to the binary it runs from.
+  The native-only `team` command gives dispatched team workers scoped messaging; see [team board](team-board.md#worker-shell-fallback).
 - **State location:** token `~/.config/agent-relay/token` (or
   `AGENT_RELAY_TOKEN_FILE`); ledger
   `~/.local/state/agent-relay/executions.sqlite3`.
@@ -161,11 +162,13 @@ moves without this document changing with it.
 
 ## 6. Onboarding (`setup.sh`)
 
-- **Current command:** `bash skills/agent-relay/scripts/setup.sh [--install-skill]`.
-  It checks Python 3.9+, locates or clones the checkout, creates the registry
-  from the example on first install and offers the preferences wizard, runs
-  the self-test unless `AGENT_RELAY_SKIP_SELF_TEST=1`, optionally links the
-  skill, and prints the MCP registrations and manual start steps.
+- **Current command:** `bash skills/agent-relay/scripts/setup.sh [--install-skill] [--python]`.
+  It locates or clones the checkout, creates the registry from the example on
+  first install, optionally links the skill, and prints the MCP registrations
+  and manual start steps. Native mode does not require Python; `--python`
+  (or an existing Python install) requires Python 3.9+, offers the Python
+  preferences wizard on first install, and runs the Python self-test unless
+  `AGENT_RELAY_SKIP_SELF_TEST=1`.
 - **Rust replacement:** `agent-relay setup [--install-skill]` from the native
   package. It creates a private registry from the embedded example when there
   is none, links the command, prints the registrations with the binary's own

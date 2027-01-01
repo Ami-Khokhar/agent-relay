@@ -38,7 +38,7 @@ Restart with only the flags explicitly needed:
   deliberately the separate owner CLI and checks the exact job/digest.
 - `--show-conversation-text`: show bounded plain text on selection for the
   explicitly selected existing team DB. Without it, the UI gets metadata
-  only. Run Trace shows bounded assignment identifiers, participants, dependency IDs, latest attempt status and assignment update time; assignment text and worker output are not included. The DB is opened read-only; the console does not call Relay HTTP,
+  only. Run Trace shows bounded assignment identifiers, participants, dependency IDs, latest attempt status, assignment update time, and read-only event metadata (supporting optional `?after_seq=<N>` incremental catchup); assignment text, message bodies, and worker output are not included. The DB is opened read-only; the console does not call Relay HTTP,
   initialize teams, refresh runs, trigger notifications or wake workers.
 
 The browser receives a short-lived HttpOnly session cookie limited to the
@@ -60,3 +60,5 @@ not lab claims. No sending, rerunning, export, team mutations, or provider
 credit use is implemented by the console.
 
 The authenticated summary and Team Board show IDs for unanswered questions explicitly routed to the user by a team lead. With `--show-conversation-text`, they also show up to 2,000 characters of each question. Ask the lead about a question and answer through the existing team workflow; the console does not answer or approve it.
+
+`GET /api/console/v1/trace/{runId}` returns one run's assignment metadata and up to 200 team events in sequence order. Each event keeps `id`, `seq`, `kind`, `actor`, `recipient`, `threadId`, `assignmentId`, `createdAt` and `source: team`. Assignment text, message bodies and worker output stay out of this read. Runtime journal events (`task.*` on `/v1/events`) are a separate contract and are not projected here. Run Trace loads that read, searches tasks and events, lists Activity, and opens the selected event's timestamp, actor, source and linked IDs. Arrow keys step through events. Latest returns to the newest event. Inspecting an earlier event hides later events. Live reconnect, decision resolution and message export remain later work.

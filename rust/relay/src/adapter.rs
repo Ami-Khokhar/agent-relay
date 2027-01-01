@@ -27,10 +27,14 @@ fn response(v: Value) -> Value {
     if let Some(usage) = v.get("usage") {
         if !usage.as_object().is_some_and(|m| {
             m.iter().all(|(k, v)| {
-                matches!(k.as_str(), "inputTokens" | "outputTokens") && v.as_u64().is_some()
+                match k.as_str() {
+                    "inputTokens" | "outputTokens" | "totalTokens" => v.as_u64().is_some(),
+                    "costUsd" => v.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0),
+                    _ => false,
+                }
             })
         }) {
-            return failed("Adapter response usage must contain non-negative integer token counts");
+            return failed("Adapter response usage must contain non-negative token counts or cost");
         }
     }
     let mut result = json!({"status":v["status"],"output":v.get("output").and_then(Value::as_str).unwrap_or("")});
@@ -336,6 +340,12 @@ pub fn run_observed<F: FnOnce(u32)>(
     if let Some(cwd) = task["cwd"].as_str().or_else(|| agent["cwd"].as_str()) {
         cmd.current_dir(cwd);
     }
+    if !worker_token.is_empty() && task["teamId"].is_string() {
+        cmd = match team_worker_path(cmd) {
+            Ok(cmd) => cmd,
+            Err(error) => return failed(&error),
+        };
+    }
     cmd.stdin(if kind == "stdio" {
         Stdio::piped()
     } else {
@@ -438,6 +448,31 @@ pub fn run_observed<F: FnOnce(u32)>(
         Ok(v) => response(v),
         Err(_) => failed("Adapter returned invalid JSON"),
     }
+}
+
+fn team_worker_path(mut cmd: Command) -> Result<Command, String> {
+    let executable = std::env::current_exe()
+        .map_err(|_| "cannot locate the Relay executable for the team worker".to_owned())?;
+    // Cargo unit tests run adapter code from a differently named test binary.
+    if executable.file_name() != Some(std::ffi::OsStr::new("agent-relay")) {
+        return Ok(cmd);
+    }
+    let dir = executable
+        .parent()
+        .ok_or("cannot locate the Relay executable directory")?;
+    let original = cmd
+        .get_envs()
+        .find(|(key, _)| *key == "PATH")
+        .and_then(|(_, value)| value.map(|value| value.to_os_string()));
+    let mut paths = vec![dir.to_path_buf()];
+    match original {
+        Some(path) => paths.extend(std::env::split_paths(&path)),
+        None => paths.extend([std::path::PathBuf::from("/usr/bin"), "/bin".into()]),
+    }
+    let path = std::env::join_paths(paths)
+        .map_err(|_| "cannot add the Relay executable to the team worker PATH".to_owned())?;
+    cmd.env("PATH", path);
+    Ok(cmd)
 }
 
 #[cfg(test)]
