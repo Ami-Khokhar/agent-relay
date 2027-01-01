@@ -1,18 +1,16 @@
-//! Minimal ACP v1 client proof over a local stdio child process.
-//!
-//! This module only initializes a connection and normalizes the negotiated
-//! capabilities. It does not start a session, send prompts, or launch a
-//! configured relay agent; those remain later slices.
-//!
 //! The official `agent-client-protocol` crate is not a dependency: its
 //! unconditional `serde_json/preserve_order` feature changes this crate's
 //! canonical JSON ordering. See `docs/acp/rust-sdk.md`.
 
 use serde_json::{json, Map, Value};
 use std::fmt;
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::Shutdown;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The only stable ACP protocol version this client speaks.
@@ -20,6 +18,8 @@ pub const SUPPORTED_PROTOCOL_VERSION: u16 = 1;
 
 const REQUEST_ID: u64 = 1;
 const CHILD_EXIT_GRACE: Duration = Duration::from_millis(500);
+const KILL_WAIT: Duration = Duration::from_secs(2);
+const NOT_REAPED_YET: i32 = -1;
 
 /// An optional ACP capability is only trusted when the peer advertises it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -169,11 +169,6 @@ impl fmt::Display for AcpInitializeError {
 
 impl std::error::Error for AcpInitializeError {}
 
-/// Spawn `command`, send ACP v1 `initialize`, and return the negotiated result.
-///
-/// The command's stdin and stdout are connected to the client. On every exit
-/// path the child is closed, given a short grace period to exit, then killed
-/// and reaped when it does not.
 pub fn initialize(
     command: &mut Command,
     timeout: Duration,
@@ -182,10 +177,274 @@ pub fn initialize(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()
         .map_err(|error| AcpInitializeError::Protocol(format!("cannot spawn child: {error}")))?;
     let mut child = ChildGuard::new(child);
     exchange(&mut child, timeout)
+}
+
+#[derive(Debug)]
+pub struct AcpSession {
+    pid: u32,
+    child: Mutex<Child>,
+    stdin: Mutex<Option<ChildStdin>>,
+    initialization: AcpInitialization,
+    exit: Mutex<Option<i32>>,
+    reader: Mutex<Option<ReplyReader>>,
+}
+
+fn exit_code(status: ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        code
+    } else {
+        status.signal().map_or(-1, |signal| 128 + signal)
+    }
+}
+
+fn kill_group(pid: u32) {
+    unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL); }
+}
+
+fn kill_and_wait_child(child: &mut Child) {
+    let _ = child.kill();
+    kill_group(child.id());
+    let deadline = Instant::now() + KILL_WAIT;
+    while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+struct StoppableStdout {
+    stdout: ChildStdout,
+    stopped: UnixStream,
+}
+
+impl Read for StoppableStdout {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let mut ready = [self.stopped.as_raw_fd(), self.stdout.as_raw_fd()]
+            .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+        while unsafe { libc::poll(ready.as_mut_ptr(), 2, -1) } < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        if ready[0].revents != 0 {
+            return Ok(0);
+        }
+        self.stdout.read(buffer)
+    }
+}
+
+#[derive(Debug)]
+struct ReplyReader {
+    thread: std::thread::JoinHandle<()>,
+    stop: UnixStream,
+}
+
+fn drain_so_the_child_never_blocks(reader: &mut impl BufRead) {
+    loop {
+        let mut ignored = String::new();
+        match reader.read_line(&mut ignored) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+}
+
+fn stop_pair() -> Result<(UnixStream, UnixStream), AcpInitializeError> {
+    UnixStream::pair()
+        .map_err(|error| AcpInitializeError::Protocol(format!("cannot create the reader stop socket: {error}")))
+}
+
+impl ReplyReader {
+    fn finish(self) {
+        let _ = self.stop.shutdown(Shutdown::Both);
+        let _ = self.thread.join();
+    }
+}
+
+impl AcpSession {
+    pub fn start(
+        command: &mut Command,
+        timeout: Duration,
+    ) -> Result<Self, AcpInitializeError> {
+        let (stop, stopped) = stop_pair()?;
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .map_err(|error| AcpInitializeError::Protocol(format!("cannot spawn child: {error}")))?;
+        let pid = child.id();
+        let Some(mut stdin) = child.stdin.take() else {
+            kill_and_wait_child(&mut child);
+            return Err(AcpInitializeError::Protocol(
+                "child stdin is unavailable".into(),
+            ));
+        };
+        let Some(stdout) = child.stdout.take() else {
+            drop(stdin);
+            kill_and_wait_child(&mut child);
+            return Err(AcpInitializeError::Protocol(
+                "child stdout is unavailable".into(),
+            ));
+        };
+
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": REQUEST_ID,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": SUPPORTED_PROTOCOL_VERSION,
+                "clientCapabilities": {}
+            }
+        });
+        let mut line = match serde_json::to_string(&request) {
+            Ok(line) => line,
+            Err(error) => {
+                drop(stdin);
+                kill_and_wait_child(&mut child);
+                return Err(AcpInitializeError::Protocol(format!(
+                    "cannot encode request: {error}"
+                )));
+            }
+        };
+        line.push('\n');
+        if let Err(error) = stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush()) {
+            drop(stdin);
+            kill_and_wait_child(&mut child);
+            return Err(AcpInitializeError::Protocol(format!(
+                "cannot write initialize request: {error}"
+            )));
+        }
+
+        let (sender, receiver) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let mut reader = BufReader::new(StoppableStdout { stdout, stopped });
+            let mut reply = String::new();
+            let first = match reader.read_line(&mut reply) {
+                Ok(0) => Err("child closed stdout before replying".to_string()),
+                Ok(_) => Ok(reply),
+                Err(error) => Err(format!("cannot read reply: {error}")),
+            };
+            let _ = sender.send(first);
+            drain_so_the_child_never_blocks(&mut reader);
+        });
+        let reader = ReplyReader { thread, stop };
+
+        let received = receiver.recv_timeout(timeout);
+        let outcome = match received {
+            Ok(Ok(reply)) => parse_reply(&reply),
+            Ok(Err(message)) => Err(AcpInitializeError::Protocol(message)),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                Err(AcpInitializeError::Timeout { timeout })
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(AcpInitializeError::Protocol(
+                "reply reader stopped without a reply".into(),
+            )),
+        };
+        match outcome {
+            Ok(initialization) => Ok(Self {
+                pid,
+                child: Mutex::new(child),
+                stdin: Mutex::new(Some(stdin)),
+                initialization,
+                exit: Mutex::new(None),
+                reader: Mutex::new(Some(reader)),
+            }),
+            Err(error) => {
+                drop(stdin);
+                kill_and_wait_child(&mut child);
+                reader.finish();
+                Err(error)
+            }
+        }
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn initialization(&self) -> &AcpInitialization {
+        &self.initialization
+    }
+
+    pub fn poll_exit(&self) -> Option<i32> {
+        if let Some(code) = *self.exit.lock().unwrap() {
+            return Some(code);
+        }
+        let result = {
+            let mut child = self.child.lock().unwrap();
+            child.try_wait()
+        };
+        match result {
+            Ok(Some(status)) => {
+                kill_group(self.pid);
+                let code = exit_code(status);
+                *self.exit.lock().unwrap() = Some(code);
+                Some(code)
+            }
+            Ok(None) => None,
+            Err(_) => {
+                *self.exit.lock().unwrap() = Some(-1);
+                Some(-1)
+            }
+        }
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.poll_exit().is_none()
+    }
+
+    fn finish_reader(&self) {
+        if let Some(reader) = self.reader.lock().unwrap().take() {
+            reader.finish();
+        }
+    }
+
+    pub fn terminate_and_reap(&self) -> i32 {
+        if let Some(code) = self.poll_exit() {
+            let _ = self.stdin.lock().unwrap().take();
+            self.finish_reader();
+            return code;
+        }
+        let _ = self.stdin.lock().unwrap().take();
+        if let Some(code) = self.poll_exit() {
+            self.finish_reader();
+            return code;
+        }
+        unsafe {
+            libc::kill(self.pid as libc::pid_t, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(code) = self.poll_exit() {
+                self.finish_reader();
+                return code;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        kill_and_wait_child(&mut self.child.lock().unwrap());
+        self.finish_reader();
+        self.poll_exit().unwrap_or(NOT_REAPED_YET)
+    }
+}
+
+impl Drop for AcpSession {
+    fn drop(&mut self) {
+        if self.poll_exit().is_none() {
+            self.terminate_and_reap();
+        } else {
+            let _ = self.stdin.lock().unwrap().take();
+            self.finish_reader();
+        }
+    }
 }
 
 struct ChildGuard {
@@ -198,15 +457,13 @@ impl ChildGuard {
     }
 
     fn kill_and_wait(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        kill_and_wait_child(&mut self.child);
     }
 
     fn finish(&mut self) {
         let deadline = Instant::now() + CHILD_EXIT_GRACE;
         loop {
             match self.child.try_wait() {
-                Ok(Some(_)) => return,
                 Ok(None) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -229,6 +486,7 @@ fn exchange(
     child: &mut ChildGuard,
     timeout: Duration,
 ) -> Result<AcpInitialization, AcpInitializeError> {
+    let (stop, stopped) = stop_pair()?;
     let mut stdin = child
         .child
         .stdin
@@ -261,8 +519,8 @@ fn exchange(
     }
 
     let (sender, receiver) = mpsc::channel();
-    let reader = std::thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
+    let thread = std::thread::spawn(move || {
+        let mut reader = BufReader::new(StoppableStdout { stdout, stopped });
         let mut reply = String::new();
         match reader.read_line(&mut reply) {
             Ok(0) => {
@@ -276,6 +534,7 @@ fn exchange(
             }
         }
     });
+    let reader = ReplyReader { thread, stop };
 
     let received = receiver.recv_timeout(timeout);
     drop(stdin);
@@ -295,7 +554,7 @@ fn exchange(
     } else {
         child.finish();
     }
-    let _ = reader.join();
+    reader.finish();
     outcome
 }
 
@@ -468,6 +727,74 @@ mod tests {
     }
 
     #[test]
+    fn persistent_session_stays_alive_and_close_reaps_child() {
+        let dir = TempDir::new("persistent_alive");
+        let (mut command, pidfile) = fixture_command(&dir.0, "advertised");
+        let session = AcpSession::start(&mut command, Duration::from_secs(5)).unwrap();
+        assert_eq!(session.initialization().protocol_version, SUPPORTED_PROTOCOL_VERSION);
+        assert_eq!(session.initialization().capabilities.load_session, CapabilityState::Advertised);
+        let pid = fs::read_to_string(&pidfile).unwrap().trim().parse::<u32>().unwrap();
+        assert_eq!(session.pid(), pid);
+        assert!(session.is_alive());
+        assert!(process_exists(pid));
+        let init_count = || fs::read_to_string(pidfile.with_extension("pid.initializes")).unwrap_or_default().lines().count();
+        assert_eq!(init_count(), 1);
+        assert_eq!(session.poll_exit(), None);
+        assert_eq!(init_count(), 1);
+        let code = session.terminate_and_reap();
+        assert_child_gone(&pidfile);
+        assert_eq!(init_count(), 1);
+        assert!(code != -1);
+        assert_eq!(session.terminate_and_reap(), code);
+    }
+
+    #[test]
+    fn a_child_that_left_its_process_group_is_still_killed_on_close() {
+        let dir = TempDir::new("leave_group");
+        let (mut command, pidfile) = fixture_command(&dir.0, "leave_group");
+        let session = AcpSession::start(&mut command, Duration::from_secs(5)).unwrap();
+        let pid = session.pid() as libc::pid_t;
+        assert_ne!(unsafe { libc::getpgid(pid) }, pid, "the fixture did not leave its group");
+        assert_eq!(session.terminate_and_reap(), 128 + libc::SIGKILL);
+        assert_child_gone(&pidfile);
+    }
+
+    #[test]
+    fn persistent_session_reports_dead_child_without_replaying() {
+        let dir = TempDir::new("persistent_dead");
+        let (mut command, pidfile) = fixture_command(&dir.0, "exit_after_init");
+        let session = AcpSession::start(&mut command, Duration::from_secs(5)).unwrap();
+        let pid = session.pid();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(code) = session.poll_exit() {
+                assert_eq!(code, 0);
+                break;
+            }
+            assert!(Instant::now() < deadline, "fixture did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!session.is_alive());
+        assert!(!process_exists(pid));
+        let init_count = fs::read_to_string(pidfile.with_extension("pid.initializes")).unwrap_or_default().lines().count();
+        assert_eq!(init_count, 1);
+        assert_eq!(session.terminate_and_reap(), 0);
+        let init_count = fs::read_to_string(pidfile.with_extension("pid.initializes")).unwrap_or_default().lines().count();
+        assert_eq!(init_count, 1);
+    }
+
+    #[test]
+    fn persistent_session_failed_initialize_cleans_up_child() {
+        for mode in ["unsupported", "exit_immediately"] {
+            let dir = TempDir::new(&format!("persistent_fail_{mode}"));
+            let (mut command, pidfile) = fixture_command(&dir.0, mode);
+            let error = AcpSession::start(&mut command, Duration::from_millis(400)).unwrap_err();
+            assert!(matches!(error, AcpInitializeError::Protocol(_) | AcpInitializeError::Timeout { .. } | AcpInitializeError::UnsupportedProtocolVersion { .. }), "unexpected error for {mode}: {error:?}");
+            assert_child_gone(&pidfile);
+        }
+    }
+
+    #[test]
     fn initialize_times_out_and_kills_child() {
         let dir = TempDir::new("timeout");
         let (mut command, pidfile) = fixture_command(&dir.0, "timeout");
@@ -477,5 +804,38 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(300));
         assert!(started.elapsed() < Duration::from_secs(2), "timeout did not fire promptly: {:?}", started.elapsed());
         assert_child_gone(&pidfile);
+    }
+
+    fn within<T: Send + 'static>(limit: Duration, run: impl FnOnce() -> T + Send + 'static) -> T {
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || { let _ = sender.send(run()); });
+        receiver.recv_timeout(limit).expect("the call is still blocked at its deadline")
+    }
+
+    fn assert_only_detached_holder_left(pidfile: &Path) {
+        assert_child_gone(pidfile);
+        assert_child_gone(&pidfile.with_extension("pid.holder"));
+        let detached = fs::read_to_string(pidfile.with_extension("pid.detached")).unwrap().trim().parse::<u32>().unwrap();
+        assert!(process_exists(detached), "the detached holder {detached} ended early");
+        unsafe { libc::kill(detached as libc::pid_t, libc::SIGKILL); }
+    }
+
+    #[test]
+    fn a_descendant_holding_stdout_cannot_block_initialize_or_its_timeout() {
+        type Run = fn(&mut Command, Duration) -> Result<(), AcpInitializeError>;
+        let one_shot: Run = |command, timeout| initialize(command, timeout).map(|_| ());
+        let persistent: Run = |command, timeout| AcpSession::start(command, timeout).map(|_| ());
+        let timeout = Duration::from_secs(1);
+        for (label, run, mode, expected) in [
+            ("one-shot timeout", one_shot, "hold_stdout_timeout", Err(AcpInitializeError::Timeout { timeout })),
+            ("persistent timeout", persistent, "hold_stdout_timeout", Err(AcpInitializeError::Timeout { timeout })),
+            ("one-shot reply", one_shot, "hold_stdout", Ok(())),
+        ] {
+            let dir = TempDir::new("hold");
+            let (mut command, pidfile) = fixture_command(&dir.0, mode);
+            let outcome = within(Duration::from_secs(4), move || run(&mut command, timeout));
+            assert_eq!(outcome, expected, "{label}");
+            assert_only_detached_holder_left(&pidfile);
+        }
     }
 }
