@@ -209,6 +209,7 @@ class ParallelDiscoveryTests(unittest.TestCase):
             script.write_bytes(source.read_bytes())
             tests = root / "test"
             tests.mkdir()
+            (tests / "run_env.py").write_bytes((source.parents[1] / "test" / "run_env.py").read_bytes())
             command = [sys.executable, str(script), "--jobs", "2"]
             empty = subprocess.run(command, capture_output=True, timeout=15)
             self.assertNotEqual(empty.returncode, 0)

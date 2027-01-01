@@ -150,8 +150,7 @@ class McpLineageTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"AGENT_RELAY_PARENT_TASK_ID": "parent-1",
                                              "AGENT_RELAY_WORKER_TOKEN": "worker"}, clear=True):
                 handle(call)
-            with mock.patch.dict(os.environ, {}, clear=True):
-                handle(call)
+            handle(call)
             self.assertEqual(bodies[0]["parentTaskId"], "parent-1")
             self.assertNotIn("parentTaskId", bodies[1])
         finally:

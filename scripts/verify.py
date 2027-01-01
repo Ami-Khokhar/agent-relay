@@ -12,6 +12,9 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "test"), str(ROOT)]
+import run_env
+
 # Each group maps source stems to the test modules that own the behavior.
 GROUPS = {
     "doorway": ("doorway_* cloud_doorway owner_console funnel_* native_worker", "*doorway* owner_console screened_intake native_worker funnel_mcp_probe"),
@@ -27,7 +30,7 @@ GROUPS = {
     "history": ("execution_history conversation_history history_cli", "execution_history conversation_history history_api history_clients"),
     "updates": ("release_* safe_update update_*", "release_* safe_update* update*"),
     "artifacts": ("artifact_*", "artifact*"),
-    "fast": ("", "doorway_jev doorway_pin doorway_claims native_worker verify preference_compat_719h"),
+    "fast": ("", "doorway_jev doorway_pin doorway_claims native_worker run_env verify preference_compat_719h"),
     "mac": ("", "native_worker.MacDoorwayTests"),
     "all": ("", "*"),
 }
@@ -201,6 +204,7 @@ def run_native(pattern):
     binary = prepare_native_binary()
     if binary is None:
         return 1
+    run_env.prepare()
     env = {
         **os.environ,
         "AGENT_RELAY_NATIVE_BIN": str(binary),
@@ -333,7 +337,6 @@ def main():
         return print_changed_checks(args.changed)
     if not args.targets:
         args.targets = ["fast"]
-    sys.path[:0] = [str(ROOT / "test"), str(ROOT)]
     started = time.monotonic()
     if args.targets == ["native"]:
         code = run_native(args.k)
@@ -341,6 +344,7 @@ def main():
         return code
     if "native" in args.targets:
         parser.error("run native alone: python3 scripts/verify.py native [-k TEXT]")
+    run_env.prepare()
     if "fast" in args.targets:
         for directory in ("src", "scripts", "test"):
             for path in sorted(Path(directory).rglob("*.py")):

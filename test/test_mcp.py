@@ -276,13 +276,12 @@ class McpHandlerTests(unittest.TestCase):
         handle = mcp_server.create_http_handler(upstream.url, timeout=5)
         def call(name, arguments):
             return handle({"method": "tools/call", "params": {"name": name, "arguments": arguments}})
-        with unittest.mock.patch.dict(os.environ, {}, clear=True):
-            call("get_delegation_policy", {"workspace": "a b"})
-            call("get_usage", {"taskId": "explicit"})
-            call("list_policy_changes", {})
-            call("propose_policy_change", {"sessionId": "s", "changes": {"maxTasks": 3}, "reason": "needed"})
-            with self.assertRaises(mcp_server.RpcError):
-                call("propose_policy_change", {"changes": {}, "reason": "needed"})
+        call("get_delegation_policy", {"workspace": "a b"})
+        call("get_usage", {"taskId": "explicit"})
+        call("list_policy_changes", {})
+        call("propose_policy_change", {"sessionId": "s", "changes": {"maxTasks": 3}, "reason": "needed"})
+        with self.assertRaises(mcp_server.RpcError):
+            call("propose_policy_change", {"changes": {}, "reason": "needed"})
         self.assertEqual(upstream.calls, [
             ("GET", "/v1/delegation/policy?workspace=a+b", None),
             ("GET", "/v1/delegation/usage?taskId=explicit", None),

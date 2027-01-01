@@ -128,6 +128,7 @@ Read the matching prose section below before changing the named paths.
 | D119 | accepted | One diagnostics view separates caller, daemon and worker with a stable recovery action | `rust/relay/src/diagnostics.rs` |
 | D120 | accepted | Team task identity stays stable across attempts; only one generation may commit, and unknown outcomes stay uncertain | `docs/team-recovery.md` |
 | D121 | accepted | ACP initialization uses a minimal stdio client over existing serde_json and trusts only advertised capabilities | `rust/relay/src/acp_client.rs`, `docs/acp/rust-sdk.md` |
+| D134 | accepted | Every test run gets its home, temp folder and variables from one file | `test/run_env.py` |
 ## Team task identity is stable across attempts, and only the current generation commits
 
 **Context:** Work order 02B (#855) needs recovery, checkpoints, snapshots and lead-replacement notices (#879–#882) built on one foundation. Before #878 the native relay had no durable way to say which attempt was authorized after a retry or handoff, outcome was conflated with lifecycle status, and a late result from an old attempt could overwrite a successor because commit paths were bare updates. A lost connection also looked indistinguishable from a confirmed failure.
@@ -1061,3 +1062,11 @@ remain maintainer responsibilities.
 **Decision:** Membership lives in `project_participants`; adding a member mints a hashed project-scoped credential in `project_credentials`, and removing deletes both rows without touching decisions, threads, authors, links or deliveries. A credential reaches only its own project's read and inbox routes. The owner sends explicit project deliveries to one or all current participants. Team runs and sessions are attached as `project_links` references only: linking validates the referenced ID, grants no access to it, and does not alter team execution, dispatch, messages or permissions.
 
 **Consequence:** Membership changes preserve existing record IDs and wording. A removed member's old credential is refused on project and inbox reads, broadcast deliveries exclude removed members, and separately authorized team access still works when project membership is removed. No sibling, parent or linked resource becomes implicitly visible.
+
+## Every test run gets its home, temp folder and variables from one file
+
+**Context:** The normal test commands were safe only for people who resolved `TMPDIR`, chose another home and removed a list of `AGENT_RELAY_*` variables first (#1051). Without that, tests read the developer's real state or called the installed relay. Plain `python3 -m unittest` ran no test on Python 3.9 and reported OK.
+
+**Decision:** `test/run_env.py` prepares each run once, before test code runs. The home and temp folder are private and lie in `~/.cache/agent-relay-tests`, or in the ignored `.test-run` of the checkout when that is not writable. Relay variables are removed by prefix, except `AGENT_RELAY_NATIVE_BIN`, which names the binary to test. Autostart is off and the default addresses point to port 1, where nothing listens. `verify.py`, `ci_tests.py`, `test/__init__.py` and `relay_helpers.py` call it. Python finds the owner's home through the password database when a test clears `HOME`, so `run_env.py` then refuses to open `~/.config/agent-relay`. It starts no process, and the shipped relay has no test switch (D104).
+
+**Consequence:** Guides and runners do not repeat these rules. A new rule goes into `test/run_env.py`. A test that needs another value sets it itself. A new way to start tests must call `run_env.prepare()` first. `.test-run` has the path of its checkout, so some tests fail there when that path has a space or is too long for a Unix socket. Cleanup goes by process number, so containers that share one of these folders can delete each other's runs.

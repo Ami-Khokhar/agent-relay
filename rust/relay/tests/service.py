@@ -358,7 +358,7 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                         AGENT_RELAY_SYSCTL='', AGENT_RELAY_PMSET='',
                         AGENT_RELAY_PREFERENCES_FILE=str(Path(self.tmp.name) / 'preferences.json'))
         # The daemon must start as owner; a caller shell's worker tokens and relay URL are not the test's.
-        for key in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID', 'AGENT_RELAY_URL'):
+        for key in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID', 'AGENT_RELAY_URL', 'A2A_RELAY_URL'):
             self.env.pop(key, None)
         self.proc = None
         # Cleanups run last first: stop the daemon, then wait out its probe adapters, then
