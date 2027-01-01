@@ -152,8 +152,8 @@ Per-agent optional fields:
   and an unknown tag returns an empty list. Each tag must be a non-blank string and is stored
   trimmed, so the listing shows the values that were validated; a `?tag=` value is matched as
   sent and is not trimmed. Omit it and the listing omits the key.
-- `delegateTo` — agent IDs this agent's tasks may delegate to; `[]` forbids delegation. Omit
-  to allow any registered agent.
+- `delegateTo` — agent IDs this agent's tasks may delegate to, or `"*"` for all. Omit it and
+  they may delegate to nobody.
 - `options` — named per-task options, each value mapped to fixed args, for example
   `"options": {"effort": {"low": ["-c", "model_reasoning_effort=low"], "high": ["-c", "model_reasoning_effort=high"]}}`.
   A task picks values with `"options": {"effort": "high"}`; the relay runs the agent's `args`,
@@ -746,7 +746,7 @@ relay rejects malformed envelopes, non-string `output`/`error`, and failures wit
 | `409 idempotency_conflict` | Same `requestId` reused with different fields; use a new ID. |
 | `401 unauthorized` | Send `Authorization: Bearer` with `~/.config/agent-relay/token`, or the same `AGENT_RELAY_TOKEN` the relay uses. |
 | `403 origin_not_allowed` | The request sent an `Origin` not in `AGENT_RELAY_ALLOWED_ORIGINS`; CLI and MCP clients should not send one. |
-| `403 delegation_not_allowed` | The delegating agent's `delegateTo` (see `GET /v1/agents`) excludes the target, or that agent was removed from the registry. |
+| `403 delegation_not_allowed` | The delegating agent's `delegateTo` (see `GET /v1/agents`) is missing or excludes the target, or that agent was removed from the registry. |
 | `409 delegation_cycle` | The target is already in this delegation chain; pick another agent or do the work yourself. |
 | `409 delegation_depth_exceeded` | The chain is at `AGENT_RELAY_MAX_DELEGATION_DEPTH`; do the work in this task or raise the limit. |
 | `429 delegation_budget_exhausted` | This task tree used `AGENT_RELAY_MAX_DELEGATED_TASKS`; finish with the results so far or raise the limit. |

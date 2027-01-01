@@ -827,19 +827,20 @@ fn now() -> String {
 fn terminal(v: &Value) -> bool {
     !matches!(v["status"].as_str(), Some("queued" | "running"))
 }
+fn may_delegate(agents: &[Value], from: &Value, to: &str) -> bool {
+    agents
+        .iter()
+        .find(|a| a["id"] == *from)
+        .and_then(|a| a["delegateTo"].as_array())
+        .is_some_and(|list| list.iter().any(|v| v == to || v == "*"))
+}
 fn delegation_refusal(
     tasks: &HashMap<String, Task>,
     agents: &[Value],
     parent: &str,
     agent: &str,
 ) -> Option<(u16, Value)> {
-    let delegator = tasks.get(parent).map(|t| &t.data["agentId"]);
-    if !agents
-        .iter()
-        .find(|a| Some(&a["id"]) == delegator)
-        .and_then(|a| a["delegateTo"].as_array())
-        .is_some_and(|a| a.iter().any(|v| v == agent || v == "*"))
-    {
+    if !tasks.get(parent).is_some_and(|t| may_delegate(agents, &t.data["agentId"], agent)) {
         return Some((403, json!({"error":"delegation_not_allowed"})));
     }
     let mut cursor = Some(parent);
@@ -1021,9 +1022,7 @@ impl Engine {
             let s = self.state.lock().unwrap();
             let Some(p) = s.tasks.get(parent) else { return Some("unauthorized_parent".into()); };
             if p.data["status"] != "running" || cancelled_ancestor(&s.tasks, p.data["parentTaskId"].as_str()).is_some() { return Some("unauthorized_parent".into()); }
-            let agents = self.agents();
-            let parent_agent = agents.iter().find(|a| a["id"] == p.data["agentId"]);
-            if !parent_agent.and_then(|a| a["delegateTo"].as_array()).is_some_and(|a| a.iter().any(|v| v == agent_id || v == "*")) { return Some("delegation_not_allowed".into()); }
+            if !may_delegate(&self.agents(), &p.data["agentId"], agent_id) { return Some("delegation_not_allowed".into()); }
             if data["parentTaskId"].as_str() != Some(parent) { return Some("unauthorized_parent".into()); }
         } else if entry.submitter_id.starts_with("owner") {
             let current = crate::intake_queue::owner_submitter(&self.state_dir);
@@ -2510,6 +2509,68 @@ mod tests {
             workspace: None,
             session_scope: None,
             stored_children: vec![],
+        }
+    }
+    #[test]
+    fn a_worker_may_delegate_only_where_its_agent_and_its_chain_allow() {
+        let agents = [
+            json!({"id":"lead","delegateTo":["helper"]}),
+            json!({"id":"unnamed"}),
+            json!({"id":"closed","delegateTo":[]}),
+            json!({"id":"any","delegateTo":["*"]}),
+        ];
+        let mut tasks = HashMap::new();
+        for (id, agent, parent) in [
+            ("lead-task", "lead", None),
+            ("unnamed-task", "unnamed", None),
+            ("closed-task", "closed", None),
+            ("any-task", "any", Some("lead-task")),
+            ("removed-task", "removed", None),
+        ] {
+            let fields = json!({"agentId": agent, "parentTaskId": parent});
+            tasks.insert(id.to_owned(), task_with(id, "root", "running", true, fields));
+        }
+        let (not_allowed, cycle) = ((403, "delegation_not_allowed"), (409, "delegation_cycle"));
+        for (parent, agent, expected) in [
+            ("lead-task", "helper", None),
+            ("lead-task", "any", Some(not_allowed)),
+            ("unnamed-task", "helper", Some(not_allowed)),
+            ("closed-task", "helper", Some(not_allowed)),
+            ("any-task", "helper", None),
+            ("any-task", "any", Some(cycle)),
+            ("any-task", "lead", Some(cycle)),
+            ("removed-task", "helper", Some(not_allowed)),
+            ("gone-task", "helper", Some(not_allowed)),
+        ] {
+            let refusal = delegation_refusal(&tasks, &agents, parent, agent);
+            let expected = expected.map(|(status, code)| (status, json!({"error": code})));
+            assert_eq!(refusal, expected, "{parent} to {agent}");
+        }
+    }
+    #[test]
+    fn a_task_tree_stops_at_its_depth_and_at_its_number_of_tasks() {
+        let mut tasks = HashMap::new();
+        for (id, root, fields) in [
+            ("a", "a", json!({"depth": 0})),
+            ("b", "a", json!({"depth": 1, "parentTaskId": "a"})),
+            ("c", "a", json!({"depth": 2, "parentTaskId": "b"})),
+            ("other", "other", json!({"depth": 0})),
+        ] {
+            tasks.insert(id.to_owned(), task_with(id, root, "running", true, fields));
+        }
+        let (deep, spent) = ((409, "delegation_depth_exceeded"), (429, "delegation_budget_exhausted"));
+        for (parent, policy, expected) in [
+            ("b", None, None),
+            ("c", None, Some(deep)),
+            ("c", Some(json!({"maxDepth":3})), None),
+            ("a", Some(json!({"maxDepth":0})), Some(deep)),
+            ("a", Some(json!({"maxTasks":2})), Some(spent)),
+            ("a", Some(json!({"maxTasks":3})), None),
+            ("other", Some(json!({"maxTasks":1})), None),
+        ] {
+            let refusal = delegation_limit_refusal(&tasks, &tasks[parent], policy.as_ref());
+            let expected = expected.map(|(status, code)| (status, json!({"error": code})));
+            assert_eq!(refusal, expected, "{parent} with {policy:?}");
         }
     }
     #[test]

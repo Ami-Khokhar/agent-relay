@@ -239,7 +239,7 @@ Per-agent fields:
 | `tags` | Labels for this worker (for example `["reviewer"]`), returned by `GET /v1/agents`. Each tag must be a non-blank string, and tags are stored trimmed, so the listing shows the values that were validated — which is why `?tag=%20reviewer` matches nothing. `GET /v1/agents?tag=reviewer` lists only the agents that carry that tag, and an unknown tag returns an empty list rather than an error. Omit it and the listing omits the key. |
 | `url` | Endpoint of an `http` adapter. It receives the full prompt; use `https://` for any non-loopback host. |
 | `allowInsecureHttp` | Set `true` to allow a cleartext `http://` `url` on a non-loopback host; otherwise the registry is rejected. |
-| `delegateTo` | Agent IDs this agent's tasks may delegate to; `[]` forbids delegation. See [Recursive delegation](#recursive-delegation). |
+| `delegateTo` | Agent IDs this agent's tasks may delegate to, or `*` for all. Without it they may delegate to nobody. See [Recursive delegation](#recursive-delegation). |
 | `options` | Named per-task options, each value mapped to fixed args. `command` and `stdio` agents only. See [Per-task options](#per-task-options). |
 | `readOnly` | What a read-only task means for this agent: extra `args` and, on macOS, an optional `sandbox`. `command` and `stdio` agents only. See [Read-only tasks](#read-only-tasks). |
 | `sessionResume` | Opt-in native session identification for the native relay: `{"enabled": true, "canSteer": false}`. Only `stdio` and `http` agents can be probed; a `command` agent stays unsupported even when enabled. `canSteer` requires `enabled: true`. An invalid profile rejects the registry at load. See [Session capability](#session-capability-native-opt-in). |
@@ -778,7 +778,7 @@ The relay is a **single-user local service**. Its trust boundary is one bearer t
 ## Recursive delegation
 
 An agent the relay started can delegate further. For local `command` and `stdio` workers, Relay injects a short lived `AGENT_RELAY_WORKER_TOKEN` and `AGENT_RELAY_URL`. The credential binds API access to the live parent task. The worker MCP tools are `list_agents`, `delegate`, `get_task`, `list_tasks`, `wait_task`, `cancel_task`, `get_usage`, and `get_delegation_policy`. Task reads and cancellation are limited to direct children, and submissions are attached to the parent automatically. Supplying another `parentTaskId` is refused. Finished or cancelled parents lose authority. Delegated tasks report `parentTaskId` and `depth`.
-- `delegateTo` on an agent lists the agent IDs its tasks may delegate to (`[]` forbids delegation); otherwise `403 delegation_not_allowed`. Without `delegateTo`, any registered agent is allowed.
+- `delegateTo` on an agent lists the agent IDs its tasks may delegate to and `*` allows all. Otherwise, and without `delegateTo`, the relay answers `403 delegation_not_allowed`.
 - A target already in the chain (`a > b > a`, or `a > a`) is refused with `409 delegation_cycle`.
 - `AGENT_RELAY_MAX_DELEGATION_DEPTH` (default `2`; `0` forbids delegation) caps levels below the root task (`409 delegation_depth_exceeded`), and `AGENT_RELAY_MAX_DELEGATED_TASKS` (default `20`) caps the tasks one root's tree can create (`429 delegation_budget_exhausted`).
 
