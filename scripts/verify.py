@@ -14,7 +14,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 # Each group maps source stems to the test modules that own the behavior.
 GROUPS = {
-    "doorway": ("doorway_* cloud_doorway owner_console funnel_* native_worker", "*doorway* owner_console screened_intake native_worker funnel_mcp_probe"),
+    "doorway": ("doorway_* cloud_doorway owner_console", "*doorway* owner_console"),
     "core": ("server named_sessions cli pressure relay_status", "relay adapters cli_bin delegation options pressure queued_reload "
              "security readonly roles task_render retention lifecycle http_wait discovery named_sessions preference_admission "
              "worker_lineage relay_status"),
@@ -27,8 +27,7 @@ GROUPS = {
     "history": ("execution_history conversation_history history_cli", "execution_history conversation_history history_api history_clients"),
     "updates": ("release_* safe_update update_*", "release_* safe_update* update*"),
     "artifacts": ("artifact_*", "artifact*"),
-    "fast": ("", "doorway_jev doorway_pin doorway_claims native_worker verify preference_compat_719h"),
-    "mac": ("", "native_worker.MacDoorwayTests"),
+    "fast": ("", "verify preference_compat_719h"),
     "all": ("", "*"),
 }
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
@@ -129,13 +128,6 @@ def check_docs(root):
                             continue
                         if re.fullmatch(r"[A-Za-z_][\w]*", symbol) and f"def {symbol}(" not in body:
                             errors.append(f"{relative}: missing symbol {symbol} in {source.relative_to(root).as_posix()}")
-        if doc.name == "SKILL.md" and doc.parent.name == "verify-doorway-claims":
-            source = root / "src" / "funnel_doorway.py"
-            body = source.read_text(encoding="utf-8") if source.is_file() else ""
-            for symbol in ("issue", "authenticate", "dispatch_tool", "inspect_job",
-                           "approval_view", "approve", "deny", "revoke"):
-                if f"`{symbol}`" in text and f"def {symbol}(" not in body:
-                    errors.append(f"{relative}: missing symbol {symbol} in src/funnel_doorway.py")
     return errors
 
 
@@ -241,11 +233,10 @@ def modules(target):
         raise ValueError(f"unknown target {target!r}. Choose a group, native, or a Python source/test path")
     names = set()
     for pattern in GROUPS[target][1].split():
-        module, _, cls = pattern.partition(".")
-        matches = list((ROOT / "test").glob(f"test_{module}.py"))
+        matches = list((ROOT / "test").glob(f"test_{pattern}.py"))
         if not matches:
             raise ValueError(f"no files for {pattern}")
-        names.update(path.stem + ("." + cls if cls else "") for path in matches)
+        names.update(path.stem for path in matches)
     return names
 
 
@@ -351,15 +342,13 @@ def main():
     loader = unittest.TestLoader()
     if args.k:
         loader.testNamePatterns = [f"*{args.k}*"]
-    # A whole module already includes any explicitly selected class in it.
-    names = [name for name in selected if "." not in name or name.split(".")[0] not in selected]
-    suite = loader.loadTestsFromNames(sorted(names))
+    suite = loader.loadTestsFromNames(sorted(selected))
     if not suite.countTestCases():
         parser.error("no tests matched")
     if "fast" in args.targets:
         print("fast is a subset. Passed: Python syntax, documentation drift.")
         filtered = f" filtered by -k {args.k!r}" if args.k else ""
-        print(f"Running Python tests{filtered}: {', '.join(sorted(names))}.")
+        print(f"Running Python tests{filtered}: {', '.join(sorted(selected))}.")
         print("This verification does not run Rust Cargo tests or native smoke tests.", flush=True)
     result = unittest.TextTestRunner().run(suite)
     executed = result.testsRun - len(result.skipped)

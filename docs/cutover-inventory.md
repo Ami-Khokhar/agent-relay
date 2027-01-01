@@ -114,9 +114,8 @@ moves without this document changing with it.
 ## 4. CLI (`agent-relay` command)
 
 - **Current command:** in compatibility mode `~/.local/bin/agent-relay` runs `src/cli.py` with `info`,
-  `doorway-pin`, `sessions`, `preferences`, `status`, `history`, `usage`,
-  `inbox`, `tasks`.
-- **Rust replacement:** the `agent-relay` binary has all nine, plus `serve`,
+  `sessions`, `preferences`, `status`, `history`, `usage`, `inbox`, `tasks`.
+- **Rust replacement:** the `agent-relay` binary has all eight, plus `serve`,
   `mcp`, `setup`, `inspect`, `release`, `console`, `doorway`, `diagnose`.
   `diagnose` reports caller connectivity, daemon health and one worker's
   readiness with a safe next action; it never starts a relay by itself. `setup`
@@ -235,28 +234,19 @@ moves without this document changing with it.
 ## 9. Doorway (and owner console)
 
 - **Current command:** Python only, none installed by the service installer:
-  `python3 -m src.funnel_doorway serve` (port 43125, plus
-  `key-add|key-revoke|key-list|key-rotate|pending|jobs|inspect|approve|deny|refresh|resolve-unknown|archive|history|watch|route`)
-  with `src/doorway_edge.py broker|serve`; the cloud lab
-  `python3 -m src.cloud_doorway serve` (43128) with
+  the cloud lab `python3 -m src.cloud_doorway serve` (43128) with
   `src/doorway_poll.py serve-inbox|sync-once` (43129); and
-  `python3 -m src.owner_console` (43130). `agent-relay doorway-pin` prints the
-  pin a Funnel profile needs. `scripts/funnel_mcp_probe.py` is a reachability
-  probe.
+  `python3 -m src.owner_console` (43130).
 - **Rust replacement:** for the cloud lab,
   `agent-relay doorway --state PATH serve|serve-inbox|pending|inspect|approve|deny|refresh|resolve-unknown|key-add|key-revoke|init-runner-key|sync-once|inbox-key-add`.
   For the console,
-  `agent-relay console --inbox-state PATH --local-state PATH`. The Rust daemon
-  accepts `POST /v1/doorway-tasks` and Rust has `doorway-pin`, so the Python
-  Funnel Doorway can submit to it.
-- **State location:** Funnel `~/.agent-relay/funnel-doorway/`; cloud lab
-  `~/.agent-relay/doorway/`. The Rust doorway reads the lab state but needs
-  rollback-journal mode and refuses WAL or journal sidecar files.
-- **Missing behavior:** the Funnel Doorway has no Rust version: its ingress and
-  broker, screening (`route`), `watch`, `archive`, `history`, `key-rotate`,
-  `key-list` and the reachability probe are Python. No doorway or console is
-  installed as a service. Conversation text, key management and job denial are
-  off unless their flags are given.
+  `agent-relay console --inbox-state PATH --local-state PATH`.
+- **State location:** `~/.agent-relay/doorway/`. The Rust doorway reads the lab
+  state but needs rollback-journal mode and refuses WAL or journal sidecar
+  files.
+- **Missing behavior:** no doorway or console is installed as a service.
+  Conversation text, key management and job denial are off unless their flags
+  are given.
 - **Smoke command:** in a temporary state directory, follow
   `docs/cloud-doorway.md`: `key-add toy-connector toy-check`, then `pending`,
   with `python3 -m src.cloud_doorway --state <temp>` or
@@ -268,4 +258,3 @@ The list is in the order the work should be done.
 
 1. Verify switch, update and switch-back with real systemd and launchd services (#698).
 2. `scripts/package-native.sh` and releases: provision the production signing key and publish a signed release that carries native archives (#751).
-3. `funnel_doorway` and `doorway_edge`: port them or decide that they stay in Python (#698, #544).

@@ -177,12 +177,9 @@ pub(crate) fn composed_input(role: Option<&Value>, input: &str) -> String {
         r["instructions"].as_str().unwrap_or("")
     )
 }
-pub fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool) -> Value {
-    run_observed(agent, task, worker_token, cancel, |_| {})
-}
 
-/// Same as [`run`], but reports the spawned adapter child PID immediately after
-/// `cmd.spawn()` and before any I/O. HTTP and early-refusal paths never call it.
+/// Reports the spawned adapter child PID immediately after `cmd.spawn()` and before any I/O.
+/// HTTP and early-refusal paths never call it.
 pub fn run_observed<F: FnOnce(u32)>(
     agent: &Value,
     task: &Value,
@@ -483,6 +480,9 @@ fn team_worker_path(mut cmd: Command) -> Result<Command, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn run(agent: &Value, task: &Value, worker_token: &str, cancel: &AtomicBool) -> Value {
+        run_observed(agent, task, worker_token, cancel, |_| {})
+    }
     #[test]
     fn command_runs_and_strips_credentials() {
         let agent = json!({"type":"command","command":"/bin/sh","args":["-c","printf '%s' \"${AGENT_RELAY_TOKEN-unset}\""] ,"env":{"AGENT_RELAY_TOKEN":"secret"}});
@@ -570,11 +570,6 @@ POSIX::setsid(); close W; sleep 2"#;
         );
         assert_eq!(result["status"], "failed");
     }
-}
-
-#[cfg(test)]
-mod extra_tests {
-    use super::*;
     #[test]
     fn rejects_option_input_and_bad_usage() {
         let result = run(

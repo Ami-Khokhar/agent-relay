@@ -17,7 +17,7 @@ class VerifyTests(unittest.TestCase):
                                   capture_output=True, text=True, timeout=30)
 
     def test_source_path_selects_neighboring_tests_once(self):
-        result = self.verify("src/doorway_jev.py", "doorway", "-k", "test_conservative_thresholds")
+        result = self.verify("src/doorway_poll.py", "doorway", "-k", "test_removed_profiles_do_not_fill_the_pull_batch")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Ran 1 test ", result.stderr)
 
@@ -30,7 +30,7 @@ class VerifyTests(unittest.TestCase):
 
     @unittest.skipIf(sys.platform == "darwin", "Mac runs the enforcement fixture")
     def test_skipped_only_selection_fails(self):
-        result = self.verify("mac")
+        result = self.verify("test/test_queued_reload.py", "-k", "queued_sandboxed_task")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("no tests executed", result.stderr)
 
@@ -155,10 +155,10 @@ class ChangedPathTests(unittest.TestCase):
     def test_mixed_paths_combine_and_deduplicate_checks(self):
         commands, errors = self.suggestions(
             "rust/relay/src/main.rs", "./rust/relay/Cargo.toml", "rust/src/main.rs",
-            "rust/build_revision.rs", "src/funnel_doorway.py")
+            "rust/build_revision.rs", "src/doorway_poll.py")
         self.assertEqual(commands, [
             "python3 scripts/verify.py fast", *self.relay, *self.artifact,
-            "python3 scripts/verify.py src/funnel_doorway.py"])
+            "python3 scripts/verify.py src/doorway_poll.py"])
         self.assertEqual(errors, "")
 
     def test_unmapped_paths_are_named_and_do_not_hide_known_checks(self):

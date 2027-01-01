@@ -91,6 +91,6 @@ runtime your client starts:
   not load the edited files.
 
 Restart only the client's stdio MCP process, which serves these files. The HTTP
-relay daemon can keep running. The remote Funnel Doorway, in both Python and Rust,
-returns `-32601` for `skills/list` and does not publish this skill catalog.
-Enabling `AGENT_RELAY_MCP_SKILLS` does not add skill methods to remote MCP.
+relay daemon can keep running. The [doorway lab](cloud-doorway.md), in both Python
+and Rust, returns `-32601` for `skills/list` and does not publish this skill catalog.
+Enabling `AGENT_RELAY_MCP_SKILLS` does not add skill methods to it.

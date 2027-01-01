@@ -120,7 +120,6 @@ class RustReplacementPin(unittest.TestCase):
         rust = rust_sources()
         package = read("scripts/package-native.sh")
         gaps = {
-            "the Funnel Doorway has no Rust version": "funnel" in rust.lower(),
             "`PRODUCTION_PUBLIC_KEYS` is empty": not re.search(
                 r"PRODUCTION_PUBLIC_KEYS:[^=]*= &\[\];", rust),
             "installed as a service only with `--artifacts`":
@@ -138,8 +137,6 @@ class RustReplacementPin(unittest.TestCase):
         installer = read("scripts/install-native-service.sh")
         self.assertIn("port=43131\n", installer)
         self.assertIn("/healthz", installer)
-        self.assertIn('serve.add_argument("--port", default=43125',
-                      read("src/funnel_doorway.py"))
         self.assertIn("The default port is 43131", doc_text())
         self.assertIn("waits about ten seconds for `GET /healthz`", doc_text())
         self.assertIn("switch|switch-back) ;;", installer)
@@ -266,9 +263,6 @@ class CliPin(unittest.TestCase):
             unknown = run([sys.executable, ROOT / "src/cli.py", "boguscmd"], env)
             self.assertEqual(unknown.returncode, 2)
             self.assertIn("unknown command: boguscmd", unknown.stderr)
-            pin = run([sys.executable, ROOT / "src/cli.py", "doorway-pin"], env)
-            self.assertEqual(pin.returncode, 2)
-            self.assertIn("doorway-pin <agent-id> <absolute-cwd>", pin.stderr)
 
 
 class McpAutostartPin(unittest.TestCase):

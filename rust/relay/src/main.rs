@@ -20,7 +20,6 @@ mod doorway_authority;
 mod doorway_dispatch;
 mod doorway_inbox;
 mod doorway_lifecycle;
-mod doorway_pin;
 mod doorway_read;
 mod doorway_server;
 mod doorway_sync;
@@ -170,8 +169,6 @@ enum Command {
     },
     /// Print the relay address, releases page, token file and checkout
     Info,
-    /// Print the pin that binds a doorway profile to this worker and workspace
-    DoorwayPin { agent_id: String, cwd: String },
 }
 #[derive(Subcommand)]
 enum Release {
@@ -507,15 +504,6 @@ fn run_with(c: Cli) -> Result<(), String> {
         }
         Command::Info => {
             print!("{}", client::info(&std::env::current_exe().map_err(|e| e.to_string())?));
-            return Ok(());
-        }
-        Command::DoorwayPin { agent_id, cwd } => {
-            let (agents, _) = service::load_registry()?;
-            let agent = agents
-                .iter()
-                .find(|a| a["id"] == agent_id.as_str())
-                .ok_or_else(|| format!("unknown agent: {agent_id}"))?;
-            println!("{}", doorway_pin::pin(agent, &cwd)?.0);
             return Ok(());
         }
         Command::Release {

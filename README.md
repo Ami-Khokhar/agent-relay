@@ -94,9 +94,9 @@ See the [history API](skills/agent-relay/references/api.md#owner-history).
 [Development map and checks](docs/development.md) helps contributors and agents
 find the right tests. Run `python3 scripts/verify.py fast` from the repository root.
 
-[Cloud Doorway operator guide](docs/funnel-doorway.md) covers the opt-in
-MCP listener, connector grants and screened task routing. The offline console
-below is a design preview.
+[Cloud Doorway lab](docs/cloud-doorway.md) covers the opt-in loopback MCP
+listener and its local approvals. Relay has no public entrance for cloud
+clients. The offline console below is a design preview.
 
 [Agent Relay system explainer](docs/agent-relay-explainer.html) maps how a task
 moves through the local system and separates current behavior from proposals.

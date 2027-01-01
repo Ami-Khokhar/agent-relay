@@ -1230,6 +1230,7 @@ impl Engine {
                 task.team.as_ref().is_some_and(|team| team.channel != (a["communication"] != "none"))
             };
             let refusal = match agent {
+                _ if task.request.get("doorwayPin").is_some() => Some("doorway_removed: this Relay no longer has the doorway that accepted the task, so it did not start. A normal task has none of the limits of that doorway. If you still want it, read its text first, then submit it as read-only with a new requestId".to_owned()),
                 None => Some("unknown_agent".to_owned()),
                 Some(a) if channel_changed(&a) => Some("team_communication_changed: the worker team channel was enabled or disabled after admission; review its configuration and submit a new request".to_owned()),
                 Some(a) => entry_refusal(a, &task.data).map(|(code, message)| match message.as_str() {
@@ -1266,9 +1267,6 @@ impl Engine {
             task.active = true;
             task.http = agent["type"] == "http";
             let data = task.data.clone();
-            let pin = task.request["doorwayPin"].as_str().map(str::to_owned);
-            let doorway_state = (task.request["doorwayAuto"] == true)
-                .then(|| task.request["doorwayState"].clone());
             let cancel = task.cancel.clone();
             let delegator = task.delegator.clone();
             self.record_team(&data);
@@ -1288,16 +1286,12 @@ impl Engine {
             if let Ok(args) = crate::agent_options::resolve(&agent, &data["options"]) {
                 data["_extra_args"] = json!(args);
             }
-            if let Some(state) = doorway_state {
-                data["_doorway_state"] = state;
-            }
             if let Some(role) = team_role {
                 data["_team_role"] = role;
                 data["_team_role_precomposed"] = json!(true);
             }
             let engine = self.clone();
             std::thread::spawn(move || {
-                let agent_snapshot = agent.clone();
                 let mut run_data = data.clone();
                 if let Some(bindings) = run_data.get("inputReferenceBindings").cloned() {
                     let manifest = manifest_for_bindings(&bindings);
@@ -1320,33 +1314,30 @@ impl Engine {
                         t.pid = Some(pid);
                     }
                 };
-                let result = match pin {
-                    Some(pin) => crate::doorway_pin::run(agent, &run_data, &pin, &cancel),
-                    None => match team_evidence {
-                        Some((run_id, assignment_id, attempt_id)) => {
-                            crate::adapter::run_observed(
-                                &agent,
-                                &run_data,
-                                &token,
-                                &cancel,
-                                |pid| {
-                                    record_pid(pid);
-                                    if let Err(error) = crate::team_execution::record_spawn(
-                                        &engine.state_dir,
-                                        &run_id,
-                                        &assignment_id,
-                                        &attempt_id,
-                                        pid,
-                                    ) {
-                                        eprintln!(
-                                            "relay: failed to record process evidence for team attempt {attempt_id}: {error}"
-                                        );
-                                    }
-                                },
-                            )
-                        }
-                        None => crate::adapter::run_observed(&agent, &run_data, &token, &cancel, record_pid),
-                    },
+                let result = match team_evidence {
+                    Some((run_id, assignment_id, attempt_id)) => {
+                        crate::adapter::run_observed(
+                            &agent,
+                            &run_data,
+                            &token,
+                            &cancel,
+                            |pid| {
+                                record_pid(pid);
+                                if let Err(error) = crate::team_execution::record_spawn(
+                                    &engine.state_dir,
+                                    &run_id,
+                                    &assignment_id,
+                                    &attempt_id,
+                                    pid,
+                                ) {
+                                    eprintln!(
+                                        "relay: failed to record process evidence for team attempt {attempt_id}: {error}"
+                                    );
+                                }
+                            },
+                        )
+                    }
+                    None => crate::adapter::run_observed(&agent, &run_data, &token, &cancel, record_pid),
                 };
                 let mut s = engine.state.lock().unwrap();
                 let mut finished: Option<String> = None;
@@ -1390,7 +1381,7 @@ impl Engine {
                         if finished.is_some() { revoke_consumer_references(&engine, &id); }
                         // Under the state lock, so no observer can see this
                         // terminal status before its readiness evidence lands.
-                        engine.readiness.record_execution(&agent_snapshot, status, crate::readiness::now_ms());
+                        engine.readiness.record_execution(&agent, status, crate::readiness::now_ms());
                     } else if t.data["status"] == "cancelled" {
                         if !t.http {
                             t.data["cancellationConfirmed"] = json!(true);
@@ -1734,16 +1725,10 @@ impl Engine {
             }
             return preview_task(self, &body, &worker_id);
         }
-        // A doorway job is a task submission with a pin, held to stricter rules.
-        let doorway = path == "/v1/doorway-tasks" && method == "POST";
-        if (path == "/v1/tasks" || doorway) && method == "POST" {
+        if path == "/v1/tasks" && method == "POST" {
             let Some(obj) = body.as_object() else {
                 return (400, json!({"error":"invalid_request"}));
             };
-            let pinned = |k: &str| ["doorwayPin", "doorwayAuto", "doorwayState"].contains(&k);
-            if !doorway && obj.keys().any(|k| pinned(k)) {
-                return (400, json!({"error":"unknown_field","message":"doorway fields require /v1/doorway-tasks"}));
-            }
             for k in obj.keys() {
                 if ![
                         "agentId",
@@ -1762,7 +1747,6 @@ impl Engine {
                         "projectId",
                     ]
                     .contains(&k.as_str())
-                    && !pinned(k)
                 {
                     return (
                         400,
@@ -1799,11 +1783,6 @@ impl Engine {
             };
             if body["input"].as_str().filter(|s| !s.is_empty()).is_none() {
                 return (400, json!({"error":"input_required"}));
-            }
-            if doorway {
-                if let Some(reason) = crate::doorway_pin::admission_refusal(entry, obj) {
-                    return (400, json!({"error":"doorway_policy_mismatch","message":reason}));
-                }
             }
             // A team prompt composes its participant's role itself, so no default applies to it.
             let role = entry
@@ -1888,16 +1867,6 @@ impl Engine {
                 }
                 _ => None,
             };
-            if doorway {
-                let refusal = match crate::doorway_pin::pin(entry, cwd.as_deref().unwrap_or("")) {
-                    Ok((pin, _)) if body["doorwayPin"] == pin.as_str() => None,
-                    Ok(_) => Some("doorwayPin does not match the current registry and cwd".to_owned()),
-                    Err(reason) => Some(reason),
-                };
-                if let Some(message) = refusal {
-                    return (400, json!({"error":"doorway_policy_mismatch","message":message}));
-                }
-            }
             let task_cwd = match context {
                 RouteContext::Team(team) => team.cwd.and_then(std::path::Path::to_str),
                 _ => cwd.as_deref(),
@@ -2168,10 +2137,6 @@ impl Engine {
             };
             if let Some(role) = recorded {
                 record_role(&mut data, role);
-            }
-            // The pin is enforced from the stored request and, as in Python, not listed.
-            if let Some(data) = data.as_object_mut() {
-                data.retain(|k, _| !pinned(k));
             }
             // The request keeps the caller's spelling for replays; the task runs in the real path.
             if let Some(cwd) = cwd {
@@ -2945,6 +2910,38 @@ mod tests {
         let failed = engine.intake.get_entry("craft-task").unwrap().unwrap();
         assert_eq!(failed.status, "failed");
         assert_eq!(failed.failure.as_deref(), Some("unauthorized_parent"));
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn an_upgrade_refuses_the_tasks_a_removed_doorway_left_open() {
+        let dir = std::env::temp_dir().join(format!("relay-doorway-upgrade-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("device-id"), "d00d".repeat(8)).unwrap();
+        for (name, rows) in [
+            ("executions.sqlite3", include_str!("../tests/fixtures/doorway_executions.sql")),
+            ("intake-queue.sqlite3", include_str!("../tests/fixtures/doorway_intake_queue.sql")),
+        ] {
+            rusqlite::Connection::open(dir.join(name)).unwrap().execute_batch(rows).unwrap();
+        }
+        let agent = |id: &str| json!({"id":id,"type":"command","command":"/bin/echo","allowedRoots":["/usr"],"readOnly":{"args":["--read-only"]}});
+        let engine = Engine::new(vec![agent("reader"), agent("auto")], crate::journal::Journal::open(&dir).unwrap(), &dir).unwrap();
+        engine.drain_intake();
+        let refused = engine.task_snapshot();
+        assert_eq!(refused.len(), 2);
+        for task in &refused {
+            assert!(task["error"].as_str().is_some_and(|why| why.starts_with("doorway_removed: ")), "{task}");
+            assert!(task.get("startedAt").is_none(), "{task}");
+        }
+        for (id, status) in [
+            ("7af250f0-7bb1-47c6-8f0b-874d7c75ddd3", "completed"),
+            ("ee145729-92c4-49c7-85e2-bfea9674ca31", "interrupted"),
+            ("ba896313-74b9-4376-9e76-db59ade5e690", "interrupted"),
+            ("9443fd9b-58cb-4eb5-b79c-4ce3413ea376", "failed"),
+            ("4282a568-cbe2-4b55-adec-b2fb2fd5fd1e", "failed"),
+        ] {
+            assert_eq!(engine.journal.task_status(id).unwrap().as_deref(), Some(status), "{id}");
+        }
         drop(engine);
         std::fs::remove_dir_all(dir).ok();
     }

@@ -17,7 +17,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import release_discovery  # noqa: E402
-import native_worker  # noqa: E402
 import mcp_server  # noqa: E402
 import server  # noqa: E402
 
@@ -38,16 +37,6 @@ def _print_info():
     print(f"artifact: {release_discovery.RELEASES_PAGE_URL}")
     print(f"token: {server.token_path()}")
     print(f"checkout: {CHECKOUT}")
-
-
-def _doorway_pin(argv):
-    if len(argv) != 2:
-        raise ValueError("usage: agent-relay doorway-pin <agent-id> <absolute-cwd>")
-    agents = server.load_registry(str(server.config_path()))
-    agent = agents.get(argv[0])
-    if agent is None:
-        raise ValueError(f"unknown agent: {argv[0]}")
-    print(native_worker.registry_pin(agent, argv[1]))
 
 
 def _sessions(argv):
@@ -262,7 +251,7 @@ def main(argv):
     if not argv or argv[0] in ("-h", "--help", "help"):
         print(__doc__.strip().splitlines()[0])
         print("usage: agent-relay <command>\ncommands: " +
-              ", ".join(sorted((*commands, "doorway-pin <agent-id> <absolute-cwd>", "sessions", "preferences", "status", "history", "usage", "inbox", "tasks"))))
+              ", ".join(sorted((*commands, "sessions", "preferences", "status", "history", "usage", "inbox", "tasks"))))
         return 0
     if argv[0] == "tasks":
         try:
@@ -294,13 +283,6 @@ def main(argv):
         try:
             _sessions(argv[1:])
         except (ValueError, mcp_server.RelayError) as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 2
-        return 0
-    if argv[0] == "doorway-pin":
-        try:
-            _doorway_pin(argv[1:])
-        except (OSError, ValueError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
         return 0

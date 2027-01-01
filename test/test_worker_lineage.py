@@ -91,7 +91,7 @@ class WorkerLineageTests(unittest.TestCase):
                       ('queued', 'running'))
         self.assertEqual(self.request('DELETE', '/v1/tasks/' + child['id'])[0], 200)
         for method, path in [('POST', '/v1/admin/reload'), ('GET', '/v1/delegation/history'),
-                             ('POST', '/v1/teams'), ('POST', '/v1/doorway-tasks')]:
+                             ('POST', '/v1/teams')]:
             self.assertEqual(self.request(method, path)[0], 403, path)
 
     def test_worker_credential_reaches_public_paths(self):

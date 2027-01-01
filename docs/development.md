@@ -23,19 +23,18 @@ cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay <nam
 
 # Python: syntax, live-path docs and small policy tests
 python3 scripts/verify.py fast
-python3 scripts/verify.py test/test_native_worker.py -k queued_registry
-python3 scripts/verify.py src/funnel_doorway.py
+python3 scripts/verify.py test/test_queued_reload.py -k lost_the_profile
+python3 scripts/verify.py src/teams.py
 python3 scripts/verify.py native
 ```
 
 `fast` checks Python syntax against the minimum grammar, confirms agent docs
-and skills still name live paths and symbols, and runs small tests of policy
-and pinning. The second selects a case by substring. The third runs the whole
-doorway group. `native` needs a checkout-local debug binary and runs a short
-parity/service smoke; `-k` selects one native case. Combine Python groups and
-paths in one call. For manual approval changes, run the
-[bounded claim check](../.agents/skills/verify-doorway-claims/SKILL.md). For
-inbox, claim, lease or acknowledgement changes, run the
+and skills still name live paths and symbols, and runs small tests of this
+script and of stored preferences. The second selects a case by substring. The
+third runs the whole teams group. `native` needs a checkout-local debug binary
+and runs a short parity/service smoke; `-k` selects one native case. Combine
+Python groups and paths in one call. For inbox, claim, lease or
+acknowledgement changes, run the
 [message delivery model](../.agents/skills/verify-message-delivery/SKILL.md).
 Unknown targets, an empty selection and a fully skipped selection fail. Choose
 a test file directly for shared helpers and cross-cutting changes.
@@ -154,7 +153,7 @@ reviewer can judge the evidence.
 | core | `src/server.py`, `cli.py`, `pressure.py`, `relay_status.py`, `named_sessions.py` | `test_relay`, `test_queued_reload`, `test_readonly`, `test_worker_lineage`, `test_relay_status`, `test_security`, `test_preference_admission`, `test_named_sessions` |
 | mcp | `src/mcp_server.py`, `mcp_skills.py`, `feedback.py` | `test_mcp`, `test_mcp_skills`, `test_e2e`, `test_preferences_mcp`, `test_skill` |
 | preferences | `src/delegation_preferences.py`, `preferences_cli.py` | `test_delegation_preferences`, `test_preference_admission`, `test_preferences_cli`, `test_preferences_mcp` |
-| doorway | `src/funnel_doorway.py`, `doorway_edge.py`, `doorway_jev.py`, `doorway_poll.py`, `cloud_doorway.py`, `native_worker.py`, `owner_console.py` | `test_screened_intake`, `test_doorway_edge`, `test_doorway_poll`, `test_doorway_claims`, `test_cloud_doorway`, `test_native_worker`, `test_owner_console`, `test_funnel_mcp_probe` |
+| doorway | `src/cloud_doorway.py`, `doorway_poll.py`, `owner_console.py` | `test_cloud_doorway`, `test_doorway_poll`, `test_owner_console` |
 | console | `rust/relay/src/web/console/console.js`, `src/owner_console.py` | `test_owner_console`, `node --test test/*.test.cjs` |
 | teams | `src/teams.py`, `team_execution.py`, `team_worktrees.py`, `team_wake.py`, `team_history.py` | `test_teams`, `test_team_api`, `test_team_execution_api`, `test_team_worktrees`, `test_team_wake`, `test_team_mcp` |
 | delivery | `src/delivery.py`, `inbox_cli.py`, `mcp_server.py` | `test_delivery_api`, `test_inbox_clients`, `test_artifact_delivery`, `test_team_delivery` |
@@ -167,7 +166,7 @@ reviewer can judge the evidence.
 
 The map names starting points. When a change spans a contract, test both sides.
 For example, run `python3 scripts/verify.py core mcp` for a new task field, or `python3 scripts/verify.py delivery` for the unified owner inbox.
-See [decisions](decisions.md), [doorway](funnel-doorway.md), [updates](safe-updater.md)
+See [decisions](decisions.md), [doorway](cloud-doorway.md), [updates](safe-updater.md)
 and [artifacts](artifacts.md) for the corresponding operational contracts.
 
 ## Before a PR
@@ -183,12 +182,9 @@ subprocess slots by default. Use `--jobs 2` on constrained machines.
 `python3 -m unittest discover -s test -p 'test_*.py'` is the serial equivalent.
 Run `node --test test/*.test.cjs` with Node 20+ for the console and review pages.
 On Python 3.12+ append to the serial command `--durations 15`
-to investigate slow cases. Report failures and skips separately. For native
-worker changes, `python3 scripts/verify.py mac` requires a Mac with sandbox-exec.
-Linux skips those MacDoorwayTests; a fully skipped selection fails. The
-synthetic worker must read its workspace, fail to write it and fail to
-read private state. This checks selected paths only. It does not demonstrate
-network isolation or readiness for unattended production work.
+to investigate slow cases. Report failures and skips separately. The sandbox
+cases in `test_readonly` and `test_queued_reload` require a Mac with sandbox-exec.
+Linux skips them; a fully skipped selection fails.
 
 PR checks run Ruff, `verify.py fast`, the page tests and the full Python
 suite. To reproduce lint locally, install Ruff 0.12.12 and run

@@ -12,5 +12,5 @@ shadow `test` when using dotted imports.
 - Use bounded readiness signals instead of fixed delays for ordering. Keep
   real deadline tests where elapsed time is the behavior under test.
 - Restore globals and environment changes. Isolate process-wide file masks in
-  child processes. Resolve temporary directory aliases on macOS before pinning.
+  child processes.
 - Report skipped cases. A Linux refusal test cannot validate Mac containment.

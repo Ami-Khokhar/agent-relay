@@ -77,11 +77,11 @@ Read the matching prose section below before changing the named paths.
 | D068 | accepted | A known doorway admission refusal is not an unknown dispatch | — |
 | D069 | accepted | Exercise outbound doorway delivery before introducing a hosted boundary | — |
 | D070 | accepted | Keep cloud job requests on a separate scoped MCP listener | — |
-| D071 | accepted | Pin native workers for public requests | — |
-| D072 | accepted | Run public ingress without the state owner's identity | — |
-| D073 | accepted | Rotate connector identity and retain archived request IDs | — |
-| D074 | accepted | Screen properties of open-ended tasks with TypeSafe Jev | — |
-| D075 | accepted | Explicitly grant screened task text separately from fixed jobs | — |
+| D071 | superseded | Pin native workers for public requests | — |
+| D072 | superseded | Run public ingress without the state owner's identity | — |
+| D073 | superseded | Rotate connector identity and retain archived request IDs | — |
+| D074 | superseded | Screen properties of open-ended tasks with TypeSafe Jev | — |
+| D075 | superseded | Explicitly grant screened task text separately from fixed jobs | — |
 | D076 | accepted | Give agents a short test loop before full verification | — |
 | D077 | accepted | Local MCP clients can discover Relay skills by default | — |
 | D078 | accepted | Bind ordinary worker MCP access to its live parent task | — |
@@ -131,6 +131,7 @@ Read the matching prose section below before changing the named paths.
 | D135 | accepted | The time limit stops new work, never the owner's answer | `rust/relay/src/team_wake.rs` |
 | D138 | accepted | Rust updates only a native package | `rust/relay/src/release_package_operations.rs` |
 | D150 | accepted | Work joins its project by the folder it runs in, and the project grants nothing | `rust/relay/src/project_folders.rs` |
+| D148 | accepted | Relay has no public entrance | — |
 ## Team task identity is stable across attempts, and only the current generation commits
 
 **Context:** Work order 02B (#855) needs recovery, checkpoints, snapshots and lead-replacement notices (#879–#882) built on one foundation. Before #878 the native relay had no durable way to say which attempt was authorized after a retry or handoff, outcome was conflated with lifecycle status, and a late result from an old attempt could overwrite a successor because commit paths were bare updates. A lost connection also looked indistinguishable from a confirmed failure.
@@ -652,7 +653,7 @@ owner API access and does not authorize deployment.
 
 ## Keep cloud job requests on a separate scoped MCP listener
 
-The Funnel doorway needs to accept requests without extending the local owner
+The doorway needs to accept requests without extending the local owner
 API to the cloud. Use a separate connector key store and fixed-profile tools
 (`list_profiles`, `submit_job`, `job_status`). Record a single-use local claim
 before Relay dispatch; never replay an ambiguous send. Consequence: the
@@ -958,7 +959,7 @@ Delegators already receive durable task outcomes, but observers had no scoped wa
 
 ## Device trust uses owner-confirmed pairing and peer HMAC, not network location
 
-Two Relays that the owner controls need to recognize each other without treating reachability as identity. Each daemon keeps its existing stable `device-id`, offers a short-lived single-use nonce, and stores a shared secret derived from that nonce. A confirmed device ID cannot be overwritten by a later pair. Each owner confirm marks only the local side; `remote_confirmed` is set only when the other device presents a valid peer MAC to `/v1/peer/confirm`. Later peer calls authenticate with `Authorization: Peer device:unixTime:hmac` over method, path, body and a timestamp within 60 seconds. Permissions and project scopes are stored per peer, and revocation fails closed. Pairing accepts loopback and private addresses, including Tailscale CGNAT, and refuses public hosts. Consequence: a single machine still needs no setup, public Funnel stays out of this path, a reachable stranger cannot speak as a paired device, and pairing still assumes the private path does not expose the nonce.
+Two Relays that the owner controls need to recognize each other without treating reachability as identity. Each daemon keeps its existing stable `device-id`, offers a short-lived single-use nonce, and stores a shared secret derived from that nonce. A confirmed device ID cannot be overwritten by a later pair. Each owner confirm marks only the local side; `remote_confirmed` is set only when the other device presents a valid peer MAC to `/v1/peer/confirm`. Later peer calls authenticate with `Authorization: Peer device:unixTime:hmac` over method, path, body and a timestamp within 60 seconds. Permissions and project scopes are stored per peer, and revocation fails closed. Pairing accepts loopback and private addresses, including Tailscale CGNAT, and refuses public hosts. Consequence: a single machine still needs no setup, this path has no public entrance, a reachable stranger cannot speak as a paired device, and pairing still assumes the private path does not expose the nonce.
 
 ## Peer delivery stores outbound rows with local events and deduplicates before ack
 
@@ -1086,3 +1087,11 @@ remain maintainer responsibilities.
 **Decision:** A child task that names no folder takes the project of its parent, and a team task takes that of its run. Otherwise the longest known project folder that covers the task's folder wins, then the main repository of the folder, which becomes a new project when it has none. A known folder that is a repository covers only that repository, so a repository, worktree or submodule inside it has the same project whichever ran first. Any other known folder covers everything in it. A folder outside git has no project. `project_folders` maps folders to projects and `run_projects` maps runs to projects, both in `teams.sqlite3`. A run has its own table because an older Relay inserts into `runs` by position. History stores the project ID and never the folder (D001). The lookup runs before the engine lock with a limit of one second. A refused submission creates no project: Relay creates one only after every check has passed, outside the lock, and then checks again. A team dispatch is authorized before its lookup. When the lookup fails, the task starts without a project and the log names the task and the reason, without the folder. The owner can name a project for a task and can move a folder. Work that already joined keeps its project.
 
 **Consequence:** A project sorts work and changes no permission, limit or policy. A paired device gets the same task events as before, and an event names its project only to a device that lists it.
+
+## Relay has no public entrance
+
+**Context:** The Funnel doorway was the public entrance for cloud clients. It never worked with the client it was meant for, because ChatGPT accepts only OAuth or no sign-in and the doorway needs a fixed key (#548). Its filter sent the text of a task to an outside model with an API key, and [STANDARD.md](../STANDARD.md) says that Relay needs no model key and no model calls.
+
+**Decision:** The Funnel doorway is gone, with its probe, its filter, `POST /v1/doorway-tasks`, `agent-relay doorway-pin` and `AGENT_RELAY_DOORWAY_STATE` (#1067). This supersedes "Validate the Tailscale Funnel route without publishing Relay", "Pin native workers for public requests", "Run public ingress without the state owner's identity", "Rotate connector identity and retain archived request IDs", "Screen properties of open-ended tasks with TypeSafe Jev" and "Explicitly grant screened task text separately from fixed jobs". The doorway lab on loopback and the owner console stay. The code is in the history at `3947264c`.
+
+**Consequence:** No cloud client can reach Relay. #544 keeps the goal. An entrance comes back when a named client can sign in to it in a real test, no task text goes to a model for a check, and a remote job cannot read or change more than the owner approved. A task that the doorway had queued during an update ends as `failed` with `doorway_removed`, because a normal run would have neither its pin nor its extra read limits. Relay does not read or delete the files in `~/.agent-relay/funnel-doorway`. They can hold task text, so the owner can delete them.

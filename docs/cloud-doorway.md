@@ -3,8 +3,7 @@
 > **Synthetic loopback lab only.** Use fresh private directories and toy workspaces.
 > The lab uses `lab.sqlite3` and local `lab-profiles.json`. It refuses previous
 > pilot and broker state. Do not copy or rename existing databases or credentials.
-> This experiment has no Jev screening or native worker isolation. For the current
-> broker and its security controls see [Funnel Doorway](funnel-doorway.md).
+> This experiment has no native worker isolation.
 
 Agent Relay remains a local runtime. This separate, opt-in listener is a narrow
 MCP tool provider. It is not a team participant, inbound message channel,

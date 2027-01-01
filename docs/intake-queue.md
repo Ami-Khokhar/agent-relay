@@ -142,7 +142,8 @@ For each queued entry, in receipt order:
    the entry was not cancelled, records the task in the journal, inserts it
    in memory and dispatches it normally. If the journal write fails, nothing
    starts and the transfer stays `committed` for the next pass. A successful
-   hand-off marks the transfer `dispatched`.
+   hand-off marks the transfer `dispatched`. A task that the removed doorway
+   accepted then fails with `doorway_removed` instead of starting (D148).
 3. Crash recovery (next drain pass): a `committed` transfer whose task
    already exists in the engine or journal is reconciled to `dispatched`
    without launching again; a committed transfer with no task record first

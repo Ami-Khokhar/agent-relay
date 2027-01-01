@@ -284,7 +284,6 @@ fn validate_registry(config: &Value, base: &Path) -> Result<Vec<Value>, String> 
     let roles = load_roles(config, base)?;
     let mut ids = std::collections::HashSet::new();
     for agent in &mut agents {
-        let raw = agent.clone();
         let obj = agent.as_object_mut().ok_or("invalid agent")?;
         // Python reads a null field as an absent one, except for communication, which it refuses.
         obj.retain(|k, v| !v.is_null() || k == "communication");
@@ -433,10 +432,6 @@ fn validate_registry(config: &Value, base: &Path) -> Result<Vec<Value>, String> 
         obj.insert("communication".into(), json!(communication));
         if obj.get("inputSeparator").is_some_and(|v| !v.is_string()) {
             return Err(format!("Invalid inputSeparator: {id}"));
-        }
-        if kind != "http" {
-            let entry = crate::doorway_pin::python_entry(&raw, obj, &roles);
-            obj.insert("_pinEntry".into(), entry);
         }
     }
     Ok(agents)
