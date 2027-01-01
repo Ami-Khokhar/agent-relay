@@ -2,7 +2,8 @@ use crate::project_folders::{Joined, Place};
 use sha2::{Digest, Sha256};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    cmp::Reverse,
+    collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque},
     sync::{
         atomic::AtomicBool,
         Arc, Condvar, Mutex, RwLock,
@@ -266,31 +267,34 @@ fn cap_policy(policy: &mut Value) {
     }
 }
 fn make_room(s: &mut State, capacity: usize) -> bool {
-    while s.tasks.len() >= capacity {
-        let root = s
-            .tasks
-            .values()
-            .filter(|t| terminal(&t.data) && !t.active)
-            .filter_map(|t| t.data["rootTaskId"].as_str())
-            .filter(|root| {
-                s.tasks
-                    .values()
-                    .filter(|t| t.data["rootTaskId"] == *root)
-                    .all(|t| terminal(&t.data) && !t.active)
-            })
-            .min_by_key(|root| {
-                s.tasks
-                    .get(*root)
-                    .and_then(|t| t.data["createdAt"].as_str())
-                    .unwrap_or("")
-                    .to_owned()
-            })
-            .map(str::to_owned);
-        let Some(root) = root else { return false };
-        s.tasks.retain(|_, t| t.data["rootTaskId"] != root);
-        s.queue.retain(|id| s.tasks.contains_key(id));
+    if s.tasks.len() < capacity {
+        return true;
     }
-    true
+    let mut trees: HashMap<&str, (bool, usize)> = HashMap::new();
+    for task in s.tasks.values() {
+        if let Some(root) = task.data["rootTaskId"].as_str() {
+            let (ended, size) = trees.entry(root).or_insert((true, 0));
+            *ended &= terminal(&task.data) && !task.active;
+            *size += 1;
+        }
+    }
+    let created = |root| s.tasks.get(root).and_then(|t| t.data["createdAt"].as_str());
+    let mut oldest: BinaryHeap<_> = trees
+        .into_iter()
+        .filter(|(_, (ended, _))| *ended)
+        .map(|(root, (_, size))| Reverse((created(root), root, size)))
+        .collect();
+    let mut left = s.tasks.len();
+    let mut dropped = HashSet::new();
+    while left >= capacity {
+        let Some(Reverse((_, root, size))) = oldest.pop() else { break };
+        left -= size;
+        dropped.insert(root.to_owned());
+    }
+    let kept = |t: &Task| t.data["rootTaskId"].as_str().is_none_or(|root| !dropped.contains(root));
+    s.tasks.retain(|_, t| kept(t));
+    s.queue.retain(|id| s.tasks.contains_key(id));
+    left < capacity
 }
 pub(crate) fn read_only_refusal(agent: &Value) -> Option<String> {
     let id = agent["id"].as_str().unwrap_or("");
@@ -3089,21 +3093,49 @@ mod tests {
         drop(engine);
         std::fs::remove_dir_all(dir).ok();
     }
-    #[test]
-    fn retention_evicts_only_inactive_terminal_trees() {
-        let mut s = State {
-            tasks: HashMap::new(),
+    fn stored(tasks: Vec<Task>) -> State {
+        State {
+            tasks: tasks.into_iter().map(|t| (t.data["id"].as_str().unwrap().to_owned(), t)).collect(),
             queue: VecDeque::new(),
             active: 0,
             reserved: HashSet::new(),
-        };
-        s.tasks
-            .insert("a".into(), task("a", "a", "completed", false));
-        s.tasks.insert("b".into(), task("b", "a", "running", true));
+        }
+    }
+    fn ids(s: &State) -> Vec<&str> {
+        let mut ids: Vec<_> = s.tasks.keys().map(String::as_str).collect();
+        ids.sort_unstable();
+        ids
+    }
+    #[test]
+    fn retention_evicts_only_inactive_terminal_trees() {
+        let mut s = stored(vec![task("a", "a", "completed", false), task("b", "a", "running", true)]);
         assert!(!make_room(&mut s, 2));
+        assert_eq!(ids(&s), ["a", "b"]);
+        s.tasks.insert("b".into(), task("b", "a", "cancelled", true));
+        assert!(!make_room(&mut s, 2), "its process has not ended");
         s.tasks.insert("b".into(), task("b", "a", "completed", false));
         assert!(make_room(&mut s, 2));
         assert!(s.tasks.is_empty());
+    }
+    #[test]
+    fn retention_drops_the_oldest_trees_and_no_more_than_needed() {
+        let mut s = stored(vec![
+            task("1", "1", "running", true),
+            task("2", "2", "completed", false),
+            task("2-child", "2", "failed", false),
+            task("3", "3", "cancelled", false),
+            task("4", "4", "completed", false),
+            task("5", "5", "queued", false),
+        ]);
+        s.queue.push_back("5".into());
+        assert!(make_room(&mut s, 7));
+        assert_eq!(s.tasks.len(), 6);
+        assert!(make_room(&mut s, 6));
+        assert_eq!(ids(&s), ["1", "3", "4", "5"]);
+        assert!(make_room(&mut s, 3));
+        assert_eq!(ids(&s), ["1", "5"]);
+        assert!(!make_room(&mut s, 2));
+        assert_eq!((ids(&s), s.queue.len()), (vec!["1", "5"], 1));
     }
     #[test]
     fn team_local_task_records_real_spawned_process_group() {
