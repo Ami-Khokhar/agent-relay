@@ -1,27 +1,14 @@
 #!/usr/bin/env python3
-"""Cross-runtime compatibility checks for team worktrees and history exports."""
+"""The worktrees, history exports and deliveries that the Python service left keep working."""
 import hashlib
-import json
-import os
 import shutil
-import socket
 import sqlite3
 import subprocess
-import sys
-import time
 import unittest
-import urllib.request
 from pathlib import Path
-from unittest.mock import patch
 
-
-ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(ROOT / "src"))
-import artifact_store
-from execution_history import ExecutionHistory
-from team_history import export_run_history
-from team_worktrees import checkpoint_for, provision_edit_worktree
-from teams import TeamStore
+import python_state
+from helper import Teams, copy_python_state, owned_worktree
 
 
 class TeamCompatibility698(unittest.TestCase):
@@ -30,110 +17,73 @@ class TeamCompatibility698(unittest.TestCase):
         self.relay = service.ServiceTest("runTest")
         self.relay.setUp()
         self.addCleanup(self.relay.doCleanups)
-        self.git = shutil.which("git")
-        if not self.git:
-            self.skipTest("git is required for team compatibility integration tests")
+        self.store = Teams(self.relay.relay)
+
+    def git(self, folder, *args):
+        return subprocess.run(["git", "-C", str(folder), "-c", "user.name=Agent Relay", "-c", "user.email=agent-relay@localhost",
+                               *args], check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit_all(self, folder, message):
+        self.git(folder, "add", "-A")
+        self.git(folder, "commit", "-qm", message)
+        return self.git(folder, "rev-parse", "HEAD")
+
+    def dispatched(self, objective):
+        run = self.store.create_run(objective, [{"id": "codex", "agentId": "team-worker"}])["id"]
+        assignment = self.store.assign(run, "codex", "edit")
+        self.store.start_build(run)
+
+        def dispatch():
+            status, result = self.relay.request("POST", f"/v1/teams/{run}/dispatch", {
+                "assignmentId": assignment, "sourceRepo": str(self.relay.source_repo), "baseCommit": self.relay.source_commit})
+            self.assertIn(status, (200, 202), result)
+            self.assertEqual(self.relay.relay.wait_task(result["attempt"]["task_id"])["status"], "completed")
+        return run, assignment, owned_worktree(self.relay.relay.state, run, "codex"), dispatch
 
     def test_team_compat_698_worktree_can_be_reused_and_checkpointed_by_legacy(self):
         relay = self.relay
         relay.init_dispatch_repo()
-        store = TeamStore(Path(relay.tmp.name) / "teams.sqlite3")
-        run = store.create_run("Cross-runtime worktree", "lead", [
-            {"id": "codex", "agentId": "team-worker"},
-        ])
-        run_id = run["id"]
-        assignment = store.assign(run_id, "lead", "codex", "edit")
-        store.set_phase(run_id, "lead", "specification", "Approved", approved=True)
-        store.set_phase(run_id, "lead", "build")
-        status, result = relay.request("POST", "/v1/teams/" + run_id + "/dispatch", {
-            "assignmentId": assignment,
-            "sourceRepo": str(relay.source_repo),
-            "baseCommit": relay.source_commit,
-        })
-        self.assertIn(status, (200, 202), result)
+        run, assignment, tree, dispatch = self.dispatched("Worktree of this relay")
+        dispatch()
+        self.assertEqual(self.git(tree, "rev-parse", "HEAD"), relay.source_commit)
+        (tree / "compatibility-proof.txt").write_text("written through the owned worktree\n")
+        commit = self.commit_all(tree, "checkpoint")
+        status, answer = relay.request("POST", f"/v1/teams/{run}/checkpoint", {"assignmentId": assignment})
+        self.assertEqual(status, 200, answer)
+        point = answer["checkpoint"]
+        self.assertEqual((point["commit"], point["changed"], point["unsafe"]), (commit, ["compatibility-proof.txt"], []))
 
-        legacy = provision_edit_worktree(
-            str(relay.source_repo), relay.tmp.name, run_id, "codex",
-            relay.source_commit, self.git,
-        )
-        native_tree = (Path(relay.tmp.name) / "worktrees" /
-                       hashlib.sha256(run_id.encode()).hexdigest()[:20] /
-                       hashlib.sha256(b"codex").hexdigest()[:20])
-        self.assertEqual(Path(legacy["cwd"]), native_tree)
-        self.assertTrue(native_tree.is_dir())
-        self.assertEqual(subprocess.check_output(
-            [self.git, "-C", legacy["cwd"], "rev-parse", "HEAD"], text=True
-        ).strip(), relay.source_commit)
-
-        checkpoint_file = Path(legacy["cwd"]) / "compatibility-proof.txt"
-        checkpoint_file.write_text("written through shared native worktree\n")
-        subprocess.run([self.git, "-C", legacy["cwd"], "add", "compatibility-proof.txt"], check=True)
-        subprocess.run([self.git, "-C", legacy["cwd"], "-c", "user.name=Test",
-                        "-c", "user.email=test@localhost", "commit", "-qm", "checkpoint"], check=True)
-        point = checkpoint_for({
-            "source_repo": str(relay.source_repo),
-            "base_commit": relay.source_commit,
-            "branch": legacy["branch"],
-            "worktree": legacy["cwd"],
-        }, self.git)
-        self.assertEqual(point["changed"], ["compatibility-proof.txt"])
-        self.assertEqual(point["unsafe"], [])
-
-        # Provision through the legacy API first, then let native dispatch reuse it.
-        legacy_run = store.create_run("Legacy-first worktree", "lead", [
-            {"id": "codex", "agentId": "team-worker"},
-        ])
-        legacy_assignment = store.assign(legacy_run["id"], "lead", "codex", "edit")
-        store.set_phase(legacy_run["id"], "lead", "specification", "Approved", approved=True)
-        store.set_phase(legacy_run["id"], "lead", "build")
-        legacy_first = provision_edit_worktree(
-            str(relay.source_repo), relay.tmp.name, legacy_run["id"], "codex",
-            relay.source_commit, self.git,
-        )
-        status, reused = relay.request("POST", "/v1/teams/" + legacy_run["id"] + "/dispatch", {
-            "assignmentId": legacy_assignment,
-            "sourceRepo": str(relay.source_repo),
-            "baseCommit": relay.source_commit,
-        })
-        self.assertIn(status, (200, 202), reused)
-        self.assertTrue(Path(legacy_first["cwd"]).is_dir())
-        self.assertEqual(subprocess.check_output(
-            [self.git, "-C", legacy_first["cwd"], "rev-parse", "HEAD"], text=True
-        ).strip(), relay.source_commit)
+        run, _, tree, dispatch = self.dispatched("Worktree of the Python service")
+        branch = "relay/team/" + "/".join(hashlib.sha256(name.encode()).hexdigest()[:20] for name in (run, "codex"))
+        tree.parent.mkdir(mode=0o700, parents=True)
+        self.git(relay.source_repo, "worktree", "add", "--quiet", "-b", branch, str(tree), relay.source_commit)
+        tree.chmod(0o700)
+        made = tree.stat().st_ino
+        dispatch()
+        self.assertEqual(tree.stat().st_ino, made)
+        self.assertEqual(self.git(tree, "rev-parse", "--abbrev-ref", "HEAD"), branch)
+        self.assertEqual(self.git(tree, "rev-parse", "HEAD"), relay.source_commit)
 
     def test_team_compat_698_native_refuses_legacy_history_linked_worktree_safely(self):
         relay = self.relay
         seed = Path(relay.tmp.name) / "history-seed"
         history_repo = Path(relay.tmp.name) / "team-history"
         seed.mkdir()
-        subprocess.run([self.git, "-C", str(seed), "init", "--quiet"], check=True)
+        self.git(seed, "init", "--quiet")
         (seed / "seed.txt").write_text("seed\n")
-        subprocess.run([self.git, "-C", str(seed), "add", "seed.txt"], check=True)
-        subprocess.run([self.git, "-C", str(seed), "-c", "user.name=Test",
-                        "-c", "user.email=test@localhost", "commit", "-qm", "seed"], check=True)
-        subprocess.run([self.git, "-C", str(seed), "worktree", "add", "--quiet", "--detach",
-                        str(history_repo), "HEAD"], check=True)
+        self.commit_all(seed, "seed")
+        self.git(seed, "worktree", "add", "--quiet", "--detach", str(history_repo), "HEAD")
         self.assertTrue((history_repo / ".git").is_file())
 
         # A linked worktree shares refs with the seed checkout, so native history
         # export keeps its dedicated-repository guard and must not write here.
-        store = TeamStore(Path(relay.tmp.name) / "teams.sqlite3")
-        run = store.create_run("Linked history repo", "lead", [{"id": "codex"}])
-        legacy = export_run_history(store, run["id"], history_repo, self.git)
-        self.assertTrue(legacy["changed"])
-        before = subprocess.check_output(
-            [self.git, "-C", str(history_repo), "rev-parse", "HEAD"], text=True
-        ).strip()
+        run = self.store.create_run("Linked history repo", [{"id": "codex", "agentId": "echo"}])
+        before = self.git(history_repo, "rev-parse", "HEAD")
         status, refused = relay.request("POST", "/v1/teams/" + run["id"] + "/history", {})
         self.assertEqual(status, 500, refused)
         self.assertEqual(refused["error"], "history_export_failed")
-        after = subprocess.check_output(
-            [self.git, "-C", str(history_repo), "rev-parse", "HEAD"], text=True
-        ).strip()
-        self.assertEqual(after, before)
-        self.assertEqual(subprocess.check_output(
-            [self.git, "-C", str(history_repo), "status", "--porcelain"], text=True
-        ), "")
+        self.assertEqual(self.git(history_repo, "rev-parse", "HEAD"), before)
+        self.assertEqual(self.git(history_repo, "status", "--porcelain"), "")
 
     def test_team_compat_698_native_rejects_arbitrary_history_gitfile(self):
         relay = self.relay
@@ -141,124 +91,61 @@ class TeamCompatibility698(unittest.TestCase):
         history_repo.mkdir()
         marker = history_repo / ".git"
         marker.write_text("not a gitdir\n")
-        store = TeamStore(Path(relay.tmp.name) / "teams.sqlite3")
-        run = store.create_run("Invalid git marker", "lead", [{"id": "codex"}])
+        run = self.store.create_run("Invalid git marker", [{"id": "codex", "agentId": "echo"}])
         status, refused = relay.request("POST", "/v1/teams/" + run["id"] + "/history", {})
         self.assertEqual(status, 500, refused)
         self.assertEqual(refused["error"], "history_export_failed")
         self.assertEqual(marker.read_text(), "not a gitdir\n")
         self.assertEqual(list(history_repo.iterdir()), [marker])
 
+    def open_python_state(self):
+        old = Path(self.relay.tmp.name) / "python"
+        copy_python_state(old)
+        self.relay.stop()
+        for name in ("teams.sqlite3", "executions.sqlite3"):
+            shutil.copy2(old / "relay" / name, self.relay.relay.state / name)
+        self.relay.start()
+        return old
+
     def test_team_compat_698_history_export_is_an_idempotent_legacy_round_trip(self):
         relay = self.relay
-        store = TeamStore(Path(relay.tmp.name) / "teams.sqlite3")
-        run = store.create_run("Cross-runtime history", "lead", [{"id": "codex"}])
-        run_id = run["id"]
-        store.set_phase(run_id, "lead", "specification", "Approved spec", approved=True)
-        thread = store.post_message(run_id, "lead", "codex", "private transcript sentinel")
-        store.conclude(run_id, "lead", thread, "Keep the evidence", "Reviewed decision", action="proceed")
-        store.add_artifact(run_id, "lead", "review", "Review proof", "https://local.invalid/review")
-
-        status, native = relay.request("POST", "/v1/teams/" + run_id + "/history", {})
-        self.assertEqual(status, 200, native)
+        old = self.open_python_state() / "team-history"
         history_repo = Path(relay.tmp.name) / "team-history"
-        legacy = export_run_history(store, run_id, history_repo, self.git)
-        self.assertFalse(legacy["changed"])
-        self.assertEqual(legacy["commit"], native["commit"])
-        self.assertEqual(legacy["paths"], native["paths"])
-        committed = subprocess.check_output(
-            [self.git, "-C", str(history_repo), "show", native["commit"]], text=True
-        )
-        self.assertIn("Approved spec", committed)
-        self.assertIn("Reviewed decision", committed)
-        self.assertNotIn("private transcript sentinel", committed)
+        files = {path.relative_to(old): path.read_text() for path in old.rglob("*") if path.is_file()}
+        paths = sorted(map(str, files))
+        export = lambda: relay.request("POST", f"/v1/teams/{python_state.RUN}/history", {})
 
-        # Export another run from Python first and prove native can read/reuse it.
-        legacy_run = store.create_run("Legacy-first history", "lead", [{"id": "codex"}])
-        store.set_phase(legacy_run["id"], "lead", "specification", "Legacy approved spec", approved=True)
-        legacy_first = export_run_history(store, legacy_run["id"], history_repo, self.git)
-        status, reused = relay.request("POST", "/v1/teams/" + legacy_run["id"] + "/history", {})
-        self.assertEqual(status, 200, reused)
-        self.assertFalse(reused["changed"])
-        self.assertEqual(reused["commit"], legacy_first["commit"])
-        self.assertEqual(reused["paths"], legacy_first["paths"])
+        status, native = export()
+        self.assertEqual((status, native["changed"], native["paths"]), (200, True, paths), native)
+        self.assertEqual({path: (history_repo / path).read_text() for path in files}, files)
+        self.assertEqual(self.git(history_repo, "log", "--format=%an <%ae> %s"),
+                         f"Agent Relay <agent-relay@localhost> Export team run {python_state.RUN}")
+        self.assertNotIn("Message one", self.git(history_repo, "show", native["commit"]))
 
-
-    def _find_artifactd(self):
-        candidates = [
-            os.environ.get("RELAY_ARTIFACTD_BINARY"),
-            str(ROOT / "rust" / "target" / "debug" / "artifactd"),
-        ]
-        target_dir = os.environ.get("CARGO_TARGET_DIR")
-        if target_dir:
-            candidates.insert(1, str(Path(target_dir) / "debug" / "artifactd"))
-        for candidate in candidates:
-            if candidate and os.access(candidate, os.X_OK):
-                return candidate
-        return None
-
-    def _start_artifactd(self, binary, artifacts_dir):
-        socks = []
-        for _ in range(2):
-            s = socket.socket()
-            s.bind(("127.0.0.1", 0))
-            socks.append(s)
-        api_port, content_port = socks[0].getsockname()[1], socks[1].getsockname()[1]
-        for s in socks:
-            s.close()
-        env = dict(
-            os.environ,
-            AGENT_ARTIFACTS_DIR=str(artifacts_dir),
-            AGENT_ARTIFACTS_HOST="127.0.0.1",
-            AGENT_ARTIFACTS_PORT=str(api_port),
-            AGENT_ARTIFACTS_CONTENT_PORT=str(content_port),
-        )
-        proc = subprocess.Popen(
-            [binary, "serve"],
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                err = proc.stderr.read() if proc.stderr else ""
-                self.fail(f"artifactd exited early ({proc.returncode}): {err}")
-            try:
-                with opener.open(f"http://127.0.0.1:{api_port}/healthz", timeout=1) as resp:
-                    if resp.status == 200:
-                        return proc, api_port, opener
-            except OSError:
-                time.sleep(0.05)
-        proc.kill()
-        proc.wait(timeout=5)
-        if proc.stderr:
-            proc.stderr.close()
-        self.fail("artifactd did not become healthy")
+        shutil.rmtree(history_repo)
+        shutil.copytree(old, history_repo)
+        history_repo.chmod(0o700)
+        self.git(history_repo, "init", "--quiet")
+        exported_by_python = self.commit_all(history_repo, f"Export team run {python_state.RUN}")
+        status, reused = export()
+        self.assertEqual((status, reused["changed"], reused["commit"], reused["paths"]), (200, False, exported_by_python, paths), reused)
 
     def test_team_compat_698_artifact_anchors_replies_assignments_and_message_order_survive_restart(self):
         relay = self.relay
-        artifacts_dir = Path(relay.tmp.name) / "artifacts"
         anchor = {"selector": "#section-2 > p:nth-child(1)", "quote": "keep anchor intact", "x": 0.25, "y": 0.75}
-        with patch.object(artifact_store, "state_dir", return_value=artifacts_dir):
-            artifact_store.publish("<section id='section-2'><p>keep anchor intact</p></section>", slug="migrated-doc")
-            comment = artifact_store.add_comment(
-                "migrated-doc", "Check this paragraph", author="owner", anchor=anchor, to=["codex"]
-            )
-            reply = artifact_store.reply(comment["id"], "Verified after migration", author="codex")
+        artifacts = relay.artifactd()
+        artifacts.publish("<section id='section-2'><p>keep anchor intact</p></section>", "migrated-doc")
+        comment = artifacts.add_comment("migrated-doc", "Check this paragraph", author="owner", anchor=anchor, to=["codex"])
+        reply = artifacts.reply(comment["id"], "Verified after migration", "codex")
 
-        store = TeamStore(Path(relay.tmp.name) / "teams.sqlite3")
-        run = store.create_run("Migrated ordering", "lead", [{"id": "codex"}, {"id": "claude"}])
-        run_id = run["id"]
-        first_assign = store.assign(run_id, "lead", "codex", "Draft spec")
-        second_assign = store.assign(run_id, "lead", "claude", "Review spec", dependencies=[first_assign])
+        store = self.store
+        run_id = store.create_run("Migrated ordering", [{"id": "codex", "agentId": "echo"}, {"id": "claude", "agentId": "echo"}])["id"]
+        first_assign = store.assign(run_id, "codex", "Draft spec")
+        second_assign = store.assign(run_id, "claude", "Review spec", dependencies=[first_assign])
         m1 = store.post_message(run_id, "lead", "codex", "Message one")
-        m2 = store.post_message(run_id, "codex", "lead", "Message two", thread_id=m1)
-        m3 = store.post_message(run_id, "lead", "codex", "Message three", thread_id=m1)
+        m2 = store.post_message(run_id, "codex", "lead", "Message two", threadId=m1)
+        m3 = store.post_message(run_id, "lead", "codex", "Message three", threadId=m1)
 
-        # Restart native relay over the Python-seeded state.
         relay.stop()
         relay.start()
 
@@ -288,55 +175,17 @@ class TeamCompatibility698(unittest.TestCase):
             ["Check this paragraph", "Verified after migration"],
         )
 
-        # If artifactd binary is present, verify comment anchors and replies survive an artifactd restart too.
-        artifactd = self._find_artifactd()
-        if artifactd:
-            for _ in range(2):
-                proc, api_port, opener = self._start_artifactd(artifactd, artifacts_dir)
-                try:
-                    with opener.open(f"http://127.0.0.1:{api_port}/v1/artifacts/migrated-doc/comments", timeout=3) as resp:
-                        data = json.load(resp)
-                    self.assertEqual(len(data["comments"]), 1, data)
-                    loaded = data["comments"][0]
-                    self.assertEqual(loaded["id"], comment["id"])
-                    self.assertEqual(loaded["anchor"], anchor)
-                    self.assertEqual(len(loaded["replies"]), 1)
-                    self.assertEqual(loaded["replies"][0]["id"], reply["id"])
-                    self.assertEqual(loaded["replies"][0]["body"], "Verified after migration")
-                finally:
-                    proc.terminate()
-                    proc.wait(timeout=5)
-                    if proc.stderr:
-                        proc.stderr.close()
+        for _ in range(2):
+            artifacts.stop()
+            artifacts.start()
+            loaded, = artifacts.ask("GET", "/v1/artifacts/migrated-doc/comments")["comments"]
+            self.assertEqual((loaded["id"], loaded["anchor"]), (comment["id"], anchor))
+            self.assertEqual([(item["id"], item["body"]) for item in loaded["replies"]],
+                             [(reply["id"], "Verified after migration")])
 
     def test_team_compat_698_history_outcomes_deduplicate_retries_across_restart(self):
         relay = self.relay
-        relay.stop()
-
-        history_db = Path(relay.tmp.name) / "executions.sqlite3"
-        legacy = ExecutionHistory(history_db)
-        try:
-            legacy.record({
-                "id": "legacy-task-1",
-                "agentId": "echo",
-                "status": "completed",
-                "createdAt": "2026-12-30T10:00:00.000Z",
-                "startedAt": "2026-12-30T10:00:01.000Z",
-                "finishedAt": "2026-12-30T10:00:02.000Z",
-                "input": "legacy input",
-                "output": "legacy output",
-            })
-            # Replaying an earlier status for the same terminal task must not duplicate or regress it.
-            legacy.record({
-                "id": "legacy-task-1",
-                "agentId": "echo",
-                "status": "running",
-                "createdAt": "2026-12-30T10:00:00.000Z",
-            })
-        finally:
-            legacy.close()
-
-        relay.start()
+        self.open_python_state()
 
         first = relay.submit(text="idempotent retry proof", requestId="compat-698-retry-key")
         task_id = first["id"]
@@ -352,16 +201,16 @@ class TeamCompatibility698(unittest.TestCase):
         status, hist = relay.request("GET", "/v1/history/tasks")
         self.assertEqual(status, 200, hist)
         ids = [row["id"] for row in hist["tasks"]]
-        self.assertEqual(ids.count("legacy-task-1"), 1, hist)
+        self.assertEqual(ids.count(python_state.ROOT_TASK), 1, hist)
         self.assertEqual(ids.count(task_id), 1, hist)
         by_id = {row["id"]: row for row in hist["tasks"]}
-        self.assertEqual(by_id["legacy-task-1"]["status"], "completed")
+        self.assertEqual(by_id[python_state.ROOT_TASK]["status"], "completed")
         self.assertEqual(by_id[task_id]["status"], "completed")
 
         status, usage = relay.request("GET", "/v1/history/usage")
         self.assertEqual(status, 200, usage)
-        self.assertEqual(usage["totals"]["taskCount"], 2, usage)
-        self.assertEqual(usage["totals"]["byStatus"]["completed"], 2, usage)
+        self.assertEqual(usage["totals"]["taskCount"], 7, usage)
+        self.assertEqual(usage["totals"]["byStatus"]["completed"], 5, usage)
 
         # Negative control: a distinct task with a new requestId adds a new history entry.
         second = relay.submit(text="distinct second task", requestId="compat-698-second-key")
@@ -369,19 +218,16 @@ class TeamCompatibility698(unittest.TestCase):
         self.assertEqual(relay.wait(second)["status"], "completed")
         status, usage_after = relay.request("GET", "/v1/history/usage")
         self.assertEqual(status, 200, usage_after)
-        self.assertEqual(usage_after["totals"]["taskCount"], 3, usage_after)
+        self.assertEqual(usage_after["totals"]["taskCount"], 8, usage_after)
 
     def test_team_compat_698_per_recipient_delivery_state_and_expired_lease_reclaim_across_restart(self):
         relay = self.relay
-        artifacts_dir = Path(relay.tmp.name) / "artifacts"
-        with patch.object(artifact_store, "state_dir", return_value=artifacts_dir):
-            artifact_store.publish("<p>shared review</p>", slug="shared-doc")
-            shared_comment = artifact_store.add_comment(
-                "shared-doc", "Shared feedback for both", author="owner", to=["codex", "claude"]
-            )
+        artifacts = relay.artifactd()
+        artifacts.publish("<p>shared review</p>", "shared-doc")
+        shared_comment = artifacts.add_comment("shared-doc", "Shared feedback for both", author="owner", to=["codex", "claude"])
 
-        store = TeamStore(Path(relay.tmp.name) / "teams.sqlite3")
-        run = store.create_run("Recipient isolation", "lead", [{"id": "codex"}, {"id": "claude"}])
+        store = self.store
+        run = store.create_run("Recipient isolation", [{"id": "codex", "agentId": "echo"}, {"id": "claude", "agentId": "echo"}])
         codex_msg = store.post_message(run["id"], "lead", "codex", "Codex task")
         claude_msg = store.post_message(run["id"], "lead", "claude", "Claude task")
 

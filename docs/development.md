@@ -137,7 +137,9 @@ stay required when the change touches what Python still owns or shares:
   `python3 rust/relay/tests/parity.py` and `python3 rust/relay/tests/service.py`
   exercise the fresh checkout-local binary through its public surface. These
   need the build above with `CARGO_TARGET_DIR=$PWD/rust/relay/target` (or
-  `AGENT_RELAY_NATIVE_BIN` pointing at the fresh binary).
+  `AGENT_RELAY_NATIVE_BIN` pointing at the fresh binary). `helper.py` in that
+  folder gives each run a private home and ends what it leaves. They do not need
+  `src/`, except the tests of the checkout updater.
 - CI gates on every PR: Ruff, `verify.py fast`, the page tests and the full
   Python suite, plus the Cargo suites for touched crates. A Rust-only change
   still owes the gates CI selects for its paths.

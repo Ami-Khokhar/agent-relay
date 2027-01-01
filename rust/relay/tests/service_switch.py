@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 import shlex
 import shutil
-import socket
 import socketserver
 import subprocess
 import sys
@@ -15,11 +14,10 @@ import unittest
 import urllib.error
 import urllib.request
 
+from helper import BINARY, ROOT, free_port
 from service_switch_from_python import SwitchFromPython  # noqa: F401 (CI runs this file)
 from service_switch_native_update import SwitchedNativeUpdate  # noqa: F401 (CI runs this file)
 
-ROOT = Path(__file__).resolve().parents[3]
-BINARY = Path(os.environ.get('RELAY_NATIVE_BINARY', ROOT / 'rust/relay/target/debug/agent-relay'))
 INSTALLER = ROOT / 'scripts/install-native-service.sh'
 
 
@@ -55,9 +53,7 @@ class NativeServiceSwitch(unittest.TestCase):
                 packages.append(package)
             if previous is None:
                 self.assertEqual((packages[0] / 'agent-relay').read_bytes(), (packages[1] / 'agent-relay').read_bytes())
-            with socket.socket() as sock:
-                sock.bind(('127.0.0.1', 0))
-                port = sock.getsockname()[1]
+            port = free_port()
             unit = home / '.config/systemd/user/agent-relay-native.service'
             control = root / 'manager.sock'
             manager_log = []

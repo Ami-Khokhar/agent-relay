@@ -1,0 +1,52 @@
+{
+  "slug": "review-page",
+  "title": "review-page",
+  "created": "2027-01-01T20:28:17Z",
+  "updated": "2027-01-01T20:28:17Z",
+  "versions": [
+    {
+      "n": 1,
+      "created": "2027-01-01T20:28:17Z",
+      "bytes": 59,
+      "sha256": "b9c31dbb1f6d2f80b25e51ca1cf8917e878a91472ba3dfe48b2d9727d15c5247",
+      "note": null,
+      "by": null,
+      "session": null
+    }
+  ],
+  "origin": null,
+  "sessions": [],
+  "presence": {},
+  "comments": [
+    {
+      "id": "cbccb952a5cd712ed",
+      "seq": 1,
+      "version": 1,
+      "author": "@owner",
+      "body": "Check this paragraph",
+      "anchor": {
+        "selector": "#section-2 > p:nth-child(1)",
+        "quote": "keep anchor intact",
+        "x": 0.25,
+        "y": 0.75
+      },
+      "status": "open",
+      "created": "2027-01-01T20:28:17Z",
+      "to": [
+        "@codex"
+      ],
+      "claims": {},
+      "replies": [
+        {
+          "id": "r747bcf",
+          "author": "@owner",
+          "body": "Is it ready?",
+          "created": "2027-01-01T20:28:17Z"
+        }
+      ],
+      "deliveryClaims": {},
+      "deliveryAcks": {}
+    }
+  ],
+  "nextSeq": 2
+}

@@ -324,7 +324,7 @@ cp rust/relay/target/debug/agent-relay /tmp/agent-relay-schema1
 AGENT_RELAY_DATA_SCHEMA=2 cargo build --locked --manifest-path rust/relay/Cargo.toml
 cp rust/relay/target/debug/agent-relay /tmp/agent-relay-schema2
 RELAY_PREVIOUS_NATIVE_BINARY=/tmp/agent-relay-schema1 \
-RELAY_NATIVE_BINARY=/tmp/agent-relay-schema2 \
+AGENT_RELAY_NATIVE_BIN=/tmp/agent-relay-schema2 \
 python3 rust/relay/tests/native_update.py
 ```
 

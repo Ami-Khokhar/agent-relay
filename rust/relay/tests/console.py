@@ -7,13 +7,13 @@ from pathlib import Path
 import pty
 import re
 import select
-import socket
 import sqlite3
 import subprocess
 import tempfile
 import time
 import unittest
-from doorway_dispatch import BINARY, ROOT, door
+
+from helper import BINARY, ROOT, Doorway, free_port
 
 
 class ConsoleTests(unittest.TestCase):
@@ -33,18 +33,11 @@ class ConsoleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             inbox, local = root / 'inbox', root / 'local'
-            inbox.mkdir(mode=0o700)
-            local.mkdir(mode=0o700)
-            for state in (inbox, local):
-                db = door.connect(state / 'lab.sqlite3')
-                db.close()
-                (state / 'lab.sqlite3').chmod(0o600)
-            path = inbox / 'inbox-profiles.json'
-            path.write_text('["safe"]')
-            path.chmod(0o600)
-            with socket.socket() as sock:
-                sock.bind(('127.0.0.1', 0))
-                port = sock.getsockname()[1]
+            states = (Doorway(inbox, advertised=['safe']),
+                      Doorway(local, {'safe': {'agentId': 'echo', 'cwd': tmp, 'input': 'private'}}))
+            for state in states:
+                state.create_database()
+            port = free_port()
             team_dir = root / 'team'
             team_dir.mkdir(mode=0o700)
             team_db = team_dir / 'teams.sqlite3'
@@ -64,17 +57,14 @@ class ConsoleTests(unittest.TestCase):
                     INSERT INTO user_questions VALUES('q1',NULL),('q2','answer');
                 """)
             command = [str(BINARY), 'console', '--team-db', str(team_db), '--inbox-state', str(inbox), '--local-state', str(local), '--port', str(port)]
-            env = os.environ.copy()
-            for key in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID'):
-                env.pop(key, None)
-            result = subprocess.run(command, env=env, capture_output=True, timeout=5)
+            result = subprocess.run(command, capture_output=True, timeout=5)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(b'private terminal', result.stderr)
-            worker = subprocess.run(command, env=dict(env, AGENT_RELAY_WORKER_TOKEN='worker'), capture_output=True, timeout=5)
+            worker = subprocess.run(command, env=dict(os.environ, AGENT_RELAY_WORKER_TOKEN='worker'), capture_output=True, timeout=5)
             self.assertNotEqual(worker.returncode, 0)
             self.assertIn(b'owner', worker.stderr)
             master, slave = pty.openpty()
-            proc = subprocess.Popen(command, env=env, stdout=slave, stderr=slave)
+            proc = subprocess.Popen(command, stdout=slave, stderr=slave)
             os.close(slave)
             try:
                 output = b''
@@ -111,7 +101,7 @@ class ConsoleTests(unittest.TestCase):
                 status, _, body = request('GET', api + '/summary', headers={'Cookie': cookie})
                 self.assertEqual(status, 200, body)
                 data = json.loads(body)
-                pyproject = (Path(__file__).resolve().parents[3] / 'pyproject.toml').read_text()
+                pyproject = (ROOT / 'pyproject.toml').read_text()
                 self.assertEqual(data['release']['installedVersion'],
                                  re.search(r'^version = "([^"]+)"', pyproject, re.M).group(1))
                 self.assertEqual(data['profiles'], ['safe'])
@@ -158,10 +148,9 @@ class ConsoleTests(unittest.TestCase):
                 summary = json.loads(body)
                 self.assertFalse(summary['capabilities']['keysWrite'])
                 self.assertFalse(summary['capabilities']['jobDeny'])
-                for state in (inbox, local):
-                    with door.connect(state / 'lab.sqlite3') as db:
-                        self.assertEqual(db.execute('SELECT COUNT(*) FROM keys').fetchone()[0], 0)
-                        self.assertEqual(db.execute('SELECT COUNT(*) FROM jobs').fetchone()[0], 0)
+                for state in states:
+                    self.assertEqual(state.read('SELECT COUNT(*) FROM keys')[0], 0)
+                    self.assertEqual(state.read('SELECT COUNT(*) FROM jobs')[0], 0)
                 self.assertEqual(request('DELETE', api + '/session', headers={'Origin': origin, 'Cookie': cookie, 'X-Console-CSRF': 'wrong'})[0], 403)
                 self.assertEqual(request('DELETE', api + '/session', headers={'Origin': origin, 'Cookie': cookie, 'X-Console-CSRF': csrf})[0], 200)
                 self.assertEqual(request('GET', api + '/summary', headers={'Cookie': cookie})[0], 401)

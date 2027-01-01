@@ -89,7 +89,7 @@ of the executable does not reverse any state changes or guarantee compatibility
 between versions; restore a suitable backup if needed. The included lifecycle
 test defaults to the same binary at both paths. To exercise two specific builds,
 run `RELAY_PREVIOUS_NATIVE_BINARY=/absolute/old/agent-relay
-RELAY_NATIVE_BINARY=/absolute/new/agent-relay python3
+AGENT_RELAY_NATIVE_BIN=/absolute/new/agent-relay python3
 rust/relay/tests/service_switch.py`; the previous binary must be distinct.
 This disposable test checks history across that particular switch and rollback;
 it does not establish general cross-version compatibility.

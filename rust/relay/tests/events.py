@@ -1,19 +1,12 @@
 #!/usr/bin/env python3
 """Local event and subscription checks against a real native daemon."""
-import json
-import os
-from pathlib import Path
-import socket
-import subprocess
 import sys
 import tempfile
 import time
 import unittest
-import urllib.error
-import urllib.request
+from pathlib import Path
 
-BIN = Path(__file__).resolve().parents[1] / 'target/debug/agent-relay'
-TOKEN = 'events-test-token'
+from helper import Relay
 
 
 class EventServiceTest(unittest.TestCase):
@@ -21,7 +14,6 @@ class EventServiceTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         root = Path(self.tmp.name)
-        agents = root / 'agents.json'
         self.token_file = root / 'worker.token'
         worker = root / 'hold.py'
         worker.write_text(
@@ -34,61 +26,13 @@ class EventServiceTest(unittest.TestCase):
             'print(json.dumps({"protocolVersion":"relay.adapter/v1",'
             '"status":"completed","output":"done"}))\n'
         )
-        agents.write_text(json.dumps({'agents': [
+        self.relay = Relay([
             {'id': 'echo', 'command': '/bin/echo'},
             {'id': 'hold', 'type': 'stdio', 'command': sys.executable,
              'args': [str(worker)], 'env': {'TOKEN_FILE': str(self.token_file)}},
-        ]}))
-        sock = socket.socket()
-        sock.bind(('127.0.0.1', 0))
-        self.port = sock.getsockname()[1]
-        sock.close()
-        env = dict(os.environ, AGENT_RELAY_STATE_DIR=str(root / 'state'),
-                   AGENT_RELAY_TOKEN=TOKEN, AGENT_RELAY_PORT=str(self.port),
-                   AGENT_RELAY_AGENTS_FILE=str(agents),
-                   AGENT_RELAY_PREFERENCES_FILE=str(root / 'preferences.json'),
-                   XDG_STATE_HOME=str(root / 'xdg-state'),
-                   XDG_CONFIG_HOME=str(root / 'xdg-config'))
-        for key in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN',
-                    'AGENT_RELAY_PARENT_TASK_ID', 'AGENT_RELAY_URL'):
-            env.pop(key, None)
-        self.env = env
-        self.proc = subprocess.Popen([str(BIN), 'serve'], env=env,
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        self.addCleanup(self.stop)
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            if self.proc.poll() is not None:
-                self.fail('daemon exited: ' + self.proc.stderr.read().decode())
-            try:
-                self.request('GET', '/v1/status')
-                return
-            except (OSError, urllib.error.URLError, json.JSONDecodeError):
-                time.sleep(0.05)
-        self.fail('daemon did not start')
-
-    def stop(self):
-        if self.proc.poll() is None:
-            self.proc.terminate()
-            try:
-                self.proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait()
-        self.proc.stderr.close()
-
-    def request(self, method, path, body=None, token=TOKEN):
-        headers = {'Content-Type': 'application/json'}
-        if token is not None:
-            headers['Authorization'] = 'Bearer ' + token
-        data = None if body is None else json.dumps(body).encode()
-        req = urllib.request.Request('http://127.0.0.1:%d%s' % (self.port, path),
-                                     data=data, headers=headers, method=method)
-        try:
-            with urllib.request.urlopen(req, timeout=5) as response:
-                return response.status, json.load(response)
-        except urllib.error.HTTPError as exc:
-            return exc.code, json.load(exc)
+        ], folder=root)
+        self.addCleanup(self.relay.stop)
+        self.request = self.relay.request
 
     def test_delegator_is_auto_subscribed_and_runtime_events_are_reserved(self):
         status, task = self.request('POST', '/v1/tasks', {
@@ -189,18 +133,8 @@ class EventServiceTest(unittest.TestCase):
             'agentId': 'hold', 'input': 'restart', 'sessionId': 'restart-sess'})
         self.assertEqual(status, 202, task)
         self.wait_worker(task['id'])
-        self.stop()
-        self.proc = subprocess.Popen([str(BIN), 'serve'], env=self.env,
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            try:
-                self.request('GET', '/v1/status')
-                break
-            except (OSError, urllib.error.URLError, json.JSONDecodeError):
-                time.sleep(0.05)
-        else:
-            self.fail('daemon did not restart')
+        self.relay.stop()
+        self.relay.start()
         inbox = self.request('GET', '/v1/events?subscriptionId=auto:' + task['id'])
         self.assertEqual(inbox[0], 200, inbox)
         self.assertIn('task.interrupted', [event['kind'] for event in inbox[1]['events']])

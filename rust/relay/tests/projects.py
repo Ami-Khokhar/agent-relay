@@ -119,7 +119,7 @@ class ProjectsTest(unittest.TestCase):
         self.assertEqual(status, 200, renamed)
         self.assertEqual((renamed['project']['name'], renamed['project']['path']), ('Renamed', 'Renamed'))
         self.assertEqual(self.a.request('GET', '/v1/projects', token='wrong-token')[0], 403)
-        self.assertEqual(self.a.request('GET', '/v1/projects', token=False)[0], 401)
+        self.assertEqual(self.a.request('GET', '/v1/projects', token=None)[0], 401)
         self.assertEqual(os.stat(self.db).st_mode & 0o777, 0o600)
 
 

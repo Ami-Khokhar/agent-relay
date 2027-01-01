@@ -11,83 +11,25 @@ import unittest
 import urllib.error
 import urllib.request
 
-from native_update import (DEFAULT_BINARY, NativeFixture, NativeUpdateRegressions,
-                           ROOT, free_port, probe_revision, write_private)
-
-
-def probe_artifactd_revision(binary):
-    port = free_port()
-    content_port = free_port((port,))
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp).resolve()
-        env = {'HOME': str(root), 'PATH': '/usr/bin:/bin',
-               'AGENT_ARTIFACTS_HOST': '127.0.0.1',
-               'AGENT_ARTIFACTS_PORT': str(port),
-               'AGENT_ARTIFACTS_CONTENT_PORT': str(content_port),
-               'AGENT_ARTIFACTS_DIR': str(root / 'artifacts')}
-        proc = subprocess.Popen([str(binary), 'serve'], env=env,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        try:
-            deadline = time.monotonic() + 10
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            while time.monotonic() < deadline:
-                if proc.poll() is not None:
-                    raise AssertionError(f'artifactd probe exited with {proc.returncode}')
-                try:
-                    with opener.open(f'http://127.0.0.1:{port}/healthz', timeout=2) as response:
-                        revision = json.load(response)['revision']['commit']
-                    if revision:
-                        return revision
-                except (OSError, urllib.error.URLError, KeyError, TypeError):
-                    time.sleep(0.05)
-            raise AssertionError('artifactd probe reported no verified revision')
-        finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
-
-
-def artifactd_binary(wanted_revision):
-    explicit = os.environ.get('RELAY_ARTIFACTD_BINARY')
-    target = Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'rust/target'))
-    built = target / 'debug/artifactd'
-    candidates = [Path(explicit)] if explicit else [built, ROOT / 'rust/target/debug/artifactd']
-    for path in candidates:
-        if not path.exists():
-            continue
-        try:
-            if probe_artifactd_revision(path) == wanted_revision:
-                return path
-        except AssertionError:
-            if explicit:
-                raise
-    if explicit:
-        raise AssertionError('RELAY_ARTIFACTD_BINARY revision does not match the relay candidate')
-    subprocess.run(['cargo', 'build', '--locked', '--manifest-path', str(ROOT / 'rust/Cargo.toml')],
-                   check=True, timeout=1200)
-    if not built.exists():
-        raise AssertionError(f'artifactd was not built at {built}')
-    revision = probe_artifactd_revision(built)
-    if revision != wanted_revision:
-        raise AssertionError(
-            f'built artifactd revision {revision} does not match relay candidate {wanted_revision}')
-    return built
+from helper import BINARY, Artifactd, artifactd_binary
+from native_update import PREVIOUS_BINARY, NativeFixture, NativeUpdateRegressions, probe_revision, write_private
 
 
 class ArtifactUpdate(unittest.TestCase):
     @contextlib.contextmanager
     def installed(self):
-        wanted = probe_revision(Path(os.environ.get('RELAY_NATIVE_BINARY', DEFAULT_BINARY)))
-        artifact = artifactd_binary(wanted)
+        artifact = artifactd_binary()
+        with tempfile.TemporaryDirectory() as tmp:
+            artifactd = Artifactd(tmp)
+            revision = artifactd.ask('GET', '/healthz')['revision']['commit']
+            artifactd.stop()
+        self.assertEqual(revision, probe_revision(BINARY), 'build agent-relay again')
         old_artifact = Path(os.environ.get('RELAY_PREVIOUS_ARTIFACTD_BINARY', artifact)).read_bytes()
         new_artifact = artifact.read_bytes()
         if old_artifact == new_artifact:
             new_artifact += b'\n# artifact update candidate\n'
-        relay = Path(os.environ.get('RELAY_PREVIOUS_NATIVE_BINARY', DEFAULT_BINARY)).read_bytes()
-        target = Path(os.environ.get('RELAY_NATIVE_BINARY', DEFAULT_BINARY)).read_bytes()
+        relay = Path(PREVIOUS_BINARY or BINARY).read_bytes()
+        target = BINARY.read_bytes()
         if relay == target:
             target += b'\n# relay update candidate\n'
         with tempfile.TemporaryDirectory() as tmp:

@@ -304,7 +304,6 @@ pub(crate) fn wrap(
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::io::Write;
 
     fn scratch() -> PathBuf {
         let base = std::env::temp_dir().join(format!("sandbox-{}", uuid::Uuid::new_v4()));
@@ -339,79 +338,127 @@ mod tests {
             .unwrap();
         assert!(fixture.status.success(), "{fixture:?}");
         let at = |name: &str| base.join(name).to_str().unwrap().to_owned();
-        let cwds = [
-            "outside/sub",
-            "main",
-            "main/deep",
-            "linked",
-            "separate",
-            "main/module",
-            "mirror.git/hooks",
-            "alias",
-            odd,
-        ];
-        let mut cases: Vec<Value> = cwds
-            .iter()
-            .map(|cwd| json!({"cwd": at(cwd), "roots": [], "team": false}))
-            .collect();
-        let roots = json!([at(odd), at("dangling"), at("alias/../missing"), at("main")]);
-        cases.push(json!({"cwd": at("linked"), "roots": roots, "team": true}));
-
-        let (token, home) = (base.join("home/conf/token"), base.join("home"));
-        let script = "import json,sys\nsys.path.insert(0,sys.argv[1])\nimport server\n\
-            for c in json.load(sys.stdin):\n\
-            \x20task={'cwd':c['cwd']}\n\
-            \x20task.update({'_team_token':'t'} if c['team'] else {})\n\
-            \x20print(json.dumps(server._sandboxed({'allowedRoots':c['roots']},task,[])[1:]))\n";
-        let mut python = Command::new("python3")
-            .args([
-                "-c",
-                script,
-                concat!(env!("CARGO_MANIFEST_DIR"), "/../../src"),
-            ])
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap())
-            .env("HOME", &home)
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("AGENT_RELAY_PORT", "4545")
-            .env("AGENT_RELAY_TOKEN_FILE", &token)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        python
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(Value::from(cases.clone()).to_string().as_bytes())
-            .unwrap();
-        let output = python.wait_with_output().unwrap();
-        assert!(output.status.success());
-        let expected: Vec<Vec<String>> = String::from_utf8(output.stdout)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(expected.len(), cases.len());
-        for (case, expected) in cases.iter().zip(expected) {
-            let roots: Vec<&str> = case["roots"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(Value::as_str)
-                .collect();
-            let deadline = Instant::now() + Duration::from_secs(30);
-            let actual = arguments(
-                case["cwd"].as_str().unwrap(),
+        let token = base.join("home/conf/token");
+        let odd_git = format!("{odd}/.git");
+        let worktree = ["main/.git/worktrees/linked", "main/.git"];
+        let linked = ["main/.git/worktrees", "main/.git", "main"];
+        let roots = [odd, "dangling", "alias/../missing", "main"];
+        let none: &[&str] = &[];
+        let cases: [(&str, &[&str], bool, Vec<&str>, &[&str]); 10] = [
+            (
+                "outside/sub",
+                none,
+                false,
+                vec!["outside/sub"],
+                &["outside"],
+            ),
+            (
+                "main",
+                none,
+                false,
+                vec!["main", "main/.git"],
+                &["main"],
+            ),
+            (
+                "main/deep",
+                none,
+                false,
+                vec!["main/deep", "main/.git"],
+                &["main"],
+            ),
+            (
+                "linked",
+                none,
+                false,
+                vec!["linked", worktree[0], worktree[1]],
+                &linked,
+            ),
+            (
+                "separate",
+                none,
+                false,
+                vec!["separate", "apart.git"],
+                none,
+            ),
+            (
+                "main/module",
+                none,
+                false,
+                vec!["main/module", "main/.git/modules/module"],
+                &["main", "main/.git/modules", "main/.git"],
+            ),
+            (
+                "mirror.git/hooks",
+                none,
+                false,
+                vec!["mirror.git/hooks", "mirror.git"],
+                &["mirror.git"],
+            ),
+            (
+                "alias",
+                none,
+                false,
+                vec!["linked", worktree[0], worktree[1]],
+                &linked,
+            ),
+            (odd, none, false, vec![odd, &odd_git], &[odd]),
+            (
+                "linked",
                 &roots,
-                &token,
-                "4545",
-                case["team"] == true,
-                deadline,
-            )
-            .unwrap();
+                true,
+                vec![
+                    "linked",
+                    odd,
+                    "nowhere",
+                    "missing",
+                    "main",
+                    worktree[0],
+                    worktree[1],
+                ],
+                &linked,
+            ),
+        ];
+        for (cwd, roots, team, protected, parents) in cases {
+            let roots: Vec<String> = roots.iter().map(|root| at(root)).collect();
+            let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let actual =
+                arguments(&at(cwd), &roots, &token, "4545", team, deadline).unwrap();
             let actual: Vec<&str> = actual.iter().map(|a| a.to_str().unwrap()).collect();
-            assert_eq!(actual, expected, "{case}");
+
+            let owned = |path: &Path| path.to_str().unwrap().to_owned();
+            let protected: Vec<String> = protected.iter().map(|path| at(path)).collect();
+            let mut kept: Vec<String> = token
+                .ancestors()
+                .skip(1)
+                .filter(|path| *path != Path::new("/"))
+                .map(owned)
+                .collect();
+            kept.extend(parents.iter().map(|path| at(path)));
+            let mut expected = vec![
+                "-D".into(),
+                format!("TOKEN={}", owned(&token)),
+                "-D".into(),
+                "RELAY_PORT=4545".into(),
+            ];
+            for (name, paths) in [("P", &protected), ("A", &kept)] {
+                for (number, path) in paths.iter().enumerate() {
+                    expected.extend(["-D".to_owned(), format!("{name}{number}={path}")]);
+                }
+            }
+            let each = |paths: &[String], rule: &dyn Fn(usize) -> String| {
+                (0..paths.len()).map(rule).collect::<String>()
+            };
+            expected.extend([
+                "-p".to_owned(),
+                format!(
+                    "(version 1)(allow default)(deny file-write*{})(deny file-read* file-write* (literal (param \"TOKEN\"))){}(deny file-write-unlink{})",
+                    each(&protected, &|n| format!(" (subpath (param \"P{n}\"))")),
+                    if team { "" } else { "(deny network-outbound (remote tcp (string-append \"*:\" (param \"RELAY_PORT\"))))" },
+                    each(&kept, &|n| format!(" (literal (param \"A{n}\"))")),
+                ),
+            ]);
+            assert_eq!(actual, expected, "{cwd}");
         }
         std::fs::remove_dir_all(base).unwrap();
     }

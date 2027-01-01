@@ -5,7 +5,8 @@ import subprocess
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[3]
+from helper import ROOT
+
 SOURCE = ROOT / 'rust/relay/build.rs'
 SHARED = ROOT / 'rust/build_revision.rs'
 ARTIFACT = ROOT / 'rust/build.rs'

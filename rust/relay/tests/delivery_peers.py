@@ -1,18 +1,10 @@
 #!/usr/bin/env python3
 """Durable peer delivery across two Relay processes with disconnect and replay."""
-import hashlib
-import hmac
-import json
-from pathlib import Path
 import sqlite3
-import sys
 import tempfile
 import time
 import unittest
-import urllib.error
-import urllib.request
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
 from peers import Peer
 
 
@@ -46,26 +38,13 @@ class DurableDeliveryTest(unittest.TestCase):
             time.sleep(0.05)
         return 0
 
-    def deliver_again(self, event):
-        raw = json.dumps(event, separators=(',', ':'))
-        stamp = '%.3f' % time.time()
-        mac = hmac.new(self.b.secret(self.a.device()).encode(),
-                       ('POST\n/v1/peer/deliver\n%s\n%s' % (raw, stamp)).encode(), hashlib.sha256).hexdigest()
-        req = urllib.request.Request(
-            self.b.url() + '/v1/peer/deliver', data=raw.encode(),
-            headers={'Content-Type': 'application/json',
-                     'Authorization': 'Peer %s:%s:%s' % (self.a.device(), stamp, mac)},
-            method='POST')
-        with urllib.request.urlopen(req, timeout=5) as response:
-            return response.status, json.load(response)
-
     def test_replay_does_not_duplicate_receipt_or_event(self):
         status, published = self.a.request('POST', '/v1/events', {
             'kind': 'custom.note', 'payload': {'n': 1}, 'projectId': 'alpha',
             'eventId': 'custom.note:deliver1'})
         self.assertEqual(status, 200, published)
         self.assertEqual(self.wait_receipt('custom.note:deliver1'), 1)
-        status, replay = self.deliver_again(published)
+        status, replay = self.a.peer_post(self.b, '/v1/peer/deliver', published)
         self.assertEqual(status, 200, replay)
         self.assertTrue(replay['duplicate'])
         self.assertEqual(self.wait_receipt('custom.note:deliver1'), 1)
@@ -112,21 +91,7 @@ class DurableDeliveryTest(unittest.TestCase):
             'taskId': 'forged-task', 'projectId': 'alpha',
             'payload': {'status': 'completed', 'taskId': 'forged-task'},
         }
-        raw = json.dumps(event, separators=(',', ':'))
-        stamp = '%.3f' % time.time()
-        mac = hmac.new(c.secret(self.a.device()).encode(),
-                       ('POST\n/v1/peer/deliver\n%s\n%s' % (raw, stamp)).encode(),
-                       hashlib.sha256).hexdigest()
-        req = urllib.request.Request(
-            self.a.url() + '/v1/peer/deliver', data=raw.encode(),
-            headers={'Content-Type': 'application/json',
-                     'Authorization': 'Peer %s:%s:%s' % (c.device(), stamp, mac)},
-            method='POST')
-        try:
-            urllib.request.urlopen(req, timeout=5)
-            self.fail('forged origin was accepted')
-        except urllib.error.HTTPError as exc:
-            self.assertEqual(exc.code, 403)
+        self.assertEqual(c.peer_post(self.a, '/v1/peer/deliver', event)[0], 403)
         db = sqlite3.connect(self.a.state / 'events.sqlite3')
         count = db.execute("SELECT COUNT(*) FROM events WHERE id='task.completed:forged-task'").fetchone()[0]
         db.close()

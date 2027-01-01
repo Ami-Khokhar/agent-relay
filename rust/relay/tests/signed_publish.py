@@ -9,7 +9,8 @@ import subprocess
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[3]
+from helper import ROOT, TARGET
+
 SCRIPT = ROOT / 'scripts/publish-signed-release.sh'
 SEED = '11' * 32
 
@@ -46,7 +47,7 @@ class SignedPublish(unittest.TestCase):
             else:
                 cmd.extend([name, value])
         env = os.environ.copy()
-        env['CARGO_TARGET_DIR'] = str(ROOT / 'rust/relay/target')
+        env['CARGO_TARGET_DIR'] = str(TARGET)
         return subprocess.run(cmd, capture_output=True, text=True, timeout=180, env=env, **extra)
 
     def test_protected_signing_job(self):
@@ -124,7 +125,7 @@ class SignedPublish(unittest.TestCase):
         envelope_path.write_text(signed)
         trust_path.write_text(trust)
         trust_path.chmod(0o600)
-        verify = ROOT / 'rust/relay/target/debug/examples/release_metadata_verify'
+        verify = TARGET / 'debug/examples/release_metadata_verify'
         result = subprocess.run(
             [str(verify), '--envelope', str(envelope_path), '--trust', str(trust_path),
              '--archive', str(self.archive), '--manifest', str(self.manifest)],
@@ -135,7 +136,7 @@ class SignedPublish(unittest.TestCase):
     def test_altered_archive_fails_independent_verify(self):
         self.assertEqual(self.publish().returncode, 0)
         self.archive.write_bytes(b'altered packaged bytes')
-        verify = ROOT / 'rust/relay/target/debug/examples/release_metadata_verify'
+        verify = TARGET / 'debug/examples/release_metadata_verify'
         result = subprocess.run(
             [str(verify), '--envelope', str(self.out / 'agent-relay-release-metadata.json'),
              '--trust', str(self.out / 'agent-relay-release-trust.json'),
@@ -165,7 +166,7 @@ class SignedPublish(unittest.TestCase):
         empty.chmod(0o600)
         envelope = self.root / 'envelope.json'
         envelope.write_text('{}')
-        verify = ROOT / 'rust/relay/target/debug/examples/release_metadata_verify'
+        verify = TARGET / 'debug/examples/release_metadata_verify'
         if not verify.exists():
             subprocess.run(['cargo', 'build', '--locked', '--manifest-path',
                             str(ROOT / 'rust/relay/Cargo.toml'), '--example',
@@ -224,7 +225,7 @@ class SignedPublish(unittest.TestCase):
 
     def test_configured_cargo_target_is_refused(self):
         env = os.environ.copy()
-        env['CARGO_TARGET_DIR'] = str(ROOT / 'rust/relay/target')
+        env['CARGO_TARGET_DIR'] = str(TARGET)
         env['CARGO_BUILD_TARGET'] = 'x86_64-unknown-linux-gnu'
         result = subprocess.run(
             [str(SCRIPT), '--archive', str(self.archive), '--manifest', str(self.manifest),

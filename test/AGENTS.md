@@ -6,7 +6,8 @@ shadow `test` when using dotted imports.
 
 - Start with a valid request. Change one condition and assert the particular
   refusal and absence of side effects. Make sure earlier guards still pass.
-- Reuse `relay_helpers.Relay` for loopback integration and register cleanup
+- Reuse `relay_helpers.Relay` for loopback integration, and `Relay` from
+  `rust/relay/tests/helper.py` for the Rust relay. Register cleanup
   immediately. Use temporary state, synthetic credentials and fake provider
   transports. Never use the developer's agent registry or live accounts.
 - Use bounded readiness signals instead of fixed delays for ordering. Keep

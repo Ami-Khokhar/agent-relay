@@ -28,9 +28,9 @@ substitute for a type, test, or lint.
 | Updater | `rust/relay/src/release_*.rs` | `src/safe_update.py`, `src/update_*.py` | `cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay release_activation::` and `python3 scripts/verify.py updates` |
 
 Build the relay with `cargo build --locked --manifest-path rust/relay/Cargo.toml`
-before running `python3 scripts/verify.py native` or the console and Doorway
-tests above. The console and Doorway tests read the checkout's default
-`rust/relay/target/debug/agent-relay`. Set `RELAY_NATIVE_BINARY` to use another binary.
+before running `python3 scripts/verify.py native` or a test in `rust/relay/tests`.
+Those tests start `rust/relay/target/debug/agent-relay`. Set `AGENT_RELAY_NATIVE_BIN`
+to use another binary.
 
 Cutover state lives in [decisions](docs/decisions.md) (`D079`, `D080`,
 `D081`). Do not assume native parity with Python.

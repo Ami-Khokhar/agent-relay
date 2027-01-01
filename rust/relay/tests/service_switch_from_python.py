@@ -1,4 +1,4 @@
-"""Switch a real Python relay to a real native relay and back, under fake managers."""
+"""Switch an old checkout service to a real native relay and back, under fake managers."""
 import contextlib
 import fcntl
 import hashlib
@@ -10,7 +10,6 @@ import plistlib
 import shlex
 import shutil
 import signal
-import socket
 import socketserver
 import subprocess
 import sys
@@ -20,14 +19,54 @@ import time
 import unittest
 import urllib.request
 
-ROOT = Path(__file__).resolve().parents[3]
-sys.path.insert(0, str(ROOT / 'src'))
-from team_history import export_run_history
-from team_worktrees import provision_edit_worktree
-from teams import TeamStore
-import update_transaction
+from helper import BINARY, ROOT, close_admission, free_port
 
-BINARY = Path(os.environ.get('RELAY_NATIVE_BINARY', ROOT / 'rust/relay/target/debug/agent-relay'))
+OLD_SERVICE = '''import http.server, json, os, signal, socket, subprocess, sys, urllib.error, urllib.request
+config = os.path.expanduser("~/.config/agent-relay/")
+with socket.socket() as probe:
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+relay = subprocess.Popen([%r, "serve"], env={
+    "AGENT_RELAY_STATE_DIR": os.path.expanduser("~/.local/state/agent-relay"), **os.environ,
+    "AGENT_RELAY_PORT": str(port), "AGENT_RELAY_TOKEN_FILE": config + "token",
+    "AGENT_RELAY_AGENTS_FILE": config + "agents.json"})
+signal.signal(signal.SIGTERM, lambda *_: sys.exit())
+
+class Front(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        headers = {name: self.headers[name] for name in ("Authorization", "Content-Type") if name in self.headers}
+        request = urllib.request.Request("http://127.0.0.1:%%d%%s" %% (port, self.path), body or None, headers)
+        try:
+            answer = urllib.request.urlopen(request)
+        except urllib.error.HTTPError as error:
+            answer = error
+        body = answer.read()
+        if self.path == "/healthz":
+            health = {**json.loads(body), "registry": config + "agents.json"}
+            del health["schema"]
+            body = json.dumps(health).encode()
+        self.send_response(answer.status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    do_POST = do_GET
+
+try:
+    http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["A2A_RELAY_PORT"])), Front).serve_forever()
+finally:
+    relay.terminate()
+    relay.wait()
+''' % str(BINARY)
+
+
+def old_checkout(root):
+    (source := root / 'checkout/src').mkdir(parents=True)
+    (source / 'server.py').write_text(OLD_SERVICE)
+    (source / 'cli.py').touch()
+    (source / 'release_discovery.py').touch()
+    return source.parent
+
 
 class Services:
     """launchctl and systemctl for one temporary HOME: it really starts and stops the relays."""
@@ -113,7 +152,7 @@ class SwitchFromPython(unittest.TestCase):
                           'print(sys.argv[-1])\n')
         registry = config / 'agents.json'
         agents = {'agents': [{'id': 'echo', 'type': 'command', 'command': sys.executable,
-                              'args': [str(script), str(gate)]}]}
+                              'args': [str(script), str(gate)], 'allowedRoots': [str(root)]}]}
         registry.write_text(json.dumps(agents))
         (package := root / 'package').mkdir()
         installer = package / 'install-native-service.sh'
@@ -148,11 +187,10 @@ class SwitchFromPython(unittest.TestCase):
                     "s.sendall(json.dumps({'args': sys.argv[1:], 'caller': os.getppid()}).encode() + b'\\n')\n"
                     "status, disabled = json.loads(s.makefile('rb').readline())\n"
                     "print(*disabled if sys.argv[1] == 'print-disabled' else [], sep='\\n')\nsys.exit(status)\n")
-        with socket.socket() as sock:
-            sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
+        port = free_port()
         self.assertNotEqual(port, 43124)
         env = {'HOME': str(home), 'PATH': f'{fake}:/usr/bin:/bin', 'A2A_RELAY_PORT': str(port),
-               'AGENT_RELAY_DIR': str(ROOT), 'AGENT_RELAY_RUNTIME': 'python',
+               'AGENT_RELAY_DIR': str(old_checkout(root)), 'AGENT_RELAY_RUNTIME': 'python',
                'AGENT_RELAY_PYTHON': sys.executable}
         def run(*args):
             return subprocess.run([str(installer), *args], env=env, capture_output=True, text=True, timeout=90)
@@ -175,7 +213,7 @@ class SwitchFromPython(unittest.TestCase):
         def request(path, body=None):
             token = (config / 'token').read_text().strip()
             headers = {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'}
-            req = urllib.request.Request(f'http://127.0.0.1:{port}{path}', json.dumps(body).encode() if body else None, headers)
+            req = urllib.request.Request(f'http://127.0.0.1:{port}{path}', None if body is None else json.dumps(body).encode(), headers)
             with opener.open(req, timeout=5) as response:
                 return json.load(response)
 
@@ -262,20 +300,16 @@ class SwitchFromPython(unittest.TestCase):
         subprocess.run([git, '-C', str(source), '-c', 'user.name=Switch Test',
                         '-c', 'user.email=switch@test.invalid', 'commit', '-qm', 'base'], check=True)
         base = subprocess.check_output([git, '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
-        teams = TeamStore(state / 'teams.sqlite3')
-        team_run = teams.create_run('Switch compatibility', 'lead', [{'id': 'worker'}])
-        teams.set_phase(team_run['id'], 'lead', 'specification', 'Approved switch spec', approved=True)
-        teams.set_phase(team_run['id'], 'lead', 'build')
-        assignment = teams.assign(team_run['id'], 'lead', 'worker', 'edit source')
-        attempt = teams.prepare_attempt(team_run['id'], assignment, 'switch-proof', 'edit source', 1,
-                                        purpose='implementation')
-        teams.record_attempt_submission(team_run['id'], attempt['id'], 'switch-proof-task', 'queued')
-        teams.record_attempt_result(team_run['id'], attempt['id'], 'completed', {'output': 'complete'})
-        worktree = provision_edit_worktree(str(source), state, team_run['id'], 'worker', base, git)
-        teams.record_dispatch_provenance(team_run['id'], assignment, 1, str(source), base,
-                                         branch=worktree['branch'], worktree=worktree['cwd'])
-        carry = Path(worktree['cwd']) / 'owner-edit.txt'
-        history_export = export_run_history(teams, team_run['id'], state / 'team-history', git)
+        team = '/v1/teams/' + request('/v1/teams', {
+            'objective': 'Switch compatibility', 'participants': [{'id': 'worker', 'agentId': 'echo'}]})['team']['id']
+        assigned = request(team + '/assignments', {'participantId': 'worker', 'assignment': 'edit source'})['team']
+        request(team + '/phase', {'phase': 'specification', 'spec': 'Approved switch spec', 'approved': True})
+        request(team + '/phase', {'phase': 'build'})
+        request(team + '/dispatch', {'assignmentId': assigned['assignments'][0]['id'], 'sourceRepo': str(source), 'baseCommit': base})
+        wait(lambda: request(team + '/attempts')['attempts'][0]['status'] == 'completed')
+        worktree = request(team)['team']['provenance'][0]['worktree']
+        carry = Path(worktree) / 'owner-edit.txt'
+        history_export = request(team + '/history', {})
 
         history_repo = state / 'team-history'
         remote_repo = root / 'history-remote'
@@ -287,11 +321,11 @@ class SwitchFromPython(unittest.TestCase):
 
         carry.write_text('preserve this local edit\n')
         refused('clean managed worktree layout')
-        subprocess.run([git, '-C', worktree['cwd'], 'add', 'owner-edit.txt'], check=True)
-        subprocess.run([git, '-C', worktree['cwd'], '-c', 'user.name=Switch Test',
+        subprocess.run([git, '-C', worktree, 'add', 'owner-edit.txt'], check=True)
+        subprocess.run([git, '-C', worktree, '-c', 'user.name=Switch Test',
                         '-c', 'user.email=switch@test.invalid', 'commit', '-qm', 'owner edit'], check=True)
         worktree_head = subprocess.check_output(
-            [git, '-C', str(worktree['cwd']), 'rev-parse', 'HEAD'], text=True
+            [git, '-C', str(worktree), 'rev-parse', 'HEAD'], text=True
         ).strip()
 
         switched = run('switch')
@@ -302,13 +336,12 @@ class SwitchFromPython(unittest.TestCase):
         python_restored()
         self.assertEqual(carry.read_text(), 'preserve this local edit\n')
         self.assertEqual(subprocess.check_output(
-            [git, '-C', str(worktree['cwd']), 'rev-parse', 'HEAD'], text=True
+            [git, '-C', str(worktree), 'rev-parse', 'HEAD'], text=True
         ).strip(), worktree_head)
         self.assertEqual(subprocess.check_output(
             [git, '-C', str(state / 'team-history'), 'rev-parse', 'HEAD'], text=True
         ).strip(), history_export['commit'])
-        self.assertEqual(teams.get_run(team_run['id'])['objective'], 'Switch compatibility')
-
+        self.assertEqual(request(team)['team']['objective'], 'Switch compatibility')
 
         # A native service that never answers is removed again.
         services.broken = True
@@ -344,7 +377,7 @@ class SwitchFromPython(unittest.TestCase):
         services.start(timer_id)
         python_restored()
 
-        # The good path, with one history read by both runtimes.
+        # The good path, with one history read before and after the switch.
         before = history()
         self.assertTrue({first, busy} <= before)
         result = run('switch')
@@ -379,11 +412,10 @@ class SwitchFromPython(unittest.TestCase):
 
             revision = 'b' * 40
             for phase in ('activated', 'rolled_back'):
-                update_transaction._write_journal(state, {
-                    'schema': update_transaction.TRANSACTION_SCHEMA, 'transactionId': '-python', 'phase': phase,
-                    'revision': revision, 'binding': update_transaction.install_fingerprint(state),
-                    'inventory': {'sourceRoot': str(ROOT)}, 'state': [], 'evidence': [],
-                    'drain': {'revision': revision, 'capability': 'c' * 64}})
+                _, barrier = close_admission(
+                    state, '-python', revision, phase, inventory={'sourceRoot': str(ROOT)}, state=[],
+                    drain={'revision': revision, 'capability': 'c' * 64})
+                barrier.unlink()
                 status = shell(f"'{cli}' release status-native")
                 self.assertEqual(status.returncode, 0, status.stderr)
                 named = json.loads(status.stdout)['transaction']['next']

@@ -1,9 +1,7 @@
 """Exercise native release updates on a disposable service switched from Python."""
 import contextlib
 import json
-import os
 from pathlib import Path
-import socket
 import socketserver
 import subprocess
 import sys
@@ -13,8 +11,9 @@ import time
 import unittest
 import urllib.request
 
+from helper import BINARY, ROOT, free_port
 from native_update import NativeFixture, NativeUpdateRegressions
-from service_switch_from_python import BINARY, ROOT, Services
+from service_switch_from_python import Services, old_checkout
 
 
 @unittest.skipUnless(sys.platform.startswith('linux'), 'fixture provides only a Linux service manager')
@@ -52,11 +51,9 @@ class SwitchedNativeUpdate(unittest.TestCase):
                 "s.sendall(json.dumps({'args': sys.argv[1:], 'caller': os.getppid()}).encode() + b'\\n')\n"
                 "status, _ = json.loads(s.makefile('rb').readline())\nsys.exit(status)\n")
             manager.chmod(0o755)
-            with socket.socket() as sock:
-                sock.bind(('127.0.0.1', 0))
-                port = sock.getsockname()[1]
+            port = free_port()
             env = {'HOME': str(home), 'PATH': f'{fake}:/usr/bin:/bin', 'A2A_RELAY_PORT': str(port),
-                   'AGENT_RELAY_DIR': str(ROOT), 'AGENT_RELAY_RUNTIME': 'python', 'AGENT_RELAY_PYTHON': sys.executable}
+                   'AGENT_RELAY_DIR': str(old_checkout(root)), 'AGENT_RELAY_RUNTIME': 'python', 'AGENT_RELAY_PYTHON': sys.executable}
             installer = package / 'install-native-service.sh'
             def run(*args):
                 return subprocess.run([str(installer), *args], env=env, capture_output=True, text=True, timeout=90)
