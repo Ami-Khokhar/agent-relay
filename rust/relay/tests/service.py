@@ -25,6 +25,7 @@ import hashlib
 import http.client
 import threading
 import os
+import queue
 from pathlib import Path
 import socket
 import shutil
@@ -3316,6 +3317,36 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.stop()
         self.start()
         self.assertEqual(states(), ['cancelled'] * 3)
+
+    def test_a_subscription_hears_the_end_of_a_task_across_a_restart(self):
+        running = self.submit('slow', 'running')
+        self.wait(running, ('running',))
+        revision = self.request('GET', '/healthz', token=None)[1]['revision']['commit']
+        self.request('POST', '/v1/admin/update/drain',
+                     {'transactionId': 'held', 'revision': revision, 'requestId': 'one'})
+        held = self.submit('echo', 'held')
+        self.assertTrue(held['durableQueued'])
+        client = subprocess.Popen([str(BIN), 'mcp'], env={**self.env, 'AGENT_RELAY_AUTOSTART': '0'}, text=True,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        uris = ['relay://tasks/' + task['id'] for task in (held, running)]
+        heard = queue.Queue()
+        threading.Thread(target=lambda: [heard.put(json.loads(line)) for line in client.stdout], daemon=True).start()
+        try:
+            for number, uri in enumerate(uris):
+                client.stdin.write(json.dumps({'jsonrpc': '2.0', 'id': number, 'method': 'resources/subscribe',
+                                               'params': {'uri': uri}}) + '\n')
+                client.stdin.flush()
+                self.assertEqual(heard.get(timeout=10), {'jsonrpc': '2.0', 'id': number, 'result': {}})
+            self.relay.kill()
+            self.start()
+            told = [heard.get(timeout=10) for _ in uris]
+            self.assertEqual({message['method'] for message in told}, {'notifications/resources/updated'})
+            self.assertEqual({message['params']['uri'] for message in told}, set(uris))
+            self.assertEqual(self.request('GET', '/v1/tasks/' + held['id'])[1]['status'], 'completed')
+        finally:
+            client.stdin.close()
+            client.wait(timeout=10)
+            client.stdout.close()
 
     def test_alert_batching_routine_held_urgent_immediate(self):
         def alerts(token=TOKEN):

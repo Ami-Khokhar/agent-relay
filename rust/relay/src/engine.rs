@@ -2377,7 +2377,10 @@ impl Engine {
                 let include_input = query.get("includeInput").is_some_and(|v| v == "true");
                 let found = match s.tasks.get(id) {
                     Some(task) => Some(visible(&task.data, include_input)),
-                    None => self.stored_task(id),
+                    None => match self.stored_task(id) {
+                        Ok(stored) => stored,
+                        Err(m) => return (500, json!({"error":"intake_unavailable","message":m})),
+                    },
                 };
                 let Some(found) = found else { return (404, json!({"error":"unknown_task"})) };
                 let v = waited(found, query.get("waitMs").and_then(|v| v.parse().ok()));
@@ -2854,9 +2857,12 @@ mod tests {
         assert!(terminal(&ended) && ended["startedAt"].is_string(), "{ended}");
 
         let held = hold("gone");
+        let granted = granted_result(&engine, held.rsplit('/').next().unwrap());
+        assert!(readable(&engine, &granted));
         engine.set_agents(agents[..1].to_vec());
         let refused = heard_after(&held, &release);
         assert_eq!([&refused["status"], &refused["failure"]], [&json!("failed"), &json!("unknown_agent")]);
+        assert!(!readable(&engine, &granted));
         drop(engine);
         std::fs::remove_dir_all(dir).ok();
     }
@@ -3224,6 +3230,35 @@ mod tests {
         assert_eq!(ids(&s), ["1", "5"]);
         assert!(!make_room(&mut s, 2));
         assert_eq!((ids(&s), s.queue.len()), (vec!["1", "5"], 1));
+    }
+    #[test]
+    fn a_waiter_is_not_told_that_a_held_task_is_unknown_when_its_entry_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("relay-unreadable-{}", uuid::Uuid::new_v4()));
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let engine = Engine::new(vec![json!({"id":"echo","type":"command","command":"/bin/cat"})], journal, &dir).unwrap();
+        engine.update_gate.lock().barrier = Some(json!({"transactionId":"tx1"}));
+        let held = engine.route("POST", "/v1/tasks", &BTreeMap::new(), json!({"agentId":"echo","input":"hi"}), None).1;
+        let path = format!("/v1/tasks/{}", held["id"].as_str().unwrap());
+        let waiter = std::thread::spawn({
+            let (engine, path) = (engine.clone(), path.clone());
+            let wait = BTreeMap::from([("waitMs".to_owned(), "20000".to_owned())]);
+            move || engine.route("GET", &path, &wait, json!({}), None)
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let file = dir.join("intake-queue.sqlite3");
+        let set_mode = |mode| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        set_mode(0o000);
+        engine.changed.notify_all();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!waiter.is_finished());
+        assert_eq!(engine.route("GET", &path, &BTreeMap::new(), json!({}), None).0, 500);
+        set_mode(0o600);
+        engine.route("DELETE", &path, &BTreeMap::new(), json!({}), None);
+        let (status, heard) = waiter.join().unwrap();
+        assert_eq!((status, &heard["status"]), (200, &json!("cancelled")), "{heard}");
+        drop(engine);
+        std::fs::remove_dir_all(dir).ok();
     }
     #[test]
     fn the_result_that_ended_last_is_dropped_last() {

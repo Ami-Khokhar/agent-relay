@@ -89,7 +89,9 @@ impl Engine {
         }
         if terminal(&task.data) {
             task.token = None;
-            let _ = self.intake.update_task_status(&id, next);
+            if let Err(e) = self.intake.update_task_status(&id, next) {
+                eprintln!("relay: failed to record the end of task {id} in the intake queue: {e}");
+            }
             revoke_consumer_references(self, &id);
             self.changed.notify_all();
         }
@@ -125,8 +127,8 @@ impl Engine {
         self.changed.notify_all();
     }
 
-    pub(super) fn stored_task(&self, id: &str) -> Option<Value> {
-        Some(self.intake.current_entry(id).ok()??.visible())
+    pub(super) fn stored_task(&self, id: &str) -> Result<Option<Value>, String> {
+        Ok(self.intake.current_entry(id)?.map(|entry| entry.visible()))
     }
 
     pub(super) fn cancel_stored_children(&self, parent: &mut Task) {
@@ -145,7 +147,10 @@ impl Engine {
     ) -> MutexGuard<'a, State> {
         let open = |s: &mut State| match s.tasks.get(id) {
             Some(task) => !terminal(&task.data),
-            None => self.stored_task(id).is_some_and(|task| !terminal(&task)),
+            None => match self.stored_task(id) {
+                Ok(stored) => stored.is_some_and(|task| !terminal(&task)),
+                Err(_) => true,
+            },
         };
         let limit = Duration::from_millis(wait_ms);
         self.changed.wait_timeout_while(s, limit, open).unwrap().0

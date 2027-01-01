@@ -49,7 +49,8 @@ and only then returns `202` with `"durableQueued": true`.
   - `GET /v1/tasks/:id` falls back to the intake entry when the task is
     not in the engine. With `waitMs` it waits for the end of the task like
     for any other: the entry is cancelled, refused by the drain, or it
-    becomes a task that ends;
+    becomes a task that ends. An `ambiguous` entry ends only when somebody
+    cancels it, so its `failure` is worth reading before another wait;
   - `GET /v1/tasks?status=queued` includes durable queued entries;
   - `DELETE /v1/tasks/:id` on a durable queued entry marks it `cancelled`
     durably (entry + dedupe) and returns the cancelled shape. A cancelled
