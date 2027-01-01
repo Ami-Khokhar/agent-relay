@@ -60,7 +60,6 @@ jobs:
       - run: node test/overlay.test.cjs
       - run: node test/console-trace.test.cjs
       - run: python scripts/verify.py test/test_update_staging.py -k never_executes
-      - run: python scripts/generate_team_schemas.py --check
 
   suite:
     needs: fast

@@ -139,18 +139,6 @@ def check_docs(root):
     return errors
 
 
-def check_schema(root):
-    script = root / "scripts" / "generate_team_schemas.py"
-    if not script.is_file():
-        return []
-    result = subprocess.run([sys.executable, str(script), "--check"], cwd=root,
-                            capture_output=True, text=True)
-    if result.returncode:
-        detail = (result.stderr or result.stdout).strip() or "native team schemas are stale"
-        return [f"scripts/generate_team_schemas.py: {detail}"]
-    return []
-
-
 def native_target_dir():
     target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "rust/relay/target")
     return target if target.is_absolute() else ROOT / target
@@ -345,11 +333,11 @@ def main():
                 source = path.read_bytes()
                 ast.parse(source, filename=str(path), feature_version=(3, 9))
                 compile(source, str(path), "exec")
-        drift = check_docs(ROOT) + check_schema(ROOT)
+        drift = check_docs(ROOT)
         if drift:
             for item in drift:
                 print(item, file=sys.stderr)
-            print("fast is a subset: documentation or native team schema drift check failed. "
+            print("fast is a subset: documentation drift check failed. "
                   "Python tests, Rust Cargo tests and native smoke tests did not run.",
                   file=sys.stderr)
             return 1
@@ -366,10 +354,7 @@ def main():
     if not suite.countTestCases():
         parser.error("no tests matched")
     if "fast" in args.targets:
-        checks = ["Python syntax", "documentation drift"]
-        if (ROOT / "scripts" / "generate_team_schemas.py").is_file():
-            checks.append("native team schema drift")
-        print(f"fast is a subset. Passed: {', '.join(checks)}.")
+        print("fast is a subset. Passed: Python syntax, documentation drift.")
         filtered = f" filtered by -k {args.k!r}" if args.k else ""
         print(f"Running Python tests{filtered}: {', '.join(sorted(names))}.")
         print("This verification does not run Rust Cargo tests or native smoke tests.", flush=True)

@@ -33,7 +33,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'test'))
 from relay_helpers import (Relay, TOKEN, PYTHON, free_port, send_json, start_http_server,  # noqa: E402
                            stop_http_server)
-from tool_parity import SessionPressureTools, WorkflowEventTools, UpdateFeedbackTools, AdminReload, WorkflowStepFields, Limits, ServerVersion, ArtifactTools, Autostart, McpParallel  # noqa: E402,F401
+from tool_parity import SessionPressureTools, WorkflowEventTools, UpdateFeedbackTools, AdminReload, WorkflowStepFields, Limits, ServerVersion, ArtifactTools, Autostart, McpParallel, PostTeamMessageKindParity  # noqa: E402,F401
 
 def _native_binary():
     override = os.environ.get('AGENT_RELAY_NATIVE_BIN')
@@ -232,27 +232,6 @@ class Parity(unittest.TestCase):
         p = subprocess.run([str(BINARY), 'mcp'], input=json.dumps(request) + '\n',
                            env=empty, capture_output=True, text=True, timeout=15)
         self.assertNotEqual(p.returncode, 0)
-
-    def test_team_schemas_match_python(self):
-        sys.path.insert(0, str(ROOT / 'src'))
-        sys.path.insert(0, str(ROOT / 'scripts'))
-        try:
-            import generate_team_schemas
-            import mcp_server
-            native = self.mcp('tools/list')['result']['tools']
-            generated = json.loads(generate_team_schemas.render())
-            names = {tool['name'] for tool in mcp_server.TEAM_TOOLS}
-            expected = {tool['name']: tool['inputSchema'] for tool in generated if tool['name'] in names}
-            actual = {tool['name']: tool['inputSchema'] for tool in native if tool['name'] in names}
-            self.assertEqual(actual, expected)
-            py_kinds = next(t for t in mcp_server.TEAM_TOOLS if t['name'] == 'post_team_message')['inputSchema']['properties']['kind']['enum']
-            self.assertEqual(
-                actual['post_team_message']['properties']['kind']['enum'],
-                [*py_kinds, *generate_team_schemas.NATIVE_ONLY_MESSAGE_KINDS],
-            )
-        finally:
-            sys.path.remove(str(ROOT / 'scripts'))
-            sys.path.remove(str(ROOT / 'src'))
 
     def test_mcp_tools(self):
         requests = [

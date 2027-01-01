@@ -21,7 +21,7 @@ Start with the closest check for what you changed.
 # Rust: closest test first (see the next section for targets and filters)
 cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay <name-substring>
 
-# Python: syntax, live-path docs, schema snapshot and small policy tests
+# Python: syntax, live-path docs and small policy tests
 python3 scripts/verify.py fast
 python3 scripts/verify.py test/test_native_worker.py -k queued_registry
 python3 scripts/verify.py src/funnel_doorway.py
@@ -29,12 +29,11 @@ python3 scripts/verify.py native
 ```
 
 `fast` checks Python syntax against the minimum grammar, confirms agent docs
-and skills still name live paths and symbols, checks the native team schema
-snapshot, and runs small tests of policy and pinning. The second selects a case
-by substring. The third runs the whole doorway group. `native` needs a
-checkout-local debug binary and runs a short parity/service smoke; `-k` selects
-one native case. Combine Python groups and paths in one call. For manual
-approval changes, run the
+and skills still name live paths and symbols, and runs small tests of policy
+and pinning. The second selects a case by substring. The third runs the whole
+doorway group. `native` needs a checkout-local debug binary and runs a short
+parity/service smoke; `-k` selects one native case. Combine Python groups and
+paths in one call. For manual approval changes, run the
 [bounded claim check](../.agents/skills/verify-doorway-claims/SKILL.md). For
 inbox, claim, lease or acknowledgement changes, run the
 [message delivery model](../.agents/skills/verify-message-delivery/SKILL.md).
@@ -132,17 +131,17 @@ stay required when the change touches what Python still owns or shares:
 
 - Python runtime surfaces (`src/*.py`): `python3 scripts/verify.py fast` plus
   the owning group, and `python3 scripts/ci_tests.py` before a PR.
-- Shared contracts: team MCP tool definitions feed the native schema snapshot.
-  After changing them run `python3 scripts/generate_team_schemas.py` and
-  commit the snapshot; `--check` fails when it is stale.
+- Shared contracts: a team MCP tool is defined twice until Python is removed.
+  Rust reads `rust/relay/src/team_schemas.json`, and Python keeps its own list
+  in `src/mcp_server.py`.
 - Native parity and service behavior: `python3 scripts/verify.py native`,
   `python3 rust/relay/tests/parity.py` and `python3 rust/relay/tests/service.py`
   exercise the fresh checkout-local binary through its public surface. These
   need the build above with `CARGO_TARGET_DIR=$PWD/rust/relay/target` (or
   `AGENT_RELAY_NATIVE_BIN` pointing at the fresh binary).
-- CI gates on every PR: Ruff, `verify.py fast`, overlay tests, schema
-  `--check`, and the full Python suite, plus the Cargo suites for touched
-  crates. A Rust-only change still owes the gates CI selects for its paths.
+- CI gates on every PR: Ruff, `verify.py fast`, the page tests and the full
+  Python suite, plus the Cargo suites for touched crates. A Rust-only change
+  still owes the gates CI selects for its paths.
 
 Report the exact command, the observed behavior or output, pass/fail counts,
 and every skip or gap (platform, missing binary, unverified environment) so a
@@ -176,7 +175,6 @@ and [artifacts](artifacts.md) for the corresponding operational contracts.
 ```sh
 git diff --check
 git diff --cached --check
-python3 scripts/generate_team_schemas.py --check
 python3 scripts/ci_tests.py
 ```
 
@@ -192,8 +190,8 @@ synthetic worker must read its workspace, fail to write it and fail to
 read private state. This checks selected paths only. It does not demonstrate
 network isolation or readiness for unattended production work.
 
-PR checks run Ruff, `verify.py fast`, overlay tests, schema `--check`, and the
-full Python suite. To reproduce lint locally, install Ruff 0.12.12 and run
+PR checks run Ruff, `verify.py fast`, the page tests and the full Python
+suite. To reproduce lint locally, install Ruff 0.12.12 and run
 `ruff check src scripts test`. The rules catch undefined names, unused imports
 and accidental redefinitions. There is no automatic formatting step.
 

@@ -172,7 +172,7 @@ class ChangedPathTests(unittest.TestCase):
             [sys.executable, str(script), "fast", "-k", "test_current_docs_and_skills_have_live_references"],
             capture_output=True, text=True, timeout=120)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("fast is a subset. Passed: Python syntax, documentation drift, native team schema drift.",
+        self.assertIn("fast is a subset. Passed: Python syntax, documentation drift.",
                       result.stdout)
         self.assertIn("Running Python tests filtered by -k 'test_current_docs_and_skills_have_live_references':",
                       result.stdout)
