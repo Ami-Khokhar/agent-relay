@@ -5,9 +5,12 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     io::Read,
-    os::unix::{
-        ffi::{OsStrExt, OsStringExt},
-        fs::PermissionsExt,
+    os::{
+        fd::AsRawFd,
+        unix::{
+            ffi::{OsStrExt, OsStringExt},
+            fs::PermissionsExt,
+        },
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -120,13 +123,8 @@ pub(crate) fn git_path(cwd: &Path, arg: &str, deadline: Instant) -> Result<PathB
         }
         thread::sleep(Duration::from_millis(5));
     };
-    let (mut printed, mut said) = (Vec::new(), Vec::new());
-    if let Some(mut pipe) = child.stdout.take() {
-        pipe.read_to_end(&mut printed).map_err(could_not)?;
-    }
-    if let Some(mut pipe) = child.stderr.take() {
-        pipe.read_to_end(&mut said).map_err(could_not)?;
-    }
+    let mut printed = written_so_far(child.stdout.take()).map_err(could_not)?;
+    let said = written_so_far(child.stderr.take()).map_err(could_not)?;
     if !status.success() {
         let said: String = String::from_utf8_lossy(&said)
             .trim()
@@ -151,6 +149,20 @@ pub(crate) fn git_path(cwd: &Path, arg: &str, deadline: Instant) -> Result<PathB
         ));
     }
     Ok(path)
+}
+
+fn written_so_far(pipe: Option<impl Read + AsRawFd>) -> std::io::Result<Vec<u8>> {
+    let mut written = Vec::new();
+    if let Some(mut pipe) = pipe {
+        if unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        match pipe.read_to_end(&mut written) {
+            Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(written)
 }
 
 /// The real git directory and shared git directory of the repository around `cwd`, or nothing

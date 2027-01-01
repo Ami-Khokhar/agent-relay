@@ -1,3 +1,4 @@
+use crate::project_folders::{Joined, Place};
 use sha2::{Digest, Sha256};
 use serde_json::{json, Value};
 use std::{
@@ -961,9 +962,11 @@ impl Engine {
         let workspace = entry_workspace(entry, &request);
         let session_scope = request["sessionId"].as_str().map(str::to_owned);
         let policy = crate::preferences::resolved(workspace.as_deref(), session_scope.as_deref(), data["parentTaskId"].as_str()).ok().flatten();
+        let mut project = Ok(None);
         if data.get("projectId").is_none() {
             let folder = data["cwd"].as_str().or(workspace.as_deref().filter(|_| !entry.submitter_id.starts_with("worker:")));
-            if let Some(project) = folder.and_then(|folder| self.projects.of_folder(folder.as_ref())) {
+            project = folder.map_or(Ok(None), |folder| self.projects.of_folder(folder.as_ref()));
+            if let Ok(Some(project)) = &project {
                 data["projectId"] = json!(project);
             }
         }
@@ -975,6 +978,7 @@ impl Engine {
             eprintln!("relay: intake transfer {} not adopted, the next drain retries it: {e}", entry.task_id);
             return Ok(false);
         }
+        crate::project_folders::log_failure(&entry.task_id, &project);
         self.record_team(&data);
         s.tasks.insert(entry.task_id.clone(), Task { data: data.clone(), request, team: None, cancel: Arc::new(AtomicBool::new(false)), token: None, active: false, pid: None, http: false, team_revoked: false, delegator, policy, workspace, session_scope });
         s.queue.push_back(entry.task_id.clone());
@@ -1426,6 +1430,7 @@ impl Engine {
             body,
             None,
             RouteContext::Workflow(workflow_id, step_id),
+            None,
         )
     }
     pub fn submit_team(self: &Arc<Self>, body: Value, team: TeamContext<'_>) -> (u16, Value) {
@@ -1436,6 +1441,7 @@ impl Engine {
             body,
             None,
             RouteContext::Team(team),
+            None,
         )
     }
     /// `limits` on /healthz, as `_limits` in src/server.py names them, with what applies here.
@@ -1545,8 +1551,9 @@ impl Engine {
         body: Value,
         worker: Option<&str>,
     ) -> (u16, Value) {
-        self.route_inner(method, path, query, body, worker, RouteContext::Public)
+        self.route_inner(method, path, query, body, worker, RouteContext::Public, None)
     }
+    #[allow(clippy::too_many_arguments)]
     fn route_inner(
         self: &Arc<Self>,
         method: &str,
@@ -1555,6 +1562,7 @@ impl Engine {
         body: Value,
         worker: Option<&str>,
         context: RouteContext<'_>,
+        created: Option<Joined>,
     ) -> (u16, Value) {
         let worker_id = if let Some(token) = worker {
             let s = self.state.lock().unwrap();
@@ -1955,12 +1963,12 @@ impl Engine {
             }
             let takes_parent_project = worker_id.is_some() && cwd.is_none();
             let folder = cwd.as_deref().or_else(|| entry["cwd"].as_str()).map(std::path::Path::new);
-            let project = match context {
-                _ if body.get("projectId").is_some() => body["projectId"].as_str().map(str::to_owned),
-                _ if takes_parent_project => None,
-                RouteContext::Team(team) => self.projects.of_run(team.run, team.source_repo, folder),
-                RouteContext::Public if crate::update_gate::Gate::refusal(&self.update_gate.lock()).is_some() => None,
-                _ => folder.and_then(|folder| self.projects.of_folder(folder)),
+            let place = match (created, context) {
+                (Some(created), _) => created.map(Place::Project),
+                _ if body.get("projectId").is_some() => Ok(Place::Project(body["projectId"].as_str().map(str::to_owned))),
+                _ if takes_parent_project => Ok(Place::Project(None)),
+                (_, RouteContext::Team(team)) => self.projects.of_run(team.run, team.source_repo, folder).map(Place::Project),
+                _ => folder.map_or(Ok(Place::Project(None)), |folder| self.projects.place(folder)),
             };
             let admission = if matches!(context, RouteContext::Public) {
                 Some(self.update_gate.lock())
@@ -1969,9 +1977,9 @@ impl Engine {
             };
             let mut s = self.state.lock().unwrap();
             let parent_scope = worker_id.as_ref().and_then(|id| s.tasks.get(id));
-            let project = match parent_scope.filter(|_| takes_parent_project) {
-                Some(parent) => parent.data["projectId"].as_str().map(str::to_owned),
-                None => project,
+            let place = match parent_scope.filter(|_| takes_parent_project) {
+                Some(parent) => Ok(Place::Project(parent.data["projectId"].as_str().map(str::to_owned))),
+                None => place,
             };
             let team_workspace = match context {
                 RouteContext::Team(team) => team
@@ -2128,6 +2136,17 @@ impl Engine {
             if !queue_for_barrier && !make_room(&mut s, capacity) {
                 return (429, json!({"error":"queue_full"}));
             }
+            let project = match place {
+                Ok(Place::Project(project)) => Ok(project),
+                Ok(Place::NewRepository(..)) if queue_for_barrier => Ok(None),
+                Ok(Place::NewRepository(repository, deadline)) => {
+                    drop(s);
+                    drop(admission);
+                    let created = self.projects.create(&repository, deadline);
+                    return self.route_inner(method, path, query, body, worker, context, Some(created));
+                }
+                Err(reason) => Err(reason),
+            };
             let id = uuid::Uuid::new_v4().to_string();
             let mut data = request.clone();
             if data.get("timeoutMs").is_none() {
@@ -2158,7 +2177,7 @@ impl Engine {
             if let Some(cwd) = cwd {
                 data["cwd"] = json!(cwd);
             }
-            if let Some(project) = project {
+            if let Ok(Some(project)) = &project {
                 data["projectId"] = json!(project);
             }
             data["id"] = json!(id);
@@ -2240,6 +2259,7 @@ impl Engine {
                 let _ = self.intake.release_reservation(&id);
                 return (500, json!({"error":"journal_error"}));
             }
+            crate::project_folders::log_failure(&id, &project);
             self.record_team(&data);
             let cancel = Arc::new(AtomicBool::new(false));
             s.tasks.insert(

@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import sys
@@ -126,6 +127,7 @@ GIT = '/usr/bin/git'
 COUNTING_GIT = """#!/bin/sh
 echo "$@" >> '%(root)s/git-calls'
 [ -e '%(root)s/slow-git' ] && exec sleep 20
+if [ -e '%(root)s/lingering-git' ]; then sleep 4 & fi
 exec /usr/bin/git "$@"
 """
 LEAD = """import json, os, sys, urllib.error, urllib.request
@@ -160,7 +162,7 @@ class ProjectFoldersTest(unittest.TestCase):
             {'id': 'claude', 'command': '/bin/echo', 'cwd': str(self.root), 'readOnly': research},
             {'id': 'codex', 'command': '/bin/echo', 'cwd': str(self.root), 'readOnly': research},
             {'id': 'sleeper', 'command': '/bin/sleep', 'cwd': str(self.shop)},
-            {'id': 'lead', 'command': sys.executable, 'args': [str(lead)], 'cwd': str(self.root), 'delegateTo': ['*']}]
+            {'id': 'lead', 'command': sys.executable, 'args': [str(lead)], 'cwd': str(self.root), 'delegateTo': ['claude', 'lead']}]
         with patch.dict(os.environ, {'AGENT_RELAY_GIT': str(git)}):
             self.a = Peer(self.root, 'a', 'token-a', self.agents)
         self.addCleanup(self.a.stop)
@@ -208,11 +210,13 @@ class ProjectFoldersTest(unittest.TestCase):
         self.assertEqual(status, 200, page)
         return {task['id']: task['projectId'] for task in page['tasks']}
 
-    def log_of_stopped_relay(self):
+    def logged_without_project(self):
         self.a.proc.terminate()
         log = self.a.proc.stderr.read().decode()
         self.a.proc.wait(timeout=5)
-        return log
+        self.assertNotIn(str(self.root / 'shop'), log)
+        self.assertNotIn(str(self.root / 'blog'), log)
+        return re.findall('relay: task (.+) starts without a project: (.+)', log)
 
     def test_two_agents_in_two_worktrees_share_a_project_that_nobody_created(self):
         first = self.finished(self.submit(self.worktree(self.shop, 'one'), 'claude'))
@@ -314,16 +318,28 @@ class ProjectFoldersTest(unittest.TestCase):
             self.assertEqual(status, 200, seen)
             self.assertNotIn(str(self.root), json.dumps(seen))
 
-    def test_slow_git_delays_one_task_a_little_and_says_so(self):
+    def test_slow_git_delays_one_task_a_little_and_every_task_it_costs_a_project_is_logged(self):
         (self.root / 'slow-git').touch()
         started = time.monotonic()
-        self.assertNotIn('projectId', self.submit(self.shop))
+        without = [self.submit(self.shop)]
         self.assertLess(time.monotonic() - started, 2.5)
         started = time.monotonic()
-        self.assertNotIn('projectId', self.submit(self.shop))
+        without.append(self.submit(self.shop))
         self.assertLess(time.monotonic() - started, 0.5)
         self.assertEqual(self.git_calls(), 1)
-        self.assertRegex(self.log_of_stopped_relay(), 'work in %s starts without a project: git .* took longer' % self.shop)
+        (self.root / 'slow-git').unlink()
+        healthy = time.monotonic()
+        while 'projectId' not in (task := self.submit(self.shop)):
+            self.assertLess(time.monotonic() - healthy, 10, 'git answers again, but new tasks still get no project')
+            without.append(task)
+            time.sleep(0.2)
+        self.assertEqual(self.logged_without_project(), [(task['id'], 'git took too long') for task in without])
+
+    def test_a_process_that_git_leaves_behind_does_not_hold_up_the_task(self):
+        (self.root / 'lingering-git').touch()
+        started = time.monotonic()
+        self.assertIn('projectId', self.submit(self.shop))
+        self.assertLess(time.monotonic() - started, 2.5)
 
     def test_a_locked_store_neither_refuses_nor_holds_up_a_task(self):
         known = self.submit(self.shop)['projectId']
@@ -333,11 +349,25 @@ class ProjectFoldersTest(unittest.TestCase):
         db.execute('BEGIN IMMEDIATE')
         self.assertEqual(self.submit(self.shop)['projectId'], known)
         started = time.monotonic()
-        self.assertNotIn('projectId', self.submit(blog))
+        without = self.submit(blog)
+        self.assertNotIn('projectId', without)
         self.assertLess(time.monotonic() - started, 2.5)
         db.execute('ROLLBACK')
         self.assertIsNotNone(self.submit(blog)['projectId'])
-        self.assertIn('work in %s starts without a project' % blog, self.log_of_stopped_relay())
+        self.assertEqual(self.logged_without_project(), [(without['id'], 'the project store is busy or unreadable')])
+
+    def test_a_refused_child_creates_no_project(self):
+        self.a.stop()
+        self.a.env['AGENT_RELAY_MAX_DELEGATED_TASKS'] = '1'
+        self.a.start()
+        children = [{'agentId': agent, 'input': 'x', 'cwd': str(self.repository(name))} for agent, name in (
+            ('codex', 'not-allowed'), ('lead', 'in-a-circle'), ('claude', 'accepted'), ('claude', 'over-budget'))]
+        parent = self.finished(self.submit(self.plain, 'lead', input=json.dumps(children)))
+        answers = json.loads(parent['output'])
+        self.assertEqual([(status, child.get('error')) for status, child in answers], [
+            (403, 'delegation_not_allowed'), (409, 'delegation_cycle'), (202, None), (429, 'delegation_budget_exhausted')])
+        self.assertEqual([project['name'] for project in self.projects().values()], ['accepted'])
+        self.assertIn(answers[2][1]['projectId'], self.projects())
 
     def test_a_killed_relay_keeps_the_project_of_the_work_it_was_doing(self):
         task = self.submit(agent='sleeper', input='5')

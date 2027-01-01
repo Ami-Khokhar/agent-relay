@@ -9,7 +9,15 @@ use std::{
 };
 
 const TIME_LIMIT: Duration = Duration::from_secs(1);
-const RETRY_AFTER: Duration = Duration::from_secs(60);
+const RETRY_AFTER: Duration = Duration::from_secs(3);
+const STORE_UNAVAILABLE: &str = "the project store is busy or unreadable";
+
+pub(crate) type Joined = Result<Option<String>, &'static str>;
+
+pub(crate) enum Place {
+    Project(Option<String>),
+    NewRepository(PathBuf, Instant),
+}
 
 pub(crate) struct ProjectFolders {
     state: PathBuf,
@@ -18,7 +26,7 @@ pub(crate) struct ProjectFolders {
 }
 
 struct Repository {
-    folder: Option<PathBuf>,
+    folder: Result<PathBuf, &'static str>,
     entry_modified: Option<SystemTime>,
     looked_up: Instant,
 }
@@ -32,71 +40,72 @@ impl ProjectFolders {
         }
     }
 
-    pub(crate) fn of_folder(&self, folder: &Path) -> Option<String> {
-        logged(folder, self.find(folder))
-    }
-
-    pub(crate) fn of_run(&self, run: &str, source_repo: Option<&Path>, cwd: Option<&Path>) -> Option<String> {
-        let folder = source_repo.or(cwd)?;
-        logged(folder, self.find_for_run(run, folder, source_repo.is_some()))
-    }
-
-    fn find(&self, folder: &Path) -> Result<Option<String>, String> {
+    pub(crate) fn place(&self, folder: &Path) -> Result<Place, &'static str> {
         let deadline = Instant::now() + TIME_LIMIT;
-        let folder = folder.canonicalize().map_err(|e| e.to_string())?;
+        let folder = folder.canonicalize().map_err(|_| "its folder cannot be opened")?;
         if let Some(project) = self.known(&folder)? {
-            return Ok(Some(project));
+            return Ok(Place::Project(Some(project)));
         }
         let Some(repository) = self.main_repository(&folder, deadline)? else {
-            return Ok(None);
+            return Ok(Place::Project(None));
         };
-        if let Some(project) = self.known(&repository)? {
-            return Ok(Some(project));
-        }
-        self.create(&repository, deadline).map(Some)
+        Ok(match self.known(&repository)? {
+            Some(project) => Place::Project(Some(project)),
+            None => Place::NewRepository(repository, deadline),
+        })
     }
 
-    fn find_for_run(&self, run: &str, folder: &Path, from_source: bool) -> Result<Option<String>, String> {
+    pub(crate) fn of_folder(&self, folder: &Path) -> Joined {
+        match self.place(folder)? {
+            Place::Project(project) => Ok(project),
+            Place::NewRepository(repository, deadline) => self.create(&repository, deadline),
+        }
+    }
+
+    pub(crate) fn of_run(&self, run: &str, source_repo: Option<&Path>, cwd: Option<&Path>) -> Joined {
+        let Some(folder) = source_repo.or(cwd) else {
+            return Ok(None);
+        };
         let recorded = self.read(|db| run_project(db, run))?;
         if let Some((project, settled)) = &recorded {
-            if *settled || !from_source {
+            if *settled || source_repo.is_none() {
                 return Ok(Some(project.clone()));
             }
         }
-        let Some(project) = self.find(folder)? else {
+        let Some(project) = self.of_folder(folder)? else {
             return Ok(recorded.map(|(project, _)| project));
         };
-        let db = projects::open_for_write(&self.state, TIME_LIMIT).map_err(reason)?;
+        let db = projects::open_for_write(&self.state, TIME_LIMIT).map_err(|_| STORE_UNAVAILABLE)?;
         db.execute(
             "INSERT INTO run_projects(run_id,project_id,from_source) VALUES(?1,?2,?3)
              ON CONFLICT(run_id) DO UPDATE SET project_id=excluded.project_id, from_source=excluded.from_source
              WHERE excluded.from_source>from_source",
-            params![run, project, from_source],
+            params![run, project, source_repo.is_some()],
         )
         .and_then(|_| run_project(&db, run))
         .map(|stored| stored.map(|(project, _)| project))
-        .map_err(|e| e.to_string())
+        .map_err(|_| STORE_UNAVAILABLE)
     }
 
-    fn read<T: Default>(&self, query: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T, String> {
+    fn read<T: Default>(&self, query: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T, &'static str> {
         let mut db = held(&self.db);
         if db.is_none() {
             let path = self.state.join("teams.sqlite3");
             if !path.exists() {
                 return Ok(T::default());
             }
-            let opened = crate::team_db::open_read(path).map_err(|e| e.to_string())?;
-            opened.busy_timeout(TIME_LIMIT).map_err(|e| e.to_string())?;
+            let opened = crate::team_db::open_read(path).map_err(|_| STORE_UNAVAILABLE)?;
+            opened.busy_timeout(TIME_LIMIT).map_err(|_| STORE_UNAVAILABLE)?;
             *db = Some(opened);
         }
-        db.as_ref().map_or_else(|| Ok(T::default()), |db| query(db).map_err(|e| e.to_string()))
+        db.as_ref().map_or_else(|| Ok(T::default()), |db| query(db).map_err(|_| STORE_UNAVAILABLE))
     }
 
-    fn known(&self, folder: &Path) -> Result<Option<String>, String> {
+    fn known(&self, folder: &Path) -> Joined {
         self.read(|db| containing(db, folder))
     }
 
-    fn main_repository(&self, folder: &Path, deadline: Instant) -> Result<Option<PathBuf>, String> {
+    fn main_repository(&self, folder: &Path, deadline: Instant) -> Result<Option<PathBuf>, &'static str> {
         let Some(entry) = sandbox::git_entry(folder) else {
             return Ok(None);
         };
@@ -104,35 +113,37 @@ impl ProjectFolders {
         if let Some(seen) = held(&self.repositories)
             .get(&entry)
             .filter(|seen| seen.entry_modified == entry_modified)
-            .filter(|seen| seen.folder.is_some() || seen.looked_up.elapsed() < RETRY_AFTER)
+            .filter(|seen| seen.folder.is_ok() || seen.looked_up.elapsed() < RETRY_AFTER)
         {
-            return Ok(seen.folder.clone());
+            return seen.folder.clone().map(Some);
         }
         let found = sandbox::git_path(folder, "--git-common-dir", deadline)
-            .and_then(|git| git.canonicalize().map_err(|e| e.to_string()))
-            .map(|git| repository_folder(&git));
-        let seen = Repository { folder: found.as_ref().ok().cloned(), entry_modified, looked_up: Instant::now() };
+            .ok()
+            .and_then(|git| git.canonicalize().ok())
+            .map(|git| repository_folder(&git))
+            .ok_or_else(|| if Instant::now() < deadline { "git failed" } else { "git took too long" });
+        let seen = Repository { folder: found.clone(), entry_modified, looked_up: Instant::now() };
         held(&self.repositories).insert(entry, seen);
         found.map(Some)
     }
 
-    fn create(&self, repository: &Path, deadline: Instant) -> Result<String, String> {
+    pub(crate) fn create(&self, repository: &Path, deadline: Instant) -> Joined {
         let name = repository
-            .file_name()
-            .and_then(|name| name.to_str())
+            .to_str()
+            .and_then(|path| path.rsplit('/').next())
             .and_then(|name| projects::valid_name(name.strip_suffix(".git").unwrap_or(name)))
-            .ok_or("the folder of the repository has no name that a project can take")?;
+            .ok_or("its repository has no name that a project can take")?;
         let left = deadline.saturating_duration_since(Instant::now());
-        let mut db = projects::open_for_write(&self.state, left).map_err(reason)?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
-        if let Some(project) = containing(&tx, repository).map_err(|e| e.to_string())? {
-            return Ok(project);
+        let mut db = projects::open_for_write(&self.state, left).map_err(|_| STORE_UNAVAILABLE)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|_| STORE_UNAVAILABLE)?;
+        if let Some(project) = containing(&tx, repository).map_err(|_| STORE_UNAVAILABLE)? {
+            return Ok(Some(project));
         }
         let project = projects::new_id();
-        projects::insert(&tx, &project, &name, None).map_err(reason)?;
-        assign(&tx, repository, &project).map_err(reason)?;
-        tx.commit().map_err(|e| e.to_string())?;
-        Ok(project)
+        projects::insert(&tx, &project, &name, None).map_err(|_| STORE_UNAVAILABLE)?;
+        assign(&tx, repository, &project).map_err(|_| STORE_UNAVAILABLE)?;
+        tx.commit().map_err(|_| STORE_UNAVAILABLE)?;
+        Ok(Some(project))
     }
 }
 
@@ -167,11 +178,21 @@ pub(crate) fn run_project(db: &Connection, run: &str) -> rusqlite::Result<Option
 fn containing(db: &Connection, folder: &Path) -> rusqlite::Result<Option<String>> {
     let paths = json!(folder.ancestors().filter_map(Path::to_str).collect::<Vec<_>>()).to_string();
     let found = db
-        .prepare_cached("SELECT project_id FROM project_folders WHERE path IN (SELECT value FROM json_each(?1)) ORDER BY length(path) DESC LIMIT 1")
-        .and_then(|mut stmt| stmt.query_row([paths], |r| r.get(0)).optional());
+        .prepare_cached("SELECT path,project_id FROM project_folders WHERE path IN (SELECT value FROM json_each(?1)) ORDER BY length(path) DESC")
+        .and_then(|mut stmt| {
+            let rows = stmt.query_map([paths], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?;
+            rows.collect::<Result<Vec<_>, _>>()
+        });
     match found {
         Err(_) if !projects::table_exists(db, "project_folders") => Ok(None),
-        found => found,
+        found => Ok(found?.into_iter().find(|(known, _)| covers(Path::new(known), folder)).map(|(_, project)| project)),
+    }
+}
+
+fn covers(known: &Path, folder: &Path) -> bool {
+    match sandbox::git_entry(known) {
+        Some(own) if own.starts_with(known) => sandbox::git_entry(folder) == Some(own),
+        _ => true,
     }
 }
 
@@ -182,15 +203,10 @@ fn repository_folder(git: &Path) -> PathBuf {
     }
 }
 
-fn logged(folder: &Path, found: Result<Option<String>, String>) -> Option<String> {
-    found.unwrap_or_else(|reason| {
-        eprintln!("relay: work in {} starts without a project: {reason}", folder.display());
-        None
-    })
-}
-
-fn reason((_, refusal): (u16, Value)) -> String {
-    refusal["error"].as_str().unwrap_or("project_store_unavailable").to_owned()
+pub(crate) fn log_failure(task: &str, joined: &Joined) {
+    if let Err(reason) = joined {
+        eprintln!("relay: task {task} starts without a project: {reason}");
+    }
 }
 
 fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -248,7 +264,7 @@ pub(crate) mod tests {
             (["apart-tree", "apart.git", "apart-tree"], "apart", "apart.git"),
         ] {
             let project = folders.of_folder(&root.join(trees[0]));
-            assert!(project.is_some(), "{name}");
+            assert!(matches!(project, Ok(Some(_))), "{name}");
             for tree in trees {
                 assert_eq!(folders.of_folder(&root.join(tree)), project, "{tree}");
             }
@@ -256,7 +272,43 @@ pub(crate) mod tests {
             assert!(recorded(&root.join("state")).contains(&(name.to_owned(), path)), "{name}");
         }
         assert_eq!(recorded(&root.join("state")).len(), 4);
-        assert_eq!(folders.of_folder(&root), None);
+        assert_eq!(folders.of_folder(&root), Ok(None));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_repository_inside_another_one_is_the_same_project_whichever_ran_first() {
+        let root = scratch(
+            "git init -q part && git -C part commit -qm c --allow-empty
+             git init -q home && git -C home -c protocol.file.allow=always submodule add -q \"$PWD/part\" vendored
+             git init -q home/shop && git -C home/shop commit -qm c --allow-empty && mkdir home/docs
+             git -C home/shop worktree add -q ../shop-inside && git -C home/shop worktree add -q ../../shop-outside",
+        );
+        let mut trees = [
+            ("home", "home"),
+            ("shop", "home/shop"),
+            ("shop", "home/shop-inside"),
+            ("vendored", "home/vendored"),
+            ("home", "home/docs"),
+            ("shop", "shop-outside"),
+        ];
+        for state in ["outer-first", "inner-first"] {
+            let folders = ProjectFolders::new(&root.join(state));
+            let mut projects = HashMap::new();
+            for (name, tree) in trees {
+                let found = folders.of_folder(&root.join(tree)).unwrap().unwrap();
+                assert_eq!(projects.entry(name).or_insert_with(|| found.clone()), &found, "{state}: {tree}");
+            }
+            let names: Vec<String> = recorded(&root.join(state)).into_iter().map(|(name, _)| name).collect();
+            assert_eq!(names, ["home", "vendored", "shop"], "{state}");
+            trees.reverse();
+        }
+
+        let folders = ProjectFolders::new(&root.join("by-hand"));
+        assign(&projects::open_for_write(&root.join("by-hand"), TIME_LIMIT).unwrap(), &root, "launch").unwrap();
+        for (_, tree) in trees {
+            assert_eq!(folders.of_folder(&root.join(tree)), Ok(Some("launch".to_owned())), "{tree}");
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -300,7 +352,7 @@ pub(crate) mod tests {
         );
         let folders = ProjectFolders::new(&root.join("state"));
         let start = std::sync::Barrier::new(8);
-        let mut found: Vec<Option<String>> = std::thread::scope(|scope| {
+        let mut found: Vec<Joined> = std::thread::scope(|scope| {
             let threads: Vec<_> = (0..8)
                 .map(|n| {
                     let (folders, start, tree) = (&folders, &start, root.join(format!("tree{n}")));
@@ -314,7 +366,7 @@ pub(crate) mod tests {
         });
         found.dedup();
         assert_eq!(found.len(), 1, "{found:?}");
-        assert!(found[0].is_some());
+        assert!(matches!(found[0], Ok(Some(_))));
         assert_eq!(recorded(&root.join("state")).len(), 1);
         std::fs::remove_dir_all(root).unwrap();
     }

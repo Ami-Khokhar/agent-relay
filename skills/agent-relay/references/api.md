@@ -214,9 +214,12 @@ isolation.
 ### Projects
 
 Work joins a project by the folder it runs in. All worktrees of one git repository are one
-project, and Relay creates it with the name of the repository. A project gives no agent a right.
+project, and Relay creates it with the name of the repository. A repository or submodule inside
+another repository is its own project. A project gives no agent a right.
 `GET /v1/projects` lists projects with their `folders`. `PATCH /v1/projects/:id` with `name`
 renames one, and with `folder` (the absolute path of an existing folder) moves that folder to it.
+A folder that is not a repository takes everything inside it along, except folders that already
+have a project.
 New work follows the move. Work that already joined keeps its project.
 
 ### `GET /v1/status`
