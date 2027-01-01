@@ -24,7 +24,7 @@ async function review() {
   const byId = id => nodes[id] ??= element();
   const contentWindow = byId("frame").contentWindow = {postMessage() {}};
   byId("composer").hidden = true;
-  const server = {refreshFails: false, comments: []};
+  const server = {actionFails: false, refreshFails: false, comments: []};
   const replies = {
     "/v1/artifacts/demo": () => ({title: "Demo", currentVersion: 2, rawBase: `${content}/a/demo`,
       versions: [{n: 1, created: "2026-01-01"}, {n: 2, created: "2026-01-02"}]}),
@@ -42,6 +42,7 @@ async function review() {
     setInterval: fn => polls.push(fn),
     fetch: async (path, {method, body}) => {
       if (method === "POST") {
+        if (server.actionFails) return {ok: false, status: 500};
         sent.push({path, ...JSON.parse(body)});
         return {ok: true, json: async () => ({})};
       }
@@ -140,6 +141,30 @@ test("a failed refresh says so, keeps what was done, and goes away when a refres
     await p.poll();
     assert.equal(hint(), "The comments could not be refreshed: HTTP 500");
   }
+});
+
+test("a failed action does not hide that the comments are out of date", async () => {
+  const p = await review();
+  const hint = () => p.byId("action-hint").textContent;
+  p.server.comments = [{id: "c1", body: "Old", status: "open", version: 2}];
+  await p.poll();
+  p.server.actionFails = true;
+  await p.act("c1", "toggle");
+  await p.poll();
+  assert.equal(hint(), "Could not change the status: HTTP 500");
+  p.server.refreshFails = true;
+  await p.poll();
+  assert.equal(hint(), "The comments could not be refreshed: HTTP 500\nCould not change the status: HTTP 500");
+  p.server.refreshFails = false;
+  await p.poll();
+  assert.equal(hint(), "Could not change the status: HTTP 500");
+});
+
+test("no style cuts off a message about a failure", () => {
+  const styles = page.match(/<style>([\s\S]*)<\/style>/)[1];
+  const cutting = [...styles.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(([, selector, style]) =>
+    /\.hint\b|#action-hint\b/.test(selector) && /nowrap|ellipsis|overflow:hidden/.test(style));
+  assert.deepEqual(cutting.map(([rule]) => rule), []);
 });
 
 test("@owner can be picked without addressing the comment to it", async () => {

@@ -20,7 +20,7 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
 .who{font-size:11px;color:var(--muted)}.quote{font-size:12px;line-height:1.45;color:var(--muted);border-left:2px solid var(--line);padding-left:7px;margin:5px 0;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}.body{margin:4px 0;white-space:pre-wrap;overflow-wrap:anywhere}
 .replies .reply{margin:6px 0 0 0;padding-left:8px;border-left:2px solid var(--line);font-size:13px}.actions{display:flex;gap:6px;margin-top:7px}.actions button{font-size:11px;padding:2px 8px}
 .composer{border-top:1px solid var(--line);padding:10px 12px;background:var(--card);position:relative}.composer textarea{width:100%;min-height:64px;resize:vertical;font:inherit;font-size:13px;padding:7px 8px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--fg)}.composer .row{display:flex;align-items:center;gap:8px;margin-top:7px}
-.hint{font-size:11px;color:var(--muted)}#action-hint{flex:1 1 0;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:right}.badge-stale{font-size:10px;color:var(--accent2);border:1px solid var(--accent2);border-radius:999px;padding:0 6px}#newversion{background:var(--accent);border-color:var(--accent);color:#fff}
+.hint{font-size:11px;color:var(--muted)}#action-hint{white-space:pre-line}#action-hint:not(:empty){padding:8px 12px;border-bottom:1px solid var(--line)}.badge-stale{font-size:10px;color:var(--accent2);border:1px solid var(--accent2);border-radius:999px;padding:0 6px}#newversion{background:var(--accent);border-color:var(--accent);color:#fff}
 .sessions{display:flex;flex-wrap:wrap;gap:6px;padding:8px 12px;border-bottom:1px solid var(--line);align-items:center}.sessions .who{font-size:10px;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);width:100%}.agent{font-size:11px;border:1px solid var(--line);border-radius:999px;padding:1px 8px;color:var(--muted);white-space:nowrap}
 .agent.live{color:var(--ok);border-color:var(--ok)}.agent.origin{font-weight:650}.targets{display:flex;flex-wrap:wrap;gap:5px;margin-top:8px;align-items:center}
 .targets button{font-size:11px;padding:2px 9px;border-radius:999px}.targets button[aria-pressed="true"]{background:var(--accent);border-color:var(--accent);color:#fff}.delivery{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px}
@@ -47,9 +47,9 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
       <strong>Comments</strong>
       <span class="chip" id="count">0 open</span>
       <span class="grow"></span>
-      <span class="hint" id="action-hint" role="status"></span>
       <button id="show-resolved" aria-pressed="false">Show resolved</button>
     </div>
+    <div class="hint" id="action-hint" role="status"></div>
     <div class="sessions" id="sessions"></div>
     <div class="list" id="list"></div>
     <div class="composer" id="composer" hidden>
@@ -437,8 +437,8 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
   var refreshHint = "";
   function showHint() {
     var node = document.getElementById("action-hint");
-    var hint = actionHint || refreshHint;
-    if (node.title !== hint) node.title = node.textContent = hint;
+    var hint = [refreshHint, actionHint].filter(Boolean).join("\n");
+    if (node.textContent !== hint) node.textContent = hint;
   }
   function setActionHint(message) {
     actionHint = message;
