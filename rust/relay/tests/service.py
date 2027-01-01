@@ -5236,6 +5236,203 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertTrue(responses[4].get('error') or responses[4].get('result', {}).get('isError'), responses[4])
         self.assertTrue(responses[5].get('error') or responses[5].get('result', {}).get('isError'), responses[5])
 
+    def test_mcp_catalog_and_dispatch_permissions_by_caller_role(self):
+        """#963: verify MCP tools/list and direct tools/call permissions per caller role.
+
+        Expected access matrix (rust/relay/src/mcp.rs):
+        - Owner (AGENT_RELAY_TOKEN only):
+            Advertises core owner tools, team tools, owner_tools, artifact_tools, and task tools.
+            Permitted calls succeed across all categories.
+        - Team participant (AGENT_RELAY_TEAM_TOKEN set):
+            Advertises ONLY the 5 participant team tools:
+            get_team, get_team_inbox, get_team_requests, post_team_message, ack_team_delivery.
+            Permitted calls work on own team; cross-team calls fail.
+            Hidden tools (task tools, owner team tools, core owner tools, owner_tools,
+            artifact_tools) fail direct tools/call with -32602 and zero side effects.
+        - Task-scoped worker (AGENT_RELAY_WORKER_TOKEN + AGENT_RELAY_PARENT_TASK_ID set):
+            Advertises ONLY the 11 task tools:
+            list_agents, delegate, preview_task, get_task, list_tasks, wait_task,
+            cancel_task, inspect_output, read_output_page, get_usage,
+            get_delegation_policy.
+            Permitted task calls succeed under the worker token.
+            Hidden tools (all team tools, core owner tools, owner_tools, artifact_tools)
+            fail direct tools/call with -32602 and zero side effects.
+        """
+        def mcp_batch(env, requests):
+            done = subprocess.run(
+                [str(BIN), 'mcp'],
+                input=''.join(json.dumps(item) + '\n' for item in requests),
+                text=True, capture_output=True, env=env, timeout=15, check=True,
+            )
+            return {item['id']: item for item in map(json.loads, done.stdout.splitlines())}
+
+        def counts(team_id):
+            return {
+                'teams': len(self.request('GET', '/v1/teams')[1]['teams']),
+                'tasks': len(self.request('GET', '/v1/tasks')[1]['tasks']),
+                'sessions': len(self.request('GET', '/v1/sessions')[1]['sessions']),
+                'workflows': len(self.request('GET', '/v1/workflows')[1]['workflows']),
+                'events': len(self.request('GET', '/v1/teams/' + team_id)[1]['team']['events']),
+                'closed': self.request('GET', '/v1/teams/' + team_id)[1]['team'].get('closed'),
+            }
+
+        # 1. Owner role: verify catalog and permitted calls across categories.
+        owner_replies = mcp_batch(self.env, [
+            {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'},
+            {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call',
+             'params': {'name': 'get_relay_status', 'arguments': {}}},
+            {'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call',
+             'params': {'name': 'create_team', 'arguments': {
+                 'objective': 'MCP role matrix own team',
+                 'participants': [{'id': 'codex', 'agentId': 'echo'}],
+             }}},
+            {'jsonrpc': '2.0', 'id': 4, 'method': 'tools/call',
+             'params': {'name': 'list_sessions', 'arguments': {}}},
+            {'jsonrpc': '2.0', 'id': 5, 'method': 'tools/call',
+             'params': {'name': 'list_agents', 'arguments': {}}},
+        ])
+        owner_tools = {t['name'] for t in owner_replies[1]['result']['tools']}
+        for name in ('get_relay_status', 'run_workflow', 'create_team', 'close_team',
+                     'get_team', 'post_team_message', 'list_sessions', 'create_session',
+                     'publish_artifact', 'list_agents', 'delegate'):
+            self.assertIn(name, owner_tools)
+        for rid in (2, 3, 4, 5):
+            self.assertNotIn('error', owner_replies[rid], owner_replies[rid])
+            self.assertFalse(owner_replies[rid]['result'].get('isError'), owner_replies[rid])
+
+        own_team = owner_replies[3]['result']['structuredContent']['team']
+        own_id = own_team['id']
+        own_lead = own_team['lead']
+        status, assigned = self.request('POST', '/v1/teams/' + own_id + '/assignments', {
+            'participantId': 'codex', 'assignment': 'Report status',
+        })
+        self.assertEqual(status, 200, assigned)
+        own_assignment = assigned['team']['assignments'][0]['id']
+        other_id = self.request('POST', '/v1/teams', {
+            'objective': 'MCP role matrix other team',
+            'participants': [{'id': 'codex', 'agentId': 'echo'}],
+        })[1]['team']['id']
+
+        # 2. Team participant role: mint real team credential; keep AGENT_RELAY_TOKEN set
+        # to prove participant scope takes precedence over owner env.
+        status, minted = self.request('POST', '/v1/teams/' + own_id + '/credentials', {
+            'participantId': 'codex',
+        })
+        self.assertEqual(status, 201, minted)
+        participant_env = dict(self.env, AGENT_RELAY_TEAM_TOKEN=minted['token'],
+                               AGENT_RELAY_TOKEN=TOKEN)
+        p_ok = mcp_batch(participant_env, [
+            {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'},
+            {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call',
+             'params': {'name': 'get_team', 'arguments': {'teamId': own_id}}},
+            {'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call',
+             'params': {'name': 'get_team_requests', 'arguments': {'teamId': own_id}}},
+            {'jsonrpc': '2.0', 'id': 4, 'method': 'tools/call',
+             'params': {'name': 'post_team_message', 'arguments': {
+                 'teamId': own_id, 'recipientId': own_lead,
+                 'assignmentId': own_assignment, 'body': 'participant update',
+             }}},
+            {'jsonrpc': '2.0', 'id': 5, 'method': 'tools/call',
+             'params': {'name': 'get_team', 'arguments': {'teamId': other_id}}},
+        ])
+        expected_participant = {
+            'get_team', 'get_team_inbox', 'get_team_requests',
+            'post_team_message', 'ack_team_delivery',
+        }
+        self.assertEqual({t['name'] for t in p_ok[1]['result']['tools']}, expected_participant)
+        for rid in (2, 3, 4):
+            self.assertNotIn('error', p_ok[rid], p_ok[rid])
+            self.assertFalse(p_ok[rid]['result'].get('isError'), p_ok[rid])
+        self.assertTrue(p_ok[5].get('error') or p_ok[5]['result'].get('isError'), p_ok[5])
+
+        before_p_denied = counts(own_id)
+        p_denied = mcp_batch(participant_env, [
+            {'jsonrpc': '2.0', 'id': 10, 'method': 'tools/call',
+             'params': {'name': 'create_team', 'arguments': {
+                 'objective': 'forbidden participant team', 'participants': [{'id': 'codex'}],
+             }}},
+            {'jsonrpc': '2.0', 'id': 11, 'method': 'tools/call',
+             'params': {'name': 'close_team', 'arguments': {'teamId': own_id}}},
+            {'jsonrpc': '2.0', 'id': 12, 'method': 'tools/call',
+             'params': {'name': 'delegate', 'arguments': {'agentId': 'echo', 'input': 'forbidden'}}},
+            {'jsonrpc': '2.0', 'id': 13, 'method': 'tools/call',
+             'params': {'name': 'create_session', 'arguments': {'title': 'forbidden'}}},
+            {'jsonrpc': '2.0', 'id': 14, 'method': 'tools/call',
+             'params': {'name': 'run_workflow', 'arguments': {'spec': {
+                 'steps': [{'id': 'a', 'agentId': 'echo', 'input': 'forbidden'}],
+             }}}},
+            {'jsonrpc': '2.0', 'id': 15, 'method': 'tools/call',
+             'params': {'name': 'get_relay_status', 'arguments': {}}},
+            {'jsonrpc': '2.0', 'id': 16, 'method': 'tools/call',
+             'params': {'name': 'publish_artifact', 'arguments': {'html': '<p>no</p>', 'slug': 'no'}}},
+        ])
+        for rid in range(10, 17):
+            self.assertEqual(p_denied[rid].get('error', {}).get('code'), -32602, p_denied[rid])
+        self.assertEqual(counts(own_id), before_p_denied)
+
+        # 3. Task-scoped worker role: capture a real worker credential from cancel-branch.
+        self.env['AGENT_RELAY_MAX_ACTIVE'] = '4'
+        self.stop()
+        self.start()
+        root = self.submit('cancel-branch', 'mcp role matrix worker')
+        try:
+            self._wait_for(lambda: self.branch_file.exists() and self.grandchild_token_file.exists(), 'worker fixture tree quiescent')
+            branch = json.loads(self.branch_file.read_text())
+            worker_env = dict(self.env, AGENT_RELAY_WORKER_TOKEN=branch['token'],
+                              AGENT_RELAY_PARENT_TASK_ID=branch['parent'],
+                              AGENT_RELAY_TOKEN=TOKEN)
+            w_ok = mcp_batch(worker_env, [
+                {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'},
+                {'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call',
+                 'params': {'name': 'list_tasks', 'arguments': {}}},
+                {'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call',
+                 'params': {'name': 'get_usage', 'arguments': {}}},
+                {'jsonrpc': '2.0', 'id': 4, 'method': 'tools/call',
+                 'params': {'name': 'delegate', 'arguments': {
+                     'agentId': 'echo', 'input': 'worker allowed child', 'waitMs': 5000,
+                 }}},
+            ])
+            expected_worker = {
+                'list_agents', 'delegate', 'preview_task', 'get_task', 'list_tasks',
+                'wait_task', 'cancel_task', 'inspect_output', 'read_output_page',
+                'get_usage', 'get_delegation_policy',
+            }
+            self.assertEqual({t['name'] for t in w_ok[1]['result']['tools']}, expected_worker)
+            for rid in (2, 3, 4):
+                self.assertNotIn('error', w_ok[rid], w_ok[rid])
+                self.assertFalse(w_ok[rid]['result'].get('isError'), w_ok[rid])
+
+            before_w_denied = counts(own_id)
+            w_denied = mcp_batch(worker_env, [
+                {'jsonrpc': '2.0', 'id': 20, 'method': 'tools/call',
+                 'params': {'name': 'create_team', 'arguments': {
+                     'objective': 'forbidden worker team', 'participants': [{'id': 'codex'}],
+                 }}},
+                {'jsonrpc': '2.0', 'id': 21, 'method': 'tools/call',
+                 'params': {'name': 'get_team', 'arguments': {'teamId': own_id}}},
+                {'jsonrpc': '2.0', 'id': 22, 'method': 'tools/call',
+                 'params': {'name': 'post_team_message', 'arguments': {
+                     'teamId': own_id, 'recipientId': 'codex', 'body': 'forbidden worker msg',
+                 }}},
+                {'jsonrpc': '2.0', 'id': 23, 'method': 'tools/call',
+                 'params': {'name': 'create_session', 'arguments': {'title': 'forbidden worker'}}},
+                {'jsonrpc': '2.0', 'id': 24, 'method': 'tools/call',
+                 'params': {'name': 'run_workflow', 'arguments': {'spec': {
+                     'steps': [{'id': 'a', 'agentId': 'echo', 'input': 'forbidden'}],
+                 }}}},
+                {'jsonrpc': '2.0', 'id': 25, 'method': 'tools/call',
+                 'params': {'name': 'get_relay_status', 'arguments': {}}},
+                {'jsonrpc': '2.0', 'id': 26, 'method': 'tools/call',
+                 'params': {'name': 'get_usage_summary', 'arguments': {}}},
+                {'jsonrpc': '2.0', 'id': 27, 'method': 'tools/call',
+                 'params': {'name': 'publish_artifact', 'arguments': {'html': '<p>no</p>', 'slug': 'no'}}},
+            ])
+            for rid in range(20, 28):
+                self.assertEqual(w_denied[rid].get('error', {}).get('code'), -32602, w_denied[rid])
+            self.assertEqual(counts(own_id), before_w_denied)
+        finally:
+            self.request('POST', '/v1/tasks/' + root['id'] + '/cancel')
+
     def test_cross_runtime_conversation_history(self):
         store = TeamStore(Path(self.tmp.name) / 'teams.sqlite3')
         with patch.object(artifact_store, 'state_dir', return_value=Path(self.env['AGENT_ARTIFACTS_DIR'])):
