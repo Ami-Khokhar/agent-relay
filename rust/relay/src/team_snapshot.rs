@@ -767,27 +767,6 @@ pub fn restorable(state: &Path, run: &str, assignment: Option<&str>) -> Result<V
     Ok(points)
 }
 
-/// Resolve a point only when its saved workspace belongs to this exact attempt.
-pub fn resolve_for_attempt(state: &Path, run: &str, assignment: &str, attempt: &str, id: Option<&str>) -> Result<Value, (u16, Value)> {
-    let _lock = snapshot_lock(state)?;
-    let db = open(state)?;
-    let provenance = attempt_workspace(&db, run, assignment, attempt)?;
-    let same_path = |a: &str, b: &str| match (fs::canonicalize(a), fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    };
-    for row in candidates(&db, run, assignment, attempt, id)? {
-        if row.run_id == run && row.assignment_id.as_deref() == Some(assignment)
-            && row.attempt_id.as_deref() == Some(attempt) && id.map_or(true, |id| row.id == id)
-            && row.branch == provenance.2 && same_path(&row.worktree_path, &provenance.0)
-            && same_path(&row.source_repo, &provenance.1) && available(&db, &row) {
-            return Ok(json!({"id":row.id,"assignmentId":row.assignment_id,"attemptId":row.attempt_id,
-                "createdAt":row.created,"ageSeconds":(now_secs() - row.created).max(0.0),
-                "snapshotCommit":row.snapshot_commit,"hasRestorableFiles":true}));
-        }
-    }
-    Err(err(409, "snapshot_not_valid", "no available saved snapshot matches this attempt and workspace"))
-}
 
 /// Restore only the recorded immutable snapshot into a fresh managed worktree.
 pub fn restore_into_isolated(state: &Path, run_id: &str, id: &str) -> Result<Value, (u16, Value)> {
@@ -1082,7 +1061,6 @@ mod tests {
         assert_eq!(sh(&target, &["show", &format!("{commit}:a.txt")]), "successor edit");
         assert_eq!(fs::read_to_string(f.target.join("a.txt")).unwrap(), "original later");
         assert_eq!(restorable(&f.state, "run-1", Some("asg")).unwrap()[0]["id"], snap["id"]);
-        assert!(resolve_for_attempt(&f.state, "run-1", "asg", "next", snap["id"].as_str()).is_ok());
         assert!(capture_for_event(&f.state, "run-1", Some(&f.target), Some("asg"), Some("next"), "periodic", None, 3001.0, true).is_err());
         fs::remove_dir_all(&f.root).unwrap();
     }

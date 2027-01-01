@@ -7,8 +7,6 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::{fs::{File, OpenOptions}, os::unix::{fs::OpenOptionsExt, io::AsRawFd}, path::{Path, PathBuf}};
 
-#[allow(dead_code)]
-pub(crate) const SCHEMA: &str = "agent-relay.intake-queue/v1";
 pub(crate) const FINGERPRINT_VERSION: &str = "agent-relay.task-fingerprint/v1";
 const DEFAULT_MAX: usize = 1000;
 const DEFAULT_RETAIN_SECS: i64 = 7 * 24 * 3600;
@@ -58,8 +56,7 @@ fn plus_secs(rfc3339: &str, secs: i64) -> String {
 fn env_usize(name: &str, default: usize) -> usize { std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default) }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub(crate) struct Entry { pub task_id: String, pub submitter_id: String, pub workspace_id: String, pub client_task_id: String, pub fingerprint: String, pub status: String, pub request_json: String, pub receipt_at: String, pub failure: Option<String> }
+pub(crate) struct Entry { pub task_id: String, pub submitter_id: String, pub workspace_id: String, pub status: String, pub request_json: String, pub receipt_at: String, pub failure: Option<String> }
 impl Entry {
     pub(crate) fn request(&self) -> Value { self.parsed().get("data").cloned().unwrap_or_else(|| self.parsed()) }
     fn parsed(&self) -> Value { serde_json::from_str(&self.request_json).unwrap_or(Value::Null) }
@@ -103,8 +100,7 @@ impl EnqueueError {
     }
 }
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub(crate) struct Enqueued { pub task_id: String, pub receipt_at: String, pub status: String, pub replay: bool }
+pub(crate) struct Enqueued { pub task_id: String, pub replay: bool }
 
 pub(crate) struct IntakeQueue { dir: PathBuf, max: usize, retain_secs: i64, fault_full: bool }
 struct LockGuard(File);
@@ -159,16 +155,16 @@ impl IntakeQueue {
         let retain_until = plus_secs(receipt_at, self.retain_secs);
         self.with_tx(|db| {
             Self::prune_dedupe(db, receipt_at)?;
-            if let Some(row) = db.query_row("SELECT fingerprint, task_id, status, first_receipt_at FROM dedupe WHERE submitter_id=?1 AND workspace_id=?2 AND client_task_id=?3", params![submitter, workspace, client_task_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))).optional().map_err(EnqueueError::from_sql)? {
+            if let Some(row) = db.query_row("SELECT fingerprint, task_id FROM dedupe WHERE submitter_id=?1 AND workspace_id=?2 AND client_task_id=?3", params![submitter, workspace, client_task_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional().map_err(EnqueueError::from_sql)? {
                 if row.0 != fingerprint { return Err(EnqueueError::Conflict); }
-                return Ok(Enqueued { task_id: row.1, receipt_at: row.3, status: row.2, replay: true });
+                return Ok(Enqueued { task_id: row.1, replay: true });
             }
             let queued: i64 = db.query_row("SELECT COUNT(*) FROM entries WHERE status='queued'", [], |r| r.get(0)).map_err(EnqueueError::from_sql)?;
             if queued as usize >= self.max { return Err(EnqueueError::Full); }
             db.execute("INSERT INTO entries(entry_id,submitter_id,workspace_id,client_task_id,fingerprint,fingerprint_version,task_id,request_json,receipt_at,status) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'queued')", params![task_id, submitter, workspace, client_task_id, fingerprint, FINGERPRINT_VERSION, task_id, request_json, receipt_at]).map_err(EnqueueError::from_sql)?;
             db.execute("INSERT INTO dedupe(submitter_id,workspace_id,client_task_id,fingerprint,fingerprint_version,task_id,status,first_receipt_at,updated_at,retain_until,request_json) VALUES(?1,?2,?3,?4,?5,?6,'queued',?7,?7,?8,?9)", params![submitter, workspace, client_task_id, fingerprint, FINGERPRINT_VERSION, task_id, receipt_at, retain_until, without_input(request_json)]).map_err(EnqueueError::from_sql)?;
             if self.fault_full { return Err(EnqueueError::StorageFull("SQLITE_FULL (injected test fault)".into())); }
-            Ok(Enqueued { task_id: task_id.to_owned(), receipt_at: receipt_at.to_owned(), status: "queued".into(), replay: false })
+            Ok(Enqueued { task_id: task_id.to_owned(), replay: false })
         })
     }
     /// Drop settled keys past retention, with the entry and transfer they covered.
@@ -189,13 +185,13 @@ impl IntakeQueue {
         let retain_until = plus_secs(receipt_at, self.retain_secs);
         self.with_tx(|db| {
             Self::prune_dedupe(db, receipt_at)?;
-            if let Some(row) = db.query_row("SELECT fingerprint, task_id, status, first_receipt_at FROM dedupe WHERE submitter_id=?1 AND workspace_id=?2 AND client_task_id=?3", params![submitter, workspace, client_task_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))).optional().map_err(EnqueueError::from_sql)? {
+            if let Some(row) = db.query_row("SELECT fingerprint, task_id FROM dedupe WHERE submitter_id=?1 AND workspace_id=?2 AND client_task_id=?3", params![submitter, workspace, client_task_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional().map_err(EnqueueError::from_sql)? {
                 if row.0 != fingerprint { return Err(EnqueueError::Conflict); }
-                return Ok(Enqueued { task_id: row.1, receipt_at: row.3, status: row.2, replay: true });
+                return Ok(Enqueued { task_id: row.1, replay: true });
             }
             db.execute("INSERT INTO dedupe(submitter_id,workspace_id,client_task_id,fingerprint,fingerprint_version,task_id,status,first_receipt_at,updated_at,retain_until,request_json) VALUES(?1,?2,?3,?4,?5,?6,'queued',?7,?7,?8,?9)", params![submitter, workspace, client_task_id, fingerprint, FINGERPRINT_VERSION, task_id, receipt_at, retain_until, without_input(request_json)]).map_err(EnqueueError::from_sql)?;
             if self.fault_full { return Err(EnqueueError::StorageFull("SQLITE_FULL (injected test fault)".into())); }
-            Ok(Enqueued { task_id: task_id.to_owned(), receipt_at: receipt_at.to_owned(), status: "queued".into(), replay: false })
+            Ok(Enqueued { task_id: task_id.to_owned(), replay: false })
         })
     }
     /// Roll back a reservation whose downstream creation failed.
@@ -230,7 +226,7 @@ impl IntakeQueue {
         self.with_db(|db| { db.execute("UPDATE dedupe SET status=?2, updated_at=?3 WHERE task_id=?1", params![task_id, status, now_rfc3339()]).map_err(|e| e.to_string())?; Ok(()) })
     }
     pub(crate) fn get_dedupe_by_task(&self, task_id: &str) -> Result<Option<Entry>, String> {
-        self.with_db(|db| db.query_row("SELECT task_id,submitter_id,workspace_id,client_task_id,fingerprint,status,request_json,first_receipt_at FROM dedupe WHERE task_id=?1", params![task_id], |r| Ok(Entry { task_id: r.get(0)?, submitter_id: r.get(1)?, workspace_id: r.get(2)?, client_task_id: r.get(3)?, fingerprint: r.get(4)?, status: r.get(5)?, request_json: r.get(6)?, receipt_at: r.get(7)?, failure: None })).optional().map_err(|e| e.to_string()))
+        self.with_db(|db| db.query_row("SELECT task_id,submitter_id,workspace_id,status,request_json,first_receipt_at FROM dedupe WHERE task_id=?1", params![task_id], |r| Ok(Entry { task_id: r.get(0)?, submitter_id: r.get(1)?, workspace_id: r.get(2)?, status: r.get(3)?, request_json: r.get(4)?, receipt_at: r.get(5)?, failure: None })).optional().map_err(|e| e.to_string()))
     }
     /// Commit transfer + entry/dedupe status in one transaction, before engine adoption.
     pub(crate) fn commit_transfer(&self, task_id: &str, transfer_id: &str, committed_at: &str, application_json: &str) -> Result<(), String> {
@@ -282,11 +278,9 @@ impl IntakeQueue {
         self.with_db(|db| { let mut st = db.prepare("SELECT task_id,state,application_task_json FROM transfers WHERE state=?1 ORDER BY committed_at").map_err(|e| e.to_string())?; let rows = st.query_map(params![state], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))).map_err(|e| e.to_string())?; let mut out = Vec::new(); for r in rows { out.push(r.map_err(|e| e.to_string())?); } Ok(out) })
     }
     pub(crate) fn ambiguous_count(&self) -> Result<usize, String> { self.with_db(|db| Ok(db.query_row("SELECT COUNT(*) FROM entries WHERE status='ambiguous'", [], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())? as usize)) }
-    #[allow(dead_code)]
-    pub(crate) fn prune(&self, now: &str) -> Result<(), String> { self.with_db(|db| Self::prune_dedupe(db, now).map_err(EnqueueError::message)) }
     pub(crate) fn queued_count(&self) -> Result<usize, String> { self.with_db(|db| Ok(db.query_row("SELECT COUNT(*) FROM entries WHERE status='queued'", [], |r| r.get::<_, i64>(0)).map_err(|e| e.to_string())? as usize)) }
-    const ENTRY_COLS: &'static str = "task_id,submitter_id,workspace_id,client_task_id,fingerprint,status,request_json,receipt_at,failure";
-    fn row_entry(r: &rusqlite::Row) -> Result<Entry, rusqlite::Error> { Ok(Entry { task_id: r.get(0)?, submitter_id: r.get(1)?, workspace_id: r.get(2)?, client_task_id: r.get(3)?, fingerprint: r.get(4)?, status: r.get(5)?, request_json: r.get(6)?, receipt_at: r.get(7)?, failure: r.get(8)? }) }
+    const ENTRY_COLS: &'static str = "task_id,submitter_id,workspace_id,status,request_json,receipt_at,failure";
+    fn row_entry(r: &rusqlite::Row) -> Result<Entry, rusqlite::Error> { Ok(Entry { task_id: r.get(0)?, submitter_id: r.get(1)?, workspace_id: r.get(2)?, status: r.get(3)?, request_json: r.get(4)?, receipt_at: r.get(5)?, failure: r.get(6)? }) }
     pub(crate) fn get_entry(&self, task_id: &str) -> Result<Option<Entry>, String> { self.with_db(|db| db.query_row(&format!("SELECT {} FROM entries WHERE task_id=?1", Self::ENTRY_COLS), params![task_id], Self::row_entry).optional().map_err(|e| e.to_string())) }
     /// The entry as a caller should see it: after a transfer, the dedupe row has the task's status.
     pub(crate) fn current_entry(&self, task_id: &str) -> Result<Option<Entry>, String> {
@@ -343,7 +337,8 @@ mod tests {
         let dir = tmp(); let q = IntakeQueue::open(&dir).unwrap(); let r = req("hello");
         q.enqueue("owner", "", "k1", &fingerprint(&r), &r.to_string(), "t1", "2026-01-01T00:00:00+00:00").unwrap();
         let replay = q.enqueue("owner", "", "k1", &fingerprint(&r), &r.to_string(), "t2", "2026-01-02T00:00:00+00:00").unwrap();
-        assert!(replay.replay && replay.task_id == "t1" && replay.receipt_at.starts_with("2026-01-01"));
+        assert!(replay.replay && replay.task_id == "t1");
+        assert!(q.get_entry("t1").unwrap().unwrap().receipt_at.starts_with("2026-01-01"));
         assert_eq!(q.queued_count().unwrap(), 1);
         let other = req("changed");
         assert!(matches!(q.enqueue("owner", "", "k1", &fingerprint(&other), &other.to_string(), "t3", "2026-01-03T00:00:00+00:00"), Err(EnqueueError::Conflict)));
@@ -392,7 +387,8 @@ mod tests {
         let first = q.reserve_normal("owner", "", "k", &fp, "t1", "2026-01-01T00:00:00+00:00", &r.to_string()).unwrap();
         assert!(!first.replay);
         let replay = q.reserve_normal("owner", "", "k", &fp, "t2", "2026-01-05T00:00:00+00:00", &r.to_string()).unwrap();
-        assert!(replay.replay && replay.task_id == "t1" && replay.receipt_at.starts_with("2026-01-01"));
+        assert!(replay.replay && replay.task_id == "t1");
+        assert!(q.get_dedupe_by_task("t1").unwrap().unwrap().receipt_at.starts_with("2026-01-01"));
         let other = req("y");
         assert!(matches!(q.reserve_normal("owner", "", "k", &fingerprint(&other), "t3", "2026-01-01T00:00:00+00:00", &other.to_string()), Err(EnqueueError::Conflict)));
         q.release_reservation("t1").unwrap();
@@ -407,7 +403,7 @@ mod tests {
         q.update_task_status("t1", "completed").unwrap();
         q.reserve_normal("owner", "", "old-live", &fp, "t2", "2026-01-01T00:00:00+00:00", &r.to_string()).unwrap();
         q.enqueue("owner", "", "old-queued", &fp, &r.to_string(), "t3", "2026-01-01T00:00:00+00:00").unwrap();
-        q.prune("2026-02-01T00:00:00+00:00").unwrap();
+        q.reserve_normal("owner", "", "new", &fp, "t4", "2026-02-01T00:00:00+00:00", &r.to_string()).unwrap();
         assert!(q.get_dedupe_by_task("t1").unwrap().is_none());
         assert!(q.get_dedupe_by_task("t2").unwrap().is_some());
         assert!(q.get_dedupe_by_task("t3").unwrap().is_some());

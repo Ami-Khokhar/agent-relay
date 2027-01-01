@@ -449,25 +449,6 @@ pub fn reconcile_run_at(state: &Path, run: &str, now: f64) -> Res<Value> {
     reconcile_run_tx(&db, run, now)
 }
 
-pub fn record_stop_at(state: &Path, run: &str, attempt: &str, confirmed: bool, now: f64) -> Res<()> {
-    let db = open_write(state)?;
-    ensure(&db)?;
-    let assignment: Option<String> = db
-        .query_row("SELECT assignment_id FROM attempts WHERE id=? AND run_id=?", params![attempt, run], |r| r.get(0))
-        .optional()
-        .map_err(|e| e.to_string())?;
-    let (state_name, flag) = if confirmed {
-        ("confirmed_stopped", 1)
-    } else {
-        ("unconfirmed", 0)
-    };
-    db.execute(
-        "INSERT INTO e9_remote_stops(attempt_id,run_id,assignment_id,state,confirmed,updated) VALUES(?,?,?,?,?,?) ON CONFLICT(attempt_id) DO UPDATE SET state=excluded.state,confirmed=excluded.confirmed,updated=excluded.updated",
-        params![attempt, run, assignment, state_name, flag, now],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
-}
 
 fn status_value(db: &Connection, run: &str) -> Res<Value> {
     ensure(db)?;
@@ -892,16 +873,4 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[test]
-    fn confirmed_stop_updates_honest_reporting() {
-        let (dir, db) = fixture("{\"max_elapsed_seconds\":100000}", 0.0);
-        transition_at(&dir, "run", "cancel", &json!({}), "owner", true, 10.0);
-        record_stop_at(&dir, "run", "att-a1", true, 20.0).unwrap();
-        let (_, status) = status_at(&dir, "run");
-        let a1 = status["stops"].as_array().unwrap().iter().find(|s| s["attemptId"] == "att-a1").unwrap().clone();
-        assert_eq!(a1["stopConfirmed"], true);
-        assert_eq!(a1["state"], "confirmed_stopped");
-        drop(db);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
 }

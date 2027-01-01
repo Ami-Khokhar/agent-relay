@@ -72,8 +72,8 @@ the same CAS (or replicate its guards in the same transaction); a bare
 
 ## Creating a successor
 
-`team_attempt::supersede(state, run, assignment, prior_attempt, request_id, registry)`
-creates the single authorized successor for a prior attempt:
+`team_recovery::create_successor` creates the single authorized successor for a
+prior attempt:
 
 - Runs in one `IMMEDIATE` transaction, so racing recovery requests
   serialize. The second caller sees the existing successor and returns it
@@ -84,7 +84,7 @@ creates the single authorized successor for a prior attempt:
 - Marks the prior attempt `superseded_at = now` (outcome `pending` →
   `uncertain`) and inserts the successor with generation + 1,
   `replaces_attempt_id = prior`, status `preparing`, outcome `pending`,
-  and a freshly built prompt for the assignment's current participant.
+  and a freshly built prompt for the participant that the decision names.
 - Does not dispatch work, touch the worktree, or change assignment,
   dependencies, provenance or deliveries. Registering the successor in
   `native_attempt_owners` makes it eligible for the same startup recovery

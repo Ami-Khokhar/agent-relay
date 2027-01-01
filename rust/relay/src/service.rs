@@ -2735,7 +2735,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let store = crate::output_store::OutputStore::open_with(&dir, crate::output_store::Mode::Persistent, 1 << 20).unwrap();
         let body = "héllo😀 world";
-        let m = store.publish_typed("t1", "a1", "boss", body.as_bytes(), false, "text/plain; charset=utf-8", None).unwrap();
+        let m = store.publish("t1", "a1", "boss", body.as_bytes(), false).unwrap();
         let r = store.create_reference(&m.object_id, "task", "reader1", "owner").unwrap();
         let owner = vec![crate::output_store::Principal::owner()];
         let q = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<BTreeMap<_, _>>();
@@ -2767,7 +2767,7 @@ mod tests {
         let stranger = vec![crate::output_store::Principal::new("task", "other").unwrap()];
         let (code, _) = serve_output_get(&store, "GET", &format!("/v1/output-references/{}/metadata", r.ref_id), &q(&[]), &stranger);
         assert_eq!(code, 403);
-        store.revoke_reference(&r.ref_id).unwrap();
+        store.revoke_references_for_scope("task", "reader1").unwrap();
         let (code, v) = serve_output_get(&store, "GET", &format!("/v1/output-references/{}", r.ref_id), &q(&[("offset", "0")]), &owner);
         assert_eq!(code, 403, "{v}");
         let _ = std::fs::remove_dir_all(dir);

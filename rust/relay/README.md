@@ -452,9 +452,7 @@ Storage (persistent, under `<state-dir>/outputs/`, dirs `0700`, files `0600`):
 
 Reference API (`rust/relay/src/output_store.rs`, exposed in `service.rs`;
 an ID or path never grants permission — reads check the authenticated
-principal server-side: owner, or exact `(scopeKind, scopeId)` match;
-object-level reads additionally allow the object's own delegator/task
-principal):
+principal server-side: owner, or exact `(scopeKind, scopeId)` match):
 
 - `POST /v1/output-references` (owner only) `{objectId | taskId+attemptId,
   scopeKind: owner|delegator|task|worker, scopeId}` → `201` reference JSON
@@ -498,22 +496,22 @@ curl -sS -H "$AUTH" "http://127.0.0.1:43124/v1/output-references/$REF?offset=0&l
 # follow nextOffset until eof=true; base64-decode and concatenate bytes
 ```
 - Rust: `OutputStore::open/open_with`, `publish(task, attempt, delegator,
-  bytes, truncated)`, `create_reference`, `resolve`, `read_by_reference`,
-  `read_range(ref, principal, offset, max_len)`, `inspect`, `read_page(ref, principal, offset, limit) -> Page`, `revoke_reference`, `publish_typed(..., content_type, expires_at)`, `read_by_object`,
-  `get_by_task_attempt`, `Principal::{owner,new}`.
+  bytes, truncated)`, `create_reference`, `resolve`, `inspect`,
+  `read_page(ref, principal, offset, limit) -> Page`,
+  `revoke_references_for_scope(scopeKind, scopeId)`, `get_by_task_attempt`, `Principal::{owner,new}`.
 
 ### Retention, expiry and cleanup (#872, for #873/#874)
 
 Retention is **per reference**, on top of the immutable object binding above.
 Kinds: `transient` (process lifetime / until explicit removal),
-`task_lifetime` (no time expiry; expires when `revoke_task_lifetime(taskId)`
-ends the task's lifetime), `ttl_seconds` (fixed deadline), and `pinned`
-(never expires until unpinned or removed). Defaults and limits:
+`task_lifetime` (no time expiry; a reference for a `worker` ends with that
+task, any other stays until the owner removes it), `ttl_seconds` (fixed
+deadline), and `pinned` (never expires until unpinned or removed). Defaults and limits:
 
 - Persistent store: a reference created without a retention gets
   `ttl_seconds = 86400` counted **from the object's completion**
   (`objects.expires_at_ms`), and the object itself carries that same default
-  deadline for object-level reads. `MAX_TTL_SECS = 2592000` (30 days) caps
+  deadline for cleanup. `MAX_TTL_SECS = 2592000` (30 days) caps
   any TTL and any extension, counted from when it is set.
 - Transient mode (`AGENT_RELAY_OUTPUT_STORE` unset/other) never silently
   persists: references default to `transient`, objects have no deadline,
@@ -541,9 +539,7 @@ production uses the current time). An expired or revoked reference fails
 with `expired: …` → HTTP **410** (`{"error":"expired"}`), immediately and
 identically before and after cleanup runs. Expired references can never be
 extended, pinned or re-created into life — re-creating the same scope
-returns the existing (still expired) reference. Object-level reads follow
-the object's default deadline unless a live reference or dependency hold
-still protects the bytes.
+returns the existing (still expired) reference.
 
 Owner-authorized policy changes only (workers/delegators get `forbidden`;
 pinning at creation likewise requires the owner principal):
@@ -562,8 +558,7 @@ pinning at creation likewise requires the owner principal):
 - Rust: `Retention::{Transient,TaskLifetime,TtlSeconds,Pinned}` +
   `Retention::parse`, `create_reference_for(..., retention, principal)`,
   `extend_reference`, `pin_reference`, `unpin_reference`,
-  `remove_reference`, `revoke_task_lifetime`, `acquire_read_lease` /
-  `release_read_lease` / `begin_read` (RAII `ReadGuard`),
+  `remove_reference`, `acquire_read_lease` / `release_read_lease`,
   `acquire_dependency_hold` / `release_dependency_holds_for_step|_workflow`,
   `cleanup() -> CleanupReport`.
 

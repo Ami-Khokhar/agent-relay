@@ -742,10 +742,6 @@ pub fn eligibility(state: &Path, run: &str, assignment: &str) -> Value {
         None => json!({"exists":false,"runId":run,"assignmentId":assignment,"cancelled":false,"stopStatus":"unknown","sideEffectStatus":"none","retriesUsed":0,"maxRetries":max,"retriesExhausted":false,"policy":policy}),
     }
 }
-#[allow(dead_code)] // reusable eligibility helper for #882
-pub fn is_cancelled(state: &Path, run: &str, assignment: &str) -> bool {
-    eligibility(state, run, assignment)["cancelled"] == true
-}
 /// Gate for the legacy resume route. Returns Some(error) to refuse.
 /// Automatic calls (expected prior given) additionally require a
 /// confirmed stop; owner calls still require no cancellation, no
@@ -1640,6 +1636,38 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_attempt_cannot_report_late_and_only_its_successor_finishes() {
+        let (dir, db) = recovery_fixture();
+        db.execute_batch("UPDATE assignments SET purpose='research'; UPDATE attempts SET status='submission_unknown',purpose='research';").unwrap();
+        record_offer(&dir, "run", "assignment", "prior", 2000.0).unwrap();
+        let registry = vec![json!({"id":"agent-a","type":"command","command":"/bin/true","communication":"poll","readOnly":{"args":["-s"]}})];
+        let decide = |body: Value| decide_with_policy(&dir, &registry, "run", &body, &policy_e8("ask", 1, json!([])), 2001.0);
+        let (status, body) = decide(json!({"assignmentId":"assignment","action":"reconcile","sideEffectOutcome":"not_performed"}));
+        assert_eq!(status, 200, "{body}");
+        let (status, body) = decide(json!({"assignmentId":"assignment","action":"retry_same","stopStatus":"confirmed_stopped"}));
+        assert_eq!(status, 202, "{body}");
+        let successor = body["attempt"]["id"].as_str().unwrap();
+        drop(db);
+        let db = crate::team_db::open_write(dir.join("teams.sqlite3")).unwrap();
+        let attempt = |id: &str| db.query_row("SELECT status,result,outcome FROM attempts WHERE id=?", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, String>(2)?))).unwrap();
+        let events = || db.query_row("SELECT count(*) FROM events", [], |r| r.get::<_, i64>(0)).unwrap();
+        let report = |id: &str, generation| crate::team_dispatch::persist_with_generation(&dir, "run", id, generation, None, "completed", Some(&json!({"output":"done"})), std::time::Duration::from_secs(10)).unwrap();
+        let (prior, recorded) = (attempt("prior"), events());
+        assert_eq!(prior.0, "submission_unknown", "its state alone would still accept a result");
+        report("prior", None);
+        report("prior", Some(1));
+        report(successor, Some(1));
+        assert_eq!(attempt("prior"), prior);
+        assert_eq!(attempt(successor).0, "preparing");
+        assert_eq!(events(), recorded);
+        report(successor, Some(2));
+        let (status, _, outcome) = attempt(successor);
+        assert_eq!((status.as_str(), outcome.as_str()), ("completed", "succeeded"));
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn replay_without_prior_targets_active_successors_offer() {
         let (dir, db) = recovery_fixture();
         never_started(&db, "prior");
@@ -1709,7 +1737,7 @@ mod tests {
         assert_eq!(body["error"], "recovery_cancelled");
         let db = rusqlite::Connection::open(dir.join("teams.sqlite3")).unwrap();
         assert_eq!(attempt_count(&db), 1);
-        assert!(is_cancelled(&dir, "run", "assignment"));
+        assert_eq!(eligibility(&dir, "run", "assignment")["cancelled"], true);
         drop(db);
         std::fs::remove_dir_all(&dir).unwrap();
     }

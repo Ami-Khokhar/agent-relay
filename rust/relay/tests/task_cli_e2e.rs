@@ -39,7 +39,7 @@ fn start_server(root: &Path, registry: &Path) -> Server {
     fs::create_dir_all(root.join("state")).unwrap();
     let log = root.join("server.log");
     let log_file = fs::OpenOptions::new().create(true).write(true).truncate(true).open(&log).unwrap();
-    let mut child = Command::new(BIN)
+    let child = Command::new(BIN)
         .arg("serve")
         .env("AGENT_RELAY_AGENTS_FILE", registry)
         .env("AGENT_RELAY_STATE_DIR", root.join("state"))
