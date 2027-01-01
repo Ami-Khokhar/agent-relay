@@ -1,5 +1,6 @@
 """Exercise the agent entry point from outside the checkout."""
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -132,6 +133,15 @@ class ChangedPathTests(unittest.TestCase):
                 commands, errors = self.suggestions(path)
                 self.assertEqual(commands, ["python3 scripts/verify.py fast", *self.relay])
                 self.assertEqual(errors, "")
+
+    def test_ci_checks_the_relay_when_a_file_compiled_into_it_changes(self):
+        root = Path(__file__).resolve().parents[1]
+        build = (root / "rust/relay/build.rs").read_text(encoding="utf-8")
+        workflow = (root / ".github/workflows/agent-checks.yml").read_text(encoding="utf-8")
+        relay_filter = re.search(r"grep -Eq '(.+)' .*\n\s+echo 'relay=true'", workflow)[1]
+        for path in re.findall(r'"(.+)"', build.split("&[")[1]):
+            with self.subTest(path=path):
+                self.assertRegex(path + "/file" if (root / path).is_dir() else path, relay_filter)
 
     def test_pages_also_suggest_the_page_tests(self):
         for path, crate in (("rust/relay/src/web/console/console.js", self.relay),
