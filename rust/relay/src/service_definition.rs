@@ -1,4 +1,4 @@
-use crate::service_manager::{Definition, Job};
+use crate::service_manager::{real_file, real_folder, Definition, Job};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -375,7 +375,17 @@ fn digest(text: &str) -> String {
 }
 
 fn foreign(path: &Path) -> String {
-    format!("{} was not written by an Agent Relay installer; it was left alone", path.display())
+    format!(
+        "{} differs from what Agent Relay writes, so it was left alone. Put its earlier text back, or stop that service and delete the file, then run this again",
+        path.display()
+    )
+}
+
+fn undo_switch(path: &Path, problem: &str) -> String {
+    format!(
+        "{}: {problem}; it was left alone. Undo the switch from Python with ./install-native-service.sh switch-back in the folder where it was started",
+        path.display()
+    )
 }
 
 fn definition_file(path: &Path) -> Result<Option<String>, String> {
@@ -448,6 +458,9 @@ impl Config {
     pub(crate) fn log(&self) -> PathBuf {
         self.state.join(RELAY_LOG)
     }
+    pub(crate) fn runs_behind_a_link(&self) -> bool {
+        real_folder(&self.state) != self.state || real_folder(&self.xdg) != self.xdg || real_file(&self.binary) != self.binary
+    }
     pub(crate) fn is_switched(&self) -> bool {
         self.label == Service::SwitchedRelay.label(&self.kind)
     }
@@ -498,7 +511,7 @@ impl Config {
         Ok(config)
     }
     fn check_state(&self, home: &Path) -> Result<(), String> {
-        if !state_folders(home).contains(&(self.state.clone(), self.xdg.clone())) {
+        if !state_folders(home).contains(&(real_folder(&self.state), real_folder(&self.xdg))) {
             return Err("native service state differs from installer".into());
         }
         Ok(())
@@ -519,13 +532,16 @@ impl Config {
 }
 
 pub(crate) fn state_folders(home: &Path) -> [(PathBuf, PathBuf); 2] {
-    let base = home.join(".local/state");
-    let separate = base.join("agent-relay-native-service");
-    [(separate.clone(), separate.join("xdg")), (base.join("agent-relay"), base)]
+    let base = real_folder(&home.join(".local/state"));
+    let separate = real_folder(&base.join("agent-relay-native-service"));
+    [(separate.clone(), real_folder(&separate.join("xdg"))), (real_folder(&base.join("agent-relay")), base)]
 }
 
-fn recorded_switch(home: &Path) -> Result<String, String> {
+fn recorded_switch(home: &Path) -> Result<Option<String>, String> {
     let path = switch_record(home);
+    if !exists(&path) {
+        return Ok(None);
+    }
     let folder = path.parent().ok_or("missing switch record directory")?;
     let m = fs::symlink_metadata(folder).map_err(|_| "missing switch record directory")?;
     if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
@@ -536,7 +552,7 @@ fn recorded_switch(home: &Path) -> Result<String, String> {
     if record["done"] != true {
         return Err("incomplete switch record".into());
     }
-    record["native"]["sha256"].as_str().map(str::to_owned).ok_or_else(|| "invalid switch record".into())
+    record["native"]["sha256"].as_str().map(|digest| Some(digest.to_owned())).ok_or_else(|| "invalid switch record".into())
 }
 
 pub(crate) fn relay_from(home: &Path, job: Job, text: &str) -> Result<Config, String> {
@@ -555,10 +571,7 @@ pub(crate) fn installed_relay(home: &Path, kind: &str) -> Result<Option<Config>,
             normal.path.display(),
             switched.path.display()
         )),
-        (false, false) if record => Err(format!(
-            "the switch from Python was interrupted ({}); undo it with ./install-native-service.sh switch-back in the folder where it was started",
-            switch_record(home).display()
-        )),
+        (false, false) if record => Err(undo_switch(&switch_record(home), "the switch was interrupted")),
         (false, false) => Ok(None),
         (true, false) => {
             let text = definition_file(&normal.path)?.ok_or("service definition disappeared")?;
@@ -566,12 +579,10 @@ pub(crate) fn installed_relay(home: &Path, kind: &str) -> Result<Option<Config>,
         }
         (false, true) => {
             let dropins = PathBuf::from(format!("{}.d", switched.path.display()));
-            if kind == SYSTEMD && exists(&dropins) {
-                return Err(format!("{} differs from the record of the switch from Python; it was left alone", switched.path.display()));
-            }
             let text = definition_file(&switched.path)?.ok_or("service definition disappeared")?;
-            if digest(&text) != recorded_switch(home)? {
-                return Err(format!("{} differs from the record of the switch from Python; it was left alone", switched.path.display()));
+            let recorded = recorded_switch(home).map_err(|e| undo_switch(&switch_record(home), &e))?;
+            if (kind == SYSTEMD && exists(&dropins)) || recorded.is_some_and(|recorded| recorded != digest(&text)) {
+                return Err(undo_switch(&switched.path, "it differs from the record of the switch"));
             }
             Config::read(home, switched, text).map(Some)
         }
@@ -720,7 +731,6 @@ mod tests {
                 let text = fill(template, kind, &home.values(state));
                 home.place(service, kind, &text);
                 if service == Service::SwitchedRelay {
-                    assert!(installed_relay(&home.0, kind).is_err(), "a switch without its record is not finished");
                     home.record(&text);
                 }
                 let relay = installed_relay(&home.0, kind).unwrap().unwrap();
@@ -788,7 +798,12 @@ mod tests {
             let text = fill(template, kind, &home.values(state));
             home.place(service, kind, &text);
             home.record("another definition");
+            assert!(installed_relay(&home.0, kind).err().unwrap().contains("switch-back"));
+            fs::remove_dir_all(switch_record(&home.0).parent().unwrap()).unwrap();
+            assert!(installed_relay(&home.0, kind).unwrap().is_some(), "its text tells enough when the record is lost");
+            home.place(service, kind, &text.replacen("127.0.0.1", "0.0.0.0", 1));
             assert!(installed_relay(&home.0, kind).is_err());
+            home.place(service, kind, &text);
             home.record(&text);
             assert!(installed_relay(&home.0, kind).unwrap().is_some());
             let normal = home.place(Service::Relay, kind, "foreign");

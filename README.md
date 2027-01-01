@@ -18,7 +18,7 @@ It builds both programs and runs `agent-relay install` from that build. That com
 - **A relay that was switched from Python.** The same, and the relay no longer needs the folder that it was switched from. The leftover Python service files move to a backup folder that it names.
 - **A Python relay.** It changes nothing and prints the steps that switch it first.
 
-`agent-relay uninstall` removes both services, the command and the programs. It keeps the state, token and registry and prints where they are.
+`agent-relay uninstall` removes both services, the command and the programs. It keeps the state, token and registry and prints where they are. When an install or uninstall is cut off, run the same command again. It finishes what was left, or undoes it first.
 
 Without a terminal, or as a worker or team member, nobody can replace or remove a relay. Configure your coding client to run the absolute path to `~/.local/bin/agent-relay` with the argument `mcp`. For onboarding and registration examples, run `bash skills/agent-relay/scripts/setup.sh`. See [native setup and limitations](rust/relay/README.md) before switching a machine that uses Cloud Doorway.
 

@@ -207,7 +207,7 @@ class SwitchFromPython(unittest.TestCase):
         services.broken = False
 
         # Killed after Python stopped: the next run says what to do, switch-back does it.
-        services.kill_caller = signal.SIGKILL
+        services.kill_caller(signal.SIGKILL)
         self.assertEqual(run('switch').returncode, -signal.SIGKILL)
         self.assertNotIn(python_id, services.running)
         again = run('switch')
@@ -221,7 +221,7 @@ class SwitchFromPython(unittest.TestCase):
         # A closed terminal: Python comes back, and a timer that its owner had turned off stays off.
         services.stop(timer_id)
         services.disabled.add(timer_id)
-        services.kill_caller = signal.SIGHUP
+        services.kill_caller(signal.SIGHUP)
         result = run('switch')
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn('Stopped by signal 1', result.stderr)

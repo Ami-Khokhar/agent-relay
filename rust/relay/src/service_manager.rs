@@ -127,10 +127,13 @@ fn domain() -> String {
     format!("gui/{}", unsafe { libc::geteuid() })
 }
 
-fn real(path: &Path) -> PathBuf {
-    let folder = path.parent().and_then(|folder| fs::canonicalize(folder).ok());
-    match (folder, path.file_name()) {
-        (Some(folder), Some(name)) => folder.join(name),
+pub(crate) fn real_folder(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| real_file(path))
+}
+
+pub(crate) fn real_file(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(folder), Some(name)) => real_folder(folder).join(name),
         _ => path.into(),
     }
 }
@@ -160,7 +163,7 @@ impl Job {
     pub(crate) fn is_loaded(&self, manager: &mut Manager) -> Result<bool, String> {
         match self.loaded_from(manager)? {
             None => Ok(false),
-            Some(path) if real(&path) == real(&self.path) => Ok(true),
+            Some(path) if real_file(&path) == real_file(&self.path) => Ok(true),
             Some(path) => Err(format!(
                 "the running service {} comes from {}, not from {}; it was left alone",
                 self.label,
@@ -192,11 +195,11 @@ impl Job {
         if self.kind == SYSTEMD {
             return tell(manager, &["--user", "disable", "--now", &self.label]);
         }
-        tell(manager, &["bootout", &self.target()])?;
+        let told = tell(manager, &["bootout", &self.target()]);
         let start = Instant::now();
         while self.is_loaded(manager)? {
             if start.elapsed() >= LIMIT {
-                return Err(format!("{} did not stop in time", self.label));
+                return told.and(Err(format!("{} did not stop in time", self.label)));
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -230,12 +233,15 @@ impl Definition {
     pub(crate) fn is_in_place(&self) -> bool {
         fs::read(&self.job.path).is_ok_and(|text| text == self.text.as_bytes())
     }
-    pub(crate) fn place(&self, manager: &mut Manager) -> Result<(), String> {
-        self.job.is_loaded(manager)?;
+    fn write(&self) -> Result<(), String> {
         let folder = self.job.path.parent().ok_or("invalid service definition path")?;
         fs::create_dir_all(folder).map_err(|e| format!("cannot create {}: {e}", folder.display()))?;
         crate::release_consent::atomic_write(&self.job.path, self.text.as_bytes())
-            .map_err(|e| format!("cannot write {}: {e}", self.job.path.display()))?;
+            .map_err(|e| format!("cannot write {}: {e}", self.job.path.display()))
+    }
+    pub(crate) fn place(&self, manager: &mut Manager) -> Result<(), String> {
+        self.job.is_loaded(manager)?;
+        self.write()?;
         self.job.order(Order::Start, manager)
     }
     pub(crate) fn withdraw(&self, manager: &mut Manager) -> Result<(), String> {
@@ -246,7 +252,9 @@ impl Definition {
     pub(crate) fn replace_with(&self, wanted: &Self, manager: &mut Manager) -> Result<(), String> {
         wanted.job.is_loaded(manager)?;
         if self.job.label != wanted.job.label {
-            self.withdraw(manager)?;
+            self.job.order(Order::Stop, manager)?;
+            wanted.write()?;
+            remove(&self.job.path)?;
         }
         wanted.place(manager)
     }
@@ -317,6 +325,46 @@ mod tests {
             let (result, calls) = asked(kind, order, loaded);
             result.unwrap();
             assert_eq!(calls, expected);
+        }
+    }
+
+    #[test]
+    fn a_service_that_needs_time_to_stop_is_waited_for() {
+        let mut shown = 0;
+        let mut manager: Manager = Box::new(move |args| {
+            shown += 1;
+            Ok(match args[0].as_str() {
+                "bootout" => None,
+                _ if args[1].ends_with("/relay") => (shown < 5).then(|| "path = /home/me/relay\n".into()),
+                _ => Some(String::new()),
+            })
+        });
+        job(LAUNCHD).order(Order::Stop, &mut manager).unwrap();
+    }
+
+    #[test]
+    fn a_replaced_service_has_a_definition_at_every_moment() {
+        for kind in [LAUNCHD, SYSTEMD] {
+            let home = std::env::temp_dir().join(format!("relay-manager-{}", uuid::Uuid::new_v4()));
+            let definition = |label: &str| {
+                let job = Job { kind: kind.into(), label: label.into(), path: home.join(label) };
+                Definition { job, text: label.into() }
+            };
+            let (earlier, wanted) = (definition("earlier"), definition("wanted"));
+            earlier.write().unwrap();
+            let (folder, calls) = (home.clone(), Rc::new(RefCell::new(0)));
+            let seen = calls.clone();
+            let mut manager: Manager = Box::new(move |args| {
+                *seen.borrow_mut() += 1;
+                assert_eq!(fs::read_dir(&folder).unwrap().count(), 1, "{args:?}");
+                let label = args.iter().find_map(|arg| ["earlier", "wanted"].into_iter().find(|label| arg.ends_with(label)));
+                let shown = label.map(|label| format!("LoadState=loaded\nFragmentPath={}\n", folder.join(label).display()));
+                Ok(if args[0] == "print" && label.is_some() { None } else { shown.or(Some(String::new())) })
+            });
+            earlier.replace_with(&wanted, &mut manager).unwrap();
+            assert!(*calls.borrow() > 4);
+            assert!(wanted.is_in_place() && !earlier.job.path.exists());
+            fs::remove_dir_all(home).unwrap();
         }
     }
 

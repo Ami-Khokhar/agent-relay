@@ -25,11 +25,15 @@ sys.exit(status)
 '''
 
 
+def starts(args):
+    return bool({'bootstrap', 'load', 'restart', 'kickstart'} & {*args}) or {'enable', '--now'} <= {*args}
+
+
 class Services:
     def __init__(self, test, root, home, platform=None):
         self.home, self.mac = home, (platform or os.uname().sysname) == 'Darwin'
         self.running, self.disabled, self.log, self.extra, self.loaded_from = {}, set(), [], {}, {}
-        self.broken, self.refuses, self.kill_caller = False, None, None
+        self.broken, self.instead, self.before = False, lambda program: None, lambda args, caller: None
         self.folder = root / 'fake-bin'
         self.folder.mkdir(mode=0o700)
         self.folder.chmod(0o700)
@@ -94,8 +98,8 @@ class Services:
             return
         wanted = self.read(name)
         command = wanted['command']
-        if self.refuses and self.refuses(command[0]):
-            command = ['/usr/bin/false']
+        if other := self.instead(command[0]):
+            command = [str(other), *command[1:]]
         env = {'HOME': str(self.home), 'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', **wanted['env'], **self.extra}
         log = open(wanted['log'] or os.devnull, 'ab')
         with log:
@@ -110,8 +114,18 @@ class Services:
         asks = ('print', 'print-disabled', 'show', 'is-active', 'is-enabled')
         return [line for line in self.log if not set(line.split()) & set(asks)]
 
+    def kill_caller(self, number, at=lambda args: starts(args) and 'native' in args[-1]):
+        def before(args, caller):
+            if at(args):
+                self.before = lambda args, caller: None
+                os.kill(caller, number)
+                return 1, ''
+        self.before = before
+
     def answer(self, args, caller):
         self.log.append(' '.join(args))
+        if answer := self.before(args, caller):
+            return answer
         words = [a for a in args if not a.startswith('--')]
         verb, name = words[0], words[-1].rsplit('/', 1)[-1].removesuffix('.plist')
         path = self.loaded_from.get(name, self.definition(name))
@@ -127,12 +141,7 @@ class Services:
             return (0 if name in self.running else 3), ''
         if verb == 'print-disabled':
             return 0, ''.join(f'"{name}" => disabled\n' for name in self.disabled)
-        starts = verb in ('bootstrap', 'load', 'restart', 'kickstart') or (verb == 'enable' and '--now' in args)
-        if starts and 'native' in name and self.kill_caller:
-            os.kill(caller, self.kill_caller)
-            self.kill_caller = None
-            return 1, ''
-        if starts:
+        if starts(args):
             if self.mac and name in self.disabled:
                 return 1, ''
             self.disabled.discard(name)

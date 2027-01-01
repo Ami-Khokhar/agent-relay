@@ -1,6 +1,6 @@
 //! Locked owner-authenticated activation of a verified native package update.
 use crate::file_lock::FileLock;
-use crate::release_coordinator::Operations;
+use crate::release_coordinator::{Operations, Outcome};
 use crate::release_identity::binding::{self, Host};
 use crate::service_definition::Config as NativeConfig;
 use crate::service_manager::{Job, Manager, Order};
@@ -493,6 +493,25 @@ impl PackageOperations {
         self.exclusion = Some(daemon_lock(&self.config.state)?);
         Ok(())
     }
+    fn stop_service(&mut self) -> Result<(), String> {
+        if self.exclusion.is_some() { return Ok(()); }
+        if self.endpoint.send("GET", IDLE, None, TIMEOUT).is_ok_and(|v| v["idle"] == false) {
+            return Err("the relay still runs work, so it was not stopped; retry recovery when that work is done".into());
+        }
+        self.bound_service()?;
+        for service in [Some(&self.config), self.replacement.as_ref()].into_iter().flatten() {
+            service.definition().job.order(Order::Stop, &mut self.manager)?;
+        }
+        self.prove_exclusion()
+    }
+    fn new_relay_answers(&mut self, record: &Value) -> bool {
+        let (Some(id), Some(target)) = (record["transactionId"].as_str(), record["target"]["identity"]["commit"].as_str()) else { return false };
+        self.approval == Approval::TypedYes && record["phase"] == "restarted"
+            && self.replacement.as_ref().is_none_or(|next| next.definition().is_in_place() && !self.config.definition().is_in_place())
+            && self.drain_status(record).is_err()
+            && self.running_revision(target) == Ok(true)
+            && self.prove_activated(id, target).is_ok()
+    }
 }
 impl PackageOperations {
     fn record_snapshot_requirement(&self, id: &str, required: bool) -> Result<(), String> {
@@ -614,6 +633,7 @@ impl Operations for PackageOperations {
         // Release the daemon lifetime lock before the service manager starts the replacement.
         self.exclusion = None;
         match self.replacement.as_ref().map(NativeConfig::definition) {
+            None if self.going_back && self.approval == Approval::TypedYes => prior.job.order(Order::Start, &mut self.manager)?,
             None => prior.job.order(Order::Restart, &mut self.manager)?,
             Some(next) if self.going_back => next.replace_with(&prior, &mut self.manager)?,
             Some(next) => prior.replace_with(&next, &mut self.manager)?,
@@ -651,7 +671,11 @@ impl Operations for PackageOperations {
     }
     fn prove_recovery_drain(&mut self, record: &Value) -> Result<(), String> {
         let (id, revision, capability) = Self::drain_parts(record)?;
-        match self.endpoint.send("GET", &Self::drain_query(&id, &revision, &capability), None, TIMEOUT) {
+        let answer = self.endpoint.send("GET", &Self::drain_query(&id, &revision, &capability), None, TIMEOUT);
+        if self.approval == Approval::TypedYes && !answer.as_ref().is_ok_and(|v| drain_quiesced(v, &id, &revision).is_ok()) {
+            return self.stop_service();
+        }
+        match answer {
             Ok(v) => match drain_quiesced(&v, &id, &revision) {
                 Ok(true) => Ok(()),
                 Ok(false) => Err("drain is not quiescent; recovery required; retry recovery".into()),
@@ -714,7 +738,7 @@ impl Operations for PackageOperations {
         Ok(candidate_ran)
     }
     fn running_revision(&mut self, revision: &str) -> Result<bool, String> {
-        if self.going_back && self.is_replaced() { return Ok(false); }
+        if self.exclusion.is_some() || (self.going_back && self.is_replaced()) { return Ok(false); }
         match self.endpoint.send("GET", "/v1/agents", None, TIMEOUT) {
             Ok(v) => Ok(v["revision"]["commit"].as_str() == Some(revision)),
             Err(e) if e.transport => Ok(false),
@@ -909,10 +933,12 @@ fn recover_with(ctx: Context, binding: &Value, id: &str) -> Result<Value, String
         Some(record) => Some(record),
         None => crate::release_status::record(&update.join("transaction.json"), JOURNAL).map_err(|e| format!("{e}; retry recovery after inspecting update state"))?,
     };
+    let mut finished = false;
     if let Some(record_raw) = &record_raw {
         if record_raw["transactionId"] != id { return Err("transaction ID differs; refusing recovery".into()); }
         let raw_phase = record_raw["phase"].as_str().ok_or("invalid transaction phase")?;
-        if !["activated", "rolled_back"].contains(&raw_phase) {
+        finished = ops.new_relay_answers(record_raw);
+        if !finished && !["activated", "rolled_back"].contains(&raw_phase) {
             // Prove exclusion before any barrier repair, intent removal or
             // journal transition so refused recovery leaves all state untouched.
             ops.prove_recovery_drain(record_raw)?;
@@ -931,7 +957,11 @@ fn recover_with(ctx: Context, binding: &Value, id: &str) -> Result<Value, String
         return Ok(json!({"transactionId": id, "phase": "cleared", "recovered": true, "redone": false}));
     };
     if record["transactionId"] != id { return Err("transaction ID differs; refusing recovery".into()); }
-    let phase = record["phase"].as_str().ok_or("invalid transaction phase")?.to_owned();
+    let mut phase = record["phase"].as_str().ok_or("invalid transaction phase")?.to_owned();
+    if finished {
+        ops.transition(id, &phase, "activated", json!({"reason": "the new relay answers"})).map_err(|e| format!("{e}; retry recovery"))?;
+        phase = "activated".into();
+    }
     if ["activated", "rolled_back"].contains(&phase.as_str()) {
         remove_own_terminal_barrier(&ops, &record, id)?;
         if phase == "rolled_back" { ops.release_drain(&record).map_err(|e| format!("{e}; retry recovery"))?; }
@@ -1018,23 +1048,26 @@ pub(crate) fn status_native() -> Result<Value, String> {
 pub(crate) fn prepare(binding: &Value, deadline: Duration) -> Result<Value, String> { prepare_with(Context::from_env(deadline)?, binding) }
 pub(crate) const ROLLED_BACK: &str = "activation failed; the prior executable was restored";
 pub(crate) fn activate(transaction: &str, binding: &Value, deadline: Duration) -> Result<Value, String> {
-    activate_with(Context::from_env(deadline)?, transaction, binding)
-}
-fn activate_with(ctx: Context, transaction: &str, binding: &Value) -> Result<Value, String> {
-    let mut ops = PackageOperations::open_with(ctx, binding.clone(), false)?;
-    match crate::release_coordinator::activate(&mut ops, transaction)? {
-        crate::release_coordinator::Outcome::Activated => Ok(json!({"transactionId": transaction, "phase": "activated"})),
-        crate::release_coordinator::Outcome::RolledBack => Err(ROLLED_BACK.into()),
+    match activate_with(Context::from_env(deadline)?, transaction, binding)? {
+        Outcome::Activated => Ok(json!({"transactionId": transaction, "phase": "activated"})),
+        Outcome::RolledBack(_) => Err(ROLLED_BACK.into()),
     }
 }
-pub(crate) fn update_from_checkout(home: &Path, prior: &NativeConfig, next: &NativeConfig, commit: &str, package: &Path, deadline: Duration) -> Result<Value, String> {
+fn activate_with(ctx: Context, transaction: &str, binding: &Value) -> Result<Outcome, String> {
+    let mut ops = PackageOperations::open_with(ctx, binding.clone(), false)?;
+    crate::release_coordinator::activate(&mut ops, transaction)
+}
+pub(crate) fn update_from_checkout(home: &Path, prior: &NativeConfig, next: &NativeConfig, commit: &str, package: &Path, deadline: Duration) -> Result<(), String> {
     let revision = endpoint_revision(&mut Endpoint::of(prior)?)?;
     let replacement = (prior.text != next.text)
         .then(|| json!({"label": next.label, "path": next.path, "text": next.text, "priorText": prior.text}));
     let binding = binding::bind_checkout(commit, replacement, &binding::host()?, &revision, &prior.binary, package, &prior.receipt())?;
     let prepared = prepare_with(Context::of(home, prior, deadline)?, &binding)?;
     let id = prepared["transactionId"].as_str().ok_or("missing transaction")?;
-    activate_with(Context::of(home, prior, deadline)?, id, &binding)
+    match activate_with(Context::of(home, prior, deadline)?, id, &binding)? {
+        Outcome::Activated => Ok(()),
+        Outcome::RolledBack(failure) => Err(format!("{failure}; the earlier relay was put back")),
+    }
 }
 fn interrupted(home: &Path) -> Option<(PathBuf, &'static str)> {
     crate::service_definition::state_folders(home).into_iter().find_map(|(_, xdg)| {
@@ -1412,7 +1445,7 @@ mod tests {
         let mut ops = open_ops(&f, fake.clone(), false).unwrap();
         // The fake restart also proves the switch never happened: only a switch restarts.
         ops.manager = told(&f, Box::new(|_| panic!("restarted after the candidate changed")));
-        assert_eq!(crate::release_coordinator::activate(&mut ops, &tx).unwrap(), crate::release_coordinator::Outcome::RolledBack);
+        assert_eq!(crate::release_coordinator::activate(&mut ops, &tx).unwrap(), Outcome::RolledBack("swap file digest mismatch".into()));
         assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
     }
     #[test]
@@ -2238,7 +2271,8 @@ mod tests {
                 } else { s.rev = PRIOR.into(); s.state_tx_override = None; }
                 Ok(())
             }));
-            assert_eq!(crate::release_coordinator::activate(&mut ops, &tx).unwrap(), crate::release_coordinator::Outcome::RolledBack, "{mode}");
+            let Outcome::RolledBack(reason) = crate::release_coordinator::activate(&mut ops, &tx).unwrap() else { panic!("{mode}") };
+            assert!(reason.contains(if mode == "wrong-revision" { "its last answer came from commit 3333" } else { "admission barrier" }), "{reason}");
             drop(ops);
             assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary", "{mode}");
             assert!(!f.state.join("update/transaction.json").exists(), "{mode}");
@@ -2288,7 +2322,7 @@ mod tests {
         let mut ops = open_ops(&f, fake.clone(), false).unwrap();
         let restarts = Rc::new(Cell::new(0usize)); let r = restarts.clone();
         ops.manager = told(&f, Box::new(move |_| { r.set(r.get() + 1); Err("startup failed".into()) }));
-        assert_eq!(crate::release_coordinator::activate(&mut ops, &tx).unwrap(), crate::release_coordinator::Outcome::RolledBack);
+        assert_eq!(crate::release_coordinator::activate(&mut ops, &tx).unwrap(), Outcome::RolledBack("startup failed".into()));
         drop(ops);
         let update = f.state.join("update");
         assert_eq!(restarts.get(), 1);
@@ -3076,7 +3110,7 @@ mod tests {
         let (next, inner, mut loaded) = (next.clone(), fake.clone(), true);
         let manager: Manager = Box::new(move |args| {
             let call = args.join(" ");
-            if call.contains("bootout") {
+            if call.contains("bootout") || call.contains("disable") {
                 loaded = false;
                 inner.borrow_mut().down = true;
             }
@@ -3105,39 +3139,70 @@ mod tests {
         let (next, fake) = (checkout_build(&mut f), new_fake());
         let id = prepared(&f, typed_yes(&f, fake.clone(), &next, |_, _| ()));
         let done = activate_with(typed_yes(&f, fake.clone(), &next, |_, _| ()), &id, &f.binding).unwrap();
-        assert_eq!(done["phase"], "activated");
+        assert_eq!(done, Outcome::Activated);
         assert!(next.is_in_place());
         assert_eq!((fs::read(&f.binary).unwrap(), fake.borrow().rev.as_str()), (b"target binary".to_vec(), TARGET));
     }
 
     #[test]
-    fn a_checkout_build_that_does_not_start_gives_the_definition_back() {
-        let mut f = fixture();
-        let (next, fake) = (checkout_build(&mut f), new_fake());
-        let prior = fs::read(&next.job.path).unwrap();
-        let id = prepared(&f, typed_yes(&f, fake.clone(), &next, |_, _| ()));
-        let context = typed_yes(&f, fake.clone(), &next, |relay, replaced| relay.down = replaced);
-        assert_eq!(activate_with(context, &id, &f.binding).unwrap_err(), ROLLED_BACK);
-        assert_eq!(fs::read(&next.job.path).unwrap(), prior);
-        assert_eq!((fs::read(&f.binary).unwrap(), fake.borrow().rev.as_str()), (b"prior binary".to_vec(), PRIOR));
-        assert!(!f.state.join("update/transaction.json").exists());
+    fn a_checkout_build_that_fails_gives_the_definition_back() {
+        let wrong = |relay: &mut Fake, replaced: bool| if replaced { relay.rev = "3".repeat(40) };
+        let silent = |relay: &mut Fake, replaced: bool| relay.down = replaced;
+        for (start, seen) in [(wrong as fn(&mut Fake, bool), "its last answer came from commit 3333"), (silent, "it did not answer")] {
+            let mut f = fixture();
+            let (next, fake) = (checkout_build(&mut f), new_fake());
+            let prior = fs::read(&next.job.path).unwrap();
+            let id = prepared(&f, typed_yes(&f, fake.clone(), &next, |_, _| ()));
+            let Outcome::RolledBack(reason) = activate_with(typed_yes(&f, fake.clone(), &next, start), &id, &f.binding).unwrap() else { panic!("{seen}") };
+            assert!(reason.contains(seen), "{reason}");
+            assert_eq!(fs::read(&next.job.path).unwrap(), prior);
+            assert_eq!((fs::read(&f.binary).unwrap(), fake.borrow().rev.as_str()), (b"prior binary".to_vec(), PRIOR));
+            assert!(!f.state.join("update/transaction.json").exists());
+        }
+    }
+
+    fn cut_off(f: &F, fake: &Rc<RefCell<Fake>>, next: &crate::service_manager::Definition, left: fn(&mut Fake)) -> String {
+        let id = prepared(f, typed_yes(f, fake.clone(), next, |_, _| ()));
+        let killed = typed_yes(f, fake.clone(), next, move |relay, _| { left(relay); panic!("killed") });
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| activate_with(killed, &id, &f.binding))).is_err());
+        assert!(next.is_in_place() && is_interrupted(&f.home));
+        id
     }
 
     #[test]
     fn a_replacement_that_was_cut_off_is_undone_by_recovery() {
+        for left in [|relay: &mut Fake| relay.down = true, |relay: &mut Fake| relay.rev = "3".repeat(40)] {
+            let mut f = fixture();
+            let (next, fake) = (checkout_build(&mut f), new_fake());
+            let prior = fs::read(&next.job.path).unwrap();
+            let id = cut_off(&f, &fake, &next, left);
+            let out = recover_native_at(&f.state, &id, typed_yes(&f, fake.clone(), &next, |_, _| ())).unwrap();
+            assert_eq!(out["phase"], "rolled_back");
+            assert_eq!(fs::read(&next.job.path).unwrap(), prior);
+            assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
+            assert!(!is_interrupted(&f.home));
+        }
+    }
+
+    #[test]
+    fn a_replacement_that_was_cut_off_after_the_new_relay_answered_is_finished() {
         let mut f = fixture();
         let (next, fake) = (checkout_build(&mut f), new_fake());
-        let prior = fs::read(&next.job.path).unwrap();
-        let id = prepared(&f, typed_yes(&f, fake.clone(), &next, |_, _| ()));
-        let killed = typed_yes(&f, fake.clone(), &next, |relay, _| { relay.down = true; panic!("killed") });
-        let binding = f.binding.clone();
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| activate_with(killed, &id, &binding))).is_err());
-        assert!(next.is_in_place() && is_interrupted(&f.home));
-        let out = recover_native_at(&f.state, &id, typed_yes(&f, fake.clone(), &next, |_, _| ())).unwrap();
-        assert_eq!(out["phase"], "rolled_back");
-        assert_eq!(fs::read(&next.job.path).unwrap(), prior);
-        assert_eq!(fs::read(&f.binary).unwrap(), b"prior binary");
-        assert!(!is_interrupted(&f.home));
+        let id = cut_off(&f, &fake, &next, |_| ());
+        let untouched = typed_yes(&f, fake.clone(), &next, |_, _| panic!("the new relay was restarted"));
+        assert_eq!(recover_native_at(&f.state, &id, untouched).unwrap()["phase"], "activated");
+        assert!(next.is_in_place() && !is_interrupted(&f.home));
+        assert_eq!(fs::read(&f.binary).unwrap(), b"target binary");
+    }
+
+    #[test]
+    fn recovery_never_stops_a_relay_that_still_works() {
+        let mut f = fixture();
+        let (next, fake) = (checkout_build(&mut f), new_fake());
+        let id = cut_off(&f, &fake, &next, |relay| { relay.rev = "3".repeat(40); relay.busy = true });
+        let refused = recover_native_at(&f.state, &id, typed_yes(&f, fake.clone(), &next, |_, _| ())).unwrap_err();
+        assert!(refused.contains("still runs work"), "{refused}");
+        assert!(!fake.borrow().down && is_interrupted(&f.home));
     }
 
     #[test]

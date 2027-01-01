@@ -34,7 +34,7 @@ pub(crate) trait Operations {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     Activated,
-    RolledBack,
+    RolledBack(String),
 }
 
 fn field<'a>(record: &'a Value, name: &str) -> Result<&'a str, String> {
@@ -120,7 +120,7 @@ pub(crate) fn activate<O: Operations>(ops: &mut O, id: &str) -> Result<Outcome, 
         if phase == "activated" || phase == "rolled_back" {
             return Err(format!("activation is durable as {phase}, but cleanup failed ({failure}); recovery required; retry recovery to finish cleanup without undoing the durable update"));
         }
-        let evidence = json!({"reason":failure});
+        let evidence = json!({"reason":&failure});
         if phase != "recovery_required" {
             ops.prove_recovery_drain(&current).map_err(|e| format!("activation failed ({failure}); automatic rollback failed ({e})"))?;
         }
@@ -136,7 +136,7 @@ pub(crate) fn activate<O: Operations>(ops: &mut O, id: &str) -> Result<Outcome, 
             )
         })?;
         ops.clear(id)?;
-        return Ok(Outcome::RolledBack);
+        return Ok(Outcome::RolledBack(failure));
     }
     ops.clear(id)?;
     Ok(Outcome::Activated)
@@ -265,7 +265,7 @@ mod tests {
             "activated",
         ] {
             let mut f = Fake::new(Some(fail));
-            assert_eq!(activate(&mut f, "tx"), Ok(Outcome::RolledBack), "{fail}");
+            assert_eq!(activate(&mut f, "tx"), Ok(Outcome::RolledBack(format!("failed {fail}"))));
             let recovery = f
                 .calls
                 .iter()

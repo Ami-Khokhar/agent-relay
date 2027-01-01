@@ -1,4 +1,5 @@
 import contextlib
+import http.server
 import json
 from pathlib import Path
 import shutil
@@ -6,17 +7,18 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
 import urllib.request
 
 from earlier_installers import write_native, write_native_artifacts, write_python
-from fake_services import Services, in_terminal
+from fake_services import Services, in_terminal, starts
 from helper import BINARY, ROOT, artifactd_binary, free_port
 from native_update import make_package, probe_revision, write_private
 
-NEXT = 'b' * 40
+NEXT, OTHER = 'b' * 40, 'c' * 40
 MAC = sys.platform == 'darwin'
 RELAY, ARTIFACTS, SWITCHED, PYTHON, PYTHON_ARTIFACTS, TIMER = (
     ('com.agent-relay.native', 'com.agent-relay.native.artifacts', 'com.agent-relay.native.switched',
@@ -91,7 +93,7 @@ class Installer(unittest.TestCase):
         self.agent = self.home / '.local/bin/fixture-agent'
         self.agent.parent.mkdir(parents=True)
         self.agent.write_text(
-            f'#!/bin/sh\ncase "$1" in wait) while [ ! -e {self.gate} ]; do sleep 0.05; done;; esac\necho "answer to $1"\n')
+            f'#!/bin/sh\ncase "$1" in wait) while [ -e "$0" ] && [ ! -e {self.gate} ]; do sleep 0.05; done;; esac\necho "answer to $1"\n')
         self.agent.chmod(0o755)
         self.env = self.services.environment(
             AGENT_RELAY_PORT=str(self.port), AGENT_ARTIFACTS_PORT=str(self.artifacts_port),
@@ -149,6 +151,17 @@ class Installer(unittest.TestCase):
         after = self.files()
         self.assertEqual({name for name in {*before, *after} if before.get(name) != after.get(name)}, set())
 
+    def start_instead_of_next(self, program):
+        self.services.instead = lambda wanted: program if NEXT.encode() in Path(wanted).read_bytes() else None
+
+    def log_in_again(self):
+        for name in list(self.services.running):
+            self.services.stop(name)
+        for name in (RELAY, SWITCHED, ARTIFACTS):
+            if self.services.definition(name).exists():
+                self.services.start(name)
+        self.wait(self.running)
+
     def refused(self, run, *texts):
         files, orders, children = self.files(), self.services.orders(), dict(self.services.running)
         result = run()
@@ -197,15 +210,18 @@ class Installer(unittest.TestCase):
         self.installed()
         earlier, busy = self.submit('before'), self.submit('wait', 'running')
         definition = self.services.definition(RELAY).read_bytes()
-        seen = []
+        seen, second = [], []
 
         def release(shown):
             if 'Waiting for 1 running' in shown and not self.gate.exists():
                 seen.append((self.running(), self.request('/v1/tasks/' + busy)['status']))
+                second.extend(in_terminal([self.builds / 'this/agent-relay', verb], self.env).stdout
+                              for verb in ('install', 'uninstall'))
                 self.gate.touch()
 
         result = self.install('next', during=release)
         self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(['another install or uninstall' in text for text in second], [True, True], second)
         self.assertEqual(seen, [(self.commit, 'running')])
         for text in (f'commit {self.commit[:12]} on port {self.port}', f'commit {NEXT[:12]}'):
             self.assertIn(text, result.stdout)
@@ -220,33 +236,66 @@ class Installer(unittest.TestCase):
             self.assertFalse((update / name).exists(), name)
         self.submit('after')
 
-    def test_a_program_that_does_not_start_gives_way_to_the_earlier_one(self):
+    def test_a_program_that_is_not_the_new_relay_gives_way_to_the_earlier_one(self):
         self.installed()
-        earlier = self.submit('before')
-        self.services.refuses = lambda program: NEXT.encode() in Path(program).read_bytes()
+        tasks = {self.submit('before'): 'completed'}
+        (folder := self.root / 'other').mkdir()
+        with_commit(BINARY, self.commit, OTHER, folder)
         files = self.files()
-        result = self.install('next')
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn('the new relay was not installed', result.stdout)
-        self.assertIn(f'Running now: commit {self.commit[:12]}', result.stdout)
-        self.assertEqual(self.running(), self.commit)
-        self.assert_same_files(files)
-        self.assertEqual(self.history(), {earlier: 'completed'})
-        self.submit('after')
-        self.services.refuses = None
+        for program, reason in (('/usr/bin/false', 'it did not answer'),
+                                (folder / BINARY.name, f'its last answer came from commit {OTHER}')):
+            with self.subTest(reason=reason):
+                self.start_instead_of_next(program)
+                result = self.install('next')
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                for text in ('the new relay was not installed', reason, 'the earlier relay was put back'):
+                    self.assertIn(text, result.stdout)
+                self.assertRegex(result.stdout, f'Running now: version .+, commit {self.commit[:12]}')
+                self.assertEqual(self.running(), self.commit)
+                self.assert_same_files(files)
+                self.assertEqual(self.history(), tasks)
+                tasks[self.submit('after')] = 'completed'
+        self.start_instead_of_next(None)
         self.assertEqual(self.install('next').returncode, 0)
         self.assertEqual(self.running(), NEXT)
 
     def test_an_update_that_was_cut_off_is_repaired_by_the_next_run(self):
         self.installed()
         earlier = self.submit('before')
-        self.services.kill_caller = signal.SIGKILL
-        self.assertEqual(self.install('next').returncode, -signal.SIGKILL)
+        update = self.state / 'xdg/agent-relay/update/transaction.json'
+        for build, commit, moment in (('next', NEXT, lambda args: update.exists()), ('this', self.commit, starts)):
+            with self.subTest(build=build):
+                self.services.kill_caller(signal.SIGKILL, at=moment)
+                self.assertEqual(self.install(build).returncode, -signal.SIGKILL)
+                self.log_in_again()
+                result = self.install(build)
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertIn('An earlier update was interrupted', result.stdout)
+                self.assertEqual(self.running(), commit)
+                self.assertEqual(self.history()[earlier], 'completed')
+                self.submit('after')
+
+    def test_an_update_that_cannot_be_undone_says_so_and_the_next_run_repairs_it(self):
+        self.installed()
+        silent = type('Silent', (http.server.BaseHTTPRequestHandler,), {'log_message': lambda *args: None})
+        others = []
+
+        def take_the_port(args, caller):
+            if starts(args) and not others:
+                self.services.stop(RELAY)
+                others.append(http.server.ThreadingHTTPServer(('127.0.0.1', self.port), silent))
+                threading.Thread(target=others[0].serve_forever, daemon=True).start()
+
+        self.services.before = take_the_port
         result = self.install('next')
-        self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn('An earlier update was interrupted', result.stdout)
+        others[0].shutdown()
+        others[0].server_close()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        for text in ('does not say which commit it runs', f'port {self.port} does not accept', 'run this command again'):
+            self.assertIn(text, result.stdout)
+        self.assertEqual(self.install('next').returncode, 0)
         self.assertEqual(self.running(), NEXT)
-        self.assertEqual(self.history(), {earlier: 'completed'})
+        self.submit('after')
 
     def test_only_the_owner_in_a_terminal_replaces_a_relay(self):
         self.installed()
@@ -271,8 +320,8 @@ class Installer(unittest.TestCase):
         path = self.services.definition(RELAY)
         text = path.read_text()
         path.write_text(text + '\n')
-        self.refused(lambda: self.install('next'), str(path))
-        self.refused(lambda: in_terminal(uninstall, self.env), str(path))
+        self.refused(lambda: self.install('next'), str(path), 'Put its earlier text back')
+        self.refused(lambda: in_terminal(uninstall, self.env), str(path), 'Put its earlier text back')
         path.write_text(text)
         elsewhere = self.root / 'real-home' / path.name
         self.services.loaded_from[RELAY] = elsewhere
@@ -286,7 +335,7 @@ class Installer(unittest.TestCase):
         self.services.loaded_from[RELAY] = elsewhere
         self.refused(self.install, f'comes from {elsewhere}')
 
-    def test_a_relay_of_the_earlier_installer_is_replaced(self):
+    def run_earlier_installation(self):
         self.register()
         self.package.parent.mkdir(parents=True)
         make_package(self.package, (self.builds / 'this/agent-relay').read_bytes(),
@@ -296,6 +345,9 @@ class Installer(unittest.TestCase):
         self.services.start(write_native_artifacts(self.home, self.package / 'artifactd', self.artifacts_port,
                                                    free_port()))
         self.wait(self.running)
+
+    def test_a_relay_of_the_earlier_installer_is_replaced(self):
+        self.run_earlier_installation()
         for name in ('AGENT_RELAY_PORT', 'AGENT_ARTIFACTS_PORT', 'AGENT_ARTIFACTS_CONTENT_PORT'):
             del self.env[name]
         result = self.install('next')
@@ -305,6 +357,21 @@ class Installer(unittest.TestCase):
         self.submit('found by its bare name')
         self.assertFalse((self.package / 'install-native-service.sh').exists())
         self.assertIn('Nothing was changed', self.install('next').stdout)
+
+    def test_folders_behind_a_link_are_served(self):
+        folder = shutil.move(self.home / '.local', self.root / 'elsewhere')
+        (self.home / '.local').symlink_to(folder)
+        self.run_earlier_installation()
+        for build, text in (('next', 'Running tasks finish first'), ('next', 'Nothing was changed'), ('this', 'answers')):
+            result = self.install(build)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertIn(text, result.stdout)
+            self.submit('hello')
+        self.assertEqual(self.running(), self.commit)
+        self.uninstall()
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn('completed', self.history().values())
 
     def test_a_relay_that_does_not_run_is_started_by_the_new_build(self):
         self.installed()
@@ -335,14 +402,14 @@ class Installer(unittest.TestCase):
     def test_a_relay_that_was_switched_from_python_is_taken_over(self):
         package, task = self.switched()
         record = self.home / '.local/state/agent-relay-switch/record.json'
-        self.services.refuses = lambda program: NEXT.encode() in Path(program).read_bytes()
+        self.start_instead_of_next('/usr/bin/false')
         kept = self.services.definition(SWITCHED).read_bytes()
         failed = self.install('next')
         self.assertNotEqual(failed.returncode, 0, failed.stdout)
         self.assertEqual((self.running(), self.services.definition(SWITCHED).read_bytes()), (self.commit, kept))
         self.assertTrue(record.exists() and self.services.definition(PYTHON).exists())
         self.assertFalse(self.services.definition(RELAY).exists() or self.package.exists())
-        self.services.refuses = None
+        self.start_instead_of_next(None)
 
         result = self.install('next')
         self.assertEqual(result.returncode, 0, result.stdout)
@@ -366,6 +433,13 @@ class Installer(unittest.TestCase):
         self.refused(self.install, 'git checkout 3947264c', './install-native-service.sh switch')
         self.refused(lambda: in_terminal([self.builds / 'this/agent-relay', 'uninstall'], self.env), 'Python relay')
 
+    def cut_off_uninstall(self, relay, at):
+        self.services.kill_caller(
+            signal.SIGKILL, lambda args: relay not in self.services.running and at in ' '.join(args))
+        result = in_terminal([self.builds / 'this/agent-relay', 'uninstall'], self.env)
+        self.assertEqual(result.returncode, -signal.SIGKILL, result.stdout)
+        self.assertNotIn(relay, self.services.running)
+
     def uninstall(self):
         result = in_terminal([self.builds / 'this/agent-relay', 'uninstall'], self.env)
         self.assertEqual(result.returncode, 0, result.stdout)
@@ -381,6 +455,7 @@ class Installer(unittest.TestCase):
     def test_uninstall_keeps_the_data_and_a_new_install_finds_it(self):
         self.installed()
         task = self.submit('before')
+        self.cut_off_uninstall(RELAY, at=ARTIFACTS)
         self.assertIn(str(self.state), self.uninstall().stdout)
         self.assertEqual(self.install().returncode, 0)
         self.assertEqual(self.history(), {task: 'completed'})
@@ -389,11 +464,24 @@ class Installer(unittest.TestCase):
         package, task = self.switched()
         (self.services.folder / 'python3').unlink()
         self.services.command('python3', f'#!/bin/sh\ntouch {self.root}/python-ran\n')
+        self.cut_off_uninstall(SWITCHED, at=PYTHON_ARTIFACTS)
         result = self.uninstall()
         self.assertIn(f'Left the program this relay ran: {package}', result.stdout)
         self.assertFalse((self.root / 'python-ran').exists())
         self.assertEqual(self.install('next').returncode, 0)
         self.assertEqual(self.history()[task], 'completed')
+
+    def test_uninstall_does_not_cut_off_work_that_it_cannot_ask_about(self):
+        self.installed()
+        busy = self.submit('wait', 'running')
+        relay = self.services.running[RELAY]
+        relay.send_signal(signal.SIGSTOP)
+        self.addCleanup(relay.send_signal, signal.SIGCONT)
+        self.refused(lambda: in_terminal([self.builds / 'this/agent-relay', 'uninstall'], self.env),
+                     f'does not answer on port {self.port}', 'Nothing was changed')
+        relay.send_signal(signal.SIGCONT)
+        self.gate.touch()
+        self.wait(lambda: self.request('/v1/tasks/' + busy)['status'] == 'completed')
 
     def test_the_fakes_must_be_in_place(self):
         (self.services.folder / 'launchctl').unlink()
