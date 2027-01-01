@@ -68,6 +68,21 @@ class VerifyTests(unittest.TestCase):
         self.assertIn("docs/no-such.md", joined)
         self.assertIn("src/gone.py", joined)
 
+    def test_a_state_row_without_its_test_is_reported(self):
+        module = self.load_verify()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            skill, tests = root / ".agents/skills/verify-work", root / "rust/relay/tests"
+            skill.mkdir(parents=True)
+            tests.mkdir(parents=True)
+            (tests / "service.py").write_text("def test_kept():\n    pass\n", encoding="utf-8")
+            (skill / "SKILL.md").write_text(
+                "| State | Proven by |\n|---|---|\n| queued | `test_kept` |\n| running | `test_renamed` |\n",
+                encoding="utf-8")
+            errors = module.check_docs(root)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("the row for 'running' names test_renamed", errors[0])
+
     def test_stale_delivery_symbol_is_reported(self):
         module = self.load_verify()
         with tempfile.TemporaryDirectory() as directory:

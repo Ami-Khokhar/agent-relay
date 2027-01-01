@@ -88,11 +88,27 @@ def symbol_exists(root, module, name):
     return re.search(rf"^\s*def {re.escape(name)}\(", text, re.M) is not None
 
 
+def state_table_tests(text):
+    rows = [line.strip().strip("|").split("|") for line in text.splitlines() if line.startswith("|")]
+    return {name: row[0].strip() for row in rows for name in TICK_RE.findall(row[-1])}
+
+
+def defined_native_tests(root):
+    relay = root / "rust" / "relay"
+    sources = [*relay.glob("src/*.rs"), *relay.glob("tests/*.rs"), *relay.glob("tests/*.py")]
+    return {name for path in sources for name in re.findall(r"\b(?:def|fn) (\w+)\(", path.read_text(encoding="utf-8"))}
+
+
 def check_docs(root):
     errors = []
     for doc in doc_files(root):
         relative = doc.relative_to(root).as_posix()
         text = doc.read_text(encoding="utf-8")
+        state_tests = state_table_tests(text) if doc.parent.name == "verify-work" else {}
+        if state_tests:
+            defined = defined_native_tests(root)
+            errors.extend(f"{relative}: the row for '{state}' names {name}, which does not exist. Name the test that proves the row"
+                          for name, state in state_tests.items() if name not in defined)
         for target in LINK_RE.findall(text):
             href = target.split("#", 1)[0].strip()
             if not href or href.startswith(SKIP_LINK_PREFIXES):
@@ -111,7 +127,7 @@ def check_docs(root):
                     continue
                 if not path_exists(root, doc, token):
                     errors.append(f"{relative}: missing path {token}")
-            if raw.startswith("test_") and "/" not in raw and " " not in raw:
+            if raw.startswith("test_") and "/" not in raw and " " not in raw and raw not in state_tests:
                 if not path_exists(root, doc, raw):
                     errors.append(f"{relative}: missing path {raw}")
         if doc.name == "SKILL.md" and doc.parent.name == "verify-message-delivery":
