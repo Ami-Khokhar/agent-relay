@@ -49,8 +49,12 @@ the client connection closes.
   `state: "dead"` and the exit code without relaunching, respawning or
   replaying `initialize`. Repeated reads leave one child record.
 - Close/reap: `stop` or `close` closes stdin, terminates the child if needed and
-  reaps it. Later `list`/`read` report `state: "closed"`, `alive: false`; repeated
-  `stop`/`close` is idempotent. A dead session can still be closed explicitly.
+  reaps it. Descendants in the child's process group are killed on close, when
+  `initialize` fails, or when a request first finds the child dead. A descendant
+  that left the group keeps running but cannot delay the reply. `reaped: false`
+  means the killed child has not ended yet: send `close` again to reap it. Later
+  `list`/`read` report `state: "closed"`, `alive: false`; repeated `stop`/`close`
+  is idempotent. A dead session can still be closed explicitly.
 - Non-goals: prompts, streaming, session setup beyond `initialize`, production
   adapter enablement, persistence/resume, replay, arbitrary commands, public
   listeners and GUI.

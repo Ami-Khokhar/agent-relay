@@ -11,9 +11,12 @@
 
 use serde_json::{json, Map, Value};
 use std::fmt;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::process::ExitStatusExt;
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::Shutdown;
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,6 +25,7 @@ pub const SUPPORTED_PROTOCOL_VERSION: u16 = 1;
 
 const REQUEST_ID: u64 = 1;
 const CHILD_EXIT_GRACE: Duration = Duration::from_millis(500);
+const KILL_WAIT: Duration = Duration::from_secs(2);
 
 /// An optional ACP capability is only trusted when the peer advertises it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -175,7 +179,7 @@ impl std::error::Error for AcpInitializeError {}
 ///
 /// The command's stdin and stdout are connected to the client. On every exit
 /// path the child is closed, given a short grace period to exit, then killed
-/// and reaped when it does not.
+/// with its process group and reaped.
 pub fn initialize(
     command: &mut Command,
     timeout: Duration,
@@ -184,6 +188,7 @@ pub fn initialize(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()
         .map_err(|error| AcpInitializeError::Protocol(format!("cannot spawn child: {error}")))?;
     let mut child = ChildGuard::new(child);
@@ -203,7 +208,7 @@ pub struct AcpSession {
     stdin: Mutex<Option<ChildStdin>>,
     initialization: AcpInitialization,
     exit: Mutex<Option<i32>>,
-    reader: Mutex<Option<std::thread::JoinHandle<()>>>,
+    reader: Mutex<Option<ReplyReader>>,
 }
 
 fn exit_code(status: ExitStatus) -> i32 {
@@ -214,9 +219,63 @@ fn exit_code(status: ExitStatus) -> i32 {
     }
 }
 
+/// The child leads its own process group, so this also stops its descendants.
+fn kill_group(pid: u32) {
+    unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL); }
+}
+
+/// Kill the child's process group and reap the child. The wait is bounded: the
+/// kernel can hold a killed child, for example while it closes a terminal.
 fn kill_and_wait_child(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
+    kill_group(child.id());
+    let deadline = Instant::now() + KILL_WAIT;
+    while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Child stdout that reads as EOF once the reader is stopped. A descendant that
+/// left the process group can hold the pipe open, so its own EOF may never come.
+struct ReplyPipe {
+    stdout: ChildStdout,
+    stopped: UnixStream,
+}
+
+impl Read for ReplyPipe {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let mut ready = [self.stopped.as_raw_fd(), self.stdout.as_raw_fd()]
+            .map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+        while unsafe { libc::poll(ready.as_mut_ptr(), 2, -1) } < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        if ready[0].revents != 0 {
+            return Ok(0);
+        }
+        self.stdout.read(buffer)
+    }
+}
+
+#[derive(Debug)]
+struct ReplyReader {
+    thread: std::thread::JoinHandle<()>,
+    stop: UnixStream,
+}
+
+/// The two ends that stop a [`ReplyReader`]: the handle's and the pipe's.
+fn stop_pair() -> Result<(UnixStream, UnixStream), AcpInitializeError> {
+    UnixStream::pair()
+        .map_err(|error| AcpInitializeError::Protocol(format!("cannot create the reader stop socket: {error}")))
+}
+
+impl ReplyReader {
+    /// Stop the thread and join it. It only waits in `ReplyPipe`, so this returns promptly.
+    fn finish(self) {
+        let _ = self.stop.shutdown(Shutdown::Both);
+        let _ = self.thread.join();
+    }
 }
 
 impl AcpSession {
@@ -226,10 +285,12 @@ impl AcpSession {
         command: &mut Command,
         timeout: Duration,
     ) -> Result<Self, AcpInitializeError> {
+        let (stop, stopped) = stop_pair()?;
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .process_group(0)
             .spawn()
             .map_err(|error| AcpInitializeError::Protocol(format!("cannot spawn child: {error}")))?;
         let pid = child.id();
@@ -276,8 +337,8 @@ impl AcpSession {
         }
 
         let (sender, receiver) = mpsc::channel();
-        let reader = std::thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
+        let thread = std::thread::spawn(move || {
+            let mut reader = BufReader::new(ReplyPipe { stdout, stopped });
             let mut reply = String::new();
             let first = match reader.read_line(&mut reply) {
                 Ok(0) => Err("child closed stdout before replying".to_string()),
@@ -294,6 +355,7 @@ impl AcpSession {
                 }
             }
         });
+        let reader = ReplyReader { thread, stop };
 
         let received = receiver.recv_timeout(timeout);
         let outcome = match received {
@@ -318,7 +380,7 @@ impl AcpSession {
             Err(error) => {
                 drop(stdin);
                 kill_and_wait_child(&mut child);
-                let _ = reader.join();
+                reader.finish();
                 Err(error)
             }
         }
@@ -343,6 +405,7 @@ impl AcpSession {
         };
         match result {
             Ok(Some(status)) => {
+                kill_group(self.pid);
                 let code = exit_code(status);
                 *self.exit.lock().unwrap() = Some(code);
                 Some(code)
@@ -361,12 +424,14 @@ impl AcpSession {
 
     fn finish_reader(&self) {
         if let Some(reader) = self.reader.lock().unwrap().take() {
-            let _ = reader.join();
+            reader.finish();
         }
     }
 
-    /// Close stdin, terminate the child if it stays alive, reap it, and join
-    /// the stdout reader. Repeated calls return the first recorded exit code.
+    /// Close stdin, terminate the child if it stays alive, reap it, kill what is
+    /// left of its process group, and stop the stdout reader. Repeated calls
+    /// return the first recorded exit code. The result is -1 when the kernel has
+    /// not ended the killed child yet; `poll_exit` then reaps it later.
     pub fn terminate_and_reap(&self) -> i32 {
         if let Some(code) = self.poll_exit() {
             let _ = self.stdin.lock().unwrap().take();
@@ -392,14 +457,9 @@ impl AcpSession {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        let code = {
-            let mut child = self.child.lock().unwrap();
-            let _ = child.kill();
-            child.wait().ok().map_or(-1, exit_code)
-        };
-        *self.exit.lock().unwrap() = Some(code);
+        kill_and_wait_child(&mut self.child.lock().unwrap());
         self.finish_reader();
-        code
+        self.poll_exit().unwrap_or(-1)
     }
 }
 
@@ -424,15 +484,13 @@ impl ChildGuard {
     }
 
     fn kill_and_wait(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        kill_and_wait_child(&mut self.child);
     }
 
     fn finish(&mut self) {
         let deadline = Instant::now() + CHILD_EXIT_GRACE;
         loop {
             match self.child.try_wait() {
-                Ok(Some(_)) => return,
                 Ok(None) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -455,6 +513,7 @@ fn exchange(
     child: &mut ChildGuard,
     timeout: Duration,
 ) -> Result<AcpInitialization, AcpInitializeError> {
+    let (stop, stopped) = stop_pair()?;
     let mut stdin = child
         .child
         .stdin
@@ -487,8 +546,8 @@ fn exchange(
     }
 
     let (sender, receiver) = mpsc::channel();
-    let reader = std::thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
+    let thread = std::thread::spawn(move || {
+        let mut reader = BufReader::new(ReplyPipe { stdout, stopped });
         let mut reply = String::new();
         match reader.read_line(&mut reply) {
             Ok(0) => {
@@ -502,6 +561,7 @@ fn exchange(
             }
         }
     });
+    let reader = ReplyReader { thread, stop };
 
     let received = receiver.recv_timeout(timeout);
     drop(stdin);
@@ -521,7 +581,7 @@ fn exchange(
     } else {
         child.finish();
     }
-    let _ = reader.join();
+    reader.finish();
     outcome
 }
 
@@ -760,5 +820,41 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(300));
         assert!(started.elapsed() < Duration::from_secs(2), "timeout did not fire promptly: {:?}", started.elapsed());
         assert_child_gone(&pidfile);
+    }
+
+    /// Fails instead of hanging when `run` does not return in time.
+    fn within<T: Send + 'static>(limit: Duration, run: impl FnOnce() -> T + Send + 'static) -> T {
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || { let _ = sender.send(run()); });
+        receiver.recv_timeout(limit).expect("the call is still blocked at its deadline")
+    }
+
+    /// The descendant in the child's process group is gone. The one that left the
+    /// group still holds stdout, which shows that nothing waited for it.
+    fn assert_only_detached_holder_left(pidfile: &Path) {
+        assert_child_gone(pidfile);
+        assert_child_gone(&pidfile.with_extension("pid.holder"));
+        let detached = fs::read_to_string(pidfile.with_extension("pid.detached")).unwrap().trim().parse::<u32>().unwrap();
+        assert!(process_exists(detached), "the detached holder {detached} ended early");
+        unsafe { libc::kill(detached as libc::pid_t, libc::SIGKILL); }
+    }
+
+    #[test]
+    fn a_descendant_holding_stdout_cannot_block_initialize_or_its_timeout() {
+        type Run = fn(&mut Command, Duration) -> Result<(), AcpInitializeError>;
+        let one_shot: Run = |command, timeout| initialize(command, timeout).map(|_| ());
+        let persistent: Run = |command, timeout| AcpSession::start(command, timeout).map(|_| ());
+        let timeout = Duration::from_secs(1);
+        for (label, run, mode, expected) in [
+            ("one-shot timeout", one_shot, "hold_stdout_timeout", Err(AcpInitializeError::Timeout { timeout })),
+            ("persistent timeout", persistent, "hold_stdout_timeout", Err(AcpInitializeError::Timeout { timeout })),
+            ("one-shot reply", one_shot, "hold_stdout", Ok(())),
+        ] {
+            let dir = TempDir::new("hold");
+            let (mut command, pidfile) = fixture_command(&dir.0, mode);
+            let outcome = within(Duration::from_secs(4), move || run(&mut command, timeout));
+            assert_eq!(outcome, expected, "{label}");
+            assert_only_detached_holder_left(&pidfile);
+        }
     }
 }

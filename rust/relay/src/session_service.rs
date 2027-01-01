@@ -240,9 +240,9 @@ impl Service {
             "stop" | "close" => match self.bound_session(req) {
                 Ok(s) => {
                     if s.transport == "acp-stdio" {
-                        let already = s.closed.swap(true, Ordering::SeqCst);
-                        if !already { s.child.terminate_and_reap(); }
-                        json!({"ok": true, "stopped": true, "reaped": true, "state": "closed"})
+                        s.closed.store(true, Ordering::SeqCst);
+                        s.child.terminate_and_reap();
+                        json!({"ok": true, "stopped": true, "reaped": s.child.poll_exit().is_some(), "state": "closed"})
                     } else {
                         s.child.terminate_and_reap();
                         json!({"ok": true, "stopped": true, "reaped": true})

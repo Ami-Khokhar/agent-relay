@@ -25,10 +25,13 @@ fn tmp(tag: &str) -> PathBuf {
 }
 fn setup(tag: &str, mode: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     let dir = tmp(tag); let pidfile = dir.join("fixture.pid"); let reg = dir.join("agents.json");
-    fs::write(&reg, json!({"agents":[{"id":"fixture","type":"stdio","command":"/bin/sh",
+    register(&dir, &reg, &pidfile, mode);
+    let sock = dir.join("sessions.sock"); (dir, reg, sock, pidfile)
+}
+fn register(dir: &Path, reg: &Path, pidfile: &Path, mode: &str) {
+    fs::write(reg, json!({"agents":[{"id":"fixture","type":"stdio","command":"/bin/sh",
         "args":[FIXTURE, pidfile.to_str().unwrap(), mode], "cwd":dir.to_str().unwrap(),
         "allowedRoots":[dir.to_str().unwrap()]}]}).to_string()).unwrap();
-    let sock = dir.join("sessions.sock"); (dir, reg, sock, pidfile)
 }
 fn start_service(dir: &Path, reg: &Path, sock: &Path) -> Guard {
     let c = Command::new(bin())
@@ -47,6 +50,7 @@ fn start_service(dir: &Path, reg: &Path, sock: &Path) -> Guard {
 }
 fn req(sock: &Path, v: &Value) -> Result<Value, String> {
     let mut s = UnixStream::connect(sock).map_err(|e| e.to_string())?;
+    s.set_read_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
     s.write_all(format!("{v}\n").as_bytes()).map_err(|e| e.to_string())?;
     let _ = s.shutdown(Shutdown::Write);
     let mut out = String::new(); s.read_to_string(&mut out).map_err(|e| e.to_string())?;
@@ -203,4 +207,49 @@ fn acp_initialize_failure_cleans_up_and_clean_shutdown_reaps_live_child() {
     wait_gone(pid, "service clean shutdown");
     assert!(!sock2.exists(), "clean shutdown left socket behind");
     assert_eq!(pid_text(&pf2), pid.to_string()); assert_eq!(init_count(&pf2), 1);
+}
+fn thread_count(pid: u32) -> usize {
+    if cfg!(target_os = "linux") { return fs::read_dir(format!("/proc/{pid}/task")).unwrap().count(); }
+    let out = Command::new("/bin/ps").args(["-M", "-p", &pid.to_string()]).output().unwrap();
+    String::from_utf8(out.stdout).unwrap().lines().count() - 1
+}
+#[test]
+fn acp_descendants_holding_stdout_leave_other_sessions_processes_and_readers_clean() {
+    let (dir, reg, sock, _) = setup("hold", "minimal");
+    let svc = start_service(&dir, &reg, &sock);
+    let (other, other_pid) = start_fixture(&sock, &dir);
+    let service_pid = svc.0.as_ref().unwrap().id();
+    let threads = thread_count(service_pid);
+    for (cycle, mode) in ["hold_stdout", "hold_stdout_exit", "hold_stdout_timeout", "hold_stdout", "hold_stdout_exit"].into_iter().enumerate() {
+        let pf = dir.join(format!("cycle{cycle}.pid"));
+        register(&dir, &reg, &pf, mode);
+        let start = tok(json!({"op":"start","agentId":"fixture","cwd":dir.to_str().unwrap()}));
+        let started = Instant::now();
+        let r = req(&sock, &start).unwrap_or_else(|e| panic!("{mode}: start got no reply: {e}"));
+        if mode == "hold_stdout_timeout" {
+            assert_eq!(r, json!({"ok": false, "error": "acp_initialize_failed"}));
+            // The service allows 5 seconds for initialize.
+            assert!(started.elapsed() < Duration::from_secs(8), "start took {:?}", started.elapsed());
+        } else {
+            assert_eq!(r["ok"], true, "{mode}: {r}");
+            let closing = Instant::now();
+            let close = req(&sock, &tok(json!({"op":"close","sessionId":r["sessionId"]}))).unwrap_or_else(|e| panic!("{mode}: close got no reply: {e}"));
+            assert_eq!(close, json!({"ok": true, "stopped": true, "reaped": true, "state": "closed"}), "{mode}");
+            assert!(closing.elapsed() < Duration::from_secs(4), "{mode}: close took {:?}", closing.elapsed());
+        }
+        let pid_in = |suffix: &str| pid_text(&dir.join(format!("cycle{cycle}.pid{suffix}"))).parse::<i32>().unwrap();
+        wait_gone(pid_in(""), mode);
+        wait_gone(pid_in(".holder"), mode);
+        // This one left the process group, so it still holds stdout. Nothing may wait for it.
+        assert!(alive(pid_in(".detached")), "{mode}: the detached holder ended early");
+        let end = Instant::now() + Duration::from_secs(2);
+        while thread_count(service_pid) != threads {
+            assert!(Instant::now() < end, "{mode}: a reader thread is left"); std::thread::sleep(Duration::from_millis(20));
+        }
+        unsafe { libc::kill(pid_in(".detached"), libc::SIGKILL); }
+        let read = call(&sock, tok(json!({"op":"read","sessionId":other})));
+        assert_eq!((read["state"].clone(), read["alive"].clone()), (json!("initialized"), json!(true)), "{mode}: {read}");
+    }
+    assert_eq!(call(&sock, tok(json!({"op":"close","sessionId":other})))["reaped"], true);
+    wait_gone(other_pid, "other session");
 }
