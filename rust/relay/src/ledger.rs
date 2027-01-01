@@ -21,6 +21,9 @@ const FIELDS: [(&str, &str); 7] = [
     ("teamId", "teamId"),
     ("status", "status"),
 ];
+/// Cursors write a missing timestamp as an empty one, so the page order treats both as one value.
+/// The journal's index uses the same expression, so SQLite reads a page without sorting.
+pub const CREATED: &str = "COALESCE(createdAt, '')";
 
 #[derive(Default, Clone)]
 struct UsageTotals {
@@ -190,6 +193,26 @@ fn query_usage(db: &Connection, where_sql: &str, args: &[String]) -> Result<Valu
     Ok(result)
 }
 
+fn tasks_sql(
+    mut clauses: Vec<String>,
+    args: &mut Vec<String>,
+    cursor: Option<Vec<String>>,
+    limit: usize,
+) -> String {
+    if let Some(c) = cursor {
+        // The first bound lets SQLite start at the cursor instead of reading every newer row.
+        clauses.push(format!("({CREATED} <= ? AND ({CREATED} < ? OR id < ?))"));
+        args.extend([c[0].clone(), c[0].clone(), c[1].clone()]);
+    }
+    let mut sql = "SELECT id, parentTaskId, rootTaskId, depth, sessionId, agentId, workflowId, stepId, teamId, assignmentId, participantId, status, createdAt, startedAt, finishedAt, runtimeMs, inputChars, outputChars, inputTokens, outputTokens FROM tasks".to_string();
+    if !clauses.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&clauses.join(" AND "));
+    }
+    sql.push_str(&format!(" ORDER BY {CREATED} DESC, id DESC LIMIT {}", limit + 1));
+    sql
+}
+
 pub fn query(kind: &str, filters: &BTreeMap<String, String>) -> Result<Value, String> {
     if [
         "AGENT_RELAY_WORKER_TOKEN",
@@ -278,24 +301,7 @@ pub fn query(kind: &str, filters: &BTreeMap<String, String>) -> Result<Value, St
         };
         return query_usage(&db, &where_sql, &args);
     }
-    if let Some(c) = cursor {
-        if c[0].is_empty() {
-            clauses.push("((createdAt IS NULL OR createdAt = '') AND id < ?)".into());
-            args.push(c[1].clone());
-        } else {
-            clauses.push("(createdAt < ? OR (createdAt = ? AND id < ?) OR createdAt IS NULL)".into());
-            args.extend([c[0].clone(), c[0].clone(), c[1].clone()]);
-        }
-    }
-    let mut sql = "SELECT id, parentTaskId, rootTaskId, depth, sessionId, agentId, workflowId, stepId, teamId, assignmentId, participantId, status, createdAt, startedAt, finishedAt, runtimeMs, inputChars, outputChars, inputTokens, outputTokens FROM tasks".to_string();
-    if !clauses.is_empty() {
-        sql.push_str(" WHERE ");
-        sql.push_str(&clauses.join(" AND "));
-    }
-    sql.push_str(&format!(
-        " ORDER BY createdAt DESC, id DESC LIMIT {}",
-        limit + 1
-    ));
+    let sql = tasks_sql(clauses, &mut args, cursor, limit);
     let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
     let names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
     let mut rows = stmt
@@ -381,6 +387,44 @@ mod tests {
         )
         .unwrap();
         assert!(query_usage(&db2, "", &[]).is_err());
+    }
+    fn page_plan(path: &std::path::Path, cursor: Option<[&str; 2]>) -> String {
+        let mut args = Vec::new();
+        let cursor = cursor.map(|c| c.map(String::from).to_vec());
+        let sql = tasks_sql(Vec::new(), &mut args, cursor, 50);
+        let db = Connection::open(path).unwrap();
+        let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let steps = stmt
+            .query_map(rusqlite::params_from_iter(args.iter()), |r| r.get(3))
+            .unwrap();
+        steps.collect::<Result<Vec<String>, _>>().unwrap().join(" ")
+    }
+    #[test]
+    fn task_pages_read_the_created_index_without_sorting() {
+        let dir = std::env::temp_dir().join(format!("ledger-plan-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("executions.sqlite3");
+        // A ledger from an earlier release holds the raw timestamp index.
+        Connection::open(&path).unwrap().execute_batch(
+            "CREATE TABLE tasks (id TEXT PRIMARY KEY, parentTaskId TEXT, rootTaskId TEXT, depth INTEGER, sessionId TEXT, agentId TEXT, workflowId TEXT, stepId TEXT, teamId TEXT, assignmentId TEXT, participantId TEXT, status TEXT, createdAt TEXT, startedAt TEXT, finishedAt TEXT, runtimeMs INTEGER, inputChars INTEGER, outputChars INTEGER, inputTokens INTEGER, outputTokens INTEGER);
+             CREATE INDEX tasks_created ON tasks (createdAt DESC, id DESC);",
+        )
+        .unwrap();
+        assert!(page_plan(&path, None).contains("TEMP B-TREE"));
+        drop(crate::journal::Journal::open(&dir).unwrap());
+        assert_eq!(page_plan(&path, None), "SCAN tasks USING INDEX tasks_created_order");
+        for created in ["", "2026-01-01T00:00:00Z"] {
+            assert_eq!(
+                page_plan(&path, Some([created, "id"])),
+                "SEARCH tasks USING INDEX tasks_created_order (<expr><?)"
+            );
+        }
+        let old: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE name='tasks_created'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(old, 0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn rejects_invalid_filters_before_open() {

@@ -1,3 +1,5 @@
+import base64
+import json
 import os
 from pathlib import Path
 import sys
@@ -95,13 +97,58 @@ class ExecutionHistoryTest(unittest.TestCase):
             if cursor is None:
                 break
         self.assertEqual(seen, ["t1", "t2", "t3", "t0"])
-        plan = " ".join(
-            row[3] for row in self.history._db.execute(
-                "EXPLAIN QUERY PLAN SELECT id FROM tasks ORDER BY createdAt DESC, id DESC LIMIT 51"
-            )
-        )
-        self.assertIn("tasks_created", plan)
-        self.assertNotIn("TEMP B-TREE", plan)
+        for cursor in (None, self.history.tasks({"limit": "1"})["nextCursor"], self.history.tasks({"limit": "3"})["nextCursor"]):
+            with self.subTest(cursor=cursor):
+                plan = self.page_plan({"limit": "50", **({"cursor": cursor} if cursor else {})})
+                self.assertIn("tasks_created_order", plan)
+                self.assertNotIn("TEMP B-TREE", plan)
+                # A later page starts at its cursor instead of reading every newer row.
+                self.assertEqual("SEARCH" in plan, cursor is not None)
+
+    def page_plan(self, filters):
+        """The query plan of the statement tasks() really runs."""
+        statements = []
+        self.history._db.set_trace_callback(statements.append)
+        try:
+            self.history.tasks(filters)
+        finally:
+            self.history._db.set_trace_callback(None)
+        (statement,) = statements
+        return " ".join(row[3] for row in self.history._db.execute("EXPLAIN QUERY PLAN " + statement))
+
+    def seed_mixed_timestamps(self):
+        """Interleave the ids of missing, empty and equal timestamps. Return the rows in page order."""
+        early, late = "2026-01-01T00:00:01Z", "2026-01-01T00:00:02Z"
+        created = {"a": None, "b": "", "c": early, "d": None, "e": "", "f": late,
+                   "g": early, "h": None, "i": "", "j": late, "k": early}
+        for ident, value in created.items():
+            self.history.record(self.task(ident, createdAt=value, agentId="even" if ident in "bdfhj" else "odd"))
+        return [(ident, created[ident]) for ident in "jfkgcihedba"]
+
+    def test_pages_hold_every_row_once_for_missing_empty_and_equal_timestamps(self):
+        expected = self.seed_mixed_timestamps()
+        for filters, idents in (({}, "abcdefghijk"), ({"agentId": "even"}, "bdfhj"), ({"agentId": "odd"}, "acegik")):
+            reference = [row for row in expected if row[0] in idents]
+            for limit in (1, 2, 500):
+                with self.subTest(filters=filters, limit=limit):
+                    seen, cursor = [], None
+                    while True:
+                        page = self.history.tasks({**filters, "limit": str(limit), **({"cursor": cursor} if cursor else {})})
+                        seen.extend((row["id"], row["createdAt"]) for row in page["tasks"])
+                        self.assertLessEqual(len(seen), len(reference))
+                        cursor = page["nextCursor"]
+                        if cursor is None:
+                            break
+                    self.assertEqual(seen, reference)
+
+    def test_cursors_issued_before_the_index_change_continue_at_the_same_row(self):
+        expected = self.seed_mixed_timestamps()
+        for position, (ident, created) in enumerate(expected, 1):
+            with self.subTest(after=ident):
+                # Earlier releases issued this cursor and wrote a missing timestamp as an empty one.
+                cursor = base64.urlsafe_b64encode(json.dumps([created or "", ident], separators=(",", ":")).encode()).decode()
+                rest = self.history.tasks({"cursor": cursor})["tasks"]
+                self.assertEqual([(row["id"], row["createdAt"]) for row in rest], expected[position:])
 
 
 if __name__ == "__main__":

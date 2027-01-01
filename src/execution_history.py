@@ -19,6 +19,9 @@ _FILTERS = {"taskId": "id", "rootTaskId": "rootTaskId", "sessionId": "sessionId"
             "status": "status"}
 _STATUSES = {"queued", "running", "completed", "failed", "timed_out", "cancelled", "interrupted"}
 _TERMINAL = _STATUSES - {"queued", "running"}
+# Cursors write a missing timestamp as an empty one, so the page order treats both as one value.
+# The index uses the same expression, so SQLite reads a page without sorting.
+_CREATED = "COALESCE(createdAt, '')"
 
 
 def _duration(start, end):
@@ -79,7 +82,8 @@ class ExecutionHistory:
             self._db.execute("CREATE TABLE IF NOT EXISTS tasks (" + ", ".join(
                 '"%s" %s' % (field, "INTEGER" if field in {"depth", "runtimeMs", "inputChars", "outputChars", "inputTokens", "outputTokens"} else "TEXT")
                 + (" PRIMARY KEY" if field == "id" else "") for field in _FIELDS) + ")")
-            self._db.execute('CREATE INDEX IF NOT EXISTS tasks_created ON tasks (createdAt DESC, id DESC)')
+            self._db.execute("CREATE INDEX IF NOT EXISTS tasks_created_order ON tasks (" + _CREATED + " DESC, id DESC)")
+            self._db.execute("DROP INDEX IF EXISTS tasks_created")
             for field in _FILTERS.values():
                 if field != "id":
                     self._db.execute('CREATE INDEX IF NOT EXISTS "tasks_%s" ON tasks ("%s")' % (field, field))
@@ -130,15 +134,12 @@ class ExecutionHistory:
         selected, limit, cursor = _filters(filters)
         where, args = self._where(selected)
         if cursor:
-            if cursor[0] == "":
-                where += (" AND " if where else " WHERE ") + "((createdAt IS NULL OR createdAt = '') AND id < ?)"
-                args.append(cursor[1])
-            else:
-                where += (" AND " if where else " WHERE ") + "(createdAt < ? OR (createdAt = ? AND id < ?) OR createdAt IS NULL)"
-                args.extend([cursor[0], cursor[0], cursor[1]])
+            # The first bound lets SQLite start at the cursor instead of reading every newer row.
+            where += (" AND " if where else " WHERE ") + "(%s <= ? AND (%s < ? OR id < ?))" % (_CREATED, _CREATED)
+            args.extend([cursor[0], cursor[0], cursor[1]])
         with self._lock:
             columns = ", ".join('"%s"' % field for field in _FIELDS)
-            rows = self._db.execute("SELECT " + columns + " FROM tasks" + where + " ORDER BY createdAt DESC, id DESC LIMIT ?", args + [limit + 1]).fetchall()
+            rows = self._db.execute("SELECT " + columns + " FROM tasks" + where + " ORDER BY " + _CREATED + " DESC, id DESC LIMIT ?", args + [limit + 1]).fetchall()
         next_cursor = None
         if len(rows) > limit:
             row = rows[limit - 1]

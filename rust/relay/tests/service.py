@@ -3040,6 +3040,64 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         finally:
             ledger.close()
 
+    def test_history_pages_match_python_for_missing_empty_and_equal_timestamps(self):
+        from urllib.parse import urlencode
+        self.stop()
+        state = Path(self.tmp.name) / 'mixed-timestamps-state'
+        state.mkdir(mode=0o700)
+        early, late = '2026-01-01T00:00:01Z', '2026-01-01T00:00:02Z'
+        created = {'a': None, 'b': '', 'c': early, 'd': None, 'e': '', 'f': late,
+                   'g': early, 'h': None, 'i': '', 'j': late, 'k': early}
+        ledger = ExecutionHistory(state / 'executions.sqlite3')
+        try:
+            for ident, value in created.items():
+                ledger.record({'id': ident, 'agentId': 'even' if ident in 'bdfhj' else 'odd',
+                               'status': 'completed', 'createdAt': value})
+        finally:
+            ledger.close()
+        reference = [(ident, created[ident]) for ident in 'jfkgcihedba']
+
+        def native(filters):
+            status, page = self.request('GET', '/v1/history/tasks?' + urlencode(filters))
+            self.assertEqual(status, 200, page)
+            return page
+
+        def check(runtime, read):
+            """Page through every filter, then continue from every cursor an earlier release issued."""
+            cursors = []
+            for filters, idents in (({}, 'abcdefghijk'), ({'agentId': 'even'}, 'bdfhj'), ({'agentId': 'odd'}, 'acegik')):
+                expected = [row for row in reference if row[0] in idents]
+                for limit in ('1', '2', '500'):
+                    with self.subTest(runtime=runtime, filters=filters, limit=limit):
+                        seen, cursor = [], None
+                        while True:
+                            page = read({**filters, 'limit': limit, **({'cursor': cursor} if cursor else {})})
+                            seen.extend((row['id'], row['createdAt']) for row in page['tasks'])
+                            self.assertLessEqual(len(seen), len(expected))
+                            cursor = page['nextCursor']
+                            cursors.append(cursor)
+                            if cursor is None:
+                                break
+                        self.assertEqual(seen, expected)
+            for position, (ident, value) in enumerate(reference, 1):
+                with self.subTest(runtime=runtime, after=ident):
+                    cursor = base64.urlsafe_b64encode(
+                        json.dumps([value or '', ident], separators=(',', ':')).encode()).decode()
+                    self.assertEqual([(row['id'], row['createdAt']) for row in read({'cursor': cursor})['tasks']],
+                                     reference[position:])
+            return cursors
+
+        self.env['AGENT_RELAY_STATE_DIR'] = str(state)
+        self.env['XDG_STATE_HOME'] = str(state)
+        self.start()
+        native_cursors = check('native', native)
+        self.stop()
+        ledger = ExecutionHistory(state / 'executions.sqlite3')
+        try:
+            self.assertEqual(check('python', ledger.tasks), native_cursors)
+        finally:
+            ledger.close()
+
     def test_restart_history(self):
         task = self.submit(text='persisted', requestId='persisted-id')
         self.assertEqual(self.wait(task)['status'], 'completed')
