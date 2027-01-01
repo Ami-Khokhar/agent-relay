@@ -25,11 +25,13 @@ whether the change should exist in this form.
 ## Challenge your own decision
 
 1. What evidence, user need or credible failure scenario justifies this change?
-2. What could you remove so that the problem disappears?
-3. Which choice do you pass to the user because you did not make it?
-4. Would you want the next ten changes to copy this?
-5. What do you assume about permission, intent or work that may have run? What happens if it is wrong?
-6. What would prove you wrong? Look for that first.
+2. How would Relay's own way solve it: who should know, and who decides? Name the problem without a
+   solution first.
+3. What could you remove so that the problem disappears?
+4. Which choice do you pass to the user because you did not make it?
+5. Would you want the next ten changes to copy this?
+6. What do you assume about permission, intent or work that may have run? What happens if it is wrong?
+7. What would prove you wrong? Look for that first.
 
 "The tests pass", "it is already written" and "someone may need it" answer none of these.
 
@@ -38,6 +40,7 @@ whether the change should exist in this form.
 | Problem | Correct, but not good | Good |
 |---|---|---|
 | A finished task leaves processes running (#1040). | List all that may belong to it, with a warning. In two prototypes the next program stopped processes of others. | Name only what provably came from the task. |
+| An agent leaves a server running (#1040). | Follow every process, and stop what is left. | Tell the one in charge, and remind them until someone claims it or stops it. |
 | Relay fails behind a symlinked folder (#1048). | Teach every module that reads the folder about symlinks. | Resolve the folder once, where it enters. |
 | A new release is out (D110). | Tell each agent when it connects. It may act on the news or spend a turn on it. | Tell the owner, where the owner looks. |
 | Cloud agents need access (#447). | Publish the full set of tools. | Open one narrow door, with its own key for each client. |
