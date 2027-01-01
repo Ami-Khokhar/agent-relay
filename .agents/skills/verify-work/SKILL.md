@@ -25,11 +25,13 @@ whether the change should exist in this form.
 ## Challenge your own decision
 
 1. What evidence, user need or credible failure scenario justifies this change?
-2. What could you remove so that the problem disappears?
-3. Which choice do you pass to the user because you did not make it?
-4. Would you want the next ten changes to copy this?
-5. What do you assume about permission, intent or work that may have run? What happens if it is wrong?
-6. What would prove you wrong? Look for that first.
+2. How would Relay's own way solve it: who should know, and who decides? Name the problem without a
+   solution first.
+3. What could you remove so that the problem disappears?
+4. Which choice do you pass to the user because you did not make it?
+5. Would you want the next ten changes to copy this?
+6. What do you assume about permission, intent or work that may have run? What happens if it is wrong?
+7. What would prove you wrong? Look for that first.
 
 "The tests pass", "it is already written" and "someone may need it" answer none of these.
 
@@ -38,20 +40,23 @@ whether the change should exist in this form.
 | Problem | Correct, but not good | Good |
 |---|---|---|
 | A finished task leaves processes running (#1040). | List all that may belong to it, with a warning. In two prototypes the next program stopped processes of others. | Name only what provably came from the task. |
+| An agent leaves a server running (#1040). | Follow every process, and stop what is left. | Tell the one in charge, and remind them until someone claims it or stops it. |
 | Relay fails behind a symlinked folder (#1048). | Teach every module that reads the folder about symlinks. | Resolve the folder once, where it enters. |
 | A new release is out (D110). | Tell each agent when it connects. It may act on the news or spend a turn on it. | Tell the owner, where the owner looks. |
 | Cloud agents need access (#447). | Publish the full set of tools. | Open one narrow door, with its own key for each client. |
-| This skill should keep tests honest (#1052). | List the tests here, and add a check that keeps the list true. | Repair the weak tests. Keep no list. |
+| A killed test run leaves servers behind (#1041). | Let the next run clean up, and rewrite the goal so that this passes. | A helper sleeps until the run dies, and then stops them. The goal stays. |
 
 ## When values collide
 
-- **Live group chat or control?** Agents that stay resident could interrupt each other. Relay keeps
-  each task a process, because cancel, time limits and load limits depend on it. Messages wait in an
-  inbox instead (D007). Protect what other guarantees stand on, and say what it costs.
-- **Quiet or honest?** Be silent about what is normal. Say once what the user must know, also when it
-  is "I do not know whether this ran".
-- **Small change or right foundation?** A small change on a poor foundation is still debt. Repair the
-  foundation first, as its own small change.
+**A tradeoff that breaks what the owner asked for is not yours to accept.** Never rewrite the goal to
+fit your solution. Name what forces the tradeoff, try to remove that, and look for a third option.
+If none holds, ask, and lead with what the owner loses.
+
+- **Live group chat or control?** Relay keeps each task a process, because cancel, time limits and
+  load limits depend on it. So agents cannot interrupt each other. Messages wait in an inbox (D007).
+- **Quiet or honest?** Be silent about what is normal. Say once what the user must know, also "I do
+  not know whether this ran".
+- **Small change or right foundation?** Repair a poor foundation first, as its own small change.
 
 ## Your verdict
 

@@ -6,12 +6,14 @@ to work in the repo. [GLOSSARY.md](GLOSSARY.md) defines the terms.
 
 ## What it is for
 
-Agent Relay is a local service that gives several coding agents one shared place to work.
-Claude, Codex, pi, OpenCode and others can share context, talk to each other and split work
-there. The owner does not carry messages between them.
+Relay is a shared environment where people and agents work together on projects. It remembers the
+work, carries messages and preserves decisions. Agents think, their tools execute, and people
+stay in control.
 
-Relay holds the tasks, messages, decisions and permissions. The agents do the thinking. Their
-own tools run the work.
+Nobody should have to carry messages, babysit agents or learn workarounds. Close everything, come
+back tomorrow, and see what's done, what's stuck and what needs you.
+
+It is a local service. Claude, Codex, pi, OpenCode and others use it from their own tools.
 
 It serves its owner's daily use first. Other solo developers can install it too. When the two
 conflict, the owner's daily use wins.
@@ -28,6 +30,8 @@ different tools work together. Never trade away the owner's authority or privacy
 - **Some choices belong to the owner.** Agents ask before they change the scope, add cost,
   merge, delete or make anything public. Relay enforces this. It does not rely on an agent
   following instructions.
+- **Relay enforces what was decided, and tells the rest.** It applies limits, permissions and a
+  cancel by itself. For anything else it tells the one in charge what it knows, and they decide.
 - **Human attention and agent context are scarce.** Show only what is relevant, make further
   detail discoverable, and avoid unnecessary interruptions.
 - **The right path is the easy path.** The normal command is the safe one, and nobody needs to
