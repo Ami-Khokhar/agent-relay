@@ -439,24 +439,26 @@ pub(crate) fn recent(since: chrono::DateTime<chrono::Utc>, unreadable: &mut Vec<
         }
         entries => entries.ok(),
     };
+    let cutoff = since.to_rfc3339();
+    let mut found = Vec::new();
     for entry in entries.into_iter().flatten().flatten() {
         let path = entry.path();
         let Some(id) = path.file_stem().and_then(|stem| stem.to_str()).filter(|id| valid_id(id)) else { continue };
-        let known = runs().lock().unwrap().contains_key(id);
+        let known = runs().lock().unwrap().get(id).cloned();
         let in_window = || entry.metadata().and_then(|file| file.modified()).is_ok_and(|at| at >= since.into());
-        if !known && in_window() && load(id).is_none() {
+        if known.is_none() && !in_window() {
+            continue;
+        }
+        let Some(run) = known.or_else(|| load(id)) else {
             unreadable.push(format!("workflow {id}"));
+            continue;
+        };
+        let run = run.lock().unwrap();
+        if run["finishedAt"].as_str().is_none_or(|at| *at >= *cutoff) {
+            found.push(public(&run, false, false));
         }
     }
-    let since = since.to_rfc3339();
-    runs()
-        .lock()
-        .unwrap()
-        .values()
-        .map(|run| run.lock().unwrap())
-        .filter(|run| run["finishedAt"].as_str().is_none_or(|at| *at >= *since))
-        .map(|run| public(&run, false, false))
-        .collect()
+    found
 }
 pub fn active_count() -> usize {
     runs()
@@ -623,9 +625,6 @@ pub fn route(
             step["taskIds"] = json!([]);
             step["attemptTimes"] = json!([]);
         }
-        if let Err(e) = persist(&v) {
-            return (500, err("persistence_error", &e));
-        }
         let run = Arc::new(Mutex::new(v.clone()));
         {
             let mut map = runs().lock().unwrap();
@@ -642,6 +641,10 @@ pub fn route(
                 }
             }
             map.insert(id.clone(), run.clone());
+        }
+        if let Err(e) = persist(&v) {
+            runs().lock().unwrap().remove(&id);
+            return (500, err("persistence_error", &e));
         }
         spawn(engine.clone(), run, id);
         return (202, public(&v, false, false));

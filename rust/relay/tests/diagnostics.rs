@@ -128,6 +128,11 @@ fn diagnostics_report_separates_caller_daemon_and_worker() {
     assert_eq!(plain["layers"]["caller"]["reason"], "ok");
     assert_eq!(plain["layers"]["daemon"]["healthy"], true);
 
+    let locked = rusqlite::Connection::open(dir.join("state/intake-queue.sqlite3")).unwrap();
+    locked.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE").unwrap();
+    assert_diag(&cli_json(&dir, BIN, &url, Some(TOKEN), &["--json"]), "ok", false, true);
+    drop(locked);
+
     let echo_args = ["--agent", "echo", "--json"];
     let echo = cli_json(&dir, BIN, &url, Some(TOKEN), &echo_args);
     assert_diag(&echo, "ok", false, true);

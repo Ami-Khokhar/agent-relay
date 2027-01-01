@@ -245,18 +245,20 @@ Worker and participant credentials are refused.
 
 | Parameter | Meaning |
 |---|---|
-| `project` | A project ID or exact name. An unknown one is `404 project_not_found`. |
+| `project` | A project ID or exact name. An unknown one is `404 project_not_found`, and `503 project_store_unavailable` means that the projects cannot be read now. |
 | `since` | How far back `stuck` and `done` reach: a number with `m`, `h` or `d`. Default `72h`; anything else is `400 invalid_since`. |
 
 `needsYou`, `stuck`, `running` and `done` each hold a complete `count` and `items`, the
 ten newest first. Every item has `kind`, `id`, `project` (`{id, name}` or `null`),
 `agent` and `at`. Where they apply it also has `teamId`, `title`, `status` (`queued` or
-`running`), `why` (the reason that Relay recorded) and `next` (a command, tool or route).
+`running`), `why` (the reason that Relay recorded, without text from the worker) and
+`next` (a command, or words for the agent with the tool or route). A question is cut
+after 2000 characters, other text after 200.
 
 | Group | Kinds |
 |---|---|
 | `needsYou` | `question`, `recovery_offer`, `policy_proposal`, `notice` |
-| `stuck` | `task`, `workflow`, `blocker`, `message` (Relay cannot wake its recipient) |
+| `stuck` | `task`, `workflow`, `blocker`, `question` (from a worker to its lead), `message` (Relay cannot wake its recipient) |
 | `running`, `done` | `task`, `workflow` |
 
 A workflow stands for its steps. `active`, `queued`, `durableQueued` and

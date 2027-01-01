@@ -196,10 +196,10 @@ pub(crate) fn diagnose(agent: Option<&str>, require: Option<&str>, check: bool) 
                 caller = caller_layer(false, endpoint, "token_unavailable", "No owner token is available from AGENT_RELAY_TOKEN or the token file.");
             }
             Ok(token) => {
-                let (reason, reachable, message) = match probe(&base, "GET", "/v1/status", Some(&token), None) {
-                    Probe::Answered(200, _) => ("ok", true, "Authenticated GET /v1/status answered."),
+                let (reason, reachable, message) = match probe(&base, "GET", "/v1/agents", Some(&token), None) {
+                    Probe::Answered(200, _) => ("ok", true, "Authenticated GET /v1/agents answered."),
                     Probe::Answered(401 | 403, _) => ("auth_invalid", true, "Relay answered but refused the owner token (HTTP 401/403)."),
-                    Probe::Answered(..) => ("http_error", true, "Relay answered with an HTTP error for /v1/status."),
+                    Probe::Answered(..) => ("http_error", true, "Relay answered with an HTTP error for /v1/agents."),
                     Probe::Refused => ("connection_refused", false, "Connection refused at the loopback endpoint."),
                     Probe::TimedOut => ("connection_timeout", false, "Timed out connecting to the loopback endpoint."),
                     Probe::Transport => ("transport_error", false, "Transport error reaching the loopback endpoint."),

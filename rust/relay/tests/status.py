@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""One answer to what is done, what is stuck and what needs the owner (#1065)."""
 import json
 import os
 from pathlib import Path
@@ -7,11 +6,12 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from peers import BIN, Peer
+from helper import BINARY as BIN
+from peers import Peer
 
 GROUPS = ('needsYou', 'stuck', 'running', 'done')
 BLOCKED = '''import json, os, urllib.request
@@ -22,6 +22,8 @@ def call(path, body=None):
     return json.load(urllib.request.urlopen(request, timeout=5))
 assignment = call('')['team']['assignments'][0]['id']
 call('/messages', {'recipientId': 'lead', 'body': 'The key is missing', 'kind': 'blocker', 'assignmentId': assignment})
+call('/messages', {'recipientId': 'lead', 'body': 'Which key is it?', 'kind': 'question', 'assignmentId': assignment})
+call('/messages', {'recipientId': 'lead', 'body': 'I use the demo key', 'kind': 'message', 'assignmentId': assignment})
 '''
 
 
@@ -37,10 +39,11 @@ class StatusTest(unittest.TestCase):
             {'id': 'claude', 'command': '/bin/echo', 'cwd': shop, 'readOnly': {'args': ['-n']}},
             {'id': 'silent', 'command': '/bin/echo', 'cwd': shop, 'communication': 'none', 'readOnly': {'args': ['-n']}},
             {'id': 'codex', 'command': '/usr/bin/false', 'cwd': blog, 'readOnly': {'args': ['-n']}},
+            {'id': 'loud', 'command': '/bin/sh', 'args': ['-c', 'echo "STDERR-TEXT $0" >&2; exit 3'], 'cwd': blog},
             {'id': 'pi', 'command': '/bin/sleep', 'cwd': shop},
-            {'id': 'slow', 'command': sys.executable, 'args': ['-c', 'import time; time.sleep(9)'], 'cwd': blog, 'timeoutMs': 200,
+            {'id': 'slow', 'command': sys.executable, 'args': ['-Bc', 'import time; time.sleep(9)'], 'cwd': blog, 'timeoutMs': 200,
              'readOnly': {'args': ['-n']}},
-            {'id': 'asker', 'command': sys.executable, 'args': ['-c', BLOCKED], 'cwd': shop, 'readOnly': {'args': ['-n']}}])
+            {'id': 'asker', 'command': sys.executable, 'args': ['-Bc', BLOCKED], 'cwd': shop, 'readOnly': {'args': ['-n']}}])
         self.addCleanup(self.a.stop)
 
     def post(self, path, body, expected=(200, 201, 202)):
@@ -58,6 +61,12 @@ class StatusTest(unittest.TestCase):
         run = self.post('/v1/workflows', {'name': 'nightly', 'steps': [
             {'id': 's%d' % n, 'agentId': agent, 'input': '30', **fields} for n, agent in enumerate(agents)]})
         return run['id']
+
+    def lock_teams(self):
+        db = sqlite3.connect(self.a.state / 'teams.sqlite3', isolation_level=None, check_same_thread=False)
+        self.addCleanup(db.close)
+        db.execute('BEGIN EXCLUSIVE')
+        return db
 
     def team(self, agent='claude'):
         team = self.post('/v1/teams', {'objective': 'Ship', 'participants': [{'id': 'writer', 'agentId': agent}]})['team']['id']
@@ -113,6 +122,7 @@ class StatusTest(unittest.TestCase):
                          {'active': 1, 'queued': 0, 'durableQueued': 0, 'intakeAmbiguous': 0})
         question, failed = answer['needsYou']['items'][0], answer['stuck']['items'][0]
         self.assertEqual((question['title'], question['project']['name']), ('Which port should the demo use?', 'shop'))
+        self.assertIn('tell your agent the answer', question['next'])
         self.assertIn('answer_team_user_question', question['next'])
         self.assertEqual((failed['agent'], failed['why'], failed['project']['name']), ('codex', 'failed', 'blog'))
 
@@ -188,7 +198,44 @@ class StatusTest(unittest.TestCase):
         self.assertEqual((done['count'], len(done['items']), done['items'][0]['id']), (12, 10, last['id']))
         times = [item['at'] for item in done['items']]
         self.assertEqual(times, sorted(times, reverse=True))
-        self.assertIn('2 more', self.cli('status').stdout)
+        self.assertIn('2 more: narrow with --project or --since', self.cli('status').stdout)
+
+    def test_a_long_list_of_questions_and_of_running_work_says_where_the_rest_is(self):
+        team, _ = self.team()
+        for n in range(11):
+            self.ask(team, 'Question %d?' % n)
+        running = {self.task('pi', input='60')['id'] for _ in range(12)}
+        shown = ' '.join(self.cli('status').stdout.split())
+        self.assertIn('1 more: narrow with --project, or ask your agent for all (get_team_questions', shown)
+        self.assertIn('2 more: narrow with --project, or see agent-relay history tasks --status running (or queued)', shown)
+        self.assertNotIn('--since', shown)
+        listed = [json.loads(self.cli('history', 'tasks', '--status', status).stdout)['tasks'] for status in ('running', 'queued')]
+        self.assertEqual({task['id'] for tasks in listed for task in tasks}, running)
+
+    def test_a_question_is_shown_whole(self):
+        team, _ = self.team()
+        question = 'We have to choose a region for the demo. ' * 7 + 'Option A is Mumbai, option B is Frankfurt. Which one?'
+        self.ask(team, question)
+        self.assertEqual(self.status()['needsYou']['items'][0]['title'], question)
+        self.assertIn('option B is Frankfurt. Which one?', ' '.join(self.cli('status').stdout.split()))
+
+    def test_two_projects_with_one_name_are_told_apart(self):
+        other = self.root / 'other' / 'shop'
+        other.mkdir(parents=True)
+        subprocess.run(['/usr/bin/git', 'init', '-q', str(other)], check=True)
+        registry = self.a.folder / 'agents.json'
+        agents = json.loads(registry.read_text())
+        agents['agents'].append({'id': 'twin', 'command': '/bin/echo', 'cwd': str(other)})
+        self.a.stop()
+        registry.write_text(json.dumps(agents))
+        self.a.start()
+        self.task('codex')
+        ids = [self.task(agent)['projectId'] for agent in ('claude', 'twin')]
+        shown = self.cli('status').stdout.splitlines()
+        for project in ids:
+            self.assertIn('  shop (%s)' % project, shown)
+            self.assertIn('  shop', self.cli('status', '--project', project).stdout.splitlines())
+        self.assertIn('  blog', shown)
 
     def test_a_workflow_is_one_thing_and_says_which_step_failed(self):
         done, failed, running = (self.workflow(*agents) for agents in (('claude', 'claude'), ('claude', 'codex'), ('pi',)))
@@ -198,12 +245,53 @@ class StatusTest(unittest.TestCase):
         self.assertEqual(self.seen(), {'needsYou': set(), 'stuck': {failed}, 'running': {running}, 'done': {done}})
         stuck = self.status()['stuck']['items'][0]
         self.assertEqual((stuck['kind'], stuck['title'], stuck['agent']), ('workflow', 'nightly', 'codex'))
-        self.assertIn('s1', stuck['why'])
+        self.assertEqual(stuck['why'], 'step s1 failed')
         self.a.stop()
         self.a.start()
         self.assertEqual(self.seen(), {'needsYou': set(), 'stuck': {failed, running}, 'running': set(), 'done': {done}})
         whys = {item['id']: item['why'] for item in self.status()['stuck']['items']}
         self.assertEqual(whys[running], 'relay_restarted')
+
+    def test_a_failed_workflow_shows_the_reason_of_relay_and_no_text_of_its_worker(self):
+        whys = {}
+        for agent, fields in (('loud', {'input': 'PROMPT-TEXT'}), ('claude', {'failIfOutputMatches': '30'})):
+            run = self.workflow(agent, **fields)
+            ended = self.a.request('GET', '/v1/workflows/%s?waitMs=4000' % run)[1]
+            whys[agent] = next(item['why'] for item in self.status()['stuck']['items'] if item['id'] == run)
+            if agent == 'loud':
+                self.assertIn('STDERR-TEXT PROMPT-TEXT', ended['error'])
+        self.assertEqual(whys, {'loud': 'step s0 failed', 'claude': 'step s0 failed: output_matched_fail_pattern'})
+        self.assertNotIn('-TEXT', json.dumps(self.status()) + self.cli('status').stdout)
+
+    def test_a_workflow_that_just_started_is_never_stuck(self):
+        seen, started = set(), threading.Event()
+
+        def look():
+            while not started.is_set():
+                seen.update(item['why'] for item in self.status()['stuck']['items'])
+
+        lookers = [threading.Thread(target=look) for _ in range(3)]
+        for looker in lookers:
+            looker.start()
+        try:
+            for _ in range(20):
+                self.workflow('claude')
+        finally:
+            started.set()
+            for looker in lookers:
+                looker.join()
+        self.assertEqual(seen, set())
+
+    def test_every_workflow_of_the_window_is_counted(self):
+        folder = self.a.state / 'workflows-native'
+        folder.mkdir()
+        now = time.strftime('%Y-%m-%dT%H:%M:%S+00:00', time.gmtime())
+        for n in range(1100):
+            run = 'wf-%032x' % n
+            (folder / (run + '.json')).write_text(json.dumps({
+                'id': run, 'name': 'nightly', 'status': 'completed', 'createdAt': now, 'finishedAt': now, 'steps': []}))
+        for _ in range(2):
+            self.assertEqual(self.status()['done']['count'], 1100)
 
     def test_a_failed_team_task_needs_the_owner_once_and_a_closed_team_needs_nobody(self):
         for agent, why in (('codex', 'confirmed_failure'), ('slow', 'lost_contact')):
@@ -212,26 +300,31 @@ class StatusTest(unittest.TestCase):
             offer = answer['needsYou']['items'][0]
             self.assertEqual((offer['kind'], offer['agent'], offer['why'], offer['teamId']),
                              ('recovery_offer', agent, why, team))
+            self.assertIn('tell your agent', offer['next'])
             self.assertIn('/v1/teams/%s/recovery' % team, offer['next'])
             self.assertEqual((answer['needsYou']['count'], answer['stuck']['count']), (1, 0))
             self.post('/v1/teams/%s/close' % team, {})
             self.assertEqual(self.seen(), dict.fromkeys(GROUPS, set()))
 
-    def test_an_unanswered_blocker_and_a_worker_that_cannot_be_woken_are_stuck(self):
+    def test_a_lead_that_owes_an_answer_and_a_worker_that_cannot_be_woken_are_stuck(self):
         team, _ = self.team('asker')
         events = self.a.request('GET', '/v1/teams/' + team)[1]['team']['events']
-        blocker = next(event['id'] for event in events if event['kind'] == 'blocker')
+        asked = {event['kind']: event['id'] for event in events if event['kind'] in ('blocker', 'question')}
         quiet, _ = self.team('silent')
         assignment = self.a.request('GET', '/v1/teams/' + quiet)[1]['team']['assignments'][0]['id']
         self.post('/v1/teams/%s/messages' % quiet, {
-            'recipientId': 'writer', 'body': 'Use the other key', 'assignmentId': assignment})
+            'recipientId': 'writer', 'body': 'Use the other key', 'kind': 'question', 'assignmentId': assignment})
         stuck = {item['title']: item for item in self.status()['stuck']['items']}
         self.assertEqual({title: (item['agent'], item['why']) for title, item in stuck.items()}, {
             'The key is missing': ('asker', 'unanswered'),
+            'Which key is it?': ('asker', 'unanswered'),
             'Use the other key': ('silent', 'communication_none')})
-        self.assertEqual(stuck['The key is missing']['id'], blocker)
-        self.post('/v1/teams/%s/messages' % team, {
-            'recipientId': 'writer', 'body': 'It is in the vault', 'replyTo': blocker})
+        for title, kind in (('The key is missing', 'blocker'), ('Which key is it?', 'question')):
+            self.assertEqual((stuck[title]['kind'], stuck[title]['id']), (kind, asked[kind]))
+            self.assertIn('tell your agent the answer', stuck[title]['next'])
+        for request in asked.values():
+            self.post('/v1/teams/%s/messages' % team, {
+                'recipientId': 'writer', 'body': 'It is in the vault', 'replyTo': request})
         self.assertEqual([item['title'] for item in self.status()['stuck']['items']], ['Use the other key'])
 
     def test_policy_proposals_and_notices_wait_for_the_owner(self):
@@ -244,7 +337,7 @@ class StatusTest(unittest.TestCase):
         self.assertIn(waiting['policy_proposal']['id'], waiting['policy_proposal']['next'])
         self.assertEqual((waiting['notice']['title'], waiting['notice']['next']),
                          ('expiry_reminder', 'Review abandoned work before its snapshot expires'))
-        preferences = self.a.root / 'preferences.json'
+        preferences = self.a.folder / 'preferences.json'
         preferences.write_text(preferences.read_text().replace('"pending"', '"dismissed"'))
         claimed = self.post('/v1/inbox/claim', {'recipient': 'owner'})['items'][0]
         self.post('/v1/inbox/ack', {key: claimed[key] for key in ('surface', 'sourceId', 'id', 'receipt')} | {'recipient': 'owner'})
@@ -257,9 +350,35 @@ class StatusTest(unittest.TestCase):
         (self.a.state / 'workflows-native').mkdir()
         (self.a.state / 'workflows-native' / (broken + '.json')).write_text('{')
         answer = self.status()
-        self.assertEqual(answer['unreadable'], ['teams: file is not a database', 'workflow ' + broken])
+        self.assertEqual(answer['unreadable'], [
+            'teams: Error code 26: File opened that is not a database file', 'workflow ' + broken])
         self.assertEqual([item['id'] for item in answer['done']['items']], [task['id']])
         self.assertIn('cannot read teams', self.cli('status').stdout.splitlines()[0])
+        refused = self.status('?project=shop', 503)
+        self.assertEqual((refused['error'], refused['message']), ('project_store_unavailable', answer['unreadable'][0]))
+        store = self.a.state / 'teams.sqlite3'
+        store.rename(self.a.state / 'moved')
+        store.symlink_to(self.a.state / 'moved')
+        unreadable = self.status()['unreadable'][0]
+        self.assertIn('teams: Error code', unreadable)
+        self.assertNotIn(str(self.root), unreadable)
+
+    def test_a_locked_store_is_named_even_when_the_lock_ends_during_the_request(self):
+        team, _ = self.team('codex')
+        self.once(lambda answer: answer['needsYou']['count'])
+        locked = ['teams: Error code 5: The database file is locked']
+        db = self.lock_teams()
+        release = threading.Timer(3.5, db.execute, ('ROLLBACK',))
+        release.start()
+        answer = self.status()
+        release.cancel()
+        release.join()
+        if db.in_transaction:
+            db.execute('ROLLBACK')
+        self.assertEqual((answer['unreadable'], answer['needsYou']['count']), (locked, 0))
+        self.assertEqual(self.status()['needsYou']['items'][0]['teamId'], team)
+        self.lock_teams()
+        self.assertEqual(self.status('?project=shop', 503)['message'], locked[0])
 
     def test_workers_and_team_members_see_no_more_than_before(self):
         member = self.post('/v1/projects/%s/participants' % self.task('claude')['projectId'], {'participantId': 'm'})

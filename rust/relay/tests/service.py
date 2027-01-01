@@ -15,6 +15,7 @@ from remote_tasks import RemoteTaskTest
 from workspace import WorkspaceTest
 from projects import ProjectFoldersTest, ProjectsTest
 from project_participants import ProjectParticipantsTest
+from status import StatusTest
 import python_state
 from private_run import PrivateRun
 from python_state import PythonState

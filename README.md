@@ -114,7 +114,7 @@ what is done, under the project it belongs to. `agent-relay status --json`,
 
 - **Needs you**: open questions, recovery offers, policy proposals and unread notices.
 - **Stuck**: tasks and workflows that failed, timed out or were interrupted, blockers
-  without an answer, and messages to a worker that Relay cannot wake.
+  and questions to a lead without an answer, and messages to a worker that Relay cannot wake.
 - **Running**: queued and running work.
 - **Done**: completed tasks and workflows.
 

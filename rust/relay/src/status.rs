@@ -10,8 +10,22 @@ use std::{
 pub(crate) const WINDOW: &str = "72h";
 const LISTED: usize = 10;
 const TEXT_LIMIT: usize = 200;
+const QUESTION_LIMIT: usize = 2000;
 const WIDTH: usize = 80;
-const HEADINGS: [(&str, &str); 4] = [("needsYou", "Needs you"), ("stuck", "Stuck"), ("running", "Running"), ("done", "Done")];
+const ENDED_WORK: &str = "narrow with --project or --since, or see agent-relay history tasks";
+const HEADINGS: [(&str, &str, &str); 4] = [
+    ("needsYou", "Needs you", "narrow with --project, or ask your agent for all (get_team_questions for each team in list_teams)"),
+    ("stuck", "Stuck", ENDED_WORK),
+    ("running", "Running", "narrow with --project, or see agent-relay history tasks --status running (or queued)"),
+    ("done", "Done", ENDED_WORK),
+];
+const STEP_CODES: [&str; 5] = [
+    "workflow_cancelled",
+    "dependency_not_completed",
+    "task_evicted_from_the_relay_store",
+    "output_matched_fail_pattern",
+    "repeat_limit_reached",
+];
 
 struct Scope {
     since: DateTime<Utc>,
@@ -58,15 +72,15 @@ fn item(kind: &str, id: &str, project: Value, agent: Value, at: String) -> Value
 
 fn set(item: &mut Value, field: &str, text: Option<&str>) {
     if let Some(text) = text {
-        item[field] = json!(one_line(text));
+        item[field] = json!(one_line(text, TEXT_LIMIT));
     }
 }
 
-fn one_line(text: &str) -> String {
+fn one_line(text: &str, limit: usize) -> String {
     let words: Vec<&str> = text.split(|c: char| c.is_whitespace() || c.is_control()).filter(|word| !word.is_empty()).collect();
     let line = words.join(" ");
-    match line.char_indices().nth(TEXT_LIMIT) {
-        Some(_) => line.chars().take(TEXT_LIMIT - 1).chain(['…']).collect(),
+    match line.char_indices().nth(limit) {
+        Some(_) => line.chars().take(limit - 1).chain(['…']).collect(),
         None => line,
     }
 }
@@ -101,7 +115,10 @@ fn team_items(db: &Connection, sql: &str, params: impl rusqlite::Params, project
         let (kind, id, run): (String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
         let mut found = item(&kind, &id, json!(projects.get(&run)), json!(r.get::<_, Option<String>>(3)?), epoch(r.get(4)?));
         found["teamId"] = json!(run);
-        for (column, field) in [(5, "title"), (6, "why"), (7, "next")] {
+        if let Some(title) = r.get::<_, Option<String>>(5)? {
+            found["title"] = json!(one_line(&title, if kind == "question" { QUESTION_LIMIT } else { TEXT_LIMIT }));
+        }
+        for (column, field) in [(6, "why"), (7, "next")] {
             set(&mut found, field, r.get::<_, Option<String>>(column)?.as_deref());
         }
         Ok(found)
@@ -116,6 +133,7 @@ fn teams(state: &Path, since: DateTime<Utc>) -> rusqlite::Result<Teams> {
     }
     let db = crate::team_db::open_read(path)?;
     db.busy_timeout(std::time::Duration::from_secs(1))?;
+    db.execute_batch("BEGIN; SELECT 1 FROM sqlite_master")?;
     let has = |table| crate::projects::table_exists(&db, table);
     let since = since.timestamp() as f64;
     let mut found = Teams::default();
@@ -126,7 +144,8 @@ fn teams(state: &Path, since: DateTime<Utc>) -> rusqlite::Result<Teams> {
     let projects = crate::project_folders::run_projects(&db)?;
 
     let mut waiting = vec![
-        "SELECT 'question',e.id,e.run_id,e.actor,e.created,e.body,NULL,'answer_team_user_question, teamId '||e.run_id
+        "SELECT 'question',e.id,e.run_id,e.actor,e.created,e.body,NULL,
+                'tell your agent the answer (get_team_questions, answer_team_user_question, teamId '||e.run_id||')'
          FROM user_questions q JOIN events e ON e.id=q.event_id JOIN runs r ON r.id=e.run_id
          WHERE q.answer_event_id IS NULL AND r.closed=0",
     ];
@@ -134,7 +153,7 @@ fn teams(state: &Path, since: DateTime<Utc>) -> rusqlite::Result<Teams> {
     if offers {
         waiting.push(
             "SELECT 'recovery_offer',o.attempt_id,o.run_id,COALESCE(p.agent_id,a.worker),o.created,NULL,o.failure_reason,
-                    'POST /v1/teams/'||o.run_id||'/recovery with continue_once, pause or cancel'
+                    'tell your agent to continue it once, pause it or cancel it (POST /v1/teams/'||o.run_id||'/recovery)'
              FROM team_recovery_offers o JOIN runs r ON r.id=o.run_id JOIN attempts a ON a.id=o.attempt_id
              LEFT JOIN participants p ON p.run_id=o.run_id AND p.id=a.worker
              WHERE r.closed=0 AND (o.state='needs_owner' OR (o.state='paused' AND o.pause_reason IS NOT 'owner_paused'))",
@@ -150,10 +169,13 @@ fn teams(state: &Path, since: DateTime<Utc>) -> rusqlite::Result<Teams> {
     found.waiting = team_items(&db, &waiting.join(" UNION ALL "), [], &projects)?;
     found.blocked = team_items(
         &db,
-        "SELECT 'blocker',m.id,m.run_id,COALESCE(p.agent_id,m.actor),m.created,m.body,'unanswered','post_team_message, teamId '||m.run_id
+        "SELECT m.request_kind,m.id,m.run_id,COALESCE(p.agent_id,m.actor),m.created,m.body,'unanswered',
+                'tell your agent the answer (get_team_requests, post_team_message, teamId '||m.run_id||')'
          FROM runs r JOIN events m ON m.run_id=r.id LEFT JOIN participants p ON p.run_id=m.run_id AND p.id=m.actor
-         WHERE r.closed=0 AND r.updated>=?1 AND m.request_kind='blocker' AND m.created>=?1
-           AND NOT EXISTS(SELECT 1 FROM events a WHERE a.run_id=m.run_id AND a.reply_to=m.id)
+         WHERE r.closed=0 AND r.updated>=?1 AND m.created>=?1
+           AND (m.request_kind='blocker' OR (m.request_kind='question' AND m.recipient=r.lead))
+           AND m.id NOT IN (SELECT a.reply_to FROM runs o JOIN events a ON a.run_id=o.id
+                            WHERE o.closed=0 AND o.updated>=?1 AND a.reply_to IS NOT NULL)
          UNION ALL
          SELECT 'message',m.id,m.run_id,COALESCE(p.agent_id,d.recipient),w.created,m.body,json_extract(w.body,'$.reason'),NULL
          FROM runs r JOIN events w ON w.run_id=r.id AND w.kind='wake_blocked' CROSS JOIN events m ON m.id=json_extract(w.body,'$.eventId')
@@ -197,6 +219,13 @@ fn tasks(db: &Connection, filter: &str, scope: &Scope, workflows: &str, settled:
     Ok(group)
 }
 
+fn without_worker_text(error: &str) -> &str {
+    match error.split_once(": ") {
+        Some((step, text)) if step.starts_with("step ") && !STEP_CODES.contains(&text) => step,
+        _ => error,
+    }
+}
+
 fn workflow(run: &Value) -> Value {
     let status = run["status"].as_str().unwrap_or("");
     let at = ["finishedAt", "startedAt", "createdAt"].iter().find_map(|field| run[*field].as_str()).unwrap_or("");
@@ -213,8 +242,8 @@ fn workflow(run: &Value) -> Value {
         "completed" => {}
         "queued" | "running" => set(&mut found, "status", Some(status)),
         _ => {
-            set(&mut found, "why", run["error"].as_str().or(Some(status)));
-            set(&mut found, "next", Some("get_workflow to read it, resume_workflow to continue it"));
+            set(&mut found, "why", run["error"].as_str().map(without_worker_text).or(Some(status)));
+            set(&mut found, "next", Some("tell your agent to read or continue it (get_workflow, resume_workflow)"));
         }
     }
     found
@@ -228,10 +257,17 @@ pub(crate) fn answer(engine: &Engine, query: &BTreeMap<String, String>) -> (u16,
         return (400, json!({"error":"invalid_since","message":"since must be a time span such as 45m, 12h or 3d"}));
     };
     let mut unreadable = Vec::new();
-    let teams = teams(&engine.state_dir, since).unwrap_or_else(|e| {
-        unreadable.push(format!("teams: {e}"));
-        Teams::default()
-    });
+    let teams = match teams(&engine.state_dir, since) {
+        Ok(teams) => teams,
+        Err(e) => {
+            let store = format!("teams: {}", e.sqlite_error().map_or_else(|| e.to_string(), ToString::to_string));
+            if query.contains_key("project") {
+                return (503, json!({"error":"project_store_unavailable","message":store}));
+            }
+            unreadable.push(store);
+            Teams::default()
+        }
+    };
     let projects = match query.get("project") {
         None => None,
         Some(wanted) => {
@@ -304,7 +340,7 @@ pub(crate) fn answer(engine: &Engine, query: &BTreeMap<String, String>) -> (u16,
     let (active, queued) = engine.drain_counts();
     let waiting = |status: &str| intake.iter().filter(|entry| entry.status == status).count();
     let mut answer = json!({"active": active, "queued": queued, "durableQueued": waiting("queued"), "intakeAmbiguous": waiting("ambiguous")});
-    for ((field, _), group) in HEADINGS.iter().zip([needs_you, stuck, running, done]) {
+    for ((field, ..), group) in HEADINGS.iter().zip([needs_you, stuck, running, done]) {
         answer[*field] = group.listed(&teams.names);
     }
     for task in answer["stuck"]["items"].as_array_mut().into_iter().flatten().filter(|found| found["kind"] == "task") {
@@ -338,7 +374,11 @@ pub(crate) fn render(answer: &Value, window: &str) -> String {
     for store in answer["unreadable"].as_array().into_iter().flatten() {
         wrapped(&mut out, 0, &format!("Not complete, because Relay cannot read {}", store.as_str().unwrap_or("")));
     }
-    for (field, heading) in HEADINGS {
+    let listed = || HEADINGS.iter().filter_map(|(field, ..)| answer[field]["items"].as_array()).flatten();
+    let shares_its_name = |project: &Value| {
+        listed().any(|other| other["project"]["name"] == project["name"] && other["project"]["id"] != project["id"])
+    };
+    for (field, heading, rest) in HEADINGS {
         let group = &answer[field];
         let covered = if ["stuck", "done"].contains(&field) { format!(" in the last {window}") } else { String::new() };
         wrapped(&mut out, 0, &format!("{heading} ({}){covered}", group["count"]));
@@ -351,12 +391,14 @@ pub(crate) fn render(answer: &Value, window: &str) -> String {
             }
         }
         for (project, items) in projects {
-            wrapped(&mut out, 2, project["name"].as_str().unwrap_or("No project"));
+            let name = project["name"].as_str().unwrap_or("No project");
+            let id = project["id"].as_str().filter(|_| shares_its_name(project)).map(|id| format!(" ({id})"));
+            wrapped(&mut out, 2, &format!("{name}{}", id.unwrap_or_default()));
             items.into_iter().for_each(|item| describe(&mut out, item));
         }
         let more = group["count"].as_u64().unwrap_or(0).saturating_sub(items.len() as u64);
         if more > 0 {
-            wrapped(&mut out, 2, &format!("{more} more: narrow with --project or --since, or see agent-relay history tasks"));
+            wrapped(&mut out, 2, &format!("{more} more: {rest}"));
         }
     }
     out.trim_start().to_owned() + "\n"

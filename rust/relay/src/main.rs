@@ -135,13 +135,11 @@ enum Command {
         #[command(subcommand)]
         action: Session,
     },
-    /// Show what needs you, what is stuck, what runs and what is done
+    #[command(about = "Show what needs you, what is stuck, what runs and what is done")]
     Status {
-        /// Only this project, by its ID or exact name
-        #[arg(long)]
+        #[arg(long, help = "Only this project, by its ID or exact name")]
         project: Option<String>,
-        /// How far back stuck and done reach, such as 45m, 12h or 3d
-        #[arg(long, default_value = status::WINDOW)]
+        #[arg(long, default_value = status::WINDOW, help = "How far back stuck and done reach, such as 45m, 12h or 3d")]
         since: String,
         #[arg(long)]
         json: bool,
