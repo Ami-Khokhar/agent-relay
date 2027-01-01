@@ -7,6 +7,9 @@ use std::{
     time::Duration,
 };
 
+const CAUSE_LINES: usize = 3;
+const CAUSE_LINE_CHARS: usize = 300;
+
 fn parse_rfc3339_ms(s: Option<&str>) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(s?).ok().map(|dt| dt.timestamp_millis())
 }
@@ -88,6 +91,21 @@ fn sample_step_resources(engine: &Engine, tasks: &[(u16, Value)], prev: &Value) 
             "reason": "process_metrics_unavailable",
         })
     }
+}
+
+fn short_cause(task: &Value) -> String {
+    let error = task["error"].as_str().unwrap_or("");
+    if task["status"] == "timed_out" {
+        return error.lines().next().unwrap_or("").to_owned();
+    }
+    let output = task["output"].as_str().unwrap_or("");
+    let mut cause: Vec<String> = Vec::new();
+    for text in [error, output] {
+        let lines: Vec<&str> = text.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+        let last = &lines[lines.len().saturating_sub(CAUSE_LINES)..];
+        cause.extend(last.iter().map(|line| line.chars().take(CAUSE_LINE_CHARS).collect()));
+    }
+    cause.join("\n")
 }
 
 fn stamp() -> String {
@@ -472,6 +490,15 @@ pub fn run(engine: Arc<Engine>, run: Arc<Mutex<Value>>) {
                     let failure = tasks.iter().find(|(_, t)| {
                         matches!(t["status"].as_str().unwrap_or(""), "failed" | "timed_out")
                     });
+                    let outputs: Vec<&str> = tasks
+                        .iter()
+                        .map(|(_, t)| t["output"].as_str().unwrap_or(""))
+                        .collect();
+                    let output = if s["foreach"].is_array() {
+                        serde_json::to_string(&outputs).unwrap()
+                    } else {
+                        outputs[0].to_owned()
+                    };
                     let retries = s["_retries"].as_u64().unwrap_or(0);
                     if let Some((_, t)) = failure {
                         if retries < s["retries"].as_u64().unwrap_or(0).min(5) {
@@ -479,22 +506,14 @@ pub fn run(engine: Arc<Engine>, run: Arc<Mutex<Value>>) {
                             s["status"] = json!("ready");
                         } else {
                             s["status"] = json!("failed");
-                            s["error"] = t["error"].clone();
+                            s["output"] = json!(output);
+                            s["error"] = json!(short_cause(t));
                             s["errorDetail"] = t["error"].clone();
                         }
                     } else if tasks.iter().any(|(_, t)| t["status"] == "cancelled") {
                         s["status"] = json!("cancelled");
                         s["error"] = json!("task_cancelled");
                     } else {
-                        let outputs: Vec<String> = tasks
-                            .iter()
-                            .map(|(_, t)| t["output"].as_str().unwrap_or("").to_string())
-                            .collect();
-                        let output = if s["foreach"].is_array() {
-                            serde_json::to_string(&outputs).unwrap()
-                        } else {
-                            outputs[0].clone()
-                        };
                         s["output"] = json!(output);
                         let fail = s["failIfOutputMatches"]
                             .as_str()

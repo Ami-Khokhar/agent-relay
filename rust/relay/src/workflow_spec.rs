@@ -304,10 +304,62 @@ mod tests {
         );
     }
     #[test]
-    fn rejects_cycle_and_bad_reference() {
-        assert!(validate(&json!({"steps":[{"id":"a","agentId":"x","input":"x","needs":["b"]},{"id":"b","agentId":"x","input":"x","needs":["a"]}]})).is_err());
-        assert!(
-            validate(&json!({"steps":[{"id":"a","agentId":"x","input":"{{missing}}"}]})).is_err()
-        );
+    fn a_bad_workflow_is_refused_with_its_reason() {
+        let step = json!({"id":"a","agentId":"x","input":"x"});
+        let with = |changes: Value| {
+            let mut step = step.clone();
+            step.as_object_mut()
+                .unwrap()
+                .extend(changes.as_object().unwrap().clone());
+            json!({"steps":[{"id":"z","agentId":"x","input":"x"}, step]})
+        };
+        let many = |count: usize| {
+            (0..count)
+                .map(|n| json!({"id":format!("s{n}"),"agentId":"x","input":"x"}))
+                .collect::<Vec<_>>()
+        };
+        assert!(validate(&json!({"steps":many(MAX_STEPS)})).is_ok());
+        assert!(validate(&with(json!({"needs":["z"],"needsPolicy":"any","retries":5,"input":"{{z}}"}))).is_ok());
+        let cases = [
+            (json!([]), "workflow must be an object"),
+            (json!({"steps":[]}), "steps must be a non-empty array"),
+            (json!({"steps":[step], "bogus":1}), "Unknown workflow field: bogus"),
+            (json!({"steps":[step], "sessionId":""}), "invalid sessionId"),
+            (json!({"steps":["a"]}), "step must be an object"),
+            (json!({"steps":[step, step]}), "Duplicate step id: a"),
+            (json!({"steps":many(MAX_STEPS + 1)}), "steps exceeds limit of 64"),
+            (with(json!({"nope":1})), "Unknown step field: nope"),
+            (with(json!({"id":"a b"})), "invalid step id"),
+            (with(json!({"input":""})), "Step a requires input"),
+            (with(json!({"agentId":null})), "Step a requires agentId"),
+            (with(json!({"needs":"z"})), "invalid needs"),
+            (with(json!({"needs":["a"]})), "invalid or cyclic needs"),
+            (with(json!({"needs":["missing"]})), "unknown step missing"),
+            (with(json!({"needsPolicy":"any"})), "invalid needsPolicy"),
+            (with(json!({"needs":["z"],"needsPolicy":"some"})), "invalid needsPolicy"),
+            (with(json!({"foreach":[]})), "invalid foreach"),
+            (with(json!({"foreach":vec!["x"; MAX_FOREACH + 1]})), "foreach exceeds limit of 32"),
+            (with(json!({"foreach":["x", 1]})), "invalid foreach item"),
+            (with(json!({"retries":6})), "invalid retries"),
+            (with(json!({"timeoutMs":0})), "invalid timeoutMs"),
+            (with(json!({"failIfOutputMatches":"["})), "regex parse error"),
+            (with(json!({"repeat":{"max":11,"untilOutputMatches":"x"}})), "invalid repeat"),
+            (with(json!({"repeat":{"max":2}})), "missing repeat pattern"),
+            (with(json!({"repeat":{"max":2,"untilOutputMatches":"x"},"foreach":["x"]})), "invalid repeat"),
+            (with(json!({"input":"{{missing}}"})), "invalid template reference: missing"),
+            (with(json!({"input":"{{z}}"})), "invalid template reference: z"),
+            (with(json!({"input":"{{item}}"})), "invalid template reference: item"),
+            (with(json!({"input":"{{z"})), "malformed placeholder"),
+            (
+                json!({"steps":[
+                    {"id":"a","agentId":"x","input":"x","needs":["b"]},
+                    {"id":"b","agentId":"x","input":"x","needs":["a"]}]}),
+                "dependency cycle",
+            ),
+        ];
+        for (spec, reason) in cases {
+            let refusal = validate(&spec).unwrap_err();
+            assert!(refusal.contains(reason), "{reason}: {refusal}");
+        }
     }
 }

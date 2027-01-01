@@ -779,6 +779,11 @@ pub fn route(
                 return (400, err("invalid_wait", &message));
             }
         }
+        if let Some(id) = query.get("step") {
+            if !run.lock().unwrap()["steps"].as_array().is_some_and(|steps| steps.iter().any(|s| s["id"] == *id)) {
+                return (404, err("not_found", "Step not found"));
+            }
+        }
         let wait_ms = (path.ends_with("/wait") || query.contains_key("waitMs")).then(|| {
             query
                 .get("waitMs")
@@ -802,9 +807,6 @@ pub fn route(
         if let Some(id) = query.get("step") {
             if let Some(steps) = v["steps"].as_array_mut() {
                 steps.retain(|s| s["id"] == *id);
-                if steps.is_empty() {
-                    return (404, err("not_found", "Step not found"));
-                }
             }
         }
         let mut view = public(&v, true, query.get("view").is_some_and(|s| s == "summary"));
