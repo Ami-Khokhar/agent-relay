@@ -29,6 +29,7 @@ import time
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'test'))
@@ -368,9 +369,7 @@ class BoardParity(unittest.TestCase):
 
     def test_the_board_is_served_like_python(self):
         agent = {'id': 'echo', 'command': 'x'}
-        python, native = Relay(agent), NativeRelay(agent)
-        for relay in (python, native):
-            self.addCleanup(relay.close)
+        python, native = (start_relay(self, kind, agent) for kind in (Relay, NativeRelay))
         paths = ('/board', '/board/', '/board/index.html', '/board/board.css', '/board/board.js',
                  '/board/?x=1&x=2', '/board/missing', '/board/../server.py', '/board/%2e%2e/server.py',
                  '/board//etc/passwd')
@@ -539,12 +538,30 @@ class NativeRelay(Relay):
         raise RuntimeError('relay did not start')
 
 
+def start_relay(test, kind, document, **kwargs):
+    relay = kind(document, **kwargs)
+    test.addCleanup(relay.close)
+    return relay
+
+
 class RegistryParity(unittest.TestCase):
     def pair(self, document, **kwargs):
-        relays = [Relay(document, **kwargs), NativeRelay(document, **kwargs)]
-        for relay in relays:
-            self.addCleanup(relay.close)
-        return relays
+        return [start_relay(self, kind, document, **kwargs) for kind in (Relay, NativeRelay)]
+
+    def test_a_relay_is_stopped_when_its_partner_cannot_start(self):
+        started, wait_ready = [], Relay._wait_ready
+
+        def remember(relay):
+            started.append(relay)
+            wait_ready(relay)
+
+        case = RegistryParity()
+        with patch.object(Relay, '_wait_ready', remember), patch(__name__ + '.BINARY', '/usr/bin/false'):
+            with self.assertRaisesRegex(RuntimeError, 'relay exited'):
+                case.pair({'id': 'echo', 'command': 'x'})
+        self.addCleanup(started[0].close)
+        case.doCleanups()
+        self.assertIsNotNone(started[0].proc.poll(), 'the Python relay is still running')
 
     def registry(self):
         tmp = tempfile.TemporaryDirectory()
