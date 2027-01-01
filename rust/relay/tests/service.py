@@ -702,6 +702,9 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(steps['dependent']['taskIds'], [])
 
     def test_python_preferences_enforce_timeout_and_concurrency(self):
+        self.env['AGENT_RELAY_MAX_ACTIVE'] = '2'
+        self.stop()
+        self.start()
         self.set_python_policy({'concurrency': 1, 'timeoutMs': 500})
         self.assertEqual(self.request('POST', '/v1/tasks',
                                      {'agentId': 'slow', 'input': 'x', 'timeoutMs': 501})[0], 400)
