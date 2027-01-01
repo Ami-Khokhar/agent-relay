@@ -20,6 +20,8 @@ ARTIFACTS = 'com.agent-relay.native.artifacts' if SERVICE == 'com.agent-relay.na
 
 
 class ArtifactUpdate(unittest.TestCase):
+    one_at_a_time = True
+
     @contextlib.contextmanager
     def installed(self):
         artifact = artifactd_binary()

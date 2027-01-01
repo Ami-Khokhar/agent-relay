@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import random
 import shutil
 import signal
 import socket
@@ -103,15 +104,11 @@ def clean_up_after(run, session):
 
 def free_port():
     while True:
-        with socket.socket() as sock:
-            sock.bind(('127.0.0.1', 0))
-            port = sock.getsockname()[1]
-        if port not in handed_out:
-            handed_out.add(port)
+        port = random.randrange(20000, 32000)
+        with contextlib.suppress(OSError), socket.socket() as sock:
+            sock.bind(('127.0.0.1', port))
+            (Path(os.environ[RUN]) / 'ports' / str(port)).mkdir(parents=True)
             return port
-
-
-handed_out = set()
 
 
 def call(url, method, path, body=None, token=None, headers=None, timeout=10):

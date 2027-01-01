@@ -32,7 +32,7 @@ python3 scripts/verify.py native
 and skills still name live paths and symbols, and runs small tests of this
 script and of stored preferences. The second selects a case by substring. The
 third runs the whole teams group. `native` needs a checkout-local debug binary
-and runs a short parity/service smoke; `-k` selects one native case. Combine
+and runs a short smoke; `-k` selects native cases by name. Combine
 Python groups and paths in one call. For inbox, claim, lease or
 acknowledgement changes, run the
 [message delivery model](../.agents/skills/verify-message-delivery/SKILL.md).
@@ -129,17 +129,17 @@ Python checks are not the first step for a Rust-only internal change, but they
 stay required when the change touches what Python still owns or shares:
 
 - Python runtime surfaces (`src/*.py`): `python3 scripts/verify.py fast` plus
-  the owning group, and `python3 scripts/ci_tests.py` before a PR.
+  the owning group, and `python3 scripts/python_suite.py` before a PR.
 - Shared contracts: a team MCP tool is defined twice until Python is removed.
   Rust reads `rust/relay/src/team_schemas.json`, and Python keeps its own list
   in `src/mcp_server.py`.
-- Native parity and service behavior: `python3 scripts/verify.py native`,
-  `python3 rust/relay/tests/parity.py` and `python3 rust/relay/tests/service.py`
-  exercise the fresh checkout-local binary through its public surface. These
-  need the build above with `CARGO_TARGET_DIR=$PWD/rust/relay/target` (or
-  `AGENT_RELAY_NATIVE_BIN` pointing at the fresh binary). `helper.py` in that
-  folder gives each run a private home and ends what it leaves. They do not need
-  `src/`, except the tests of the checkout updater.
+- Behavior of the built relay: `python3 scripts/verify.py native` builds it and
+  runs a few quick tests. `python3 scripts/ci_tests.py` runs every test in
+  `rust/relay/tests` in parallel against the debug build, or against `--binary PATH`.
+  It takes file names and `-k TEXT`, prints the slowest tests, and fails when a
+  file there ran no test. `helper.py` in that folder gives each run a private home
+  and ends what it leaves. These tests do not need `src/`, except the tests of the
+  checkout updater.
 - CI gates on every PR: Ruff, `verify.py fast`, the page tests and the full
   Python suite, plus the Cargo suites for touched crates. A Rust-only change
   still owes the gates CI selects for its paths.
@@ -164,7 +164,7 @@ reviewer can judge the evidence.
 | updates | `src/safe_update.py`, `update_staging.py`, `update_transaction.py`, `release_identity.py`, `release_discovery.py` | `test_update_staging`, `test_update_transaction`, `test_update_activation`, `test_safe_update`, `test_release_discovery` |
 | artifacts | `src/artifact_server.py`, `artifact_store.py`, `artifact_cli.py` | `test_artifacts`, `test_artifact_core`, `test_artifact_cli`, `test_artifact_web` |
 | artifactd | `rust/` | `cargo test --locked --manifest-path rust/Cargo.toml`, `node --test test/*.test.cjs` for the pages in `rust/src/web/` |
-| native relay | `rust/relay/` | `cargo test --locked --manifest-path rust/relay/Cargo.toml`, `python3 rust/relay/tests/parity.py`, `python3 rust/relay/tests/service.py`, `python3 scripts/verify.py native` |
+| native relay | `rust/relay/` | `cargo test --locked --manifest-path rust/relay/Cargo.toml`, `python3 scripts/verify.py native`, `python3 scripts/ci_tests.py` |
 
 The map names starting points. When a change spans a contract, test both sides.
 For example, run `python3 scripts/verify.py core mcp` for a new task field, or `python3 scripts/verify.py delivery` for the unified owner inbox.
@@ -177,10 +177,11 @@ and [artifacts](artifacts.md) for the corresponding operational contracts.
 git diff --check
 git diff --cached --check
 python3 scripts/ci_tests.py
+python3 scripts/python_suite.py
 ```
 
-`python3 scripts/ci_tests.py` is the parallel full Python suite. It uses four
-subprocess slots by default. Use `--jobs 2` on constrained machines.
+`python3 scripts/python_suite.py` is the parallel suite of the Python service.
+Both use four processes by default. Use `--jobs 2` on constrained machines.
 `python3 -m unittest discover -s test -p 'test_*.py'` is the serial equivalent.
 Run `node --test test/*.test.cjs` with Node 20+ for the console and review pages.
 On Python 3.12+ append to the serial command `--durations 15`

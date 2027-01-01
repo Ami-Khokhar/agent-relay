@@ -38,13 +38,7 @@ PATH_TOKEN_RE = re.compile(
 SYMBOL_RE = re.compile(r"\b([A-Za-z_][\w]*)\.([A-Za-z_][\w]*)\b")
 SKIP_LINK_PREFIXES = ("http://", "https://", "mailto:")
 NATIVE_BUILD = "cargo build --locked --manifest-path rust/relay/Cargo.toml"
-NATIVE_SMOKE = (
-    ("rust/relay/tests/parity.py", "live_and_offline"),
-    ("rust/relay/tests/service.py", "auth_and_public_status"),
-    ("rust/relay/tests/service.py", "echo_and_idempotency"),
-    ("rust/relay/tests/service.py", "named_sessions"),
-    ("rust/relay/tests/compat_698.py", "team_compat_698"),
-)
+NATIVE_SMOKE = ("live_and_offline", "auth_and_public_status", "echo_and_idempotency", "named_sessions", "team_compat_698")
 
 
 def doc_files(root):
@@ -181,44 +175,10 @@ def run_native(pattern):
     binary = prepare_native_binary()
     if binary is None:
         return 1
-    env = {
-        **os.environ,
-        "AGENT_RELAY_NATIVE_BIN": str(binary),
-        "CARGO_TARGET_DIR": str(binary.parents[1]),
-    }
-    failed = 0
-    matched = 0
-    files = []
-    for relative, default_filter in NATIVE_SMOKE:
-        if relative not in files:
-            files.append(relative)
-        if pattern:
-            continue
-        command = [sys.executable, str(ROOT / relative), "-k", default_filter]
-        result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True)
-        sys.stdout.write(result.stdout)
-        sys.stderr.write(result.stderr)
-        if "Ran 0 tests" in result.stderr or "NO TESTS RAN" in result.stderr:
-            print(f"no native tests matched {default_filter} in {relative}", file=sys.stderr)
-            failed = 1
-        elif result.returncode:
-            failed = 1
-        else:
-            matched += 1
-    if pattern:
-        for relative in files:
-            command = [sys.executable, str(ROOT / relative), "-k", pattern]
-            result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True)
-            sys.stdout.write(result.stdout)
-            sys.stderr.write(result.stderr)
-            if result.returncode == 0 and "Ran 0 tests" not in result.stderr and "NO TESTS RAN" not in result.stderr:
-                matched += 1
-            elif result.returncode not in (0, 5):
-                failed = 1
-        if not matched:
-            print(f"no native tests matched {pattern!r}", file=sys.stderr)
-            return 1
-    return failed
+    command = [sys.executable, str(ROOT / "scripts/ci_tests.py"), "--binary", str(binary)]
+    for name in [pattern] if pattern else NATIVE_SMOKE:
+        command += ["-k", name]
+    return subprocess.run(command, cwd=ROOT, env={**os.environ, "CARGO_TARGET_DIR": str(binary.parents[1])}).returncode
 
 
 def modules(target):

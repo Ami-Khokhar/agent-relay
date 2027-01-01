@@ -19,6 +19,8 @@ cargo test --locked --manifest-path rust/relay/Cargo.toml --test connectivity_e2
 To run those tests, remove `-- --list`. Cargo test filters match substrings.
 After building the relay, run a native MCP integration test with
 `python3 rust/relay/tests/service.py -k modern_mcp_skills_embedded_bytes`.
+`python3 scripts/ci_tests.py` runs all Python files in `rust/relay/tests` against the
+built binary, and `python3 scripts/ci_tests.py sandbox` runs one of them.
 
 For `artifactd`, list unit tests or integration tests separately:
 

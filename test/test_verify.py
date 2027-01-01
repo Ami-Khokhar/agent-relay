@@ -227,7 +227,7 @@ class DeliveryModelScriptTests(unittest.TestCase):
 
 class ParallelDiscoveryTests(unittest.TestCase):
     def test_one_failing_module_fails_the_run_and_siblings_run_once(self):
-        source = Path(__file__).resolve().parents[1] / "scripts" / "ci_tests.py"
+        source = Path(__file__).resolve().parents[1] / "scripts" / "python_suite.py"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             script = root / "scripts" / source.name
@@ -249,6 +249,43 @@ class ParallelDiscoveryTests(unittest.TestCase):
             self.assertIn("AssertionError: intentional", result.stdout)
             for name in ("first", "second"):
                 self.assertEqual(result.stdout.splitlines().count(f"ran {name}"), 1)
+
+
+class RelayRunnerTests(unittest.TestCase):
+    def run_tests(self, *args, **files):
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "scripts" / "ci_tests.py"
+            tests = Path(directory) / "rust/relay/tests"
+            script.parent.mkdir()
+            tests.mkdir(parents=True)
+            shutil.copy(Path(__file__).resolve().parents[1] / "scripts" / "ci_tests.py", script)
+            (tests / "helper.py").write_text("from pathlib import Path\nBINARY = Path(__file__)\n", encoding="utf-8")
+            for name, body in files.items():
+                (tests / f"{name}.py").write_text(
+                    f"import unittest\nclass Check(unittest.TestCase):\n    def test_{name}(self):\n        {body}\n",
+                    encoding="utf-8")
+            return subprocess.run([sys.executable, str(script), "--jobs", "2", *args], capture_output=True, text=True,
+                                  timeout=60)
+
+    def test_every_file_runs_and_a_failure_is_shown_and_fails_the_run(self):
+        good = self.run_tests(first="pass", second="pass")
+        self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
+        self.assertIn("2 tests in", good.stdout)
+        bad = self.run_tests(first="pass", second="self.fail('intentional')")
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("AssertionError: intentional", bad.stdout)
+        self.assertIn("FAILED second.Check.test_second", bad.stdout)
+
+    def test_a_file_or_a_name_without_a_test_that_runs_fails_the_run(self):
+        hidden = "pass\ndel Check"
+        for files, args, reason in (({"first": "pass", "hidden": hidden}, (), "no test ran for: hidden"),
+                                    ({"first": "pass"}, ("absent",), "no such test file: absent"),
+                                    ({"first": "pass"}, ("-k", "absent"), "no test ran for: absent"),
+                                    ({"first": "self.skipTest('not here')"}, (), "0 tests in")):
+            with self.subTest(reason=reason):
+                result = self.run_tests(*args, **files)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(reason, result.stdout + result.stderr)
 
 
 class NativeFreshnessTests(unittest.TestCase):

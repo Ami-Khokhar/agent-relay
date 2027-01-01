@@ -1,24 +1,5 @@
 #!/usr/bin/env python3
 """Integration tests for the native relay service (build agent-relay first)."""
-from update_state import UpdateState
-from revision_build import RevisionBuild
-from native_update import NativeUpdate, NativeUpdateRegressions
-from artifact_update import ArtifactUpdate
-from release_rehearsal import ReleaseRehearsal
-from release_updates import ReleaseUpdates
-from signed_publish import SignedPublish
-from update_flow import UpdateFlow, run_on_terminal
-from events import EventServiceTest
-from peers import DeviceTrustTest
-from delivery_peers import DurableDeliveryTest
-from remote_tasks import RemoteTaskTest
-from workspace import WorkspaceTest
-from projects import ProjectFoldersTest, ProjectsTest
-from project_participants import ProjectParticipantsTest
-from status import StatusTest
-import python_state
-from private_run import PrivateRun
-from python_state import PythonState
 import base64
 import json
 import sqlite3
@@ -39,6 +20,8 @@ import unittest
 from helper import (BINARY as BIN, ROOT, TOKEN, Artifactd, Relay, Teams, close_admission, copy_python_state, free_port,
                     owned_worktree, send_json, start_http_server, stop_http_server)
 from failed_claim_cases import FailedClaimCases
+import python_state
+from update_flow import run_on_terminal
 
 
 def outcome_cursor_payload(cursor):

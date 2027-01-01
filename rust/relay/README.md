@@ -9,10 +9,10 @@ From this directory:
 ```sh
 cargo build --locked
 cargo test --locked
-python3 tests/parity.py
+python3 ../../scripts/ci_tests.py
 ```
 
-The parity test expects Python and a working Cargo build at `target/debug/agent-relay`. It exercises selected live API calls, offline inspection, worker-context refusal, MCP tool listing, task delegation, and bound-worker MCP.
+`ci_tests.py` needs Python and the debug build. It runs every Python test in `tests/` against that build.
 
 ## Set up from the native package
 

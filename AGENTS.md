@@ -23,7 +23,7 @@ substitute for a type, test, or lint.
 | Inbox and delivery | `rust/relay/src/delivery.rs` | `src/delivery.py`, `src/inbox_cli.py` | `cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay delivery::` and `python3 scripts/verify.py delivery` |
 | Artifacts | `artifactd` in `rust/src/`, and relay tools in `rust/relay/src/artifact_tools.rs` | `src/artifact_*.py` | `cargo test --locked --manifest-path rust/Cargo.toml`, `python3 scripts/verify.py artifacts` and `node --test test/*.test.cjs` |
 | Console | `rust/relay/src/console_server.rs`, `rust/relay/src/console_data.rs`, `rust/relay/src/web/console/` | `src/owner_console.py` | `python3 rust/relay/tests/console.py`, `python3 scripts/verify.py doorway` and `node --test test/*.test.cjs` |
-| Doorway | `rust/relay/src/doorway_server.rs`, `rust/relay/src/doorway_dispatch.rs` | `src/cloud_doorway.py`, `src/doorway_poll.py` | `python3 rust/relay/tests/parity.py -k DoorwayMcp` and `python3 scripts/verify.py doorway` |
+| Doorway | `rust/relay/src/doorway_server.rs`, `rust/relay/src/doorway_dispatch.rs` | `src/cloud_doorway.py`, `src/doorway_poll.py` | `python3 rust/relay/tests/doorway_mcp.py` and `python3 scripts/verify.py doorway` |
 | Install and uninstall | `rust/relay/src/install.rs`; service text in `service_definition.rs`, launchd and systemd in `service_manager.rs` | — | `python3 rust/relay/tests/service_install.py` and `cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay service_`; the `install` job runs `rust/relay/tests/real_install.py` on a throwaway Linux and macOS machine |
 | Updater | `rust/relay/src/release_*.rs` | `src/safe_update.py`, `src/update_*.py` | `cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay release_activation::` and `python3 scripts/verify.py updates` |
 
@@ -61,8 +61,9 @@ Cutover state lives in [decisions](docs/decisions.md) (`D079`, `D080`,
    `python3 scripts/verify.py native` and the owning Rust tests from the table.
 3. Cover the change with a failing behavior test. Run the owning group after
    editing, for example `python3 scripts/verify.py src/teams.py`.
-4. Before shipping run `python3 scripts/ci_tests.py` and `git diff --check`.
-   Record skips, platform limits and the actual results.
+4. Before shipping run `git diff --check`, and the full tests of what you changed:
+   `python3 scripts/ci_tests.py` for the Rust relay, `python3 scripts/python_suite.py`
+   for Python. Record skips, platform limits and the actual results.
 
 Coding agents working in this repository should use
 [verify-work](.agents/skills/verify-work/SKILL.md) to judge whether a change is good,
