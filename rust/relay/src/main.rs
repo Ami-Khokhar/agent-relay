@@ -43,6 +43,7 @@ mod output_store;
 mod owner_tools;
 mod preferences;
 mod preferences_cli;
+mod projects;
 mod release_abort;
 mod release_activation;
 mod release_checkout;
