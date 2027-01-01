@@ -59,31 +59,56 @@ fn db(write: bool) -> Result<Option<Connection>, String> {
     tx.commit().map_err(|e| e.to_string())?;
     Ok(Some(c))
 }
-fn team_items(c: &Connection, handle: &str, limit: Option<u64>) -> Result<Vec<Value>, String> {
+fn team_items(
+    c: &Connection,
+    handle: &str,
+    limit: Option<u64>,
+    claimable_at: Option<f64>,
+) -> Result<Vec<Value>, String> {
     // One conclusion set for the pending rows: a correlated EXISTS scanned every event per delivery.
-    // Peek only needs the oldest `limit` team rows; claim still walks every pending row.
-    let sql = if limit.is_some() {
-        "SELECT e.id,e.thread_id,e.actor,e.body,e.created,e.kind,e.run_id,e.assignment_id,d.receipt,d.lease_until, c.thread_id IS NOT NULL FROM deliveries d JOIN events e ON e.id=d.event_id LEFT JOIN (SELECT DISTINCT run_id, thread_id FROM events WHERE kind='conclusion' AND thread_id IS NOT NULL) c ON c.run_id=e.run_id AND c.thread_id=e.thread_id WHERE d.recipient=?1 AND d.acknowledged IS NULL ORDER BY e.created, e.id LIMIT ?2"
-    } else {
-        "SELECT e.id,e.thread_id,e.actor,e.body,e.created,e.kind,e.run_id,e.assignment_id,d.receipt,d.lease_until, c.thread_id IS NOT NULL FROM deliveries d JOIN events e ON e.id=d.event_id LEFT JOIN (SELECT DISTINCT run_id, thread_id FROM events WHERE kind='conclusion' AND thread_id IS NOT NULL) c ON c.run_id=e.run_id AND c.thread_id=e.thread_id WHERE d.recipient=?1 AND d.acknowledged IS NULL ORDER BY e.seq"
+    let sql = match (limit.is_some(), claimable_at.is_some()) {
+        (true, true) => "SELECT e.id,e.thread_id,e.actor,e.body,e.created,e.kind,e.run_id,e.assignment_id,d.receipt,d.lease_until, c.thread_id IS NOT NULL FROM deliveries d JOIN events e ON e.id=d.event_id LEFT JOIN (SELECT DISTINCT run_id, thread_id FROM events WHERE kind='conclusion' AND thread_id IS NOT NULL) c ON c.run_id=e.run_id AND c.thread_id=e.thread_id WHERE d.recipient=?1 AND d.acknowledged IS NULL AND (d.receipt IS NULL OR d.lease_until<=?2) ORDER BY e.created, e.id LIMIT ?3",
+        (false, true) => "SELECT e.id,e.thread_id,e.actor,e.body,e.created,e.kind,e.run_id,e.assignment_id,d.receipt,d.lease_until, c.thread_id IS NOT NULL FROM deliveries d JOIN events e ON e.id=d.event_id LEFT JOIN (SELECT DISTINCT run_id, thread_id FROM events WHERE kind='conclusion' AND thread_id IS NOT NULL) c ON c.run_id=e.run_id AND c.thread_id=e.thread_id WHERE d.recipient=?1 AND d.acknowledged IS NULL AND (d.receipt IS NULL OR d.lease_until<=?2) ORDER BY e.seq",
+        (true, false) => "SELECT e.id,e.thread_id,e.actor,e.body,e.created,e.kind,e.run_id,e.assignment_id,d.receipt,d.lease_until, c.thread_id IS NOT NULL FROM deliveries d JOIN events e ON e.id=d.event_id LEFT JOIN (SELECT DISTINCT run_id, thread_id FROM events WHERE kind='conclusion' AND thread_id IS NOT NULL) c ON c.run_id=e.run_id AND c.thread_id=e.thread_id WHERE d.recipient=?1 AND d.acknowledged IS NULL ORDER BY e.created, e.id LIMIT ?2",
+        (false, false) => "SELECT e.id,e.thread_id,e.actor,e.body,e.created,e.kind,e.run_id,e.assignment_id,d.receipt,d.lease_until, c.thread_id IS NOT NULL FROM deliveries d JOIN events e ON e.id=d.event_id LEFT JOIN (SELECT DISTINCT run_id, thread_id FROM events WHERE kind='conclusion' AND thread_id IS NOT NULL) c ON c.run_id=e.run_id AND c.thread_id=e.thread_id WHERE d.recipient=?1 AND d.acknowledged IS NULL ORDER BY e.seq",
     };
+    let t = claimable_at.unwrap_or_else(now);
     let mut s = c.prepare(sql).map_err(|e| e.to_string())?;
     let map_row = |r: &rusqlite::Row| {
         let id: String = r.get(0)?;
         let thread: Option<String> = r.get(1)?;
         let receipt: Option<String> = r.get(8)?;
         let until: Option<f64> = r.get(9)?;
-        Ok(json!({"surface":"team","id":id,"threadId":thread,"replyTo":if thread.as_deref()==Some(&id) {None} else {thread.clone()},"author":r.get::<_,String>(2)?,"body":r.get::<_,String>(3)?,"created":r.get::<_,f64>(4)?,"recipients":[handle],"kind":r.get::<_,String>(5)?,"context":{"teamId":r.get::<_,String>(6)?,"assignmentId":r.get::<_,Option<String>>(7)?},"status":if r.get::<_,bool>(10)? {"concluded"} else {"open"},"state":if receipt.is_some() && until.unwrap_or(0.0)>now() {"claimed"} else {"pending"}}))
+        Ok(json!({"surface":"team","id":id,"threadId":thread,"replyTo":if thread.as_deref()==Some(&id) {None} else {thread.clone()},"author":r.get::<_,String>(2)?,"body":r.get::<_,String>(3)?,"created":r.get::<_,f64>(4)?,"recipients":[handle],"kind":r.get::<_,String>(5)?,"context":{"teamId":r.get::<_,String>(6)?,"assignmentId":r.get::<_,Option<String>>(7)?},"status":if r.get::<_,bool>(10)? {"concluded"} else {"open"},"state":if receipt.is_some() && until.unwrap_or(0.0)>t {"claimed"} else {"pending"}}))
     };
-    let rows = if let Some(limit) = limit {
-        s.query_map(params![handle, limit], map_row)
-    } else {
-        s.query_map([handle], map_row)
+    let rows = match (limit, claimable_at) {
+        (Some(limit), Some(at)) => s.query_map(params![handle, at, limit], map_row),
+        (None, Some(at)) => s.query_map(params![handle, at], map_row),
+        (Some(limit), None) => s.query_map(params![handle, limit], map_row),
+        (None, None) => s.query_map([handle], map_row),
     }
     .map_err(|e| e.to_string())?;
     rows.collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())
 }
+fn claim_at(
+    c: &Connection,
+    team: &str,
+    id: &str,
+    handle: &str,
+    lease: u64,
+    t: f64,
+) -> Result<Option<String>, String> {
+    let receipt = uuid::Uuid::new_v4().simple().to_string();
+    let n = c
+        .execute(
+            "UPDATE deliveries SET receipt=?1,lease_until=?2,ack_receipt=NULL WHERE event_id=?3 AND recipient=?4 AND acknowledged IS NULL AND (receipt IS NULL OR lease_until<=?5) AND EXISTS(SELECT 1 FROM events WHERE id=deliveries.event_id AND run_id=?6)",
+            params![receipt, t + lease as f64, id, handle, t, team],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok((n > 0).then_some(receipt))
+}
+#[cfg(test)]
 fn claim(
     c: &Connection,
     team: &str,
@@ -91,10 +116,7 @@ fn claim(
     handle: &str,
     lease: u64,
 ) -> Result<Option<String>, String> {
-    let receipt = uuid::Uuid::new_v4().simple().to_string();
-    let t = now();
-    let n=c.execute("UPDATE deliveries SET receipt=?1,lease_until=?2,ack_receipt=NULL WHERE event_id=?3 AND recipient=?4 AND acknowledged IS NULL AND (receipt IS NULL OR lease_until<=?5) AND EXISTS(SELECT 1 FROM events WHERE id=deliveries.event_id AND run_id=?6)",params![receipt,t+lease as f64,id,handle,t,team]).map_err(|e|e.to_string())?;
-    Ok((n > 0).then_some(receipt))
+    claim_at(c, team, id, handle, lease, now())
 }
 fn finish(
     c: &Connection,
@@ -114,6 +136,86 @@ fn finish(
     }
     c.execute("UPDATE deliveries SET receipt=NULL,lease_until=NULL WHERE event_id=?1 AND recipient=?2 AND acknowledged IS NULL AND receipt=?3 AND lease_until>?4 AND EXISTS(SELECT 1 FROM events WHERE id=deliveries.event_id AND run_id=?5)",params![id,handle,receipt,t,team]).map(|n|n>0).map_err(|e|e.to_string())
 }
+fn sort_items(items: &mut [Value]) {
+    items.sort_by(|a, b| {
+        a["created"]
+            .as_f64()
+            .unwrap_or(0.0)
+            .total_cmp(&b["created"].as_f64().unwrap_or(0.0))
+            .then_with(|| a["surface"].as_str().cmp(&b["surface"].as_str()))
+            .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
+    });
+}
+fn claim_items_in_tx(
+    c: Option<&mut Connection>,
+    h: &str,
+    limit: u64,
+    lease: u64,
+    artifact_items: Vec<Value>,
+    mut claim_artifact: impl FnMut(&str, &str, u64) -> Result<Option<String>, String>,
+) -> Result<Vec<Value>, String> {
+    let mut tx = match c {
+        Some(conn) => Some(
+            conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| e.to_string())?,
+        ),
+        None => None,
+    };
+    let t = now();
+    let mut items = if let Some(tx) = tx.as_deref() {
+        team_items(tx, h, Some(limit), Some(t))?
+    } else {
+        vec![]
+    };
+    items.extend(artifact_items);
+    sort_items(&mut items);
+    let mut out = Vec::new();
+    for mut item in items {
+        let team = item["surface"] == "team";
+        let source = item["context"][if team { "teamId" } else { "slug" }]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        let id = item["id"].as_str().unwrap_or("").to_string();
+        item["sourceId"] = json!(source);
+        if item["state"] != "pending" {
+            continue;
+        }
+        let receipt = if team {
+            if let Some(tx) = tx.as_deref() {
+                claim_at(tx, &source, &id, h, lease, t)?
+            } else {
+                None
+            }
+        } else {
+            claim_artifact(&source, &id, lease)?
+        };
+        if let Some(r) = receipt {
+            item["receipt"] = json!(r);
+            item["state"] = json!("claimed");
+        } else {
+            continue;
+        }
+        out.push(item);
+        if out.len() == limit as usize {
+            break;
+        }
+    }
+    if let Some(tx) = tx.take() {
+        tx.commit().map_err(|e| e.to_string())?;
+    }
+    Ok(out)
+}
+fn release_leases_that_outlive_the_rollback(recipient: &str, leased: Vec<(String, String, String)>) -> String {
+    let mut still_leased = String::new();
+    for (source, id, receipt) in leased {
+        if let Err(error) = crate::artifact_delivery::finish(&source, &id, recipient, &receipt, "release") {
+            still_leased += &format!("; {id} could not be released and returns when its lease expires: {error}");
+        }
+    }
+    still_leased
+}
+
 fn run(action: &str, body: &Value) -> Result<Value, String> {
     let b = body.as_object().ok_or("Expected an object")?;
     let h = b
@@ -146,21 +248,28 @@ fn run(action: &str, body: &Value) -> Result<Value, String> {
                 .ok_or("Invalid lease")?,
             None => 30,
         };
-        let c = db(action == "claim")?;
+        let mut c = db(action == "claim")?;
+        if action == "claim" {
+            let artifact_items = crate::artifact_delivery::items(&ah)?;
+            let mut leased = Vec::new();
+            let claimed = claim_items_in_tx(c.as_mut(), h, limit, lease, artifact_items, |s, id, l| {
+                let receipt = crate::artifact_delivery::claim(s, id, &ah, l)?;
+                if let Some(r) = &receipt {
+                    leased.push((s.to_string(), id.to_string(), r.clone()));
+                }
+                Ok(receipt)
+            });
+            return claimed
+                .map(|out| json!({"items": out}))
+                .map_err(|error| error + &release_leases_that_outlive_the_rollback(&ah, leased));
+        }
         let mut items = if let Some(c) = &c {
-            team_items(c, h, if action == "peek" { Some(limit) } else { None })?
+            team_items(c, h, Some(limit), None)?
         } else {
             vec![]
         };
         items.extend(crate::artifact_delivery::items(&ah)?);
-        items.sort_by(|a, b| {
-            a["created"]
-                .as_f64()
-                .unwrap_or(0.0)
-                .total_cmp(&b["created"].as_f64().unwrap_or(0.0))
-                .then_with(|| a["surface"].as_str().cmp(&b["surface"].as_str()))
-                .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
-        });
+        sort_items(&mut items);
         let mut out = Vec::new();
         for mut item in items {
             let team = item["surface"] == "team";
@@ -168,28 +277,7 @@ fn run(action: &str, body: &Value) -> Result<Value, String> {
                 .as_str()
                 .unwrap_or("")
                 .to_string();
-            let id = item["id"].as_str().unwrap_or("").to_string();
             item["sourceId"] = json!(source);
-            if action == "claim" {
-                if item["state"] != "pending" {
-                    continue;
-                }
-                let receipt = if team {
-                    if let Some(c) = &c {
-                        claim(c, &source, &id, h, lease)?
-                    } else {
-                        None
-                    }
-                } else {
-                    crate::artifact_delivery::claim(&source, &id, &ah, lease)?
-                };
-                if let Some(r) = receipt {
-                    item["receipt"] = json!(r);
-                    item["state"] = json!("claimed")
-                } else {
-                    continue;
-                }
-            }
             out.push(item);
             if out.len() == limit as usize {
                 break;
@@ -270,7 +358,7 @@ mod tests {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(
             "CREATE TABLE events(seq INTEGER PRIMARY KEY, id TEXT, thread_id TEXT, actor TEXT, body TEXT, created REAL, kind TEXT, run_id TEXT, assignment_id TEXT);
-             CREATE TABLE deliveries(event_id TEXT, recipient TEXT, acknowledged REAL, receipt TEXT, lease_until REAL);
+             CREATE TABLE deliveries(event_id TEXT, recipient TEXT, acknowledged REAL, receipt TEXT, lease_until REAL, ack_receipt TEXT);
              INSERT INTO events VALUES(1,'open','open','lead','Review',1.0,'message','team',NULL);
              INSERT INTO events VALUES(2,'other','other','lead','Unrelated',2.0,'message','team',NULL);
              INSERT INTO events VALUES(3,'done','open','lead','{}',3.0,'conclusion','team',NULL);
@@ -279,7 +367,7 @@ mod tests {
              INSERT INTO deliveries(event_id,recipient) VALUES('other','codex');",
         )
         .unwrap();
-        let items = team_items(&c, "codex", None).unwrap();
+        let items = team_items(&c, "codex", None, None).unwrap();
         let status = |id: &str| {
             items
                 .iter()
@@ -291,8 +379,33 @@ mod tests {
         };
         assert_eq!(status("open"), "concluded");
         assert_eq!(status("other"), "open");
-        let limited = team_items(&c, "codex", Some(1)).unwrap();
+        let limited = team_items(&c, "codex", Some(1), None).unwrap();
         assert_eq!(limited.len(), 1);
         assert_eq!(limited[0]["id"], "open");
+    }
+
+    #[test]
+    fn claim_skips_active_leases_and_claims_expired_and_remaining_up_to_limit() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE events(seq INTEGER PRIMARY KEY, id TEXT, thread_id TEXT, actor TEXT, body TEXT, created REAL, kind TEXT, run_id TEXT, assignment_id TEXT);
+             CREATE TABLE deliveries(event_id TEXT, recipient TEXT, acknowledged REAL, receipt TEXT, lease_until REAL, ack_receipt TEXT);
+             INSERT INTO events VALUES(1,'e1','e1','lead','First',1.0,'message','team',NULL);
+             INSERT INTO events VALUES(2,'e2','e2','lead','Second',2.0,'message','team',NULL);
+             INSERT INTO events VALUES(3,'e3','e3','lead','Third',3.0,'message','team',NULL);
+             INSERT INTO deliveries(event_id,recipient,receipt,lease_until) VALUES('e1','codex','live',9999999999.0);
+             INSERT INTO deliveries(event_id,recipient,receipt,lease_until) VALUES('e2','codex','expired',1.0);
+             INSERT INTO deliveries(event_id,recipient) VALUES('e3','codex');",
+        )
+        .unwrap();
+        let first = claim_items_in_tx(Some(&mut c), "codex", 1, 30, vec![], |_, _, _| Ok(None)).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0]["id"], "e2");
+        assert_eq!(first[0]["state"], "claimed");
+        let second = claim_items_in_tx(Some(&mut c), "codex", 2, 30, vec![], |_, _, _| Ok(None)).unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0]["id"], "e3");
+        let third = claim_items_in_tx(Some(&mut c), "codex", 5, 30, vec![], |_, _, _| Ok(None)).unwrap();
+        assert!(third.is_empty());
     }
 }

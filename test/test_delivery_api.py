@@ -13,6 +13,8 @@ from urllib.request import Request, urlopen
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 import artifact_store
 import server
+from failed_claim_cases import FailedClaimCases
+from relay_helpers import PYTHON, TOKEN, Relay
 from teams import TeamStore
 
 
@@ -112,6 +114,61 @@ class DeliveryAPI(unittest.TestCase):
         status, peek = self.call('peek', {'recipient': 'codex', 'limit': 1})
         self.assertEqual(status, 200)
         self.assertEqual([item['id'] for item in peek['items']], [first])
+
+
+    def test_claim_limit_skips_active_leases_and_claims_next_pending_item(self):
+        run = self.store.create_run('Review', 'lead', [{'id': 'codex'}])
+        first = self.store.post_message(run['id'], 'lead', 'codex', 'First')
+        second = self.store.post_message(run['id'], 'lead', 'codex', 'Second')
+        third = self.store.post_message(run['id'], 'lead', 'codex', 'Third')
+        status, claim1 = self.call('claim', {'recipient': 'codex', 'limit': 1, 'lease': 60})
+        self.assertEqual(status, 200)
+        self.assertEqual([item['id'] for item in claim1['items']], [first])
+        status, claim2 = self.call('claim', {'recipient': 'codex', 'limit': 2, 'lease': 60})
+        self.assertEqual(status, 200)
+        self.assertEqual([item['id'] for item in claim2['items']], [second, third])
+        status, claim3 = self.call('claim', {'recipient': 'codex', 'limit': 5, 'lease': 60})
+        self.assertEqual(status, 200)
+        self.assertEqual(claim3['items'], [])
+
+    def test_concurrent_claims_with_limit_one_claim_distinct_items(self):
+        run = self.store.create_run('Review', 'lead', [{'id': 'codex'}])
+        first = self.store.post_message(run['id'], 'lead', 'codex', 'First')
+        second = self.store.post_message(run['id'], 'lead', 'codex', 'Second')
+        barrier = threading.Barrier(2)
+        claimed = []
+        def worker():
+            barrier.wait()
+            status, body = self.call('claim', {'recipient': 'codex', 'limit': 1, 'lease': 60})
+            self.assertEqual(status, 200)
+            claimed.append([item['id'] for item in body['items']])
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sorted(item for batch in claimed for item in batch), sorted([first, second]))
+
+
+class FailedClaimAPI(FailedClaimCases, unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.start()
+        self.addCleanup(lambda: self.relay.close())
+
+    def start(self):
+        self.relay = Relay({'id': 'unused', 'command': PYTHON, 'args': ['-c', '']},
+                           env={'AGENT_RELAY_STATE_DIR': self.tmp.name,
+                                'AGENT_ARTIFACTS_DIR': self.tmp.name + '/artifacts'})
+
+    def kill_relay(self):
+        self.relay.proc.kill()
+        self.relay.proc.wait()
+        self.relay.close()
+
+    def claim_host(self):
+        return self.relay.base, TOKEN, Path(self.tmp.name)
 
 
 if __name__ == '__main__':

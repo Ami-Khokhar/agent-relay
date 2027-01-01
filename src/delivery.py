@@ -2,6 +2,16 @@
 import artifact_store
 
 
+def _release_leases_that_outlive_the_rollback(recipient, leased):
+    still_leased = ''
+    for source, event_id, receipt in leased:
+        try:
+            artifact_store.finish_delivery(source, event_id, '@' + recipient, receipt, 'release')
+        except Exception as error:
+            still_leased += f'; {event_id} could not be released and returns when its lease expires: {error}'
+    return still_leased
+
+
 def request(store, action, body):
     if not isinstance(body, dict):
         raise ValueError('Expected an object')
@@ -18,21 +28,29 @@ def request(store, action, body):
             raise ValueError('Invalid limit or fields')
         if isinstance(lease, bool) or not isinstance(lease, int) or not 2 <= lease <= 300:
             raise ValueError('Invalid lease')
-        items = store.delivery_items(recipient, None if action == 'claim' else limit) + artifact_store.delivery_items('@' + recipient)
+        artifact_items = artifact_store.delivery_items('@' + recipient)
+        if action == 'claim':
+            leased = []
+
+            def claim_artifact(source, event_id, seconds):
+                receipt = artifact_store.claim_delivery(source, event_id, '@' + recipient, seconds)
+                if receipt is not None:
+                    leased.append((source, event_id, receipt))
+                return receipt
+            try:
+                return {'items': store.claim_inbox(recipient, limit, lease, extra_items=artifact_items,
+                                                   claim_extra=claim_artifact)}
+            except Exception as exc:
+                still_leased = _release_leases_that_outlive_the_rollback(recipient, leased)
+                if still_leased:
+                    raise RuntimeError(str(exc) + still_leased) from exc
+                raise
+        items = store.delivery_items(recipient, limit) + artifact_items
         items.sort(key=lambda item: (item['created'], item['surface'], str(item['id'])))
         result = []
         for item in items:
             source = item['context']['teamId' if item['surface'] == 'team' else 'slug']
-            item = dict(item, sourceId=source)
-            if action == 'claim':
-                if item['state'] != 'pending':
-                    continue
-                adapter = store if item['surface'] == 'team' else artifact_store
-                receipt = adapter.claim_delivery(source, item['id'], recipient if item['surface'] == 'team' else '@' + recipient, lease)
-                if receipt is None:
-                    continue
-                item.update(receipt=receipt, state='claimed')
-            result.append(item)
+            result.append(dict(item, sourceId=source))
             if len(result) == limit:
                 break
         return {'items': result}
