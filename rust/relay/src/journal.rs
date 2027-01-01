@@ -220,7 +220,8 @@ impl Journal {
             "status",
         ] {
             db.execute_batch(&format!(
-                "CREATE INDEX IF NOT EXISTS \"tasks_{field}_created\" ON tasks (\"{field}\", createdAt DESC, id DESC); DROP INDEX IF EXISTS \"tasks_{field}\";"
+                "CREATE INDEX IF NOT EXISTS \"tasks_{field}_created\" ON tasks (\"{field}\", {} DESC, id DESC); DROP INDEX IF EXISTS \"tasks_{field}\";",
+                crate::ledger::CREATED
             ))
             .map_err(|e| e.to_string())?;
         }
@@ -1217,6 +1218,18 @@ mod tests {
         fs::remove_dir_all(p).unwrap();
     }
 
+    /// The query plan of the page the ledger reads for one filter.
+    fn filtered_page_plan(db: &Connection, field: &str, cursor: Option<[&str; 2]>) -> String {
+        let mut args = vec!["value".to_string()];
+        let cursor = cursor.map(|c| c.map(String::from).to_vec());
+        let sql = crate::ledger::tasks_sql(vec![format!("\"{field}\" = ?")], &mut args, cursor, 50);
+        let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let steps = stmt
+            .query_map(rusqlite::params_from_iter(args.iter()), |r| r.get(3))
+            .unwrap();
+        steps.collect::<Result<Vec<String>, _>>().unwrap().join(" ")
+    }
+
     #[test]
     fn migrates_legacy_filter_indexes_to_composite_created_indexes() {
         let p = dir();
@@ -1229,31 +1242,20 @@ mod tests {
                  INSERT INTO tasks(id,agentId,status,createdAt) VALUES('t2','a1','failed','2026-01-01T00:00:02Z');",
             )
             .unwrap();
-            let before_plan: String = db
-                .prepare("EXPLAIN QUERY PLAN SELECT id FROM tasks WHERE \"agentId\" = ? ORDER BY createdAt DESC, id DESC LIMIT 51")
-                .unwrap()
-                .query_map(["a1"], |r| r.get::<_, String>(3))
-                .unwrap()
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap()
-                .join(" ");
+            let before_plan = filtered_page_plan(&db, "agentId", None);
             assert!(before_plan.contains("TEMP B-TREE"), "expected temp b-tree before migration: {before_plan}");
         }
         let j = Journal::open(&p).unwrap();
         let db = j.db.lock().unwrap();
-        for (field, val) in [("agentId", "a1"), ("status", "failed")] {
-            let plan: String = db
-                .prepare(&format!(
-                    "EXPLAIN QUERY PLAN SELECT id FROM tasks WHERE \"{field}\" = ? ORDER BY createdAt DESC, id DESC LIMIT 51"
-                ))
-                .unwrap()
-                .query_map([val], |r| r.get::<_, String>(3))
-                .unwrap()
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap()
-                .join(" ");
-            assert!(plan.contains(&format!("tasks_{field}_created")), "missing composite index for {field}: {plan}");
-            assert!(!plan.contains("TEMP B-TREE"), "unexpected temp b-tree for {field}: {plan}");
+        for field in ["rootTaskId", "sessionId", "agentId", "workflowId", "teamId", "status"] {
+            let index = format!("SEARCH tasks USING INDEX tasks_{field}_created");
+            assert_eq!(filtered_page_plan(&db, field, None), format!("{index} ({field}=?)"));
+            for created in ["", "2026-01-01T00:00:00Z"] {
+                assert_eq!(
+                    filtered_page_plan(&db, field, Some([created, "t1"])),
+                    format!("{index} ({field}=? AND <expr><?)")
+                );
+            }
             let legacy: bool = db
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?)",

@@ -20,7 +20,7 @@ _FILTERS = {"taskId": "id", "rootTaskId": "rootTaskId", "sessionId": "sessionId"
 _STATUSES = {"queued", "running", "completed", "failed", "timed_out", "cancelled", "interrupted"}
 _TERMINAL = _STATUSES - {"queued", "running"}
 # Cursors write a missing timestamp as an empty one, so the page order treats both as one value.
-# The index uses the same expression, so SQLite reads a page without sorting.
+# The indexes use the same expression, so SQLite reads a page without sorting.
 _CREATED = "COALESCE(createdAt, '')"
 
 
@@ -86,7 +86,7 @@ class ExecutionHistory:
             self._db.execute("DROP INDEX IF EXISTS tasks_created")
             for field in _FILTERS.values():
                 if field != "id":
-                    self._db.execute('CREATE INDEX IF NOT EXISTS "tasks_%s_created" ON tasks ("%s", createdAt DESC, id DESC)' % (field, field))
+                    self._db.execute('CREATE INDEX IF NOT EXISTS "tasks_%s_created" ON tasks ("%s", %s DESC, id DESC)' % (field, field, _CREATED))
                     self._db.execute('DROP INDEX IF EXISTS "tasks_%s"' % field)
 
     def close(self):

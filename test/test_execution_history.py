@@ -107,16 +107,17 @@ class ExecutionHistoryTest(unittest.TestCase):
                 # A later page starts at its cursor instead of reading every newer row.
                 self.assertEqual("SEARCH" in plan, cursor is not None)
 
-    def page_plan(self, filters):
+    def page_plan(self, filters, history=None):
         """The query plan of the statement tasks() really runs."""
+        history = history or self.history
         statements = []
-        self.history._db.set_trace_callback(statements.append)
+        history._db.set_trace_callback(statements.append)
         try:
-            self.history.tasks(filters)
+            history.tasks(filters)
         finally:
-            self.history._db.set_trace_callback(None)
+            history._db.set_trace_callback(None)
         (statement,) = statements
-        return " ".join(row[3] for row in self.history._db.execute("EXPLAIN QUERY PLAN " + statement))
+        return " ".join(row[3] for row in history._db.execute("EXPLAIN QUERY PLAN " + statement))
 
     def seed_mixed_timestamps(self):
         """Interleave the ids of missing, empty and equal timestamps. Return the rows in page order."""
@@ -175,7 +176,7 @@ class ExecutionHistoryTest(unittest.TestCase):
         before_plan = " ".join(
             row[3]
             for row in db.execute(
-                'EXPLAIN QUERY PLAN SELECT id FROM tasks WHERE "agentId" = ? ORDER BY createdAt DESC, id DESC LIMIT 51',
+                'EXPLAIN QUERY PLAN SELECT id FROM tasks WHERE "agentId" = ? ORDER BY ' + execution_history._CREATED + ' DESC, id DESC LIMIT 51',
                 ("a1",),
             )
         )
@@ -186,16 +187,16 @@ class ExecutionHistoryTest(unittest.TestCase):
         try:
             page = migrated.tasks({"agentId": "a1", "limit": "10"})
             self.assertEqual([r["id"] for r in page["tasks"]], ["t2", "t1"])
-            for field, val in (("agentId", "a1"), ("status", "failed")):
-                plan = " ".join(
-                    row[3]
-                    for row in migrated._db.execute(
-                        f'EXPLAIN QUERY PLAN SELECT id FROM tasks WHERE "{field}" = ? ORDER BY createdAt DESC, id DESC LIMIT 51',
-                        (val,),
-                    )
-                )
-                self.assertIn(f"tasks_{field}_created", plan)
-                self.assertNotIn("TEMP B-TREE", plan)
+            timestamp = migrated.tasks({"limit": "1"})["nextCursor"]
+            missing = base64.urlsafe_b64encode(b'["","t1"]').decode()
+            for field in ("rootTaskId", "sessionId", "agentId", "workflowId", "teamId", "status"):
+                for cursor in (None, timestamp, missing):
+                    with self.subTest(field=field, cursor=cursor):
+                        plan = self.page_plan({field: "failed", **({"cursor": cursor} if cursor else {})}, migrated)
+                        self.assertIn(f"tasks_{field}_created", plan)
+                        self.assertNotIn("TEMP B-TREE", plan)
+                        # A later page starts at its cursor inside the filter.
+                        self.assertEqual("<expr><?" in plan, cursor is not None)
                 legacy = migrated._db.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
                     (f"tasks_{field}",),

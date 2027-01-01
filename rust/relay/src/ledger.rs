@@ -22,7 +22,7 @@ const FIELDS: [(&str, &str); 7] = [
     ("status", "status"),
 ];
 /// Cursors write a missing timestamp as an empty one, so the page order treats both as one value.
-/// The journal's index uses the same expression, so SQLite reads a page without sorting.
+/// The journal's indexes use the same expression, so SQLite reads a page without sorting.
 pub const CREATED: &str = "COALESCE(createdAt, '')";
 
 #[derive(Default, Clone)]
@@ -193,7 +193,7 @@ fn query_usage(db: &Connection, where_sql: &str, args: &[String]) -> Result<Valu
     Ok(result)
 }
 
-fn tasks_sql(
+pub fn tasks_sql(
     mut clauses: Vec<String>,
     args: &mut Vec<String>,
     cursor: Option<Vec<String>>,
