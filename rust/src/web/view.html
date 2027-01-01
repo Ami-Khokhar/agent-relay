@@ -219,15 +219,22 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
       if (initial !== false) setFrame();
     });
   }
-  document.getElementById("newversion").addEventListener("click", function () {
-    state.version = state.artifact.currentVersion;
-    document.getElementById("version-chip").textContent = "v" + state.version;
-    document.getElementById("newversion").hidden = true;
-    document.getElementById("version").value = String(state.version);
-    // A pick taken on the older version must not be filed against this one.
-    closeComposer();
+  function switchVersion(next) {
+    state.version = next;
+    document.getElementById("version-chip").textContent = "v" + next;
+    document.getElementById("version").value = String(next);
+    if (state.pick) {
+      state.pick = null;
+      document.getElementById("pick-quote").textContent = "";
+      document.getElementById("pick-hint").textContent =
+        "The picked element belongs to another version. Pick it again, or add the comment without an element.";
+    }
     render();
     setFrame();
+  }
+  document.getElementById("newversion").addEventListener("click", function () {
+    document.getElementById("newversion").hidden = true;
+    switchVersion(state.artifact.currentVersion);
   });
   function roleOf(record) {
     var origin = state.artifact && state.artifact.origin;
@@ -350,15 +357,17 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
   function pickMention(index) {
     var option = mentionState.options[index];
     closeMentions();
-    if (!option || option.handle === "@owner") return;
+    if (!option) return;
     var caret = input.selectionStart == null ? input.value.length : input.selectionStart;
     var before = input.value.slice(0, mentionState.start);
     var after = input.value.slice(caret);
     input.value = before + option.handle + " " + after;
     var position = (before + option.handle + " ").length;
     input.setSelectionRange(position, position);
-    state.targets.add(option.handle);
-    renderTargets();
+    if (option.handle !== "@owner") {
+      state.targets.add(option.handle);
+      renderTargets();
+    }
     input.focus();
   }
   function setFrame() {
@@ -376,7 +385,6 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
     ["mode", "version", "version-label", "version-chip"].forEach(function (id) {
       document.getElementById(id).hidden = state.only;
     });
-    closeComposer();
     setFrame();
   }
   frame.addEventListener("load", function () { sendToFrame(); });
@@ -425,11 +433,24 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
     render();
     sendToFrame();
   });
-  function setActionHint(message) {
+  var actionHint = "";
+  var refreshHint = "";
+  function showHint() {
     var node = document.getElementById("action-hint");
-    if (!node) return;
-    node.textContent = message || "";
-    node.title = message || "";
+    var hint = actionHint || refreshHint;
+    if (node.title !== hint) node.title = node.textContent = hint;
+  }
+  function setActionHint(message) {
+    actionHint = message;
+    showHint();
+  }
+  function refreshComments(done) {
+    return loadComments().then(function () {
+      refreshHint = "";
+    }, function (error) {
+      if (!done && refreshHint) return;
+      refreshHint = (done ? done + ", but the" : "The") + " comments could not be refreshed: " + error.message;
+    }).then(showHint);
   }
   function closeComposer() {
     composer.hidden = true;
@@ -442,12 +463,7 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
     document.getElementById("send-hint").textContent = "";
   }
   document.getElementById("version").addEventListener("change", function (event) {
-    state.version = Number(event.target.value) || state.version;
-    document.getElementById("version-chip").textContent = "v" + state.version;
-    // An anchor picked on another version does not describe this one.
-    closeComposer();
-    render();
-    setFrame();
+    switchVersion(Number(event.target.value) || state.version);
   });
   document.getElementById("cancel").addEventListener("click", closeComposer);
   input.addEventListener("input", openMentions);
@@ -488,9 +504,7 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
       state.pick = null;
       state.targets.clear();
       renderTargets();
-      // The comment is created; a failed refresh must not invite a duplicate
-      // send, so keep that failure out of the composer error path.
-      loadComments().catch(function () {});
+      refreshComments("Comment added");
     }, function (error) {
       hint.textContent = "Failed: " + error.message;
     }).then(function () { button.disabled = false; });
@@ -514,8 +528,7 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
         body: JSON.stringify({ status: comment.status === "resolved" ? "open" : "resolved", author: "owner" })
       }).then(function () {
         setActionHint("");
-        // A failed refresh is not a failed write; the poll retries.
-        loadComments().catch(function () {});
+        refreshComments("Status changed");
       }, function (error) {
         setActionHint("Could not change the status: " + error.message);
       });
@@ -527,7 +540,7 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
           body: JSON.stringify({ body: text.trim(), author: "owner" })
         }).then(function () {
           setActionHint("");
-          loadComments().catch(function () {});
+          refreshComments("Reply sent");
         }, function (error) {
           setActionHint("Could not send the reply: " + error.message);
         });
@@ -539,7 +552,7 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
   });
   setInterval(function () {
     if (document.hidden) return;
-    loadComments().catch(function () {});
+    refreshComments();
   }, 2500);
   setInterval(function () {
     if (document.hidden) return;

@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
 const {test} = require("node:test");
-const script = new vm.Script(fs.readFileSync(require.resolve("../src/artifacts_web/overlay.js"), "utf8"));
+const script = new vm.Script(fs.readFileSync(require.resolve("../rust/src/web/overlay.js"), "utf8"));
 const origin = "https://review.example";
 
 function frame(parent, nested = true) {
@@ -11,7 +11,7 @@ function frame(parent, nested = true) {
   const addEventListener = (event, fn) => { listeners[event] = fn; };
   const element = () => ({
     style: {}, addEventListener, setAttribute() {}, closest() {}, scrollIntoView() {},
-    appendChild(child) { nodes.set(child.id, child); },
+    appendChild(child) { nodes.set(child.id, child); this.lastChild = child; },
     querySelectorAll() { return []; },
   });
   const target = element();
@@ -22,7 +22,7 @@ function frame(parent, nested = true) {
     addEventListener, removeEventListener() {},
   };
   const window = {
-    location: {href: "https://content.example/page"}, innerWidth: 500,
+    location: {href: "https://content.example/page"}, innerWidth: 500, scrollX: 0, scrollY: 0,
     addEventListener, setTimeout: () => 1, clearTimeout() {},
     postMessage: (message, to) => posts.push([message.type, to]),
   };
@@ -59,13 +59,20 @@ test("hovering a focused element restores the original outline on exit", () => {
   assert.equal(target.style.outline, "1px dotted green");
 });
 
-test("identical comments preserve the layer until resize", () => {
-  const {send, document, listeners} = frame(origin);
-  send({type: "comments", comments: []});
-  const layer = document.getElementById("__artifacts_layer");
-  layer.textContent = "marker";
-  send({type: "comments", comments: []});
-  assert.equal(layer.textContent, "marker");
-  listeners.resize();
-  assert.equal(layer.textContent, "");
+test("marks stay while nothing changed and follow their element when the page moves", () => {
+  const {send, document, listeners, target} = frame(origin);
+  let left = 100;
+  target.getBoundingClientRect = () => ({left, right: left + 50, top: 40, height: 10});
+  const comments = () => send({type: "comments", comments: [{id: "c1", anchor: {selector: "#demo"}}]});
+  const mark = () => document.getElementById("__artifacts_layer").lastChild;
+  comments();
+  const first = mark();
+  assert.match(first.style.cssText, /left:78px/);
+  comments();
+  assert.equal(mark(), first);
+  for (const event of ["load", "resize"]) {
+    left += 100;
+    listeners[event]();
+    assert.match(mark().style.cssText, new RegExp(`left:${left - 22}px`));
+  }
 });

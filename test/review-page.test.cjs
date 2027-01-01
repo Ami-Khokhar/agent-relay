@@ -20,13 +20,9 @@ function element() {
 }
 
 async function review() {
-  const nodes = {}, listeners = {}, polls = [], sent = [], frames = [];
+  const nodes = {}, listeners = {}, polls = [], sent = [];
   const byId = id => nodes[id] ??= element();
-  const frame = byId("frame");
-  const contentWindow = {postMessage() {}};
-  Object.assign(frame, {contentWindow});
-  frame.attributes.src = `${content}/a/demo?review=1`;
-  Object.defineProperty(frame, "src", {set: url => frames.push(url)});
+  const contentWindow = byId("frame").contentWindow = {postMessage() {}};
   byId("composer").hidden = true;
   const server = {refreshFails: false, comments: []};
   const replies = {
@@ -56,7 +52,7 @@ async function review() {
   await settled();
   const click = id => byId(id).handlers.click.call(byId(id), {currentTarget: byId(id)});
   return {
-    aside, byId, click, frames, sent, server,
+    aside, byId, click, sent, server,
     poll: async () => { polls[0](); await settled(); },
     send: async () => { click("send"); await settled(); },
     pick: version => listeners.message({origin: content, source: contentWindow,
@@ -83,4 +79,77 @@ test("the page shows the answer of an agent and sends the comment of the owner",
   const {path, body, version, anchor, to} = p.sent[0];
   assert.deepEqual([path, body, version, anchor.selector, to],
     ["/v1/artifacts/demo/comments", "Shorten the headline", 2, "#headline", []]);
+});
+
+test("a comment in progress survives a version switch without the element of the old version", async () => {
+  const switches = {
+    "the version list": p => p.byId("version").handlers.change({target: {value: "1"}}),
+    "the new version button": p => p.click("newversion"),
+  };
+  for (const [name, switchVersion] of Object.entries(switches)) {
+    const p = await review();
+    p.pick(2);
+    p.chooseTarget("@ann");
+    p.write("Shorten the headline");
+    switchVersion(p);
+    assert.equal(p.byId("input").value, "Shorten the headline", name);
+    assert.equal(p.byId("composer").hidden, false, name);
+    assert.match(p.byId("pick-hint").textContent, /another version/, name);
+    await p.send();
+    const {body, anchor, to} = p.sent[0];
+    assert.deepEqual([body, anchor, to], ["Shorten the headline", null, ["@ann"]], name);
+  }
+});
+
+test("a comment in progress survives a look at the artifact only", async () => {
+  const p = await review();
+  p.pick(2);
+  p.write("Shorten the headline");
+  p.click("only");
+  assert.equal(p.aside.hidden, true);
+  p.click("only");
+  assert.equal(p.aside.hidden, false);
+  assert.equal(p.byId("composer").hidden, false);
+  await p.send();
+  assert.equal(p.sent[0].body, "Shorten the headline");
+  assert.equal(p.sent[0].anchor.selector, "#headline");
+});
+
+test("a failed refresh says so, keeps what was done, and goes away when a refresh works", async () => {
+  const actions = {
+    "Comment added": p => { p.pick(2); p.write("Shorten the headline"); return p.send(); },
+    "Status changed": p => p.act("c1", "toggle"),
+    "Reply sent": p => p.act("c1", "reply"),
+  };
+  for (const [done, act] of Object.entries(actions)) {
+    const p = await review();
+    const hint = () => p.byId("action-hint").textContent;
+    p.server.comments = [{id: "c1", body: "Old", status: "open", version: 2}];
+    await p.poll();
+    assert.equal(hint(), "");
+    p.server.refreshFails = true;
+    await act(p);
+    assert.equal(p.sent.length, 1);
+    assert.equal(hint(), `${done}, but the comments could not be refreshed: HTTP 500`);
+    await p.poll();
+    assert.match(hint(), new RegExp(`^${done}`));
+    p.server.refreshFails = false;
+    await p.poll();
+    assert.equal(hint(), "");
+    p.server.refreshFails = true;
+    await p.poll();
+    assert.equal(hint(), "The comments could not be refreshed: HTTP 500");
+  }
+});
+
+test("@owner can be picked without addressing the comment to it", async () => {
+  const p = await review();
+  p.pick(2);
+  const input = p.byId("input");
+  input.value = "Ask @ow";
+  input.handlers.input();
+  input.handlers.keydown({key: "Enter", preventDefault() {}});
+  assert.equal(input.value, "Ask @owner ");
+  await p.send();
+  assert.deepEqual(p.sent[0].to, []);
 });
