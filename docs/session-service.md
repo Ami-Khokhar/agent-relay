@@ -21,7 +21,8 @@ Foreground only; nothing auto-starts it. No network listener, UI, or sandbox cla
   `HOME`, `PATH`, registry `env`, harness account config pass through untouched.
   Relay manages no credentials. `TERM=xterm-256color` set when absent.
 - Lifecycle: `stop` = SIGTERM, ~2s wait, SIGKILL, reap. Startup unlinks a stale
-  socket; a live socket is refused. Clean exit unlinks the socket.
+  socket; a live socket is refused. SIGTERM or SIGINT stops every session, then
+  unlinks the socket.
 - No restart after service death: sessions are memory-only; a new service
   starts empty and respawns nothing.
 Non-goals: arbitrary commands, persistence/resume, replay, isolation claims.

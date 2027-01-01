@@ -259,6 +259,7 @@ pub fn run(socket: Option<PathBuf>) -> Result<(), String> {
             Err(e) => break Err(e.to_string()),
         }
     })();
+    for s in svc.sessions.lock().unwrap().values() { s.child.terminate_and_reap(); }
     let _ = std::fs::remove_file(&path);
     result
 }
