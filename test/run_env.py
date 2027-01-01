@@ -1,8 +1,12 @@
+import atexit
 import os
 from pathlib import Path
 import shutil
+import signal
 import site
+import subprocess
 import sys
+import time
 
 CHECKOUT = Path(__file__).resolve().parents[1]
 PRIVATE = ("AGENT_RELAY_", "A2A_", "AGENT_ARTIFACTS_", "XDG_")
@@ -33,11 +37,69 @@ def is_running(folder):
     return folder.is_dir()
 
 
+def commands(*options):
+    listing = subprocess.run(["/bin/ps", "axww", *options, "-o", "pid=,command="], capture_output=True, text=True,
+                             errors="replace", env={}).stdout
+    return {int(pid): command for pid, _, command in (line.strip().partition(" ") for line in listing.splitlines())}
+
+
+def started_by(run):
+    mark = f" RELAY_TEST_RUN={run} "
+    plain = commands()
+    marked = {pid: text for pid, text in commands("-E" if sys.platform == "darwin" else "e").items()
+              if pid != os.getpid() and pid in plain and mark in text[len(plain[pid]):] + " "}
+    return {pid: plain[pid] for pid in marked}
+
+
+def signal_all(pids, number):
+    for pid in pids:
+        try:
+            os.kill(pid, number)
+        except ProcessLookupError:
+            pass
+
+
+def stop_processes(run):
+    try:
+        left = started_by(run)
+    except OSError as error:
+        print(f"Tests could not look for processes that they left running: {error}", file=sys.stderr)
+        return {}
+    signal_all(left, signal.SIGTERM)
+    deadline = time.monotonic() + 2
+    while (remaining := started_by(run)) and time.monotonic() < deadline:
+        time.sleep(.1)
+    signal_all(remaining, signal.SIGKILL)
+    for pid, command in left.items():
+        print(f"stopped a process that the tests left running: {pid} {command}", file=sys.stderr)
+    return left
+
+
+def stop_processes_when_the_run_ends(run):
+    sys.stdin.buffer.read()
+    sys.exit(bool(stop_processes(run)))
+
+
+def start_helper(run):
+    return subprocess.Popen([sys.executable, "-IS", __file__, str(run)], stdin=subprocess.PIPE, env={}, start_new_session=True)
+
+
+def finish(helper, owner):
+    if os.getpid() != owner:
+        return
+    sys.stdout.flush()
+    sys.stderr.flush()
+    helper.communicate()
+    if helper.returncode:
+        os._exit(1)
+
+
 def create_run(runs):
     runs.mkdir(parents=True, exist_ok=True)
     run = runs / str(os.getpid())
     for folder in runs.iterdir():
         if folder == run or not is_running(folder):
+            stop_processes(folder)
             shutil.rmtree(folder, ignore_errors=True)
     for folder in (run, run / "home", run / "tmp"):
         folder.mkdir(mode=0o700)
@@ -76,3 +138,8 @@ def prepare():
         "GIT_CEILING_DIRECTORIES": str(run),
         "RELAY_TEST_RUN": str(run),
     })
+    atexit.register(finish, start_helper(run), os.getpid())
+
+
+if __name__ == "__main__":
+    stop_processes_when_the_run_ends(Path(sys.argv[1]))

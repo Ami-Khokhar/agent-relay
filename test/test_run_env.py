@@ -24,6 +24,22 @@ class Probe(unittest.TestCase):
         with open("seen.json", "w") as handle:
             json.dump(seen, handle)
 """
+FORGETFUL = """
+import os, signal, subprocess, sys, unittest
+class Probe(unittest.TestCase):
+    def test_probe(self):
+        server = subprocess.Popen([sys.executable, "-m", "http.server", "0", "--bind", "127.0.0.1"],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        with open("forgotten", "w") as handle:
+            handle.write(str(server.pid))
+        {ending}
+"""
+ENDINGS = {
+    "normal end": "pass",
+    "interrupt": "os.kill(os.getpid(), signal.SIGINT)",
+    "terminate": "os.kill(os.getpid(), signal.SIGTERM)",
+    "force-kill": "os.kill(os.getpid(), signal.SIGKILL)",
+}
 COMMANDS = {
     "unittest": ["-m", "unittest"],
     "discover": ["-m", "unittest", "discover", "-s", "test", "-p", "test_*.py"],
@@ -96,6 +112,20 @@ class RunEnvironmentTests(unittest.TestCase):
                 self.assertEqual(seen["PYTHONUSERBASE"], user_base.strip())
                 self.assertEqual(self.requests, [])
                 self.assertEqual(list(self.home.iterdir()), [self.home / ".cache"])
+
+    def test_a_forgotten_server_ends_with_its_run_and_fails_it(self):
+        unrelated = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+        self.addCleanup(unrelated.communicate)
+        for name, ending in ENDINGS.items():
+            with self.subTest(ending=name):
+                (self.checkout / "test/test_probe.py").write_text(FORGETFUL.replace("{ending}", ending), encoding="utf-8")
+                result = self.start()
+                forgotten = (self.checkout / "forgotten").read_text()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"stopped a process that the tests left running: {forgotten} ", result.stderr)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int(forgotten), 0)
+                self.assertIsNone(unrelated.poll())
 
     def test_a_marker_of_an_ended_run_leads_to_a_new_folder(self):
         ended = subprocess.Popen([sys.executable, "-c", ""])
