@@ -127,6 +127,7 @@ Read the matching prose section below before changing the named paths.
 | D118 | accepted | Harness setup discovers locally and writes only on owner confirmation | `rust/relay/src/harness_setup.rs` |
 | D119 | accepted | One diagnostics view separates caller, daemon and worker with a stable recovery action | `rust/relay/src/diagnostics.rs` |
 | D120 | accepted | Team task identity stays stable across attempts; only one generation may commit, and unknown outcomes stay uncertain | `docs/team-recovery.md` |
+| D121 | accepted | ACP initialization uses a minimal stdio client over existing serde_json and trusts only advertised capabilities | `rust/relay/src/acp_client.rs`, `docs/acp/rust-sdk.md` |
 | D123 | accepted | Interactive harness sessions live in a separate owner-only local service; service death loses them | `rust/relay/src/session_service.rs` |
 ## Team task identity is stable across attempts, and only the current generation commits
 
@@ -1038,6 +1039,29 @@ manifest before signing. It returns the verified staged bytes locally and does
 not publish. Runner protection, release approval and first trust provisioning
 remain maintainer responsibilities.
 
+## ACP initialization uses a minimal stdio client over existing serde_json and trusts only advertised capabilities
+
+**Context:** The native relay needs a proven ACP client boundary before any slice launches a real agent, and the protocol's optional capabilities are easy to over-claim from absent fields. Evaluating the official `agent-client-protocol` `5.10.0` showed its unconditional `serde_json/preserve_order` feature changes canonical JSON key ordering across this crate and breaks checked digest contracts.
+
+**Decision:** Do not add `agent-client-protocol` to `rust/relay/Cargo.toml` while it enables `serde_json/preserve_order` for the package. Prove ACP v1 `initialize` over local stdio with a minimal hand-written client in `rust/relay/src/acp_client.rs` using the existing `serde_json`. It sends protocol version `1`, rejects any other negotiated version, maps every optional agent capability to `Unknown` unless the reply advertises it (`true` for flags, an object for session/options/auth capabilities), and leaves missing, `null` and explicit `false` values `Unknown`.
+
+**Consequence:** Later ACP slices can build on this framing and capability contract without a new dependency. Adopting the official SDK requires isolating it or making its `serde_json` features optional so the relay's canonical JSON ordering stays unchanged. Session setup, prompts, real agent launch, unstable features, draft protocol v2 and UI remain out of scope until their own slices.
+
+## Projects are owner-scoped identities in the existing workspace store with an optional parent link
+
+**Context:** #1005 needed nested projects without adding a second workspace database, role presets or implicit sharing. Existing team data lives in `teams.sqlite3`, and projects must outlive restarts while keeping older flat rows readable.
+
+**Decision:** Projects are rows in `teams.sqlite3` keyed by a stable ID (caller-supplied or generated), scoped to the local `owner`, with `name`, optional `parent_id`, and timestamps. Owner-only routes create, list, read, rename and move them. Reads compute a display path from the parent chain and return the IDs along it. Moves reject self-parenting, descendant cycles and parents owned by another scope. Flat `projectId` values already present in `events.sqlite3` or `peers.sqlite3` stay readable as legacy root projects and usable as parents without rewriting those stores. Nesting is a display placement and grants no permission.
+
+**Consequence:** Later project participants, decisions and composer views reuse these stable IDs and parent paths. A project cannot grant a participant access to a parent or sibling, and no new agent tools are introduced by placement.
+
+## Project participants are explicit memberships with project-scoped credentials and references
+
+**Context:** #1009 needed projects to move between empty, solo, peer and team use without a lead or team role, and without rewriting history or inheriting team access. Removing a member has to stop later reads and deliveries.
+
+**Decision:** Membership lives in `project_participants`; adding a member mints a hashed project-scoped credential in `project_credentials`, and removing deletes both rows without touching decisions, threads, authors, links or deliveries. A credential reaches only its own project's read and inbox routes. The owner sends explicit project deliveries to one or all current participants. Team runs and sessions are attached as `project_links` references only: linking validates the referenced ID, grants no access to it, and does not alter team execution, dispatch, messages or permissions.
+
+**Consequence:** Membership changes preserve existing record IDs and wording. A removed member's old credential is refused on project and inbox reads, broadcast deliveries exclude removed members, and separately authorized team access still works when project membership is removed. No sibling, parent or linked resource becomes implicitly visible.
 
 ## Interactive harness sessions live in a separate owner-only local service; service death loses them
 

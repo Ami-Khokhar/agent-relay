@@ -1,5 +1,7 @@
 mod release_artifact_service;
 mod release_artifact_update;
+#[allow(dead_code)]
+mod acp_client;
 mod adapter;
 mod agent_options;
 mod agent_view;
@@ -41,6 +43,8 @@ mod output_store;
 mod owner_tools;
 mod preferences;
 mod preferences_cli;
+mod project_participants;
+mod projects;
 mod release_abort;
 mod release_activation;
 mod release_checkout;
@@ -88,6 +92,7 @@ mod session_resume;
 mod session_service;
 mod sessions;
 mod setup;
+mod shared_requests;
 mod skills;
 mod task_resources;
 mod tasks;
@@ -96,6 +101,7 @@ mod team_attempt;
 mod team_auth;
 mod team_board;
 mod team_checkpoint;
+mod team_cli;
 mod team_create;
 mod team_db;
 mod team_dispatch;
@@ -137,6 +143,8 @@ enum Command {
     Doorway(doorway_read::Doorway),
     Serve,
     Inbox(Inbox),
+    /// Send and read team messages as a worker launched by Relay
+    Team(team_cli::Team),
     History(History),
     Usage(Filters),
     Sessions {
@@ -170,6 +178,8 @@ enum Command {
         configure: bool,
     },
     Preferences(preferences_cli::Preferences),
+    /// Preview, submit, poll, wait on, and save task outputs without a shell wrapper
+    Tasks(tasks::TasksCli),
     Release {
         #[command(subcommand)]
         action: Release,
@@ -529,6 +539,9 @@ fn maybe_hint() {
     if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
         return;
     }
+    if args.get(1).is_some_and(|a| a == "team") {
+        return;
+    }
     let (Ok(state), Ok(installation)) = (release_notices::owner_state_dir(), release_notices::default_installation()) else { return };
     let Ok(installed) = owner_tools::installed_version() else { return };
     let Ok(list) = release_notices::list_notice(&state, &installation, installed, release_now()) else { return };
@@ -561,7 +574,22 @@ fn native_wait(seconds: u64) -> Result<std::time::Duration, String> {
     Ok(std::time::Duration::from_secs(seconds))
 }
 fn run() -> Result<(), String> {
-    run_with(Cli::parse(), release_discovery::fetch_releases, print_value)
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(e) => {
+            // Parser diagnostics repeat rejected arguments, which may contain a mistaken credential.
+            if std::env::args_os().nth(1).is_some_and(|a| a == "team")
+                && !matches!(
+                    e.kind(),
+                    clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+                )
+            {
+                return Err("invalid team command; run agent-relay team --help for usage".into());
+            }
+            e.exit()
+        }
+    };
+    run_with(cli, release_discovery::fetch_releases, print_value)
 }
 fn check_release(
     installed: &str,
@@ -581,6 +609,10 @@ fn run_with(
     output: impl FnOnce(&Value, bool),
 ) -> Result<(), String> {
     let (value, pretty) = match c.command {
+        Command::Team(team) => {
+            output(&team.run()?, false);
+            return Ok(());
+        }
         Command::Info => {
             print!("{}", client::info(&std::env::current_exe().map_err(|e| e.to_string())?));
             return Ok(());
@@ -1112,6 +1144,10 @@ fn run_with(
         }
         Command::Preferences(p) => {
             preferences_cli::run(p)?;
+            return Ok(());
+        }
+        Command::Tasks(t) => {
+            tasks::run_cli(t)?;
             return Ok(());
         }
         Command::Setup { install_skill, configure } => {

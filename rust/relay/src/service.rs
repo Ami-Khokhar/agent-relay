@@ -1258,6 +1258,16 @@ fn route_api(
         crate::remote_tasks::route_owner(method, path, &body, is_owner)
     } else if path == "/v1/workspace" || path == "/v1/events/inbox" {
         crate::workspace::route(method, path, query, is_owner)
+    } else if path == "/v1/projects" || path.starts_with("/v1/projects/") {
+        crate::project_participants::route(
+            method,
+            path,
+            query,
+            &body,
+            auth,
+            is_owner,
+            context.team_state,
+        )
     } else if path == "/v1/output-references" || path.starts_with("/v1/output-references/") {
         route_output_references(method, path, query, &body, auth, is_owner, engine)
     } else if path == "/v1/teams" || path.starts_with("/v1/teams/") {
@@ -1873,6 +1883,12 @@ fn route_team_participant(
                     .unwrap_or_default()
                     .as_secs_f64(),
             )
+        }
+        Some((run, _))
+            if method == "GET"
+                && path.starts_with(&format!("/v1/teams/{run}/shared-requests/")) =>
+        {
+            crate::shared_requests::route_read(method, path, team_state)
         }
         _ => (403, json!({"error":"forbidden"})),
     }

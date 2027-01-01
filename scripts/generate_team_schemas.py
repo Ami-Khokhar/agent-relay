@@ -17,6 +17,8 @@ NATIVE_OVERRIDES = {
         "description": "Dispatch an assigned team task to its configured worker. Editing work requires an allowed source repository and base commit."
     },
 }
+# rust/relay/src/team_messages.rs accepts these kinds in addition to Python's MESSAGE_KINDS.
+NATIVE_ONLY_MESSAGE_KINDS = ("blocker", "review_request")
 
 
 def render():
@@ -26,6 +28,8 @@ def render():
         raise ValueError("Duplicate Python team tool name")
     for name, override in NATIVE_OVERRIDES.items():
         by_name[name].update(override)
+    post_kind = by_name["post_team_message"]["inputSchema"]["properties"]["kind"]
+    post_kind["enum"] = [*post_kind["enum"], *NATIVE_ONLY_MESSAGE_KINDS]
     return "[\n" + ",\n".join(json.dumps(tool, separators=(",", ":")) for tool in tools) + "\n]\n"
 
 
