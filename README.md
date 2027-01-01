@@ -108,18 +108,24 @@ Cloud Doorway. It is separate from the shipped read-only `/board/`.
 
 ## Run
 
-For a read-only snapshot of the local services and work counts, run
-`agent-relay status` or `agent-relay status --json`. It reports relay health,
-sanitized counts for agents, tasks, sessions, teams, workflows, active and queued
-work, delegation usage, optional artifact service state, and suggested next steps.
-Delegation includes the configured task and depth caps. Counts may be unavailable
-when a component is offline or its database is dormant. The JSON view does not
-include task contents.
-The command never starts a service and prints no task contents or credentials.
-In a worker or team-participant context it checks only unauthenticated health.
-The owner MCP tool `get_relay_status` provides the same snapshot. Delegated
-children can be grouped through their `rootTaskId` and child session labels.
-Use the snapshot to orient first, then consult [delegation preferences](docs/delegation-preferences.md)
+`agent-relay status` shows in one look what needs you, what is stuck, what runs and
+what is done, under the project it belongs to. `agent-relay status --json`,
+`GET /v1/status` and the owner MCP tool `get_relay_status` give the same answer.
+
+- **Needs you**: open questions, recovery offers, policy proposals and unread notices.
+- **Stuck**: tasks and workflows that failed, timed out or were interrupted, blockers
+  without an answer, and messages to a worker that Relay cannot wake.
+- **Running**: queued and running work.
+- **Done**: completed tasks and workflows.
+
+Each group has a complete count and its ten newest items. A workflow is one item, and
+a failed team task that waits for your decision appears only under Needs you. Stuck and
+done cover the last 72 hours; `--since 12h` changes that, and `--project NAME` shows one
+project. The answer repeats what Relay recorded and shows no prompt or output of a task.
+
+The command never starts a service. When Relay does not run, it says so and ends with
+exit code 1. Workers and team participants do not receive this answer.
+Use the status to orient first, then consult [delegation preferences](docs/delegation-preferences.md)
 before multi-step delegation. Use [agent teams](docs/team-board.md) for lead-managed
 assignments, discussions, and review outcomes. Publish supporting files through the
 [artifact service](docs/artifacts.md) so review evidence stays linked to the work.
@@ -522,7 +528,7 @@ Codex rejects a repeated `--sandbox`/`-s` (`the argument '--sandbox <SANDBOX_MOD
 
 ## Diagnose connection, daemon, and worker problems
 
-`agent-relay diagnose` (native binary) separates the three layers that are usually confused: whether this caller can authenticate to the relay, whether the daemon itself is healthy, and whether one worker is ready. The same report is available from MCP `get_relay_status` with any of `agentId`, `require`, or `check`; with no arguments that tool still returns the plain status overview.
+`agent-relay diagnose` (native binary) separates the three layers that are usually confused: whether this caller can authenticate to the relay, whether the daemon itself is healthy, and whether one worker is ready. The same report is available from MCP `get_relay_status` with any of `agentId`, `require`, or `check`; without them that tool returns the status described under [Run](#run).
 
 ```bash
 agent-relay diagnose --json

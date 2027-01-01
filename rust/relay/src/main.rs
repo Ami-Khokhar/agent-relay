@@ -77,6 +77,7 @@ mod sessions;
 mod setup;
 mod shared_requests;
 mod skills;
+mod status;
 mod task_resources;
 mod tasks;
 mod team_assign;
@@ -134,7 +135,14 @@ enum Command {
         #[command(subcommand)]
         action: Session,
     },
+    /// Show what needs you, what is stuck, what runs and what is done
     Status {
+        /// Only this project, by its ID or exact name
+        #[arg(long)]
+        project: Option<String>,
+        /// How far back stuck and done reach, such as 45m, 12h or 3d
+        #[arg(long, default_value = status::WINDOW)]
+        since: String,
         #[arg(long)]
         json: bool,
     },
@@ -834,9 +842,26 @@ fn run_with(c: Cli) -> Result<(), String> {
                 None => return Ok(()),
             }
         }
-        Command::Status { json } => {
+        Command::Status { project, since, json } => {
             owner()?;
-            (client::request("GET", "/v1/status", None)?, !json)
+            let mut query = BTreeMap::from([("since".to_owned(), since.clone())]);
+            query.extend(project.map(|project| ("project".to_owned(), project)));
+            let answer = client::request("GET", &path("/v1/status", &query), None);
+            if let (Err(_), Ok(url)) = (&answer, client::base_url()) {
+                if client::health(&url, std::time::Duration::from_secs(2)).is_none() {
+                    eprintln!("Relay is not running at {}.\nStart it with `agent-relay serve`, or see why with `agent-relay diagnose`.", url.as_str().trim_end_matches('/'));
+                    std::process::exit(1)
+                }
+            }
+            let answer = answer?;
+            if answer["needsYou"].is_null() {
+                return Err("the running Relay is older than this command; restart it".into());
+            }
+            if !json {
+                print!("{}", status::render(&answer, &since));
+                return Ok(());
+            }
+            (answer, false)
         }
         Command::Diagnose { agent, require, check, json } => {
             owner()?;

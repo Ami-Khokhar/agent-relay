@@ -132,11 +132,13 @@ fn load(id: &str) -> Option<Run> {
     if let Some(r) = map.get(id) {
         return Some(r.clone());
     }
-    let mut v: Value =
-        serde_json::from_slice(&std::fs::read(dir().join(format!("{id}.json"))).ok()?).ok()?;
+    let path = dir().join(format!("{id}.json"));
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
     if ["queued", "running"].contains(&v["status"].as_str().unwrap_or("")) {
         v["status"] = json!("failed");
         v["error"] = json!("relay_restarted");
+        let last_recorded = std::fs::metadata(&path).and_then(|file| file.modified()).ok()?;
+        v["finishedAt"] = json!(chrono::DateTime::<chrono::Utc>::from(last_recorded).to_rfc3339());
         let _ = persist(&v);
     }
     let r = Arc::new(Mutex::new(v));
@@ -428,6 +430,33 @@ fn read_all() -> Result<(), String> {
         Err(e) => return Err(e.to_string()),
     }
     Ok(())
+}
+pub(crate) fn recent(since: chrono::DateTime<chrono::Utc>, unreadable: &mut Vec<String>) -> Vec<Value> {
+    let entries = match std::fs::read_dir(dir()) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            unreadable.push(format!("workflows: {e}"));
+            None
+        }
+        entries => entries.ok(),
+    };
+    for entry in entries.into_iter().flatten().flatten() {
+        let path = entry.path();
+        let Some(id) = path.file_stem().and_then(|stem| stem.to_str()).filter(|id| valid_id(id)) else { continue };
+        let known = runs().lock().unwrap().contains_key(id);
+        let in_window = || entry.metadata().and_then(|file| file.modified()).is_ok_and(|at| at >= since.into());
+        if !known && in_window() && load(id).is_none() {
+            unreadable.push(format!("workflow {id}"));
+        }
+    }
+    let since = since.to_rfc3339();
+    runs()
+        .lock()
+        .unwrap()
+        .values()
+        .map(|run| run.lock().unwrap())
+        .filter(|run| run["finishedAt"].as_str().is_none_or(|at| *at >= *since))
+        .map(|run| public(&run, false, false))
+        .collect()
 }
 pub fn active_count() -> usize {
     runs()

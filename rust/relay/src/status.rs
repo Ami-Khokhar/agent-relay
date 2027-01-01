@@ -1,0 +1,381 @@
+use crate::engine::Engine;
+use chrono::{DateTime, Duration, Local, SecondsFormat, Utc};
+use rusqlite::{params, Connection};
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::Path,
+};
+
+pub(crate) const WINDOW: &str = "72h";
+const LISTED: usize = 10;
+const TEXT_LIMIT: usize = 200;
+const WIDTH: usize = 80;
+const HEADINGS: [(&str, &str); 4] = [("needsYou", "Needs you"), ("stuck", "Stuck"), ("running", "Running"), ("done", "Done")];
+
+struct Scope {
+    since: DateTime<Utc>,
+    projects: Option<Vec<String>>,
+}
+
+#[derive(Default)]
+struct Group {
+    count: usize,
+    items: Vec<Value>,
+}
+
+impl Group {
+    fn add(&mut self, scope: &Scope, item: Value) {
+        if scope.projects.as_ref().is_none_or(|projects| projects.iter().any(|id| item["project"] == *id)) {
+            self.count += 1;
+            self.items.push(item);
+        }
+    }
+
+    fn listed(mut self, names: &HashMap<String, String>) -> Value {
+        self.items.sort_by(|a, b| b["at"].as_str().cmp(&a["at"].as_str()));
+        self.items.truncate(LISTED);
+        for item in &mut self.items {
+            if let Some(id) = item["project"].as_str() {
+                item["project"] = json!({"id": id, "name": names.get(id).map_or(id, String::as_str)});
+            }
+        }
+        json!({"count": self.count, "items": self.items})
+    }
+}
+
+#[derive(Default)]
+struct Teams {
+    names: HashMap<String, String>,
+    waiting: Vec<Value>,
+    blocked: Vec<Value>,
+    settled: Vec<String>,
+}
+
+fn item(kind: &str, id: &str, project: Value, agent: Value, at: String) -> Value {
+    json!({"kind": kind, "id": id, "project": project, "agent": agent, "at": at})
+}
+
+fn set(item: &mut Value, field: &str, text: Option<&str>) {
+    if let Some(text) = text {
+        item[field] = json!(one_line(text));
+    }
+}
+
+fn one_line(text: &str) -> String {
+    let words: Vec<&str> = text.split(|c: char| c.is_whitespace() || c.is_control()).filter(|word| !word.is_empty()).collect();
+    let line = words.join(" ");
+    match line.char_indices().nth(TEXT_LIMIT) {
+        Some(_) => line.chars().take(TEXT_LIMIT - 1).chain(['…']).collect(),
+        None => line,
+    }
+}
+
+fn utc(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn epoch(seconds: f64) -> String {
+    utc(DateTime::from_timestamp_millis((seconds * 1000.0) as i64).unwrap_or_default())
+}
+
+fn recorded(at: &str) -> String {
+    at.parse().map_or_else(|_| at.to_owned(), utc)
+}
+
+fn since(span: &str) -> Option<DateTime<Utc>> {
+    let (amount, unit) = span.split_at_checked(span.len().checked_sub(1)?)?;
+    let amount = amount.parse().ok().filter(|amount| *amount > 0)?;
+    let span = match unit {
+        "m" => Duration::try_minutes(amount),
+        "h" => Duration::try_hours(amount),
+        "d" => Duration::try_days(amount),
+        _ => None,
+    }?;
+    Utc::now().checked_sub_signed(span)
+}
+
+fn team_items(db: &Connection, sql: &str, params: impl rusqlite::Params, projects: &HashMap<String, String>) -> rusqlite::Result<Vec<Value>> {
+    let mut stmt = db.prepare(sql)?;
+    let rows = stmt.query_map(params, |r| {
+        let (kind, id, run): (String, String, String) = (r.get(0)?, r.get(1)?, r.get(2)?);
+        let mut found = item(&kind, &id, json!(projects.get(&run)), json!(r.get::<_, Option<String>>(3)?), epoch(r.get(4)?));
+        found["teamId"] = json!(run);
+        for (column, field) in [(5, "title"), (6, "why"), (7, "next")] {
+            set(&mut found, field, r.get::<_, Option<String>>(column)?.as_deref());
+        }
+        Ok(found)
+    })?;
+    rows.collect()
+}
+
+fn teams(state: &Path, since: DateTime<Utc>) -> rusqlite::Result<Teams> {
+    let path = state.join("teams.sqlite3");
+    if !path.exists() {
+        return Ok(Teams::default());
+    }
+    let db = crate::team_db::open_read(path)?;
+    db.busy_timeout(std::time::Duration::from_secs(1))?;
+    let has = |table| crate::projects::table_exists(&db, table);
+    let since = since.timestamp() as f64;
+    let mut found = Teams::default();
+    if has("projects") {
+        let mut stmt = db.prepare("SELECT id,name FROM projects")?;
+        found.names = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+    }
+    let projects = crate::project_folders::run_projects(&db)?;
+
+    let mut waiting = vec![
+        "SELECT 'question',e.id,e.run_id,e.actor,e.created,e.body,NULL,'answer_team_user_question, teamId '||e.run_id
+         FROM user_questions q JOIN events e ON e.id=q.event_id JOIN runs r ON r.id=e.run_id
+         WHERE q.answer_event_id IS NULL AND r.closed=0",
+    ];
+    let offers = has("team_recovery_offers");
+    if offers {
+        waiting.push(
+            "SELECT 'recovery_offer',o.attempt_id,o.run_id,COALESCE(p.agent_id,a.worker),o.created,NULL,o.failure_reason,
+                    'POST /v1/teams/'||o.run_id||'/recovery with continue_once, pause or cancel'
+             FROM team_recovery_offers o JOIN runs r ON r.id=o.run_id JOIN attempts a ON a.id=o.attempt_id
+             LEFT JOIN participants p ON p.run_id=o.run_id AND p.id=a.worker
+             WHERE r.closed=0 AND (o.state='needs_owner' OR (o.state='paused' AND o.pause_reason IS NOT 'owner_paused'))",
+        );
+    }
+    if has("e9_owner_notices") {
+        waiting.push(
+            "SELECT 'notice',n.id,n.run_id,NULL,n.created,n.kind,NULL,json_extract(n.body,'$.nextAction')
+             FROM e9_owner_notices n JOIN deliveries d ON d.event_id=n.id AND d.recipient='owner'
+             WHERE n.status='open' AND d.acknowledged IS NULL",
+        );
+    }
+    found.waiting = team_items(&db, &waiting.join(" UNION ALL "), [], &projects)?;
+    found.blocked = team_items(
+        &db,
+        "SELECT 'blocker',m.id,m.run_id,COALESCE(p.agent_id,m.actor),m.created,m.body,'unanswered','post_team_message, teamId '||m.run_id
+         FROM runs r JOIN events m ON m.run_id=r.id LEFT JOIN participants p ON p.run_id=m.run_id AND p.id=m.actor
+         WHERE r.closed=0 AND r.updated>=?1 AND m.request_kind='blocker' AND m.created>=?1
+           AND NOT EXISTS(SELECT 1 FROM events a WHERE a.run_id=m.run_id AND a.reply_to=m.id)
+         UNION ALL
+         SELECT 'message',m.id,m.run_id,COALESCE(p.agent_id,d.recipient),w.created,m.body,json_extract(w.body,'$.reason'),NULL
+         FROM runs r JOIN events w ON w.run_id=r.id AND w.kind='wake_blocked' CROSS JOIN events m ON m.id=json_extract(w.body,'$.eventId')
+         JOIN deliveries d ON d.event_id=m.id AND d.recipient=m.recipient LEFT JOIN participants p ON p.run_id=m.run_id AND p.id=d.recipient
+         WHERE r.closed=0 AND r.updated>=?1 AND w.created>=?1 AND d.acknowledged IS NULL",
+        [since],
+        &projects,
+    )?;
+    let decided = if offers { "EXISTS(SELECT 1 FROM team_recovery_offers o WHERE o.attempt_id=a.id AND o.state<>'exhausted')" } else { "0" };
+    let mut stmt = db.prepare(&format!(
+        "SELECT a.task_id FROM runs r JOIN attempts a ON a.run_id=r.id
+         WHERE r.updated>=?1 AND a.task_id IS NOT NULL AND (r.closed=1 OR a.superseded_at IS NOT NULL OR {decided})"
+    ))?;
+    found.settled = stmt.query_map([since], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    Ok(found)
+}
+
+fn tasks(db: &Connection, filter: &str, scope: &Scope, workflows: &str, settled: &str) -> rusqlite::Result<Group> {
+    let mut stmt = db.prepare_cached(&format!(
+        "SELECT id,agentId,projectId,teamId,status,COALESCE(finishedAt,startedAt,createdAt) AS at,COUNT(*) OVER()
+         FROM tasks WHERE {filter} AND (?2 IS NULL OR projectId IN (SELECT value FROM json_each(?2)))
+           AND (workflowId IS NULL OR workflowId NOT IN (SELECT value FROM json_each(?3)))
+           AND (status NOT IN ('failed','timed_out','interrupted') OR id NOT IN (SELECT value FROM json_each(?4)))
+         ORDER BY at DESC LIMIT {LISTED}"
+    ))?;
+    let projects = scope.projects.as_ref().map(|ids| json!(ids).to_string());
+    let mut group = Group::default();
+    let mut rows = stmt.query(params![scope.since.to_rfc3339(), projects, workflows, settled])?;
+    while let Some(r) = rows.next()? {
+        let text = |column| r.get::<_, Option<String>>(column);
+        let mut task = item("task", &r.get::<_, String>(0)?, json!(text(2)?), json!(text(1)?), recorded(&text(5)?.unwrap_or_default()));
+        set(&mut task, "teamId", text(3)?.as_deref());
+        match text(4)?.as_deref() {
+            Some("completed") => {}
+            status @ Some("queued" | "running") => set(&mut task, "status", status),
+            status => set(&mut task, "why", status),
+        }
+        group.count = r.get::<_, i64>(6)? as usize;
+        group.items.push(task);
+    }
+    Ok(group)
+}
+
+fn workflow(run: &Value) -> Value {
+    let status = run["status"].as_str().unwrap_or("");
+    let at = ["finishedAt", "startedAt", "createdAt"].iter().find_map(|field| run[*field].as_str()).unwrap_or("");
+    let steps = run["steps"].as_array().map_or(&[][..], Vec::as_slice);
+    let agent = |wanted: &str| steps.iter().find(|step| step["status"] == wanted).map(|step| step["agentId"].clone());
+    let agent = match status {
+        "completed" | "queued" => None,
+        "running" => agent("running"),
+        _ => agent("failed").or_else(|| agent("running")),
+    };
+    let mut found = item("workflow", run["id"].as_str().unwrap_or(""), run["projectId"].clone(), json!(agent), recorded(at));
+    set(&mut found, "title", run["name"].as_str());
+    match status {
+        "completed" => {}
+        "queued" | "running" => set(&mut found, "status", Some(status)),
+        _ => {
+            set(&mut found, "why", run["error"].as_str().or(Some(status)));
+            set(&mut found, "next", Some("get_workflow to read it, resume_workflow to continue it"));
+        }
+    }
+    found
+}
+
+pub(crate) fn answer(engine: &Engine, query: &BTreeMap<String, String>) -> (u16, Value) {
+    if query.keys().any(|key| !["project", "since"].contains(&key.as_str())) {
+        return (400, json!({"error":"invalid_request","message":"status takes project and since"}));
+    }
+    let Some(since) = since(query.get("since").map_or(WINDOW, String::as_str)) else {
+        return (400, json!({"error":"invalid_since","message":"since must be a time span such as 45m, 12h or 3d"}));
+    };
+    let mut unreadable = Vec::new();
+    let teams = teams(&engine.state_dir, since).unwrap_or_else(|e| {
+        unreadable.push(format!("teams: {e}"));
+        Teams::default()
+    });
+    let projects = match query.get("project") {
+        None => None,
+        Some(wanted) => {
+            let mut known: Vec<String> = teams.names.iter().filter(|(id, name)| [*id, *name].contains(&wanted)).map(|(id, _)| id.clone()).collect();
+            if known.is_empty() {
+                let (status, refusal) = crate::projects::read(wanted, &engine.state_dir);
+                if status != 200 {
+                    return (status, refusal);
+                }
+                known.push(wanted.clone());
+            }
+            Some(known)
+        }
+    };
+    let scope = Scope { since, projects };
+    let workflows = crate::workflows::recent(since, &mut unreadable);
+    let covered = json!(workflows.iter().map(|run| &run["id"]).collect::<Vec<_>>()).to_string();
+    let settled = json!(teams.settled).to_string();
+    let recorded_tasks = engine.journal.read(|db| {
+        Ok([
+            tasks(db, "status IN ('failed','timed_out','interrupted') AND finishedAt>=?1", &scope, &covered, &settled)?,
+            tasks(db, "status IN ('queued','running')", &scope, &covered, &settled)?,
+            tasks(db, "status='completed' AND finishedAt>=?1", &scope, &covered, &settled)?,
+        ])
+    });
+    let [mut stuck, mut running, mut done] = recorded_tasks.unwrap_or_else(|e| {
+        unreadable.push(format!("tasks: {e}"));
+        Default::default()
+    });
+    let mut needs_you = Group::default();
+    teams.waiting.into_iter().for_each(|found| needs_you.add(&scope, found));
+    teams.blocked.into_iter().for_each(|found| stuck.add(&scope, found));
+    match crate::preferences::execute("proposals", &Value::Null) {
+        Err(e) => unreadable.push(format!("preferences: {e}")),
+        Ok(proposals) => {
+            for proposal in proposals.as_array().into_iter().flatten().filter(|proposal| proposal["status"] == "pending") {
+                let id = proposal["id"].as_str().unwrap_or("");
+                let mut found = item("policy_proposal", id, Value::Null, Value::Null, epoch(proposal["at"].as_f64().unwrap_or(0.0)));
+                set(&mut found, "title", proposal["reason"].as_str());
+                set(&mut found, "next", Some(&format!("agent-relay preferences approve {id} (or dismiss)")));
+                needs_you.add(&scope, found);
+            }
+        }
+    }
+    let cutoff = since.to_rfc3339();
+    for run in &workflows {
+        match run["status"].as_str().unwrap_or("") {
+            "queued" | "running" => running.add(&scope, workflow(run)),
+            _ if run["finishedAt"].as_str().unwrap_or("") < cutoff.as_str() => {}
+            "completed" => done.add(&scope, workflow(run)),
+            "cancelled" if run["error"].is_null() => {}
+            _ => stuck.add(&scope, workflow(run)),
+        }
+    }
+    let intake = engine.intake.unsettled(&cutoff).unwrap_or_else(|e| {
+        unreadable.push(format!("intake: {e}"));
+        Vec::new()
+    });
+    for entry in &intake {
+        let request = entry.request();
+        let mut found = item("task", &entry.task_id, request["projectId"].clone(), request["agentId"].clone(), recorded(&entry.receipt_at));
+        if entry.status == "queued" {
+            set(&mut found, "status", Some("queued"));
+            running.add(&scope, found);
+        } else if entry.receipt_at >= cutoff {
+            set(&mut found, "why", Some(entry.failure.as_deref().unwrap_or(&entry.status)));
+            stuck.add(&scope, found);
+        }
+    }
+    let (active, queued) = engine.drain_counts();
+    let waiting = |status: &str| intake.iter().filter(|entry| entry.status == status).count();
+    let mut answer = json!({"active": active, "queued": queued, "durableQueued": waiting("queued"), "intakeAmbiguous": waiting("ambiguous")});
+    for ((field, _), group) in HEADINGS.iter().zip([needs_you, stuck, running, done]) {
+        answer[*field] = group.listed(&teams.names);
+    }
+    for task in answer["stuck"]["items"].as_array_mut().into_iter().flatten().filter(|found| found["kind"] == "task") {
+        let id = task["id"].as_str().unwrap_or("").to_owned();
+        if engine.holds(&id) {
+            set(task, "next", Some(&format!("agent-relay tasks status {id}")));
+        }
+    }
+    if !unreadable.is_empty() {
+        answer["unreadable"] = json!(unreadable);
+    }
+    (200, answer)
+}
+
+fn wrapped(out: &mut String, indent: usize, text: &str) {
+    let mut width = WIDTH;
+    for word in text.split_whitespace() {
+        let length = word.chars().count();
+        if width + 1 + length > WIDTH {
+            out.push_str(&format!("\n{:indent$}{word}", ""));
+            width = indent + length;
+        } else {
+            out.push_str(&format!(" {word}"));
+            width += 1 + length;
+        }
+    }
+}
+
+pub(crate) fn render(answer: &Value, window: &str) -> String {
+    let mut out = String::new();
+    for store in answer["unreadable"].as_array().into_iter().flatten() {
+        wrapped(&mut out, 0, &format!("Not complete, because Relay cannot read {}", store.as_str().unwrap_or("")));
+    }
+    for (field, heading) in HEADINGS {
+        let group = &answer[field];
+        let covered = if ["stuck", "done"].contains(&field) { format!(" in the last {window}") } else { String::new() };
+        wrapped(&mut out, 0, &format!("{heading} ({}){covered}", group["count"]));
+        let mut projects: Vec<(&Value, Vec<&Value>)> = Vec::new();
+        let items = group["items"].as_array().map_or(&[][..], Vec::as_slice);
+        for item in items {
+            match projects.iter_mut().find(|(project, _)| **project == item["project"]) {
+                Some((_, items)) => items.push(item),
+                None => projects.push((&item["project"], vec![item])),
+            }
+        }
+        for (project, items) in projects {
+            wrapped(&mut out, 2, project["name"].as_str().unwrap_or("No project"));
+            items.into_iter().for_each(|item| describe(&mut out, item));
+        }
+        let more = group["count"].as_u64().unwrap_or(0).saturating_sub(items.len() as u64);
+        if more > 0 {
+            wrapped(&mut out, 2, &format!("{more} more: narrow with --project or --since, or see agent-relay history tasks"));
+        }
+    }
+    out.trim_start().to_owned() + "\n"
+}
+
+fn describe(out: &mut String, item: &Value) {
+    let text = |field: &str| item[field].as_str();
+    let (sentence, word) = text("why").map_or((None, None), |why| if why.contains(' ') { (Some(why), None) } else { (None, Some(why)) });
+    let at = text("at").and_then(|at| at.parse::<DateTime<Local>>().ok()).map(|at| at.format("%-d %b %H:%M").to_string());
+    let name = format!("{} {}", text("kind").unwrap_or("").replace('_', " "), text("id").unwrap_or(""));
+    let facts: Vec<&str> = [text("agent"), text("status"), word, at.as_deref(), Some(&name)].into_iter().flatten().collect();
+    if let Some(title) = text("title") {
+        wrapped(out, 4, title);
+    }
+    wrapped(out, if text("title").is_some() { 6 } else { 4 }, &facts.join(", "));
+    if let Some(why) = sentence {
+        wrapped(out, 6, why);
+    }
+    if let Some(next) = text("next") {
+        wrapped(out, 6, &format!("next: {next}"));
+    }
+}

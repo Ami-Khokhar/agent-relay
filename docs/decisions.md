@@ -85,7 +85,7 @@ Read the matching prose section below before changing the named paths.
 | D076 | accepted | Give agents a short test loop before full verification | — |
 | D077 | accepted | Local MCP clients can discover Relay skills by default | — |
 | D078 | accepted | Bind ordinary worker MCP access to its live parent task | — |
-| D079 | accepted | Expose one read-only Relay status snapshot | — |
+| D079 | accepted | One status says what needs the owner, what is stuck, what runs and what is done | `rust/relay/src/status.rs` |
 | D080 | accepted | Rust native task wait limits | `rust/relay/` |
 | D081 | accepted | Python workflow history in the native relay | `rust/relay/` |
 | D082 | accepted | Native release discovery uses a fixed metadata endpoint | — |
@@ -727,9 +727,9 @@ Ordinary local command and stdio workers need to delegate and inspect their own 
 
 This protects Relay routes from calls made with the worker credential, but it is not OS isolation. Local workers share the relay owner's OS user and may read the owner token file and other files available to that identity. HTTP adapters receive no local worker credential because the configured endpoint is outside the local process boundary. Consequence: workers must remain trusted or run under separate OS identities or a container when local file access must be isolated.
 
-## Expose one read-only Relay status snapshot
+## One status says what needs the owner, what is stuck, what runs and what is done
 
-Operators need a quick view of Relay and adjacent components without starting services or reading task contents. `GET /v1/status` returns sanitized counts for agents, tasks, sessions, teams, workflows, active and queued work, with `null` for unavailable or dormant components. The CLI and owner MCP tool add delegation policy and optional artifact service state with next-step guidance. The worker or participant CLI context checks only unauthenticated health. Consequence: status is a safe entry point for understanding current work and attention items, while any action remains an explicit follow-up command or tool call.
+The owner must be able to close everything, come back and know the state of all work in one look. `GET /v1/status`, the command `agent-relay status` and the owner MCP tool `get_relay_status` give one answer, computed in the service: four groups with a complete count and the ten newest items, each under its project. The groups come only from what Relay recorded, so the answer survives a restart, needs no model and judges no quality. A thing appears once: a workflow stands for its steps, and a failed team task that waits for a decision needs the owner and is not also stuck. Done and stuck cover 72 hours unless the caller says otherwise. A store that cannot be read is named in the answer instead of shown as empty. Releases stay out (D110), and worker and participant credentials stay refused.
 
 ## Rust native task wait limits
 

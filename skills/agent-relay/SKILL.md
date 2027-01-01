@@ -42,7 +42,8 @@ Use it when the user wants to:
 - wrap a harness that has no convenient CLI behind a small adapter;
 - give an MCP client the task tools, workflow tools, `get_pressure`, `prepare_feedback`, and `check_updates`;
   `tools/list` is authoritative.
-- inspect the local service and work counts with `agent-relay status` or owner MCP `get_relay_status`.
+- see what needs the owner, what is stuck, what runs and what is done with `agent-relay status` or owner
+  MCP `get_relay_status { project?, since? }`; look there first.
 
 Handle small, clear requests directly without extra calls unless the user explicitly asks for
 delegation. For work that may benefit from delegation, read `get_delegation_policy` and

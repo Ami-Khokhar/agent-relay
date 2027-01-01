@@ -65,13 +65,13 @@ pub struct Engine {
     pub(crate) update_gate: crate::update_gate::Gate,
     /// Swapped whole by a reload; a caller keeps the snapshot it took.
     agents: RwLock<Arc<Vec<Value>>>,
-    journal: crate::journal::Journal,
+    pub(crate) journal: crate::journal::Journal,
     state: Mutex<State>,
     changed: Condvar,
     max_active: usize,
     team_writer: std::sync::mpsc::Sender<TeamWrite>,
-    state_dir: std::path::PathBuf,
-    intake: crate::intake_queue::IntakeQueue,
+    pub(crate) state_dir: std::path::PathBuf,
+    pub(crate) intake: crate::intake_queue::IntakeQueue,
     intake_drain_lock: Mutex<()>,
     readiness: crate::readiness::Readiness,
     output_store: Arc<crate::output_store::OutputStore>,
@@ -954,7 +954,7 @@ fn waited(mut result: Value, ms: Option<u64>) -> Value {
     result
 }
 impl Engine {
-    /// Durable intake counts (queued, ambiguous) for status and idle views.
+    /// Durable intake counts (queued, ambiguous) for the idle view.
     pub(crate) fn durable_counts(&self) -> (usize, usize) {
         (
             self.intake.queued_count().unwrap_or(0),
@@ -977,6 +977,10 @@ impl Engine {
                 })
                 .count(),
         )
+    }
+
+    pub(crate) fn holds(&self, task: &str) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).tasks.contains_key(task)
     }
 
     fn intake_reject_reason(&self, entry: &crate::intake_queue::Entry) -> Option<String> {
@@ -1755,9 +1759,7 @@ impl Engine {
             );
         }
         if method == "GET" && path == "/v1/status" {
-            let s = self.state.lock().unwrap();
-            let (durable, ambiguous) = self.durable_counts();
-            return (200, json!({"active":s.active,"queued":s.queue.len(),"durableQueued":durable,"intakeAmbiguous":ambiguous}));
+            return crate::status::answer(self, query);
         }
         if path == "/v1/tasks/preview" {
             if method != "POST" {
@@ -2788,6 +2790,7 @@ mod tests {
         let (s2, st) = engine.route("GET", "/v1/status", &BTreeMap::new(), json!({}), None);
         assert_eq!(s2, 200);
         assert_eq!(st["durableQueued"], json!(1));
+        assert_eq!((&st["running"]["items"][0]["id"], &st["running"]["items"][0]["status"]), (&json!(id), &json!("queued")));
         let (s3, got) = engine.route("GET", &format!("/v1/tasks/{id}"), &BTreeMap::new(), json!({}), None);
         assert_eq!(s3, 200);
         assert_eq!(got["durableQueued"], json!(true));
@@ -3180,6 +3183,11 @@ mod tests {
         assert!(engine.intake.list_transfers("committed").unwrap().is_empty(), "rejected committed transfer is retired from recovery");
         assert_eq!(engine.intake.ambiguous_count().unwrap(), 1, "intakeAmbiguous surfaces the unresolved transfer");
         assert_eq!(engine.intake.list_queued(10).unwrap().len(), 0);
+        let (_, status) = engine.route("GET", "/v1/status", &BTreeMap::from([("since".into(), "36500d".into())]), Value::Null, None);
+        let stuck = status["stuck"]["items"].as_array().unwrap();
+        for (id, why) in [("t-team", "unauthorized_submitter"), ("t-unknown", "unknown_agent"), ("t-ambiguous", "adoption_failed")] {
+            assert_eq!(stuck.iter().find(|item| item["id"] == id).unwrap()["why"], why);
+        }
         assert!(engine.task_snapshot().is_empty(), "no rejected work was launched");
         assert_eq!(engine.drain_intake(), 0, "second drain relaunches nothing");
         drop(engine);

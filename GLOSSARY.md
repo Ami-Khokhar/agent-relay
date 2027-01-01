@@ -92,6 +92,10 @@ _Avoid_: review task, sandboxed task, safe task
 The read-only view of a team run's recorded state.
 _Avoid_: dashboard, console, UI, panel
 
+**Status**:
+The one answer to what needs the owner, what is stuck, what runs and what is done, taken only from what Relay recorded.
+_Avoid_: snapshot, overview, dashboard
+
 **Session**:
 One live interaction with a harness, owned by that harness and not proof of shared memory with an earlier one.
 _Avoid_: run, conversation, thread, context

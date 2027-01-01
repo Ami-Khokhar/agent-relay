@@ -40,7 +40,7 @@ fn spec(name: &str) -> Option<(&'static str, Vec<&'static str>, Vec<&'static str
             vec!["workflowId", "waitMs"],
             vec!["workflowId"],
         ),
-        "get_relay_status" => ("status", vec!["agentId", "require", "check"], vec![]),
+        "get_relay_status" => ("status", vec!["project", "since", "agentId", "require", "check"], vec![]),
         "propose_policy_change" => (
             "proposals",
             vec!["workspace", "sessionId", "taskId", "changes", "reason"],
@@ -92,6 +92,8 @@ fn tool(name: &str) -> Value {
                 "recipient" => json!({"type":"string","minLength":1,"description":"Recipient identity, for example codex."}),
                 "receipt" => json!({"type":"string","minLength":1,"description":"Receipt from the current claim; use the new receipt after redelivery."}),
                 "unreadOnly" => json!({"type":"boolean"}),
+                "project" => json!({"type":"string","minLength":1,"description":"Project ID or exact name"}),
+                "since" => json!({"type":"string","pattern":"^[0-9]+[mhd]$","description":"How far back stuck and done reach, such as 12h; default 72h"}),
                 "agentId" if name == "get_relay_status" => json!({"type":"string","minLength":1,"maxLength":128}),
                 "require" if name == "get_relay_status" => json!({"type":"string","enum":["readOnly","resume","steer","teamMessaging"]}),
                 "check" if name == "get_relay_status" => json!({"type":"boolean"}),
@@ -107,7 +109,7 @@ fn tool(name: &str) -> Value {
         "resume_workflow" => "Resume a workflow from its journal, optionally waiting for completion.",
         "propose_policy_change" => "Propose a delegation policy change for owner review.",
         "list_policy_changes" => "List global delegation policy change history.",
-        "get_relay_status" => "Read a local overview of relay availability and activity.",
+        "get_relay_status" => "Show what needs the owner, what is stuck, what runs and what is done, with its project. agentId, require and check diagnose a worker instead.",
         "get_task_history" => "Read owner task history, optionally filtered and paginated.",
         "get_conversation_history" => "Read owner conversation history, optionally filtered and paginated.",
         "get_usage_summary" => "Read an owner usage summary for matching tasks.",
@@ -291,9 +293,11 @@ fn handle_context(r: &Value, owner: bool, participant: bool) -> Result<Value, (i
                     return Err(invalid(&format!("Invalid {k}")));
                 }
             }
-            if endpoint == "status" && !args.is_empty() {
-                // Any diagnostic argument switches to the shared diagnose
-                // report; {} keeps the plain /v1/status response unchanged.
+            let diagnoses = args.keys().any(|k| ["agentId", "require", "check"].contains(&k.as_str()));
+            if endpoint == "status" && diagnoses {
+                if args.contains_key("project") || args.contains_key("since") {
+                    return Err(invalid("project and since do not combine with agentId, require or check"));
+                }
                 let value = crate::diagnostics::diagnose(
                     args.get("agentId").and_then(Value::as_str),
                     args.get("require").and_then(Value::as_str),

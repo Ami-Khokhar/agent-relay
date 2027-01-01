@@ -211,26 +211,6 @@ token file or other same-user files. `http` adapters do not receive this local w
 credential or MCP channel. Use trusted local workers or separate OS identities for
 isolation.
 
-### Projects
-
-Work joins a project by the folder it runs in. All worktrees of one git repository are one
-project, and Relay creates it with the name of the repository. A repository or submodule inside
-another repository is its own project. A project gives no agent a right.
-`GET /v1/projects` lists projects with their `folders`. `PATCH /v1/projects/:id` with `name`
-renames one, and with `folder` (the absolute path of an existing folder) moves that folder to it.
-A folder that is not a repository takes everything inside it along, except folders that already
-have a project.
-New work follows the move. Work that already joined keeps its project.
-
-### `GET /v1/status`
-
-The owner status endpoint returns sanitized counts for registered agents, retained tasks,
-sessions, teams, workflows, and active and queued tasks. A component count is `null` when
-its service or backing database is unavailable or dormant. It returns no prompts, task
-outputs, or credentials. The CLI and owner MCP `get_relay_status` build a broader operator
-snapshot from this endpoint, the effective delegation policy, and optional artifact service
-health. Worker and participant contexts do not receive this owner endpoint.
-
 Unknown fields are rejected with `400 unknown_field`. Returns `202` with the task:
 
 ```json
@@ -245,6 +225,43 @@ Task objects never echo `input`: they carry `inputChars` (its length in characte
 
 Idempotent replay with the same `requestId` and identical fields returns `200` with the
 original task. Different fields with the same `requestId` (including different `options` or `readOnly`) return `409`.
+
+### Projects
+
+Work joins a project by the folder it runs in. All worktrees of one git repository are one
+project, and Relay creates it with the name of the repository. A repository or submodule inside
+another repository is its own project. A project gives no agent a right.
+`GET /v1/projects` lists projects with their `folders`. `PATCH /v1/projects/:id` with `name`
+renames one, and with `folder` (the absolute path of an existing folder) moves that folder to it.
+A folder that is not a repository takes everything inside it along, except folders that already
+have a project.
+New work follows the move. Work that already joined keeps its project.
+
+### `GET /v1/status`
+
+What needs the owner, what is stuck, what runs and what is done. The command
+`agent-relay status --json` and owner MCP `get_relay_status` return the same JSON.
+Worker and participant credentials are refused.
+
+| Parameter | Meaning |
+|---|---|
+| `project` | A project ID or exact name. An unknown one is `404 project_not_found`. |
+| `since` | How far back `stuck` and `done` reach: a number with `m`, `h` or `d`. Default `72h`; anything else is `400 invalid_since`. |
+
+`needsYou`, `stuck`, `running` and `done` each hold a complete `count` and `items`, the
+ten newest first. Every item has `kind`, `id`, `project` (`{id, name}` or `null`),
+`agent` and `at`. Where they apply it also has `teamId`, `title`, `status` (`queued` or
+`running`), `why` (the reason that Relay recorded) and `next` (a command, tool or route).
+
+| Group | Kinds |
+|---|---|
+| `needsYou` | `question`, `recovery_offer`, `policy_proposal`, `notice` |
+| `stuck` | `task`, `workflow`, `blocker`, `message` (Relay cannot wake its recipient) |
+| `running`, `done` | `task`, `workflow` |
+
+A workflow stands for its steps. `active`, `queued`, `durableQueued` and
+`intakeAmbiguous` count tasks across all projects. `unreadable` is present only when a
+store could not be read, and names it.
 
 ### `GET /v1/tasks/:id`
 

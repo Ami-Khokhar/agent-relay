@@ -321,6 +321,9 @@ impl Journal {
             db: Mutex::new(db),
         })
     }
+    pub(crate) fn read<T>(&self, query: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T, String> {
+        query(&self.db.lock().unwrap_or_else(|e| e.into_inner())).map_err(|e| e.to_string())
+    }
     pub fn task_status(&self, task_id: &str) -> Result<Option<String>, String> {
         let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
         db.query_row("SELECT status FROM tasks WHERE id=?1", params![task_id], |r| r.get(0)).optional().map_err(|e| e.to_string())

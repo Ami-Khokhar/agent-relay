@@ -154,8 +154,10 @@ fn diagnostics_report_separates_caller_daemon_and_worker() {
     let schema = tools.iter().find(|t| t["name"] == "get_relay_status").unwrap()["inputSchema"]["properties"].clone();
     assert!(schema["agentId"].is_object() && schema["require"].is_object() && schema["check"].is_object(), "{schema}");
     let default = &by_id[&10]["result"];
-    assert_eq!(default["content"][0]["text"], "{\"active\":0,\"durableQueued\":0,\"intakeAmbiguous\":0,\"queued\":0}");
-    assert_eq!(default["content"][0]["text"].as_str().unwrap().len(), 61);
+    let none = json!({"count":0,"items":[]});
+    let expected = json!({"active":0,"durableQueued":0,"intakeAmbiguous":0,"queued":0,"needsYou":none,"stuck":none,"running":none,"done":none});
+    assert_eq!(default["structuredContent"], expected);
+    assert_eq!(default["content"][0]["text"], expected.to_string());
     let mut mcp_echo = by_id[&11]["result"]["structuredContent"].clone();
     let mut cli_echo = echo.clone();
     scrub_readiness(&mut mcp_echo);

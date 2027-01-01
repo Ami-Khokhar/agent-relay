@@ -284,6 +284,13 @@ impl IntakeQueue {
             let mut out = Vec::new(); for r in rows { out.push(r.map_err(|e| e.to_string())?); } Ok(out)
         })
     }
+    pub(crate) fn unsettled(&self, since: &str) -> Result<Vec<Entry>, String> {
+        self.with_db(|db| {
+            let mut st = db.prepare(&format!("SELECT {} FROM entries WHERE status IN ('queued','ambiguous') OR (status='failed' AND receipt_at>=?1)", Self::ENTRY_COLS)).map_err(|e| e.to_string())?;
+            let rows = st.query_map([since], Self::row_entry).map_err(|e| e.to_string())?;
+            rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
+        })
+    }
     /// Cancel an entry whose task never started. Work the engine has taken keeps its own status.
     pub(crate) fn cancel_entry(&self, task_id: &str, now: &str) -> Result<Option<Entry>, String> {
         self.with_tx(|db| {
