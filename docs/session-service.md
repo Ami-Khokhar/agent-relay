@@ -27,8 +27,9 @@ Foreground only; nothing auto-starts it. No network listener, UI, or sandbox cla
   `HOME`, `PATH`, registry `env`, harness account config pass through untouched.
   Relay manages no credentials. `TERM=xterm-256color` set when absent for PTY.
 - Lifecycle: `stop` = SIGTERM, ~2s wait, SIGKILL, reap. Startup unlinks a stale
-  socket; a live socket is refused. Clean SIGTERM/SIGINT shutdown reaps all owned
-  children and unlinks the socket.
+  socket; a live socket is refused. SIGTERM, Ctrl-C, Ctrl-\ or a closed terminal
+  (SIGHUP) shuts the service down cleanly: it reaps all owned children and unlinks
+  the socket. Under `nohup` the service and its sessions outlive the terminal.
 - No restart after service death: sessions are memory-only; a new service
   starts empty and respawns nothing.
 

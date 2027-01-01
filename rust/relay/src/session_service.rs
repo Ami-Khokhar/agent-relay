@@ -312,7 +312,14 @@ pub fn run(socket: Option<PathBuf>, acp_agent: Option<String>) -> Result<(), Str
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
-    unsafe { libc::signal(libc::SIGTERM, handler); libc::signal(libc::SIGINT, handler); }
+    unsafe {
+        libc::signal(libc::SIGTERM, handler); libc::signal(libc::SIGINT, handler);
+        // An ACP child leads its own process group, so the signal of a closed terminal or Ctrl-\ reaches only this process.
+        for signal in [libc::SIGHUP, libc::SIGQUIT] {
+            // `nohup` starts the service with SIGHUP ignored: keep it ignored.
+            if libc::signal(signal, handler) == libc::SIG_IGN { libc::signal(signal, libc::SIG_IGN); }
+        }
+    }
     let svc = Service { backend: Arc::new(PtyBackend), acp_agent, sessions: Mutex::new(HashMap::new()) };
     let euid = unsafe { libc::geteuid() };
     let result = (|| loop {

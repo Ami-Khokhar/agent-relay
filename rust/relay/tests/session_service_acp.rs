@@ -1,5 +1,5 @@
 use serde_json::{json, Value};
-use std::{fs, io::{Read, Write}, net::Shutdown, os::unix::net::UnixStream, path::{Path, PathBuf},
+use std::{fs, io::{Read, Write}, net::Shutdown, os::unix::{net::UnixStream, process::CommandExt}, path::{Path, PathBuf},
     process::{Child, Command, Stdio}, time::{Duration, Instant}};
 const TOKEN: &str = "test-owner-token-989";
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/acp_fixture.sh");
@@ -33,8 +33,9 @@ fn register(dir: &Path, reg: &Path, pidfile: &Path, mode: &str) {
         "args":[FIXTURE, pidfile.to_str().unwrap(), mode], "cwd":dir.to_str().unwrap(),
         "allowedRoots":[dir.to_str().unwrap()]}]}).to_string()).unwrap();
 }
-fn start_service(dir: &Path, reg: &Path, sock: &Path) -> Guard {
-    let c = Command::new(bin())
+fn start_service(dir: &Path, reg: &Path, sock: &Path) -> Guard { start_service_from(Command::new(bin()), dir, reg, sock) }
+fn start_service_from(mut command: Command, dir: &Path, reg: &Path, sock: &Path) -> Guard {
+    let c = command
         .args(["sessions", "service", "--socket", sock.to_str().unwrap(), "--acp-agent", "fixture"])
         .env("AGENT_RELAY_TOKEN", TOKEN).env("AGENT_RELAY_AGENTS_FILE", reg)
         .env("AGENT_RELAY_STATE_DIR", dir.join("state")).env("HOME", dir)
@@ -252,4 +253,41 @@ fn acp_descendants_holding_stdout_leave_other_sessions_processes_and_readers_cle
     }
     assert_eq!(call(&sock, tok(json!({"op":"close","sessionId":other})))["reaped"], true);
     wait_gone(other_pid, "other session");
+}
+/// The service command as a shell starts it: terminal signals at their default, or ignored as `nohup` does.
+fn command_with_terminal_signals(disposition: libc::sighandler_t) -> Command {
+    let mut c = Command::new(bin());
+    unsafe { c.pre_exec(move || { for signal in [libc::SIGHUP, libc::SIGQUIT] { libc::signal(signal, disposition); } Ok(()) }); }
+    c
+}
+#[test]
+fn acp_service_ended_by_its_terminal_leaves_no_child_or_descendant() {
+    for (label, signal) in [("closed terminal", libc::SIGHUP), ("Ctrl-\\", libc::SIGQUIT)] {
+        let (dir, reg, sock, _) = setup("terminal", "hold_stdout");
+        let mut svc = start_service_from(command_with_terminal_signals(libc::SIG_DFL), &dir, &reg, &sock);
+        let (_, pid) = start_fixture(&sock, &dir);
+        let pid_in = |suffix: &str| pid_text(&dir.join(format!("fixture.pid{suffix}"))).parse::<i32>().unwrap();
+        unsafe { libc::kill(pid_in(".detached"), libc::SIGKILL); }
+        let service = svc.0.as_mut().unwrap();
+        unsafe { libc::kill(service.id() as libc::pid_t, signal); }
+        let end = Instant::now() + Duration::from_secs(5);
+        while service.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < end, "{label}: the service is still running"); std::thread::sleep(Duration::from_millis(20));
+        }
+        wait_gone(pid, label);
+        wait_gone(pid_in(".holder"), label);
+        assert!(!sock.exists(), "{label}: the socket is left");
+    }
+}
+#[test]
+fn acp_service_started_with_nohup_keeps_its_session_when_the_terminal_closes() {
+    let (dir, reg, sock, _) = setup("nohup", "minimal");
+    let mut svc = start_service_from(command_with_terminal_signals(libc::SIG_IGN), &dir, &reg, &sock);
+    let (id, pid) = start_fixture(&sock, &dir);
+    unsafe { libc::kill(svc.0.as_ref().unwrap().id() as libc::pid_t, libc::SIGHUP); }
+    std::thread::sleep(Duration::from_millis(200));
+    let read = call(&sock, tok(json!({"op":"read","sessionId":id})));
+    assert_eq!((read["state"].clone(), read["alive"].clone()), (json!("initialized"), json!(true)), "{read}");
+    assert!(svc.shutdown_clean(), "service did not exit on SIGTERM");
+    wait_gone(pid, "nohup service clean shutdown");
 }
