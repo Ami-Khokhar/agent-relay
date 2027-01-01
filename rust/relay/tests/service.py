@@ -6158,5 +6158,73 @@ class LegacyHomeParity(unittest.TestCase):
             (self.cfg / 'delegation.json').unlink()
 
 
+class SymlinkedStateFolder(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        (self.root / 'agents.json').write_text(json.dumps({'agents': [{'id': 'echo', 'command': '/bin/echo'}]}))
+        self.real = self.root / 'real'
+        self.real.mkdir(mode=0o700)
+        self.link = self.root / 'link'
+        self.link.symlink_to(self.real)
+
+    def serve(self, **state):
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 0))
+            self.port = probe.getsockname()[1]
+        process = subprocess.Popen(
+            [BIN, 'serve'], cwd=self.root, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            env={'PATH': os.environ['PATH'], 'HOME': str(self.root / 'home'), 'AGENT_RELAY_TOKEN': TOKEN,
+                 'AGENT_RELAY_HOST': '127.0.0.1', 'AGENT_RELAY_PORT': str(self.port), 'AGENT_RELAY_PRESSURE_GUARD': '0',
+                 'AGENT_RELAY_AGENTS_FILE': str(self.root / 'agents.json'), **state})
+        self.addCleanup(process.stderr.close)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        return process
+
+    def request(self, path, body=None):
+        request = urllib.request.Request(
+            f'http://127.0.0.1:{self.port}{path}', data=json.dumps(body).encode() if body else None,
+            headers={'Authorization': 'Bearer ' + TOKEN, 'Content-Type': 'application/json'})
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return json.load(response)
+
+    def assert_runs_a_task(self, process):
+        deadline = time.monotonic() + 10
+        while True:
+            self.assertIsNone(process.poll(), 'the relay did not start')
+            try:
+                self.request('/healthz')
+                break
+            except OSError:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.02)
+        task = self.request('/v1/tasks', {'agentId': 'echo', 'input': 'through the link'})['id']
+        self.assertEqual(self.request(f'/v1/tasks/{task}?waitMs=5000')['output'], 'through the link')
+
+    def test_relay_runs_when_the_state_folder_is_a_symlink(self):
+        self.assert_runs_a_task(self.serve(AGENT_RELAY_STATE_DIR=str(self.link)))
+        self.assertTrue((self.real / 'executions.sqlite3').is_file())
+
+    def test_relay_runs_when_a_parent_of_the_state_folder_is_a_symlink(self):
+        self.assert_runs_a_task(self.serve(A2A_RELAY_STATE_DIR=str(self.link / 'new/state')))
+        self.assertTrue((self.real / 'new/state/executions.sqlite3').is_file())
+
+    def test_relay_runs_when_the_default_state_folder_is_behind_a_symlink(self):
+        (self.root / 'home/.local').mkdir(parents=True)
+        (self.root / 'home/.local/state').symlink_to(self.real)
+        self.assert_runs_a_task(self.serve())
+        self.assertTrue((self.real / 'agent-relay-native/executions.sqlite3').is_file())
+
+    def test_a_symlinked_database_inside_the_state_folder_is_still_refused(self):
+        elsewhere = self.root / 'elsewhere.sqlite3'
+        elsewhere.touch(mode=0o600)
+        (self.real / 'executions.sqlite3').symlink_to(elsewhere)
+        process = self.serve(AGENT_RELAY_STATE_DIR=str(self.real))
+        self.assertNotEqual(process.wait(10), 0)
+        self.assertEqual(elsewhere.stat().st_size, 0)
+
+
 if __name__ == '__main__':
     unittest.main()
