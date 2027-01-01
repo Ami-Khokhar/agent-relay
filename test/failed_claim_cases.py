@@ -1,8 +1,3 @@
-"""Inbox claims that fail part-way, run by the Python and the native relay suites.
-
-A host test supplies ``claim_host()`` (base URL, owner token, state folder), ``kill_relay()``
-and ``start()``. Artifacts live in the state folder's ``artifacts`` directory.
-"""
 import json
 import os
 import sqlite3
@@ -17,6 +12,7 @@ import artifact_store
 from teams import TeamStore
 
 RECEIPT_FIELDS = ('surface', 'sourceId', 'id', 'receipt')
+SECONDS_A_COMMIT_WAITS_FOR_A_READER = 10
 
 
 class FailedClaimCases:
@@ -25,16 +21,13 @@ class FailedClaimCases:
         request = Request(base + '/v1/inbox/' + action, data=json.dumps(dict(body, recipient='codex')).encode(),
                           headers={'authorization': 'Bearer ' + token, 'content-type': 'application/json'})
         try:
-            # Longer than the 10 seconds a commit waits for a reader.
-            response = urlopen(request, timeout=30)
+            response = urlopen(request, timeout=SECONDS_A_COMMIT_WAITS_FOR_A_READER + 20)
         except HTTPError as error:
             response = error
         with response:
             return response.status, json.loads(response.read())
 
     def seed(self):
-        """Pending artifact items 'first' and 'last' around a pending team message, and one item of
-        each kind that another claimant already holds."""
         _, _, state = self.claim_host()
         self.artifacts, self.database = state / 'artifacts', state / 'teams.sqlite3'
         directory = patch.object(artifact_store, 'state_dir', return_value=self.artifacts)
@@ -80,10 +73,11 @@ class FailedClaimCases:
         (self.artifacts / slug).chmod(0o500)
         self.addCleanup((self.artifacts / slug).chmod, 0o700)
 
-    def claim_with_blocked_commit(self, lease):
-        """Start a claim whose team commit waits on a reader; return once both artifacts are leased."""
-        # A first write can migrate the database, and that commit would wait on the reader too.
+    def make_the_relay_finish_its_first_write(self):
         self.assertEqual(self.inbox('ack', dict(self.others[1], receipt='stale'))[0], 409)
+
+    def claim_with_blocked_commit(self, lease):
+        self.make_the_relay_finish_its_first_write()
         reader = sqlite3.connect(self.database, isolation_level=None)
         self.addCleanup(reader.close)
         reader.execute('BEGIN')
@@ -125,7 +119,6 @@ class FailedClaimCases:
 
     def test_retry_recovers_every_item_after_the_team_commit_fails(self):
         ids = self.seed()
-        # A deferred foreign key is checked at COMMIT, after every lease in the batch was taken.
         with sqlite3.connect(self.database) as db:
             db.executescript('''CREATE TABLE parent(id INTEGER PRIMARY KEY);
                 CREATE TABLE child(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
@@ -145,7 +138,6 @@ class FailedClaimCases:
     def test_failed_commit_spares_a_new_claimant_and_names_what_it_could_not_release(self):
         ids = self.seed()
         reader, thread, outcome = self.claim_with_blocked_commit(lease=300)
-        # The lease on 'first' runs out while the commit waits, and another claimant takes the item.
         self.expire_lease('first')
         self.others.append({'surface': 'artifact', 'sourceId': 'first', 'id': ids['first'],
                             'receipt': artifact_store.claim_delivery('first', ids['first'], 'codex', 300)})

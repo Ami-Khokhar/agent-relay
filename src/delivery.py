@@ -2,6 +2,16 @@
 import artifact_store
 
 
+def _release_leases_that_outlive_the_rollback(recipient, leased):
+    still_leased = ''
+    for source, event_id, receipt in leased:
+        try:
+            artifact_store.finish_delivery(source, event_id, '@' + recipient, receipt, 'release')
+        except Exception as error:
+            still_leased += f'; {event_id} could not be released and returns when its lease expires: {error}'
+    return still_leased
+
+
 def request(store, action, body):
     if not isinstance(body, dict):
         raise ValueError('Expected an object')
@@ -31,16 +41,9 @@ def request(store, action, body):
                 return {'items': store.claim_inbox(recipient, limit, lease, extra_items=artifact_items,
                                                    claim_extra=claim_artifact)}
             except Exception as exc:
-                # Artifact files cannot join the team transaction, so their leases outlive its
-                # rollback. The receipt limits each release to a lease this call took.
-                kept = ''
-                for source, event_id, receipt in leased:
-                    try:
-                        artifact_store.finish_delivery(source, event_id, '@' + recipient, receipt, 'release')
-                    except Exception as error:  # noqa: BLE001 - still release the rest
-                        kept += f'; {event_id} could not be released and returns when its lease expires: {error}'
-                if kept:
-                    raise RuntimeError(str(exc) + kept) from exc
+                still_leased = _release_leases_that_outlive_the_rollback(recipient, leased)
+                if still_leased:
+                    raise RuntimeError(str(exc) + still_leased) from exc
                 raise
         items = store.delivery_items(recipient, limit) + artifact_items
         items.sort(key=lambda item: (item['created'], item['surface'], str(item['id'])))

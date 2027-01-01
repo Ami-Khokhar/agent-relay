@@ -206,6 +206,16 @@ fn claim_items_in_tx(
     }
     Ok(out)
 }
+fn release_leases_that_outlive_the_rollback(recipient: &str, leased: Vec<(String, String, String)>) -> String {
+    let mut still_leased = String::new();
+    for (source, id, receipt) in leased {
+        if let Err(error) = crate::artifact_delivery::finish(&source, &id, recipient, &receipt, "release") {
+            still_leased += &format!("; {id} could not be released and returns when its lease expires: {error}");
+        }
+    }
+    still_leased
+}
+
 fn run(action: &str, body: &Value) -> Result<Value, String> {
     let b = body.as_object().ok_or("Expected an object")?;
     let h = b
@@ -249,16 +259,9 @@ fn run(action: &str, body: &Value) -> Result<Value, String> {
                 }
                 Ok(receipt)
             });
-            return claimed.map(|out| json!({"items": out})).map_err(|mut e| {
-                // Artifact files cannot join the team transaction, so their leases outlive its
-                // rollback. The receipt limits each release to a lease this call took.
-                for (source, id, receipt) in leased {
-                    if let Err(error) = crate::artifact_delivery::finish(&source, &id, &ah, &receipt, "release") {
-                        e += &format!("; {id} could not be released and returns when its lease expires: {error}");
-                    }
-                }
-                e
-            });
+            return claimed
+                .map(|out| json!({"items": out}))
+                .map_err(|error| error + &release_leases_that_outlive_the_rollback(&ah, leased));
         }
         let mut items = if let Some(c) = &c {
             team_items(c, h, Some(limit), None)?

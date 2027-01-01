@@ -877,7 +877,6 @@ class TeamStore:
             return db.execute("SELECT acknowledged FROM deliveries WHERE event_id=? AND recipient=?", (event_id, recipient)).fetchone()[0]
 
     def _delivery_rows(self, db, recipient, limit=None, claimable_at=None):
-        # One conclusion set for the pending rows: a correlated EXISTS scanned every event per delivery.
         sql = """SELECT e.*, d.receipt, d.lease_until,
             c.thread_id IS NOT NULL AS concluded
             FROM deliveries d JOIN events e ON e.id=d.event_id
