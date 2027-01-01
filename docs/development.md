@@ -134,7 +134,7 @@ Python checks are not the first step for a Rust-only internal change, but they
 stay required when the change touches what Python still owns or shares:
 
 - Python runtime surfaces (`src/*.py`): `python3 scripts/verify.py fast` plus
-  the owning group, and `python3 scripts/ci_tests.py` before a PR.
+  the owning group. The PR's `suite` job runs the full Python suite.
 - Shared contracts: team MCP tool definitions feed the native schema snapshot.
   After changing them run `python3 scripts/generate_team_schemas.py` and
   commit the snapshot; `--check` fails when it is stale.
@@ -180,10 +180,23 @@ and [artifacts](artifacts.md) for the corresponding operational contracts.
 git diff --check
 git diff --cached --check
 python3 scripts/generate_team_schemas.py --check
-python3 scripts/ci_tests.py
+python3 scripts/verify.py fast
 ```
 
-`python3 scripts/ci_tests.py` is the parallel full Python suite. It uses four
+Then push. A draft PR is enough to start the full suites:
+
+| PR job | Runs | When |
+|---|---|---|
+| `suite` | the full Python suite, on Linux | always |
+| `rust` | the Cargo suites and the native Python checks, on Linux | `rust/` or native installer changes |
+| `native` | the macOS sandbox, queue and read-only checks | changes to the worker and doorway files it lists |
+| `package-macos` | the native archive, installer and package swap tests, on macOS | changes to those files |
+
+No PR job runs the full Cargo suites or the full Python suite on macOS. When a
+change depends on macOS, run the owning tests on a Mac and say so in the PR.
+
+To run everything locally, for example without network access, use
+`python3 scripts/ci_tests.py`, the parallel full Python suite. It uses four
 subprocess slots by default. Use `--jobs 2` on constrained machines.
 `python3 -m unittest discover -s test -p 'test_*.py'` is the serial equivalent.
 Run `node test/overlay.test.cjs` with Node 20+ for the overlay tests.
@@ -203,3 +216,17 @@ and accidental redefinitions. There is no automatic formatting step.
 Rust builds and runs without Python. The checkout-local target above
 (`CARGO_TARGET_DIR=$PWD/rust/relay/target`) is the one the Python native checks
 read, so build there before running them.
+
+## Many worktrees on one machine
+
+The first build in a new worktree compiles every dependency. Several at once can
+overload a laptop and make timing tests fail. These steps are optional:
+
+- Limit each build. Put a `.cargo/config.toml` with `[build]` and `jobs = 3` in
+  the folder that holds the worktrees, outside the repository. Cargo reads it
+  for every worktree below that folder.
+- Share compiled dependencies. Install [sccache](https://github.com/mozilla/sccache)
+  and add `rustc-wrapper = "sccache"` to the same file.
+- Keep a separate target folder for each worktree. The Python checks read the
+  binary from their own checkout, so a shared folder can test the wrong code.
+- Delete `rust/relay/target` and `rust/target` when a worktree is finished.

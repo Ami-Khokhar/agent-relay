@@ -61,7 +61,10 @@ Cutover state lives in [decisions](docs/decisions.md) (`D079`, `D080`,
    `python3 scripts/verify.py native` and the owning Rust tests from the table.
 3. Cover the change with a failing behavior test. Run the owning group after
    editing, for example `python3 scripts/verify.py src/funnel_doorway.py`.
-4. Before shipping run `python3 scripts/ci_tests.py` and `git diff --check`.
+4. Before shipping run `git diff --check` and push to the pull request. A draft
+   is enough. Its checks run the full suites, so do not repeat them locally.
+   Read the results, and rerun only what fails. Run a full suite locally when
+   you cannot push, or when the checks cannot cover it, such as macOS behavior.
    Record skips, platform limits and the actual results.
 
 Coding agents working in this repository should use
