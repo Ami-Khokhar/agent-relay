@@ -68,7 +68,9 @@ function syncWave(){
   refreshWave();
 }
 waveMedia.addEventListener('change',refreshWave);
-document.addEventListener('visibilitychange',refreshWave);
+document.addEventListener('visibilitychange',()=>{refreshWave();if(document.hidden) stopTracePoll(); else if(page==='trace'&&session&&!tracePaused) readTrace({incremental:Boolean(traceLoad?.data)});});
+addEventListener('online',()=>{if(page==='trace'&&session&&!tracePaused) readTrace({incremental:Boolean(traceLoad?.data)});});
+addEventListener('offline',()=>{if(page==='trace'&&session){stopTracePoll();traceStatus='offline';if(traceLoad) traceLoad.error='Offline. Showing last snapshot.';render();}});
 
 const views={board:'Team Board',trace:'Run Trace',threads:'Conversations',keys:'API Keys',door:'Cloud Doorway'};
 const out=document.querySelector('#view'), dialog=document.querySelector('#keydialog'), nav=document.querySelector('#nav');
@@ -78,8 +80,11 @@ let page='board', session=null, snapshot=null, selectedTeam=null, selectedThread
 let loading=false, connectionError='', notice='', action=null, busy=false;
 let threadLoad=null, threadGeneration=0, sessionGeneration=0;
 let traceLoad=null, traceGeneration=0, selectedEvent=null, traceQuery='';
+let tracePaused=false, traceStatus='idle', traceTimer=0;
+const TRACE_POLL_MS=3000;
 function clearThread(){threadLoad=null;threadGeneration++;}
-function clearTrace(){traceLoad=null;traceGeneration++;selectedEvent=null;}
+function stopTracePoll(){if(traceTimer){clearTimeout(traceTimer);traceTimer=0;}}
+function clearTrace(){stopTracePoll();traceLoad=null;traceGeneration++;selectedEvent=null;traceStatus='idle';}
 const esc=value=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const btn=(label,id,kind='',extra='')=>'<button type="button" class="btn '+kind+'" data-act="'+id+'" '+extra+'>'+label+'</button>';
 const state=(label,important=false)=>'<span class="state '+(important?'actionable':'')+'">'+esc(String(label).replaceAll('_',' '))+'</span>';
@@ -165,19 +170,52 @@ function parseTrace(data){
   if(!data.events.every(e=>named(e.id)&&Number.isSafeInteger(e.seq)&&named(e.kind)&&named(e.actor)&&e.source==='team'&&Number.isFinite(e.createdAt)&&(e.recipient===null||named(e.recipient))&&(e.threadId===null||named(e.threadId))&&(e.assignmentId===null||named(e.assignmentId))&&e.body===undefined)) throw new Error('bad-trace');
   return data;
 }
-async function readTrace(){
+function mergeTrace(existing,incoming){
+  const byId=new Map();
+  for(const event of existing?.events||[]) byId.set(event.id,event);
+  for(const event of incoming.events) byId.set(event.id,event);
+  const events=[...byId.values()].sort((a,b)=>a.seq-b.seq||(a.id<b.id?-1:a.id>b.id?1:0));
+  return {...incoming,truncated:Boolean(existing?.truncated||incoming.truncated),events};
+}
+function scheduleTracePoll(){
+  stopTracePoll();
+  if(!session||!snapshot||page!=='trace'||tracePaused||document.hidden) return;
+  traceTimer=setTimeout(()=>{traceTimer=0;readTrace({incremental:true});},TRACE_POLL_MS);
+}
+async function readTrace(options={}){
   if(!session||!snapshot||page!=='trace') return;
   const run=snapshot.teams.find(t=>t.id===selectedRun)||snapshot.teams[0];
   if(!run){clearTrace();return;}
+  stopTracePoll();
+  const existing=traceLoad&&traceLoad.runId===run.id?traceLoad.data:null;
+  if(typeof navigator!=='undefined'&&navigator.onLine===false){
+    traceStatus='offline';
+    traceLoad={runId:run.id,data:existing,error:existing?'Offline. Showing last snapshot.':'Offline. Reconnect to load run events.'};
+    render();
+    return;
+  }
+  const incremental=Boolean(options.incremental&&existing);
+  const cursor=incremental?(existing.events.at(-1)?.seq??0):null;
   const generation=++traceGeneration;
   try{
-    const data=parseTrace(await api('trace/'+run.id));
+    const incoming=parseTrace(await api('trace/'+run.id+(cursor===null?'':'?after_seq='+cursor)));
     if(generation!==traceGeneration) return;
+    const data=mergeTrace(incremental?existing:null,incoming);
     traceLoad={runId:run.id,data,error:''};
+    traceStatus=tracePaused?'paused':'live';
     if(selectedEvent && !data.events.some(event=>event.id===selectedEvent)) selectedEvent=null;
+    scheduleTracePoll();
   }catch(e){
     if(generation!==traceGeneration) return;
-    traceLoad={runId:run.id,data:null,error:e.status===404?'Run events are not available in this Relay runtime.':'Run events could not be read.'};
+    if(e.status===401){signedOut();connectionError='Session expired. Enter a new one-time launch code.';render();return;}
+    if(existing){
+      traceStatus=(typeof navigator!=='undefined'&&navigator.onLine===false)?'offline':'stale';
+      traceLoad={runId:run.id,data:existing,error:traceStatus==='offline'?'Offline. Showing last snapshot.':'Live updates interrupted. Reconnecting from last event.'};
+      scheduleTracePoll();
+    }else{
+      traceStatus='error';
+      traceLoad={runId:run.id,data:null,error:e.status===404?'Run events are not available in this Relay runtime.':'Run events could not be read.'};
+    }
   }
   render();
 }
@@ -239,10 +277,23 @@ function trace(){
   const detail=task?'<section class="trace-detail" aria-label="Selected task"><h2>Selected task</h2>'+pairs([['Assignment',task.id],['Participant',task.participant],['Status',task.status.replaceAll('_',' ')],['Updated',new Date(task.updatedAt*1000).toLocaleString()],['Depends on',task.dependencies.join(', ')||'None recorded']])+'</section>':'';
   const activity=visible.map(event=>'<button type="button" class="trace-event" data-act="trace-event" data-id="'+esc(event.id)+'" aria-pressed="'+(current && event.id===current.id)+'"><strong>'+esc(event.kind)+'</strong><span>'+esc(event.actor)+'</span></button>').join('');
   const inspector=current?'<section class="trace-detail" aria-label="Selected event"><h2>Selected event</h2>'+pairs([['Event',current.id],['Sequence',String(current.seq)],['Kind',current.kind],['Actor',current.actor],['Recipient',current.recipient||'None recorded'],['Thread',current.threadId||'None recorded'],['Assignment',current.assignmentId||'None recorded'],['Created',new Date(current.createdAt*1000).toLocaleString()],['Source',current.source]])+'</section>':line(loaded?.error|| (traceQuery?'No matching events.':loaded?'No events are recorded for this run.':'Loading run events…'));
-  const history=inspecting?'<p class="trace-history" role="status">Inspecting history. Later events stay hidden until you return to Latest.</p>'+btn('Latest','trace-latest','quiet'):'';
+  const hiddenCount=inspecting?events.filter(event=>event.seq>chosen.seq).length:0;
+  const history=inspecting?'<p class="trace-history" role="status">Inspecting history ('+hiddenCount+' newer '+(hiddenCount===1?'event':'events')+' hidden). Later events stay hidden until you return to Latest.</p>'+btn('Latest','trace-latest','quiet'):'';
+  const statusLabel={live:'Live',paused:'Paused',stale:'Stale',offline:'Offline',error:'Error',idle:'Connecting'}[traceStatus]||'Connecting';
+  const liveControls='<div class="trace-controls" role="status" aria-label="Trace stream status">'+state(statusLabel,traceStatus==='stale'||traceStatus==='offline'||traceStatus==='error')+btn(tracePaused?'Resume live':'Pause live','trace-pause','quiet')+btn(traceStatus==='stale'||traceStatus==='offline'||traceStatus==='error'?'Reconnect':'Sync now','trace-reconnect','quiet')+(loaded?.error?'<span class="muted">'+esc(loaded.error)+'</span>':'')+'</div>';
+  const laneOrder=[];const laneMap=new Map();
+  for(const event of visible){
+    if(!laneMap.has(event.actor)){laneOrder.push(event.actor);laneMap.set(event.actor,[]);}
+    laneMap.get(event.actor).push(event);
+  }
+  const lanes=laneOrder.map(actor=>{
+    const deps=[...new Set(sourceTasks.filter(t=>t.participant===actor).flatMap(t=>t.dependencies))];
+    const nodes=laneMap.get(actor).map(event=>'<button type="button" class="lane-node" data-act="trace-event" data-id="'+esc(event.id)+'" aria-pressed="'+(current && event.id===current.id)+'"><span>#'+event.seq+'</span><strong>'+esc(event.kind)+'</strong></button>').join('');
+    return '<div class="trace-lane"><div class="lane-head"><strong>'+esc(actor)+'</strong>'+(deps.length?'<span class="muted">Depends on: '+esc(deps.join(', '))+'</span>':'')+'</div><div class="lane-track">'+nodes+'</div></div>';
+  }).join('');
   const truncated=loaded?.data?.truncated?line('Only the 200 most recent events are shown for this run.'):'';
   const emptyTasks=traceQuery?'No matching tasks.':snapshot.tasks.length>=200?'No tasks for this run are in the displayed records.':'No tasks are recorded for this run.';
-  return title('Run Trace')+picker+search+'<p class="trace-run">'+esc(run.name)+' '+state(run.status)+'</p>'+history+'<div class="trace-layout"><section aria-label="Run tasks"><h2>Tasks</h2>'+(list||line(emptyTasks))+(snapshot.tasks.length>=200?line('Only the 200 most recently updated assignments are shown across runs.'): '')+'</section>'+detail+'</div><div class="trace-layout"><section aria-label="Run activity"><h2>Activity</h2>'+(activity||line(loaded?.error|| (traceQuery?'No matching events.':'No events are recorded for this run.')))+truncated+'</section>'+inspector+'</div>';
+  return title('Run Trace')+picker+search+'<p class="trace-run">'+esc(run.name)+' '+state(loaded?.data?.status||run.status)+'</p>'+liveControls+history+(lanes?'<section class="trace-lanes" aria-label="Agent lanes"><h2>Agent lanes</h2>'+lanes+'</section>':'')+'<div class="trace-layout"><section aria-label="Run tasks"><h2>Tasks</h2>'+(list||line(emptyTasks))+(snapshot.tasks.length>=200?line('Only the 200 most recently updated assignments are shown across runs.'): '')+'</section>'+detail+'</div><div class="trace-layout"><section aria-label="Run activity"><h2>Activity</h2>'+(activity||line(loaded?.error|| (traceQuery?'No matching events.':'No events are recorded for this run.')))+truncated+'</section>'+inspector+'</div>';
 }
 function conversations(){
   if(!snapshot.capabilities.conversations) return title('Conversations')+line('Thread metadata is not available in this Relay runtime.');
@@ -409,7 +460,7 @@ document.addEventListener('click',async ev=>{
   const {act,page:p,row:r}=b.dataset;
   if(act==='close'){clearDialog();return;}
   if(!session || busy || dialog.open) return;
-  if(act==='nav' && Object.hasOwn(views,p)){clearThread();page=p;if(p==='threads'){selectedTeam=null;selectedThread=null;selectedThreadTeam=null;}if(p==='trace'){clearTrace();render();await readTrace();}else render();nav.querySelector('[aria-current=page]')?.focus();return;}
+  if(act==='nav' && Object.hasOwn(views,p)){clearThread();if(p!=='trace') stopTracePoll();page=p;if(p==='threads'){selectedTeam=null;selectedThread=null;selectedThreadTeam=null;}if(p==='trace'){clearTrace();render();await readTrace();}else render();nav.querySelector('[aria-current=page]')?.focus();return;}
   if(act==='refresh'){publishNotice('');await refresh();return;}
   if(act==='disconnect'){
     const generation=sessionGeneration;
@@ -422,6 +473,8 @@ document.addEventListener('click',async ev=>{
   if(act==='trace-task'){const run=snapshot.teams.find(t=>t.id===selectedRun)||snapshot.teams[0];const tasks=(traceLoad?.data?.tasks||snapshot.tasks.filter(t=>t.teamId===run?.id)).filter(t=>matchesTrace(t.id)||matchesTrace(t.participant)||matchesTrace(t.status));selectedTask=tasks[Number(r)]?.id||null;render();out.querySelector('.trace-task[aria-pressed=true]')?.focus();return;}
   if(act==='trace-event'){selectedEvent=b.dataset.id||null;render();out.querySelector('.trace-event[aria-pressed=true]')?.focus();return;}
   if(act==='trace-latest'){selectedEvent=null;render();out.querySelector('[data-act=trace-latest]')?.focus();return;}
+  if(act==='trace-pause'){tracePaused=!tracePaused;if(tracePaused){stopTracePoll();if(traceLoad?.data) traceStatus='paused';render();}else{traceStatus=traceLoad?.data?'live':'idle';render();await readTrace({incremental:Boolean(traceLoad?.data)});}return;}
+  if(act==='trace-reconnect'){await readTrace({incremental:Boolean(traceLoad?.data)});return;}
   if(act==='load-text'){await readThread();return;}
   if(act==='all-threads'){clearThread();selectedTeam=null;selectedThread=null;selectedThreadTeam=null;render();out.querySelector('#thread-picker')?.focus();return;}
   if(act==='team-threads' && snapshot?.capabilities.conversations){selectedTeam=snapshot.teams[Number(r)]?.id||null;selectedThread=null;selectedThreadTeam=null;page='threads';render();out.querySelector('#thread-picker')?.focus();return;}
