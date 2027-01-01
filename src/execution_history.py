@@ -84,7 +84,8 @@ class ExecutionHistory:
             self._db.execute("DROP INDEX IF EXISTS tasks_created")
             for field in _FILTERS.values():
                 if field != "id":
-                    self._db.execute('CREATE INDEX IF NOT EXISTS "tasks_%s" ON tasks ("%s")' % (field, field))
+                    self._db.execute('CREATE INDEX IF NOT EXISTS "tasks_%s_created" ON tasks ("%s", %s DESC, id DESC)' % (field, field, _CREATED_OR_EMPTY))
+                    self._db.execute('DROP INDEX IF EXISTS "tasks_%s"' % field)
 
     def close(self):
         with self._lock:

@@ -220,14 +220,15 @@ impl Journal {
             "status",
         ] {
             db.execute_batch(&format!(
-                "CREATE INDEX IF NOT EXISTS \"tasks_{field}\" ON tasks (\"{field}\");"
+                "CREATE INDEX IF NOT EXISTS \"tasks_{field}_created\" ON tasks (\"{field}\", {} DESC, id DESC); DROP INDEX IF EXISTS \"tasks_{field}\";",
+                crate::ledger::CREATED_OR_EMPTY
             ))
             .map_err(|e| e.to_string())?;
         }
         db.execute("UPDATE tasks SET status='interrupted', finishedAt=strftime('%Y-%m-%dT%H:%M:%fZ','now'), runtimeMs=NULL WHERE status IN ('queued','running')", []).map_err(|e| e.to_string())?;
         let terminal: Vec<TerminalTask> = {
             let mut stmt = db
-                .prepare("SELECT id, delegator, status, finishedAt, notify, urgency FROM tasks WHERE status IN ('completed','failed','timed_out','cancelled','interrupted')")
+                .prepare("SELECT id, delegator, status, finishedAt, notify, urgency FROM tasks WHERE status IN ('completed','failed','timed_out','cancelled','interrupted') ORDER BY rowid")
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map([], |r| {
@@ -259,7 +260,7 @@ impl Journal {
         }
         let interrupted: Vec<(Value, String)> = {
             let mut stmt = db
-                .prepare("SELECT id, sessionId, workflowId, teamId, delegator FROM tasks WHERE status='interrupted'")
+                .prepare("SELECT id, sessionId, workflowId, teamId, delegator FROM tasks WHERE status='interrupted' ORDER BY rowid")
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map([], |r| {
@@ -1212,6 +1213,59 @@ mod tests {
                 .unwrap(),
             "interrupted"
         );
+        drop(db);
+        drop(j);
+        fs::remove_dir_all(p).unwrap();
+    }
+
+    fn filtered_page_plan(db: &Connection, field: &str, cursor: Option<[&str; 2]>) -> String {
+        let mut args = vec!["value".to_string()];
+        let cursor = cursor.map(|c| c.map(String::from).to_vec());
+        let sql = crate::ledger::tasks_sql(vec![format!("\"{field}\" = ?")], &mut args, cursor, 50);
+        let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let steps = stmt
+            .query_map(rusqlite::params_from_iter(args.iter()), |r| r.get(3))
+            .unwrap();
+        steps.collect::<Result<Vec<String>, _>>().unwrap().join(" ")
+    }
+
+    #[test]
+    fn migrates_legacy_filter_indexes_to_composite_created_indexes() {
+        let p = dir();
+        {
+            let db = Connection::open(p.join("executions.sqlite3")).unwrap();
+            db.execute_batch(
+                "CREATE TABLE tasks (id TEXT PRIMARY KEY, parentTaskId TEXT, rootTaskId TEXT, depth INTEGER, sessionId TEXT, agentId TEXT, workflowId TEXT, stepId TEXT, teamId TEXT, assignmentId TEXT, participantId TEXT, status TEXT, createdAt TEXT, startedAt TEXT, finishedAt TEXT, runtimeMs INTEGER, inputChars INTEGER, outputChars INTEGER, inputTokens INTEGER, outputTokens INTEGER);
+                 CREATE INDEX tasks_agentId ON tasks (\"agentId\");
+                 INSERT INTO tasks(id,agentId,status,createdAt) VALUES('t1','a1','completed','2026-01-01T00:00:01Z');
+                 INSERT INTO tasks(id,agentId,status,createdAt) VALUES('t2','a1','failed','2026-01-01T00:00:02Z');",
+            )
+            .unwrap();
+            let before_plan = filtered_page_plan(&db, "agentId", None);
+            assert!(before_plan.contains("TEMP B-TREE"), "expected temp b-tree before migration: {before_plan}");
+        }
+        let j = Journal::open(&p).unwrap();
+        let db = j.db.lock().unwrap();
+        for field in ["rootTaskId", "sessionId", "agentId", "workflowId", "teamId", "status"] {
+            let index = format!("SEARCH tasks USING INDEX tasks_{field}_created");
+            assert_eq!(filtered_page_plan(&db, field, None), format!("{index} ({field}=?)"));
+            for created in ["", "2026-01-01T00:00:00Z"] {
+                assert_eq!(
+                    filtered_page_plan(&db, field, Some([created, "t1"])),
+                    format!("{index} ({field}=? AND <expr><?)")
+                );
+            }
+            let legacy: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?)",
+                    [format!("tasks_{field}")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(!legacy, "legacy index tasks_{field} should be dropped");
+        }
+        let count: i64 = db.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 2);
         drop(db);
         drop(j);
         fs::remove_dir_all(p).unwrap();
