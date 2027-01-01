@@ -9,6 +9,8 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "test"))
+import run_env
 
 
 def run(path, ports):
@@ -27,6 +29,7 @@ def main():
     paths = list((ROOT / "test").glob("test_*.py"))
     if not paths:
         parser.error("no test modules found")
+    run_env.prepare()
     # Separate discovery per filename is equivalent only for a flat test directory.
     # Fall back to standard discovery if packages or glob metacharacters appear.
     if (any((ROOT / "test").glob("*/__init__.py"))

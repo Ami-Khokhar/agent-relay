@@ -14,3 +14,4 @@ config/agents.json
 .coverage.*
 htmlcov/
 .pytest_cache/
+.test-run/
