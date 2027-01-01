@@ -65,7 +65,7 @@ pub(crate) fn server_info() -> Value {
     json!({"name":"agent-relay","version":version})
 }
 
-pub fn handle(request: &Value, tools: &[Value]) -> Option<Result<Value, (i32, String)>> {
+pub fn handle(request: &Value, tools: &[Value], instructions: &str) -> Option<Result<Value, (i32, String)>> {
     let method = request["method"].as_str().unwrap_or("");
     let enabled = std::env::var("AGENT_RELAY_MCP_SKILLS").unwrap_or_else(|_| "1".into()) == "1";
     if !enabled {
@@ -111,7 +111,7 @@ pub fn handle(request: &Value, tools: &[Value]) -> Option<Result<Value, (i32, St
                 capabilities["resources"] = json!({"subscribe": true});
                 capabilities["extensions"] = json!({"io.modelcontextprotocol/skills":{}});
             }
-            json!({"supportedVersions":[VERSION],"capabilities":capabilities,"instructions":"Use the available tools to work with Agent Relay."})
+            json!({"supportedVersions":[VERSION],"capabilities":capabilities,"instructions":instructions})
         }
         "tools/list" => json!({"tools":tools}),
         "tools/call" => return None,
@@ -178,7 +178,7 @@ mod tests {
         let request = json!({"id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":VERSION,"io.modelcontextprotocol/clientCapabilities":{}}}});
         assert!(modern(&request));
         assert_eq!(
-            handle(&request, &[]).unwrap().unwrap()["cacheScope"],
+            handle(&request, &[], "").unwrap().unwrap()["cacheScope"],
             "private"
         );
     }

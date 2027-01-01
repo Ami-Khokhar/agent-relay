@@ -1974,6 +1974,15 @@ impl Engine {
             }
             let takes_parent_project = worker_id.is_some() && cwd.is_none();
             let folder = cwd.as_deref().or_else(|| entry["cwd"].as_str()).map(std::path::Path::new);
+            let blocked = matches!(context, RouteContext::Public)
+                .then(|| {
+                    let mut effective = entry.clone();
+                    if let Some(cwd) = &cwd {
+                        effective["cwd"] = json!(cwd);
+                    }
+                    launchability(&effective)
+                })
+                .filter(|launch| launch["status"] == "blocked");
             let place = match (created, context) {
                 (Some(created), _) => created.map(Place::Project),
                 _ if body.get("projectId").is_some() => Ok(Place::Project(body["projectId"].as_str().map(str::to_owned))),
@@ -2099,7 +2108,7 @@ impl Engine {
             }
             let project = match place {
                 Ok(Place::Project(project)) => Ok(project),
-                Ok(Place::NewRepository(..)) if queue_for_barrier => Ok(None),
+                Ok(Place::NewRepository(..)) if queue_for_barrier || blocked.is_some() => Ok(None),
                 Ok(Place::NewRepository(repository, deadline)) => {
                     drop(s);
                     drop(admission);
@@ -2213,6 +2222,11 @@ impl Engine {
                         Err(crate::intake_queue::EnqueueError::Full) => { revoke_consumer_references(self, &id); return (429, json!({"error":"intake_queue_full"})); }
                     }
                 }
+            }
+            if let Some(launch) = blocked {
+                revoke_consumer_references(self, &id);
+                let _ = self.intake.release_reservation(&id);
+                return (503, json!({"error":"agent_not_launchable","message":launch["message"],"launchability":launch}));
             }
             let delegator = worker_id.clone().unwrap_or_else(|| "owner".into());
             let accepted = visible(&data, false);
@@ -2872,7 +2886,7 @@ mod tests {
     #[test]
     fn normal_retry_crosses_restart_through_durable_dedupe() {
         let dir = std::env::temp_dir().join(format!("relay-dedupe-restart-{}", uuid::Uuid::new_v4()));
-        let agents = || vec![json!({"id":"echo","type":"command","command":"/bin/true"})];
+        let agents = || vec![json!({"id":"echo","type":"command","command":"/usr/bin/true"})];
         let id;
         {
             let journal = crate::journal::Journal::open(&dir).unwrap();
@@ -2910,7 +2924,7 @@ mod tests {
     #[test]
     fn a_crash_settles_reserved_keys_from_the_journal() {
         let dir = std::env::temp_dir().join(format!("relay-dedupe-crash-{}", uuid::Uuid::new_v4()));
-        let agents = || vec![json!({"id":"echo","type":"command","command":"/bin/true"})];
+        let agents = || vec![json!({"id":"echo","type":"command","command":"/usr/bin/true"})];
         let at = &now();
         let request = |key: &str| json!({"agentId":"echo","input":"hi","requestId":key});
         {

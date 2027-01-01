@@ -460,6 +460,11 @@ pub(crate) fn recent(since: chrono::DateTime<chrono::Utc>, unreadable: &mut Vec<
     }
     found
 }
+pub(crate) fn expire(view: &mut Value, waited_ms: u64) {
+    view["waitExpired"] = json!(true);
+    view["waitedMs"] = json!(waited_ms);
+    view["hint"] = json!("The wait expired before the run finished. Call get_workflow again with the same workflowId, or repeat this request.");
+}
 pub fn active_count() -> usize {
     runs()
         .lock()
@@ -774,16 +779,16 @@ pub fn route(
                 return (400, err("invalid_wait", &message));
             }
         }
-        if path.ends_with("/wait") || query.contains_key("waitMs") {
-            let deadline = Instant::now()
-                + Duration::from_millis(
-                    query
-                        .get("waitMs")
-                        .or_else(|| query.get("timeoutMs"))
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(30000)
-                        .min(max_wait),
-                );
+        let wait_ms = (path.ends_with("/wait") || query.contains_key("waitMs")).then(|| {
+            query
+                .get("waitMs")
+                .or_else(|| query.get("timeoutMs"))
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(30000)
+                .min(max_wait)
+        });
+        if let Some(ms) = wait_ms {
+            let deadline = Instant::now() + Duration::from_millis(ms);
             while Instant::now() < deadline {
                 if ["completed", "failed", "cancelled"]
                     .contains(&run.lock().unwrap()["status"].as_str().unwrap_or(""))
@@ -802,10 +807,11 @@ pub fn route(
                 }
             }
         }
-        return (
-            200,
-            public(&v, true, query.get("view").is_some_and(|s| s == "summary")),
-        );
+        let mut view = public(&v, true, query.get("view").is_some_and(|s| s == "summary"));
+        if let Some(ms) = wait_ms.filter(|_| ["queued", "running"].contains(&v["status"].as_str().unwrap_or(""))) {
+            expire(&mut view, ms);
+        }
+        return (200, view);
     }
     (404, err("not_found", "Workflow not found"))
 }

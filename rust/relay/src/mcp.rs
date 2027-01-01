@@ -81,7 +81,7 @@ fn tool(name: &str) -> Value {
             key.into(),
             match key {
                 "changes" => json!({"type":"object","minProperties":1,"additionalProperties":false,"properties":{"profile":{"enum":["conservative","medium","aggressive"]},"mode":{"enum":["explicit","balanced","proactive"]},"notificationMode":{"enum":["automatic","silent","completion","failure","attention","all"]},"concurrency":{"type":"integer","minimum":1,"maximum":100},"maxTasks":{"type":"integer","minimum":1,"maximum":1000},"maxDepth":{"type":"integer","minimum":0,"maximum":20},"timeoutMs":{"type":"integer","minimum":1,"maximum":86400000},"retries":{"type":"integer","minimum":0,"maximum":100},"reviewers":{"type":"integer","minimum":0,"maximum":100},"routing":{"type":"object","additionalProperties":false,"properties":{"light":{"type":["string","null"],"minLength":1,"maxLength":256},"scoped":{"type":["string","null"],"minLength":1,"maxLength":256},"review":{"type":["string","null"],"minLength":1,"maxLength":256}}},"guidance":{"type":"string","maxLength":10000}}}),
-                "spec" => json!({"type":"object","additionalProperties":false,"required":["steps"],"properties":{"name":{"type":"string","minLength":1,"maxLength":128},"sessionId":{"type":"string","minLength":1,"maxLength":128},"requestId":{"type":"string","minLength":1,"maxLength":128},"steps":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","additionalProperties":false,"required":["id","agentId","input"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9_.~-]+$"},"agentId":{"type":"string","minLength":1,"maxLength":128},"input":{"type":"string","minLength":1},"needs":{"type":"array","items":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9_.~-]+$"}},"needsPolicy":{"enum":["any","all"]},"foreach":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":1024}},"retries":{"type":"integer","minimum":0,"maximum":5},"failIfOutputMatches":{"type":"string","minLength":1},"repeat":{"type":"object","additionalProperties":false,"required":["max","untilOutputMatches"],"properties":{"max":{"type":"integer","minimum":1,"maximum":10},"untilOutputMatches":{"type":"string","minLength":1}}},"timeoutMs":{"type":"integer","minimum":1}}}}}}),
+                "spec" => json!({"type":"object","additionalProperties":false,"required":["steps"],"properties":{"name":{"type":"string","minLength":1,"maxLength":128},"sessionId":{"type":"string","minLength":1,"maxLength":128},"requestId":{"type":"string","minLength":1,"maxLength":128},"steps":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","additionalProperties":false,"required":["id","agentId","input"],"properties":{"id":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9_.~-]+$"},"agentId":{"type":"string","minLength":1,"maxLength":128},"input":{"type":"string","minLength":1},"needs":{"type":"array","items":{"type":"string","minLength":1,"maxLength":128,"pattern":"^[A-Za-z0-9_.~-]+$"}},"needsPolicy":{"enum":["any","all"]},"foreach":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":1024}},"retries":{"type":"integer","minimum":0,"maximum":5},"failIfOutputMatches":{"type":"string","minLength":1},"repeat":{"type":"object","additionalProperties":false,"required":["max","untilOutputMatches"],"properties":{"max":{"type":"integer","minimum":1,"maximum":10},"untilOutputMatches":{"type":"string","minLength":1}}},"timeoutMs":{"type":"integer","minimum":1},"cwd":{"type":"string","minLength":1},"options":{"type":"object","additionalProperties":{"type":"string"}},"readOnly":{"type":"boolean"}}}}}}),
                 "waitMs" | "maxWaitMs" => json!({"type":"integer","minimum":1}),
                 "view" => json!({"type":"string","enum":["summary"]}),
                 "status" if name == "list_workflows" => json!({"type":"string","enum":["queued","running","completed","failed","cancelled"]}),
@@ -121,6 +121,15 @@ fn tool(name: &str) -> Value {
     };
     json!({"name":name,"description":description,"inputSchema":{"type":"object","additionalProperties":false,"properties":props,"required":required}})
 }
+fn instructions(owner: bool, participant: bool) -> &'static str {
+    if participant {
+        "You work in a team that Agent Relay runs. Read your assignment with get_team, and look in get_team_inbox between steps. Acknowledge each message with ack_team_delivery, and answer with post_team_message."
+    } else if owner {
+        "Agent Relay is a shared environment where people and agents work together on projects. Call get_relay_status first: it shows what needs the owner, what is stuck, what runs and what is done. To hand over work, call list_agents and then delegate, and read the result with get_task; do not start agent CLIs in a shell."
+    } else {
+        "Agent Relay started you to do one task. Hand over a part of it with list_agents and delegate, and read the result with get_task. Your limits are in get_delegation_policy."
+    }
+}
 #[cfg(test)]
 fn handle(r: &Value, owner: bool) -> Result<Value, (i32, String)> {
     handle_context(r, owner, false)
@@ -129,7 +138,7 @@ fn handle_context(r: &Value, owner: bool, participant: bool) -> Result<Value, (i
     let invalid = |s: &str| (-32602, s.to_string());
     match r["method"].as_str().unwrap_or("") {
         "initialize" => Ok(
-            json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false},"resources":{"subscribe":true,"listChanged":false}},"serverInfo":crate::skills::server_info()}),
+            json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false},"resources":{"subscribe":true,"listChanged":false}},"serverInfo":crate::skills::server_info(),"instructions":instructions(owner, participant)}),
         ),
         "ping" => Ok(json!({})),
         "tools/list" => {
@@ -468,17 +477,12 @@ fn workflow_call(
                 }
             }
         }
-        if let Some(o) = value.as_object_mut() {
-            if matches!(
-                o.get("status").and_then(Value::as_str),
-                Some("queued" | "running")
-            ) {
-                o.insert("waitExpired".into(), json!(true));
-            }
-            if ms > limit {
-                o.insert("waitMs".into(), json!(limit));
-                o.insert("waitClamped".into(), json!(true));
-            }
+        if matches!(value["status"].as_str(), Some("queued" | "running")) {
+            crate::workflows::expire(&mut value, limit.min(start.elapsed().as_millis() as u64));
+        }
+        if let Some(o) = value.as_object_mut().filter(|_| ms > limit) {
+            o.insert("waitMs".into(), json!(limit));
+            o.insert("waitClamped".into(), json!(true));
         }
     }
     Ok(json!({"content":[{"type":"text","text":value.to_string()}],"structuredContent":value}))
@@ -528,7 +532,7 @@ fn respond(
     } else {
         let listed = handle_context(&json!({"method":"tools/list"}), owner, participant).unwrap();
         let tools = listed["tools"].as_array().unwrap();
-        match crate::skills::handle(r, tools) {
+        match crate::skills::handle(r, tools, instructions(owner, participant)) {
             Some(result) => result,
             None => handle_context(r, owner, participant).map(|mut value| {
                 if modern_enabled && crate::skills::modern(r) {

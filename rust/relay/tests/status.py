@@ -25,6 +25,15 @@ call('/messages', {'recipientId': 'lead', 'body': 'The key is missing', 'kind': 
 call('/messages', {'recipientId': 'lead', 'body': 'Which key is it?', 'kind': 'question', 'assignmentId': assignment})
 call('/messages', {'recipientId': 'lead', 'body': 'I use the demo key', 'kind': 'message', 'assignmentId': assignment})
 '''
+PEEK = '''import os, urllib.error, urllib.request
+token = os.environ.get('AGENT_RELAY_TEAM_TOKEN') or os.environ['AGENT_RELAY_WORKER_TOKEN']
+try:
+    urllib.request.urlopen(urllib.request.Request(
+        os.environ['AGENT_RELAY_URL'] + '/v1/status', headers={'Authorization': 'Bearer ' + token}), timeout=5)
+    print('answered')
+except urllib.error.HTTPError as error:
+    print(error.code)
+'''
 
 
 class StatusTest(unittest.TestCase):
@@ -43,7 +52,9 @@ class StatusTest(unittest.TestCase):
             {'id': 'pi', 'command': '/bin/sleep', 'cwd': shop},
             {'id': 'slow', 'command': sys.executable, 'args': ['-Bc', 'import time; time.sleep(9)'], 'cwd': blog, 'timeoutMs': 200,
              'readOnly': {'args': ['-n']}},
-            {'id': 'asker', 'command': sys.executable, 'args': ['-Bc', BLOCKED], 'cwd': shop, 'readOnly': {'args': ['-n']}}])
+            {'id': 'asker', 'command': sys.executable, 'args': ['-Bc', BLOCKED], 'cwd': shop, 'readOnly': {'args': ['-n']}},
+            {'id': 'peek', 'command': sys.executable, 'args': ['-Bc', PEEK], 'cwd': shop, 'readOnly': {'args': ['-n']}},
+            {'id': 'gone', 'command': str(self.root / 'tool'), 'cwd': blog}])
         self.addCleanup(self.a.stop)
 
     def post(self, path, body, expected=(200, 201, 202)):
@@ -381,6 +392,8 @@ class StatusTest(unittest.TestCase):
         self.assertEqual(self.status('?project=shop', 503)['message'], locked[0])
 
     def test_workers_and_team_members_see_no_more_than_before(self):
+        for task in (self.task('peek')['id'], self.team('peek')[1]):
+            self.assertIn(self.a.request('GET', '/v1/tasks/' + task)[1]['output'], ('401', '403'))
         member = self.post('/v1/projects/%s/participants' % self.task('claude')['projectId'], {'participantId': 'm'})
         for token in (member['token'], 'wrong', False):
             self.assertIn(self.a.request('GET', '/v1/status', token=token)[0], (401, 403))
@@ -393,6 +406,65 @@ class StatusTest(unittest.TestCase):
             self.assertEqual((shown.returncode, shown.stdout), (1, ''))
             self.assertIn('Relay is not running at ' + self.a.url(), shown.stderr)
             self.assertIn('agent-relay serve', shown.stderr)
+
+    def test_a_new_session_learns_what_relay_is_and_what_it_may_do(self):
+        begin = ('initialize', {'protocolVersion': '2025-06-18', 'capabilities': {}})
+        discover = ('server/discover', {'_meta': {'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+                                                  'io.modelcontextprotocol/clientCapabilities': {}}})
+        texts = {}
+        for role, env in (('owner', {}), ('worker', {'AGENT_RELAY_WORKER_TOKEN': 'w', 'AGENT_RELAY_PARENT_TASK_ID': 't'}),
+                          ('team', {'AGENT_RELAY_TEAM_TOKEN': 't'})):
+            first, modern = (reply['result']['instructions'] for reply in self.mcp(begin, discover, **env))
+            self.assertEqual(first, modern)
+            self.assertLessEqual(first.count('. ') + 1, 3)
+            self.assertLess(len(first), 400)
+            tools = {tool['name'] for tool in self.mcp(('tools/list', {}), **env)[0]['result']['tools']}
+            named = {word.strip('.,;') for word in first.split() if '_' in word} | ({'delegate'} if 'delegate' in first else set())
+            self.assertTrue(named and named <= tools, named - tools)
+            texts[role] = first
+        for name in ('get_relay_status', 'list_agents', 'delegate'):
+            self.assertIn(name, texts['owner'])
+        self.assertIn('get_team_inbox', texts['team'])
+
+    def test_a_worker_that_cannot_start_is_refused_before_a_task_exists(self):
+        wanted = {'agentId': 'gone', 'input': 'x', 'requestId': 'r'}
+        refused = self.post('/v1/tasks', wanted, (503,))
+        self.assertEqual((refused['error'], refused['launchability']['reason']),
+                         ('agent_not_launchable', 'worker_command_unavailable'))
+        self.assertIn('not executable', refused['message'])
+        self.assertEqual(self.a.request('GET', '/v1/history/tasks')[1]['tasks'], [])
+        self.assertEqual(self.a.request('GET', '/v1/projects')[1]['projects'], [])
+        tool = self.root / 'tool'
+        tool.write_text('#!/bin/sh\necho ran\n')
+        tool.chmod(0o755)
+        task = self.task('gone', requestId='r')
+        self.assertEqual(task['output'], 'ran')
+        tool.unlink()
+        for restart in (False, True):
+            if restart:
+                self.a.stop()
+                self.a.start()
+            self.assertEqual(self.post('/v1/tasks', wanted, (200,))['id'], task['id'])
+        run = self.workflow('gone', retries=1)
+        ended = self.a.request('GET', '/v1/workflows/%s?waitMs=8000' % run)[1]
+        self.assertEqual((ended['status'], ended['steps'][0]['attempts']), ('failed', 2))
+
+    def test_a_workflow_step_takes_the_same_fields_and_waits_the_same_way_over_mcp(self):
+        steps = [{'id': 'a', 'agentId': 'claude', 'input': 'x', 'cwd': str(self.root / 'shop'), 'readOnly': True, 'options': {}}]
+        listed, called = self.mcp(('tools/list', {}), ('tools/call', {
+            'name': 'run_workflow', 'arguments': {'spec': {'steps': steps}, 'waitMs': 4000}}))
+        schema = next(tool for tool in listed['result']['tools'] if tool['name'] == 'run_workflow')
+        fields = schema['inputSchema']['properties']['spec']['properties']['steps']['items']['properties']
+        self.assertEqual([fields[name]['type'] for name in ('cwd', 'options', 'readOnly')], ['string', 'object', 'boolean'])
+        self.assertEqual(called['result']['structuredContent']['status'], 'completed')
+        run = self.workflow('pi')
+        for path in ('/v1/workflows/%s?waitMs=60', '/v1/workflows/%s/wait?timeoutMs=60'):
+            waited = self.a.request('GET', path % run)[1]
+            self.assertEqual((waited['waitExpired'], waited['waitedMs']), (True, 60))
+            self.assertIn('get_workflow', waited['hint'])
+        self.assertNotIn('waitExpired', self.a.request('GET', '/v1/workflows/' + run)[1])
+        over_mcp = self.mcp(('tools/call', {'name': 'get_workflow', 'arguments': {'workflowId': run, 'maxWaitMs': 70}}))
+        self.assertEqual(over_mcp[0]['result']['structuredContent']['waitedMs'], 70)
 
 
 if __name__ == '__main__':

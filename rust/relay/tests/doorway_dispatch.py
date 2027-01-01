@@ -40,6 +40,8 @@ class DoorwayDispatch(unittest.TestCase):
                     request.connection.shutdown(2)
                 elif mode[0] == 'refused':
                     send_json(request, 404, {'error': 'unknown_agent'})
+                elif mode[0] == 'blocked':
+                    send_json(request, 503, {'error': 'agent_not_launchable'})
                 elif mode[0] == 'ambiguous':
                     send_json(request, 500, {'error': 'unknown_agent'})
                 elif mode[0] == 'redirect':
@@ -66,10 +68,10 @@ class DoorwayDispatch(unittest.TestCase):
                 self.assertTrue(seen[0][1]['readOnly'])
                 self.assertEqual(seen[0][1]['input'], profiles['safe']['input'])
                 self.assertNotEqual(cli('approve', first, digest).returncode, 0)
-                refused, digest = job('refused')
-                mode[0] = 'refused'
-                self.assertNotEqual(cli('approve', refused, digest).returncode, 0)
-                self.assertEqual(status(refused), 'refused')
+                for mode[0] in ('refused', 'blocked'):
+                    refused, digest = job(mode[0])
+                    self.assertNotEqual(cli('approve', refused, digest).returncode, 0)
+                    self.assertEqual(status(refused), 'refused')
                 unknown, digest = job('ambiguous')
                 mode[0] = 'ambiguous'
                 self.assertNotEqual(cli('approve', unknown, digest).returncode, 0)
