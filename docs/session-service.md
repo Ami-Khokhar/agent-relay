@@ -11,7 +11,7 @@ Foreground only; nothing auto-starts it. No network listener, UI, or sandbox cla
   Only registry `command`+`args` launch; requests never supply command/args/env/prompt/model.
   Errors: `unknown_agent`, `cwd_not_allowed`, `unknown_session`, `unknown_op`,
   `unsupported_agent`, `agent_mismatch`, `workspace_mismatch`,
-  `acp_initialize_failed`, `unsupported_op`.
+  `acp_initialize_failed`, `unsupported_op`, `invalid_cursor`.
 - Binding: every session is bound to the owner, canonical workspace `cwd`, configured
   agent ID and session ID. `start` resolves `cwd` through the registry `allowedRoots`.
   Session ops accept optional `agentId`, `cwd` and `workspace`; a mismatch returns
@@ -20,6 +20,9 @@ Foreground only; nothing auto-starts it. No network listener, UI, or sandbox cla
   `read` reports absolute offsets and dropped bytes. Reattach is `list`/`read`/`write`
   on the same `sessionId` (same pid). List/read entries report `transport`, `state`,
   `alive`, `pid`, `cwd`, `agentId` and `sessionId`.
+  A `cursor` before the retained history starts at `oldestOffset`. A `cursor` past
+  `totalBytes` gets `invalid_cursor` with both offsets and no data: read again from
+  one of them.
 - Environment: child inherits service env minus all `AGENT_RELAY_*`/`A2A_RELAY_*`.
   `HOME`, `PATH`, registry `env`, harness account config pass through untouched.
   Relay manages no credentials. `TERM=xterm-256color` set when absent for PTY.

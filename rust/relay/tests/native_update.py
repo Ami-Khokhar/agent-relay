@@ -1102,6 +1102,13 @@ class NativeUpdateRegressions(unittest.TestCase):
                 fixture.cleanup()
 
     def schema_binary(self, schema, dest):
+        # Schema 1 is the default build (release_schema.rs falls back to 1
+        # with no override), so reuse the already-built binary instead of a
+        # second full cargo build into a separate target directory.
+        if schema == 1 and os.environ.get('AGENT_RELAY_DATA_SCHEMA', '') in ('', '1') and DEFAULT_BINARY.exists():
+            dest.write_bytes(DEFAULT_BINARY.read_bytes())
+            dest.chmod(0o755)
+            return dest
         env = os.environ.copy()
         env['AGENT_RELAY_DATA_SCHEMA'] = str(schema)
         target = ROOT / 'rust/relay/target' / f'schema-{schema}'

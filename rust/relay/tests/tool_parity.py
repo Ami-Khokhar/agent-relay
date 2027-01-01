@@ -1155,3 +1155,71 @@ class Limits(ToolParity):
                     done = subprocess.run(command, env=env, capture_output=True, text=True, timeout=15)
                     self.assertNotEqual(done.returncode, 0, done.stderr)  # Python exits 1, the CLI 2
                     self.assertIn('AGENT_RELAY_MAX_WAIT_MS must be a positive integer', done.stderr)
+
+
+class PostTeamMessageKindParity(ToolParity):
+    """#962: each runtime advertises and validates its actual post_team_message kind set."""
+
+    COMMON_KINDS = ['message', 'question', 'proposal', 'challenge', 'request', 'advice']
+    NATIVE_ONLY_KINDS = ['blocker', 'review_request']
+
+    def test_tools_list_and_tools_call_align_for_both_runtimes(self):
+        expected_enum = {
+            'python': self.COMMON_KINDS,
+            'rust': self.COMMON_KINDS + self.NATIVE_ONLY_KINDS,
+        }
+        for runtime in RUNTIMES:
+            with self.subTest(runtime=runtime):
+                advertised = self.listed(runtime)['post_team_message']['inputSchema']['properties']['kind']['enum']
+                self.assertEqual(advertised, expected_enum[runtime])
+
+                failed, created = self.call(runtime, 'create_team', {
+                    'objective': 'Check post_team_message kind parity',
+                    'participants': [{'id': 'worker', 'agentId': 'echo'}],
+                })
+                self.assertFalse(failed, created)
+                team_id = created['team']['id']
+
+                def events_count():
+                    err, snap = self.call(runtime, 'get_team', {'teamId': team_id})
+                    self.assertFalse(err, snap)
+                    return len(snap['team']['events'])
+
+                # Omitted kind defaults to "message".
+                failed, posted = self.call(runtime, 'post_team_message', {
+                    'teamId': team_id, 'recipientId': 'worker', 'body': 'default kind body',
+                })
+                self.assertFalse(failed, posted)
+                self.assertEqual(posted['team']['events'][-1]['kind'], 'message')
+
+                # Every kind advertised by tools/list is accepted by tools/call.
+                for kind in advertised:
+                    failed, posted = self.call(runtime, 'post_team_message', {
+                        'teamId': team_id, 'recipientId': 'worker',
+                        'body': f'body for {kind}', 'kind': kind,
+                    })
+                    self.assertFalse(failed, (runtime, kind, posted))
+                    self.assertEqual(posted['team']['events'][-1]['kind'], kind)
+
+                # Native-only kinds are rejected on Python without persisting events.
+                if runtime == 'python':
+                    before = events_count()
+                    for kind in self.NATIVE_ONLY_KINDS:
+                        failed, rejected = self.call(runtime, 'post_team_message', {
+                            'teamId': team_id, 'recipientId': 'worker',
+                            'body': f'native-only {kind}', 'kind': kind,
+                        })
+                        self.assertTrue(failed, (runtime, kind, rejected))
+                    self.assertEqual(events_count(), before)
+
+                # Unknown kind is rejected on both runtimes without persisting events.
+                before = events_count()
+                failed, rejected = self.call(runtime, 'post_team_message', {
+                    'teamId': team_id, 'recipientId': 'worker',
+                    'body': 'unknown kind body', 'kind': 'unknown_kind',
+                })
+                if runtime == 'rust':
+                    self.assertEqual((failed, rejected), (-32602, None))
+                else:
+                    self.assertTrue(failed, rejected)
+                self.assertEqual(events_count(), before)

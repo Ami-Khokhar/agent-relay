@@ -289,9 +289,10 @@ impl Service {
         let limit = req["limit"].as_u64().unwrap_or(4096).min(8192) as usize;
         let req_cursor = req["cursor"].as_u64().unwrap_or(0);
         let r = s.ring.lock().unwrap(); let oldest = r.oldest();
+        if req_cursor > r.total { return json!({"ok": false, "error": "invalid_cursor", "oldestOffset": oldest, "totalBytes": r.total}); }
         let start = req_cursor.max(oldest);
         let off = (start - oldest) as usize;
-        let take = limit.min(r.data.len().saturating_sub(off));
+        let take = limit.min(r.data.len() - off);
         let data = String::from_utf8_lossy(&r.data[off..off + take]).into_owned();
         let exit = s.child.poll_exit();
         let closed = s.closed.load(Ordering::SeqCst);
@@ -318,7 +319,10 @@ pub fn run(socket: Option<PathBuf>, acp_agent: Option<String>) -> Result<(), Str
         if STOP.load(Ordering::SeqCst) { break Ok(()); }
         match listener.accept() {
             Ok((mut stream, _)) => {
+                // macOS hands the listener's O_NONBLOCK to the accepted stream, which cuts a reply at the socket buffer.
+                let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                 let resp = if peer_uid(&stream) != Some(euid) { err("unauthorized") } else {
                     let mut line = String::new();
                     if let Ok(clone) = stream.try_clone() { let _ = BufReader::new(clone).read_line(&mut line); }
