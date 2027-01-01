@@ -42,7 +42,7 @@ Cutover state lives in [decisions](docs/decisions.md) (`D079`, `D080`,
 - Claims are durable before dispatch. A lost reply cannot launch twice.
 - Addressed messages stay acknowledged, pending, or under a live lease.
 - One writer holds `teams.lock` in a state folder.
-- Encode invariants in types, tests, or lints. A comment states why, never what.
+- Encode invariants in types, tests, or lints.
 
 ## First change
 
@@ -93,7 +93,11 @@ software-factory's `templates/AGENTS.md`, then copy it to each repo.
   uses yet: add it with its first user.
 - Delete what nothing uses: dead code, fields nothing reads, states nothing enters. Do not comment
   code out.
-- Use plain, specific names. Match the style around you. A comment says why, not what.
+- Add no comments and no docstrings. Code is the memory: put the meaning in names, small functions,
+  types and tests. Put the reason for a change in its commit message, and a lasting decision in
+  `docs/decisions.md`. Write command help as an explicit setting, such as `#[command(about = "...")]`.
+  Leave the comments in code that you do not change.
+- Use plain, specific names. Match the style around you.
 - Write the shortest code that is clear and correct. Reuse what the repo already has, and do no
   needless work: no repeated reads or calls inside a loop, no quadratic pass over input that can grow.
 - Add a dependency only when it saves more than it costs, and pin its version.
@@ -121,7 +125,7 @@ software-factory's `templates/AGENTS.md`, then copy it to each repo.
 ### Document
 
 - In the same pull request, update every doc the change makes wrong: the README, the runbook, this
-  file, docstrings.
+  file.
 - Record a decision that constrains later work in `docs/decisions.md`: its context, the decision,
   its consequence. When a decision changes, add one that supersedes it.
 - Delete plans and handoff notes when their work is done. The code, the tests and the decisions
