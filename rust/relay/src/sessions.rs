@@ -126,10 +126,16 @@ pub fn route(
         // Python lists in creation order; this map is keyed by id.
         let mut records: Vec<_> = data.iter().filter(|(_,v)| query.get("name").map(|n| v["name"].as_str().unwrap_or("").to_lowercase() == n.to_lowercase()).unwrap_or(true)).collect();
         records.sort_by_key(|(_, v)| v["createdAt"].as_str());
-        return (
-            200,
-            json!({"sessions": records.into_iter().map(|(id,v)| render(id,v,tasks)).collect::<Vec<_>>() }),
-        );
+        // Interactive sessions come only from a live `list` on the owner
+        // session-service socket; discovery never starts a process.
+        let interactive = crate::session_capability::interactive_items(&crate::session_capability::live_sessions());
+        let mut out = json!({"sessions": records.into_iter().map(|(id,v)| render(id,v,tasks)).collect::<Vec<_>>() });
+        // Keep the existing Python-compatible listing shape when there are no live service sessions.
+        if !interactive.is_empty() {
+            out["interactive"] = json!(interactive);
+            out["recovery"] = crate::session_capability::recovery();
+        }
+        return (200, out);
     }
     let rename = path
         .strip_prefix("/v1/sessions/")
