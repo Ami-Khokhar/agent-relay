@@ -24,7 +24,7 @@ substitute for a type, test, or lint.
 | Artifacts | `artifactd` in `rust/src/`, and relay tools in `rust/relay/src/artifact_tools.rs` | `src/artifact_*.py` | `cargo test --locked --manifest-path rust/Cargo.toml`, `python3 scripts/verify.py artifacts` and `node --test test/*.test.cjs` |
 | Console | `rust/relay/src/console_server.rs`, `rust/relay/src/console_data.rs`, `rust/relay/src/web/console/` | `src/owner_console.py` | `python3 rust/relay/tests/console.py`, `python3 scripts/verify.py doorway` and `node --test test/*.test.cjs` |
 | Doorway | `rust/relay/src/doorway_server.rs`, `rust/relay/src/doorway_dispatch.rs` | `src/cloud_doorway.py`, `src/doorway_poll.py` | `python3 rust/relay/tests/parity.py -k DoorwayMcp` and `python3 scripts/verify.py doorway` |
-| Install and uninstall | `rust/relay/src/install.rs`; service text in `service_definition.rs`, launchd and systemd in `service_manager.rs` | — | `python3 rust/relay/tests/service_install.py` and `cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay service_` |
+| Install and uninstall | `rust/relay/src/install.rs`; service text in `service_definition.rs`, launchd and systemd in `service_manager.rs` | — | `python3 rust/relay/tests/service_install.py` and `cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay service_`; the `install` job runs `rust/relay/tests/real_install.py` on a throwaway Linux and macOS machine |
 | Updater | `rust/relay/src/release_*.rs` | `src/safe_update.py`, `src/update_*.py` | `cargo test --locked --manifest-path rust/relay/Cargo.toml --bin agent-relay release_activation::` and `python3 scripts/verify.py updates` |
 
 Build the relay with `cargo build --locked --manifest-path rust/relay/Cargo.toml`

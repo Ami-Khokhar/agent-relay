@@ -69,7 +69,8 @@ RestartSec=2
 WantedBy=default.target
 '''
 
-OLD_SERVICE = '''import http.server, json, os, signal, socket, subprocess, sys, urllib.error, urllib.request
+OLD_SERVICE = '''import http.server, json, os, signal, socket, socketserver, subprocess, sys, urllib.error, urllib.request
+http.server.HTTPServer.server_bind = socketserver.TCPServer.server_bind
 config = os.path.expanduser("~/.config/agent-relay/")
 with socket.socket() as probe:
     probe.bind(("127.0.0.1", 0))
@@ -106,7 +107,8 @@ finally:
     relay.terminate()
     relay.wait()
 ''' % str(BINARY)
-OLD_ARTIFACTS = '''import http.server, os
+OLD_ARTIFACTS = '''import http.server, os, socketserver
+http.server.HTTPServer.server_bind = socketserver.TCPServer.server_bind
 
 class Answer(http.server.BaseHTTPRequestHandler):
     def do_GET(self):

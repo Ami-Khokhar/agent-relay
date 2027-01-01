@@ -3,13 +3,14 @@ import contextlib
 import functools
 import hashlib
 import http.client
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import shutil
 import signal
 import socket
+import socketserver
 import sqlite3
 import subprocess
 import sys
@@ -29,6 +30,13 @@ CHOSEN_BINARY = 'AGENT_RELAY_NATIVE_BIN'
 NOBODY = 'http://127.0.0.1:1'
 OWN_TOKEN = object()
 
+
+def bind_without_a_name_lookup(server):
+    socketserver.TCPServer.server_bind(server)
+    server.server_name, server.server_port = server.server_address[:2]
+
+
+HTTPServer.server_bind = bind_without_a_name_lookup
 TARGET = Path(os.environ.get('CARGO_TARGET_DIR') or ROOT / 'rust/relay/target').absolute()
 BINARY = Path(os.environ.get(CHOSEN_BINARY) or TARGET / 'debug/agent-relay').absolute()
 

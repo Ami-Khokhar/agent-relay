@@ -45,7 +45,7 @@ jobs:
           if grep -Eq '^rust/relay/src/release_package_(files|swap|swap_tests)\.rs$' "$RUNNER_TEMP/paths"; then
             echo 'package_swap=true' >> "$GITHUB_OUTPUT"
           fi
-          if grep -Eq '^(scripts/(package-native|install-native-service|install-service)\.sh|rust/relay/tests/(package|service_install|fake_services|earlier_installers)\.py)$' "$RUNNER_TEMP/paths"; then
+          if grep -Eq '^(scripts/(package-native|install-native-service|install-service)\.sh|rust/relay/src/(install|service_definition|service_manager)\.rs|rust/relay/tests/(package|service_install|real_install|fake_services|earlier_installers)\.py|\.github/workflows/agent-checks\.yml)$' "$RUNNER_TEMP/paths"; then
             echo 'package=true' >> "$GITHUB_OUTPUT"
           fi
           if grep -Eq '^(src/server\.py|test/(relay_helpers|test_(readonly|queued_reload))\.py|scripts/verify\.py|\.github/workflows/agent-checks\.yml)' "$RUNNER_TEMP/paths"; then
@@ -155,3 +155,25 @@ jobs:
       - name: Test native package swap on macOS
         if: needs.fast.outputs.package_swap == 'true'
         run: cargo test --locked --manifest-path rust/relay/Cargo.toml release_package_swap
+
+  install:
+    needs: fast
+    if: needs.fast.outputs.package == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Give this user a running systemd
+        if: runner.os == 'Linux'
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+      - run: python3 rust/relay/tests/real_install.py
+        env:
+          RELAY_REAL_INSTALL: 'yes'
