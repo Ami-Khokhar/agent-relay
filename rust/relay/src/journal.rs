@@ -117,7 +117,7 @@ impl Journal {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        db.execute_batch(&format!("CREATE TABLE IF NOT EXISTS tasks ({columns}); CREATE INDEX IF NOT EXISTS tasks_created_order ON tasks ({} DESC, id DESC); DROP INDEX IF EXISTS tasks_created;", crate::ledger::CREATED)).map_err(|e| e.to_string())?;
+        db.execute_batch(&format!("CREATE TABLE IF NOT EXISTS tasks ({columns}); CREATE INDEX IF NOT EXISTS tasks_created_order ON tasks ({} DESC, id DESC); DROP INDEX IF EXISTS tasks_created;", crate::ledger::CREATED_OR_EMPTY)).map_err(|e| e.to_string())?;
         let has_delegator: bool = db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='delegator')",
@@ -221,12 +221,11 @@ impl Journal {
         ] {
             db.execute_batch(&format!(
                 "CREATE INDEX IF NOT EXISTS \"tasks_{field}_created\" ON tasks (\"{field}\", {} DESC, id DESC); DROP INDEX IF EXISTS \"tasks_{field}\";",
-                crate::ledger::CREATED
+                crate::ledger::CREATED_OR_EMPTY
             ))
             .map_err(|e| e.to_string())?;
         }
         db.execute("UPDATE tasks SET status='interrupted', finishedAt=strftime('%Y-%m-%dT%H:%M:%fZ','now'), runtimeMs=NULL WHERE status IN ('queued','running')", []).map_err(|e| e.to_string())?;
-        // Outcomes and events are read oldest first, in the order this startup adds them.
         let terminal: Vec<TerminalTask> = {
             let mut stmt = db
                 .prepare("SELECT id, delegator, status, finishedAt, notify, urgency FROM tasks WHERE status IN ('completed','failed','timed_out','cancelled','interrupted') ORDER BY rowid")
@@ -1219,7 +1218,6 @@ mod tests {
         fs::remove_dir_all(p).unwrap();
     }
 
-    /// The query plan of the page the ledger reads for one filter.
     fn filtered_page_plan(db: &Connection, field: &str, cursor: Option<[&str; 2]>) -> String {
         let mut args = vec!["value".to_string()];
         let cursor = cursor.map(|c| c.map(String::from).to_vec());

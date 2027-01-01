@@ -104,11 +104,10 @@ class ExecutionHistoryTest(unittest.TestCase):
                 plan = self.page_plan({"limit": "50", **({"cursor": cursor} if cursor else {})})
                 self.assertIn("tasks_created_order", plan)
                 self.assertNotIn("TEMP B-TREE", plan)
-                # A later page starts at its cursor instead of reading every newer row.
-                self.assertEqual("SEARCH" in plan, cursor is not None)
+                starts_at_cursor = "SEARCH" in plan
+                self.assertEqual(starts_at_cursor, cursor is not None)
 
     def page_plan(self, filters, history=None):
-        """The query plan of the statement tasks() really runs."""
         history = history or self.history
         statements = []
         history._db.set_trace_callback(statements.append)
@@ -148,7 +147,6 @@ class ExecutionHistoryTest(unittest.TestCase):
         expected = self.seed_mixed_timestamps()
         for position, (ident, created) in enumerate(expected, 1):
             with self.subTest(after=ident):
-                # Earlier releases issued this cursor and wrote a missing timestamp as an empty one.
                 cursor = base64.urlsafe_b64encode(json.dumps([created or "", ident], separators=(",", ":")).encode()).decode()
                 rest = self.history.tasks({"cursor": cursor})["tasks"]
                 self.assertEqual([(row["id"], row["createdAt"]) for row in rest], expected[position:])
@@ -176,7 +174,7 @@ class ExecutionHistoryTest(unittest.TestCase):
         before_plan = " ".join(
             row[3]
             for row in db.execute(
-                'EXPLAIN QUERY PLAN SELECT id FROM tasks WHERE "agentId" = ? ORDER BY ' + execution_history._CREATED + ' DESC, id DESC LIMIT 51',
+                'EXPLAIN QUERY PLAN SELECT id FROM tasks WHERE "agentId" = ? ORDER BY ' + execution_history._CREATED_OR_EMPTY + ' DESC, id DESC LIMIT 51',
                 ("a1",),
             )
         )
@@ -195,8 +193,8 @@ class ExecutionHistoryTest(unittest.TestCase):
                         plan = self.page_plan({field: "failed", **({"cursor": cursor} if cursor else {})}, migrated)
                         self.assertIn(f"tasks_{field}_created", plan)
                         self.assertNotIn("TEMP B-TREE", plan)
-                        # A later page starts at its cursor inside the filter.
-                        self.assertEqual("<expr><?" in plan, cursor is not None)
+                        starts_at_cursor = "<expr><?" in plan
+                        self.assertEqual(starts_at_cursor, cursor is not None)
                 legacy = migrated._db.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
                     (f"tasks_{field}",),
