@@ -3,10 +3,12 @@ import json
 import os
 from pathlib import Path
 import sys
+import sqlite3
 import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+import execution_history
 from execution_history import ExecutionHistory
 
 
@@ -105,15 +107,16 @@ class ExecutionHistoryTest(unittest.TestCase):
                 starts_at_cursor = "SEARCH" in plan
                 self.assertEqual(starts_at_cursor, cursor is not None)
 
-    def page_plan(self, filters):
+    def page_plan(self, filters, history=None):
+        history = history or self.history
         statements = []
-        self.history._db.set_trace_callback(statements.append)
+        history._db.set_trace_callback(statements.append)
         try:
-            self.history.tasks(filters)
+            history.tasks(filters)
         finally:
-            self.history._db.set_trace_callback(None)
+            history._db.set_trace_callback(None)
         (statement,) = statements
-        return " ".join(row[3] for row in self.history._db.execute("EXPLAIN QUERY PLAN " + statement))
+        return " ".join(row[3] for row in history._db.execute("EXPLAIN QUERY PLAN " + statement))
 
     def seed_mixed_timestamps(self):
         """Interleave the ids of missing, empty and equal timestamps. Return the rows in page order."""
@@ -147,6 +150,58 @@ class ExecutionHistoryTest(unittest.TestCase):
                 cursor = base64.urlsafe_b64encode(json.dumps([created or "", ident], separators=(",", ":")).encode()).decode()
                 rest = self.history.tasks({"cursor": cursor})["tasks"]
                 self.assertEqual([(row["id"], row["createdAt"]) for row in rest], expected[position:])
+
+
+
+    def test_filtered_tasks_migrates_legacy_indexes_and_uses_composite_index(self):
+        path = Path(self.temp.name) / "legacy.sqlite3"
+        db = sqlite3.connect(path)
+        db.execute(
+            "CREATE TABLE tasks ("
+            + ", ".join(
+                '"%s" %s'
+                % (f, "INTEGER" if f in {"depth", "runtimeMs", "inputChars", "outputChars", "inputTokens", "outputTokens"} else "TEXT")
+                + (" PRIMARY KEY" if f == "id" else "")
+                for f in execution_history._FIELDS
+            )
+            + ")"
+        )
+        db.execute('CREATE INDEX tasks_agentId ON tasks ("agentId")')
+        db.execute("INSERT INTO tasks(id,agentId,status,createdAt) VALUES('t1','a1','completed','2026-01-01T00:00:01Z')")
+        db.execute("INSERT INTO tasks(id,agentId,status,createdAt) VALUES('t2','a1','failed','2026-01-01T00:00:02Z')")
+        db.execute("INSERT INTO tasks(id,agentId,status,createdAt) VALUES('t3','a2','failed','2026-01-01T00:00:03Z')")
+        db.commit()
+        before_plan = " ".join(
+            row[3]
+            for row in db.execute(
+                'EXPLAIN QUERY PLAN SELECT id FROM tasks WHERE "agentId" = ? ORDER BY ' + execution_history._CREATED_OR_EMPTY + ' DESC, id DESC LIMIT 51',
+                ("a1",),
+            )
+        )
+        self.assertIn("TEMP B-TREE", before_plan)
+        db.close()
+
+        migrated = execution_history.ExecutionHistory(path)
+        try:
+            page = migrated.tasks({"agentId": "a1", "limit": "10"})
+            self.assertEqual([r["id"] for r in page["tasks"]], ["t2", "t1"])
+            timestamp = migrated.tasks({"limit": "1"})["nextCursor"]
+            missing = base64.urlsafe_b64encode(b'["","t1"]').decode()
+            for field in ("rootTaskId", "sessionId", "agentId", "workflowId", "teamId", "status"):
+                for cursor in (None, timestamp, missing):
+                    with self.subTest(field=field, cursor=cursor):
+                        plan = self.page_plan({field: "failed", **({"cursor": cursor} if cursor else {})}, migrated)
+                        self.assertIn(f"tasks_{field}_created", plan)
+                        self.assertNotIn("TEMP B-TREE", plan)
+                        starts_at_cursor = "<expr><?" in plan
+                        self.assertEqual(starts_at_cursor, cursor is not None)
+                legacy = migrated._db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+                    (f"tasks_{field}",),
+                ).fetchone()
+                self.assertIsNone(legacy)
+        finally:
+            migrated.close()
 
 
 if __name__ == "__main__":

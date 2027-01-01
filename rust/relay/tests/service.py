@@ -3148,6 +3148,25 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         self.assertEqual(by_id[running['id']]['status'], 'interrupted')
         self.assertEqual(by_id[queued['id']]['status'], 'interrupted')
 
+    def test_restart_reports_interrupted_tasks_oldest_first(self):
+        status, subscription = self.request('POST', '/v1/subscriptions', {
+            'scopeKind': 'session', 'scopeId': 'restart-order', 'lifetime': 'persistent'})
+        self.assertEqual(status, 200, subscription)
+        submitted = [self.submit('slow', str(n), sessionId='restart-order')['id'] for n in range(5)]
+        self.stop()
+        self.start()
+        for path in ('/v1/outcomes', '/v1/outcomes/pending'):
+            with self.subTest(path=path):
+                status, body = self.request('GET', path)
+                self.assertEqual(status, 200, body)
+                self.assertEqual([(row['taskId'], row['status']) for row in body['outcomes']],
+                                 [(task, 'interrupted') for task in submitted])
+        with self.subTest(path='/v1/events'):
+            status, body = self.request('GET', '/v1/events?subscriptionId=' + subscription['subscriptionId'])
+            self.assertEqual(status, 200, body)
+            self.assertEqual([event['taskId'] for event in body['events'] if event['kind'] == 'task.interrupted'],
+                             submitted)
+
     def test_persisted_delegated_task_outcomes(self):
         release = Path(self.tmp.name) / 'lead-release'
         lead_file = Path(self.tmp.name) / 'lead-outcomes.json'

@@ -191,7 +191,7 @@ fn query_usage(db: &Connection, where_sql: &str, args: &[String]) -> Result<Valu
     Ok(result)
 }
 
-fn tasks_sql(
+pub fn tasks_sql(
     mut clauses: Vec<String>,
     args: &mut Vec<String>,
     cursor: Option<Vec<String>>,
