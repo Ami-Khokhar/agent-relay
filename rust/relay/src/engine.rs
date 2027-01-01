@@ -2145,9 +2145,10 @@ impl Engine {
                     Ok(enq) => {
                         // A replay returns the original task; consumer refs
                         // minted above for this fresh id are throwaway.
-                        if enq.replay && enq.task_id != id { revoke_consumer_references(self, &id); }
-                        if let Some(parent) = worker_id.as_ref().and_then(|parent| s.tasks.get_mut(parent)) {
-                            parent.stored_children.push(enq.task_id.clone());
+                        if enq.replay {
+                            revoke_consumer_references(self, &id);
+                        } else if let Some(parent) = worker_id.as_ref().and_then(|parent| s.tasks.get_mut(parent)) {
+                            parent.stored_children.push(id.clone());
                         }
                         let shape = self.intake.current_entry(&enq.task_id).ok().flatten().map(|e| e.visible()).or_else(|| self.intake.get_dedupe_by_task(&enq.task_id).ok().flatten().map(|e| e.visible())).unwrap_or_else(|| visible(&data, false));
                         (if enq.replay { 200 } else { 202 }, shape)
@@ -2700,11 +2701,13 @@ mod tests {
         let outputs = engine.output_store();
         let report = outputs.publish("source", "source", "owner", b"report", false).unwrap();
         engine.update_gate.lock().barrier = Some(json!({"transactionId":"tx1"}));
-        let [held, in_transfer, of_another] = ["parent", "parent", "other"].map(|parent| {
+        let [held, in_transfer, of_another] = [("parent", "1"), ("parent", "2"), ("other", "1")].map(|(parent, request_id)| {
             let shared = outputs.create_reference(&report.object_id, "task", parent, "owner").unwrap();
-            let request = json!({"agentId":"echo","input":"hi","inputReferences":[shared.ref_id]});
-            let (status, child) = engine.route("POST", "/v1/tasks", &BTreeMap::new(), request, Some(parent));
+            let request = json!({"agentId":"echo","input":"hi","requestId":request_id,"inputReferences":[shared.ref_id]});
+            let submit = || engine.route("POST", "/v1/tasks", &BTreeMap::new(), request.clone(), Some(parent));
+            let (status, child) = submit();
             assert_eq!((status, &child["durableQueued"]), (202, &json!(true)), "{child}");
+            assert_eq!(submit(), (200, child.clone()));
             let text = |value: &Value| value.as_str().unwrap().to_owned();
             (text(&child["id"]), text(&child["inputReferenceBindings"][0]["refId"]))
         });
@@ -2713,6 +2716,8 @@ mod tests {
         let children = [&held, &in_transfer, &of_another];
         let granted = || children.map(|(_, reference)| readable(&engine, reference));
         assert_eq!(granted(), [true; 3]);
+        let stored = ["parent", "other"].map(|parent| engine.state.lock().unwrap().tasks[parent].stored_children.len());
+        assert_eq!(stored, [2, 1], "a repeated request adds no child");
         engine.route("DELETE", "/v1/tasks/parent", &BTreeMap::new(), json!({}), None);
         let states = || children.map(|(id, _)| engine.route("GET", &format!("/v1/tasks/{id}"), &BTreeMap::new(), json!({}), None).1["status"].clone());
         assert_eq!(states(), ["cancelled", "cancelled", "queued"]);
