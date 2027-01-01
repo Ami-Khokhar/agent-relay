@@ -226,9 +226,10 @@ impl Journal {
             .map_err(|e| e.to_string())?;
         }
         db.execute("UPDATE tasks SET status='interrupted', finishedAt=strftime('%Y-%m-%dT%H:%M:%fZ','now'), runtimeMs=NULL WHERE status IN ('queued','running')", []).map_err(|e| e.to_string())?;
+        // Outcomes and events are read oldest first, in the order this startup adds them.
         let terminal: Vec<TerminalTask> = {
             let mut stmt = db
-                .prepare("SELECT id, delegator, status, finishedAt, notify, urgency FROM tasks WHERE status IN ('completed','failed','timed_out','cancelled','interrupted')")
+                .prepare("SELECT id, delegator, status, finishedAt, notify, urgency FROM tasks WHERE status IN ('completed','failed','timed_out','cancelled','interrupted') ORDER BY rowid")
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map([], |r| {
@@ -260,7 +261,7 @@ impl Journal {
         }
         let interrupted: Vec<(Value, String)> = {
             let mut stmt = db
-                .prepare("SELECT id, sessionId, workflowId, teamId, delegator FROM tasks WHERE status='interrupted'")
+                .prepare("SELECT id, sessionId, workflowId, teamId, delegator FROM tasks WHERE status='interrupted' ORDER BY rowid")
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map([], |r| {
