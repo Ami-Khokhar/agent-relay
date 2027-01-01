@@ -43,14 +43,6 @@ pub const ALERT_WINDOW_SECONDS: f64 = 60.0;
 
 const REPLAY_OUTCOMES_SQL: &str = "SELECT id, taskId, delegator, status, finishedAt, seq FROM task_outcomes WHERE delegator=?1 AND acknowledgedAt IS NULL AND stale=0 AND (?2 IS NULL OR seq>?2) AND ((status='completed' AND COALESCE(notify,'all') IN ('all','automatic','completion')) OR (status IN ('failed','timed_out','interrupted') AND COALESCE(notify,'all') IN ('all','automatic','failure','attention')) OR (status='cancelled' AND COALESCE(notify,'all') IN ('all','automatic','attention'))) ORDER BY seq LIMIT ?3";
 
-type TerminalTask = (
-    String,
-    Option<String>,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-);
 type StoredTask = (
     String,
     Option<String>,
@@ -239,38 +231,11 @@ impl Journal {
             .map_err(|e| e.to_string())?;
         }
         db.execute("UPDATE tasks SET status='interrupted', finishedAt=strftime('%Y-%m-%dT%H:%M:%fZ','now'), runtimeMs=NULL WHERE status IN ('queued','running')", []).map_err(|e| e.to_string())?;
-        let terminal: Vec<TerminalTask> = {
-            let mut stmt = db
-                .prepare("SELECT id, delegator, status, finishedAt, notify, urgency FROM tasks WHERE status IN ('completed','failed','timed_out','cancelled','interrupted') ORDER BY rowid")
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, Option<String>>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, Option<String>>(3)?,
-                        r.get::<_, Option<String>>(4)?,
-                        r.get::<_, Option<String>>(5)?,
-                    ))
-                })
-                .map_err(|e| e.to_string())?;
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?
-        };
-        for (id, delegator, status, finished_at, notify, urgency) in terminal {
-            if let Some(delegator) = delegator.filter(|d| !d.trim().is_empty()) {
-                insert_outcome(
-                    &db,
-                    &id,
-                    &delegator,
-                    &status,
-                    finished_at.as_deref(),
-                    notify.as_deref(),
-                    urgency.as_deref(),
-                )?;
-            }
-        }
+        db.execute(
+            "INSERT INTO task_outcomes (id, taskId, delegator, status, finishedAt, notify, urgency) SELECT 'task-outcome:' || id, id, delegator, status, finishedAt, notify, urgency FROM tasks WHERE status IN ('completed','failed','timed_out','cancelled','interrupted') AND trim(delegator) <> '' AND NOT EXISTS (SELECT 1 FROM task_outcomes o WHERE o.taskId = tasks.id) ORDER BY tasks.rowid",
+            [],
+        )
+        .map_err(|e| e.to_string())?;
         let interrupted: Vec<(Value, String)> = {
             let mut stmt = db
                 .prepare("SELECT id, sessionId, workflowId, teamId, delegator, projectId FROM tasks WHERE status='interrupted' ORDER BY rowid")
@@ -769,6 +734,23 @@ mod tests {
         ));
         fs::create_dir_all(&p).unwrap();
         p
+    }
+    #[test]
+    fn a_long_history_costs_no_writes_at_the_next_start() {
+        let p = dir();
+        let finished = |n: usize| json!({"id": format!("task-{n}"), "status": "completed"});
+        let journal = Journal::open(&p).unwrap();
+        for n in 0..200 {
+            journal.record(&finished(n), "owner").unwrap();
+        }
+        drop(journal);
+        let file = p.join("executions.sqlite3");
+        let transactions = || u32::from_be_bytes(fs::read(&file).unwrap()[24..28].try_into().unwrap());
+        drop(Journal::open(&p).unwrap());
+        let before = transactions();
+        drop(Journal::open(&p).unwrap());
+        assert!(transactions() - before < 20, "{} writes", transactions() - before);
+        fs::remove_dir_all(p).unwrap();
     }
     #[test]
     fn lock_reopen_and_recover() {
