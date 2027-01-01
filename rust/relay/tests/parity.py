@@ -1,15 +1,5 @@
 #!/usr/bin/env python3
 """Exercise the native client against an isolated live relay."""
-from doorway_read import DoorwayRead
-from doorway_dispatch import DoorwayDispatch
-from doorway_inbox import DoorwayInbox
-from doorway_lifecycle import DoorwayLifecycle
-from doorway_sync import DoorwaySync
-from doorway_mcp import DoorwayMcp
-from doorway_authority import DoorwayAuthority
-from console import ConsoleTests
-from console_controls import ConsoleControls
-import json
 import http.client
 import json
 import os
@@ -21,7 +11,6 @@ import signal
 import socket
 import sqlite3
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -30,10 +19,9 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-from helper import (BINARY, PYTHON, ROOT, TOKEN, Doorway, Relay, Service, Teams, assert_python_answer, call, free_port,
+from helper import (BINARY, PYTHON, ROOT, TOKEN, Doorway, Relay, Service, assert_python_answer, call, free_port,
                     python_answers, send_json, start_http_server, stop_http_server)
-from tool_parity import (SessionPressureTools, WorkflowEventTools, UpdateFeedbackTools, AdminReload, WorkflowStepFields,
-                         Limits, ServerVersion, ArtifactTools, Autostart, McpParallel, PostTeamMessageKindParity)
+from sandbox import SANDBOX
 
 
 class Parity(unittest.TestCase):
@@ -819,98 +807,6 @@ class OptionParity(unittest.TestCase):
         documents = [{'agents': [{'id': 'a', 'command': 'x', 'options': case}]} for case in cases]
         documents.append({'agents': [{'id': 'a', 'url': 'http://127.0.0.1:9', 'options': {}}]})
         self.assert_refused(documents, 'refused options')
-
-
-SANDBOX = sys.platform == 'darwin' and os.access('/usr/bin/sandbox-exec', os.X_OK)
-# Tries each thing a read-only task must not do, and reports what the sandbox let through.
-PROBE = r'''
-import json, os, socket, subprocess, sys
-job = json.loads(os.environ.get('JOB') or sys.argv[-1])
-def tried(action):
-    try:
-        action()
-        return 'allowed'
-    except OSError:
-        return 'denied'
-def write(path):
-    return tried(lambda: open(path, 'a').close())
-git = subprocess.run(['/usr/bin/git', 'rev-parse', '--absolute-git-dir', '--git-common-dir'],
-                     capture_output=True, text=True, check=True).stdout.split()
-print(json.dumps({
-    'cwd': write('new'), 'git': [write(os.path.join(path, 'probe')) for path in git],
-    'token': tried(lambda: open(job['token']).read()), 'private': tried(lambda: open(job['private']).read()),
-    'port': tried(lambda: socket.create_connection(('127.0.0.1', int(
-        job.get('port') or os.environ['AGENT_RELAY_URL'].rsplit(':', 1)[1])), timeout=5).close()),
-    'outside': write(job['outside']),
-    'env': sorted(name for name in ('AGENT_RELAY_TOKEN', 'A2A_RELAY_TOKEN', 'AGENT_RELAY_WORKER_TOKEN')
-                  if name in os.environ)}))
-'''
-
-
-@unittest.skipUnless(SANDBOX, 'needs macOS sandbox-exec')
-class SandboxParity(unittest.TestCase):
-    start = RegistryParity.start
-
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name).resolve()
-        for name in ('home/.ssh', 'state'):
-            (self.root / name).mkdir(parents=True)
-        self.token, self.private = self.root / 'home/token', self.root / 'home/.ssh/key'
-        self.token.write_text(TOKEN)
-        self.token.chmod(0o600)
-        self.private.write_text('synthetic')
-        git = ['/usr/bin/git', '-c', 'user.name=t', '-c', 'user.email=t@t']
-        main = self.root / 'main'
-        for args, cwd in ((['init', '-q', str(main)], self.root),
-                          (['commit', '-q', '--allow-empty', '-m', 'c'], main),
-                          (['worktree', 'add', '-q', str(self.root / 'linked')], main)):
-            subprocess.run(git + args, cwd=cwd, check=True, capture_output=True)
-        self.env = {'HOME': str(self.root / 'home'), 'AGENT_RELAY_TOKEN': None,
-                    'AGENT_RELAY_TOKEN_FILE': str(self.token)}
-        base = {'command': PYTHON, 'args': ['-c', PROBE], 'cwd': str(main),
-                'allowedRoots': [str(self.root / 'linked')]}
-        self.agents = [{**base, 'id': 'sandboxed', 'readOnly': {'sandbox': True}},
-                       {**base, 'id': 'guarded', 'readOnly': {'args': ['--ro']}}]
-
-    def job(self, relay):
-        return json.dumps({'token': str(self.token), 'private': str(self.private), 'port': relay.port,
-                           'outside': str(self.root / 'state/outside')})
-
-    def probe(self, relay, task):
-        self.assertEqual(task['status'], 'completed', task)
-        return json.loads(task['output'])
-
-    def test_a_read_only_task_is_confined_like_python(self):
-        relay = self.start(self.agents, env=self.env)
-        confined = {'cwd': 'denied', 'git': ['denied', 'denied'], 'token': 'denied', 'private': 'allowed',
-                    'port': 'denied', 'outside': 'allowed', 'env': []}
-        free = {**confined, 'cwd': 'allowed', 'git': ['allowed', 'allowed'], 'token': 'allowed', 'port': 'allowed',
-                'env': ['AGENT_RELAY_WORKER_TOKEN']}
-        for cwd in ('main', 'linked'):
-            for agent, read_only, expected in (('sandboxed', True, confined), ('guarded', True, {**free, 'env': []}),
-                                               ('sandboxed', False, free)):
-                with self.subTest(cwd=cwd, agent=agent, read_only=read_only):
-                    self.assertEqual(self.probe(relay, relay.run_task(
-                        agentId=agent, input=self.job(relay), cwd=str(self.root / cwd), readOnly=read_only)), expected)
-        listed = next(a for a in relay.request('GET', '/v1/agents')[1]['agents'] if a['id'] == 'sandboxed')
-        self.assertEqual((listed['readOnly'], listed['readOnlySandboxed']), ('supported', True))
-        relay = self.start({**self.agents[0], 'inheritEnv': ['AGENT_RELAY_TOKEN']}, env={**self.env, 'AGENT_RELAY_TOKEN': TOKEN})
-        self.assertEqual(self.probe(relay, relay.run_task(
-            agentId='sandboxed', input=self.job(relay), readOnly=True))['env'], [])
-
-    def test_a_team_research_task_reaches_the_relay_but_cannot_write(self):
-        job = json.dumps({'token': str(self.token), 'private': str(self.private),
-                          'outside': str(self.root / 'state/outside')})
-        relay = self.start({**self.agents[0], 'env': {'JOB': job}}, env=self.env)
-        team = Teams(relay)
-        run = team.create_run('goal', [{'id': 'sandboxed'}])['id']
-        assignment = team.assign(run, 'sandboxed', 'look', purpose='research')
-        attempt = team.ask('POST', f'/{run}/dispatch', {'assignmentId': assignment, 'requestId': 'r'})['attempt']
-        self.assertEqual(self.probe(relay, relay.wait_task(attempt['task_id'])), {
-            'cwd': 'denied', 'git': ['denied', 'denied'], 'token': 'denied', 'private': 'allowed',
-            'port': 'allowed', 'outside': 'allowed', 'env': []})
 
 
 class SetupParity(unittest.TestCase):

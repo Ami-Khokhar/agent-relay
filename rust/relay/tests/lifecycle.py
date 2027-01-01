@@ -107,23 +107,6 @@ class StoppingTheRelay(RelayCase):
                 history = relay.request('GET', '/v1/history/tasks')[1]['tasks']
                 self.assertEqual({task['id']: task['status'] for task in history}, dict.fromkeys(tasks, 'interrupted'))
 
-    def test_a_stopped_relay_stops_a_doorway_worker_too(self):
-        worker = self.folder / 'worker'
-        worker.write_text(f'#!{PYTHON}\n{FAMILY}')
-        worker.chmod(0o755)
-        relay = self.start({'id': 'pinned', 'command': str(worker), 'cwd': str(self.folder), 'readOnly': {'args': ['--ro']},
-                            'allowedRoots': [str(self.folder)]})
-        pin = subprocess.run([str(BINARY), 'doorway-pin', 'pinned', str(self.folder)], text=True, capture_output=True,
-                             env=relay.env, timeout=15)
-        self.assertEqual(pin.returncode, 0, pin.stderr)
-        status, task = relay.request('POST', '/v1/doorway-tasks', {
-            'agentId': 'pinned', 'input': str(self.folder / 'family'), 'cwd': str(self.folder), 'readOnly': True,
-            'doorwayPin': pin.stdout.strip(), 'doorwayAuto': False})
-        self.assertEqual(status, 202, task)
-        workers = self.family()
-        relay.stop()
-        self.assert_stopped(workers)
-
     def test_a_relay_that_is_stopped_right_after_a_submission_leaves_no_worker_behind(self):
         relay = self.start(python('parent', FAMILY), AGENT_RELAY_MAX_ACTIVE=4)
         for index in range(4):

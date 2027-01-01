@@ -868,4 +868,27 @@ mod tests {
         std::env::remove_var("AGENT_ARTIFACTS_DIR");
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn a_web_page_cannot_change_an_artifact_and_the_artifact_cannot_load_or_send_anything() {
+        let _env = store::ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = std::env::temp_dir().join(format!("artifactd-http-client-{}", store::random_hex(6)));
+        std::env::set_var("AGENT_ARTIFACTS_DIR", &dir);
+        store::publish(store::PublishInput {
+            html: "<p>x</p>".into(), title: Some("Demo".into()), slug: Some("demo".into()),
+            note: None, handle: None, session: None, cwd: None,
+        }).unwrap();
+        for (method, path) in [("DELETE", "/v1/artifacts/demo"), ("POST", "/v1/artifacts/demo/comments"), ("POST", "/v1/publish")] {
+            let response = api_route(&request(method, path, &[]));
+            let body: Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!((response.status, &body["error"]), (400, &json!("missing_client_header")), "{method} {path}");
+        }
+        assert_eq!(api_route(&request("GET", "/v1/artifacts/demo", &[])).status, 200);
+        let page = content_route(&request("GET", "/a/demo/raw", &[]));
+        let policy = page.headers.iter().find(|(name, _)| *name == "content-security-policy").unwrap().1.clone();
+        let default = policy.split(';').find(|part| part.trim().starts_with("default-src")).unwrap();
+        assert!(!default.contains("http") && policy.contains("form-action 'none'"), "{policy}");
+        std::env::remove_var("AGENT_ARTIFACTS_DIR");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

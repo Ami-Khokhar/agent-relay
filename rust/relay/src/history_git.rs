@@ -131,7 +131,6 @@ pub fn publish(
         builder.mode(0o700);
         builder.create(repo).map_err(|e| e.to_string())?;
     }
-    fs::set_permissions(repo, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
     match fs::symlink_metadata(repo.join(".git")) {
         Ok(meta) if !meta.file_type().is_dir() => {
             return Err("history repository .git must be a directory".into())
@@ -253,4 +252,82 @@ pub fn publish(
     Ok(
         serde_json::json!({"commit":String::from_utf8_lossy(&head.stdout).trim(),"paths":paths,"changed":changed}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{os::unix::fs::symlink, path::PathBuf};
+
+    struct Fixture(PathBuf);
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("history-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&root).unwrap();
+            Self(fs::canonicalize(root).unwrap())
+        }
+
+        fn repo(&self) -> PathBuf {
+            self.0.join("history")
+        }
+
+        fn publish(&self, text: &str) -> Result<serde_json::Value, String> {
+            let files = BTreeMap::from([("runs/one/summary.md".to_owned(), text.as_bytes().to_vec())]);
+            publish(&self.repo(), "one", &files)
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            String::from_utf8(git(&self.repo(), args, &[0]).unwrap().stdout).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_change_is_committed_once_and_no_hook_of_the_repository_runs() {
+        let fixture = Fixture::new();
+        let first = fixture.publish("first").unwrap();
+        let hook = fixture.repo().join(".git/hooks/pre-commit");
+        fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        let again = fixture.publish("first").unwrap();
+        assert_eq!((&again["changed"], &again["commit"]), (&false.into(), &first["commit"]));
+        assert_eq!(fixture.publish("second").unwrap()["changed"], true);
+        assert_eq!(fixture.git(&["rev-list", "--count", "HEAD"]).trim(), "2");
+    }
+
+    #[test]
+    fn a_repository_that_is_not_only_for_history_is_refused_and_left_as_it_is() {
+        let fixture = Fixture::new();
+        for repo in ["", "relative/history"] {
+            let refusal = publish(Path::new(repo), "one", &BTreeMap::new()).unwrap_err();
+            assert!(refusal.contains("absolute path"), "{refusal}");
+        }
+        symlink(fixture.0.join("elsewhere"), fixture.repo()).unwrap();
+        assert!(fixture.publish("x").unwrap_err().contains("must not be a symlink"));
+        fs::remove_file(fixture.repo()).unwrap();
+
+        fixture.publish("first").unwrap();
+        fs::write(fixture.repo().join("runs/one/mine.md"), "mine").unwrap();
+        fixture.git(&["add", "."]);
+        assert!(fixture.publish("second").unwrap_err().contains("staged files outside this export: runs/one/mine.md"));
+        fixture.git(&["rm", "-q", "--cached", "runs/one/mine.md"]);
+
+        fixture.git(&["remote", "add", "origin", "https://example.invalid/history.git"]);
+        fs::set_permissions(fixture.repo(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(fixture.publish("third").unwrap_err().contains("configured remotes"));
+        assert_eq!(fs::metadata(fixture.repo()).unwrap().permissions().mode() & 0o777, 0o755);
+        fixture.git(&["remote", "remove", "origin"]);
+
+        fs::remove_dir_all(fixture.repo().join("runs/one")).unwrap();
+        symlink(fixture.0.join("elsewhere"), fixture.repo().join("runs/one")).unwrap();
+        assert!(fixture.publish("fourth").unwrap_err().contains("destination is a symlink"));
+        assert!(!fixture.0.join("elsewhere").exists());
+        assert_eq!(fixture.git(&["rev-list", "--count", "HEAD"]).trim(), "1");
+    }
 }

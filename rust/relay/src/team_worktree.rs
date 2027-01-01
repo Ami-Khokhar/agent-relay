@@ -303,3 +303,176 @@ pub fn provision(
     }
     Ok((target, branch))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixture {
+        root: PathBuf,
+        source: PathBuf,
+        state: PathBuf,
+        base: String,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("worktree-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&root).unwrap();
+            let root = fs::canonicalize(root).unwrap();
+            let (source, state) = (root.join("source"), root.join("state"));
+            let mut fixture = Self { root, source, state, base: String::new() };
+            fs::create_dir_all(fixture.source.join("folder")).unwrap();
+            fs::create_dir(&fixture.state).unwrap();
+            fixture.git(&fixture.source, &["init", "-q"]);
+            fs::write(fixture.source.join("folder/file"), "original").unwrap();
+            fixture.git(&fixture.source, &["add", "."]);
+            fixture.git(&fixture.source, &["commit", "-qm", "first"]);
+            fixture.base = fixture.git(&fixture.source, &["rev-parse", "HEAD"]);
+            fixture
+        }
+
+        fn git(&self, folder: &Path, args: &[&str]) -> String {
+            let done = Command::new("/usr/bin/git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(folder)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(done.status.success(), "{args:?}: {done:?}");
+            String::from_utf8(done.stdout).unwrap().trim().to_owned()
+        }
+
+        fn provision(&self, participant: &str) -> Result<(PathBuf, String), (u16, Value)> {
+            self.provision_from(&self.source, &self.base, participant, 1, false)
+        }
+
+        fn provision_from(
+            &self,
+            source: &Path,
+            base: &str,
+            participant: &str,
+            revision: i64,
+            require_clean: bool,
+        ) -> Result<(PathBuf, String), (u16, Value)> {
+            let agent = json!({"cwd": self.source, "allowedRoots": [self.root.join("plain")]});
+            let source = source.to_str().unwrap();
+            provision(&self.state, "run", participant, &agent, source, base, revision, require_clean)
+        }
+
+        fn owned(&self, participant: &str) -> (PathBuf, String) {
+            let (run, participant) = (digest("run"), digest(participant));
+            (
+                self.state.join("worktrees").join(&run).join(&participant),
+                format!("relay/team/{run}/{participant}"),
+            )
+        }
+
+    }
+
+    #[test]
+    fn two_editors_get_their_own_branch_and_keep_their_work_and_no_hook_runs() {
+        let fixture = Fixture::new();
+        let (hook, ran) = (fixture.source.join(".git/hooks/post-checkout"), fixture.root.join("hook ran"));
+        fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", ran.display())).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        let first = fixture.provision("one").unwrap();
+        let second = fixture.provision("two").unwrap();
+        assert_eq!((&first, &second), (&fixture.owned("one"), &fixture.owned("two")));
+        fs::write(first.0.join("folder/file"), "edited").unwrap();
+        assert_eq!(fixture.provision("one").unwrap(), first);
+        assert_eq!(fs::read_to_string(first.0.join("folder/file")).unwrap(), "edited");
+        assert_eq!(fs::read_to_string(second.0.join("folder/file")).unwrap(), "original");
+        let next = fixture.provision_from(&fixture.source, &fixture.base, "one", 2, true).unwrap();
+        assert_eq!(next.1, format!("{}-r2", first.1));
+        assert!(!ran.exists());
+        fixture.git(&fixture.source, &["worktree", "add", "-q", fixture.root.join("plain").to_str().unwrap()]);
+        assert!(ran.exists());
+    }
+
+    #[test]
+    fn a_worktree_that_relay_cannot_trust_is_refused_and_nothing_is_lost() {
+        type Case = (&'static str, fn(&Fixture) -> Result<(PathBuf, String), (u16, Value)>);
+        let cases: [Case; 18] = [
+            ("invalid worktree identity", |f| f.provision("")),
+            ("invalid worktree identity", |f| f.provision_from(&f.source, "HEAD", "one", 1, false)),
+            ("invalid worktree identity", |f| f.provision_from(&f.source, &f.base, "one", 0, false)),
+            ("source must be absolute", |f| f.provision_from(Path::new("source"), &f.base, "one", 1, false)),
+            ("source is outside agent allowed roots", |f| {
+                f.provision_from(&f.root, &f.base, "one", 1, false)
+            }),
+            ("source must be checkout root", |f| {
+                f.provision_from(&f.source.join("folder"), &f.base, "one", 1, false)
+            }),
+            ("git worktree operation failed", |f| {
+                fs::create_dir(f.root.join("plain")).unwrap();
+                f.provision_from(&f.root.join("plain"), &f.base, "one", 1, false)
+            }),
+            ("git worktree operation failed", |f| f.provision_from(&f.source, &"f".repeat(40), "one", 1, false)),
+            ("base must identify a commit", |f| {
+                f.git(&f.source, &["tag", "-am", "annotated", "release"]);
+                let tag = f.git(&f.source, &["rev-parse", "release"]);
+                f.provision_from(&f.source, &tag, "one", 1, false)
+            }),
+            ("state must be outside source checkout", |f| {
+                let (agent, source) = (json!({"cwd": f.source}), f.source.to_str().unwrap());
+                provision(&f.source.join("state"), "run", "one", &agent, source, &f.base, 1, false)
+            }),
+            ("symlink in worktree state", |f| {
+                std::os::unix::fs::symlink(&f.source, f.state.join("worktrees")).unwrap();
+                f.provision("one")
+            }),
+            ("hook suppression directory is not empty", |f| {
+                fs::create_dir(f.state.join(".team-empty-hooks")).unwrap();
+                fs::write(f.state.join(".team-empty-hooks/post-checkout"), "").unwrap();
+                f.provision("one")
+            }),
+            ("branch already exists without owned worktree", |f| {
+                fs::remove_dir_all(f.provision("one").unwrap().0).unwrap();
+                f.provision("one")
+            }),
+            ("invalid owned worktree", |f| {
+                let target = f.owned("one").0;
+                fs::create_dir_all(target.parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink(&f.source, target).unwrap();
+                f.provision("one")
+            }),
+            ("owned worktree has no .git entry", |f| {
+                let target = f.owned("one").0;
+                fs::create_dir_all(&target).unwrap();
+                fs::write(target.join("notes"), "kept").unwrap();
+                f.provision("one")
+            }),
+            ("existing worktree mismatch", |f| {
+                f.git(&f.provision("one").unwrap().0, &["switch", "-qc", "other"]);
+                f.provision("one")
+            }),
+            ("git worktree operation failed", |f| {
+                f.git(&f.provision("one").unwrap().0, &["switch", "-q", "--detach"]);
+                f.provision("one")
+            }),
+            ("unrecorded resume worktree is not clean", |f| {
+                fs::write(f.provision("one").unwrap().0.join("notes"), "kept").unwrap();
+                f.provision_from(&f.source, &f.base, "one", 1, true)
+            }),
+        ];
+        for (reason, case) in cases {
+            let fixture = Fixture::new();
+            let (status, refusal) = case(&fixture).unwrap_err();
+            let message = refusal["message"].as_str().unwrap();
+            assert!(message.starts_with(reason), "{reason}: {message}");
+            assert_eq!(status, if refusal["error"] == "source_repo_not_allowed" { 403 } else { 400 });
+            assert_eq!(fixture.git(&fixture.source, &["status", "--porcelain", "--", "folder"]), "");
+            let notes = fixture.owned("one").0.join("notes");
+            assert_eq!(notes.exists(), reason.contains("not clean") || reason.contains("no .git"));
+        }
+    }
+}
