@@ -59,6 +59,7 @@ fn start_service(dir: &Path, reg: &Path, sock: &Path, stderr: Stdio) -> Guard {
 }
 fn req(sock: &Path, v: &Value) -> Result<Value, String> {
     let mut s = UnixStream::connect(sock).map_err(|e| e.to_string())?;
+    s.set_read_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
     s.write_all(format!("{v}\n").as_bytes()).map_err(|e| e.to_string())?;
     let _ = s.shutdown(Shutdown::Write);
     let mut out = String::new(); s.read_to_string(&mut out).map_err(|e| e.to_string())?;
@@ -195,4 +196,43 @@ fn session_service_bounded_socket_cleanup_and_no_respawn() {
     let _svc2 = start_service(&dir, &reg, &sock, Stdio::null());
     assert_eq!(call(&sock, tok(json!({"op": "list"})))["sessions"].as_array().unwrap().len(), 0);
     unsafe { libc::kill(pid, libc::SIGKILL); }
+}
+/// On failure, kills the harness children first: macOS cannot end a service that is closing a PTY its child still holds.
+struct KillOnPanic(Vec<i32>);
+impl Drop for KillOnPanic { fn drop(&mut self) { if std::thread::panicking() { for pid in &self.0 { unsafe { libc::kill(*pid, libc::SIGKILL); } } } } }
+#[test]
+fn session_service_read_refuses_a_future_cursor_and_keeps_other_sessions_usable() {
+    let (dir, reg, sock) = setup("cursor");
+    let _svc = start_service(&dir, &reg, &sock, Stdio::null());
+    let mut children = KillOnPanic(vec![]);
+    let mut start = || {
+        let r = call(&sock, tok(json!({"op": "start", "agentId": "fixture", "cwd": dir.to_str().unwrap()})));
+        children.0.push(r["pid"].as_i64().unwrap() as i32); r["sessionId"].as_str().unwrap().to_owned()
+    };
+    let (id, other) = (start(), start());
+    let read = |cursor: u64| req(&sock, &tok(json!({"op": "read", "sessionId": id, "cursor": cursor, "limit": 8192})));
+    call(&sock, tok(json!({"op": "write", "sessionId": id, "data": "flood 200000\nstate\n"})));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let (oldest, end) = loop {
+        let list = call(&sock, tok(json!({"op": "list"})));
+        let s = list["sessions"].as_array().unwrap().iter().find(|s| s["sessionId"] == id.as_str()).unwrap();
+        let (oldest, end) = (s["oldestOffset"].as_u64().unwrap(), s["totalBytes"].as_u64().unwrap());
+        // The state line is the fixture's last output, so nothing moves the offsets after it.
+        if read(end.saturating_sub(9)).unwrap()["data"] == "value=0\r\n" { break (oldest, end); }
+        assert!(Instant::now() < deadline, "flood not fully read: {s}"); std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(oldest > 0);
+    for (step, cursor) in [end, end + 1, u64::MAX, 0, oldest - 1].into_iter().enumerate() {
+        let r = read(cursor).unwrap_or_else(|e| panic!("read at {cursor} of {end} got no reply: {e}"));
+        if cursor > end {
+            assert_eq!(r, json!({"ok": false, "error": "invalid_cursor", "oldestOffset": oldest, "totalBytes": end}), "read at {cursor}");
+        } else {
+            let len = if cursor == end { 0 } else { 8192 };
+            assert_eq!((r["ok"].clone(), r["data"].as_str().unwrap().len() as u64, r["cursor"].clone(), r["droppedBytes"].clone()),
+                (json!(true), len, json!(cursor.max(oldest) + len), json!(oldest.saturating_sub(cursor))), "read at {cursor}");
+        }
+        call(&sock, tok(json!({"op": "write", "sessionId": other, "data": "inc\n"})));
+        wait_contains(&sock, &other, &format!("value={}", step + 1));
+    }
+    for id in [&id, &other] { assert_eq!(call(&sock, tok(json!({"op": "stop", "sessionId": id})))["reaped"], true); }
 }
