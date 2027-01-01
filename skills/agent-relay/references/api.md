@@ -47,10 +47,13 @@ messages with addressed artifact thread messages from their native stores. Resul
 claimed item. Use `POST /v1/inbox/ack` or `/release` with a body such as
 `{ "recipient": "codex", "surface": "team", "sourceId": "TEAM_ID",
 "id": "MESSAGE_ID", "receipt": "PRIVATE_RECEIPT" }`. An expired lease becomes claimable
-again. Receipts are capabilities: keep them private, do not log or share them, and send them
-only to ack/release. Acknowledgment records the latest activity in the thread; a subsequent
-reply therefore becomes pending. Ack means receipt only, not a reply or resolution. Reply or
-resolve in the native team or artifact conversation API. The CLI is `agent-relay inbox
+again. A claim that returns an error hands out no receipts: the relay rolls back its team leases
+and releases the artifact leases it took, so claim again. The error names an artifact item it
+could not release. That item returns when its lease expires, and so do artifact items leased by a
+claim during which the relay stopped. Receipts are capabilities: keep them private, do not log
+or share them, and send them only to ack/release. Acknowledgment records the latest activity in
+the thread; a subsequent reply therefore becomes pending. Ack means receipt only, not a reply or
+resolution. Reply or resolve in the native team or artifact conversation API. The CLI is `agent-relay inbox
 peek|claim|ack|release --as codex`; for example, finish a claim with
 `agent-relay inbox ack --as codex --surface team --source-id TEAM_ID --id MESSAGE_ID
 --receipt-stdin`, piping the private receipt on stdin. Native stores remain authoritative and

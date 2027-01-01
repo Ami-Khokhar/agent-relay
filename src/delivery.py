@@ -20,14 +20,28 @@ def request(store, action, body):
             raise ValueError('Invalid lease')
         artifact_items = artifact_store.delivery_items('@' + recipient)
         if action == 'claim':
-            result = store.claim_inbox(
-                recipient,
-                limit,
-                lease,
-                extra_items=artifact_items,
-                claim_extra=lambda source, event_id, l: artifact_store.claim_delivery(source, event_id, '@' + recipient, l),
-            )
-            return {'items': result}
+            leased = []
+
+            def claim_artifact(source, event_id, seconds):
+                receipt = artifact_store.claim_delivery(source, event_id, '@' + recipient, seconds)
+                if receipt is not None:
+                    leased.append((source, event_id, receipt))
+                return receipt
+            try:
+                return {'items': store.claim_inbox(recipient, limit, lease, extra_items=artifact_items,
+                                                   claim_extra=claim_artifact)}
+            except Exception as exc:
+                # Artifact files cannot join the team transaction, so their leases outlive its
+                # rollback. The receipt limits each release to a lease this call took.
+                kept = ''
+                for source, event_id, receipt in leased:
+                    try:
+                        artifact_store.finish_delivery(source, event_id, '@' + recipient, receipt, 'release')
+                    except Exception as error:  # noqa: BLE001 - still release the rest
+                        kept += f'; {event_id} could not be released and returns when its lease expires: {error}'
+                if kept:
+                    raise RuntimeError(str(exc) + kept) from exc
+                raise
         items = store.delivery_items(recipient, limit) + artifact_items
         items.sort(key=lambda item: (item['created'], item['surface'], str(item['id'])))
         result = []

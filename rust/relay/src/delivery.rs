@@ -241,10 +241,24 @@ fn run(action: &str, body: &Value) -> Result<Value, String> {
         let mut c = db(action == "claim")?;
         if action == "claim" {
             let artifact_items = crate::artifact_delivery::items(&ah)?;
-            let out = claim_items_in_tx(c.as_mut(), h, limit, lease, artifact_items, |s, id, l| {
-                crate::artifact_delivery::claim(s, id, &ah, l)
-            })?;
-            return Ok(json!({"items": out}));
+            let mut leased = Vec::new();
+            let claimed = claim_items_in_tx(c.as_mut(), h, limit, lease, artifact_items, |s, id, l| {
+                let receipt = crate::artifact_delivery::claim(s, id, &ah, l)?;
+                if let Some(r) = &receipt {
+                    leased.push((s.to_string(), id.to_string(), r.clone()));
+                }
+                Ok(receipt)
+            });
+            return claimed.map(|out| json!({"items": out})).map_err(|mut e| {
+                // Artifact files cannot join the team transaction, so their leases outlive its
+                // rollback. The receipt limits each release to a lease this call took.
+                for (source, id, receipt) in leased {
+                    if let Err(error) = crate::artifact_delivery::finish(&source, &id, &ah, &receipt, "release") {
+                        e += &format!("; {id} could not be released and returns when its lease expires: {error}");
+                    }
+                }
+                e
+            });
         }
         let mut items = if let Some(c) = &c {
             team_items(c, h, Some(limit), None)?

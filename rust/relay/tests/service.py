@@ -39,6 +39,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'src'))
 sys.path.insert(0, str(ROOT / 'test'))
 from relay_helpers import Relay, PYTHON
+from failed_claim_cases import FailedClaimCases
 import artifact_store
 from execution_history import ExecutionHistory
 import delivery
@@ -67,7 +68,7 @@ def outcome_cursor_payload(cursor):
     return json.loads(base64.urlsafe_b64decode(padded))
 
 
-class ServiceTest(unittest.TestCase):
+class ServiceTest(FailedClaimCases, unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -402,6 +403,14 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
                     self.proc.wait()
             self.proc.stderr.close()
             self.proc = None
+
+    def kill_relay(self):
+        self.proc.kill()
+        self.proc.wait()
+        self.stop()
+
+    def claim_host(self):
+        return 'http://127.0.0.1:%d' % self.port, TOKEN, Path(self.tmp.name)
 
     def request(self, method, path, body=None, token=TOKEN, timeout=5):
         headers = {'Content-Type': 'application/json'}
