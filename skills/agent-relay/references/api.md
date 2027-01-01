@@ -34,8 +34,10 @@ The CLI equivalents are `agent-relay history tasks [filters]`,
 `agent-relay history conversations [filters]`, and `agent-relay usage`;
 `--json` prints the response and history accepts `--limit` and `--cursor`.
 The owner MCP tools are `get_task_history`, `get_conversation_history`, and
-`get_usage_summary`. Task-history cursors are opaque positions in the overall
-task ordering; conversation cursors are tied to the selected filters.
+`get_usage_summary`. Task history lists the newest `createdAt` first, then the
+highest ID; tasks with a missing or empty `createdAt` come last, ordered together
+by ID. Task-history cursors are opaque positions in that overall ordering;
+conversation cursors are tied to the selected filters.
 
 ### Owner delivery inbox
 

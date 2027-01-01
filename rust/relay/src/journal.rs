@@ -117,7 +117,7 @@ impl Journal {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        db.execute_batch(&format!("CREATE TABLE IF NOT EXISTS tasks ({columns}); CREATE INDEX IF NOT EXISTS tasks_created ON tasks (createdAt DESC, id DESC);" )).map_err(|e| e.to_string())?;
+        db.execute_batch(&format!("CREATE TABLE IF NOT EXISTS tasks ({columns}); CREATE INDEX IF NOT EXISTS tasks_created_order ON tasks ({} DESC, id DESC); DROP INDEX IF EXISTS tasks_created;", crate::ledger::CREATED_OR_EMPTY)).map_err(|e| e.to_string())?;
         let has_delegator: bool = db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='delegator')",
