@@ -236,3 +236,18 @@ fn session_service_read_refuses_a_future_cursor_and_keeps_other_sessions_usable(
     }
     for id in [&id, &other] { assert_eq!(call(&sock, tok(json!({"op": "stop", "sessionId": id})))["reaped"], true); }
 }
+#[test]
+fn session_service_ends_on_sigterm_and_stops_its_live_session() {
+    let (dir, reg, sock) = setup("sigterm");
+    let mut svc = start_service(&dir, &reg, &sock, Stdio::null());
+    let r = call(&sock, tok(json!({"op": "start", "agentId": "fixture", "cwd": dir.to_str().unwrap()})));
+    let pid = r["pid"].as_i64().unwrap() as i32;
+    let _children = KillOnPanic(vec![pid]);
+    let service = svc.0.as_mut().unwrap();
+    unsafe { libc::kill(service.id() as i32, libc::SIGTERM); }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while service.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the service is still running after SIGTERM"); std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!alive(pid), "the session's child is still running"); assert!(!sock.exists());
+}
