@@ -28,8 +28,8 @@ different tools work together. Never trade away the owner's authority or privacy
 - **Some choices belong to the owner.** Agents ask before they change the scope, add cost,
   merge, delete or make anything public. Relay enforces this. It does not rely on an agent
   following instructions.
-- **Relay tells, and people and agents decide.** When something goes wrong or is forgotten, Relay
-  tells the one in charge what it knows. It does not guess, and it does not act for them.
+- **Relay enforces what was decided, and tells the rest.** It applies limits, permissions and a
+  cancel by itself. For anything else it tells the one in charge what it knows, and they decide.
 - **Human attention and agent context are scarce.** Show only what is relevant, make further
   detail discoverable, and avoid unnecessary interruptions.
 - **The right path is the easy path.** The normal command is the safe one, and nobody needs to
