@@ -13,6 +13,8 @@ from peers import DeviceTrustTest
 from delivery_peers import DurableDeliveryTest
 from remote_tasks import RemoteTaskTest
 from workspace import WorkspaceTest
+from projects import ProjectsTest
+from project_participants import ProjectParticipantsTest
 import base64
 import json
 import sqlite3
