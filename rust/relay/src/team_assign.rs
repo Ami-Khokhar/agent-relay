@@ -158,6 +158,7 @@ pub fn assign(id: &str, body: &Value, state: &Path) -> (u16, Value) {
             &tx,
             id,
             body.get("leadGeneration").and_then(Value::as_i64),
+            None,
             now,
         ) {
             return Ok(response);

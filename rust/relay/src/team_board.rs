@@ -123,9 +123,10 @@ pub fn route(method: &str, path: &str, body: &Value, state: &Path) -> (u16, Valu
             ));
         }
         let limits: Value = serde_json::from_str(&limits)?;
-        if limits["max_elapsed_seconds"]
-            .as_f64()
-            .is_some_and(|v| now() - window.unwrap_or(created) >= v)
+        if !answer
+            && limits["max_elapsed_seconds"]
+                .as_f64()
+                .is_some_and(|v| now() - window.unwrap_or(created) >= v)
         {
             return Ok(error(
                 409,
@@ -161,10 +162,16 @@ pub fn route(method: &str, path: &str, body: &Value, state: &Path) -> (u16, Valu
         let eid = uuid::Uuid::new_v4().simple().to_string();
         let t = now();
         let mut thread: Option<&str> = None;
-        let mut recipient: Option<&str> = None;
+        let mut recipient: Option<String> = None;
         let (kind, text) = if answer {
             let q = parts[2];
-            let row:Option<Option<String>>=db.query_row("SELECT answer_event_id FROM user_questions WHERE event_id=? AND event_id IN (SELECT id FROM events WHERE run_id=?)",params![q,id],|r|r.get(0)).optional()?;
+            let row: Option<(Option<String>, String)> = db
+                .query_row(
+                    "SELECT q.answer_event_id,e.actor FROM user_questions q JOIN events e ON e.id=q.event_id WHERE q.event_id=? AND e.run_id=?",
+                    params![q, id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
             match row {
                 None => {
                     return Ok(error(
@@ -173,21 +180,21 @@ pub fn route(method: &str, path: &str, body: &Value, state: &Path) -> (u16, Valu
                         "User question was not found",
                     ))
                 }
-                Some(Some(_)) => {
+                Some((Some(_), _)) => {
                     return Ok(error(
                         409,
                         "question_resolved",
                         "User question already has an answer",
                     ))
                 }
-                _ => {}
+                Some((None, asker)) => recipient = Some(asker),
             };
             thread = Some(q);
-            ("user_answer", get("answer").trim().to_owned())
+            ("user_answer", get("answer").to_owned())
         } else {
             match action {
                 "summary" => ("summary", get("summary").trim().to_owned()),
-                "questions" => ("user_question", get("question").trim().to_owned()),
+                "questions" => ("user_question", get("question").to_owned()),
                 "artifacts" => {
                     let artifact = json!({"id":uuid::Uuid::new_v4().simple().to_string(),"run_id":id,"actor":"lead","kind":get("kind").trim(),"title":get("title").trim(),"uri":get("uri").trim(),"created":t});
                     db.execute(
@@ -216,7 +223,7 @@ pub fn route(method: &str, path: &str, body: &Value, state: &Path) -> (u16, Valu
                     }
                     thread = Some(th);
                     if body["needsLead"].as_bool() == Some(true) {
-                        recipient = Some(&lead);
+                        recipient = Some(lead);
                     }
                     ("conclusion",json!({"summary":get("summary"),"rationale":get("rationale"),"action":body.get("action"),"needs_lead":body["needsLead"].as_bool().unwrap_or(false)}).to_string())
                 }

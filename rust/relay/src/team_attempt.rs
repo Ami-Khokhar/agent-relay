@@ -324,19 +324,7 @@ pub fn prepare_inner(
         .duration_since(UNIX_EPOCH)
         .map_err(internal)?
         .as_secs_f64();
-    if let Some(max) = view["limits"]["max_elapsed_seconds"].as_f64() {
-        if now
-            - view["window_started"]
-                .as_f64()
-                .unwrap_or_else(|| view["created"].as_f64().unwrap_or(now))
-            >= max
-        {
-            return Err(err(
-                "time_limit",
-                "Team run elapsed-time limit has been reached",
-            ));
-        }
-    }
+    crate::team_lead_loss::check_time_limit(&tx, run, Some(request), now)?;
     for dep in a["dependencies"].as_array().into_iter().flatten() {
         let current = view["assignments"]
             .as_array()

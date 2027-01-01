@@ -128,6 +128,7 @@ Read the matching prose section below before changing the named paths.
 | D119 | accepted | One diagnostics view separates caller, daemon and worker with a stable recovery action | `rust/relay/src/diagnostics.rs` |
 | D120 | accepted | Team task identity stays stable across attempts; only one generation may commit, and unknown outcomes stay uncertain | `docs/team-recovery.md` |
 | D121 | accepted | ACP initialization uses a minimal stdio client over existing serde_json and trusts only advertised capabilities | `rust/relay/src/acp_client.rs`, `docs/acp/rust-sdk.md` |
+| D135 | accepted | The time limit stops new work, never the owner's answer | `rust/relay/src/team_wake.rs` |
 ## Team task identity is stable across attempts, and only the current generation commits
 
 **Context:** Work order 02B (#855) needs recovery, checkpoints, snapshots and lead-replacement notices (#879–#882) built on one foundation. Before #878 the native relay had no durable way to say which attempt was authorized after a retry or handoff, outcome was conflated with lifecycle status, and a late result from an old attempt could overwrite a successor because commit paths were bare updates. A lost connection also looked indistinguishable from a confirmed failure.
@@ -1061,3 +1062,11 @@ remain maintainer responsibilities.
 **Decision:** Membership lives in `project_participants`; adding a member mints a hashed project-scoped credential in `project_credentials`, and removing deletes both rows without touching decisions, threads, authors, links or deliveries. A credential reaches only its own project's read and inbox routes. The owner sends explicit project deliveries to one or all current participants. Team runs and sessions are attached as `project_links` references only: linking validates the referenced ID, grants no access to it, and does not alter team execution, dispatch, messages or permissions.
 
 **Consequence:** Membership changes preserve existing record IDs and wording. A removed member's old credential is refused on project and inbox reads, broadcast deliveries exclude removed members, and separately authorized team access still works when project membership is removed. No sibling, parent or linked resource becomes implicitly visible.
+
+## The time limit stops new work, never the owner's answer
+
+**Context:** A team run has one hour by default. The owner closes everything and answers the next day (#1060). Relay refused that answer, and an answer within the hour was stored without telling anybody.
+
+**Decision:** After the limit, only the owner's answer to an open question passes. That is an answer to a recorded user question, or a reply with the owner credential to an open request. The owner and the lead share that credential, so Relay cannot tell them apart. The answer goes in its exact words to the inbox of the recorded asker. An answer that starts nobody would arrive and change nothing, so it may also start an idle asker after the limit. The request ID of that start is derived from the answer, so one answer starts at most one run, also after a restart. New assignments, dispatches, questions and other messages stay refused. A closed run takes no answer, because the owner ended it and can reopen it.
+
+**Consequence:** A reply acknowledges the request for the one who replies, and `agent-relay team ack` does so without a reply, so a handled message starts no further run. The run that an answer starts can read, acknowledge and return its result, but it cannot send messages after the limit. The message limit still applies to replies.

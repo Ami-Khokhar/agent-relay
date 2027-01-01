@@ -25,6 +25,8 @@ enum Action {
         #[arg(allow_hyphen_values = true)]
         text: String,
     },
+    #[command(about = "Mark a message as handled without a reply, so that it starts no further run")]
+    Ack { event_id: String },
 }
 
 struct WorkerContext {
@@ -142,6 +144,10 @@ impl Team {
                     .cloned()
                     .collect();
                 return Ok(json!({"events": events}));
+            }
+            Action::Ack { event_id } => {
+                let body = json!({"eventId": event_id});
+                return crate::client::team_request("POST", &format!("{path}/ack"), Some(&body));
             }
             Action::Send {
                 participant_id,

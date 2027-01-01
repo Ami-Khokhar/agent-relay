@@ -157,8 +157,15 @@ pub fn check_generation(db: &Connection, run: &str, generation: Option<i64>) -> 
 }
 
 /// Gate for new dispatch/assignment work: stale generation, owner
-/// cancellation, lead absence and expired parent authority all refuse.
-pub fn check_new_work(db: &Connection, run: &str, generation: Option<i64>, now: f64) -> Result<(), (u16, Value)> {
+/// cancellation and lead absence refuse, and expired parent authority
+/// refuses every request that does not carry the owner's answer.
+pub fn check_new_work(
+    db: &Connection,
+    run: &str,
+    generation: Option<i64>,
+    request: Option<&str>,
+    now: f64,
+) -> Result<(), (u16, Value)> {
     check_generation(db, run, generation)?;
     ensure(db).map_err(|_| err(500, "internal_error", "Lead state unavailable"))?;
     let status: Option<String> = db
@@ -178,10 +185,24 @@ pub fn check_new_work(db: &Connection, run: &str, generation: Option<i64>, now: 
         }
         _ => {}
     }
-    if parent_expired(db, run, now).unwrap_or(false) {
-        return Err(err(409, "time_limit", "Team run elapsed-time limit has been reached"));
+    check_time_limit(db, run, request, now)
+}
+
+pub fn check_time_limit(
+    db: &Connection,
+    run: &str,
+    request: Option<&str>,
+    now: f64,
+) -> Result<(), (u16, Value)> {
+    let unavailable = |_| err(500, "internal_error", "Team time limit unavailable");
+    if !parent_expired(db, run, now).map_err(unavailable)? {
+        return Ok(());
     }
-    Ok(())
+    let answers = crate::team_wake::answer_requests(db, run).map_err(|e| unavailable(e.to_string()))?;
+    if request.is_some_and(|request| answers.contains(request)) {
+        return Ok(());
+    }
+    Err(err(409, "time_limit", "Team run elapsed-time limit has been reached"))
 }
 
 pub fn check_dispatch_allowed(state: &Path, run: &str, body: &Value, now: f64) -> Result<(), (u16, Value)> {
@@ -197,7 +218,7 @@ pub fn check_dispatch_allowed(state: &Path, run: &str, body: &Value, now: f64) -
         },
     };
     let db = crate::team_db::open_write(path).map_err(|_| err(500, "internal_error", "Lead state unavailable"))?;
-    check_new_work(&db, run, generation, now)
+    check_new_work(&db, run, generation, body["requestId"].as_str(), now)
 }
 
 fn create_notice(

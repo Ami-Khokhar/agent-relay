@@ -1,20 +1,14 @@
+use crate::team_messages::MESSAGE_KINDS;
 use rusqlite::params;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashSet,
     path::Path,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const DISCUSSION: &[&str] = &[
-    "message",
-    "question",
-    "proposal",
-    "challenge",
-    "request",
-    "advice",
-];
 const ACTIVE: &[&str] = &["preparing", "queued", "running", "submission_unknown"];
 const EXPECTED: &[&str] = &[
     "assignment_active",
@@ -52,6 +46,20 @@ fn result(event: &str, assignment: &str, status: &str, reason: Option<&str>, att
 fn request_id(run: &str, assignment: &str, revision: i64, event: &str) -> String {
     let raw = format!("{run}\0{assignment}\0{revision}\0{event}");
     format!("wake:{:x}", Sha256::digest(raw.as_bytes()))
+}
+
+pub(crate) fn answer_requests(
+    db: &rusqlite::Connection,
+    run: &str,
+) -> rusqlite::Result<HashSet<String>> {
+    db.prepare(
+        "SELECT a.id,a.revision,e.id FROM runs r JOIN events e ON e.run_id=r.id JOIN deliveries d ON d.event_id=e.id JOIN assignments a ON a.run_id=r.id AND a.participant_id=d.recipient WHERE r.id=? AND d.acknowledged IS NULL AND (e.kind='user_answer' OR (e.reply_to IS NOT NULL AND e.actor=r.lead))",
+    )?
+    .query_map([run], |r| {
+        let (assignment, revision, event) = (r.get::<_, String>(0)?, r.get(1)?, r.get::<_, String>(2)?);
+        Ok(request_id(run, &assignment, revision, &event))
+    })?
+    .collect()
 }
 
 fn communication_for(registry: &[Value], agent_id: &str) -> Option<String> {
@@ -118,20 +126,17 @@ pub fn wake(
     let Ok(db) = crate::team_db::open_read(state.join("teams.sqlite3")) else {
         return vec![];
     };
+    let late_answers = crate::team_lead_loss::parent_expired(&db, run_id, now())
+        .unwrap_or(true)
+        .then(|| answer_requests(&db, run_id).unwrap_or_default());
+    if late_answers.as_ref().is_some_and(HashSet::is_empty) {
+        return vec![skipped("time_limit")];
+    }
     let Ok(Some(view)) = crate::teams::snapshot(&db, run_id, true) else {
         return vec![];
     };
     if view["closed"] == true {
         return vec![skipped("run_closed")];
-    }
-    if let Some(maximum) = view["limits"]["max_elapsed_seconds"].as_f64() {
-        let started = view["window_started"]
-            .as_f64()
-            .or_else(|| view["created"].as_f64())
-            .unwrap_or(0.0);
-        if now() - started >= maximum {
-            return vec![skipped("time_limit")];
-        }
     }
     let participants = view["participants"].as_array().cloned().unwrap_or_default();
     let assignments = view["assignments"].as_array().cloned().unwrap_or_default();
@@ -167,9 +172,14 @@ pub fn wake(
             .unwrap_or_default()
             .into_iter()
             .filter(|event| {
+                let kind = event["kind"].as_str().unwrap_or("");
+                let event_id = event["id"].as_str().unwrap_or("");
                 event["acknowledged"].is_null()
-                    && DISCUSSION.contains(&event["kind"].as_str().unwrap_or(""))
+                    && (kind == "user_answer" || MESSAGE_KINDS.contains(&kind))
                     && event["seq"].as_i64().unwrap_or(0) > after_seq
+                    && late_answers.as_ref().is_none_or(|requests| {
+                        requests.contains(&request_id(run_id, assignment_id, revision, event_id))
+                    })
             })
             .collect::<Vec<_>>();
         if unread.is_empty() {
