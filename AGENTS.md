@@ -65,8 +65,8 @@ Cutover state lives in [decisions](docs/decisions.md) (`D079`, `D080`,
    Record skips, platform limits and the actual results.
 
 Coding agents working in this repository should use
-[verify-work](.agents/skills/verify-work/SKILL.md) to assess evidence and product
-quality before delivery.
+[verify-work](.agents/skills/verify-work/SKILL.md) to judge whether a change is good,
+and not only correct, before they build it and before delivery.
 
 Use synthetic agents, disposable state and loopback services. Routine checks
 need no live provider keys, Funnel, deployment or installer changes. Keep
