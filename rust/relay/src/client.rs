@@ -464,6 +464,7 @@ fn send_request(
             // Only publish a known, actionable message. Arbitrary relay bodies can contain secrets.
             let message = match relay_code.as_deref() {
                 Some("invalid_wait") => format!("relay returned HTTP {code}: invalid_wait - retry with a shorter wait and check /healthz limits.maxWaitMs where available"),
+                Some("agent_not_launchable") => format!("relay returned HTTP {code}: agent_not_launchable - the command or folder of this worker is missing, so no task was created. get_relay_status with its agentId, or `agent-relay diagnose --agent ID`, shows which"),
                 Some(c) => format!("relay returned HTTP {code}: {c}"),
                 None => format!("relay returned HTTP {code}"),
             };

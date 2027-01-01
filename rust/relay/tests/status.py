@@ -434,9 +434,20 @@ class StatusTest(unittest.TestCase):
         self.assertIn('not executable', refused['message'])
         self.assertEqual(self.a.request('GET', '/v1/history/tasks')[1]['tasks'], [])
         self.assertEqual(self.a.request('GET', '/v1/projects')[1]['projects'], [])
+        preview = {'agentId': 'gone', 'input': 'x'}
+        planned = self.post('/v1/tasks/preview', preview)
+        self.assertEqual((planned['canRun'], planned['refusal']),
+                         (False, {'code': refused['error'], 'message': refused['message']}))
+        told = self.mcp(('tools/call', {'name': 'delegate', 'arguments': preview}))[0]['result']
+        self.assertTrue(told['isError'])
+        self.assertIn('no task was created', told['content'][0]['text'])
+        self.assertIn('agent-relay diagnose --agent', told['content'][0]['text'])
         tool = self.root / 'tool'
         tool.write_text('#!/bin/sh\necho ran\n')
         tool.chmod(0o755)
+        self.assertTrue(self.post('/v1/tasks/preview', preview)['canRun'])
+        outside = self.post('/v1/tasks/preview', {**preview, 'cwd': str(self.root / 'shop')})
+        self.assertEqual((outside['canRun'], outside['refusal']['code']), (False, 'cwd_not_allowed'))
         task = self.task('gone', requestId='r')
         self.assertEqual(task['output'], 'ran')
         tool.unlink()

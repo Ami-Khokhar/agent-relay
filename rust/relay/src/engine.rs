@@ -506,6 +506,14 @@ fn mint_consumer_references(this: &Engine, preview: &[Value], task_id: &str) -> 
 fn revoke_consumer_references(this: &Engine, task_id: &str) {
     let _ = this.output_store().revoke_references_for_scope("worker", task_id);
 }
+fn start_refusal(agent: &Value, cwd: Option<&str>) -> Option<Value> {
+    let mut effective = agent.clone();
+    if let Some(cwd) = cwd {
+        effective["cwd"] = json!(cwd);
+    }
+    let launch = launchability(&effective);
+    (launch["status"] == "blocked").then(|| json!({"error":"agent_not_launchable","message":launch["message"],"launchability":launch}))
+}
 /// POST /v1/tasks/preview: same validation as admission, zero launches.
 fn preview_task(this: &Engine, body: &Value, worker_id: &Option<String>) -> RefError {
     // Returns (status, value); 200 with canRun=false for refusals that are
@@ -562,6 +570,17 @@ fn preview_task(this: &Engine, body: &Value, worker_id: &Option<String>) -> RefE
             let _ = st;
             can_run = false;
             refusal_v = json!({"code": v["error"].clone(), "message": v.get("message").cloned().unwrap_or(Value::Null)});
+        }
+    }
+    if refusal_v.is_null() {
+        let cwd = body.get("cwd").filter(|v| !v.is_null()).map(|requested| resolve_cwd(&agent, requested)).transpose();
+        let refusal = match cwd {
+            Ok(cwd) => start_refusal(&agent, cwd.as_deref()),
+            Err((_, refusal)) => Some(refusal),
+        };
+        if let Some(refusal) = refusal {
+            can_run = false;
+            refusal_v = json!({"code": refusal["error"], "message": refusal["message"]});
         }
     }
     let over_by = allowed.map_or(0, |n| actual.saturating_sub(n));
@@ -1974,15 +1993,7 @@ impl Engine {
             }
             let takes_parent_project = worker_id.is_some() && cwd.is_none();
             let folder = cwd.as_deref().or_else(|| entry["cwd"].as_str()).map(std::path::Path::new);
-            let blocked = matches!(context, RouteContext::Public)
-                .then(|| {
-                    let mut effective = entry.clone();
-                    if let Some(cwd) = &cwd {
-                        effective["cwd"] = json!(cwd);
-                    }
-                    launchability(&effective)
-                })
-                .filter(|launch| launch["status"] == "blocked");
+            let blocked = matches!(context, RouteContext::Public).then(|| start_refusal(entry, cwd.as_deref())).flatten();
             let place = match (created, context) {
                 (Some(created), _) => created.map(Place::Project),
                 _ if body.get("projectId").is_some() => Ok(Place::Project(body["projectId"].as_str().map(str::to_owned))),
@@ -2223,10 +2234,10 @@ impl Engine {
                     }
                 }
             }
-            if let Some(launch) = blocked {
+            if let Some(refusal) = blocked {
                 revoke_consumer_references(self, &id);
                 let _ = self.intake.release_reservation(&id);
-                return (503, json!({"error":"agent_not_launchable","message":launch["message"],"launchability":launch}));
+                return (503, refusal);
             }
             let delegator = worker_id.clone().unwrap_or_else(|| "owner".into());
             let accepted = visible(&data, false);
