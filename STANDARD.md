@@ -28,6 +28,11 @@ different tools work together. Never trade away the owner's authority or privacy
 - **Some choices belong to the owner.** Agents ask before they change the scope, add cost,
   merge, delete or make anything public. Relay enforces this. It does not rely on an agent
   following instructions.
+- **Human attention and agent context are scarce.** Show only what is relevant, make further
+  detail discoverable, and avoid unnecessary interruptions.
+- **The right path is the easy path.** The normal command is the safe one, and nobody needs to
+  know a trick. Make a mistake impossible. If you cannot, make the safe way the default, or stop
+  at once and name the next step. A rule in a guide is the last resort.
 - **Work outlives the chat.** The owner can close every chat and come back the next day. Relay
   shows what finished, what is blocked and what needs a decision.
 
