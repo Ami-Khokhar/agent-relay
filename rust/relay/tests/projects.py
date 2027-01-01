@@ -211,9 +211,8 @@ class ProjectFoldersTest(unittest.TestCase):
         return {task['id']: task['projectId'] for task in page['tasks']}
 
     def logged_without_project(self):
-        self.a.proc.terminate()
-        log = self.a.proc.stderr.read().decode()
-        self.a.proc.wait(timeout=5)
+        self.a.stop()
+        log = self.a.output()
         self.assertNotIn(str(self.root / 'shop'), log)
         self.assertNotIn(str(self.root / 'blog'), log)
         return re.findall('relay: task (.+) starts without a project: (.+)', log)
@@ -376,9 +375,7 @@ class ProjectFoldersTest(unittest.TestCase):
             'scopeKind': 'project', 'scopeId': project, 'lifetime': 'persistent'})
         self.assertEqual(status, 200, watch)
         running = self.a.request('GET', '/v1/tasks/' + task['id'])[1]
-        self.a.proc.kill()
-        self.a.proc.wait(timeout=5)
-        self.a.proc.stderr.close()
+        self.a.kill()
         self.a.start()
         self.assertEqual(self.history('?status=interrupted'), {task['id']: project}, running)
         events = self.a.request('GET', '/v1/events?subscriptionId=' + watch['subscriptionId'])[1]['events']

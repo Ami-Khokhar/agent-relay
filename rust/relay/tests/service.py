@@ -38,10 +38,6 @@ from helper import (BINARY as BIN, ROOT, TOKEN, Artifactd, Relay, Teams, close_a
                     owned_worktree, send_json, start_http_server, stop_http_server)
 from failed_claim_cases import FailedClaimCases
 
-if (ROOT / 'src').is_dir():
-    from abort import Abort
-    from recover import Recover
-
 
 def outcome_cursor_payload(cursor):
     # Cursor format (journal.rs encode_cursor): base64url(JSON).hex_hmac.

@@ -35,10 +35,6 @@ from helper import (BINARY, PYTHON, ROOT, TOKEN, Doorway, Relay, Service, Teams,
 from tool_parity import (SessionPressureTools, WorkflowEventTools, UpdateFeedbackTools, AdminReload, WorkflowStepFields,
                          Limits, ServerVersion, ArtifactTools, Autostart, McpParallel, PostTeamMessageKindParity)
 
-if (ROOT / 'src').is_dir():
-    from drain import Rehearsal
-    from transaction_status import Status
-
 
 class Parity(unittest.TestCase):
     def setUp(self):
