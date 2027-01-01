@@ -24,7 +24,7 @@ whether the change should exist in this form.
 
 ## Challenge your own decision
 
-1. Which real event shows the problem? If you can only imagine it, stop.
+1. What evidence, user need or credible failure scenario justifies this change?
 2. What could you remove so that the problem disappears?
 3. Which choice do you pass to the user because you did not make it?
 4. Would you want the next ten changes to copy this?
@@ -57,4 +57,5 @@ whether the change should exist in this form.
 
 Say what gets better and for whom, what you removed, which tradeoff you chose, the best argument
 against it, and what you do not know. "Correct, but not good enough to keep" is a useful result.
-When the values do not decide, ask the owner one question.
+Make reversible engineering decisions yourself within the agreed scope. Ask the owner one focused
+question when a consequential product choice remains unresolved. Keep existing approval rules intact.
