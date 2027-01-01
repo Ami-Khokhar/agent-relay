@@ -135,7 +135,7 @@ aside{flex:0 0 360px;border-left:1px solid var(--line);background:var(--card);di
         html += '<div class="replies">';
         comment.replies.forEach(function (reply) {
           html += '<div class="reply"><span class="who">' + escapeHtml(reply.author || "agent") +
-                  "</span><div class="body">" + escapeHtml(reply.body) + "</div></div>";
+                  '</span><div class="body">' + escapeHtml(reply.body) + "</div></div>";
         });
         html += "</div>";
       }
