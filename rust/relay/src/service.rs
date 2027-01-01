@@ -1259,7 +1259,15 @@ fn route_api(
     } else if path == "/v1/workspace" || path == "/v1/events/inbox" {
         crate::workspace::route(method, path, query, is_owner)
     } else if path == "/v1/projects" || path.starts_with("/v1/projects/") {
-        crate::projects::route(method, path, &body, is_owner, context.team_state)
+        crate::project_decisions::route(
+            method,
+            path,
+            query,
+            &body,
+            auth,
+            is_owner,
+            context.team_state,
+        )
     } else if path == "/v1/output-references" || path.starts_with("/v1/output-references/") {
         route_output_references(method, path, query, &body, auth, is_owner, engine)
     } else if path == "/v1/teams" || path.starts_with("/v1/teams/") {
