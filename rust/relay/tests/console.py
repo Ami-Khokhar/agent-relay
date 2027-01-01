@@ -38,14 +38,16 @@ class ConsoleTests(unittest.TestCase):
             with sqlite3.connect(team_db) as db:
                 db.executescript("""
                     CREATE TABLE runs(id TEXT, phase TEXT, updated INTEGER, closed INTEGER);
-                    CREATE TABLE events(seq INTEGER, id TEXT, run_id TEXT, thread_id TEXT, kind TEXT, actor TEXT, body TEXT);
+                    CREATE TABLE events(seq INTEGER, id TEXT, run_id TEXT, thread_id TEXT, kind TEXT, actor TEXT, recipient TEXT, assignment_id TEXT, body TEXT, created REAL);
                     CREATE TABLE user_questions(event_id TEXT, answer_event_id TEXT);
                     CREATE TABLE assignments(id TEXT,run_id TEXT,participant_id TEXT,updated REAL,dependencies TEXT,revision INTEGER);
                     CREATE TABLE attempts(id TEXT,assignment_id TEXT,assignment_revision INTEGER,updated REAL,status TEXT);
                     INSERT INTO runs VALUES('team1','build',1,0);
-                    INSERT INTO events VALUES(1,'q1','team1',NULL,'user_question','lead','Choose a release date');
-                    INSERT INTO events VALUES(2,'q2','team1',NULL,'user_question','lead','Already answered');
-                    INSERT INTO events VALUES(3,'peer','team1','thread1','question','worker','private peer text');
+                    INSERT INTO assignments VALUES('task1','team1','worker',1,'[]',1);
+                    INSERT INTO events VALUES(1,'q1','team1',NULL,'user_question','lead',NULL,NULL,'Choose a release date',1);
+                    INSERT INTO events VALUES(2,'q2','team1',NULL,'user_question','lead',NULL,NULL,'Already answered',2);
+                    INSERT INTO events VALUES(3,'peer','team1','thread1','question','worker','lead',NULL,'private peer text',3);
+                    INSERT INTO events VALUES(4,'asg1','team1',NULL,'assignment','lead','worker','task1','private assignment',4);
                     INSERT INTO user_questions VALUES('q1',NULL),('q2','answer');
                 """)
             command = [str(BINARY), 'console', '--team-db', str(team_db), '--inbox-state', str(inbox), '--local-state', str(local), '--port', str(port)]
@@ -104,6 +106,30 @@ class ConsoleTests(unittest.TestCase):
                 self.assertNotIn('Choose a release date', body.decode())
                 self.assertNotIn('private peer text', body.decode())
                 self.assertNotIn('Already answered', body.decode())
+                self.assertEqual(request('GET', api + '/trace/team1')[0], 401)
+                status, _, body = request('GET', api + '/trace/team1', headers={'Cookie': cookie})
+                self.assertEqual(status, 200, body)
+                trace = json.loads(body)
+                self.assertEqual((trace['runId'], trace['source'], trace['truncated']), ('team1', 'team', False))
+                self.assertEqual(trace['tasks'][0]['id'], 'task1')
+                self.assertEqual([event['kind'] for event in trace['events']], ['user_question', 'user_question', 'question', 'assignment'])
+                self.assertEqual(trace['events'][3]['assignmentId'], 'task1')
+                self.assertNotIn('private assignment', body.decode())
+                self.assertNotIn('private peer text', body.decode())
+                self.assertEqual(request('GET', api + '/trace/team1?after_seq=0')[0], 401)
+                status, _, body = request('GET', api + '/trace/team1?after_seq=2', headers={'Cookie': cookie})
+                self.assertEqual(status, 200, body)
+                delta = json.loads(body)
+                self.assertEqual([event['seq'] for event in delta['events']], [3, 4])
+                self.assertNotIn('private assignment', body.decode())
+                status, _, body = request('GET', api + '/trace/team1?after_seq=4', headers={'Cookie': cookie})
+                self.assertEqual(status, 200, body)
+                self.assertEqual(json.loads(body)['events'], [])
+                for bad in ('', 'after_seq=-1', 'after_seq=abc', 'foo=1'):
+                    status, _, body = request('GET', f'{api}/trace/team1?{bad}', headers={'Cookie': cookie})
+                    self.assertEqual(status, 400, bad)
+                    self.assertEqual(json.loads(body), {'error': 'invalid_request'})
+                self.assertEqual(request('GET', api + '/trace/missing', headers={'Cookie': cookie})[0], 404)
                 self.assertFalse(data['capabilities']['keysWrite'])
                 self.assertFalse(data['capabilities']['jobDeny'])
                 self.assertEqual(request('POST', api + '/keys', {}, {'Origin': origin, 'Cookie': cookie, 'X-Console-CSRF': csrf})[0], 403)

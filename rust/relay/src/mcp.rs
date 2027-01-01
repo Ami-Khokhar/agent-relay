@@ -829,4 +829,88 @@ mod tests {
             assert_eq!(result.unwrap_err().0, -32602);
         }
     }
+
+    /// Expected MCP catalog and dispatch access by caller role:
+    /// - Owner (owner=true, participant=false): core owner tools, all team tools,
+    ///   owner_tools, artifact_tools, and task tools.
+    /// - Participant (owner=false, participant=true): only the 5 participant team tools
+    ///   (get_team, get_team_inbox, get_team_requests, post_team_message, ack_team_delivery);
+    ///   every other owner tool is hidden from tools/list and rejected on direct tools/call
+    ///   with -32602 ("Unknown tool").
+    /// - Task-scoped worker (owner=false, participant=false): only crate::tasks::tools();
+    ///   every other owner tool is hidden from tools/list and rejected on direct tools/call
+    ///   with -32602 ("Unknown tool").
+    #[test]
+    fn role_matrix_catalog_and_dispatch_stay_in_sync() {
+        let names_of = |owner: bool, participant: bool| -> std::collections::BTreeSet<String> {
+            handle_context(&json!({"method":"tools/list"}), owner, participant)
+                .unwrap()["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        let owner_names = names_of(true, false);
+        let participant_names = names_of(false, true);
+        let worker_names = names_of(false, false);
+
+        let expected_participant: std::collections::BTreeSet<String> = [
+            "get_team",
+            "get_team_inbox",
+            "get_team_requests",
+            "post_team_message",
+            "ack_team_delivery",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let expected_worker: std::collections::BTreeSet<String> = crate::tasks::tools()
+            .into_iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect();
+
+        assert_eq!(participant_names, expected_participant);
+        assert_eq!(worker_names, expected_worker);
+        assert!(expected_participant.is_subset(&owner_names));
+        assert!(expected_worker.is_subset(&owner_names));
+        assert!(participant_names.is_disjoint(&worker_names));
+
+        // Representative owner-only tools across every category must be present for owner.
+        for name in [
+            "get_relay_status",
+            "run_workflow",
+            "get_usage_summary",
+            "get_inbox",
+            "create_team",
+            "close_team",
+            "list_sessions",
+            "create_session",
+            "publish_artifact",
+        ] {
+            assert!(owner_names.contains(name), "owner missing {name}");
+        }
+
+        // Every tool hidden from a participant or task-scoped worker must fail direct dispatch
+        // with -32602 ("Unknown tool").
+        for name in owner_names.difference(&participant_names) {
+            let err = handle_context(
+                &json!({"method":"tools/call","params":{"name":name,"arguments":{}}}),
+                false,
+                true,
+            )
+            .unwrap_err();
+            assert_eq!(err, (-32602, "Unknown tool".into()), "participant direct call {name}");
+        }
+        for name in owner_names.difference(&worker_names) {
+            let err = handle_context(
+                &json!({"method":"tools/call","params":{"name":name,"arguments":{}}}),
+                false,
+                false,
+            )
+            .unwrap_err();
+            assert_eq!(err, (-32602, "Unknown tool".into()), "worker direct call {name}");
+        }
+    }
 }

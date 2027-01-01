@@ -58,6 +58,7 @@ jobs:
       - run: python -m ruff check src scripts test
       - run: python scripts/verify.py fast
       - run: node test/overlay.test.cjs
+      - run: node test/console-trace.test.cjs
       - run: python scripts/verify.py test/test_update_staging.py -k never_executes
       - run: python scripts/generate_team_schemas.py --check
 

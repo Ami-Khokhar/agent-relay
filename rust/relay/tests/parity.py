@@ -257,14 +257,23 @@ class Parity(unittest.TestCase):
 
     def test_team_schemas_match_python(self):
         sys.path.insert(0, str(ROOT / 'src'))
+        sys.path.insert(0, str(ROOT / 'scripts'))
         try:
+            import generate_team_schemas
             import mcp_server
             native = self.mcp('tools/list')['result']['tools']
+            generated = json.loads(generate_team_schemas.render())
             names = {tool['name'] for tool in mcp_server.TEAM_TOOLS}
-            expected = {tool['name']: tool['inputSchema'] for tool in mcp_server.TOOLS if tool['name'] in names}
+            expected = {tool['name']: tool['inputSchema'] for tool in generated if tool['name'] in names}
             actual = {tool['name']: tool['inputSchema'] for tool in native if tool['name'] in names}
             self.assertEqual(actual, expected)
+            py_kinds = next(t for t in mcp_server.TEAM_TOOLS if t['name'] == 'post_team_message')['inputSchema']['properties']['kind']['enum']
+            self.assertEqual(
+                actual['post_team_message']['properties']['kind']['enum'],
+                [*py_kinds, *generate_team_schemas.NATIVE_ONLY_MESSAGE_KINDS],
+            )
         finally:
+            sys.path.remove(str(ROOT / 'scripts'))
             sys.path.remove(str(ROOT / 'src'))
 
     def test_mcp_tools(self):
