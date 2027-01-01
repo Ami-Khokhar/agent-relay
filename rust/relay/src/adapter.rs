@@ -370,6 +370,7 @@ pub fn run_observed<F: FnOnce(u32)>(
         Ok(x) => x,
         Err(e) => return failed(&format!("Could not start adapter: {e}")),
     };
+    let started = Instant::now();
     on_spawn(child.id());
     if let Some(mut stdin) = child.stdin.take() {
         let mut req = json!({"protocolVersion":"relay.adapter/v1","task":{"id":task["id"],"sessionId":task["sessionId"],"input":input,"timeoutMs":task["timeoutMs"]}});
@@ -416,14 +417,14 @@ pub fn run_observed<F: FnOnce(u32)>(
             let _ = child.wait();
             break None;
         }
-        thread::sleep(Duration::from_millis(20));
+        thread::sleep(pause_in_proportion_to(started.elapsed()));
     };
     unsafe {
         libc::kill(-(child.id() as i32), libc::SIGKILL);
     }
     let wait_until = Instant::now() + Duration::from_millis(250);
     while (!out_reader.is_finished() || !err_reader.is_finished()) && Instant::now() < wait_until {
-        thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(1));
     }
     let stdout = String::from_utf8_lossy(&out.lock().unwrap())
         .trim()
@@ -448,6 +449,10 @@ pub fn run_observed<F: FnOnce(u32)>(
         Ok(v) => response(v),
         Err(_) => failed("Adapter returned invalid JSON"),
     }
+}
+
+fn pause_in_proportion_to(runtime: Duration) -> Duration {
+    (runtime / 10).clamp(Duration::from_millis(1), Duration::from_millis(20))
 }
 
 fn team_worker_path(mut cmd: Command) -> Result<Command, String> {
@@ -500,6 +505,20 @@ mod tests {
             &AtomicBool::new(false),
         );
         assert_eq!(result["status"], "timed_out");
+    }
+    #[test]
+    fn a_short_task_is_noticed_soon_after_it_ends() {
+        let agent = json!({"type":"command","command":"/bin/sleep"});
+        let task = json!({"input":"0.005", "timeoutMs":10000});
+        let fastest = (0..20)
+            .map(|_| {
+                let started = Instant::now();
+                assert_eq!(run(&agent, &task, "", &AtomicBool::new(false))["status"], "completed");
+                started.elapsed()
+            })
+            .min()
+            .unwrap();
+        assert!(fastest < Duration::from_millis(20), "the fastest of 20 runs took {fastest:?}");
     }
     #[test]
     fn output_survives_a_descendant_that_keeps_the_pipes_open() {
