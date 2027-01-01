@@ -13,7 +13,7 @@ import unittest
 from helper import BINARY as BIN
 from peers import Peer
 
-GROUPS = ('needsYou', 'stuck', 'running', 'done')
+GROUPS = ('needsYou', 'stuck', 'running', 'done', 'decided')
 BLOCKED = '''import json, os, urllib.request
 def call(path, body=None):
     request = urllib.request.Request(
@@ -111,7 +111,9 @@ class StatusTest(unittest.TestCase):
 
     def night(self):
         team, research = self.team()
-        return {'needsYou': {self.ask(team)}, 'stuck': {self.task('codex')['id']},
+        decided = self.ask(team, 'Which name should it get?')
+        self.post('/v1/decisions/%s/answer' % decided, {'answer': 'Relay', 'by': 'owner'})
+        return {'needsYou': {self.ask(team)}, 'decided': {decided}, 'stuck': {self.task('codex')['id']},
                 'running': {self.task('pi', input='60')['id']}, 'done': {self.task('claude')['id'], research}}
 
     def cli(self, *args, **env):
@@ -133,8 +135,7 @@ class StatusTest(unittest.TestCase):
                          {'active': 1, 'queued': 0, 'durableQueued': 0, 'intakeAmbiguous': 0})
         question, failed = answer['needsYou']['items'][0], answer['stuck']['items'][0]
         self.assertEqual((question['title'], question['project']['name']), ('Which port should the demo use?', 'shop'))
-        self.assertIn('tell your agent the answer', question['next'])
-        self.assertIn('answer_team_user_question', question['next'])
+        self.assertEqual(question['next'], 'agent-relay answer %s "..."' % question['id'])
         self.assertEqual((failed['agent'], failed['why'], failed['project']['name']), ('codex', 'failed', 'blog'))
 
         called = self.mcp(('tools/call', {'name': 'get_relay_status', 'arguments': {}}))[0]['result']
@@ -148,7 +149,7 @@ class StatusTest(unittest.TestCase):
         self.assertLessEqual(max(map(len, lines)), 80)
         self.assertNotIn('\x1b', shown.stdout)
         order = [shown.stdout.index(text) for text in (
-            'Needs you (1)', 'shop', 'Which port', 'Stuck (1)', 'blog', 'codex', 'Running (1)', 'pi', 'Done (2)', 'claude')]
+            'Needs you (1)', 'shop', 'Which port', 'Stuck (1)', 'blog', 'codex', 'Running (1)', 'pi', 'Done (2)', 'claude', 'Decided (1)', 'answer: Relay')]
         self.assertEqual(order, sorted(order))
         for ids in night.values():
             for thing in ids:
@@ -163,7 +164,8 @@ class StatusTest(unittest.TestCase):
         self.a.start()
         after = self.status()
         self.assertEqual(self.seen(), {**night, 'stuck': night['stuck'] | night['running'], 'running': set()})
-        self.assertEqual((after['needsYou'], after['done']), (before['needsYou'], before['done']))
+        for group in ('needsYou', 'done', 'decided'):
+            self.assertEqual(after[group], before[group])
         interrupted = next(item for item in after['stuck']['items'] if item['id'] in night['running'])
         self.assertEqual((interrupted['why'], interrupted['project']['name']), ('interrupted', 'shop'))
         for item in after['stuck']['items']:
@@ -175,7 +177,7 @@ class StatusTest(unittest.TestCase):
         self.assertEqual(shop['name'], 'shop')
         for project in (shop['id'], 'shop'):
             self.assertEqual(self.seen('?project=' + project), {**night, 'stuck': set()})
-        self.assertEqual(self.seen('?project=blog'), {**night, 'needsYou': set(), 'running': set(), 'done': set()})
+        self.assertEqual(self.seen('?project=blog'), {**dict.fromkeys(GROUPS, set()), 'stuck': night['stuck']})
         self.assertEqual(self.status('?project=sho', 404)['error'], 'project_not_found')
         with sqlite3.connect(self.a.state / 'teams.sqlite3') as db:
             self.assertEqual(db.execute('SELECT COUNT(*) FROM projects').fetchone()[0], 2)
@@ -199,8 +201,9 @@ class StatusTest(unittest.TestCase):
             db.execute('UPDATE events SET created=created-73*3600')
         self.a.start()
         seen = self.seen()
-        self.assertEqual((seen['needsYou'], seen['done']), (night['needsYou'], set()))
-        self.assertEqual(self.seen('?since=4d')['done'], night['done'])
+        self.assertEqual((seen['needsYou'], seen['done'], seen['decided']), (night['needsYou'], set(), set()))
+        seen = self.seen('?since=4d')
+        self.assertEqual((seen['done'], seen['decided']), (night['done'], night['decided']))
 
     def test_counts_are_complete_and_lists_are_short(self):
         for _ in range(12):
@@ -217,7 +220,7 @@ class StatusTest(unittest.TestCase):
             self.ask(team, 'Question %d?' % n)
         running = {self.task('pi', input='60')['id'] for _ in range(12)}
         shown = ' '.join(self.cli('status').stdout.split())
-        self.assertIn('1 more: narrow with --project, or ask your agent for all (get_team_questions', shown)
+        self.assertIn('1 more: narrow with --project, or settle some of these first', shown)
         self.assertIn('2 more: narrow with --project, or see agent-relay history tasks --status running (or queued)', shown)
         self.assertNotIn('--since', shown)
         listed = [json.loads(self.cli('history', 'tasks', '--status', status).stdout)['tasks'] for status in ('running', 'queued')]
@@ -253,13 +256,13 @@ class StatusTest(unittest.TestCase):
         for run in (done, failed):
             self.a.request('GET', '/v1/workflows/%s?waitMs=4000' % run)
         self.once(lambda answer: answer['active'])
-        self.assertEqual(self.seen(), {'needsYou': set(), 'stuck': {failed}, 'running': {running}, 'done': {done}})
+        self.assertEqual(self.seen(), {**dict.fromkeys(GROUPS, set()), 'stuck': {failed}, 'running': {running}, 'done': {done}})
         stuck = self.status()['stuck']['items'][0]
         self.assertEqual((stuck['kind'], stuck['title'], stuck['agent']), ('workflow', 'nightly', 'codex'))
         self.assertEqual(stuck['why'], 'step s1 failed')
         self.a.stop()
         self.a.start()
-        self.assertEqual(self.seen(), {'needsYou': set(), 'stuck': {failed, running}, 'running': set(), 'done': {done}})
+        self.assertEqual(self.seen(), {**dict.fromkeys(GROUPS, set()), 'stuck': {failed, running}, 'done': {done}})
         whys = {item['id']: item['why'] for item in self.status()['stuck']['items']}
         self.assertEqual(whys[running], 'relay_restarted')
 

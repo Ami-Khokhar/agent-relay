@@ -3,6 +3,8 @@ use std::io::Read;
 use std::time::Duration;
 use url::Url;
 
+const REFUSAL_LIMIT: usize = 64 * 1024;
+
 pub(crate) fn env_first(names: &[&str]) -> Option<String> {
     names
         .iter()
@@ -327,6 +329,31 @@ pub(crate) fn health(base: &Url, timeout: Duration) -> Option<serde_json::Value>
     (reply.status() < 300).then(|| reply.into_json().ok())?
 }
 
+pub(crate) fn decision_request(
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+    wait_ms: u64,
+) -> Result<serde_json::Value, RequestError> {
+    let credential = match std::env::var("AGENT_RELAY_TEAM_TOKEN") {
+        Ok(token) => token.trim().to_owned(),
+        Err(_) => own_credential()?,
+    };
+    send_request(&base_url()?, method, path, body, credential, answer_time(wait_ms))
+}
+
+fn own_credential() -> Result<String, RequestError> {
+    if !worker_context()? {
+        return owner_token();
+    }
+    let token = std::env::var("AGENT_RELAY_WORKER_TOKEN").map_err(|_| "worker token unavailable")?;
+    Ok(token.trim().to_owned())
+}
+
+fn answer_time(wait_ms: u64) -> Duration {
+    Duration::from_millis(wait_ms.min(3_600_000)).saturating_add(Duration::from_secs(10))
+}
+
 pub fn task_request(
     method: &str,
     path: &str,
@@ -336,22 +363,7 @@ pub fn task_request(
     if !task_path_allowed(method, path) {
         return Err("invalid task path".into());
     }
-    let credential = if worker_context()? {
-        std::env::var("AGENT_RELAY_WORKER_TOKEN")
-            .map_err(|_| "worker token unavailable")?
-            .trim()
-            .to_owned()
-    } else {
-        owner_token()?
-    };
-    send_request(
-        &base_url()?,
-        method,
-        path,
-        body,
-        credential,
-        Duration::from_millis(wait_ms.min(3_600_000)).saturating_add(Duration::from_secs(10)),
-    )
+    send_request(&base_url()?, method, path, body, own_credential()?, answer_time(wait_ms))
 }
 
 pub fn request(
@@ -465,8 +477,8 @@ fn send_request(
         Ok(r) => r,
         Err(ureq::Error::Status(code, response)) => {
             let mut data = Vec::new();
-            let _ = response.into_reader().take(4097).read_to_end(&mut data);
-            let payload = if data.len() <= 4096 {
+            let _ = response.into_reader().take(REFUSAL_LIMIT as u64 + 1).read_to_end(&mut data);
+            let payload = if data.len() <= REFUSAL_LIMIT {
                 serde_json::from_slice::<serde_json::Value>(&data).ok()
             } else {
                 None

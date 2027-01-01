@@ -239,7 +239,7 @@ pub fn query(filters: &BTreeMap<String, String>) -> Result<Value, String> {
                 } else {
                     ",NULL,NULL"
                 };
-                let mut st=db.prepare(&format!("SELECT id,run_id,thread_id,actor,recipient,kind,body,created,assignment_id{extra} FROM events ORDER BY seq")).map_err(|e|e.to_string())?;
+                let mut st=db.prepare(&format!("SELECT id,run_id,thread_id,actor,recipient,kind,body,created,assignment_id{extra} FROM events WHERE run_id<>'' ORDER BY seq")).map_err(|e|e.to_string())?;
                 let rows = st
                     .query_map([], |r| {
                         Ok((

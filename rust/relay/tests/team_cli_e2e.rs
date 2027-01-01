@@ -459,7 +459,7 @@ fn an_answer_reaches_the_inbox_of_the_lead_that_asked_in_its_exact_words() {
 }
 
 #[test]
-fn only_an_answer_passes_the_time_limit() {
+fn only_an_answer_passes_the_time_limit_and_the_close() {
     let relay = Relay::start();
     let (team, assignment) = relay.create_team("quick");
     let base = format!("/v1/teams/{team}");
@@ -500,10 +500,8 @@ fn only_an_answer_passes_the_time_limit() {
         .to_owned();
     let answer = format!("{base}/questions/{open}");
     relay.ok("POST", &format!("{base}/close"), Some(json!({})));
-    let (status, refused) = relay.api("POST", &answer, OWNER, Some(json!({"answer":"2"})));
-    assert_eq!((status, &refused["error"]), (409, &json!("run_closed")));
-    relay.ok("POST", &format!("{base}/reopen"), Some(json!({"phase":"review"})));
     relay.ok("POST", &answer, Some(json!({"answer":"2"})));
+    assert_eq!(relay.unread(&team, OWNER).last().unwrap()["body"], "2");
 }
 
 #[test]

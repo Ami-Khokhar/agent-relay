@@ -109,7 +109,7 @@ fn tool(name: &str) -> Value {
         "resume_workflow" => "Resume a workflow from its journal, optionally waiting for completion.",
         "propose_policy_change" => "Propose a delegation policy change for owner review.",
         "list_policy_changes" => "List global delegation policy change history.",
-        "get_relay_status" => "Show what needs the owner, what is stuck, what runs and what is done, with its project. agentId, require and check diagnose a worker instead.",
+        "get_relay_status" => "Show what needs the owner, what is stuck, what runs, what is done and what the owner decided, with its project. agentId, require and check diagnose a worker instead.",
         "get_task_history" => "Read owner task history, optionally filtered and paginated.",
         "get_conversation_history" => "Read owner conversation history, optionally filtered and paginated.",
         "get_usage_summary" => "Read an owner usage summary for matching tasks.",
@@ -125,9 +125,9 @@ fn instructions(owner: bool, participant: bool) -> &'static str {
     if participant {
         "You work in a team that Agent Relay runs. Read your assignment with get_team, and look in get_team_inbox between steps. Acknowledge each message with ack_team_delivery, and answer with post_team_message."
     } else if owner {
-        "Agent Relay is a shared environment where people and agents work together on projects. Call get_relay_status first: it shows what needs the owner, what is stuck, what runs and what is done. To hand over work, call list_agents and then delegate, and read the result with get_task; do not start agent CLIs in a shell."
+        "Agent Relay is a shared environment where people and agents work together on projects. Call get_relay_status first: it shows what needs the owner, what is stuck, what runs, what is done and what the owner decided. To hand over work, call list_agents and then delegate, and read the result with get_task; do not start agent CLIs in a shell."
     } else {
-        "Agent Relay started you to do one task. Hand over a part of it with list_agents and delegate, and read the result with get_task. Your limits are in get_delegation_policy."
+        "Agent Relay started you to do one task. Hand over a part of it with list_agents and delegate, and read the result with get_task; your limits are in get_delegation_policy. When only the owner can decide something, run agent-relay ask \"Question?\" in a shell, and agent-relay status to see what was decided."
     }
 }
 #[cfg(test)]

@@ -94,7 +94,7 @@ class RustReplacementPin(unittest.TestCase):
                    dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
         listed = done.stdout.split("commands: ", 1)[1]
         python = {item.split()[0] for item in listed.split(", ")}
-        extras = {"serve", "mcp", "setup", "inspect", "release", "console", "doorway", "diagnose", "team", "install", "uninstall"}
+        extras = {"serve", "mcp", "setup", "inspect", "release", "console", "doorway", "diagnose", "team", "install", "uninstall", "ask", "answer"}
         self.assertEqual(rust_commands(), python | extras)
         for name in python | extras:
             self.assertIn(f"`{name}`", doc_text())

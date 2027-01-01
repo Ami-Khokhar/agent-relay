@@ -172,6 +172,15 @@ fn load_all(db: &Connection, owner: &str) -> Result<Vec<Project>, rusqlite::Erro
     Ok(all)
 }
 
+pub(crate) fn names(db: &Connection) -> rusqlite::Result<HashMap<String, String>> {
+    if !table_exists(db, "projects") {
+        return Ok(HashMap::new());
+    }
+    let mut stmt = db.prepare("SELECT id,name FROM projects")?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    rows.collect()
+}
+
 pub(crate) fn new_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }

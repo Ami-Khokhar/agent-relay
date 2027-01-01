@@ -34,7 +34,7 @@ fn max_role_prompt() -> u64 {
         32768,
     )
 }
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id
             .bytes()
@@ -1263,6 +1263,11 @@ fn route_api(
             is_owner,
             context.team_state,
         )
+    } else if path == "/v1/decisions" || path.starts_with("/v1/decisions/") {
+        match decision_caller(auth, is_owner, context) {
+            Some(caller) => crate::decisions::route(engine, method, path, query, &body, &caller),
+            None => (401, json!({"error":"unauthorized"})),
+        }
     } else if path == "/v1/output-references" || path.starts_with("/v1/output-references/") {
         route_output_references(method, path, query, &body, auth, is_owner, engine)
     } else if path == "/v1/teams" || path.starts_with("/v1/teams/") {
@@ -1374,6 +1379,22 @@ fn route_api(
             if is_owner { None } else { auth },
         )
     }
+}
+
+fn decision_caller(auth: Option<&str>, is_owner: bool, context: &TeamContext<'_>) -> Option<crate::decisions::Caller> {
+    use crate::decisions::Caller;
+    if is_owner {
+        return Some(Caller::Owner);
+    }
+    let (token, engine) = (auth?, context.engine);
+    let text = |task: &Value, field: &str| task[field].as_str().map(str::to_owned);
+    let worker = engine.for_worker(token, |task| {
+        Some(Caller::Worker { task: text(task, "id")?, agent: text(task, "agentId")?, project: text(task, "projectId") })
+    });
+    worker.or_else(|| {
+        let (run, participant) = context.team_auth.lock().unwrap().authenticate(token).or_else(|| engine.team_scope(token))?;
+        Some(Caller::Member { run, participant })
+    })
 }
 
 fn output_error(e: String) -> RouteResult {
@@ -2042,7 +2063,7 @@ fn is_blocking_request(
     if method != "GET" {
         return false;
     }
-    if path.starts_with("/v1/tasks/") {
+    if path.starts_with("/v1/tasks/") || path.starts_with("/v1/decisions/") {
         return valid_wait_ms(query.get("waitMs"));
     }
     if path.starts_with("/v1/workflows/") {

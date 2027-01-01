@@ -54,7 +54,8 @@ class ConsoleTests(unittest.TestCase):
                     INSERT INTO events VALUES(2,'q2','team1',NULL,'user_question','lead',NULL,NULL,'Already answered',2);
                     INSERT INTO events VALUES(3,'peer','team1','thread1','question','worker','lead',NULL,'private peer text',3);
                     INSERT INTO events VALUES(4,'asg1','team1',NULL,'assignment','lead','worker','task1','private assignment',4);
-                    INSERT INTO user_questions VALUES('q1',NULL),('q2','answer');
+                    INSERT INTO events VALUES(0,'q0','',NULL,'user_question','worker',NULL,NULL,'Asked without a team',0);
+                    INSERT INTO user_questions VALUES('q1',NULL),('q2','answer'),('q0',NULL);
                 """)
             command = [str(BINARY), 'console', '--team-db', str(team_db), '--inbox-state', str(inbox), '--local-state', str(local), '--port', str(port)]
             result = subprocess.run(command, capture_output=True, timeout=5)
@@ -105,8 +106,9 @@ class ConsoleTests(unittest.TestCase):
                 self.assertEqual(data['release']['installedVersion'],
                                  re.search(r'^version = "([^"]+)"', pyproject, re.M).group(1))
                 self.assertEqual(data['profiles'], ['safe'])
-                self.assertEqual(data['questions'], [{'id': 'q1', 'teamId': 'team1'}])
+                self.assertEqual(data['questions'], [{'id': 'q1', 'teamId': 'team1'}, {'id': 'q0', 'teamId': None}])
                 self.assertNotIn('Choose a release date', body.decode())
+                self.assertNotIn('Asked without a team', body.decode())
                 self.assertNotIn('private peer text', body.decode())
                 self.assertNotIn('Already answered', body.decode())
                 self.assertEqual(request('GET', api + '/trace/team1')[0], 401)

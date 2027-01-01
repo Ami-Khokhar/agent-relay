@@ -75,7 +75,7 @@ pub struct Engine {
     intake_drain_lock: Mutex<()>,
     readiness: crate::readiness::Readiness,
     output_store: Arc<crate::output_store::OutputStore>,
-    projects: crate::project_folders::ProjectFolders,
+    pub(crate) projects: crate::project_folders::ProjectFolders,
 }
 /// Keeps a session idle while a resume is dispatched into it. Its tasks are admitted
 /// but stay queued, so no lock is held across the adapter call and other sessions run.
@@ -1003,6 +1003,10 @@ impl Engine {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).tasks.contains_key(task)
     }
 
+    pub(crate) fn runs(&self, task: &str) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).tasks.get(task).is_some_and(|task| !terminal(&task.data))
+    }
+
     fn intake_reject_reason(&self, entry: &crate::intake_queue::Entry) -> Option<String> {
         if entry.status == "cancelled" {
             return Some("cancelled".into());
@@ -1564,6 +1568,9 @@ impl Engine {
             .map(|t| t.delegator.clone())
     }
     pub fn delegator_for_token(&self, token: &str) -> Option<String> {
+        self.for_worker(token, |task| task["id"].as_str().map(str::to_owned))
+    }
+    pub(crate) fn for_worker<T>(&self, token: &str, read: impl FnOnce(&Value) -> Option<T>) -> Option<T> {
         let state = self.state.lock().unwrap();
         state
             .tasks
@@ -1574,7 +1581,7 @@ impl Engine {
                     && t.data.get("teamId").is_none()
                     && cancelled_ancestor(&state.tasks, t.data["parentTaskId"].as_str()).is_none()
             })
-            .and_then(|t| t.data["id"].as_str().map(str::to_owned))
+            .and_then(|t| read(&t.data))
     }
     pub fn team_scope(&self, token: &str) -> Option<(String, String)> {
         let s = self.state.lock().unwrap();

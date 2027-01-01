@@ -338,8 +338,8 @@ pub fn run_observed<F: FnOnce(u32)>(
     if let Some(cwd) = task["cwd"].as_str().or_else(|| agent["cwd"].as_str()) {
         cmd.current_dir(cwd);
     }
-    if !worker_token.is_empty() && task["teamId"].is_string() {
-        cmd = match team_worker_path(cmd) {
+    if !worker_token.is_empty() {
+        cmd = match with_relay_command(cmd) {
             Ok(cmd) => cmd,
             Err(error) => return failed(&error),
         };
@@ -469,9 +469,9 @@ fn pause_in_proportion_to(runtime: Duration) -> Duration {
     (runtime / 10).clamp(Duration::from_millis(1), Duration::from_millis(20))
 }
 
-fn team_worker_path(mut cmd: Command) -> Result<Command, String> {
+fn with_relay_command(mut cmd: Command) -> Result<Command, String> {
     let executable = std::env::current_exe()
-        .map_err(|_| "cannot locate the Relay executable for the team worker".to_owned())?;
+        .map_err(|_| "cannot locate the Relay executable for the worker".to_owned())?;
     // Cargo unit tests run adapter code from a differently named test binary.
     if executable.file_name() != Some(std::ffi::OsStr::new("agent-relay")) {
         return Ok(cmd);
@@ -489,7 +489,7 @@ fn team_worker_path(mut cmd: Command) -> Result<Command, String> {
         None => paths.extend([std::path::PathBuf::from("/usr/bin"), "/bin".into()]),
     }
     let path = std::env::join_paths(paths)
-        .map_err(|_| "cannot add the Relay executable to the team worker PATH".to_owned())?;
+        .map_err(|_| "cannot add the Relay executable to the PATH of the worker".to_owned())?;
     cmd.env("PATH", path);
     Ok(cmd)
 }

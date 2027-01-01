@@ -63,3 +63,12 @@ test('search keeps matching activity and the inspector shows event evidence', ()
   assert.doesNotMatch(filtered, /Kind<\/dt><dd>message/);
   assert.match(filtered, /assignment/);
 });
+
+test('a waiting question names the command that answers it, with and without a team', () => {
+  const view = fixture();
+  vm.runInNewContext('snapshot.questions=[{id:"q1", teamId:"team1"}, {id:"q2", teamId:null}]; parseSummary(snapshot)', view.context);
+  const html = vm.runInNewContext('board()', view.context);
+  assert.match(html, /agent-relay answer q1 "your answer"/);
+  assert.match(html, /agent-relay answer q2 "your answer"/);
+  assert.doesNotMatch(html, /null/);
+});

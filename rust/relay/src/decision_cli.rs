@@ -1,0 +1,140 @@
+use crate::{client, status::{quoted, render_decisions}};
+use clap::Args;
+use serde_json::{json, Value};
+use std::{io::IsTerminal, thread, time::Duration};
+
+const WAIT_MS: u64 = 60_000;
+const RETRY: Duration = Duration::from_secs(1);
+const OLDER_RELAY: &str = "the running Relay is older than this command; restart it";
+
+#[derive(Args)]
+pub struct Ask {
+    #[arg(help = "The whole question, in quotes, with what the owner needs to know to decide")]
+    question: String,
+    #[arg(short = 'o', long = "option", value_name = "CHOICE", help = "A choice to offer, once for each: -o yes -o no. The owner can also answer something else")]
+    choices: Vec<String>,
+    #[arg(long, help = "Wait for the answer and print only its exact words. The same question is not asked twice while it is open")]
+    wait: bool,
+}
+
+#[derive(Args)]
+pub struct Answer {
+    #[arg(help = "The ID that agent-relay status shows with the question")]
+    id: String,
+    #[arg(allow_hyphen_values = true, help = "Your answer, in quotes. Relay keeps your exact words")]
+    answer: String,
+}
+
+pub(crate) fn in_a_worker() -> bool {
+    ["AGENT_RELAY_WORKER_TOKEN", "AGENT_RELAY_TEAM_TOKEN", "AGENT_RELAY_PARENT_TASK_ID"].iter().any(|name| std::env::var_os(name).is_some())
+}
+
+fn typed_by_a_person() -> bool {
+    std::io::stdin().is_terminal()
+}
+
+fn explained(error: client::RequestError) -> String {
+    if error.transport {
+        let address = client::base_url().map(|url| url.to_string()).unwrap_or_default();
+        return format!("Relay did not answer at {address}. agent-relay diagnose says why. You can run the same command again.");
+    }
+    match &error.reply {
+        Some(reply) if reply["error"] == "not_found" => OLDER_RELAY.into(),
+        Some(reply) => reply["message"].as_str().unwrap_or(&error.message).to_owned(),
+        None if in_a_worker() => "This task has no access to Relay, as every read-only task without a team. Write your question into your result.".into(),
+        None => error.message,
+    }
+}
+
+fn send(method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
+    client::decision_request(method, path, body, 0).map_err(|error| {
+        let printable = |c: char| if c.is_control() && c != '\n' { ' ' } else { c };
+        explained(error).chars().map(printable).collect()
+    })
+}
+
+impl Ask {
+    pub fn run(self) -> Result<(), String> {
+        let mut body = json!({"question": self.question, "choices": self.choices});
+        if !in_a_worker() {
+            body["cwd"] = json!(std::env::current_dir().map_err(|e| e.to_string())?);
+            if typed_by_a_person() {
+                body["by"] = json!("owner");
+            }
+        }
+        let asked = send("POST", "/v1/decisions", Some(&body))?["decision"].take();
+        let id = asked["id"].as_str().ok_or(OLDER_RELAY)?;
+        if self.wait {
+            eprintln!("Question {id} waits for the owner. If this command is cut off, agent-relay status shows the answer.");
+            let settled = wait_for_answer(id)?;
+            if settled["recordedBy"] != "owner" {
+                eprintln!("This answer was reported by {}.", settled["recordedBy"].as_str().unwrap_or("an agent"));
+            }
+            println!("{}", settled["answer"].as_str().unwrap_or(""));
+            return Ok(());
+        }
+        println!("The question waits for the owner{}:{}", place(&asked), quoted("", &self.question, 2));
+        if in_a_worker() {
+            println!("Go on with work that does not depend on the answer (question {id}).\nagent-relay status shows the answer. The same command with --wait waits for it.");
+        } else {
+            println!("Answer it with: agent-relay answer {id} \"...\"");
+        }
+        Ok(())
+    }
+}
+
+fn place(decision: &Value) -> String {
+    decision["project"]["name"].as_str().map_or(String::new(), |name| format!(" in the project {name}"))
+}
+
+fn wait_for_answer(id: &str) -> Result<Value, String> {
+    let mut wait = WAIT_MS;
+    let mut connected = true;
+    loop {
+        let heard = crate::tasks::waiting(&mut wait, |ms| client::decision_request("GET", &format!("/v1/decisions/{id}?waitMs={ms}"), None, ms));
+        match heard {
+            Ok(mut found) if found["decision"]["answer"].is_string() => return Ok(found["decision"].take()),
+            Ok(_) => connected = true,
+            Err(e) if e.transport || e.code.as_deref() == Some("watch_capacity_exceeded") => {
+                if e.transport && std::mem::take(&mut connected) {
+                    eprintln!("Relay does not answer. This command waits until it is back.");
+                }
+                thread::sleep(RETRY);
+            }
+            Err(e) => return Err(format!("Cannot wait any longer: {}. The question stays with the owner.", explained(e))),
+        }
+    }
+}
+
+impl Answer {
+    pub fn run(self) -> Result<(), String> {
+        if !crate::tasks::valid_task_id(&self.id) {
+            return Err(format!("There is no question {}. agent-relay status shows the open ones.", self.id));
+        }
+        let mut body = json!({"answer": self.answer});
+        let typed = typed_by_a_person();
+        if typed {
+            body["by"] = json!("owner");
+        }
+        let settled = send("POST", &format!("/v1/decisions/{}/answer", self.id), Some(&body))?;
+        let decision = &settled["decision"];
+        let told = if typed { "in your exact words" } else { "as reported by an agent, because nobody typed it in a terminal" };
+        let text = |field: &str| decision[field].as_str().unwrap_or("");
+        println!("Recorded{} {told}:{}{}", place(decision), quoted("", text("question"), 2), quoted("answer: ", text("answer"), 4));
+        println!("{}", settled["message"].as_str().unwrap_or(""));
+        Ok(())
+    }
+}
+
+pub(crate) fn status(narrowed: bool, as_json: bool) -> Result<(), String> {
+    if narrowed {
+        return Err("a worker sees every decision in the project of its task; run agent-relay status without --project and --since".into());
+    }
+    let found = send("GET", "/v1/decisions", None)?;
+    if as_json {
+        println!("{found}");
+    } else {
+        print!("{}", render_decisions(&found));
+    }
+    Ok(())
+}

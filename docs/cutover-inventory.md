@@ -108,7 +108,7 @@ moves without this document changing with it.
   `diagnose` reports caller connectivity, daemon health and one worker's
   readiness with a safe next action; it never starts a relay by itself. `setup`
   links `~/.local/bin/agent-relay` to the binary it runs from.
-  The native-only `team` command gives dispatched team workers scoped messaging; see [team board](team-board.md#worker-shell-fallback).
+  The native-only `team` command gives dispatched team workers scoped messaging; see [team board](team-board.md#worker-shell-fallback). The native-only `ask` and `answer` commands put a question to the owner and record the answer (D156).
 - **State location:** token `~/.config/agent-relay/token` (or
   `AGENT_RELAY_TOKEN_FILE`); ledger
   `~/.local/state/agent-relay/executions.sqlite3`.

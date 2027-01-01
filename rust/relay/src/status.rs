@@ -10,15 +10,16 @@ use std::{
 pub(crate) const WINDOW: &str = "72h";
 const LISTED: usize = 10;
 const TEXT_LIMIT: usize = 200;
-const QUESTION_LIMIT: usize = 2000;
 const WIDTH: usize = 80;
 const ENDED_WORK: &str = "narrow with --project or --since, or see agent-relay history tasks";
-const HEADINGS: [(&str, &str, &str); 4] = [
-    ("needsYou", "Needs you", "narrow with --project, or ask your agent for all (get_team_questions for each team in list_teams)"),
+const HEADINGS: [(&str, &str, &str); 5] = [
+    ("needsYou", "Needs you", "narrow with --project, or settle some of these first"),
     ("stuck", "Stuck", ENDED_WORK),
     ("running", "Running", "narrow with --project, or see agent-relay history tasks --status running (or queued)"),
     ("done", "Done", ENDED_WORK),
+    ("decided", "Decided", "narrow with --project or --since"),
 ];
+const WITHIN_THE_WINDOW: [&str; 3] = ["stuck", "done", "decided"];
 const STEP_CODES: [&str; 5] = [
     "workflow_cancelled",
     "dependency_not_completed",
@@ -62,6 +63,7 @@ impl Group {
 struct Teams {
     names: HashMap<String, String>,
     waiting: Vec<Value>,
+    decided: Vec<Value>,
     blocked: Vec<Value>,
     settled: Vec<String>,
 }
@@ -89,7 +91,7 @@ fn utc(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-fn epoch(seconds: f64) -> String {
+pub(crate) fn epoch(seconds: f64) -> String {
     utc(DateTime::from_timestamp_millis((seconds * 1000.0) as i64).unwrap_or_default())
 }
 
@@ -116,7 +118,7 @@ fn team_items(db: &Connection, sql: &str, params: impl rusqlite::Params, project
         let mut found = item(&kind, &id, json!(projects.get(&run)), json!(r.get::<_, Option<String>>(3)?), epoch(r.get(4)?));
         found["teamId"] = json!(run);
         if let Some(title) = r.get::<_, Option<String>>(5)? {
-            found["title"] = json!(one_line(&title, if kind == "question" { QUESTION_LIMIT } else { TEXT_LIMIT }));
+            found["title"] = json!(one_line(&title, TEXT_LIMIT));
         }
         for (column, field) in [(6, "why"), (7, "next")] {
             set(&mut found, field, r.get::<_, Option<String>>(column)?.as_deref());
@@ -124,6 +126,37 @@ fn team_items(db: &Connection, sql: &str, params: impl rusqlite::Params, project
         Ok(found)
     })?;
     rows.collect()
+}
+
+pub(crate) fn question(found: &Value) -> Value {
+    let text = |field: &str| found[field].as_str();
+    let at = text("answeredAt").or(text("askedAt")).unwrap_or("").to_owned();
+    let mut item = item("question", text("id").unwrap_or(""), found["project"].clone(), found["askedBy"].clone(), at);
+    item["title"] = found["question"].clone();
+    if found["teamId"].is_string() {
+        item["teamId"] = found["teamId"].clone();
+    }
+    if let Some(answer) = text("answer") {
+        item["answer"] = json!(answer);
+        if let Some(agent) = text("recordedBy").filter(|by| *by != "owner") {
+            item["reportedBy"] = json!(agent);
+        }
+    } else if found["choices"].as_array().is_some_and(|choices| !choices.is_empty()) {
+        item["choices"] = found["choices"].clone();
+    }
+    item
+}
+
+fn questions(db: &Connection, filter: &str, params: impl rusqlite::Params) -> rusqlite::Result<Vec<Value>> {
+    let found = crate::decisions::read(db, filter, params)?;
+    Ok(found
+        .iter()
+        .map(|found| {
+            let mut item = question(&found.view(&HashMap::new()));
+            item["project"] = json!(found.project);
+            item
+        })
+        .collect())
 }
 
 fn teams(state: &Path, since: DateTime<Utc>) -> rusqlite::Result<Teams> {
@@ -137,18 +170,15 @@ fn teams(state: &Path, since: DateTime<Utc>) -> rusqlite::Result<Teams> {
     let has = |table| crate::projects::table_exists(&db, table);
     let since = since.timestamp() as f64;
     let mut found = Teams::default();
-    if has("projects") {
-        let mut stmt = db.prepare("SELECT id,name FROM projects")?;
-        found.names = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
-    }
+    found.names = crate::projects::names(&db)?;
     let projects = crate::project_folders::run_projects(&db)?;
 
-    let mut waiting = vec![
-        "SELECT 'question',e.id,e.run_id,e.actor,e.created,e.body,NULL,
-                'tell your agent the answer (get_team_questions, answer_team_user_question, teamId '||e.run_id||')'
-         FROM user_questions q JOIN events e ON e.id=q.event_id JOIN runs r ON r.id=e.run_id
-         WHERE q.answer_event_id IS NULL AND r.closed=0",
-    ];
+    found.waiting = questions(&db, "q.answer_event_id IS NULL", [])?;
+    for question in &mut found.waiting {
+        question["next"] = json!(format!("agent-relay answer {} \"...\"", question["id"].as_str().unwrap_or("")));
+    }
+    found.decided = questions(&db, "a.created>=?1", [since])?;
+    let mut waiting = Vec::new();
     let offers = has("team_recovery_offers");
     if offers {
         waiting.push(
@@ -166,7 +196,9 @@ fn teams(state: &Path, since: DateTime<Utc>) -> rusqlite::Result<Teams> {
              WHERE n.status='open' AND d.acknowledged IS NULL",
         );
     }
-    found.waiting = team_items(&db, &waiting.join(" UNION ALL "), [], &projects)?;
+    if !waiting.is_empty() {
+        found.waiting.extend(team_items(&db, &waiting.join(" UNION ALL "), [], &projects)?);
+    }
     found.blocked = team_items(
         &db,
         "SELECT m.request_kind,m.id,m.run_id,COALESCE(p.agent_id,m.actor),m.created,m.body,'unanswered',
@@ -299,6 +331,8 @@ pub(crate) fn answer(engine: &Engine, query: &BTreeMap<String, String>) -> (u16,
     });
     let mut needs_you = Group::default();
     teams.waiting.into_iter().for_each(|found| needs_you.add(&scope, found));
+    let mut decided = Group::default();
+    teams.decided.into_iter().for_each(|found| decided.add(&scope, found));
     teams.blocked.into_iter().for_each(|found| stuck.add(&scope, found));
     match crate::preferences::execute("proposals", &Value::Null) {
         Err(e) => unreadable.push(format!("preferences: {e}")),
@@ -340,7 +374,7 @@ pub(crate) fn answer(engine: &Engine, query: &BTreeMap<String, String>) -> (u16,
     let (active, queued) = engine.drain_counts();
     let waiting = |status: &str| intake.iter().filter(|entry| entry.status == status).count();
     let mut answer = json!({"active": active, "queued": queued, "durableQueued": waiting("queued"), "intakeAmbiguous": waiting("ambiguous")});
-    for ((field, ..), group) in HEADINGS.iter().zip([needs_you, stuck, running, done]) {
+    for ((field, ..), group) in HEADINGS.iter().zip([needs_you, stuck, running, done, decided]) {
         answer[*field] = group.listed(&teams.names);
     }
     for task in answer["stuck"]["items"].as_array_mut().into_iter().flatten().filter(|found| found["kind"] == "task") {
@@ -380,28 +414,53 @@ pub(crate) fn render(answer: &Value, window: &str) -> String {
     };
     for (field, heading, rest) in HEADINGS {
         let group = &answer[field];
-        let covered = if ["stuck", "done"].contains(&field) { format!(" in the last {window}") } else { String::new() };
-        wrapped(&mut out, 0, &format!("{heading} ({}){covered}", group["count"]));
-        let mut projects: Vec<(&Value, Vec<&Value>)> = Vec::new();
-        let items = group["items"].as_array().map_or(&[][..], Vec::as_slice);
-        for item in items {
-            match projects.iter_mut().find(|(project, _)| **project == item["project"]) {
-                Some((_, items)) => items.push(item),
-                None => projects.push((&item["project"], vec![item])),
-            }
-        }
-        for (project, items) in projects {
-            let name = project["name"].as_str().unwrap_or("No project");
-            let id = project["id"].as_str().filter(|_| shares_its_name(project)).map(|id| format!(" ({id})"));
-            wrapped(&mut out, 2, &format!("{name}{}", id.unwrap_or_default()));
-            items.into_iter().for_each(|item| describe(&mut out, item));
-        }
-        let more = group["count"].as_u64().unwrap_or(0).saturating_sub(items.len() as u64);
-        if more > 0 {
-            wrapped(&mut out, 2, &format!("{more} more: {rest}"));
-        }
+        let covered = if WITHIN_THE_WINDOW.contains(&field) { format!(" in the last {window}") } else { String::new() };
+        section(&mut out, &format!("{heading} ({}){covered}", group["count"]), group, rest, &shares_its_name);
     }
     out.trim_start().to_owned() + "\n"
+}
+
+pub(crate) fn render_decisions(answer: &Value) -> String {
+    let mut out = String::new();
+    let found = answer["decisions"].as_array().map_or(&[][..], Vec::as_slice);
+    let (open, settled): (Vec<&Value>, Vec<&Value>) = found.iter().partition(|found| found["answer"].is_null());
+    let count = answer["count"].as_u64().unwrap_or(0) - open.len() as u64;
+    for (heading, count, found) in [("Waiting for the owner", open.len() as u64, open), ("Decided", count, settled)] {
+        let group = json!({"count": count, "items": found.into_iter().map(question).collect::<Vec<_>>()});
+        section(&mut out, &format!("{heading} ({count})"), &group, "older than these", &|_| false);
+    }
+    out.trim_start().to_owned() + "\n"
+}
+
+fn section(out: &mut String, heading: &str, group: &Value, rest: &str, shares_its_name: &dyn Fn(&Value) -> bool) {
+    wrapped(out, 0, heading);
+    let mut projects: Vec<(&Value, Vec<&Value>)> = Vec::new();
+    let items = group["items"].as_array().map_or(&[][..], Vec::as_slice);
+    for item in items {
+        match projects.iter_mut().find(|(project, _)| **project == item["project"]) {
+            Some((_, items)) => items.push(item),
+            None => projects.push((&item["project"], vec![item])),
+        }
+    }
+    for (project, items) in projects {
+        let name = project["name"].as_str().unwrap_or("No project");
+        let id = project["id"].as_str().filter(|_| shares_its_name(project)).map(|id| format!(" ({id})"));
+        wrapped(out, 2, &format!("{name}{}", id.unwrap_or_default()));
+        items.into_iter().for_each(|item| describe(out, item));
+    }
+    let more = group["count"].as_u64().unwrap_or(0).saturating_sub(items.len() as u64);
+    if more > 0 {
+        wrapped(out, 2, &format!("{more} more: {rest}"));
+    }
+}
+
+pub(crate) fn quoted(label: &str, text: &str, indent: usize) -> String {
+    let mut out = String::new();
+    let mut lines = text.lines().map(|line| one_line(line, usize::MAX)).filter(|line| !line.is_empty());
+    wrapped(&mut out, indent, &format!("{label}{}", lines.next().unwrap_or_default()));
+    let indent = if label.is_empty() { indent } else { indent + 2 };
+    lines.for_each(|line| wrapped(&mut out, indent, &line));
+    out
 }
 
 fn describe(out: &mut String, item: &Value) {
@@ -409,9 +468,17 @@ fn describe(out: &mut String, item: &Value) {
     let (sentence, word) = text("why").map_or((None, None), |why| if why.contains(' ') { (Some(why), None) } else { (None, Some(why)) });
     let at = text("at").and_then(|at| at.parse::<DateTime<Local>>().ok()).map(|at| at.format("%-d %b %H:%M").to_string());
     let name = format!("{} {}", text("kind").unwrap_or("").replace('_', " "), text("id").unwrap_or(""));
-    let facts: Vec<&str> = [text("agent"), text("status"), word, at.as_deref(), Some(&name)].into_iter().flatten().collect();
+    let reported = text("reportedBy").map(|agent| format!("reported by {agent}"));
+    let facts: Vec<&str> = [text("agent"), text("status"), word, at.as_deref(), Some(&name), reported.as_deref()].into_iter().flatten().collect();
     if let Some(title) = text("title") {
-        wrapped(out, 4, title);
+        out.push_str(&quoted("", title, 4));
+    }
+    if let Some(answer) = text("answer") {
+        out.push_str(&quoted("answer: ", answer, 6));
+    }
+    if let Some(choices) = item["choices"].as_array() {
+        let choices: Vec<String> = choices.iter().filter_map(Value::as_str).map(|choice| one_line(choice, TEXT_LIMIT)).collect();
+        wrapped(out, 6, &format!("choices: {}", choices.join(", ")));
     }
     wrapped(out, if text("title").is_some() { 6 } else { 4 }, &facts.join(", "));
     if let Some(why) = sentence {

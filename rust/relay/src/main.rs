@@ -14,6 +14,8 @@ mod console_mutation;
 mod console_server;
 mod console_session;
 mod conversations;
+mod decision_cli;
+mod decisions;
 mod delivery;
 #[path = "../../development_build.rs"]
 mod development_build;
@@ -128,7 +130,7 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
-    #[command(about = "Show what needs you, what is stuck, what runs and what is done")]
+    #[command(about = "Show what needs you, what is stuck, what runs, what is done and what you decided")]
     Status {
         #[arg(long, help = "Only this project, by its ID or exact name")]
         project: Option<String>,
@@ -137,6 +139,10 @@ enum Command {
         #[arg(long, help = "Print the answer as JSON on one line")]
         json: bool,
     },
+    #[command(about = "Ask the owner a question; it waits in agent-relay status until it has an answer")]
+    Ask(decision_cli::Ask),
+    #[command(about = "Answer a question in your own words; the first answer counts")]
+    Answer(decision_cli::Answer),
     /// Preview, submit, poll, wait on, and save task outputs without a shell wrapper
     Tasks(tasks::TasksCli),
     #[command(about = "Read and handle the messages that wait for one agent or person")]
@@ -890,7 +896,12 @@ fn run_with(c: Cli) -> Result<(), String> {
                 None => return Ok(()),
             }
         }
+        Command::Ask(ask) => return ask.run(),
+        Command::Answer(answer) => return answer.run(),
         Command::Status { project, since, json } => {
+            if decision_cli::in_a_worker() {
+                return decision_cli::status(project.is_some() || since != status::WINDOW, json);
+            }
             owner()?;
             let mut query = BTreeMap::from([("since".to_owned(), since.clone())]);
             query.extend(project.map(|project| ("project".to_owned(), project)));

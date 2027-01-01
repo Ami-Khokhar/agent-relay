@@ -119,7 +119,7 @@ pub(crate) fn read_task_output(
 }
 /// Sends a request that waits, once more at the relay's limit when it refuses the wait as too
 /// long. `wait` is left at the wait that was last sent.
-fn waiting(
+pub(crate) fn waiting(
     wait: &mut u64,
     send: impl Fn(u64) -> Result<Value, client::RequestError>,
 ) -> Result<Value, client::RequestError> {

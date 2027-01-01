@@ -128,13 +128,13 @@ pub fn filter_view(team: &mut Value, participant: &str) {
     }
     if let Some(events) = obj.get_mut("events").and_then(Value::as_array_mut) {
         events.retain(|e| {
-            (e["recipient"].is_null()
-                || e["recipient"] == participant
-                || e["actor"] == participant
-                || e["kind"] == "user_answer")
-                && (e["actor"] == participant
-                    || e["actor"] == "lead"
-                    || e["recipient"] == participant)
+            e["kind"] == "user_answer"
+                || (e["recipient"].is_null()
+                    || e["recipient"] == participant
+                    || e["actor"] == participant)
+                    && (e["actor"] == participant
+                        || e["actor"] == "lead"
+                        || e["recipient"] == participant)
         });
     }
     if let Some(inbox) = obj.get_mut("inbox").and_then(Value::as_object_mut) {

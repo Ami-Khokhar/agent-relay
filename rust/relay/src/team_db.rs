@@ -71,6 +71,7 @@ pub fn open_write(path: impl AsRef<Path>) -> rusqlite::Result<Connection> {
     let db = open(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     ensure_event_columns(&db)?;
     ensure_attempt_columns(&db)?;
+    ensure_question_columns(&db)?;
     ensure_indexes(&db)?;
     Ok(db)
 }
@@ -79,6 +80,10 @@ fn table_columns(db: &Connection, table: &str) -> rusqlite::Result<Vec<String>> 
     let mut stmt = db.prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?;
     let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
     rows.collect()
+}
+
+pub(crate) fn has_column(db: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)", [table, column], |r| r.get(0))
 }
 
 fn index_exists(db: &Connection, name: &str) -> rusqlite::Result<bool> {
@@ -216,6 +221,20 @@ fn ensure_event_columns(db: &Connection) -> rusqlite::Result<()> {
             Err(e)
         }
     }
+}
+
+fn ensure_question_columns(db: &Connection) -> rusqlite::Result<()> {
+    let known = table_columns(db, "user_questions")?;
+    if known.is_empty() || known.iter().any(|name| name == "request_id") {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    for name in ["project_id", "task_id", "choices", "request_id"] {
+        if !has_column(&tx, "user_questions", name)? {
+            tx.execute(&format!("ALTER TABLE user_questions ADD COLUMN {name} TEXT"), [])?;
+        }
+    }
+    tx.commit()
 }
 
 fn ensure_indexes(db: &Connection) -> rusqlite::Result<()> {

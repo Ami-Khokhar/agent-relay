@@ -85,7 +85,7 @@ Read the matching prose section below before changing the named paths.
 | D076 | accepted | Give agents a short test loop before full verification | — |
 | D077 | accepted | Local MCP clients can discover Relay skills by default | — |
 | D078 | accepted | Bind ordinary worker MCP access to its live parent task | — |
-| D079 | accepted | One status says what needs the owner, what is stuck, what runs and what is done | `rust/relay/src/status.rs` |
+| D079 | accepted | One status says what needs the owner, what is stuck, what runs, what is done and what was decided | `rust/relay/src/status.rs` |
 | D080 | accepted | Rust native task wait limits | `rust/relay/` |
 | D081 | accepted | Python workflow history in the native relay | `rust/relay/` |
 | D082 | accepted | Native release discovery uses a fixed metadata endpoint | — |
@@ -136,6 +136,7 @@ Read the matching prose section below before changing the named paths.
 | D144 | accepted | One command installs, updates and takes over the relay | `rust/relay/src/install.rs`, `rust/relay/src/service_definition.rs` |
 | D145 | accepted | Relay orders only a service that comes from the definition it read | `rust/relay/src/service_manager.rs` |
 | D143 | accepted | A relay that is stopped ends the workers that it started | `rust/relay/src/engine.rs`, `rust/relay/src/service.rs` |
+| D156 | accepted | One list holds every question to the owner, and the first answer counts | `rust/relay/src/decisions.rs` |
 ## Team task identity is stable across attempts, and only the current generation commits
 
 **Context:** Work order 02B (#855) needs recovery, checkpoints, snapshots and lead-replacement notices (#879–#882) built on one foundation. Before #878 the native relay had no durable way to say which attempt was authorized after a retry or handoff, outcome was conflated with lifecycle status, and a late result from an old attempt could overwrite a successor because commit paths were bare updates. A lost connection also looked indistinguishable from a confirmed failure.
@@ -731,9 +732,9 @@ Ordinary local command and stdio workers need to delegate and inspect their own 
 
 This protects Relay routes from calls made with the worker credential, but it is not OS isolation. Local workers share the relay owner's OS user and may read the owner token file and other files available to that identity. HTTP adapters receive no local worker credential because the configured endpoint is outside the local process boundary. Consequence: workers must remain trusted or run under separate OS identities or a container when local file access must be isolated.
 
-## One status says what needs the owner, what is stuck, what runs and what is done
+## One status says what needs the owner, what is stuck, what runs, what is done and what was decided
 
-The owner must be able to close everything, come back and know the state of all work in one look. `GET /v1/status`, the command `agent-relay status` and the owner MCP tool `get_relay_status` give one answer, computed in the service: four groups with a complete count and the ten newest items, each under its project. The groups come only from what Relay recorded, so the answer survives a restart, needs no model and judges no quality. Text that a worker printed, such as the error of a failed step, stays out. A thing appears once: a workflow stands for its steps, and a failed team task that waits for a decision needs the owner and is not also stuck. Done and stuck cover 72 hours unless the caller says otherwise. A store that cannot be read is named in the answer instead of shown as empty. Releases stay out (D110), and worker and participant credentials stay refused. MCP `initialize` tells a new session in three short sentences what Relay is for, where to look first and how to hand over work, with other sentences for a worker and for a team participant, because every chat pays for them.
+The owner must be able to close everything, come back and know the state of all work in one look. `GET /v1/status`, the command `agent-relay status` and the owner MCP tool `get_relay_status` give one answer, computed in the service: five groups with a complete count and the ten newest items, each under its project. The groups come only from what Relay recorded, so the answer survives a restart, needs no model and judges no quality. Text that a worker printed, such as the error of a failed step, stays out. A thing appears once: a workflow stands for its steps, and a failed team task that waits for a decision needs the owner and is not also stuck. Done, stuck and decided cover 72 hours unless the caller says otherwise. A store that cannot be read is named in the answer instead of shown as empty. Releases stay out (D110), and worker and participant credentials stay refused. MCP `initialize` tells a new session in three short sentences what Relay is for, where to look first and how to hand over work, with other sentences for a worker and for a team participant, because every chat pays for them.
 
 ## Rust native task wait limits
 
@@ -1073,7 +1074,7 @@ remain maintainer responsibilities.
 
 **Context:** A team run has one hour by default. The owner closes everything and answers the next day (#1060). Relay refused that answer, and an answer within the hour was stored without telling anybody.
 
-**Decision:** After the limit, only the owner's answer to an open question passes. That is an answer to a recorded user question, or a reply with the owner credential to an open request. The owner and the lead share that credential, so Relay cannot tell them apart. An answer to a user question goes in its exact words to the lead's inbox, because only the lead can ask one, and it starts nobody. A reply goes to the worker that asked. It would change nothing if it started nobody, so a reply given after the limit may start that worker when it is idle. The request ID of that start is derived from the reply, so one reply starts at most one run, also after a restart. New assignments, dispatches, questions and other messages stay refused, also when they are attached to a reply. A closed run takes no answer, because the owner ended it and can reopen it.
+**Decision:** After the limit, only the owner's answer to an open question passes. That is an answer to a recorded user question, or a reply with the owner credential to an open request. The owner and the lead share that credential, so Relay cannot tell them apart. An answer to a user question goes in its exact words to the lead's inbox, because only the lead can ask one, and it starts nobody. A reply goes to the worker that asked. It would change nothing if it started nobody, so a reply given after the limit may start that worker when it is idle. The request ID of that start is derived from the reply, so one reply starts at most one run, also after a restart. New assignments, dispatches, questions and other messages stay refused, also when they are attached to a reply. A closed run takes the answer too (D156).
 
 **Consequence:** A reply acknowledges the request for the participant it was addressed to, also when the lead answers in its place, and `agent-relay team ack` does so without a reply. So a handled message starts no further run. A reply given before the limit to a worker that runs past it waits in the inbox and starts nobody after the limit, so an upgrade does not start old teams again. The run that a late reply starts can read, acknowledge and return its result, but it cannot send messages after the limit. The message limit still applies to replies.
 
@@ -1132,3 +1133,17 @@ remain maintainer responsibilities.
 **Decision:** On `SIGTERM` and `SIGINT` the relay starts no more work, sends `SIGKILL` to the process group of each worker that it started, and exits by the same signal. It waits at most one second for a worker that is just starting. It records nothing: the next start marks those tasks `interrupted`, as after a crash.
 
 **Consequence:** The relay stops only process groups that it started itself and still tracks. After a `SIGKILL` or a crash of the relay, a worker can still run on.
+## One list holds every question to the owner, and the first answer counts
+
+**Context:** Only the lead of a team could ask the owner. A worker without a team had nobody to ask, an answer could not be found later, and the owner needed an agent to give it (#1071).
+
+**Decision:** `user_questions` and its events in `teams.sqlite3` stay the one store, also for a question without a team, whose event has an empty run ID. `decisions.rs` is its only writer, and the status, the console and the list read through it. The added columns can be empty, so an older Relay keeps working on the same file and its questions are in the list again after an update. A worker asks and reads only in the project of its task, and has at most five open questions. In a team only the lead asks (D057). Only the owner's credential records an answer, in its exact words, which need not be one of the choices. The first answer counts, and a second one is refused and shows the first. An answer counts as the owner's own only when `agent-relay answer` runs in a terminal. Every other answer is shown as reported, and none approves something protected (D116). Relay starts nobody because of an answer (D001).
+
+What happens around an open question:
+
+- Closing a team keeps it open, and the answer still goes to the lead's inbox.
+- The end or the cancellation of a task keeps it open in the project of the task.
+- Moving a folder keeps it in the project in which it was asked, like other work (D150).
+- A restart keeps it, and a wait of the owner goes on, while the credential of a worker ends with its task.
+
+**Consequence:** Agents run as the owner's user, so one that reads the owner's token or opens a terminal of its own can still pass for the owner. A wrong answer is corrected with a new question. The same words asked again after an answer are a new question, because an old answer never counts for a new question.

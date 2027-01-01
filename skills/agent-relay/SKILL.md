@@ -42,8 +42,12 @@ Use it when the user wants to:
 - wrap a harness that has no convenient CLI behind a small adapter;
 - give an MCP client the task tools, workflow tools, `get_pressure`, `prepare_feedback`, and `check_updates`;
   `tools/list` is authoritative.
-- see what needs the owner, what is stuck, what runs and what is done with `agent-relay status` or owner
-  MCP `get_relay_status { project?, since? }`; look there first.
+- see what needs the owner, what is stuck, what runs, what is done and what was decided with
+  `agent-relay status` or owner MCP `get_relay_status { project?, since? }`; look there first.
+- ask the owner for a decision with `agent-relay ask "Question?" -o yes -o no` in a shell, also as a
+  worker. Add `--wait` only when nothing else can go on. In a worker, `agent-relay status` shows what
+  was decided in its project. In the owner's chat, record the owner's answer with
+  `agent-relay answer ID "exact words"`.
 
 Handle small, clear requests directly without extra calls unless the user explicitly asks for
 delegation. For work that may benefit from delegation, read `get_delegation_policy` and

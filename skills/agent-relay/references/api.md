@@ -198,6 +198,7 @@ parent and revoked when the task finishes or is cancelled. Worker MCP exposes
 `get_usage`, and `get_delegation_policy`. Worker task reads and cancellation address
 direct children only. `delegate` attaches the current parent automatically. A submitted
 `parentTaskId` cannot override it. Policy and usage use the current worker task scope.
+It can also ask the owner and read the [decisions](#decisions) of its project.
 Other `/v1/` routes are denied, including owner-level task, workflow, team, admin,
 artifact, and preference mutation routes. Requests without a worker credential fail
 closed and do not fall back to the owner token or start a relay service.
@@ -239,31 +240,54 @@ New work follows the move. Work that already joined keeps its project.
 
 ### `GET /v1/status`
 
-What needs the owner, what is stuck, what runs and what is done. The command
+What needs the owner, what is stuck, what runs, what is done and what was decided. The command
 `agent-relay status --json` and owner MCP `get_relay_status` return the same JSON.
 Worker and participant credentials are refused.
 
 | Parameter | Meaning |
 |---|---|
 | `project` | A project ID or exact name. An unknown one is `404 project_not_found`, and `503 project_store_unavailable` means that the projects cannot be read now. |
-| `since` | How far back `stuck` and `done` reach: a number with `m`, `h` or `d`. Default `72h`; anything else is `400 invalid_since`. |
+| `since` | How far back `stuck`, `done` and `decided` reach: a number with `m`, `h` or `d`. Default `72h`; anything else is `400 invalid_since`. |
 
-`needsYou`, `stuck`, `running` and `done` each hold a complete `count` and `items`, the
+`needsYou`, `stuck`, `running`, `done` and `decided` each hold a complete `count` and `items`, the
 ten newest first. Every item has `kind`, `id`, `project` (`{id, name}` or `null`),
 `agent` and `at`. Where they apply it also has `teamId`, `title`, `status` (`queued` or
 `running`), `why` (the reason that Relay recorded, without text from the worker) and
-`next` (a command, or words for the agent with the tool or route). A question is cut
-after 2000 characters, other text after 200.
+`next` (a command, or words for the agent with the tool or route). A question to the owner
+is whole and can have `choices`, `answer` and `reportedBy` (who recorded the answer, when it
+was not the owner). Other text is cut after 200 characters.
 
 | Group | Kinds |
 |---|---|
 | `needsYou` | `question`, `recovery_offer`, `policy_proposal`, `notice` |
 | `stuck` | `task`, `workflow`, `blocker`, `question` (from a worker to its lead), `message` (Relay cannot wake its recipient) |
 | `running`, `done` | `task`, `workflow` |
+| `decided` | `question` |
 
 A workflow stands for its steps. `active`, `queued`, `durableQueued` and
 `intakeAmbiguous` count tasks across all projects. `unreadable` is present only when a
 store could not be read, and names it.
+
+### Decisions
+
+One list of the questions to the owner, from workers, team leads and the owner's own agents.
+`agent-relay ask` and `agent-relay answer` use these routes.
+
+| Route | Who | What |
+|---|---|---|
+| `POST /v1/decisions` | owner, worker | Ask: `question`, and optionally `choices` (at most 10) and `requestId`. The owner also sends `cwd`, the folder whose project it belongs to, and `by`. Returns `201`, or `200` with the same question for the same `requestId` or the same open question of the same asker. |
+| `GET /v1/decisions` | owner, worker | `count` and `decisions`, open ones first and then the 100 settled last. `state=open` or `settled` narrows it, and so does `project=ID` for the owner. |
+| `GET /v1/decisions/:id` | owner, worker | One question. `waitMs` waits for its answer, with the limits of `GET /v1/tasks/:id`. |
+| `POST /v1/decisions/:id/answer` | owner | `answer`, and `by`: `owner` only when a person typed the answer, else the name of the agent. Returns the `decision` and a `message` that says who hears it. |
+
+A worker sees the questions of its task's project. A team participant gets
+`403 lead_required`, and the message says how to ask its lead. A question and an answer have
+at most 2000 characters. `409 question_resolved` carries the first answer,
+`409 request_id_conflict` means that the `requestId` belongs to another question, and
+`429 too_many_open_questions` that five questions of this worker are open.
+
+A decision has `id`, `project`, `teamId`, `taskId`, `askedBy`, `askedAt`, `question`,
+`choices`, `answer`, `recordedBy` and `answeredAt`.
 
 ### `GET /v1/tasks/:id`
 
