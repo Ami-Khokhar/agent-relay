@@ -84,10 +84,7 @@ to the disposable registry completes with the submitted marker as its output.
 export CARGO_TARGET_DIR="$PWD/rust/relay/target"
 cargo build --locked --manifest-path rust/relay/Cargo.toml
 BIN="$PWD/rust/relay/target/debug/agent-relay"
-# macOS: /var is a symlink to /private/var and SQLite NOFOLLOW opens fail under
-# it, so resolve TMPDIR to a real path. Linux /tmp is fine either way.
-TMPDIR=$(cd "${TMPDIR:-/tmp}" && pwd -P); export TMPDIR
-SMOKE=$(mktemp -d "$TMPDIR/agent-relay-smoke.XXXXXX"); chmod 700 "$SMOKE"
+SMOKE=$(mktemp -d "${TMPDIR:-/tmp}/agent-relay-smoke.XXXXXX"); chmod 700 "$SMOKE"
 mkdir -p "$SMOKE/home" "$SMOKE/state"
 printf '%s\n' '{"agents":[{"id":"echo","command":"/bin/echo"}]}' > "$SMOKE/agents.json"
 PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')

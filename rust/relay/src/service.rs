@@ -2163,6 +2163,12 @@ fn reload_registry(engine: &crate::engine::Engine) -> Result<(usize, PathBuf), S
     Ok((count, registry))
 }
 
+fn create_and_resolve(state: &Path) -> Result<PathBuf, String> {
+    fs::create_dir_all(state)
+        .and_then(|()| fs::canonicalize(state))
+        .map_err(|e| format!("cannot use the state folder {}: {e}", state.display()))
+}
+
 pub fn run() -> Result<(), String> {
     // Before the port opens: unhandled, SIGHUP ends the daemon.
     let (mut reloads, wake) = std::io::pipe().map_err(|e| e.to_string())?;
@@ -2195,16 +2201,15 @@ pub fn run() -> Result<(), String> {
     crate::engine::max_wait_setting()?;
     crate::client::create_token_file()?;
     let owner = Arc::new(crate::client::token()?);
-    let state = env("AGENT_RELAY_STATE_DIR", "A2A_RELAY_STATE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or(home()?.join(".local/state/agent-relay-native"));
-    if env("AGENT_RELAY_STATE_DIR", "A2A_RELAY_STATE_DIR").is_none() {
-        std::env::set_var("AGENT_RELAY_STATE_DIR", &state);
-    }
+    let state = create_and_resolve(
+        &env("AGENT_RELAY_STATE_DIR", "A2A_RELAY_STATE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or(home()?.join(".local/state/agent-relay-native")),
+    )?;
+    std::env::set_var("AGENT_RELAY_STATE_DIR", &state);
     // Clients take `localhost` as 127.0.0.1, as src/server.py binds it.
     let address = if host == "localhost" { "127.0.0.1" } else { &host };
     let server = Arc::new(Server::http((address, port)).map_err(|e| e.to_string())?);
-    fs::create_dir_all(&state).map_err(|e| e.to_string())?;
     let team_state = Arc::new(state.clone());
     let team_auth = Arc::new(std::sync::Mutex::new(crate::team_auth::TeamAuth::default()));
     let journal = crate::journal::Journal::open(&state)?;
