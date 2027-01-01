@@ -2145,10 +2145,10 @@ pub(crate) fn load_registry() -> Result<(Vec<Value>, PathBuf), String> {
     Ok((agents, registry))
 }
 
-/// Where the SIGHUP handler writes to wake the reload thread. A handler may not lock or allocate.
-static RELOAD_PIPE: AtomicI32 = AtomicI32::new(-1);
-extern "C" fn request_reload(_: libc::c_int) {
-    unsafe { libc::write(RELOAD_PIPE.load(Ordering::SeqCst), [0u8].as_ptr().cast(), 1) };
+/// Where the signal handler writes to wake the signal thread. A handler may not lock or allocate.
+static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
+extern "C" fn forward_signal(signal: libc::c_int) {
+    unsafe { libc::write(SIGNAL_PIPE.load(Ordering::SeqCst), [signal as u8].as_ptr().cast(), 1) };
 }
 /// Swaps in the registry file's agents; on an error nothing changes.
 fn reload_registry(engine: &crate::engine::Engine) -> Result<(usize, PathBuf), String> {
@@ -2166,9 +2166,9 @@ fn create_and_resolve(state: &Path) -> Result<PathBuf, String> {
 
 pub fn run() -> Result<(), String> {
     // Before the port opens: unhandled, SIGHUP ends the daemon.
-    let (mut reloads, wake) = std::io::pipe().map_err(|e| e.to_string())?;
-    RELOAD_PIPE.store(wake.into_raw_fd(), Ordering::SeqCst);
-    let handler = request_reload as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    let (mut signals, wake) = std::io::pipe().map_err(|e| e.to_string())?;
+    SIGNAL_PIPE.store(wake.into_raw_fd(), Ordering::SeqCst);
+    let handler = forward_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
     unsafe { libc::signal(libc::SIGHUP, handler) };
     let host = env("AGENT_RELAY_HOST", "A2A_RELAY_HOST").unwrap_or("127.0.0.1".into());
     if host != "127.0.0.1" && host != "localhost" && host != "::1" {
@@ -2226,10 +2226,17 @@ pub fn run() -> Result<(), String> {
     // with an explicit fake `now`.
     let _checkpoint_thread =
         crate::team_checkpoint::spawn_periodic(state.clone(), (*team_registry).clone());
-    let reload_engine = engine.clone();
+    let signalled_engine = engine.clone();
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        unsafe { libc::signal(signal, handler) };
+    }
     std::thread::spawn(move || {
-        while reloads.read_exact(&mut [0]).is_ok() {
-            match reload_registry(&reload_engine) {
+        let mut signal = [0];
+        while signals.read_exact(&mut signal).is_ok() {
+            if libc::c_int::from(signal[0]) != libc::SIGHUP {
+                signalled_engine.end_by_signal_with_workers(signal[0].into());
+            }
+            match reload_registry(&signalled_engine) {
                 Ok((count, registry)) => eprintln!(
                     "Reloaded registry from {} ({count} agents)",
                     registry.display()

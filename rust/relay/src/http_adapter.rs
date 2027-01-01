@@ -86,13 +86,21 @@ pub fn run(agent: &Value, task: &Value, cancel: &AtomicBool) -> Value {
     {
         return failure("failed", "Adapter URL must use a literal loopback address");
     }
-    let timeout = Duration::from_millis(
-        task.get("timeoutMs")
-            .and_then(Value::as_u64)
-            .unwrap_or(30000)
-            .max(1),
-    );
+    let timeout_ms = task
+        .get("timeoutMs")
+        .and_then(Value::as_u64)
+        .unwrap_or(30000)
+        .max(1);
+    let timeout = Duration::from_millis(timeout_ms);
     let deadline = Instant::now() + timeout;
+    let timed_out = move || failure("timed_out", &crate::adapter::overrun(timeout_ms, &[]));
+    let broken = move |error: &str| {
+        if Instant::now() >= deadline {
+            timed_out()
+        } else {
+            failure("failed", error)
+        }
+    };
     let url = url.to_string();
     let mut document = json!({"protocolVersion":"relay.adapter/v1", "task": {"id":task.get("id"),"sessionId":task.get("sessionId"),"input":task.get("input"),"timeoutMs":task.get("timeoutMs")}});
     if let Some(role) = task
@@ -126,7 +134,7 @@ pub fn run(agent: &Value, task: &Value, cancel: &AtomicBool) -> Value {
         {
             Ok(r) | Err(ureq::Error::Status(_, r)) => r,
             Err(_) => {
-                let _ = tx.send(failure("failed", "HTTP adapter request failed"));
+                let _ = tx.send(broken("HTTP adapter request failed"));
                 return;
             }
         };
@@ -150,7 +158,7 @@ pub fn run(agent: &Value, task: &Value, cancel: &AtomicBool) -> Value {
             .read_to_end(&mut bytes)
             .is_err()
         {
-            let _ = tx.send(failure("failed", "HTTP adapter response read failed"));
+            let _ = tx.send(broken("HTTP adapter response read failed"));
             return;
         }
         let truncated = bytes.len() > LIMIT;
@@ -223,7 +231,7 @@ pub fn run(agent: &Value, task: &Value, cancel: &AtomicBool) -> Value {
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return failure("timed_out", "Agent exceeded task deadline");
+            return timed_out();
         }
         match rx.recv_timeout(remaining.min(Duration::from_millis(25))) {
             Ok(v) => return v,

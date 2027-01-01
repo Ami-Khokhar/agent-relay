@@ -1161,11 +1161,10 @@ impl Engine {
         journal: crate::journal::Journal,
         state_dir: &std::path::Path,
     ) -> Result<Arc<Self>, String> {
-        let max_active = std::env::var("AGENT_RELAY_MAX_ACTIVE")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or(4);
+        let max_active = match limit("AGENT_RELAY_MAX_ACTIVE", "A2A_RELAY_MAX_ACTIVE", 4) {
+            0 => 4,
+            n => n as usize,
+        };
         let output_store = Arc::new(crate::output_store::OutputStore::open(state_dir)?);
         let intake = crate::intake_queue::IntakeQueue::open(state_dir)?;
         intake.settle_after_restart(|id| journal.task_status(id))?;
@@ -1444,6 +1443,26 @@ impl Engine {
                     let _ = engine.attempt_session_resume(&id, None, false);
                 }
             });
+        }
+    }
+    pub(crate) fn end_by_signal_with_workers(&self, signal: libc::c_int) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.queue.clear();
+        let starting = |s: &State| s.tasks.values().any(|t| t.active && !t.http && t.pid.is_none());
+        while starting(&s) && Instant::now() < deadline {
+            let (next, _) = self
+                .changed
+                .wait_timeout(s, Duration::from_millis(5))
+                .unwrap_or_else(|e| e.into_inner());
+            s = next;
+        }
+        for pid in s.tasks.values().filter_map(|t| t.pid) {
+            unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+        }
+        unsafe {
+            libc::signal(signal, libc::SIG_DFL);
+            libc::raise(signal);
         }
     }
     pub(crate) fn sample_task_resources(&self, task_id: &str) -> Option<Value> {

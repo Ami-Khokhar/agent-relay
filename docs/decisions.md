@@ -135,6 +135,7 @@ Read the matching prose section below before changing the named paths.
 | D154 | accepted | One function changes the state of a task | `rust/relay/src/engine/task_state.rs` |
 | D144 | accepted | One command installs, updates and takes over the relay | `rust/relay/src/install.rs`, `rust/relay/src/service_definition.rs` |
 | D145 | accepted | Relay orders only a service that comes from the definition it read | `rust/relay/src/service_manager.rs` |
+| D143 | accepted | A relay that is stopped ends the workers that it started | `rust/relay/src/engine.rs`, `rust/relay/src/service.rs` |
 ## Team task identity is stable across attempts, and only the current generation commits
 
 **Context:** Work order 02B (#855) needs recovery, checkpoints, snapshots and lead-replacement notices (#879–#882) built on one foundation. Before #878 the native relay had no durable way to say which attempt was authorized after a retry or handoff, outcome was conflated with lifecycle status, and a late result from an old attempt could overwrite a successor because commit paths were bare updates. A lost connection also looked indistinguishable from a confirmed failure.
@@ -1106,6 +1107,7 @@ remain maintainer responsibilities.
 **Decision:** `Engine::admit` takes a task in and `Engine::change_state` is the only way to change its state. It knows which states can follow each other, writes the state and does all that follows. A task that ended cannot change again. `TaskData` can be read everywhere, but only `task_state.rs` can write it, so a second place does not compile.
 
 **Consequence:** Whatever must follow a change of state belongs in `change_state`. Only an end wakes the callers that wait, because they wait for the end. This also holds for a task that an update holds back: `wait_for_end` treats it as open until it is cancelled, refused or ended (#1076). Relay makes room by dropping the results that ended first, so a reader still finds a long task that has just ended. An entry in the stored queue is not a task yet: it keeps its own states in `intake_queue.rs`, and `Engine::cancel_stored` cancels it. Nothing waits across a restart, so `Journal::open` still records unfinished work as `interrupted` by itself.
+
 ## One command installs, updates and takes over the relay
 
 **Context:** Three shell scripts installed the relay, each with its own service text. None of them could replace a running relay, and a relay that was switched from Python had no way forward at all (#1066).
@@ -1121,3 +1123,11 @@ remain maintainer responsibilities.
 **Decision:** One function gives orders to launchd and systemd. Before it stops, starts or restarts a loaded service, it asks the service manager which file that service comes from. When that is not the file Relay read, it refuses and changes nothing. A debug build reaches no real service manager.
 
 **Consequence:** No caller can forget the proof. A service that was loaded from another path has to be removed by hand.
+
+## A relay that is stopped ends the workers that it started
+
+**Context:** On macOS a stopped relay left its workers running. They kept editing files and spending tokens, and the next relay showed their tasks as interrupted.
+
+**Decision:** On `SIGTERM` and `SIGINT` the relay starts no more work, sends `SIGKILL` to the process group of each worker that it started, and exits by the same signal. It waits at most one second for a worker that is just starting. It records nothing: the next start marks those tasks `interrupted`, as after a crash.
+
+**Consequence:** The relay stops only process groups that it started itself and still tracks. After a `SIGKILL` or a crash of the relay, a worker can still run on.

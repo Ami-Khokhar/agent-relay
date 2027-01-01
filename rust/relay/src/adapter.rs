@@ -12,6 +12,7 @@ use std::{
 };
 
 pub(crate) const LIMIT: usize = 1024 * 1024;
+const LAST_WORDS: usize = 4096;
 fn failed(s: &str) -> Value {
     json!({"status":"failed","output":"","error":s})
 }
@@ -267,7 +268,7 @@ pub fn run_observed<F: FnOnce(u32)>(
             return json!({"status":"cancelled","output":""});
         }
         if Instant::now() >= deadline {
-            return json!({"status":"timed_out","output":"","error":format!("Agent exceeded {timeout_ms} ms")});
+            return json!({"status":"timed_out","output":"","error":overrun(timeout_ms, &[])});
         }
         cmd = match wrapped {
             Ok(wrapped) => wrapped,
@@ -384,7 +385,7 @@ pub fn run_observed<F: FnOnce(u32)>(
     // Readers append to a shared buffer: a descendant outside the group can hold a
     // pipe open past the grace below, and what was already read must still be returned.
     let pump = |mut pipe: Box<dyn Read + Send>, budget: Arc<Mutex<(usize, bool)>>| {
-        let out = Arc::new(Mutex::new(Vec::new()));
+        let out = Arc::new(Mutex::new((Vec::new(), Vec::new())));
         let sink = out.clone();
         let reader = thread::spawn(move || {
             let mut buf = [0u8; 8192];
@@ -394,7 +395,10 @@ pub fn run_observed<F: FnOnce(u32)>(
                 }
                 let mut used = budget.lock().unwrap();
                 let take = n.min(LIMIT.saturating_sub(used.0));
-                sink.lock().unwrap().extend_from_slice(&buf[..take]);
+                let (kept, last) = &mut *sink.lock().unwrap();
+                kept.extend_from_slice(&buf[..take]);
+                last.extend_from_slice(&buf[..n]);
+                last.drain(..last.len().saturating_sub(LAST_WORDS));
                 used.0 += take;
                 used.1 |= take < n;
             }
@@ -423,15 +427,22 @@ pub fn run_observed<F: FnOnce(u32)>(
     while (!out_reader.is_finished() || !err_reader.is_finished()) && Instant::now() < wait_until {
         thread::sleep(Duration::from_millis(1));
     }
-    let stdout = String::from_utf8_lossy(&out.lock().unwrap())
-        .trim()
-        .to_string();
-    let stderr = String::from_utf8_lossy(&err.lock().unwrap())
-        .trim()
-        .to_string();
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
+    let (stdout, last_stdout) = {
+        let out = out.lock().unwrap();
+        (text(&out.0), text(&out.1))
+    };
+    let (stderr, last_stderr) = {
+        let err = err.lock().unwrap();
+        (text(&err.0), text(&err.1))
+    };
     let truncated = budget.lock().unwrap().1;
     let Some(status) = status else {
-        return json!({"status":if cancel.load(Ordering::SeqCst) {"cancelled"} else {"timed_out"},"output":stdout,"error":"Adapter stopped"});
+        if cancel.load(Ordering::SeqCst) {
+            return json!({"status":"cancelled","output":stdout,"error":"Adapter stopped"});
+        }
+        let error = overrun(timeout_ms, &[last_stdout, last_stderr]);
+        return json!({"status":"timed_out","output":stdout,"error":error,"outputTruncated":truncated});
     };
     if !status.success() {
         return json!({"status":"failed","output":stdout,"error":if stderr.is_empty() { format!("Adapter exited with {status}") } else { stderr }});
@@ -446,6 +457,12 @@ pub fn run_observed<F: FnOnce(u32)>(
         Ok(v) => response(v),
         Err(_) => failed("Adapter returned invalid JSON"),
     }
+}
+
+pub(crate) fn overrun(timeout_ms: u64, last_words: &[String]) -> String {
+    let mut error = vec![format!("Agent exceeded {timeout_ms} ms")];
+    error.extend(last_words.iter().filter(|words| !words.is_empty()).cloned());
+    error.join("\n")
 }
 
 fn pause_in_proportion_to(runtime: Duration) -> Duration {
