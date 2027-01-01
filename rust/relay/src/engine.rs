@@ -3137,6 +3137,8 @@ mod tests {
         assert_eq!(s.tasks.len(), 6);
         assert!(make_room(&mut s, 6));
         assert_eq!(ids(&s), ["1", "3", "4", "5"]);
+        assert!(make_room(&mut s, 4));
+        assert_eq!(ids(&s), ["1", "4", "5"]);
         assert!(make_room(&mut s, 3));
         assert_eq!(ids(&s), ["1", "5"]);
         assert!(!make_room(&mut s, 2));
