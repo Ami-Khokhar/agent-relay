@@ -243,11 +243,10 @@ impl Store {
     }
     pub fn allows(peer: &Value, permission: &str, project: Option<&str>) -> bool {
         let permitted = peer["permissions"].as_array().is_some_and(|rows| rows.iter().any(|v| v.as_str() == Some(permission)));
-        let scoped = match project {
-            None => true,
-            Some(project) => peer["projects"].as_array().is_some_and(|rows| rows.iter().any(|v| v.as_str() == Some(project))),
-        };
-        permitted && scoped
+        permitted && project.is_none_or(|project| Self::lists(peer, project))
+    }
+    pub fn lists(peer: &Value, project: &str) -> bool {
+        peer["projects"].as_array().is_some_and(|rows| rows.iter().any(|v| v.as_str() == Some(project)))
     }
 }
 
@@ -402,9 +401,9 @@ pub fn route_peer(method: &str, path: &str, body: &Value, auth_header: Option<&s
             } else if path == "/v1/peer/deliver" && method == "POST" {
                 crate::peer_delivery::deliver(&peer, body)
             } else if path == "/v1/peer/tasks" && method == "POST" {
-                crate::remote_tasks::accept_peer_task(engine, &peer, body)
+                crate::remote_tasks::shown_to(&peer, crate::remote_tasks::accept_peer_task(engine, &peer, body))
             } else if path == "/v1/peer/cancel" && method == "POST" {
-                crate::remote_tasks::accept_cancel(engine, &peer, body)
+                crate::remote_tasks::shown_to(&peer, crate::remote_tasks::accept_cancel(engine, &peer, body))
             } else if path == "/v1/peer/events" && method == "POST" {
                 let project = body.get("projectId").and_then(Value::as_str);
                 if !Store::allows(&peer, "events.read", project) {

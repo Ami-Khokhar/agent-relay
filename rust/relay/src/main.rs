@@ -43,6 +43,7 @@ mod output_store;
 mod owner_tools;
 mod preferences;
 mod preferences_cli;
+mod project_folders;
 mod project_participants;
 mod projects;
 mod release_activation;

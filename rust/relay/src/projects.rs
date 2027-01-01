@@ -8,7 +8,6 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -19,7 +18,7 @@ fn err(status: u16, code: &str) -> (u16, Value) {
     (status, json!({"error": code}))
 }
 
-fn now() -> Result<f64, (u16, Value)> {
+pub(crate) fn now() -> Result<f64, (u16, Value)> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
@@ -36,24 +35,19 @@ pub(crate) fn open_database(state: &Path, create: bool) -> Result<Option<Connect
             .map(Some)
             .map_err(|_| err(500, "project_store_unavailable"));
     }
-    std::fs::create_dir_all(state).map_err(|_| err(500, "project_store_unavailable"))?;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
-        .map_err(|_| err(500, "project_store_unavailable"))?;
-    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
-        return Err(err(500, "project_store_unavailable"));
-    }
-    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    open_for_write(state, Duration::from_secs(10)).map(Some)
+}
+
+pub(crate) fn open_for_write(state: &Path, wait: Duration) -> Result<Connection, (u16, Value)> {
+    let path = crate::team_db::create_private(state).map_err(|_| err(500, "project_store_unavailable"))?;
     let db = crate::team_db::open_write(&path).map_err(|_| err(500, "project_store_unavailable"))?;
-    db.execute_batch(include_str!("team_schema.sql"))
+    db.busy_timeout(wait)
+        .and_then(|_| db.execute_batch("BEGIN IMMEDIATE"))
+        .and_then(|_| db.execute_batch(include_str!("team_schema.sql")))
         .and_then(|_| ensure_schema(&db))
+        .and_then(|_| db.execute_batch("COMMIT"))
         .map_err(|_| err(500, "project_store_unavailable"))?;
-    Ok(Some(db))
+    Ok(db)
 }
 
 /// Flat project IDs already present in the event and peer stores stay
@@ -92,7 +86,7 @@ fn legacy_ids(state: &Path) -> Vec<String> {
     ids.into_iter().collect()
 }
 
-fn table_exists(db: &Connection, table: &str) -> bool {
+pub(crate) fn table_exists(db: &Connection, table: &str) -> bool {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
         [table],
@@ -108,7 +102,11 @@ fn ensure_schema(db: &Connection) -> rusqlite::Result<()> {
             name TEXT NOT NULL, parent_id TEXT,
             created REAL NOT NULL, updated REAL NOT NULL);
          CREATE INDEX IF NOT EXISTS projects_owner_path ON projects(owner, parent_id, name, id);
-         CREATE INDEX IF NOT EXISTS projects_parent ON projects(parent_id, name, id);",
+         CREATE INDEX IF NOT EXISTS projects_parent ON projects(parent_id, name, id);
+         CREATE TABLE IF NOT EXISTS project_folders(
+            path TEXT PRIMARY KEY, project_id TEXT NOT NULL, created REAL NOT NULL);
+         CREATE TABLE IF NOT EXISTS run_projects(
+            run_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, from_source INTEGER NOT NULL);",
     )
 }
 
@@ -116,7 +114,7 @@ fn valid_id(value: &str) -> bool {
     !value.is_empty() && value.len() <= 128 && !value.contains('/')
 }
 
-fn valid_name(value: &str) -> Option<String> {
+pub(crate) fn valid_name(value: &str) -> Option<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() || trimmed.chars().count() > 200 || trimmed.chars().any(char::is_control) {
         return None;
@@ -131,13 +129,14 @@ struct Project {
     parent_id: Option<String>,
     created: f64,
     updated: f64,
+    folders: Vec<String>,
     legacy: bool,
 }
 
 fn with_legacy(mut all: Vec<Project>, state: &Path) -> Vec<Project> {
     for id in legacy_ids(state) {
         if !all.iter().any(|p| p.id == id) {
-            all.push(Project { name: id.clone(), id, parent_id: None, created: 0.0, updated: 0.0, legacy: true });
+            all.push(Project { name: id.clone(), id, parent_id: None, created: 0.0, updated: 0.0, folders: Vec::new(), legacy: true });
         }
     }
     all
@@ -154,10 +153,36 @@ fn load_all(db: &Connection, owner: &str) -> Result<Vec<Project>, rusqlite::Erro
             parent_id: r.get(2)?,
             created: r.get(3)?,
             updated: r.get(4)?,
+            folders: Vec::new(),
             legacy: false,
         })
     })?;
-    rows.collect()
+    let mut all: Vec<Project> = rows.collect::<Result<_, _>>()?;
+    if table_exists(db, "project_folders") {
+        let mut folders: HashMap<String, Vec<String>> = HashMap::new();
+        let mut stmt = db.prepare("SELECT project_id,path FROM project_folders ORDER BY path")?;
+        for row in stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
+            let (project, path) = row?;
+            folders.entry(project).or_default().push(path);
+        }
+        for project in &mut all {
+            project.folders = folders.remove(&project.id).unwrap_or_default();
+        }
+    }
+    Ok(all)
+}
+
+pub(crate) fn new_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+pub(crate) fn insert(db: &Connection, id: &str, name: &str, parent: Option<&str>) -> Result<(), (u16, Value)> {
+    db.execute(
+        "INSERT INTO projects(id,owner,name,parent_id,created,updated) VALUES(?1,?2,?3,?4,?5,?5)",
+        params![id, OWNER, name, parent, now()?],
+    )
+    .map_err(|_| err(500, "project_store_unavailable"))?;
+    Ok(())
 }
 
 fn view(project: &Project, all: &[Project]) -> Value {
@@ -178,7 +203,7 @@ fn view(project: &Project, all: &[Project]) -> Value {
     ids.reverse();
     json!({
         "id": project.id, "name": project.name, "parentId": project.parent_id,
-        "path": names.join(" / "), "pathIds": ids, "legacy": project.legacy,
+        "path": names.join(" / "), "pathIds": ids, "folders": project.folders, "legacy": project.legacy,
         "createdAt": if project.legacy { Value::Null } else { json!(project.created) },
         "updatedAt": if project.legacy { Value::Null } else { json!(project.updated) },
     })
@@ -207,7 +232,7 @@ fn list(state: &Path) -> (u16, Value) {
     (200, json!({"projects": projects}))
 }
 
-fn read(id: &str, state: &Path) -> (u16, Value) {
+pub(crate) fn read(id: &str, state: &Path) -> (u16, Value) {
     if !valid_id(id) {
         return err(404, "project_not_found");
     }
@@ -284,7 +309,7 @@ fn create(body: &Value, state: &Path) -> (u16, Value) {
         return err(400, "invalid_request");
     };
     let id = match obj.get("id") {
-        None | Some(Value::Null) => uuid::Uuid::new_v4().simple().to_string(),
+        None | Some(Value::Null) => new_id(),
         Some(Value::String(id)) if valid_id(id) => id.clone(),
         Some(_) => return err(400, "invalid_request"),
     };
@@ -308,12 +333,7 @@ fn create(body: &Value, state: &Path) -> (u16, Value) {
         if let Some(parent_id) = parent.as_deref() {
             require_parent(&db, state, parent_id)?;
         }
-        let t = now()?;
-        db.execute(
-            "INSERT INTO projects(id,owner,name,parent_id,created,updated) VALUES(?1,?2,?3,?4,?5,?5)",
-            params![id, OWNER, name, parent, t],
-        )
-        .map_err(|_| err(500, "project_store_unavailable"))?;
+        insert(&db, &id, &name, parent.as_deref())?;
         let all = with_legacy(load_all(&db, OWNER).map_err(|_| err(500, "internal_error"))?, state);
         let created = all
             .iter()
@@ -330,7 +350,7 @@ fn update(id: &str, body: &Value, state: &Path) -> (u16, Value) {
     let Some(obj) = body.as_object() else {
         return err(400, "invalid_request");
     };
-    if obj.is_empty() || obj.keys().any(|k| !["name", "parentId"].contains(&k.as_str())) {
+    if obj.is_empty() || obj.keys().any(|k| !["name", "parentId", "folder"].contains(&k.as_str())) {
         return err(400, "invalid_request");
     }
     let name = match obj.get("name") {
@@ -343,6 +363,13 @@ fn update(id: &str, body: &Value, state: &Path) -> (u16, Value) {
     let parent = match parent_field(obj.get("parentId")) {
         Ok(value) => value,
         Err(e) => return e,
+    };
+    let folder = match obj.get("folder") {
+        None => None,
+        Some(value) => match value.as_str().map(Path::new).filter(|folder| folder.is_absolute() && folder.is_dir()).and_then(|folder| folder.canonicalize().ok()) {
+            Some(folder) => Some(folder),
+            None => return (400, json!({"error":"invalid_folder","message":"folder must be the absolute path of an existing folder"})),
+        },
     };
     let exists = state.join("teams.sqlite3").exists();
     if !exists {
@@ -365,6 +392,7 @@ fn update(id: &str, body: &Value, state: &Path) -> (u16, Value) {
                         parent_id: r.get(2)?,
                         created: r.get(3)?,
                         updated: r.get(4)?,
+                        folders: Vec::new(),
                         legacy: false,
                     })
                 },
@@ -411,6 +439,9 @@ fn update(id: &str, body: &Value, state: &Path) -> (u16, Value) {
             .map_err(|_| err(500, "project_store_unavailable"))?;
         if changed != 1 {
             return Err(err(404, "project_not_found"));
+        }
+        if let Some(folder) = &folder {
+            crate::project_folders::assign(&db, folder, id)?;
         }
         let all = with_legacy(load_all(&db, OWNER).map_err(|_| err(500, "internal_error"))?, state);
         let updated = all

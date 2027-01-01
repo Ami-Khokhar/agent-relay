@@ -1,5 +1,11 @@
 use rusqlite::{Connection, OpenFlags};
-use std::{path::Path, time::Duration};
+use std::{
+    fs::{self, OpenOptions, Permissions},
+    io::{Error, ErrorKind},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 const SECONDARY_INDEXES: &[(&str, &str, &[&str], &str)] = &[
     (
@@ -44,6 +50,17 @@ fn open(path: impl AsRef<Path>, mode: OpenFlags) -> rusqlite::Result<Connection>
     let db = Connection::open_with_flags(path, mode | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
     db.busy_timeout(Duration::from_secs(10))?;
     Ok(db)
+}
+
+pub(crate) fn create_private(state: &Path) -> std::io::Result<PathBuf> {
+    fs::create_dir_all(state)?;
+    let path = state.join("teams.sqlite3");
+    match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path) {
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e),
+        _ if !path.symlink_metadata()?.is_file() => return Err(Error::other("invalid database")),
+        _ => fs::set_permissions(&path, Permissions::from_mode(0o600))?,
+    }
+    Ok(path)
 }
 
 pub fn open_read(path: impl AsRef<Path>) -> rusqlite::Result<Connection> {

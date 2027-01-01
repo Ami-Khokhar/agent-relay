@@ -179,7 +179,13 @@ fn member_project(state: &Path, token: &str, project_id: &str) -> (u16, Value) {
     let Some((scoped_project, _)) = token_scope(&db, token) else { return err(403, "forbidden"); };
     if scoped_project != project_id || !project_exists(state, project_id) { return err(403, "forbidden"); }
     let (code, body) = crate::projects::route("GET", &format!("/v1/projects/{project_id}"), &json!({}), true, state);
-    if code == 200 { (200, body) } else { err(403, "forbidden") }
+    if code == 200 { (200, json!({"project": without_folders(&body)})) } else { err(403, "forbidden") }
+}
+
+fn without_folders(body: &Value) -> Value {
+    let mut project = body["project"].clone();
+    if let Some(fields) = project.as_object_mut() { fields.remove("folders"); }
+    project
 }
 
 fn member_list(state: &Path, token: &str) -> (u16, Value) {
@@ -187,7 +193,7 @@ fn member_list(state: &Path, token: &str) -> (u16, Value) {
     let Some((project, participant_id)) = token_scope(&db, token) else { return err(403, "forbidden"); };
     let (code, body) = crate::projects::route("GET", &format!("/v1/projects/{project}"), &json!({}), true, state);
     if code != 200 { return err(403, "forbidden"); }
-    (200, json!({"projects":[body["project"]],"participantId":participant_id}))
+    (200, json!({"projects":[without_folders(&body)],"participantId":participant_id}))
 }
 
 fn member_inbox(state: &Path, token: &str, project_id: &str) -> (u16, Value) {

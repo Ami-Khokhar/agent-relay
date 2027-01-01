@@ -63,7 +63,7 @@ JSON (object keys recursively sorted, array order preserved, UTF-8) over
 exactly these meaningful fields when present: `agentId`, `input`,
 `sessionId`, `timeoutMs`, `notify`, `urgency`, `readOnly`, `parentTaskId`,
 `rootTaskId`, `teamId`, `participantId`, `assignmentId`, `attemptId`,
-`workflowId`, `stepId`, `cwd`, `workspace`, `depth`, `options`.
+`workflowId`, `stepId`, `cwd`, `workspace`, `depth`, `options`, `projectId`.
 `cwd`/`workspace` are normalized (canonical path when it exists, trailing
 slashes stripped otherwise). Excluded by omission: `waitMs`, `requestId`,
 submission timestamps, retry counters and headers. No semantic similarity:

@@ -69,6 +69,7 @@ pub struct Engine {
     intake_drain_lock: Mutex<()>,
     readiness: crate::readiness::Readiness,
     output_store: Arc<crate::output_store::OutputStore>,
+    projects: crate::project_folders::ProjectFolders,
 }
 /// Keeps a session idle while a resume is dispatched into it. Its tasks are admitted
 /// but stay queued, so no lock is held across the adapter call and other sessions run.
@@ -960,6 +961,12 @@ impl Engine {
         let workspace = entry_workspace(entry, &request);
         let session_scope = request["sessionId"].as_str().map(str::to_owned);
         let policy = crate::preferences::resolved(workspace.as_deref(), session_scope.as_deref(), data["parentTaskId"].as_str()).ok().flatten();
+        if data.get("projectId").is_none() {
+            let folder = data["cwd"].as_str().or(workspace.as_deref().filter(|_| !entry.submitter_id.starts_with("worker:")));
+            if let Some(project) = folder.and_then(|folder| self.projects.of_folder(folder.as_ref())) {
+                data["projectId"] = json!(project);
+            }
+        }
         let mut s = self.state.lock().unwrap();
         if s.tasks.contains_key(&entry.task_id) { return Ok(true); }
         // Cancellation holds the state lock too, so it finds either this entry or the task.
@@ -1099,6 +1106,7 @@ impl Engine {
             state_dir: state_dir.to_owned(),
             readiness: crate::readiness::Readiness::from_env(),
             output_store,
+            projects: crate::project_folders::ProjectFolders::new(state_dir),
         }))
     }
     pub fn output_store(&self) -> Arc<crate::output_store::OutputStore> {
@@ -1743,6 +1751,7 @@ impl Engine {
                         "notify",
                         "urgency",
                         "inputReferences",
+                        "projectId",
                     ]
                     .contains(&k.as_str())
                     && !pinned(k)
@@ -1803,6 +1812,15 @@ impl Engine {
             if let Some(parent) = worker_id.as_ref() {
                 if body.get("parentTaskId").is_some() && body["parentTaskId"] != *parent {
                     return (403, json!({"error":"forbidden"}));
+                }
+            }
+            if let Some(project) = body.get("projectId") {
+                if worker_id.is_some() {
+                    return (403, json!({"error":"forbidden"}));
+                }
+                let (status, answer) = crate::projects::read(project.as_str().unwrap_or(""), &self.state_dir);
+                if status != 200 {
+                    return (status, answer);
                 }
             }
             for key in ["sessionId", "requestId"] {
@@ -1935,6 +1953,15 @@ impl Engine {
                     return (400, json!({"error":"invalid_wait"}));
                 }
             }
+            let takes_parent_project = worker_id.is_some() && cwd.is_none();
+            let folder = cwd.as_deref().or_else(|| entry["cwd"].as_str()).map(std::path::Path::new);
+            let project = match context {
+                _ if body.get("projectId").is_some() => body["projectId"].as_str().map(str::to_owned),
+                _ if takes_parent_project => None,
+                RouteContext::Team(team) => self.projects.of_run(team.run, team.source_repo, folder),
+                RouteContext::Public if crate::update_gate::Gate::refusal(&self.update_gate.lock()).is_some() => None,
+                _ => folder.and_then(|folder| self.projects.of_folder(folder)),
+            };
             let admission = if matches!(context, RouteContext::Public) {
                 Some(self.update_gate.lock())
             } else {
@@ -1942,6 +1969,10 @@ impl Engine {
             };
             let mut s = self.state.lock().unwrap();
             let parent_scope = worker_id.as_ref().and_then(|id| s.tasks.get(id));
+            let project = match parent_scope.filter(|_| takes_parent_project) {
+                Some(parent) => parent.data["projectId"].as_str().map(str::to_owned),
+                None => project,
+            };
             let team_workspace = match context {
                 RouteContext::Team(team) => team
                     .source_repo
@@ -2126,6 +2157,9 @@ impl Engine {
             // The request keeps the caller's spelling for replays; the task runs in the real path.
             if let Some(cwd) = cwd {
                 data["cwd"] = json!(cwd);
+            }
+            if let Some(project) = project {
+                data["projectId"] = json!(project);
             }
             data["id"] = json!(id);
             if data.get("rootTaskId").is_none() {
@@ -2914,6 +2948,29 @@ mod tests {
         }
         drop(engine);
         std::fs::remove_dir_all(dir).ok();
+    }
+    #[test]
+    fn a_task_held_back_by_an_update_joins_its_project_when_it_starts() {
+        let root = crate::project_folders::tests::scratch("git init -q shop && mkdir plain");
+        let dir = root.join("state");
+        let journal = crate::journal::Journal::open(&dir).unwrap();
+        let agent = |id: &str, folder: &str| json!({"id":id,"type":"command","command":"/bin/true","cwd":root.join(folder)});
+        let engine = Engine::new(vec![agent("inside", "shop"), agent("outside", "plain")], journal, &dir).unwrap();
+        engine.update_gate.lock().barrier = Some(json!({"transactionId":"tx1"}));
+        let held: Vec<Value> = ["inside", "outside"]
+            .iter()
+            .map(|agent| engine.route("POST", "/v1/tasks", &BTreeMap::new(), json!({"agentId":agent,"input":"hi"}), None).1)
+            .collect();
+        assert!(held.iter().all(|task| task["durableQueued"] == true && task.get("projectId").is_none()), "{held:?}");
+        assert!(!dir.join("teams.sqlite3").exists(), "an update copies this store, so nothing may be added to it");
+        engine.update_gate.lock().barrier = None;
+        assert_eq!(engine.drain_intake(), 2);
+        let started = engine.task_snapshot();
+        let project = |task: &Value| started.iter().find(|t| t["id"] == task["id"]).unwrap()["projectId"].clone();
+        assert!(project(&held[0]).is_string());
+        assert!(project(&held[1]).is_null());
+        drop(engine);
+        std::fs::remove_dir_all(root).ok();
     }
     #[test]
     fn crash_after_transfer_commit_recovers_exactly_once() {

@@ -102,12 +102,17 @@ pub fn enqueue_local(event: &Value) {
     let Ok(list) = peers.list() else { return; };
     let Ok(guard) = store() else { return; };
     let Some(store) = guard.as_ref() else { return; };
+    let of_task = event["kind"].as_str().is_some_and(|kind| kind.starts_with("task."));
+    let required = event["projectId"].as_str().filter(|_| !of_task);
     for peer in list {
         if peer["revoked"] == true || peer["confirmed"] != true || peer["remoteConfirmed"] != true { continue; }
-        if !crate::peers::Store::allows(&peer, "events.read", event["projectId"].as_str()) { continue; }
-        // Task events carry no project, so a peer limited to projects gets only those of tasks it submitted.
-        if event["projectId"].is_null() && peer["projects"].as_array().is_some_and(|rows| !rows.is_empty()) && !submitted(&peer, event) { continue; }
-        if let Err(e) = store.enqueue(peer["deviceId"].as_str().unwrap_or(""), event) {
+        if !crate::peers::Store::allows(&peer, "events.read", required) { continue; }
+        if required.is_none() && peer["projects"].as_array().is_some_and(|rows| !rows.is_empty()) && !submitted(&peer, event) { continue; }
+        let mut event = event.clone();
+        if !event["projectId"].as_str().is_some_and(|project| crate::peers::Store::lists(&peer, project)) {
+            event["projectId"] = Value::Null;
+        }
+        if let Err(e) = store.enqueue(peer["deviceId"].as_str().unwrap_or(""), &event) {
             eprintln!("relay: outbound enqueue failed: {e}");
         }
     }

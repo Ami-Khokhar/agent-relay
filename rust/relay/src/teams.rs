@@ -179,6 +179,7 @@ fn snapshot_all(db: &Connection) -> Result<Vec<Value>, String> {
         "SELECT * FROM dispatch_provenance ORDER BY created,assignment_id,assignment_revision",
         raw_col,
     )?;
+    let mut projects = crate::project_folders::run_projects(db).map_err(|e| e.to_string())?;
 
     for run in &mut runs {
         let o = run.as_object_mut().unwrap();
@@ -188,6 +189,9 @@ fn snapshot_all(db: &Connection) -> Result<Vec<Value>, String> {
         o.insert("artifacts".into(), Value::Array(artifacts.remove(&id).unwrap_or_default()));
         o.insert("provenance".into(), Value::Array(provenance.remove(&id).unwrap_or_default()));
         o.insert("events".into(), Value::Array(events.remove(&id).unwrap_or_default()));
+        if let Some(project) = projects.remove(&id) {
+            o.insert("projectId".into(), json!(project));
+        }
     }
     Ok(runs)
 }
@@ -341,6 +345,9 @@ pub(crate) fn snapshot(db: &Connection, id: &str, full: bool) -> Result<Option<V
         o.insert("inbox".into(), Value::Object(inbox));
     }
     o.insert("events".into(), Value::Array(events));
+    if let Some((project, _)) = crate::project_folders::run_project(db, id).map_err(|e| e.to_string())? {
+        o.insert("projectId".into(), json!(project));
+    }
     Ok(Some(run))
 }
 

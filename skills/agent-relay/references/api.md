@@ -21,7 +21,7 @@ cannot use these routes.
 
 `GET /v1/history/tasks` returns `{ "tasks": [...], "nextCursor": ... }`.
 Filters are `taskId`, `rootTaskId`, `sessionId`, `agentId`, `workflowId`,
-`teamId`, and `status`, plus `limit` and `cursor`. Records contain execution metadata, not prompts, outputs,
+`teamId`, `projectId`, and `status`, plus `limit` and `cursor`. Records contain execution metadata, not prompts, outputs,
 or errors. `GET /v1/history/conversations` returns `{ "messages": [...],
 "nextCursor": ... }`; filters include `surface` (`team` or `artifact`),
 `teamId`, `slug`, `threadId`, `recipient`, and `unreadOnly`. Messages include
@@ -183,6 +183,7 @@ Body:
 | `requestId` | no | ≤128 chars; idempotency key scoped per agent. |
 | `timeoutMs` | no | Positive integer. Overrides the agent/global timeout; rejected if above `A2A_RELAY_MAX_TIMEOUT_MS`. |
 | `cwd` | no | Absolute or relative path. Must be inside the agent's `allowedRoots` (or equal to its `cwd`), else `400 cwd_not_allowed`; a path carrying a NUL, or one that cannot be expressed as filesystem bytes (an unpaired surrogate from a JSON escape), returns `400 invalid_cwd` with a message naming the malformed path. |
+| `projectId` | no | Project of the task, for the owner only. Leave it out: Relay finds the project from the folder. An unknown one returns `404 project_not_found`, and a worker that sends it gets `403 forbidden`. |
 | `waitMs` | no | Long-poll the submission itself, the way `GET /v1/tasks/:id?waitMs=` does. The relay checks it before it creates the task: a value that is not an integer from 1 to `A2A_RELAY_MAX_WAIT_MS` returns `400 invalid_wait` (message names the range and points at `GET /v1/tasks/:id?waitMs=`) and creates nothing. A valid wait then blocks: the call returns `200` with the task once it is terminal, or the current task with `waitExpired: true`, `waitedMs` and a `hint` when the wait elapses first. If the store drops the task before the waiter reads it — retention expired, or a new submission needed the room — the call answers `404 unknown_task` instead of a task copy, exactly as `GET /v1/tasks/:id` does. A submission without `waitMs` still returns `202` at once. It is not stored on the task. The check sits after the idempotent-replay decision: a replay (`requestId` matching a stored task with identical fields) ignores the wait and returns `200` with the stored task without waiting, because the wait is advisory and a replay creates nothing; a replay with changed fields still returns `409`. |
 | `options` | no | Object of option name to value string, for example `{"effort": "high"}`. Each name and value must be declared in the agent's registry `options`; the relay adds the args the owner mapped to them after the agent's `args` and before `input`. An undeclared name is `400 unknown_option`, an undeclared value `400 invalid_option_value`, a non-object or non-string value `400 invalid_options`. |
 | `readOnly` | no | `true` requires a run that cannot change files: the agent's `readOnly` profile args are added after its `args` and options and, when the profile sets `sandbox`, the run is wrapped in `sandbox-exec`. An agent without a profile (or whose sandbox needs macOS) returns `400 read_only_unsupported`; a sandboxed profile with no `cwd` on the task or agent returns `400 cwd_required`; a value that is not `true` or `false`, including `null`, returns `400 invalid_read_only`. For a `command` agent whose profile has `args` and no `inputSeparator`, an `input` that starts with `-` returns `400 invalid_input` (it could be read as an option that overrides the profile's args); the check reads the text the command receives, so a role that prepends its instructions makes such an input safe; with an `inputSeparator` the relay puts it before the input and any input is accepted. A `stdio` agent is not checked. The relay checks the task against the registry entry again when it dispatches a queued task, so a reload in between cannot turn a read-only task into an unenforced one: the task ends `failed` and its `error` starts with the code submission would have given (see "Task errors" below). Default `false`. |
@@ -209,6 +210,14 @@ OS access. Workers run as the relay owner's OS user and may be able to read the 
 token file or other same-user files. `http` adapters do not receive this local worker
 credential or MCP channel. Use trusted local workers or separate OS identities for
 isolation.
+
+### Projects
+
+Work joins a project by the folder it runs in. All worktrees of one git repository are one
+project, and Relay creates it with the name of the repository. A project gives no agent a right.
+`GET /v1/projects` lists projects with their `folders`. `PATCH /v1/projects/:id` with `name`
+renames one, and with `folder` (the absolute path of an existing folder) moves that folder to it.
+New work follows the move. Work that already joined keeps its project.
 
 ### `GET /v1/status`
 
@@ -617,6 +626,7 @@ to disable.
 | `createdAt` | always | ISO-8601. |
 | `timeoutMs` | always | Effective timeout. |
 | `cwd` | if set | Effective working directory for the task. |
+| `projectId` | if known | Project the task belongs to: that of its parent, its team run or its folder. |
 | `options` | if supplied | The option values the task chose, for example `{"effort": "high"}`. |
 | `readOnly` | if `true` | The task was submitted as read-only. |
 | `role` | if the agent carries a role | Role id of the entry that runs the task. |
@@ -639,6 +649,7 @@ to disable.
 | `name` | always | Submitted name, else `workflow`. |
 | `status` | always | Workflow status values. |
 | `sessionId` | always | Shared by every task the run starts. |
+| `projectId` | if known | Project of the first step that has one. |
 | `createdAt` / `startedAt` / `finishedAt` | as applicable | ISO-8601; `startedAt` and `finishedAt` are null until reached. |
 | `spec` | single run only | The document as submitted, without the internal dependency closure. |
 | `error` | failed/cancelled | Names the first failed step in document order, or the first skipped step when none failed; a failed step's short cause is appended after `: `. |

@@ -12,9 +12,13 @@ _Avoid_: broker, hub, orchestrator, server
 The person who runs the relay on their machine and holds final authority over its teams.
 _Avoid_: admin, operator, user, root
 
+**Project**:
+What people and agents work on together. Work joins it by the folder it runs in, and all worktrees of one repository are one project.
+_Avoid_: repository, folder, workspace, team run
+
 **Team run**:
 One durable record of a team working toward an objective, including its roster, assignments, communication, and outcome.
-_Avoid_: team, project, workspace, session
+_Avoid_: team, workspace, session
 
 **Lead**:
 The participant with authority to assign work, approve work requests, change scope, and close a team run.

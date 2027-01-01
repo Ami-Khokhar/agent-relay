@@ -156,6 +156,13 @@ pub fn accept_peer_task(engine: &std::sync::Arc<crate::engine::Engine>, peer: &V
     (status, task)
 }
 
+pub fn shown_to(peer: &Value, (status, mut task): (u16, Value)) -> (u16, Value) {
+    if let Some(fields) = task.as_object_mut() {
+        fields.retain(|key, value| key != "projectId" || value.as_str().is_some_and(|project| crate::peers::Store::lists(peer, project)));
+    }
+    (status, task)
+}
+
 fn recorded_events(task_id: &str) -> Vec<Value> {
     let events = crate::events::store().and_then(|guard| guard.as_ref().map_or(Ok(vec![]), |s| s.for_task(task_id)));
     events.unwrap_or_else(|e| {

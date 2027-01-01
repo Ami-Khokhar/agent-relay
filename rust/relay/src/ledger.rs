@@ -12,7 +12,7 @@ const STATUSES: [&str; 7] = [
     "running",
     "timed_out",
 ];
-const FIELDS: [(&str, &str); 7] = [
+const FIELDS: [(&str, &str); 8] = [
     ("taskId", "id"),
     ("rootTaskId", "rootTaskId"),
     ("sessionId", "sessionId"),
@@ -20,6 +20,7 @@ const FIELDS: [(&str, &str); 7] = [
     ("workflowId", "workflowId"),
     ("teamId", "teamId"),
     ("status", "status"),
+    ("projectId", "projectId"),
 ];
 pub const CREATED_OR_EMPTY: &str = "COALESCE(createdAt, '')";
 
@@ -196,6 +197,7 @@ pub fn tasks_sql(
     args: &mut Vec<String>,
     cursor: Option<Vec<String>>,
     limit: usize,
+    records_projects: bool,
 ) -> String {
     if let Some(c) = cursor {
         let start_at_cursor = format!("{CREATED_OR_EMPTY} <= ?");
@@ -203,7 +205,8 @@ pub fn tasks_sql(
         clauses.push(format!("({start_at_cursor} AND {skip_cursor_row})"));
         args.extend([c[0].clone(), c[0].clone(), c[1].clone()]);
     }
-    let mut sql = "SELECT id, parentTaskId, rootTaskId, depth, sessionId, agentId, workflowId, stepId, teamId, assignmentId, participantId, status, createdAt, startedAt, finishedAt, runtimeMs, inputChars, outputChars, inputTokens, outputTokens FROM tasks".to_string();
+    let project = if records_projects { ", projectId" } else { "" };
+    let mut sql = format!("SELECT id, parentTaskId, rootTaskId, depth, sessionId, agentId, workflowId, stepId, teamId, assignmentId, participantId, status, createdAt, startedAt, finishedAt, runtimeMs, inputChars, outputChars, inputTokens, outputTokens{project} FROM tasks");
     if !clauses.is_empty() {
         sql.push_str(" WHERE ");
         sql.push_str(&clauses.join(" AND "));
@@ -300,7 +303,10 @@ pub fn query(kind: &str, filters: &BTreeMap<String, String>) -> Result<Value, St
         };
         return query_usage(&db, &where_sql, &args);
     }
-    let sql = tasks_sql(clauses, &mut args, cursor, limit);
+    let records_projects = db
+        .query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='projectId')", [], |r| r.get(0))
+        .map_err(|e| e.to_string())?;
+    let sql = tasks_sql(clauses, &mut args, cursor, limit, records_projects);
     let mut stmt = db.prepare(&sql).map_err(|e| e.to_string())?;
     let names: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
     let mut rows = stmt
@@ -390,7 +396,7 @@ mod tests {
     fn page_plan(path: &std::path::Path, cursor: Option<[&str; 2]>) -> String {
         let mut args = Vec::new();
         let cursor = cursor.map(|c| c.map(String::from).to_vec());
-        let sql = tasks_sql(Vec::new(), &mut args, cursor, 50);
+        let sql = tasks_sql(Vec::new(), &mut args, cursor, 50, false);
         let db = Connection::open(path).unwrap();
         let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         let steps = stmt

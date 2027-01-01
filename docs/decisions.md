@@ -130,6 +130,7 @@ Read the matching prose section below before changing the named paths.
 | D121 | accepted | ACP initialization uses a minimal stdio client over existing serde_json and trusts only advertised capabilities | `rust/relay/src/acp_client.rs`, `docs/acp/rust-sdk.md` |
 | D135 | accepted | The time limit stops new work, never the owner's answer | `rust/relay/src/team_wake.rs` |
 | D138 | accepted | Rust updates only a native package | `rust/relay/src/release_package_operations.rs` |
+| D150 | accepted | Work joins its project by the folder it runs in, and the project grants nothing | `rust/relay/src/project_folders.rs` |
 ## Team task identity is stable across attempts, and only the current generation commits
 
 **Context:** Work order 02B (#855) needs recovery, checkpoints, snapshots and lead-replacement notices (#879–#882) built on one foundation. Before #878 the native relay had no durable way to say which attempt was authorized after a retry or handoff, outcome was conflated with lifecycle status, and a late result from an old attempt could overwrite a successor because commit paths were bare updates. A lost connection also looked indistinguishable from a confirmed failure.
@@ -953,7 +954,7 @@ silently skip a required backup or bypass revocation checks.
 
 ## Local event subscriptions reuse the journal and stay on one machine
 
-Delegators already receive durable task outcomes, but observers had no scoped way to watch a task, workflow, team or project without polling. Native Relay now records runtime `task.*` events from journal transitions, auto-subscribes the submitting conversation for the task lifetime through final delivery, and accepts explicit owner subscriptions with session leases or opt-in persistence. Callers may publish only bounded `custom.*` events; payloads are stored as data and never executed, and no model is called. Runtime event IDs stay reserved, a reused custom event ID stays with its publisher, a worker can publish only into its own task scope, and a restart emits `task.interrupted` for tasks the journal recovers. Project subscriptions match events that carry `projectId`; tasks do not yet record a project. Consequence: a single machine needs no extra setup, existing outcome reads stay unchanged, and federation can later forward these same authorized event records.
+Delegators already receive durable task outcomes, but observers had no scoped way to watch a task, workflow, team or project without polling. Native Relay now records runtime `task.*` events from journal transitions, auto-subscribes the submitting conversation for the task lifetime through final delivery, and accepts explicit owner subscriptions with session leases or opt-in persistence. Callers may publish only bounded `custom.*` events; payloads are stored as data and never executed, and no model is called. Runtime event IDs stay reserved, a reused custom event ID stays with its publisher, a worker can publish only into its own task scope, and a restart emits `task.interrupted` for tasks the journal recovers. Project subscriptions match events that carry `projectId`; task events carry the project of their task (D150). Consequence: a single machine needs no extra setup, existing outcome reads stay unchanged, and federation can later forward these same authorized event records.
 
 ## Device trust uses owner-confirmed pairing and peer HMAC, not network location
 
@@ -1077,3 +1078,11 @@ remain maintainer responsibilities.
 **Decision:** Only the package updater stays. The 17 `agent-relay release` commands that inspect, approve, stage, drain, activate or recover a checkout are gone. This supersedes "Native release staging consumes shared consent", "Native drain rehearsal requires independent staged proof" and "Native source activation remains an internal primitive". The Python service keeps its own updater until that service is removed.
 
 **Consequence:** Rust cannot update a checkout. The Rust server still stays closed while a transaction of the Python updater is open. `recover-native` refuses such a transaction, changes nothing and, like `status-native`, names the Python command that finishes it.
+
+## Work joins its project by the folder it runs in, and the project grants nothing
+
+**Context:** #1064 needed work to belong to a project without anyone linking it. Relay knows the folder of each task before it starts.
+
+**Decision:** A child task that names no folder takes the project of its parent, and a team task takes that of its run. Otherwise the longest known project folder that contains the task's folder wins, then the main repository of the folder, which becomes a new project when it has none. A folder outside git has no project. `project_folders` maps folders to projects and `run_projects` maps runs to projects, both in `teams.sqlite3`. A run has its own table because an older Relay inserts into `runs` by position. History stores the project ID and never the folder (D001). The lookup runs before the engine lock with a limit of one second. When it fails, the task starts without a project and the log says why. The owner can name a project for a task and can move a folder. Work that already joined keeps its project.
+
+**Consequence:** A project sorts work and changes no permission, limit or policy. A paired device gets the same task events as before, and an event names its project only to a device that lists it.

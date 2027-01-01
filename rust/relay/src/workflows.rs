@@ -334,8 +334,10 @@ fn err(code: &str, message: &str) -> Value {
 }
 fn public(v: &Value, detail: bool, summary: bool) -> Value {
     let mut out = json!({"id":v["id"],"name":v.get("name").filter(|x| !x.is_null()).cloned().unwrap_or(json!("workflow")),"status":v["status"],"sessionId":v["sessionId"],"createdAt":v["createdAt"],"startedAt":v["startedAt"],"finishedAt":v["finishedAt"]});
-    if !v["error"].is_null() {
-        out["error"] = v["error"].clone();
+    for key in ["error", "projectId"] {
+        if !v[key].is_null() {
+            out[key] = v[key].clone();
+        }
     }
     let steps: Vec<Value> = v["steps"].as_array().into_iter().flatten().map(|s| {
         let mut x = json!({"id":s["id"],"agentId":s["agentId"],"needs":s.get("needs").cloned().unwrap_or(json!([])),"needsPolicy":s["needsPolicy"],"status":if s["status"] == "ready" { json!("pending") } else { s["status"].clone() },"attempts":s["attempts"],"startedAt":s["startedAt"],"finishedAt":s["finishedAt"]});

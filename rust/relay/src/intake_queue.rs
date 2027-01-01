@@ -14,7 +14,7 @@ const DEFAULT_MAX: usize = 1000;
 const DEFAULT_RETAIN_SECS: i64 = 7 * 24 * 3600;
 /// Meaningful request fields hashed into the fingerprint. Transport concerns
 /// (`waitMs`, `requestId`, timestamps, retry counters) are excluded by omission.
-pub(crate) const FINGERPRINT_FIELDS: [&str; 19] = ["agentId", "input", "sessionId", "timeoutMs", "notify", "urgency", "readOnly", "parentTaskId", "rootTaskId", "teamId", "participantId", "assignmentId", "attemptId", "workflowId", "stepId", "cwd", "workspace", "depth", "options"];
+pub(crate) const FINGERPRINT_FIELDS: [&str; 20] = ["agentId", "input", "sessionId", "timeoutMs", "notify", "urgency", "readOnly", "parentTaskId", "rootTaskId", "teamId", "participantId", "assignmentId", "attemptId", "workflowId", "stepId", "cwd", "workspace", "depth", "options", "projectId"];
 
 /// Compact JSON: object keys recursively sorted, array order preserved, UTF-8 out.
 pub(crate) fn canonical_json(value: &Value) -> String { let mut out = String::new(); write_canonical(value, &mut out); out }

@@ -52,7 +52,7 @@ fn looks_like_git_dir(path: &Path) -> bool {
 }
 
 /// The nearest sign of a repository at or above `directory`.
-fn git_entry(directory: &Path) -> Option<PathBuf> {
+pub(crate) fn git_entry(directory: &Path) -> Option<PathBuf> {
     directory.ancestors().find_map(|candidate| {
         let dot = candidate.join(".git");
         if dot.symlink_metadata().is_ok() {
@@ -80,7 +80,7 @@ fn trusted_git() -> Result<PathBuf, String> {
 
 /// What `git rev-parse arg` prints for `cwd`, as an absolute directory. It runs outside the
 /// sandbox, so it is a trusted git with none of the relay's environment but HOME.
-fn git_path(cwd: &Path, arg: &str, deadline: Instant) -> Result<PathBuf, String> {
+pub(crate) fn git_path(cwd: &Path, arg: &str, deadline: Instant) -> Result<PathBuf, String> {
     let timeout = GIT_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
     if timeout.is_zero() {
         return Err("the task's time ran out first".into());

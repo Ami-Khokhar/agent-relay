@@ -12,7 +12,7 @@ use std::{
     sync::Mutex,
 };
 
-const FIELDS: [&str; 23] = [
+const FIELDS: [&str; 24] = [
     "id",
     "parentTaskId",
     "rootTaskId",
@@ -36,6 +36,7 @@ const FIELDS: [&str; 23] = [
     "delegator",
     "notify",
     "urgency",
+    "projectId",
 ];
 
 pub const ALERT_WINDOW_SECONDS: f64 = 60.0;
@@ -152,6 +153,17 @@ impl Journal {
             db.execute_batch("ALTER TABLE tasks ADD COLUMN \"urgency\" TEXT;")
                 .map_err(|e| e.to_string())?;
         }
+        let has_project: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name='projectId')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if !has_project {
+            db.execute_batch("ALTER TABLE tasks ADD COLUMN \"projectId\" TEXT;")
+                .map_err(|e| e.to_string())?;
+        }
         let has_ack: bool = db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_outcomes') WHERE name='acknowledgedAt')",
@@ -218,6 +230,7 @@ impl Journal {
             "workflowId",
             "teamId",
             "status",
+            "projectId",
         ] {
             db.execute_batch(&format!(
                 "CREATE INDEX IF NOT EXISTS \"tasks_{field}_created\" ON tasks (\"{field}\", {} DESC, id DESC); DROP INDEX IF EXISTS \"tasks_{field}\";",
@@ -260,7 +273,7 @@ impl Journal {
         }
         let interrupted: Vec<(Value, String)> = {
             let mut stmt = db
-                .prepare("SELECT id, sessionId, workflowId, teamId, delegator FROM tasks WHERE status='interrupted' ORDER BY rowid")
+                .prepare("SELECT id, sessionId, workflowId, teamId, delegator, projectId FROM tasks WHERE status='interrupted' ORDER BY rowid")
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map([], |r| {
@@ -273,6 +286,7 @@ impl Journal {
                             "sessionId": r.get::<_, Option<String>>(1)?,
                             "workflowId": r.get::<_, Option<String>>(2)?,
                             "teamId": r.get::<_, Option<String>>(3)?,
+                            "projectId": r.get::<_, Option<String>>(5)?,
                         }),
                         delegator.unwrap_or_default(),
                     ))
@@ -392,7 +406,8 @@ impl Journal {
             .join(",");
         let sql = format!("INSERT INTO tasks ({columns}) VALUES ({}) ON CONFLICT(id) DO UPDATE SET {updates} WHERE tasks.status IN ('queued','running') AND NOT (tasks.status='running' AND excluded.status='queued')", vec!["?"; FIELDS.len()].join(","));
         let _ = status;
-        db.execute(&sql, params_from_iter(row.iter()))
+        db.prepare_cached(&sql)
+            .and_then(|mut stmt| stmt.execute(params_from_iter(row.iter())))
             .map_err(|e| e.to_string())?;
         let stored: Option<StoredTask> = db
             .query_row(
@@ -1221,7 +1236,7 @@ mod tests {
     fn filtered_page_plan(db: &Connection, field: &str, cursor: Option<[&str; 2]>) -> String {
         let mut args = vec!["value".to_string()];
         let cursor = cursor.map(|c| c.map(String::from).to_vec());
-        let sql = crate::ledger::tasks_sql(vec![format!("\"{field}\" = ?")], &mut args, cursor, 50);
+        let sql = crate::ledger::tasks_sql(vec![format!("\"{field}\" = ?")], &mut args, cursor, 50, false);
         let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         let steps = stmt
             .query_map(rusqlite::params_from_iter(args.iter()), |r| r.get(3))
@@ -1246,7 +1261,7 @@ mod tests {
         }
         let j = Journal::open(&p).unwrap();
         let db = j.db.lock().unwrap();
-        for field in ["rootTaskId", "sessionId", "agentId", "workflowId", "teamId", "status"] {
+        for field in ["rootTaskId", "sessionId", "agentId", "workflowId", "teamId", "status", "projectId"] {
             let index = format!("SEARCH tasks USING INDEX tasks_{field}_created");
             assert_eq!(filtered_page_plan(&db, field, None), format!("{index} ({field}=?)"));
             for created in ["", "2026-01-01T00:00:00Z"] {

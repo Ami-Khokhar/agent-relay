@@ -314,6 +314,7 @@ pub fn run(engine: Arc<Engine>, run: Arc<Mutex<Value>>) {
                     .unwrap_or_else(|| vec![Value::Null]);
                 let mut ids = Vec::new();
                 let mut error = None;
+                let mut project = Value::Null;
                 for (index, item) in items.iter().enumerate() {
                     {
                         let current = run.lock().unwrap();
@@ -361,12 +362,18 @@ pub fn run(engine: Arc<Engine>, run: Arc<Mutex<Value>>) {
                         break;
                     }
                     ids.push(result["id"].clone());
+                    if project.is_null() {
+                        project = result["projectId"].clone();
+                    }
                 }
                 if error.is_some() {
                     cancel(&engine, &ids);
                 }
                 let cancel_ids = ids.clone();
                 let accepted = save(&run, |v| {
+                    if v["projectId"].is_null() {
+                        v["projectId"] = project;
+                    }
                     let s = &mut v["steps"][i];
                     if s["startedAt"].is_null() {
                         s["startedAt"] = json!(stamp());

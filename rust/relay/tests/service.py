@@ -13,7 +13,7 @@ from peers import DeviceTrustTest
 from delivery_peers import DurableDeliveryTest
 from remote_tasks import RemoteTaskTest
 from workspace import WorkspaceTest
-from projects import ProjectsTest
+from projects import ProjectFoldersTest, ProjectsTest
 from project_participants import ProjectParticipantsTest
 import base64
 import json
@@ -2953,8 +2953,8 @@ print(json.dumps({"protocolVersion": "relay.adapter/v1", "status": "completed", 
         try:
             rows = {row['id']: row for row in ledger.tasks({})['tasks']}
             self.assertEqual(set(rows), {'python-root', 'python-child', created['id']})
-            self.assertEqual(rows['python-root'], root)
-            self.assertEqual(rows['python-child'], child)
+            self.assertEqual({**rows['python-root'], 'projectId': None}, root)
+            self.assertEqual({**rows['python-child'], 'projectId': None}, child)
             native = rows[created['id']]
             self.assertEqual(native['status'], 'completed')
             self.assertEqual(native['agentId'], 'echo')
