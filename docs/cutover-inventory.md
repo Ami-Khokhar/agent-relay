@@ -19,7 +19,6 @@ moves without this document changing with it.
   `~/.local/bin/agent-relay` wrapper for `src/cli.py`.
 - **Rust replacement:** `agent-relay serve` runs the daemon by hand.
   `scripts/install-native-service.sh` (section 2) installs it as a service.
-  `agent-relay release inspect-native-service` checks that definition.
 - **State location:** checkout `${AGENT_RELAY_DIR:-~/.local/share/agent-relay}`;
   relay state `${AGENT_RELAY_STATE_DIR:-~/.local/state/agent-relay}`;
   token `~/.config/agent-relay/token`; registry
@@ -94,19 +93,17 @@ moves without this document changing with it.
   when code changed, and waits while tasks are active or queued. The separate
   release flow is
   `python3 src/safe_update.py inspect|approve|consume|stage|drain|prepare-activation|activate|status|recover|recover-abort`.
-- **Rust replacement:** `agent-relay release`. For a checkout install:
-  `inspect`, `approve`, `stage`, `rehearse-drain`, `prepare`, `activate`,
-  `status`, `recover`, `recover-abort`. For a native package:
-  `prepare-native`, `apply-native`, `status-native`, `recover-native`. Signed
-  notices: `updates`, `notice`, `approve-release`, `updates-enable`,
-  `updates-disable`.
+- **Rust replacement:** `agent-relay release`, for a native package only:
+  `download`, `install`, `prepare-native`, `apply-native`, `status-native`,
+  `recover-native`. Signed notices: `check`, `updates`, `notice`,
+  `approve-release`, `updates-enable`, `updates-disable`.
 - **State location:** `update.sh` writes `.git/agent-relay-pending-restart` and
-  `.git/agent-relay-update-status.json` in the checkout. The checkout release
-  flows keep consent, journal and staging under
+  `.git/agent-relay-update-status.json` in the checkout. The Python release
+  flow keeps consent, journal and staging under
   `${XDG_STATE_HOME:-~/.local/state}/agent-relay`. A native install keeps its
   notice store and package update records with the service state.
 - **Missing behavior:** there is no one-command "pull main and restart when
-  idle", and nothing that bootstraps a missing checkout. The Rust flows are
+  idle", and nothing that bootstraps or updates a checkout. The Rust flow is
   release based. No production signing key is compiled in
   (`PRODUCTION_PUBLIC_KEYS` is empty), so every signed release record is
   rejected.

@@ -128,7 +128,7 @@ pub(crate) fn restart(home: &Path, binary: &Path, receipt: &Value) -> Result<(),
     let systemd = receipt["kind"] == "systemd";
     let manager = crate::release_native_restart::manager_for(systemd)?;
     restart_with(home, binary, receipt, |args| {
-        crate::release_service::run(&manager, args, None, systemd).map(|_| ())
+        crate::release_native_restart::run(&manager, args, systemd)
     })
 }
 

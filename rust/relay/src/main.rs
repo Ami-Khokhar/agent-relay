@@ -45,41 +45,25 @@ mod preferences;
 mod preferences_cli;
 mod project_participants;
 mod projects;
-mod release_abort;
 mod release_activation;
-mod release_checkout;
 mod release_consent;
 mod release_coordinator;
-mod release_definition;
 mod pressure;
 mod release_discovery;
 mod release_download;
-mod release_drain;
 mod release_identity;
-mod release_inventory;
 mod release_manifest;
-#[allow(dead_code)]
 pub(crate) mod release_metadata;
-#[allow(dead_code)]
 pub(crate) mod release_verify;
-#[allow(dead_code)]
 mod release_native_restart;
 mod release_native_service;
 mod release_notices;
-mod release_operations;
 mod release_package_operations;
-#[allow(dead_code)]
 mod release_package_files;
-#[allow(dead_code)]
 mod release_package_swap;
-mod release_prepare;
 mod release_proof;
-mod release_receipt;
-mod release_running;
 mod release_schema;
-mod release_service;
 mod release_snapshot;
-mod release_stage;
 mod release_status;
 mod release_transition;
 mod readiness;
@@ -190,21 +174,6 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum Release {
-    InspectNativeService,
-    CheckRunning,
-    Activate {
-        #[arg(long)]
-        transaction_id: String,
-        #[arg(long)]
-        installation: std::path::PathBuf,
-    },
-    Recover {
-        transaction_id: String,
-    },
-    RecoverAbort {
-        transaction_id: String,
-    },
-    Status,
     /// Fetch the approved release package, ready for prepare-native
     Download,
     /// Download, prepare and apply the approved release
@@ -236,77 +205,9 @@ enum Release {
         #[arg(long, default_value_t = 120)]
         wait_seconds: u64,
     },
-    Prepare {
-        #[arg(long)]
-        stage: std::path::PathBuf,
-        #[arg(long)]
-        installation: std::path::PathBuf,
-        #[arg(long)]
-        tag: String,
-    },
-    RehearseDrain {
-        #[arg(long)]
-        stage: std::path::PathBuf,
-        #[arg(long)]
-        installation: std::path::PathBuf,
-        #[arg(long)]
-        transaction_id: Option<String>,
-    },
-    Stage {
-        #[arg(long)]
-        tag: String,
-        #[arg(long)]
-        installation: std::path::PathBuf,
-    },
-    Approve {
-        #[arg(long)]
-        tag: String,
-        #[arg(long)]
-        installation: std::path::PathBuf,
-    },
-    Inspect {
-        #[arg(long)]
-        tag: String,
-    },
-    VerifyInventory {
-        #[arg(long)]
-        stage: std::path::PathBuf,
-        #[arg(long)]
-        tag: String,
-        #[arg(long)]
-        commit: String,
-    },
-    ValidateManifest {
-        #[arg(long)]
-        tag: String,
-        #[arg(long)]
-        commit: String,
-    },
-    VerifyReceipt {
-        #[arg(long)]
-        stage: std::path::PathBuf,
-    },
-    VerifyStage {
-        #[arg(long)]
-        stage: std::path::PathBuf,
-        #[arg(long)]
-        commit: String,
-        #[arg(long)]
-        tag: String,
-    },
-    InspectCheckout {
-        #[arg(long)]
-        installation: std::path::PathBuf,
-    },
     Check {
         #[arg(long)]
         installed: Option<String>,
-        #[arg(long)]
-        include_prereleases: bool,
-    },
-    Discover {
-        #[arg(long)]
-        installed: String,
         #[arg(long)]
         include_prereleases: bool,
     },
@@ -583,7 +484,7 @@ fn run() -> Result<(), String> {
             e.exit()
         }
     };
-    run_with(cli, release_discovery::fetch_releases, print_value)
+    run_with(cli)
 }
 fn check_release(
     installed: &str,
@@ -597,14 +498,10 @@ fn check_release(
 fn release_check_installed(installed: Option<String>) -> Result<String, String> {
     installed.map_or_else(|| owner_tools::installed_version().map(str::to_owned), Ok)
 }
-fn run_with(
-    c: Cli,
-    fetch: impl FnOnce() -> Result<Value, String>,
-    output: impl FnOnce(&Value, bool),
-) -> Result<(), String> {
+fn run_with(c: Cli) -> Result<(), String> {
     let (value, pretty) = match c.command {
         Command::Team(team) => {
-            output(&team.run()?, false);
+            print_value(&team.run()?, false);
             return Ok(());
         }
         Command::Info => {
@@ -619,73 +516,6 @@ fn run_with(
                 .ok_or_else(|| format!("unknown agent: {agent_id}"))?;
             println!("{}", doorway_pin::pin(agent, &cwd)?.0);
             return Ok(());
-        }
-        Command::Release {
-            action: Release::Recover { transaction_id },
-        } => {
-            owner()?;
-            (release_operations::recover(&transaction_id)?, false)
-        }
-        Command::Release {
-            action:
-                Release::Activate {
-                    transaction_id,
-                    installation,
-                },
-        } => {
-            owner()?;
-            if transaction_id.is_empty()
-                || transaction_id.len() > 128
-                || !transaction_id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_.~-".contains(&b))
-            {
-                return Err("invalid transaction ID".into());
-            }
-            let state = release_consent::state_dir()?;
-            let mut operations = release_operations::ReleaseOperations::new(
-                &state,
-                &installation,
-                std::time::Duration::from_secs(120),
-            )?;
-            match release_coordinator::activate(&mut operations, &transaction_id)? {
-                release_coordinator::Outcome::Activated => (
-                    json!({"transactionId":transaction_id,"phase":"activated"}),
-                    false,
-                ),
-                release_coordinator::Outcome::RolledBack => {
-                    return Err(
-                        "activation failed; the prior revision was restored and admission reopened"
-                            .into(),
-                    )
-                }
-            }
-        }
-        Command::Release {
-            action: Release::RecoverAbort { transaction_id },
-        } => {
-            owner()?;
-            (release_abort::abort(&transaction_id)?, false)
-        }
-        Command::Release {
-            action:
-                Release::Prepare {
-                    stage,
-                    installation,
-                    tag,
-                },
-        } => {
-            owner()?;
-            (
-                release_prepare::prepare(&stage, &installation, &tag)?,
-                false,
-            )
-        }
-        Command::Release {
-            action: Release::Status,
-        } => {
-            owner()?;
-            (release_status::status()?, false)
         }
         Command::Release {
             action: Release::Download,
@@ -736,109 +566,6 @@ fn run_with(
         }
         Command::Release {
             action:
-                Release::RehearseDrain {
-                    stage,
-                    installation,
-                    transaction_id,
-                },
-        } => {
-            owner()?;
-            (
-                release_drain::rehearse(io::stdin().lock(), &stage, &installation, transaction_id)?,
-                false,
-            )
-        }
-        Command::Release {
-            action: Release::Stage { tag, installation },
-        } => {
-            owner()?;
-            (
-                {
-                    let receipt = release_stage::stage(&tag, &installation)?;
-                    json!({"tag": tag, "commit": receipt["identity"]["commit"], "stage": receipt["stage"]})
-                },
-                false,
-            )
-        }
-        Command::Release {
-            action: Release::Approve { tag, installation },
-        } => {
-            owner()?;
-            return release_consent::approve(&tag, &installation);
-        }
-        Command::Release {
-            action: Release::Inspect { tag },
-        } => {
-            owner()?;
-            (release_identity::inspect(&tag)?, false)
-        }
-        Command::Release {
-            action: Release::VerifyInventory { stage, tag, commit },
-        } => {
-            owner()?;
-            (
-                release_inventory::verify(io::stdin().lock(), &stage, &tag, &commit)?,
-                false,
-            )
-        }
-        Command::Release {
-            action: Release::ValidateManifest { tag, commit },
-        } => {
-            owner()?;
-            (
-                release_manifest::validate(io::stdin().lock(), &tag, &commit)?,
-                false,
-            )
-        }
-        Command::Release {
-            action: Release::VerifyReceipt { stage },
-        } => {
-            owner()?;
-            (release_receipt::verify(io::stdin().lock(), &stage)?, false)
-        }
-        Command::Release {
-            action: Release::VerifyStage { stage, commit, tag },
-        } => {
-            owner()?;
-            (
-                release_stage::verify(io::stdin().lock(), &stage, &tag, &commit)?,
-                false,
-            )
-        }
-        Command::Release {
-            action: Release::InspectCheckout { installation },
-        } => {
-            owner()?;
-            (release_checkout::inspect(&installation)?, false)
-        }
-        Command::Release {
-            action: Release::InspectNativeService,
-        } => {
-            owner()?;
-            (release_native_service::inspect()?, false)
-        }
-        Command::Release {
-            action: Release::CheckRunning,
-        } => {
-            owner()?;
-            (release_running::check()?, false)
-        }
-        Command::Release {
-            action:
-                Release::Discover {
-                    installed,
-                    include_prereleases,
-                },
-        } => {
-            owner()?;
-            let releases = release_discovery::read_releases(io::stdin().lock())?;
-            (
-                release_discovery::discover(&installed, include_prereleases, &releases)?,
-                false,
-            )
-        }
-        Command::Release {
-            action:
                 Release::Check {
                     installed,
                     include_prereleases,
@@ -847,7 +574,7 @@ fn run_with(
             owner()?;
             let installed = release_check_installed(installed)?;
             (
-                check_release(&installed, include_prereleases, fetch)?,
+                check_release(&installed, include_prereleases, release_discovery::fetch_releases)?,
                 false,
             )
         }
@@ -1178,7 +905,7 @@ fn run_with(
             (ledger::query(&a.kind, &m)?, !a.filters.json)
         }
     };
-    output(&value, pretty);
+    print_value(&value, pretty);
     Ok(())
 }
 fn print_value(v: &Value, pretty: bool) {

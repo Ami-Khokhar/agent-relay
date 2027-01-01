@@ -539,6 +539,15 @@ class ReleaseUpdates(unittest.TestCase):
             'approve', {'identityDigest': digest, 'version': '0.2.0', 'confirm': True})
         self.assertEqual(status, 400, body)
 
+    def test_approval_without_a_terminal_is_refused_and_records_nothing(self):
+        self.check()
+        digest = self.pending(self.updates(), '1.3.0')[0]['identityDigest']
+        refused = self.cli('release', 'approve-release', '--identity-digest', digest,
+                           '--installation', str(self.install), expect=None)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('interactive terminal', refused.stderr)
+        self.assertIsNone(self.updates()['approved'])
+
     def end_approval(self, digest, state):
         """Store the state the native updater (or a skip) would leave behind."""
         with sqlite3.connect(self.state_home / 'agent-relay/release-notices.sqlite3') as db:

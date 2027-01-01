@@ -10,7 +10,6 @@ from doorway_authority import DoorwayAuthority
 from console import ConsoleTests
 from console_controls import ConsoleControls
 import json
-import hashlib
 import http.client
 import http.server
 import threading
@@ -34,8 +33,6 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'test'))
 from relay_helpers import (Relay, TOKEN, PYTHON, free_port, send_json, start_http_server,  # noqa: E402
                            stop_http_server)
-from drain import Rehearsal  # noqa: E402,F401
-from transaction_status import Status  # noqa: E402,F401
 from tool_parity import SessionPressureTools, WorkflowEventTools, UpdateFeedbackTools, AdminReload, WorkflowStepFields, Limits, ServerVersion, ArtifactTools, Autostart, McpParallel  # noqa: E402,F401
 
 def _native_binary():
@@ -47,24 +44,6 @@ def _native_binary():
 
 
 BINARY = _native_binary()
-
-
-class ReleaseApproval(unittest.TestCase):
-    def test_approval_refuses_noninteractive_and_worker_invocations(self):
-        env = os.environ.copy()
-        variables = ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID')
-        for variable in variables:
-            env.pop(variable, None)
-        args = [str(BINARY), 'release', 'approve', '--tag', 'invalid', '--installation', '/nonexistent-installation']
-        for variable in (None, *variables):
-            with self.subTest(variable=variable):
-                child_env = dict(env)
-                if variable:
-                    child_env[variable] = 'synthetic'
-                result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
-                                        text=True, env=child_env, timeout=15)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn('owner' if variable else 'interactive terminal', result.stderr)
 
 
 class Parity(unittest.TestCase):
@@ -122,8 +101,7 @@ class Parity(unittest.TestCase):
     def test_worker_refusal(self):
         for variable in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID'):
             env = dict(self.env, **{variable: 'synthetic'})
-            for args in (('inbox', 'peek', '--as', 'owner'), ('inspect', 'tasks'), ('inspect', 'usage'),
-                         ('release', 'discover', '--installed', '1.0.0')):
+            for args in (('inbox', 'peek', '--as', 'owner'), ('inspect', 'tasks'), ('inspect', 'usage')):
                 with self.subTest(variable=variable, args=args):
                     p = subprocess.run([str(BINARY), *args], env=env, stdin=subprocess.DEVNULL,
                                        capture_output=True, text=True, timeout=15)
@@ -409,104 +387,6 @@ class ReleaseDiscoveryParity(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn('not semantic versioning', proc.stderr)
 
-
-    def test_installed_release_discovery(self):
-        sys.path.insert(0, str(ROOT / 'src'))
-        try:
-            import release_discovery
-            releases = [
-                {'tag_name': 'v1.2.0', 'draft': False, 'prerelease': False,
-                 'html_url': 'https://github.com/Ami-Khokhar/agent-relay/releases/tag/v1.2.0', 'body': 'stable'},
-                {'tag_name': 'v1.3.0-rc.1', 'draft': False, 'prerelease': True,
-                 'html_url': 'https://github.com/Ami-Khokhar/agent-relay/releases/tag/v1.3.0-rc.1'},
-                {'tag_name': 'v9.0.0', 'draft': False, 'prerelease': False, 'html_url': 'https://evil.example/release'},
-                {'tag_name': 'not-semver', 'draft': False, 'prerelease': False, 'html_url': 'https://evil.example/release'},
-                {'tag_name': 'v1.1.0', 'draft': False, 'prerelease': False,
-                 'html_url': 'https://github.com/Ami-Khokhar/agent-relay/releases/tag/v1.1.0'},
-                None,
-            ]
-            for include in (False, True):
-                args = ['release', 'discover', '--installed', '1.0.0']
-                if include:
-                    args.append('--include-prereleases')
-                proc = subprocess.run([str(BINARY), *args], input=json.dumps(releases), env=self.env,
-                                      capture_output=True, text=True, timeout=15)
-                self.assertEqual(proc.returncode, 0, proc.stderr)
-                self.assertEqual(json.loads(proc.stdout),
-                                 release_discovery.discover('1.0.0', include, releases))
-            no_update = [{'tag_name': 'v1.0.0', 'draft': False, 'prerelease': False,
-                          'html_url': 'https://github.com/Ami-Khokhar/agent-relay/releases/tag/v1.0.0'}]
-            proc = subprocess.run([str(BINARY), 'release', 'discover', '--installed', '1.0.0'],
-                                  input=json.dumps(no_update), env=self.env, capture_output=True, text=True,
-                                  timeout=15)
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertEqual(json.loads(proc.stdout), release_discovery.discover('1.0.0', False, no_update))
-        finally:
-            sys.path.remove(str(ROOT / 'src'))
-
-
-class ReleaseManifestParity(unittest.TestCase):
-    def test_verify_inventory_cli_and_owner_restriction(self):
-        import hashlib
-        import tempfile
-        tag, commit = 'v1.2.3', 'a' * 40
-        manifest = {'schema': 'agent-relay.update/v1', 'repository': 'Ami-Khokhar/agent-relay',
-                    'tag': tag, 'version': tag, 'commit': commit,
-                    'files': [{'path': 'a', 'mode': '100644', 'sha256': hashlib.sha256(b'hello').hexdigest()}]}
-        with tempfile.TemporaryDirectory() as stage:
-            Path(stage, 'a').write_bytes(b'hello')
-            args = [str(BINARY), 'release', 'verify-inventory', '--stage', stage, '--tag', tag, '--commit', commit]
-            proc = subprocess.run(args, input=json.dumps(manifest), text=True, capture_output=True)
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertEqual(json.loads(proc.stdout)['fileCount'], 1)
-            env = dict(os.environ, AGENT_RELAY_WORKER_TOKEN='worker')
-            proc = subprocess.run(args, input=json.dumps(manifest), text=True, capture_output=True, env=env)
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertIn('owner', proc.stderr)
-
-    def test_manifest_schema_and_digest(self):
-        sys.path.insert(0, str(ROOT / 'src'))
-        try:
-            import release_identity
-            tag = 'v1.2.3'
-            commit = 'a' * 40
-            identity = {'repository': release_identity.REPOSITORY, 'tag': tag, 'commit': commit}
-            manifest = {'schema': release_identity.MANIFEST_SCHEMA, **identity, 'version': tag,
-                        'files': [{'path': 'src/main.rs', 'mode': '100644', 'sha256': 'b' * 64}]}
-            cases = [json.dumps(manifest, indent=2).encode()]
-            for key in ('schema', 'repository', 'tag', 'version', 'commit', 'files'):
-                changed = dict(manifest, **{key: None})
-                cases.append(json.dumps(changed).encode())
-            for key, value in (('path', '../bad'), ('mode', '100777'), ('sha256', 'A' * 64)):
-                entry = dict(manifest['files'][0], **{key: value})
-                cases.append(json.dumps(dict(manifest, files=[entry])).encode())
-            raw = cases[0]
-            cases.append(raw.replace(b'"schema":', b'"schema": "wrong", "schema":', 1))
-            env = os.environ.copy()
-            for key in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID'):
-                env.pop(key, None)
-            for raw in cases:
-                with self.subTest(raw=raw):
-                    try:
-                        parsed = release_identity.strict_json(raw, 'manifest')
-                        release_identity.validate_manifest(parsed, identity)
-                        accepted = True
-                    except release_identity.UpdateError:
-                        accepted = False
-                    proc = subprocess.run([str(BINARY), 'release', 'validate-manifest', '--tag', tag,
-                                           '--commit', commit], input=raw, capture_output=True, env=env, timeout=15)
-                    self.assertEqual(proc.returncode == 0, accepted, proc.stderr)
-                    if accepted:
-                        self.assertEqual(json.loads(proc.stdout),
-                                         {'sha256': hashlib.sha256(raw).hexdigest(), 'fileCount': 1})
-            for key in ('AGENT_RELAY_WORKER_TOKEN', 'AGENT_RELAY_TEAM_TOKEN', 'AGENT_RELAY_PARENT_TASK_ID'):
-                proc = subprocess.run([str(BINARY), 'release', 'validate-manifest', '--tag', tag,
-                                       '--commit', commit], input=cases[0], capture_output=True,
-                                      env=dict(env, **{key: 'synthetic'}), timeout=15)
-                self.assertNotEqual(proc.returncode, 0)
-                self.assertIn(b'owner', proc.stderr)
-        finally:
-            sys.path.remove(str(ROOT / 'src'))
 
 
 ARGV = ['-c', 'import json, os, sys; print(json.dumps([os.getcwd(), sys.argv[1:]]))']

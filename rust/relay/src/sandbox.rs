@@ -3,8 +3,12 @@
 use serde_json::Value;
 use std::{
     ffi::{OsStr, OsString},
+    fs,
     io::Read,
-    os::unix::ffi::{OsStrExt, OsStringExt},
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::PermissionsExt,
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -58,6 +62,22 @@ fn git_entry(directory: &Path) -> Option<PathBuf> {
     })
 }
 
+fn trusted_git() -> Result<PathBuf, String> {
+    let executable = match std::env::var_os("AGENT_RELAY_GIT") {
+        Some(value) if !value.is_empty() => PathBuf::from(value),
+        _ => ["/usr/bin/git", "/bin/git"]
+            .iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file())
+            .ok_or("no trusted git executable found")?,
+    };
+    let meta = fs::metadata(&executable).map_err(|e| format!("invalid trusted git: {e}"))?;
+    if !executable.is_absolute() || !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+        return Err("git must be an absolute path to an executable file".into());
+    }
+    Ok(executable)
+}
+
 /// What `git rev-parse arg` prints for `cwd`, as an absolute directory. It runs outside the
 /// sandbox, so it is a trusted git with none of the relay's environment but HOME.
 fn git_path(cwd: &Path, arg: &str, deadline: Instant) -> Result<PathBuf, String> {
@@ -65,7 +85,7 @@ fn git_path(cwd: &Path, arg: &str, deadline: Instant) -> Result<PathBuf, String>
     if timeout.is_zero() {
         return Err("the task's time ran out first".into());
     }
-    let git = crate::release_checkout::git_path().map_err(|e| {
+    let git = trusted_git().map_err(|e| {
         format!("the relay has no trusted git (it never searches PATH): {e}; set AGENT_RELAY_GIT to an absolute path in the relay's environment")
     })?;
     let mut cmd = Command::new(git);

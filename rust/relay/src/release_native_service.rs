@@ -367,32 +367,6 @@ pub(crate) fn inspect_config_with(home: &Path, exe: &Path, kind: &str) -> Result
 pub(crate) fn inspect_with(home: &Path, exe: &Path, kind: &str) -> Result<Value, String> {
     inspect_config_with(home, exe, kind).map(|(receipt, _)| receipt)
 }
-pub(crate) fn inspect() -> Result<Value, String> {
-    if unsafe { libc::geteuid() } == 0 {
-        return Err("per-user service requires a non-root owner".into());
-    }
-    let home = std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .ok_or("home unavailable")?;
-    let exe = std::env::current_exe().map_err(|_| "current executable unavailable")?;
-    #[cfg(target_os = "linux")]
-    {
-        let live =
-            std::fs::metadata("/proc/self/exe").map_err(|_| "cannot inspect running executable")?;
-        let disk = std::fs::metadata(&exe).map_err(|_| "cannot inspect current executable")?;
-        if live.dev() != disk.dev() || live.ino() != disk.ino() {
-            return Err("current executable was replaced".into());
-        }
-    }
-    let kind = if cfg!(target_os = "linux") {
-        "systemd"
-    } else if cfg!(target_os = "macos") {
-        "launchd"
-    } else {
-        return Err("unsupported platform".into());
-    };
-    inspect_with(&home, &exe, kind)
-}
 
 #[cfg(test)]
 pub(crate) fn fixture_definition(home: &Path, binary: &Path, port: u16, token: &Path, agents: &Path) -> Result<Value, String> {

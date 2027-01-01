@@ -1,5 +1,4 @@
 //! Locked owner-authenticated activation of a verified native package update.
-#![allow(dead_code)]
 use crate::file_lock::FileLock;
 use crate::release_coordinator::Operations;
 use crate::release_identity::binding::{self, Host};
@@ -28,9 +27,6 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 type TestRequest = Box<dyn FnMut(&str, &str, Option<&Value>, Duration) -> Result<Value, crate::client::RequestError>>;
 struct Endpoint { base: url::Url, token: String, state: PathBuf, #[cfg(test)] request: Option<TestRequest> }
 impl Endpoint {
-    fn from_env() -> Result<Self, String> {
-        Self::from_env_at(crate::release_consent::state_dir()?)
-    }
     fn from_env_at(state: PathBuf) -> Result<Self, String> {
         Ok(Self { base: crate::client::base_url()?, token: crate::client::token()?, state, #[cfg(test)] request: None })
     }
@@ -87,6 +83,21 @@ fn endpoint_revision(endpoint: &mut Endpoint) -> Result<String, String> {
         Err(e) if e.transport => Err("owner endpoint is unreachable before any side effect".into()),
         Err(e) => Err(format!("owner endpoint revision check failed: {}", e.message)),
     }
+}
+fn drain_quiesced(v: &Value, transaction: &str, revision: &str) -> Result<bool, String> {
+    let q = v["quiesced"].as_bool().ok_or("invalid drain state")?;
+    let mut idle = true;
+    for key in ["active", "queued", "workflows"] {
+        idle &= v[key].as_u64().ok_or("invalid drain counts")? == 0;
+    }
+    if v["transactionId"] != transaction
+        || v["revision"] != revision
+        || v["held"] != true
+        || q != idle
+    {
+        return Err("invalid drain state".into());
+    }
+    Ok(q)
 }
 fn device_binding(state: &Path, create: bool) -> Result<Value, String> {
     let path = state.join("device-id");
@@ -148,8 +159,8 @@ impl PackageOperations {
         let state = config.xdg.join("agent-relay");
         let update = state.join("update");
         if prepared { crate::release_consent::prepare_state(&state)?; crate::release_consent::prepare_state(&update)?; }
-        let state = crate::release_checkout::private_dir(&state)?;
-        let update = crate::release_checkout::private_dir(&update)?;
+        let state = crate::release_status::private_dir(&state)?;
+        let update = crate::release_status::private_dir(&update)?;
         device_binding(&state, create_device)?;
         let lock = OpenOptions::new().read(true).write(true).create(true).mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(update.join("transaction.lock")).map_err(|_| "cannot open transaction lock")?;
@@ -271,7 +282,7 @@ impl PackageOperations {
     fn drain_status(&mut self, record: &Value) -> Result<bool, String> {
         let (id, revision, capability) = Self::drain_parts(record)?;
         match self.endpoint.send("GET", &Self::drain_query(&id, &revision, &capability), None, TIMEOUT) {
-            Ok(v) => crate::release_drain::state(&v, &id, &revision),
+            Ok(v) => drain_quiesced(&v, &id, &revision),
             Err(e) if e.code.as_deref() == Some("drain_not_held") => Err("drain is not held by this transaction; recovery required".into()),
             Err(_) => Err("cannot prove owned drain; recovery required".into()),
         }
@@ -308,7 +319,7 @@ impl PackageOperations {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() { return Err("server stayed busy; drain is not quiescent before deadline".into()); }
             match self.endpoint.send("GET", &path, None, TIMEOUT.min(remaining)) {
-                Ok(v) => match crate::release_drain::state(&v, &id, &revision) {
+                Ok(v) => match drain_quiesced(&v, &id, &revision) {
                     Ok(true) => return Ok(()),
                     Ok(false) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20).min(remaining)),
                     Ok(false) => return Err("server stayed busy; drain is not quiescent before deadline".into()),
@@ -578,7 +589,7 @@ impl Operations for PackageOperations {
     fn prove_recovery_drain(&mut self, record: &Value) -> Result<(), String> {
         let (id, revision, capability) = Self::drain_parts(record)?;
         match self.endpoint.send("GET", &Self::drain_query(&id, &revision, &capability), None, TIMEOUT) {
-            Ok(v) => match crate::release_drain::state(&v, &id, &revision) {
+            Ok(v) => match drain_quiesced(&v, &id, &revision) {
                 Ok(true) => Ok(()),
                 Ok(false) => Err("drain is not quiescent; recovery required; retry recovery".into()),
                 Err(_) => Err("drain ownership differs; recovery required; retry recovery".into()),
@@ -870,9 +881,6 @@ fn recover_with(ctx: Context, binding: &Value, id: &str) -> Result<Value, String
     ops.clear(id).map_err(|e| format!("{e}; retry recovery"))?;
     Ok(json!({"transactionId": id, "phase": "rolled_back", "recovered": true, "redone": false}))
 }
-pub(crate) fn recover(transaction: &str, binding: &Value, deadline: Duration) -> Result<Value, String> {
-    recover_with(Context::from_env(deadline)?, binding, transaction)
-}
 pub(crate) fn prepare_native(tag: &str, package: &Path, metadata: Option<(Value, Vec<u8>)>, deadline: Duration) -> Result<Value, String> {
     let (_, installed, service, config) = inspect_service()?;
     crate::release_notices::require_approved_tag(&config.xdg.join("agent-relay"), &crate::release_notices::default_installation()?, tag)?;
@@ -901,7 +909,7 @@ fn stored_binding(state: &Path) -> Result<Option<(Value, Value)>, String> {
     let record = crate::release_status::record(&state.join("update/transaction.json"), JOURNAL)?;
     let Some(record) = record else { return Ok(None) };
     let binding = record["target"]["nativeBinding"].clone();
-    if !binding.is_object() { return Err("recorded transaction has no native binding; recovery required".into()); }
+    if !binding.is_object() { return Err("another updater started the recorded transaction; finish it with the updater that started it".into()); }
     Ok(Some((record, binding)))
 }
 fn recover_native_at(state: &Path, transaction: &str, ctx: Context) -> Result<Value, String> {
@@ -1096,6 +1104,27 @@ mod tests {
         db.execute_batch(sql).unwrap(); db
     }
     /// Approve a release that writes schema 2, so activation needs a snapshot.
+    #[test]
+    fn drain_status_requires_matching_ownership_and_complete_consistent_counts() {
+        let good = json!({"transactionId":"t", "revision":"r", "held":true, "quiesced":true, "active":0, "queued":0, "workflows":0});
+        assert_eq!(drain_quiesced(&good, "t", "r"), Ok(true));
+        for key in [
+            "active",
+            "queued",
+            "workflows",
+            "quiesced",
+            "held",
+            "revision",
+            "transactionId",
+        ] {
+            let mut malformed = good.clone();
+            malformed.as_object_mut().unwrap().remove(key);
+            assert!(drain_quiesced(&malformed, "t", "r").is_err(), "{key}");
+        }
+        let mut inconsistent = good;
+        inconsistent["active"] = json!(1);
+        assert!(drain_quiesced(&inconsistent, "t", "r").is_err());
+    }
     #[test]
     fn switched_schema_requires_verified_same_schema_reader_and_writer() {
         assert!(switched_schema_allowed(true, 1, &[1, 2], 1));
@@ -1844,6 +1873,20 @@ mod tests {
         assert_eq!(again["redone"], false);
         assert_eq!(fake.borrow().requests, requests);
         assert_eq!(fake.borrow().deletes, 1);
+    }
+    #[test]
+    fn recovery_leaves_a_transaction_of_another_updater_alone_and_names_who_can_finish_it() {
+        let f = fixture(); let fake = new_fake();
+        let id = prep(&f, fake.clone()).unwrap()["transactionId"].as_str().unwrap().to_owned();
+        let path = f.state.join("update/transaction.json");
+        let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        record["target"].as_object_mut().unwrap().remove("nativeBinding");
+        write(&path, record.to_string().as_bytes(), 0o600);
+        let requests = fake.borrow().requests;
+        let error = recover_native_at(&f.state, &id, ctx(&f, fake.clone())).unwrap_err();
+        assert!(error.contains("finish it with the updater that started it"), "{error}");
+        assert_eq!(fake.borrow().requests, requests);
+        assert_eq!(fs::read(&path).unwrap(), record.to_string().into_bytes());
     }
     #[test]
     fn long_path_intent_recovery_unreachable_daemon_clears_with_free_lock() {

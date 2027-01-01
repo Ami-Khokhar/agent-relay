@@ -7,7 +7,6 @@
 //! artifacts are copied with their modes. Updater-owned state (the intake
 //! queue, notices, consent, device id, locks, and the `update/` journal
 //! itself) is excluded so a rollback never resurrects or drops queued work.
-#![allow(dead_code)]
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -190,19 +189,6 @@ fn integrity_ok(conn: &rusqlite::Connection) -> Result<(), String> {
 /// Create the snapshot for a transaction, or report `skipped` when the
 /// candidate both reads and writes the current schema. Refuses before writing
 /// anything when free disk space cannot cover the snapshot.
-pub(crate) fn create_snapshot(
-    state: &Path,
-    transaction_id: &str,
-    revision: &str,
-    identity_digest: &str,
-    candidate_data_schema: u32,
-    candidate_reads: &[u32],
-    agents_json: Option<&Path>,
-    prior_executable: Option<&Path>,
-) -> Result<Value, String> {
-    create_snapshot_at(state, state, transaction_id, revision, identity_digest, candidate_data_schema, candidate_reads, agents_json, prior_executable)
-}
-
 pub(crate) fn create_snapshot_at(
     journal: &Path,
     data: &Path,
@@ -261,8 +247,8 @@ pub(crate) fn create_snapshot_with_space<F: Fn(&Path) -> Result<u64, String>>(
     for p in [&parent, &dir] {
         fs::set_permissions(p, fs::Permissions::from_mode(0o700)).map_err(|_| "cannot secure snapshot directory".to_string())?;
     }
-    crate::release_checkout::private_dir(&parent)?;
-    let dir = crate::release_checkout::private_dir(&dir)?;
+    crate::release_status::private_dir(&parent)?;
+    let dir = crate::release_status::private_dir(&dir)?;
     let mut entries = Vec::new();
     let mut dirs = BTreeSet::from([state.join("update"), parent]);
     for item in &planned {
@@ -271,7 +257,7 @@ pub(crate) fn create_snapshot_with_space<F: Fn(&Path) -> Result<u64, String>>(
             if parent != dir {
                 fs::create_dir_all(parent).map_err(|_| "cannot create snapshot subdirectory".to_string())?;
                 fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|_| "cannot secure snapshot subdirectory".to_string())?;
-                crate::release_checkout::private_dir(parent)?;
+                crate::release_status::private_dir(parent)?;
             }
         }
         if item.kind == "sqlite" {
@@ -340,13 +326,6 @@ pub(crate) fn verify_snapshot(state: &Path, transaction_id: &str) -> Result<Valu
         }
     }
     Ok(manifest)
-}
-
-/// Restore verified snapshot data files into `state`. The prior executable
-/// is restored by the existing package swap, not here; its snapshot copy is
-/// verified above but left in place. Excluded updater state is untouched.
-pub(crate) fn restore_snapshot(state: &Path, transaction_id: &str, agents_json: Option<&Path>) -> Result<Value, String> {
-    restore_snapshot_at(state, state, transaction_id, agents_json)
 }
 
 fn sync(path: &Path) -> Result<(), String> {
@@ -501,7 +480,7 @@ mod tests {
         f.create(2, &[2]).unwrap();
         db.execute("UPDATE t SET v='migrated' WHERE id='id-1'", []).unwrap();
         drop(db);
-        restore_snapshot(&f.state, "tx-1", None).unwrap();
+        restore_snapshot_at(&f.state, &f.state, "tx-1", None).unwrap();
         let db = rusqlite::Connection::open(f.state.join("executions.sqlite3")).unwrap();
         assert_eq!(db.query_row("SELECT v FROM t WHERE id='id-1'", [], |r| r.get::<_, String>(0)).unwrap(), "written after the first attempt");
     }
@@ -515,7 +494,7 @@ mod tests {
         let leftover = f.agents.with_extension("restore-tmp");
         fs::write(&leftover, b"half").unwrap();
         fs::set_permissions(&leftover, fs::Permissions::from_mode(0o400)).unwrap();
-        restore_snapshot(&f.state, "tx-1", Some(&f.agents)).unwrap();
+        restore_snapshot_at(&f.state, &f.state, "tx-1", Some(&f.agents)).unwrap();
         assert_eq!(fs::read(&f.agents).unwrap(), saved);
     }
 
@@ -529,7 +508,7 @@ mod tests {
         drop(db);
         fs::write(f.state.join("artifacts/a.txt"), b"changed\n").unwrap();
         fs::write(&f.agents, b"{changed}\n").unwrap();
-        restore_snapshot(&f.state, "tx-1", Some(&f.agents)).unwrap();
+        restore_snapshot_at(&f.state, &f.state, "tx-1", Some(&f.agents)).unwrap();
         let db = rusqlite::Connection::open(f.state.join("executions.sqlite3")).unwrap();
         let v: String = db.query_row("SELECT v FROM t WHERE id='id-1'", [], |r| r.get(0)).unwrap();
         assert_eq!(v, "before");
@@ -537,7 +516,7 @@ mod tests {
         assert_eq!(fs::read(&f.agents).unwrap(), b"{agents}\n");
         // Tamper with the snapshot itself: restore must refuse.
         fs::write(snapshot_dir(&f.state, "tx-1").join("artifacts/a.txt"), b"evil\n").unwrap();
-        let err = restore_snapshot(&f.state, "tx-1", Some(&f.agents)).unwrap_err();
+        let err = restore_snapshot_at(&f.state, &f.state, "tx-1", Some(&f.agents)).unwrap_err();
         assert!(err.contains("digest mismatch"), "{err}");
     }
 
@@ -557,7 +536,7 @@ mod tests {
             drop(db);
             fs::write(&path, killed.0).unwrap();
             fs::write(&log, killed.1).unwrap();
-            restore_snapshot(&f.state, "tx-1", None).unwrap();
+            restore_snapshot_at(&f.state, &f.state, "tx-1", None).unwrap();
             let db = rusqlite::Connection::open(&path).unwrap();
             assert_eq!(db.query_row("SELECT v FROM t WHERE id='id-1'", [], |r| r.get::<_, String>(0)).unwrap(), "before");
             drop(db);
@@ -570,7 +549,7 @@ mod tests {
         let f = Fixture::new();
         f.create(2, &[2]).unwrap();
         fs::write(f.state.join("teams.sqlite3"), b"written by the candidate").unwrap();
-        restore_snapshot(&f.state, "tx-1", None).unwrap();
+        restore_snapshot_at(&f.state, &f.state, "tx-1", None).unwrap();
         assert!(!f.state.join("teams.sqlite3").exists());
         assert!(f.state.join("intake-queue.sqlite3").exists(), "queued work is not the candidate's");
     }
@@ -624,7 +603,7 @@ mod tests {
             exec.execute_batch("UPDATE t SET v='schema2'; DELETE FROM deliveries;").unwrap();
         }
         fs::write(f.state.join("artifacts/a.txt"), b"migrated\n").unwrap();
-        restore_snapshot(&f.state, "tx-1", Some(&f.agents)).unwrap();
+        restore_snapshot_at(&f.state, &f.state, "tx-1", Some(&f.agents)).unwrap();
         let teams = rusqlite::Connection::open(f.state.join("teams.sqlite3")).unwrap();
         assert_eq!(teams.query_row("SELECT v FROM settings WHERE k='model'", [], |r| r.get::<_, String>(0)).unwrap(), "m1");
         assert_eq!(teams.query_row("SELECT b FROM rel WHERE a='team-1'", [], |r| r.get::<_, String>(0)).unwrap(), "agent-1");
@@ -658,7 +637,7 @@ mod tests {
         let db = rusqlite::Connection::open(f.state.join("executions.sqlite3")).unwrap();
         db.execute("UPDATE t SET v='after' WHERE id='id-1'", []).unwrap();
         drop(db);
-        restore_snapshot(&f.state, "tx-1", Some(&f.agents)).unwrap();
+        restore_snapshot_at(&f.state, &f.state, "tx-1", Some(&f.agents)).unwrap();
         let q = crate::intake_queue::IntakeQueue::open(&f.state).unwrap();
         assert_eq!(q.queued_count().unwrap(), 1, "queued work survives rollback");
         let entry = q.get_entry("task-queued").unwrap().expect("entry preserved");

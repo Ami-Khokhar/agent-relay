@@ -1,15 +1,10 @@
-//! Interactive, installation-bound consent shared with the Python updater.
-use serde_json::{json, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, IsTerminal, Read, Write},
-    os::unix::{
-        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-        io::AsRawFd,
-    },
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 pub(crate) fn random_hex() -> Result<String, String> {
@@ -83,12 +78,10 @@ pub(crate) fn prepare_state(path: &Path) -> Result<(), String> {
     }
     Ok(())
 }
-fn open_private(path: &Path, create: bool) -> Result<File, String> {
+fn open_private(path: &Path) -> Result<File, String> {
     let f = OpenOptions::new()
         .read(true)
         .write(true)
-        .create(create)
-        .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
         .map_err(|e| e.to_string())?;
@@ -110,7 +103,7 @@ pub(crate) fn device(state: &Path) -> Result<String, String> {
             Ok(id)
         }
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            let f = open_private(&path, false)?;
+            let f = open_private(&path)?;
             let mut id = String::new();
             f.take(128)
                 .read_to_string(&mut id)
@@ -127,133 +120,6 @@ pub(crate) fn device(state: &Path) -> Result<String, String> {
         }
         Err(e) => Err(format!("cannot create device id: {e}")),
     }
-}
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn record(
-    state: &Path,
-    installation: &Path,
-    identity: &Value,
-    now: f64,
-) -> Result<Value, String> {
-    prepare_state(state)?;
-    let lock = open_private(&state.join("consent.lock"), true)?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err("cannot lock consent state".into());
-    }
-    let consent = json!({"schema":"agent-relay.consent/v1", "repository":identity["repository"], "tag":identity["tag"], "commit":identity["commit"], "identityDigest":digest(identity), "identity":identity, "installation":installation.to_str().ok_or("installation path is not UTF-8")?, "device":device(state)?, "nonce":random_hex()?, "issuedAt":now, "expiresAt":now + 900.0, "consumed":false});
-    let payload = consent.to_string();
-    if payload.len() > 65536 {
-        return Err("consent record exceeds size limit".into());
-    }
-    atomic_write(&state.join("consent.json"), payload.as_bytes())?;
-    Ok(consent)
-}
-pub(crate) fn check_consumed(
-    state: &Path,
-    installation: &Path,
-    identity: &Value,
-) -> Result<(), String> {
-    let device_file = open_private(&state.join("device-id"), false)?;
-    let mut device_id = String::new();
-    device_file
-        .take(129)
-        .read_to_string(&mut device_id)
-        .map_err(|_| "invalid device id")?;
-    let device_id = device_id.trim();
-    if device_id.len() != 32
-        || !device_id
-            .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-    {
-        return Err("invalid device id".into());
-    }
-    let file = open_private(&state.join("consent.json"), false)?;
-    let mut bytes = Vec::new();
-    file.take(65537)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "cannot read consent")?;
-    if bytes.len() > 65536 {
-        return Err("consent record exceeds size limit".into());
-    }
-    let crate::release_manifest::Strict(consent) =
-        serde_json::from_slice(&bytes).map_err(|_| "invalid consent")?;
-    let nonce = consent["nonce"].as_str().unwrap_or("");
-    if !(32..=128).contains(&nonce.len())
-        || !nonce
-            .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-        || consent["schema"] != "agent-relay.consent/v1"
-        || !consent["identity"].is_object()
-        || digest(&consent["identity"]) != digest(identity)
-        || consent["identityDigest"] != digest(identity)
-        || consent["tag"] != identity["tag"]
-        || consent["commit"] != identity["commit"]
-        || consent["installation"].as_str() != installation.to_str()
-        || consent["device"] != device_id
-        || consent["consumed"] != true
-    {
-        return Err("consumed consent does not match release and installation".into());
-    }
-    Ok(())
-}
-pub(crate) fn consume(
-    state: &Path,
-    installation: &Path,
-    identity: &Value,
-    now: Option<f64>,
-) -> Result<(), String> {
-    prepare_state(state)?;
-    let lock = open_private(&state.join("consent.lock"), true)?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err("cannot lock consent state".into());
-    }
-    let now = match now {
-        Some(value) => value,
-        None => SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| e.to_string())?
-            .as_secs_f64(),
-    };
-    let file = open_private(&state.join("consent.json"), false)?;
-    let mut bytes = Vec::new();
-    file.take(65537)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() > 65536 {
-        return Err("consent record exceeds size limit".into());
-    }
-    let crate::release_manifest::Strict(mut consent) =
-        serde_json::from_slice(&bytes).map_err(|e| format!("invalid consent: {e}"))?;
-    let issued = consent["issuedAt"]
-        .as_f64()
-        .ok_or("invalid consent timestamp")?;
-    let expires = consent["expiresAt"]
-        .as_f64()
-        .ok_or("invalid consent timestamp")?;
-    let nonce = consent["nonce"].as_str().unwrap_or("");
-    if !(32..=128).contains(&nonce.len())
-        || !nonce
-            .bytes()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-        || consent["schema"] != "agent-relay.consent/v1"
-        || !consent["identity"].is_object()
-        || digest(&consent["identity"]) != digest(identity)
-        || consent["identityDigest"] != digest(identity)
-        || consent["repository"] != identity["repository"]
-        || consent["tag"] != identity["tag"]
-        || consent["commit"] != identity["commit"]
-        || consent["installation"].as_str() != installation.to_str()
-        || consent["device"] != device(state)?
-        || issued > now
-        || expires > issued + 900.0
-        || now >= expires
-        || consent["consumed"] != false
-    {
-        return Err("consent is invalid, expired, consumed, or does not match this release and installation; approve again".into());
-    }
-    consent["consumed"] = json!(true);
-    consent["consumedAt"] = json!(now);
-    atomic_write(&state.join("consent.json"), consent.to_string().as_bytes())
 }
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let temp = path.with_extension(format!("{}.tmp", random_hex()?));
@@ -303,63 +169,6 @@ fn check_answers(
     }
     Ok(())
 }
-pub fn approve(tag: &str, installation: &Path) -> Result<(), String> {
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err(
-            "approval needs an interactive terminal; refusing a non-interactive path".into(),
-        );
-    }
-    let installation =
-        fs::canonicalize(installation).map_err(|e| format!("cannot resolve installation: {e}"))?;
-    if !installation.join("src/release_identity.py").is_file()
-        || !installation.join("src/safe_update.py").is_file()
-    {
-        return Err("installation must contain the Python updater".into());
-    }
-    let identity = crate::release_identity::inspect(tag)?;
-    println!("Release identity (does not install anything):");
-    for key in [
-        "repository",
-        "releaseId",
-        "tag",
-        "commit",
-        "assetId",
-        "manifestDigest",
-        "publishedAt",
-        "assetUpdatedAt",
-    ] {
-        println!("  {key}: {}", ascii_json(&identity[key]));
-    }
-    println!(
-        "  installation: {}",
-        ascii_json(&json!(installation
-            .to_str()
-            .ok_or("installation path is not UTF-8")?))
-    );
-    let version = prompt("Type the exact release version to approve: ")?;
-    let commit = prompt("Type the exact 40-character commit to approve: ")?;
-    let confirm =
-        prompt("Type the word approve (this records consent only; nothing is installed): ")?;
-    check_answers(
-        tag,
-        identity["commit"].as_str().unwrap_or(""),
-        &version,
-        &commit,
-        &confirm,
-    )?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
-        .as_secs_f64();
-    let consent = record(&state_dir()?, &installation, &identity, now)?;
-    println!(
-        "Consent recorded for {} until {}. Nothing was installed.",
-        identity["tag"], consent["expiresAt"]
-    );
-    Ok(())
-}
-
-
 /// Pure worker-context gate for verified approval: any worker, team or
 /// parent-task environment refuses. Pure so tests need no env mutation.
 pub(crate) fn approval_context_allowed(has_worker: bool, has_team: bool, has_parent: bool) -> bool {
@@ -377,7 +186,6 @@ fn worker_context_present() -> bool {
 /// Typed-answer core for verified-release approval (CLI surface). Reuses
 /// the strict `check_answers` semantics: exact version, exact 40-hex
 /// commit, exact `approve`; no extra whitespace is trimmed.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn approve_verified_typed(
     state: &Path,
     installation: &str,
@@ -425,53 +233,13 @@ pub(crate) fn approve_release(state: &Path, installation: &str, cand: &crate::re
     let typed_version = prompt("Type the exact release version to approve: ")?;
     let typed_commit = prompt("Type the exact 40-character commit to approve: ")?;
     let typed_confirm = prompt("Type the word approve (this records consent only; nothing is installed): ")?;
-    check_answers(&cand.version, &cand.commit, &typed_version, &typed_commit, &typed_confirm)?;
-    crate::release_notices::approve_verified(state, installation, cand, crate::release_notices::Surface::Cli, now)
+    approve_verified_typed(state, installation, cand, &typed_version, &typed_commit, &typed_confirm, now)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn python_consumes_record_once() {
-        let state = std::env::temp_dir().join(format!("relay-consent-{}", random_hex().unwrap()));
-        let installation =
-            fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
-        let identity = json!({"repository":"Ami-Khokhar/agent-relay", "releaseId":1, "tag":"1.2.3", "commit":"a".repeat(40), "assetId":2, "manifestDigest":"b".repeat(64), "publishedAt":"é", "assetUpdatedAt":"now"});
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs_f64();
-        record(&state, &installation, &identity, now).unwrap();
-        let script = "import json,sys,time\nsys.path.insert(0,sys.argv[1]+'/src')\nimport release_identity as r\ni=json.loads(sys.argv[3])\nr.consume_consent(i,state_dir=sys.argv[2],now=time.time())\ntry: r.consume_consent(i,state_dir=sys.argv[2],now=time.time())\nexcept r.UpdateError: pass\nelse: raise AssertionError('replay accepted')";
-        let output = std::process::Command::new("python3")
-            .arg("-c")
-            .arg(script)
-            .arg(&installation)
-            .arg(&state)
-            .arg(identity.to_string())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        fs::remove_dir_all(state).unwrap();
-    }
-    #[test]
-    fn oversized_record_does_not_replace_existing_consent() {
-        let state = std::env::temp_dir().join(format!("relay-consent-{}", random_hex().unwrap()));
-        let identity = json!({"repository":"x", "tag":"1.2.3", "commit":"a".repeat(40), "publishedAt":"x".repeat(70000)});
-        prepare_state(&state).unwrap();
-        fs::write(state.join("consent.json"), "existing").unwrap();
-        assert!(record(&state, Path::new("/tmp"), &identity, 0.0).is_err());
-        assert_eq!(
-            fs::read_to_string(state.join("consent.json")).unwrap(),
-            "existing"
-        );
-        fs::remove_dir_all(state).unwrap();
-    }
+    use serde_json::json;
     #[test]
     fn requires_each_exact_answer() {
         assert!(check_answers("1.2.3", "abc", "1.2.3", "abc", "approve").is_ok());

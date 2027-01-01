@@ -38,7 +38,7 @@ fn run() -> Result<(), String> {
     let archive = fs::read(&archive).map_err(|e| format!("cannot read archive: {e}"))?;
     let manifest = fs::read(&manifest).map_err(|e| format!("cannot read manifest: {e}"))?;
     release_verify::verify_artifact(&archive, &verified.payload.artifact.sha256, Some(verified.payload.artifact.size))?;
-    release_verify::verify_manifest_bytes(&manifest, &verified)?;
+    release_verify::verify_manifest_digest(&manifest, &verified.payload.manifest.sha256, &verified.payload.tag, &verified.payload.commit)?;
     println!("verified {} {} {}", verified.payload.version, verified.payload.platform, verified.payload.artifact.sha256);
     Ok(())
 }

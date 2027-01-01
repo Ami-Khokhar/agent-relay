@@ -1,11 +1,10 @@
-//! Read-only inspection of Python's durable update transaction state.
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, OpenOptions},
     io::{self, Read},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
+    path::{Component, Path, PathBuf},
 };
 
 const LIMIT: u64 = 256 * 1024;
@@ -36,6 +35,42 @@ pub(crate) fn read(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
         return Err("update state exceeds size limit".into());
     }
     Ok(Some(bytes))
+}
+pub(crate) fn private_dir(path: &Path) -> Result<PathBuf, String> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| e.to_string())?
+            .join(path)
+    };
+    // Check the supplied path before canonicalization so symlinked ancestors are refused.
+    let mut current = PathBuf::new();
+    for part in absolute.components() {
+        match part {
+            Component::ParentDir => {
+                current.pop();
+            }
+            Component::CurDir => {}
+            _ => {
+                current.push(part);
+                if fs::symlink_metadata(&current)
+                    .map_err(|e| format!("directory path inaccessible: {e}"))?
+                    .file_type()
+                    .is_symlink()
+                {
+                    return Err("directory path has a symlink component".into());
+                }
+            }
+        }
+    }
+    let root =
+        fs::canonicalize(&absolute).map_err(|e| format!("directory path inaccessible: {e}"))?;
+    let meta = fs::symlink_metadata(&root).map_err(|e| e.to_string())?;
+    if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
+        return Err("directory must be user-owned without group or world write access".into());
+    }
+    Ok(root)
 }
 fn hex(value: &str, length: usize) -> bool {
     value.len() == length
@@ -79,7 +114,7 @@ pub(crate) fn record(path: &Path, schema: &str) -> Result<Option<Value>, String>
     Ok(Some(v))
 }
 
-pub(crate) fn recoverable_barrier_phase(journal: &str, barrier: &str) -> bool {
+fn recoverable_barrier_phase(journal: &str, barrier: &str) -> bool {
     journal == barrier
         || match journal {
             "activated" | "rolled_back" => true,
@@ -99,20 +134,14 @@ pub(crate) fn recoverable_barrier_phase(journal: &str, barrier: &str) -> bool {
         }
 }
 
-pub(crate) fn status() -> Result<Value, String> {
-    status_at(&crate::release_consent::state_dir()?, false)
-}
 pub(crate) fn status_native(state: &Path) -> Result<Value, String> {
-    status_at(state, true)
-}
-fn status_at(state: &Path, native: bool) -> Result<Value, String> {
     // Missing state is normal and must not create any directories or files.
     match fs::symlink_metadata(&state) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(json!({"transaction": null})),
         Err(_) => return Err("cannot inspect update state directory".into()),
         Ok(_) => {}
     }
-    let state = crate::release_checkout::private_dir(state)?;
+    let state = private_dir(state)?;
     if fs::metadata(&state)
         .map_err(|_| "cannot inspect state directory")?
         .mode()
@@ -127,7 +156,7 @@ fn status_at(state: &Path, native: bool) -> Result<Value, String> {
         Err(_) => return Err("cannot inspect update state directory".into()),
         Ok(_) => {}
     }
-    crate::release_checkout::private_dir(&update)?;
+    private_dir(&update)?;
     if fs::metadata(&update)
         .map_err(|_| "cannot inspect update directory")?
         .mode()
@@ -145,16 +174,14 @@ fn status_at(state: &Path, native: bool) -> Result<Value, String> {
         "agent-relay.update-barrier/v1",
     )?;
     if journal.is_none() && barrier.is_none() {
-        if native {
-            if let Some(intent) = crate::release_package_operations::intent_for_status(&state)? {
-                let id = intent["transactionId"].as_str().unwrap();
-                return Ok(json!({"transaction": {
-                    "transactionId": id,
-                    "phase": "interrupted",
-                    "revision": intent["revision"],
-                    "next": format!("agent-relay release recover-native {id}")
-                }}));
-            }
+        if let Some(intent) = crate::release_package_operations::intent_for_status(&state)? {
+            let id = intent["transactionId"].as_str().unwrap();
+            return Ok(json!({"transaction": {
+                "transactionId": id,
+                "phase": "interrupted",
+                "revision": intent["revision"],
+                "next": format!("agent-relay release recover-native {id}")
+            }}));
         }
         return Ok(json!({"transaction": null}));
     }
@@ -194,20 +221,139 @@ fn status_at(state: &Path, native: bool) -> Result<Value, String> {
     }
     let phase = journal["phase"].as_str().unwrap();
     let id = journal["transactionId"].as_str().unwrap();
-    let command = if native {
-        "recover-native"
-    } else if ["prepared", "draining"].contains(&phase) {
-        "recover-abort"
-    } else {
-        "recover"
-    };
     let snapshot = update.join(id).join("snapshot/manifest.json");
-    let mut transaction = json!({"transactionId": id, "phase": phase, "revision": journal["revision"], "next": format!("agent-relay release {command} -- '{id}'")});
+    let mut transaction = json!({"transactionId": id, "phase": phase, "revision": journal["revision"], "next": format!("agent-relay release recover-native -- '{id}'")});
     if snapshot.exists() {
         transaction["snapshot"] = json!(snapshot);
         if phase == "recovery_required" {
-            transaction["next"] = json!(format!("agent-relay release {command} -- '{id}'; neither version is proven healthy: recovery verifies and restores this transaction's snapshot and prior executable, then re-verifies revision and schema"));
+            transaction["next"] = json!(format!("agent-relay release recover-native -- '{id}'; neither version is proven healthy: recovery verifies and restores this transaction's snapshot and prior executable, then re-verifies revision and schema"));
         }
     }
     Ok(json!({"transaction": transaction}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::release_consent::atomic_write;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    struct State(PathBuf);
+    impl State {
+        fn new() -> Self {
+            let root = fs::canonicalize(std::env::temp_dir())
+                .unwrap()
+                .join(format!("relay-status-{}", uuid::Uuid::new_v4()));
+            for dir in [root.clone(), root.join("update")] {
+                fs::create_dir(&dir).unwrap();
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            atomic_write(&root.join("device-id"), "a".repeat(32).as_bytes()).unwrap();
+            Self(root)
+        }
+        fn journal(&self) -> PathBuf {
+            self.0.join("update/transaction.json")
+        }
+        fn barrier(&self) -> PathBuf {
+            self.0.join("update/admission-barrier.json")
+        }
+        fn put(&self, path: &Path, schema: &str, id: &str, phase: &str) {
+            let root = format!("{:x}", Sha256::digest(self.0.to_str().unwrap().as_bytes()));
+            let record = json!({"schema": schema, "transactionId": id, "phase": phase,
+                "revision": "b".repeat(40), "binding": {"device": "a".repeat(32), "root": root},
+                "drain": {"capability": "secret-capability"}});
+            atomic_write(path, record.to_string().as_bytes()).unwrap();
+        }
+        fn put_journal(&self, id: &str, phase: &str) {
+            self.put(&self.journal(), "agent-relay.update-transaction/v1", id, phase);
+        }
+        fn put_barrier(&self, id: &str, phase: &str) {
+            self.put(&self.barrier(), "agent-relay.update-barrier/v1", id, phase);
+        }
+        fn status(&self) -> Result<Value, String> {
+            status_native(&self.0).map(|v| v["transaction"].clone())
+        }
+    }
+    impl Drop for State {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn missing_state_reports_no_transaction_and_creates_nothing() {
+        let path = std::env::temp_dir().join(format!("relay-status-{}", uuid::Uuid::new_v4()));
+        assert!(status_native(&path).unwrap()["transaction"].is_null());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn every_phase_names_a_runnable_recovery_without_secrets_or_writes() {
+        let state = State::new();
+        for (phase, barrier) in [
+            ("prepared", Some("prepared")),
+            ("draining", Some("draining")),
+            ("quiescent", Some("quiescent")),
+            ("activating", Some("activating")),
+            ("restarted", Some("activating")),
+            ("activated", None),
+            ("recovery_required", Some("recovery_required")),
+            ("rolled_back", None),
+        ] {
+            state.put_journal("txn-test", phase);
+            match barrier {
+                Some(barrier) => state.put_barrier("txn-test", barrier),
+                None => fs::remove_file(state.barrier()).unwrap_or_default(),
+            }
+            let before = fs::read(state.journal()).unwrap();
+            let status = state.status().unwrap();
+            assert_eq!(status["phase"], phase);
+            assert_eq!(status["next"], "agent-relay release recover-native -- 'txn-test'");
+            assert!(!status.to_string().contains("secret-capability"));
+            assert_eq!(fs::read(state.journal()).unwrap(), before);
+            assert_eq!(state.barrier().exists(), barrier.is_some());
+        }
+        for id in ["~", "~root", "-option", "a~b._-"] {
+            state.put_journal(id, "activated");
+            assert_eq!(
+                state.status().unwrap()["next"],
+                format!("agent-relay release recover-native -- '{id}'")
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_state_it_cannot_trust() {
+        let state = State::new();
+        let good = || {
+            let _ = fs::remove_file(state.journal());
+            state.put_journal("txn-test", "prepared");
+            state.put_barrier("txn-test", "prepared");
+            atomic_write(&state.0.join("device-id"), "a".repeat(32).as_bytes()).unwrap();
+            state.status().unwrap();
+        };
+        let oversized = vec![b' '; LIMIT as usize + 1];
+        for bytes in [&b"{\"schema\":"[..], b"{\"x\": 1, \"x\": 2}", &oversized] {
+            good();
+            atomic_write(&state.journal(), bytes).unwrap();
+            assert!(state.status().is_err());
+        }
+        good();
+        state.put_barrier("another", "prepared");
+        assert!(state.status().unwrap_err().contains("disagree"));
+        good();
+        atomic_write(&state.0.join("device-id"), "c".repeat(32).as_bytes()).unwrap();
+        assert!(state.status().unwrap_err().contains("another device"));
+        good();
+        fs::set_permissions(state.journal(), fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(state.status().unwrap_err().contains("private regular file"));
+        good();
+        fs::remove_file(state.journal()).unwrap();
+        assert!(state.status().unwrap_err().contains("without a transaction"));
+        symlink(state.0.join("device-id"), state.journal()).unwrap();
+        assert!(state.status().is_err());
+        good();
+        fs::remove_file(state.barrier()).unwrap();
+        assert_eq!(state.status().unwrap()["phase"], "prepared");
+    }
 }

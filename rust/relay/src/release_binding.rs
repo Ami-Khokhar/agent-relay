@@ -2,7 +2,6 @@
 //! Trusted target metadata comes from the release manifest asset resolved by
 //! `release_identity` under `native/<platform>-<arch>/`; checksum files beside
 //! or inside an archive are cross-checked, never trusted on their own.
-#![allow(dead_code)]
 use crate::release_package_files::{digest_ok, hash, open_file, ARTIFACTD, BIN};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -48,7 +47,7 @@ fn package_dir(path: &Path) -> Result<PathBuf, String> {
     if !path.is_absolute()
         || path.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir))
     { return Err("package path must be absolute and canonical".into()); }
-    let root = crate::release_checkout::private_dir(path)?;
+    let root = crate::release_status::private_dir(path)?;
     if root != path { return Err("package path must be canonical".into()); }
     let m = fs::symlink_metadata(&root).map_err(|e| format!("cannot inspect package: {e}"))?;
     if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
@@ -131,6 +130,33 @@ fn verify_package(manifest: &Value, host: &Host, package: &Path) -> Result<BTree
     if expected.len() != hashes.len() { return Err("trusted native package inventory is incomplete".into()); }
     Ok(hashes)
 }
+fn validate_identity(v: &Value) -> Result<(), String> {
+    let obj = v.as_object().ok_or("identity must be an object")?;
+    let keys = [
+        "repository",
+        "releaseId",
+        "tag",
+        "commit",
+        "assetId",
+        "manifestDigest",
+        "publishedAt",
+        "assetUpdatedAt",
+    ];
+    if obj.len() != keys.len()
+        || keys.iter().any(|k| !obj.contains_key(*k))
+        || v["repository"] != "Ami-Khokhar/agent-relay"
+        || !v["releaseId"].as_u64().is_some_and(|n| n > 0)
+        || !v["assetId"].as_u64().is_some_and(|n| n > 0)
+        || !v["commit"].as_str().is_some_and(|s| hex(s, 40))
+        || !v["manifestDigest"].as_str().is_some_and(digest_ok)
+        || ["publishedAt", "assetUpdatedAt"]
+            .iter()
+            .any(|k| !v[*k].as_str().is_some_and(|s| !s.is_empty()))
+    {
+        return Err("invalid release identity shape".into());
+    }
+    crate::release_discovery::validate_stable(v["tag"].as_str().ok_or("invalid identity tag")?)
+}
 pub(crate) fn validate_service(s: &Value) -> Result<(), String> {
     let o = s.as_object().ok_or("invalid native service receipt")?;
     let keys = ["kind", "label", "path", "digest", "port"];
@@ -178,7 +204,7 @@ fn check_scheme(b: &Value, host: &Host) -> Result<(), String> {
     if (host.platform == "linux") != (b["service"]["kind"] == "systemd") {
         return Err("native service kind does not match host platform".into());
     }
-    crate::release_receipt::identity(&b["identity"])?;
+    validate_identity(&b["identity"])?;
     if b["identity"]["commit"] != b["targetCommit"] {
         return Err("release identity commit does not match target commit".into());
     }
@@ -270,8 +296,8 @@ pub(crate) fn bind_with<F: FnMut(&str, bool) -> Result<Vec<u8>, String>>(
     prior_sha256: &str, package: &Path, service: &Value,
 ) -> Result<Value, String> {
     valid_host(host)?;
-    let (identity, manifest_raw) = crate::release_identity::resolve_release_with(tag, get)?;
-    crate::release_receipt::identity(&identity)?;
+    let (identity, manifest_raw) = crate::release_identity::resolve(tag, get)?;
+    validate_identity(&identity)?;
     finish_binding(tag, &identity, &manifest_raw, host, revision, prior_executable, prior_sha256, package, service)
 }
 pub(crate) fn bind_validated(
@@ -279,11 +305,10 @@ pub(crate) fn bind_validated(
     prior_executable: &Path, prior_sha256: &str, package: &Path, service: &Value,
 ) -> Result<Value, String> {
     crate::release_discovery::validate_stable(tag)?;
-    crate::release_receipt::identity(identity)?;
+    validate_identity(identity)?;
     if identity["tag"] != tag { return Err("release identity tag differs from requested tag".into()); }
     finish_binding(tag, identity, manifest_raw, host, revision, prior_executable, prior_sha256, package, service)
 }
-#[allow(dead_code)]
 pub(crate) fn bind(tag: &str, host: &Host, revision: Option<&str>, prior_executable: &Path,
     prior_sha256: &str, package: &Path, service: &Value) -> Result<Value, String> {
     bind_with(tag, crate::release_identity::lookup, host, revision, prior_executable, prior_sha256, package, service)

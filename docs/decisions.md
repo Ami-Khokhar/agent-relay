@@ -104,9 +104,9 @@ Read the matching prose section below before changing the named paths.
 | D095 | accepted | Explicit opt-in steering applies one update to a busy session at most once | — |
 | D096 | accepted | Session dispatch is delegator-bound, ledger-fail-closed and gated against races | — |
 | D097 | accepted | Native manifest validation uses caller-supplied expectations | — |
-| D098 | accepted | Native release staging consumes shared consent | — |
-| D099 | accepted | Native drain rehearsal requires independent staged proof | — |
-| D100 | accepted | Native source activation remains an internal primitive | — |
+| D098 | superseded | Native release staging consumes shared consent | — |
+| D099 | superseded | Native drain rehearsal requires independent staged proof | — |
+| D100 | superseded | Native source activation remains an internal primitive | — |
 | D101 | accepted | Native service boundaries keep environment values private | — |
 | D102 | accepted | Incompatible upgrades snapshot before activation and restore on rollback | — |
 | D103 | accepted | Update seams join by manifest digest, unsigned offers store nothing | — |
@@ -129,6 +129,7 @@ Read the matching prose section below before changing the named paths.
 | D120 | accepted | Team task identity stays stable across attempts; only one generation may commit, and unknown outcomes stay uncertain | `docs/team-recovery.md` |
 | D121 | accepted | ACP initialization uses a minimal stdio client over existing serde_json and trusts only advertised capabilities | `rust/relay/src/acp_client.rs`, `docs/acp/rust-sdk.md` |
 | D135 | accepted | The time limit stops new work, never the owner's answer | `rust/relay/src/team_wake.rs` |
+| D138 | accepted | Rust updates only a native package | `rust/relay/src/release_package_operations.rs` |
 ## Team task identity is stable across attempts, and only the current generation commits
 
 **Context:** Work order 02B (#855) needs recovery, checkpoints, snapshots and lead-replacement notices (#879–#882) built on one foundation. Before #878 the native relay had no durable way to say which attempt was authorized after a retry or handoff, outcome was conflated with lifecycle status, and a late result from an old attempt could overwrite a successor because commit paths were bare updates. A lost connection also looked indistinguishable from a confirmed failure.
@@ -841,14 +842,12 @@ native activation command is exposed until that orchestration is implemented.
 
 ## Native service boundaries keep environment values private
 
-Native activation infrastructure inspects one supported per-user systemd unit
-or launchd job and returns only its kind, label, path and definition digest.
+The package updater inspects one supported per-user systemd unit or launchd
+job and returns only its kind, label, path, port and definition digest.
 The restart boundary rechecks that digest, refuses root, and runs only the
 fixed per-user manager commands; callers must first establish quiescence. Unit
 and property-list environment values are validated but never added to the
-receipt or transaction journal. Unsupported definitions fail closed. The
-macOS property-list conversion uses the system `plutil` executable, and the
-service boundary remains internal until an owner workflow connects it.
+receipt or transaction journal. Unsupported definitions fail closed.
 
 ## Incompatible upgrades snapshot before activation and restore on rollback
 
@@ -1070,3 +1069,11 @@ remain maintainer responsibilities.
 **Decision:** After the limit, only the owner's answer to an open question passes. That is an answer to a recorded user question, or a reply with the owner credential to an open request. The owner and the lead share that credential, so Relay cannot tell them apart. An answer to a user question goes in its exact words to the lead's inbox, because only the lead can ask one, and it starts nobody. A reply goes to the worker that asked. It would change nothing if it started nobody, so a reply given after the limit may start that worker when it is idle. The request ID of that start is derived from the reply, so one reply starts at most one run, also after a restart. New assignments, dispatches, questions and other messages stay refused, also when they are attached to a reply. A closed run takes no answer, because the owner ended it and can reopen it.
 
 **Consequence:** A reply acknowledges the request for the participant it was addressed to, also when the lead answers in its place, and `agent-relay team ack` does so without a reply. So a handled message starts no further run. A reply given before the limit to a worker that runs past it waits in the inbox and starts nobody after the limit, so an upgrade does not start old teams again. The run that a late reply starts can read, acknowledge and return its result, but it cannot send messages after the limit. The message limit still applies to replies.
+
+## Rust updates only a native package
+
+**Context:** Rust had two updaters. One could only update a Python checkout: it looked for `src/server.py`, the Python updater and the Python service in the target. The other updates the native package. Every change to releases had to hold for both (#1061).
+
+**Decision:** Only the package updater stays. The 17 `agent-relay release` commands that inspect, approve, stage, drain, activate or recover a checkout are gone. This supersedes "Native release staging consumes shared consent", "Native drain rehearsal requires independent staged proof" and "Native source activation remains an internal primitive". The Python service keeps its own updater until that service is removed.
+
+**Consequence:** Rust cannot update a checkout. The Rust server still stays closed while a transaction of the Python updater is open. `recover-native` refuses such a transaction and changes nothing, so the Python updater has to finish it.

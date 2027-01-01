@@ -82,9 +82,7 @@ preferences and decisions survive. Different `HOME` values stay isolated.
 
 ## Consent (one flow)
 
-`release_consent.rs` remains the single consent module. Legacy
-`release approve` behaviour is unchanged. Verified-release approval is
-added beside it:
+`release_consent.rs` is the single consent module:
 
 - CLI: interactive TTY only. The owner reads version, tag, commit,
   platform, severity, artifact and manifest digests and identity digest,

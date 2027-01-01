@@ -111,7 +111,7 @@ fn stamp(v: &Value) -> Result<&str, String> {
         .ok_or_else(|| "missing identity timestamp".into())
 }
 
-fn resolve<F: FnMut(&str, bool) -> Result<Vec<u8>, String>>(
+pub(crate) fn resolve<F: FnMut(&str, bool) -> Result<Vec<u8>, String>>(
     tag: &str,
     mut get: F,
 ) -> Result<(Value, Vec<u8>), String> {
@@ -165,19 +165,6 @@ pub(crate) fn fetch_asset(id: u64) -> Result<Vec<u8>, String> {
 }
 pub(crate) fn asset_url(id: u64) -> String {
     format!("{BASE}/releases/assets/{id}")
-}
-
-pub fn inspect(tag: &str) -> Result<Value, String> {
-    Ok(resolve(tag, fetch)?.0)
-}
-pub(crate) fn resolve_release(tag: &str) -> Result<(Value, Vec<u8>), String> {
-    resolve(tag, fetch)
-}
-pub(crate) fn resolve_release_with<F: FnMut(&str, bool) -> Result<Vec<u8>, String>>(
-    tag: &str,
-    get: F,
-) -> Result<(Value, Vec<u8>), String> {
-    resolve(tag, get)
 }
 
 #[path = "release_binding.rs"]

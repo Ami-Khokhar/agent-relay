@@ -7,22 +7,6 @@ const REVISION: &str = "/v1/agents";
 const UPDATE_STATE: &str = "/v1/admin/update/state";
 const POLL: Duration = Duration::from_millis(200);
 
-pub(crate) fn prove(
-    transaction: &str,
-    expected_commit: &str,
-    deadline: Duration,
-) -> Result<Value, String> {
-    poll_proof(
-        transaction,
-        expected_commit,
-        None,
-        deadline,
-        |method, path, body, timeout| crate::client::owner_request(method, path, body, timeout),
-        Instant::now,
-        std::thread::sleep,
-    )
-}
-
 pub(crate) fn prove_with<R: FnMut(&str, &str, Option<&Value>, Duration) -> Result<Value, crate::client::RequestError>>(transaction: &str, expected_commit: &str, deadline: Duration, request: R) -> Result<Value, String> {
     poll_proof(transaction, expected_commit, None, deadline, request, Instant::now, std::thread::sleep)
 }

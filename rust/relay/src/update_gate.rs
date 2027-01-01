@@ -59,12 +59,12 @@ fn load(state: &Path) -> Result<Option<Value>, String> {
         Err(_) => return Err("cannot inspect update directory".into()),
         Ok(_) => (),
     }
-    let state = crate::release_checkout::private_dir(state)?;
+    let state = crate::release_status::private_dir(state)?;
     if fs::metadata(&state).map_err(|_| "invalid state")?.mode() & 0o077 != 0 {
         return Err("unsafe state directory".into());
     }
     let update = state.join("update");
-    crate::release_checkout::private_dir(&update)?;
+    crate::release_status::private_dir(&update)?;
     if fs::metadata(&update)
         .map_err(|_| "invalid update directory")?
         .mode()

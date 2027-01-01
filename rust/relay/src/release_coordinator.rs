@@ -2,7 +2,7 @@
 //! lock, including while invoking the injected operations.
 //!
 //! Operations must validate their inputs and persist journal transitions before
-//! returning success. In particular, `preflight` proves the prepared checkout,
+//! returning success. In particular, `preflight` proves the prepared package,
 //! release, owned quiescent drain, running revision, and service boundary.
 use serde_json::{json, Value};
 
@@ -21,7 +21,7 @@ pub(crate) trait Operations {
     fn prove_references(&mut self, record: &Value) -> Result<(), String>;
     /// Prove a quiescent owned drain, or that no hold exists after restart.
     fn prove_recovery_drain(&mut self, record: &Value) -> Result<(), String>;
-    /// Restore the journaled revision, refusing unsafe checkout changes.
+    /// Restore the journaled revision, refusing unsafe package changes.
     fn restore_source(&mut self, record: &Value) -> Result<bool, String>;
     /// Authenticated probe. An unreachable service returns false.
     fn running_revision(&mut self, revision: &str) -> Result<bool, String>;
