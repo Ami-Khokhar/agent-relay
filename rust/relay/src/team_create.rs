@@ -188,7 +188,7 @@ fn persist(
     limits: &Value,
 ) -> Result<Value, Box<dyn std::error::Error>> {
     let mut db = crate::team_db::open_write(crate::team_db::create_private(state)?)?;
-    let tx = db.transaction()?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute_batch(include_str!("team_schema.sql"))?;
     // Preparing these projections rejects legacy schemas before any records are written.
     tx.prepare("SELECT window_started FROM runs LIMIT 0")?;

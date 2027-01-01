@@ -464,7 +464,7 @@ pub fn route_as(
         db.execute_batch("COMMIT")?;
         Ok((200, json!({"ok":true,"wake":[],"team":team})))
     })();
-    result.unwrap_or_else(|_| (500, json!({"error":"internal_error"})))
+    result.unwrap_or_else(|error| err(500, "team_persistence_error", &error.to_string()))
 }
 
 #[cfg(test)]

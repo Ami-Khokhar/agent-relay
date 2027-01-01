@@ -808,6 +808,31 @@ fn now() -> String {
 fn terminal(v: &Value) -> bool {
     !matches!(v["status"].as_str(), Some("queued" | "running"))
 }
+fn delegation_refusal(
+    tasks: &HashMap<String, Task>,
+    agents: &[Value],
+    parent: &str,
+    agent: &str,
+) -> Option<(u16, Value)> {
+    let delegator = tasks.get(parent).map(|t| &t.data["agentId"]);
+    if !agents
+        .iter()
+        .find(|a| Some(&a["id"]) == delegator)
+        .and_then(|a| a["delegateTo"].as_array())
+        .is_some_and(|a| a.iter().any(|v| v == agent || v == "*"))
+    {
+        return Some((403, json!({"error":"delegation_not_allowed"})));
+    }
+    let mut cursor = Some(parent);
+    while let Some(task) = cursor.and_then(|id| tasks.get(id)) {
+        if task.data["agentId"] == agent {
+            return Some((409, json!({"error":"delegation_cycle"})));
+        }
+        cursor = task.data["parentTaskId"].as_str();
+    }
+    None
+}
+
 fn cancelled_ancestor<'a>(
     tasks: &'a HashMap<String, Task>,
     mut cursor: Option<&'a str>,
@@ -1535,7 +1560,7 @@ impl Engine {
             && !((path == "/v1/tasks" && (method == "GET" || method == "POST"))
                 || path.starts_with("/v1/tasks/")
                 || (method == "GET"
-                    && (path == "/v1/delegation/usage" || path == "/v1/delegation/policy")))
+                    && ["/v1/agents", "/v1/delegation/usage", "/v1/delegation/policy"].contains(&path)))
         {
             return (403, json!({"error":"forbidden"}));
         }
@@ -1623,12 +1648,18 @@ impl Engine {
         }
         if method == "GET" && path == "/v1/agents" {
             let tags: Vec<&str> = query.get("tag").map_or(Vec::new(), |t| t.split('\n').collect());
-            let agents = self
-                .agents()
+            let registered = self.agents();
+            let agents = registered
                 .iter()
                 .filter(|a| {
                     tags.iter().all(|tag| {
                         a["tags"].as_array().is_some_and(|t| t.iter().any(|v| v == tag))
+                    })
+                })
+                .filter(|a| {
+                    worker_id.as_ref().is_none_or(|parent| {
+                        let id = a["id"].as_str().unwrap_or("");
+                        delegation_refusal(&self.state.lock().unwrap().tasks, &registered, parent, id).is_none()
                     })
                 })
                 .map(listing)
@@ -1946,24 +1977,11 @@ impl Engine {
                 {
                     return (401, json!({"error":"unauthorized"}));
                 }
-                let agents = self.agents();
-                let parent_agent = agents.iter().find(|a| a["id"] == p.data["agentId"]);
-                if !parent_agent
-                    .and_then(|a| a["delegateTo"].as_array())
-                    .is_some_and(|a| a.iter().any(|v| v == agent || v == "*"))
-                {
-                    return (403, json!({"error":"delegation_not_allowed"}));
+                if let Some(refusal) = delegation_refusal(&s.tasks, &self.agents(), parent, agent) {
+                    return refusal;
                 }
                 let root = p.data["rootTaskId"].as_str().unwrap_or(parent).to_owned();
                 let depth = p.data["depth"].as_u64().unwrap_or(0) + 1;
-                let mut cursor = Some(parent.as_str());
-                while let Some(id) = cursor {
-                    let Some(t) = s.tasks.get(id) else { break };
-                    if t.data["agentId"] == agent {
-                        return (409, json!({"error":"delegation_cycle"}));
-                    }
-                    cursor = t.data["parentTaskId"].as_str();
-                }
                 for key in ["workflowId", "stepId"] {
                     if let Some(v) = p.data.get(key) {
                         request[key] = v.clone();
