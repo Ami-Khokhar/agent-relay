@@ -767,7 +767,6 @@ pub fn restorable(state: &Path, run: &str, assignment: Option<&str>) -> Result<V
     Ok(points)
 }
 
-
 /// Restore only the recorded immutable snapshot into a fresh managed worktree.
 pub fn restore_into_isolated(state: &Path, run_id: &str, id: &str) -> Result<Value, (u16, Value)> {
     let _lock = snapshot_lock(state)?;

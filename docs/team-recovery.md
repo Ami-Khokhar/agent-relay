@@ -107,14 +107,14 @@ assignment/revision still yields `request_id_conflict`.
   `uncertain`, never `confirmed_failure`.
 - `auto_resume` still only resumes `interrupted` latest attempts, so an
   ambiguous `submission_unknown`/`uncertain` attempt is never dispatched
-  again automatically. Downstream recovery policy (#879) decides, with
-  owner authority, when an uncertain attempt may be superseded; call
-  `supersede` to do it.
+  again automatically. Recovery policy (#879) decides, with owner
+  authority, when an uncertain attempt may be superseded, and then
+  `team_recovery::create_successor` does it.
 - Restart between supersession and dispatch: the successor row is durable
   before dispatch, so after reopen the successor remains the single
   authorized attempt, a delivered old result is rejected by the CAS, and
-  history and subscriptions are intact. This is covered by
-  `restart_after_supersede_still_rejects_old_result`.
+  history and subscriptions are intact. The late result is covered by
+  `a_replaced_attempt_cannot_report_late_and_only_its_successor_finishes`.
 
 ## Migration
 
@@ -132,11 +132,12 @@ no-op (covered by `write_open_migrates_legacy_attempts_idempotently`).
 Tests set up disposable state the same way existing team tests do:
 `team_schema.sql` into a temp `teams.sqlite3`, insert run/participant/
 assignment/attempt rows, then drive module APIs (`team_attempt::prepare`,
-`team_attempt::supersede`, `team_dispatch::persist`,
-`team_dispatch::persist_with_generation`, `team_recovery::recover`).
-See `supersede_state()` in `team_attempt.rs` tests for a ready-made
-fixture (running prior attempt, one assignment, one delivery/subscription
-row). No paid calls, network or live workers are needed.
+`team_dispatch::persist`, `team_dispatch::persist_with_generation`,
+`team_recovery::recover`, `team_recovery::decide_with_policy`).
+See `recovery_fixture()` in `team_recovery.rs` tests for a ready-made
+fixture (interrupted prior attempt, one assignment, its source and worktree
+folders, a process that has ended). No paid calls, network or live workers
+are needed.
 
 Note on this Mac: run tests with `TMPDIR=/private/tmp`. `TMPDIR=/tmp`
 fails on the base branch too, because `/tmp` is a symlink and the native

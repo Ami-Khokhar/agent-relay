@@ -482,7 +482,6 @@ pub fn prepare_inner(
     Ok((result, true))
 }
 
-
 pub fn abort_resume(
     state: &Path,
     run: &str,
@@ -588,9 +587,4 @@ mod tests {
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }
-
-
-
-
-
 }

@@ -449,7 +449,6 @@ pub fn reconcile_run_at(state: &Path, run: &str, now: f64) -> Res<Value> {
     reconcile_run_tx(&db, run, now)
 }
 
-
 fn status_value(db: &Connection, run: &str) -> Res<Value> {
     ensure(db)?;
     let Some(ls) = load_or_create(db, run, now_f())? else {
@@ -872,5 +871,4 @@ mod tests {
         drop(db);
         std::fs::remove_dir_all(dir).unwrap();
     }
-
 }
