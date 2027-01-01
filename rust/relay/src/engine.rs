@@ -832,6 +832,43 @@ fn delegation_refusal(
     }
     None
 }
+fn delegation_limit_refusal(
+    tasks: &HashMap<String, Task>,
+    parent: &Task,
+    policy: Option<&Value>,
+) -> Option<(u16, Value)> {
+    let limit = |key: &str| policy.and_then(|p| p[key].as_u64());
+    let root = &parent.data["rootTaskId"];
+    if parent.data["depth"].as_u64().unwrap_or(0) >= limit("maxDepth").unwrap_or_else(max_depth) {
+        return Some((409, json!({"error":"delegation_depth_exceeded"})));
+    }
+    let used = tasks
+        .values()
+        .filter(|t| t.data["rootTaskId"] == *root && t.data.get("parentTaskId").is_some())
+        .count() as u64;
+    (used >= limit("maxTasks").unwrap_or_else(max_tasks))
+        .then(|| (429, json!({"error":"delegation_budget_exhausted"})))
+}
+fn submission_policy(
+    workspace: Option<&str>,
+    session: Option<&str>,
+    parent: Option<(&str, &Task)>,
+) -> Result<Option<Value>, (u16, Value)> {
+    let mut policy = crate::preferences::resolved(workspace, session, parent.map(|(id, _)| id))
+        .map_err(|message| (400, json!({"error":"invalid_policy","message":message})))?;
+    if let Some(policy) = policy.as_mut() {
+        cap_policy(policy);
+    }
+    if let Some(parent_policy) = parent.and_then(|(_, task)| task.policy.as_ref()) {
+        let effective = policy.get_or_insert_with(|| parent_policy.clone());
+        for key in ["concurrency", "maxTasks", "maxDepth", "timeoutMs"] {
+            if let (Some(a), Some(b)) = (effective[key].as_u64(), parent_policy[key].as_u64()) {
+                effective[key] = json!(a.min(b));
+            }
+        }
+    }
+    Ok(policy)
+}
 
 fn cancelled_ancestor<'a>(
     tasks: &'a HashMap<String, Task>,
@@ -1649,21 +1686,36 @@ impl Engine {
         if method == "GET" && path == "/v1/agents" {
             let tags: Vec<&str> = query.get("tag").map_or(Vec::new(), |t| t.split('\n').collect());
             let registered = self.agents();
-            let agents = registered
+            let mut agents: Vec<&Value> = registered
                 .iter()
                 .filter(|a| {
                     tags.iter().all(|tag| {
                         a["tags"].as_array().is_some_and(|t| t.iter().any(|v| v == tag))
                     })
                 })
-                .filter(|a| {
-                    worker_id.as_ref().is_none_or(|parent| {
-                        let id = a["id"].as_str().unwrap_or("");
-                        delegation_refusal(&self.state.lock().unwrap().tasks, &registered, parent, id).is_none()
-                    })
-                })
-                .map(listing)
-                .collect::<Vec<_>>();
+                .collect();
+            if let Some(id) = worker_id.as_deref() {
+                let s = self.state.lock().unwrap();
+                let Some(parent) = s.tasks.get(id) else {
+                    return (401, json!({"error":"unauthorized"}));
+                };
+                let policy = match submission_policy(
+                    parent.workspace.as_deref(),
+                    parent.session_scope.as_deref(),
+                    Some((id, parent)),
+                ) {
+                    Ok(policy) => policy,
+                    Err(refusal) => return refusal,
+                };
+                if delegation_limit_refusal(&s.tasks, parent, policy.as_ref()).is_some() {
+                    agents.clear();
+                }
+                agents.retain(|a| {
+                    let agent = a["id"].as_str().unwrap_or("");
+                    delegation_refusal(&s.tasks, &registered, id, agent).is_none()
+                });
+            }
+            let agents: Vec<Value> = agents.into_iter().map(listing).collect();
             return (
                 200,
                 json!({"agents":agents,"revision":{"commit":crate::revision::commit()}}),
@@ -2022,52 +2074,15 @@ impl Engine {
                     return refusal;
                 }
             }
-            let mut policy = match crate::preferences::resolved(
-                workspace.as_deref(),
-                session_scope.as_deref(),
-                worker_id.as_deref(),
-            ) {
-                Ok(p) => p,
-                Err(message) => return (400, json!({"error":"invalid_policy","message":message})),
+            let parent = worker_id.as_deref().and_then(|id| Some((id, s.tasks.get(id)?)));
+            let policy = match submission_policy(workspace.as_deref(), session_scope.as_deref(), parent) {
+                Ok(policy) => policy,
+                Err(refusal) => return refusal,
             };
-            if let Some(policy) = policy.as_mut() {
-                cap_policy(policy);
-            }
-            if let Some(p) = worker_id.as_ref().and_then(|id| s.tasks.get(id)) {
-                if let Some(parent_policy) = &p.policy {
-                    let effective = policy.get_or_insert_with(|| parent_policy.clone());
-                    for key in ["concurrency", "maxTasks", "maxDepth", "timeoutMs"] {
-                        if let (Some(a), Some(b)) =
-                            (effective[key].as_u64(), parent_policy[key].as_u64())
-                        {
-                            effective[key] = json!(a.min(b));
-                        }
-                    }
-                }
-                let depth = p.data["depth"].as_u64().unwrap_or(0) + 1;
-                if depth
-                    > policy
-                        .as_ref()
-                        .and_then(|p| p["maxDepth"].as_u64())
-                        .unwrap_or_else(max_depth)
-                {
-                    return (409, json!({"error":"delegation_depth_exceeded"}));
-                }
-            }
-            if let Some(root) = request["rootTaskId"].as_str() {
-                if s.tasks
-                    .values()
-                    .filter(|t| {
-                        t.data["rootTaskId"] == root && t.data.get("parentTaskId").is_some()
-                    })
-                    .count() as u64
-                    >= policy
-                        .as_ref()
-                        .and_then(|p| p["maxTasks"].as_u64())
-                        .unwrap_or_else(max_tasks)
-                {
-                    return (429, json!({"error":"delegation_budget_exhausted"}));
-                }
+            if let Some(refusal) =
+                parent.and_then(|(_, task)| delegation_limit_refusal(&s.tasks, task, policy.as_ref()))
+            {
+                return refusal;
             }
             if let Some(timeout) = policy.as_ref().and_then(|p| p["timeoutMs"].as_u64()) {
                 if body["timeoutMs"].as_u64().is_some_and(|n| n > timeout) {

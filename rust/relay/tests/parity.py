@@ -199,6 +199,15 @@ class Parity(unittest.TestCase):
         self.assertEqual({t['id'] for t in self.mcp_tool('list_tasks', env=env)['tasks']}, {child['id']})
         self.assertEqual(self.mcp_tool('wait_task', {'taskId': child['id'], 'maxWaitMs': 10}, env)['id'], child['id'])
         self.mcp_tool('cancel_task', {'taskId': child['id']}, env)
+        for limit, refusal in (({'maxDepth': 0}, 'delegation_depth_exceeded'),
+                               ({'maxTasks': 1}, 'delegation_budget_exhausted')):
+            with self.subTest(limit=limit):
+                (self.relay.folder / 'preferences.json').write_text(json.dumps(
+                    {'version': 1, 'revision': 1, 'policies': {'global': {'changes': limit}},
+                     'history': [], 'proposals': []}))
+                self.assertEqual(self.mcp_tool('list_agents', env=env)['agents'], [])
+                self.assertEqual(self.relay.request('POST', '/v1/tasks', {'agentId': 'helper', 'input': 'child'},
+                                                    info['token'])[1], {'error': refusal})
         empty = dict(env, AGENT_RELAY_WORKER_TOKEN='', AGENT_RELAY_TOKEN=TOKEN)
         request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}
         p = subprocess.run([str(BINARY), 'mcp'], input=json.dumps(request) + '\n',
