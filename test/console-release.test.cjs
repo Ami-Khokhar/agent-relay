@@ -8,7 +8,7 @@ function consoleFixture(release) {
   const node = {innerHTML:'', textContent:'', open:false, addEventListener(){}, querySelector(){return null;}, replaceChildren(){}, showModal(){this.open=true;}, close(){this.open=false;}};
   const document = {hidden:false, querySelector(){return node;}, addEventListener(name, fn){handlers[name]=fn;}};
   const context = {document, location:{origin:'http://localhost', protocol:'http:', hostname:'localhost'}, matchMedia:()=>({matches:true, addEventListener(){}}), addEventListener(){}, fetch(){throw Error('unexpected request');}, console};
-  const source = fs.readFileSync(process.env.CONSOLE_SCRIPT || 'src/console/console.js', 'utf8').replace(/resume\(\);\s*$/, '');
+  const source = fs.readFileSync(process.env.CONSOLE_SCRIPT || 'rust/relay/src/web/console/console.js', 'utf8').replace(/resume\(\);\s*$/, '');
   vm.runInNewContext(source+'\nsnapshot={release:fixture};session="csrf";', Object.assign(context,{fixture:release}));
   return {html:()=>vm.runInNewContext('releaseSection()',context), click:handlers.click, node};
 }

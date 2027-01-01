@@ -282,7 +282,9 @@ def changed_checks(raw):
         "python3 scripts/verify.py native",
     ]
     artifact = ["cargo test --locked --manifest-path rust/Cargo.toml"]
-    if under("rust/relay"):
+    if under("rust/relay/src/web/console"):
+        return relay + ["node test/console-trace.test.cjs", "node test/console-release.test.cjs"]
+    if under("rust/relay", "skills/agent-relay") or path in ("config/agents.example.json", "pyproject.toml"):
         return relay
     if path in ("rust", "rust/build_revision.rs"):
         return relay + artifact
@@ -290,10 +292,6 @@ def changed_checks(raw):
         return artifact
     if under("rust/src", "rust/tests"):
         return artifact
-    if under("skills/agent-relay", "src/console", "src/team_board") or path == "pyproject.toml":
-        if path.startswith("src/console/"):
-            return relay + ["node test/overlay.test.cjs"]
-        return relay
     if (under("src") and path.endswith(".py")) or fnmatchcase(path, "test/test_*.py"):
         try:
             modules(path)

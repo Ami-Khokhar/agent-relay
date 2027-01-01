@@ -3768,7 +3768,7 @@ class Handler(BaseHTTPRequestHandler):
         name = names.get(path)
         if name is None:
             return self._json(404, {"error": "not_found"})
-        target = Path(__file__).resolve().parent / "team_board" / name
+        target = Path(__file__).resolve().parents[1] / "rust/relay/src/web/board" / name
         try:
             body = target.read_bytes()
         except FileNotFoundError:

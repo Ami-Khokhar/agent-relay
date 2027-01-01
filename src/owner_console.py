@@ -22,7 +22,7 @@ STATIC = {"/console/": ("index.html", "text/html"),
           "/console/index.html": ("index.html", "text/html"),
           "/console/console.js": ("console.js", "text/javascript"),
           "/console/console.css": ("console.css", "text/css")}
-ASSETS = Path(__file__).with_name("console")
+ASSETS = Path(__file__).resolve().parents[1] / "rust/relay/src/web/console"
 TTL_MIN, TTL_MAX = 300, 3600
 SESSION_TTL = 900
 BOOT_TTL = 300

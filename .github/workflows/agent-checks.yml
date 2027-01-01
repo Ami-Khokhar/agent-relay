@@ -36,10 +36,10 @@ jobs:
             exit 0
           fi
           git diff --name-only --no-renames HEAD^1 HEAD > "$RUNNER_TEMP/paths"
-          if grep -Eq '^(rust/|scripts/(package-native|install-native-service)\.sh|\.github/workflows/agent-checks\.yml)' "$RUNNER_TEMP/paths"; then
+          if grep -Eq '^(rust/|skills/agent-relay/|config/agents\.example\.json$|pyproject\.toml$|scripts/(package-native|install-native-service)\.sh|\.github/workflows/agent-checks\.yml)' "$RUNNER_TEMP/paths"; then
             echo 'rust=true' >> "$GITHUB_OUTPUT"
           fi
-          if grep -Eq '^(rust/relay/|scripts/(package-native|install-native-service)\.sh|\.github/workflows/agent-checks\.yml)' "$RUNNER_TEMP/paths"; then
+          if grep -Eq '^(rust/relay/|skills/agent-relay/|config/agents\.example\.json$|pyproject\.toml$|scripts/(package-native|install-native-service)\.sh|\.github/workflows/agent-checks\.yml)' "$RUNNER_TEMP/paths"; then
             echo 'relay=true' >> "$GITHUB_OUTPUT"
           fi
           if grep -Eq '^rust/relay/src/release_package_(files|swap|swap_tests)\.rs$' "$RUNNER_TEMP/paths"; then

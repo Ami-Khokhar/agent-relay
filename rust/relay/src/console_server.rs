@@ -213,15 +213,15 @@ fn handle(
         let asset = match req.path.as_str() {
             "/console/" | "/console/index.html" => Some((
                 "text/html",
-                include_bytes!("../../../src/console/index.html").as_slice(),
+                include_bytes!("web/console/index.html").as_slice(),
             )),
             "/console/console.js" => Some((
                 "text/javascript",
-                include_bytes!("../../../src/console/console.js").as_slice(),
+                include_bytes!("web/console/console.js").as_slice(),
             )),
             "/console/console.css" => Some((
                 "text/css",
-                include_bytes!("../../../src/console/console.css").as_slice(),
+                include_bytes!("web/console/console.css").as_slice(),
             )),
             _ => None,
         };

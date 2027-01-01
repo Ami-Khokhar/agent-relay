@@ -126,6 +126,20 @@ class ChangedPathTests(unittest.TestCase):
                 self.assertEqual(commands, ["python3 scripts/verify.py fast", *self.artifact])
                 self.assertEqual(errors, "")
 
+    def test_files_compiled_into_the_relay_suggest_relay_checks(self):
+        for path in ("rust/relay/src/web/board/board.js", "skills/agent-relay/SKILL.md",
+                     "config/agents.example.json", "pyproject.toml"):
+            with self.subTest(path=path):
+                commands, errors = self.suggestions(path)
+                self.assertEqual(commands, ["python3 scripts/verify.py fast", *self.relay])
+                self.assertEqual(errors, "")
+
+    def test_console_pages_also_suggest_their_page_tests(self):
+        commands, errors = self.suggestions("rust/relay/src/web/console/console.js")
+        self.assertEqual(commands, ["python3 scripts/verify.py fast", *self.relay,
+                                    "node test/console-trace.test.cjs", "node test/console-release.test.cjs"])
+        self.assertEqual(errors, "")
+
     def test_mixed_paths_combine_and_deduplicate_checks(self):
         commands, errors = self.suggestions(
             "rust/relay/src/main.rs", "./rust/relay/Cargo.toml", "rust/src/main.rs",

@@ -364,7 +364,7 @@ class BoardParity(unittest.TestCase):
                         else:
                             self.assertEqual(json.loads(actual[2]), json.loads(expected[2]))
         self.assertEqual(self.fetch(native, 'GET', '/board/board.js', {})[2],
-                         (ROOT / 'src/team_board/board.js').read_bytes())
+                         (ROOT / 'rust/relay/src/web/board/board.js').read_bytes())
         foreign = {'Origin': 'http://evil.example'}
         self.assertEqual([self.fetch(r, 'GET', '/board/', foreign)[0] for r in (python, native)], [403, 403])
 

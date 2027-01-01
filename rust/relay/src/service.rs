@@ -2073,15 +2073,15 @@ fn respond_board(req: tiny_http::Request, method: &str, path: &str) {
     let asset = match path {
         "/board/" | "/board/index.html" => Some((
             "text/html; charset=utf-8",
-            include_str!("../../../src/team_board/index.html"),
+            include_str!("web/board/index.html"),
         )),
         "/board/board.css" => Some((
             "text/css; charset=utf-8",
-            include_str!("../../../src/team_board/board.css"),
+            include_str!("web/board/board.css"),
         )),
         "/board/board.js" => Some((
             "text/javascript; charset=utf-8",
-            include_str!("../../../src/team_board/board.js"),
+            include_str!("web/board/board.js"),
         )),
         _ => None,
     };

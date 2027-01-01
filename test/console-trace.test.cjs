@@ -8,7 +8,7 @@ function fixture() {
   const node = {innerHTML:'', textContent:'', open:false, dataset:{}, addEventListener(){}, querySelector(){return null;}, querySelectorAll(){return [];}, replaceChildren(){}, showModal(){this.open=true;}, close(){this.open=false;}};
   const document = {hidden:false, querySelector(){return node;}, addEventListener(name, fn){handlers[name]=fn;}};
   const context = {document, location:{origin:'http://localhost', protocol:'http:', hostname:'localhost'}, matchMedia:()=>({matches:true, addEventListener(){}}), addEventListener(){}, fetch(){throw Error('unexpected request');}, console};
-  const source = fs.readFileSync(process.env.CONSOLE_SCRIPT || 'src/console/console.js', 'utf8').replace(/resume\(\);\s*$/, '');
+  const source = fs.readFileSync(process.env.CONSOLE_SCRIPT || 'rust/relay/src/web/console/console.js', 'utf8').replace(/resume\(\);\s*$/, '');
   vm.runInNewContext(source, context);
   const snapshot = {
     capabilities:{teamBoard:true, conversations:true, conversationText:false, keys:true, keysWrite:false, doorway:true, jobDeny:false, approval:false},

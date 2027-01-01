@@ -156,7 +156,7 @@ reviewer can judge the evidence.
 | mcp | `src/mcp_server.py`, `mcp_skills.py`, `feedback.py` | `test_mcp`, `test_mcp_skills`, `test_e2e`, `test_preferences_mcp`, `test_skill` |
 | preferences | `src/delegation_preferences.py`, `preferences_cli.py` | `test_delegation_preferences`, `test_preference_admission`, `test_preferences_cli`, `test_preferences_mcp` |
 | doorway | `src/funnel_doorway.py`, `doorway_edge.py`, `doorway_jev.py`, `doorway_poll.py`, `cloud_doorway.py`, `native_worker.py`, `owner_console.py` | `test_screened_intake`, `test_doorway_edge`, `test_doorway_poll`, `test_doorway_claims`, `test_cloud_doorway`, `test_native_worker`, `test_owner_console`, `test_funnel_mcp_probe` |
-| console | `src/console/console.js`, `src/owner_console.py` | `test_owner_console`; overlay JS is `node test/overlay.test.cjs`; trace JS is `node test/console-trace.test.cjs` |
+| console | `rust/relay/src/web/console/console.js`, `src/owner_console.py` | `test_owner_console`; overlay JS is `node test/overlay.test.cjs`; trace JS is `node test/console-trace.test.cjs` |
 | teams | `src/teams.py`, `team_execution.py`, `team_worktrees.py`, `team_wake.py`, `team_history.py` | `test_teams`, `test_team_api`, `test_team_execution_api`, `test_team_worktrees`, `test_team_wake`, `test_team_mcp` |
 | delivery | `src/delivery.py`, `inbox_cli.py`, `mcp_server.py` | `test_delivery_api`, `test_inbox_clients`, `test_artifact_delivery`, `test_team_delivery` |
 | workflows | `src/workflows.py` | `test_workflows` |
