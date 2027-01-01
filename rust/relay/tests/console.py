@@ -1,4 +1,5 @@
 """Owner console PTY bootstrap and read-only HTTP integration."""
+import html
 import http.client
 import json
 import os
@@ -12,10 +13,22 @@ import subprocess
 import tempfile
 import time
 import unittest
-from doorway_dispatch import BINARY, door
+from doorway_dispatch import BINARY, ROOT, door
 
 
 class ConsoleTests(unittest.TestCase):
+    def test_the_relay_accepts_the_commands_that_the_console_shows_for_a_pending_job(self):
+        page = (ROOT / 'rust/relay/src/web/console/console.js').read_text()
+        shown = html.unescape(re.search(r'<pre><code>(.*?)</code></pre>', page).group(1)).split('\\n')
+        self.assertEqual(len(shown), 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            values = {'<local-state>': tmp + '/missing', '<local-relay-port>': '1', '<inbox-loopback-port>': '2'}
+            for command in shown:
+                program, *arguments = [values.get(word, word) for word in command.split()]
+                self.assertEqual(program, 'agent-relay')
+                result = subprocess.run([str(BINARY), *arguments], capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.stderr, 'error: state path is inaccessible\n', command)
+
     def test_console_requires_tty_and_read_only_session(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
