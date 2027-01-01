@@ -21,9 +21,7 @@ const FIELDS: [(&str, &str); 7] = [
     ("teamId", "teamId"),
     ("status", "status"),
 ];
-/// Cursors write a missing timestamp as an empty one, so the page order treats both as one value.
-/// The journal's index uses the same expression, so SQLite reads a page without sorting.
-pub const CREATED: &str = "COALESCE(createdAt, '')";
+pub const CREATED_OR_EMPTY: &str = "COALESCE(createdAt, '')";
 
 #[derive(Default, Clone)]
 struct UsageTotals {
@@ -200,8 +198,9 @@ fn tasks_sql(
     limit: usize,
 ) -> String {
     if let Some(c) = cursor {
-        // The first bound lets SQLite start at the cursor instead of reading every newer row.
-        clauses.push(format!("({CREATED} <= ? AND ({CREATED} < ? OR id < ?))"));
+        let start_at_cursor = format!("{CREATED_OR_EMPTY} <= ?");
+        let skip_cursor_row = format!("({CREATED_OR_EMPTY} < ? OR id < ?)");
+        clauses.push(format!("({start_at_cursor} AND {skip_cursor_row})"));
         args.extend([c[0].clone(), c[0].clone(), c[1].clone()]);
     }
     let mut sql = "SELECT id, parentTaskId, rootTaskId, depth, sessionId, agentId, workflowId, stepId, teamId, assignmentId, participantId, status, createdAt, startedAt, finishedAt, runtimeMs, inputChars, outputChars, inputTokens, outputTokens FROM tasks".to_string();
@@ -209,7 +208,7 @@ fn tasks_sql(
         sql.push_str(" WHERE ");
         sql.push_str(&clauses.join(" AND "));
     }
-    sql.push_str(&format!(" ORDER BY {CREATED} DESC, id DESC LIMIT {}", limit + 1));
+    sql.push_str(&format!(" ORDER BY {CREATED_OR_EMPTY} DESC, id DESC LIMIT {}", limit + 1));
     sql
 }
 
@@ -404,7 +403,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ledger-plan-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join("executions.sqlite3");
-        // A ledger from an earlier release holds the raw timestamp index.
         Connection::open(&path).unwrap().execute_batch(
             "CREATE TABLE tasks (id TEXT PRIMARY KEY, parentTaskId TEXT, rootTaskId TEXT, depth INTEGER, sessionId TEXT, agentId TEXT, workflowId TEXT, stepId TEXT, teamId TEXT, assignmentId TEXT, participantId TEXT, status TEXT, createdAt TEXT, startedAt TEXT, finishedAt TEXT, runtimeMs INTEGER, inputChars INTEGER, outputChars INTEGER, inputTokens INTEGER, outputTokens INTEGER);
              CREATE INDEX tasks_created ON tasks (createdAt DESC, id DESC);",

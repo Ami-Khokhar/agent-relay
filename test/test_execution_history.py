@@ -102,11 +102,10 @@ class ExecutionHistoryTest(unittest.TestCase):
                 plan = self.page_plan({"limit": "50", **({"cursor": cursor} if cursor else {})})
                 self.assertIn("tasks_created_order", plan)
                 self.assertNotIn("TEMP B-TREE", plan)
-                # A later page starts at its cursor instead of reading every newer row.
-                self.assertEqual("SEARCH" in plan, cursor is not None)
+                starts_at_cursor = "SEARCH" in plan
+                self.assertEqual(starts_at_cursor, cursor is not None)
 
     def page_plan(self, filters):
-        """The query plan of the statement tasks() really runs."""
         statements = []
         self.history._db.set_trace_callback(statements.append)
         try:
@@ -145,7 +144,6 @@ class ExecutionHistoryTest(unittest.TestCase):
         expected = self.seed_mixed_timestamps()
         for position, (ident, created) in enumerate(expected, 1):
             with self.subTest(after=ident):
-                # Earlier releases issued this cursor and wrote a missing timestamp as an empty one.
                 cursor = base64.urlsafe_b64encode(json.dumps([created or "", ident], separators=(",", ":")).encode()).decode()
                 rest = self.history.tasks({"cursor": cursor})["tasks"]
                 self.assertEqual([(row["id"], row["createdAt"]) for row in rest], expected[position:])
