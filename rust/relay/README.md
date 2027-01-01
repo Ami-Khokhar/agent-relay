@@ -404,6 +404,7 @@ Errors and recovery:
 - `stale install`, `candidate ...` or `package ...`: the installed executable or candidate changed; re-extract a private package and prepare again.
 - `native service definition changed` or `unsafe service`: restore the installer-owned definition before retrying; nothing was swapped.
 - `another updater owns the transaction lock`: wait for or recover the existing transaction.
+- `the Python updater has to finish the recorded transaction`: set `AGENT_RELAY_TOKEN` and run the command in the message.
 - `server stayed busy` or `drain is not quiescent`: active work prevented the pause; retry prepare when idle.
 - `activation failed; the prior executable was restored`: verified rollback completed; confirm `status-native` reports no transaction and submit work.
 - `outcome could not be recorded`: the update or rollback is complete, but the release notice store refused the write. Fix the named store error and run `release recover-native ID`.

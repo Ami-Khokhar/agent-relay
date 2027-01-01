@@ -134,7 +134,21 @@ fn recoverable_barrier_phase(journal: &str, barrier: &str) -> bool {
         }
 }
 
-pub(crate) fn status_native(state: &Path) -> Result<Value, String> {
+pub(crate) fn recovery_command(journal: &Value, port: u16) -> String {
+    let id = journal["transactionId"].as_str().unwrap_or_default();
+    if journal["target"]["nativeBinding"].is_object() {
+        return format!("agent-relay release recover-native -- '{id}'");
+    }
+    let checkout = Path::new(journal["inventory"]["sourceRoot"].as_str().unwrap_or_default());
+    let updater = crate::release_download::quote(&checkout.join("src/safe_update.py").to_string_lossy());
+    let recover = match journal["phase"].as_str() {
+        Some("prepared" | "draining") => "recover-abort",
+        _ => "recover",
+    };
+    format!("python3 {updater} {recover} --base-url http://127.0.0.1:{port} -- '{id}'")
+}
+
+pub(crate) fn status_native(state: &Path, port: u16) -> Result<Value, String> {
     // Missing state is normal and must not create any directories or files.
     match fs::symlink_metadata(&state) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(json!({"transaction": null})),
@@ -222,11 +236,12 @@ pub(crate) fn status_native(state: &Path) -> Result<Value, String> {
     let phase = journal["phase"].as_str().unwrap();
     let id = journal["transactionId"].as_str().unwrap();
     let snapshot = update.join(id).join("snapshot/manifest.json");
-    let mut transaction = json!({"transactionId": id, "phase": phase, "revision": journal["revision"], "next": format!("agent-relay release recover-native -- '{id}'")});
+    let next = recovery_command(&journal, port);
+    let mut transaction = json!({"transactionId": id, "phase": phase, "revision": journal["revision"], "next": next});
     if snapshot.exists() {
         transaction["snapshot"] = json!(snapshot);
         if phase == "recovery_required" {
-            transaction["next"] = json!(format!("agent-relay release recover-native -- '{id}'; neither version is proven healthy: recovery verifies and restores this transaction's snapshot and prior executable, then re-verifies revision and schema"));
+            transaction["next"] = json!(format!("{next}; neither version is proven healthy: recovery verifies and restores this transaction's snapshot and prior executable, then re-verifies revision and schema"));
         }
     }
     Ok(json!({"transaction": transaction}))
@@ -261,7 +276,7 @@ mod tests {
             let root = format!("{:x}", Sha256::digest(self.0.to_str().unwrap().as_bytes()));
             let record = json!({"schema": schema, "transactionId": id, "phase": phase,
                 "revision": "b".repeat(40), "binding": {"device": "a".repeat(32), "root": root},
-                "drain": {"capability": "secret-capability"}});
+                "target": {"nativeBinding": {}}, "drain": {"capability": "secret-capability"}});
             atomic_write(path, record.to_string().as_bytes()).unwrap();
         }
         fn put_journal(&self, id: &str, phase: &str) {
@@ -271,7 +286,7 @@ mod tests {
             self.put(&self.barrier(), "agent-relay.update-barrier/v1", id, phase);
         }
         fn status(&self) -> Result<Value, String> {
-            status_native(&self.0).map(|v| v["transaction"].clone())
+            status_native(&self.0, 43125).map(|v| v["transaction"].clone())
         }
     }
     impl Drop for State {
@@ -283,7 +298,7 @@ mod tests {
     #[test]
     fn missing_state_reports_no_transaction_and_creates_nothing() {
         let path = std::env::temp_dir().join(format!("relay-status-{}", uuid::Uuid::new_v4()));
-        assert!(status_native(&path).unwrap()["transaction"].is_null());
+        assert!(status_native(&path, 43125).unwrap()["transaction"].is_null());
         assert!(!path.exists());
     }
 
@@ -318,6 +333,32 @@ mod tests {
             assert_eq!(
                 state.status().unwrap()["next"],
                 format!("agent-relay release recover-native -- '{id}'")
+            );
+        }
+    }
+
+    #[test]
+    fn a_transaction_of_the_python_updater_names_the_command_of_that_updater() {
+        let state = State::new();
+        for (phase, command) in [
+            ("prepared", "recover-abort"),
+            ("draining", "recover-abort"),
+            ("quiescent", "recover"),
+            ("activating", "recover"),
+            ("restarted", "recover"),
+            ("activated", "recover"),
+            ("recovery_required", "recover"),
+            ("rolled_back", "recover"),
+        ] {
+            state.put_journal("txn-test", phase);
+            let mut record: Value =
+                serde_json::from_slice(&fs::read(state.journal()).unwrap()).unwrap();
+            record["target"] = json!({});
+            record["inventory"] = json!({"sourceRoot": "/owner's relay"});
+            atomic_write(&state.journal(), record.to_string().as_bytes()).unwrap();
+            assert_eq!(
+                state.status().unwrap()["next"],
+                format!("python3 '/owner'\\''s relay/src/safe_update.py' {command} --base-url http://127.0.0.1:43125 -- 'txn-test'")
             );
         }
     }

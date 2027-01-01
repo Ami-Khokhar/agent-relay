@@ -45,7 +45,7 @@ impl Endpoint {
         crate::client::owner_request(method, path, body, timeout)
     }
 }
-struct Context { host: Host, home: PathBuf, installed: PathBuf, endpoint: Endpoint, deadline: Duration, #[cfg(test)] restart_fake: Option<Box<dyn FnMut(&[String]) -> Result<(), String>>> }
+struct Context { host: Host, home: PathBuf, installed: PathBuf, port: u16, endpoint: Endpoint, deadline: Duration, #[cfg(test)] restart_fake: Option<Box<dyn FnMut(&[String]) -> Result<(), String>>> }
 fn native_kind() -> Result<&'static str, String> {
     if cfg!(target_os = "linux") { Ok("systemd") }
     else if cfg!(target_os = "macos") { Ok("launchd") }
@@ -68,7 +68,7 @@ impl Context {
     fn with_config(config: NativeConfig, deadline: Duration) -> Result<Self, String> {
         let home = std::env::var_os("HOME").map(PathBuf::from).ok_or("home unavailable")?;
         let installed = std::env::current_exe().and_then(|p| p.canonicalize()).map_err(|_| "current executable unavailable")?;
-        Ok(Self { host: binding::host()?, home, installed, endpoint: Endpoint::from_env_at(config.xdg.join("agent-relay"))?, deadline, #[cfg(test)] restart_fake: None })
+        Ok(Self { host: binding::host()?, home, installed, port: config.port, endpoint: Endpoint::from_env_at(config.xdg.join("agent-relay"))?, deadline, #[cfg(test)] restart_fake: None })
     }
 }
 pub(crate) struct PackageOperations {
@@ -905,17 +905,17 @@ pub(crate) fn prepare_native(tag: &str, package: &Path, metadata: Option<(Value,
     )?;
     prepare(&binding, deadline)
 }
-fn stored_binding(state: &Path) -> Result<Option<(Value, Value)>, String> {
+fn stored_binding(state: &Path, port: u16) -> Result<Option<(Value, Value)>, String> {
     let record = crate::release_status::record(&state.join("update/transaction.json"), JOURNAL)?;
     let Some(record) = record else { return Ok(None) };
     let binding = record["target"]["nativeBinding"].clone();
-    if !binding.is_object() { return Err("another updater started the recorded transaction; finish it with the updater that started it".into()); }
+    if !binding.is_object() { return Err(format!("the Python updater has to finish the recorded transaction; run `{}`", crate::release_status::recovery_command(&record, port))); }
     Ok(Some((record, binding)))
 }
 fn recover_native_at(state: &Path, transaction: &str, ctx: Context) -> Result<Value, String> {
     if !PackageOperations::valid_id(transaction) { return Err("invalid transaction ID".into()); }
     let host = ctx.host;
-    if let Some((record, binding)) = stored_binding(state)? {
+    if let Some((record, binding)) = stored_binding(state, ctx.port)? {
         if record["transactionId"] != transaction { return Err("transaction ID differs; refusing recovery".into()); }
         return recover_with(ctx, &binding, transaction);
     }
@@ -939,7 +939,7 @@ pub(crate) fn recover_native(transaction: &str, deadline: Duration) -> Result<Va
 pub(crate) fn activate_native(transaction: &str, deadline: Duration) -> Result<Value, String> {
     let (_, _, _, config) = inspect_service()?;
     let state = config.xdg.join("agent-relay");
-    let (record, binding) = stored_binding(&state)?.ok_or("no prepared native transaction is recorded")?;
+    let (record, binding) = stored_binding(&state, config.port)?.ok_or("no prepared native transaction is recorded")?;
     if record["transactionId"] != transaction { return Err("transaction ID differs from the recorded journal; refusing apply".into()); }
     // A transaction prepared without an approval can only be cancelled.
     crate::release_activation::check_approval_for_binding(&state, &binding)
@@ -948,7 +948,7 @@ pub(crate) fn activate_native(transaction: &str, deadline: Duration) -> Result<V
 }
 pub(crate) fn status_native() -> Result<Value, String> {
     let (_, _, _, config) = inspect_service()?;
-    crate::release_status::status_native(&config.xdg.join("agent-relay"))
+    crate::release_status::status_native(&config.xdg.join("agent-relay"), config.port)
 }
 pub(crate) fn prepare(binding: &Value, deadline: Duration) -> Result<Value, String> { prepare_with(Context::from_env(deadline)?, binding) }
 pub(crate) fn open(binding: &Value, deadline: Duration) -> Result<PackageOperations, String> { PackageOperations::open_with(Context::from_env(deadline)?, binding.clone(), false) }
@@ -1093,7 +1093,7 @@ mod tests {
             Err(RequestError::from("unexpected request"))
         })) }
     }
-    fn ctx(f: &F, fake: Rc<RefCell<Fake>>) -> Context { Context { host: host().unwrap(), home: f.home.clone(), installed: f.binary.clone(), endpoint: endpoint(f, fake), deadline: Duration::from_millis(120), restart_fake: None } }
+    fn ctx(f: &F, fake: Rc<RefCell<Fake>>) -> Context { Context { host: host().unwrap(), home: f.home.clone(), installed: f.binary.clone(), port: f.port, endpoint: endpoint(f, fake), deadline: Duration::from_millis(120), restart_fake: None } }
     fn prep(f: &F, fake: Rc<RefCell<Fake>>) -> Result<Value, String> { prepare_with(ctx(f, fake), &f.binding) }
     fn open_ops(f: &F, fake: Rc<RefCell<Fake>>, create: bool) -> Result<PackageOperations, String> { PackageOperations::open_with(ctx(f, fake), f.binding.clone(), create) }
     fn open_recovery_ops(f: &F, fake: Rc<RefCell<Fake>>) -> Result<PackageOperations, String> { PackageOperations::open_recovery_with(ctx(f, fake), f.binding.clone()) }
@@ -1103,7 +1103,6 @@ mod tests {
         let db = rusqlite::Connection::open(data(f).join("executions.sqlite3")).unwrap();
         db.execute_batch(sql).unwrap(); db
     }
-    /// Approve a release that writes schema 2, so activation needs a snapshot.
     #[test]
     fn drain_status_requires_matching_ownership_and_complete_consistent_counts() {
         let good = json!({"transactionId":"t", "revision":"r", "held":true, "quiesced":true, "active":0, "queued":0, "workflows":0});
@@ -1881,10 +1880,11 @@ mod tests {
         let path = f.state.join("update/transaction.json");
         let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         record["target"].as_object_mut().unwrap().remove("nativeBinding");
+        record["inventory"] = json!({"sourceRoot": "/checkout"});
         write(&path, record.to_string().as_bytes(), 0o600);
         let requests = fake.borrow().requests;
         let error = recover_native_at(&f.state, &id, ctx(&f, fake.clone())).unwrap_err();
-        assert!(error.contains("finish it with the updater that started it"), "{error}");
+        assert!(error.contains(&format!("`python3 '/checkout/src/safe_update.py' recover-abort --base-url http://127.0.0.1:{} -- '{id}'`", f.port)), "{error}");
         assert_eq!(fake.borrow().requests, requests);
         assert_eq!(fs::read(&path).unwrap(), record.to_string().into_bytes());
     }

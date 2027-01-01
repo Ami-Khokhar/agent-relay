@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform as host
 import plistlib
 import shlex
 import shutil
@@ -24,6 +25,7 @@ sys.path.insert(0, str(ROOT / 'src'))
 from team_history import export_run_history
 from team_worktrees import provision_edit_worktree
 from teams import TeamStore
+import update_transaction
 
 BINARY = Path(os.environ.get('RELAY_NATIVE_BINARY', ROOT / 'rust/relay/target/debug/agent-relay'))
 
@@ -368,6 +370,28 @@ class SwitchFromPython(unittest.TestCase):
         self.assertIn('Already switched', run('switch').stdout)
         for args in (['uninstall'], ['install', '--token-file', str(config / 'token'), '--agents-file', str(registry)]):
             self.assertIn('switch-back', run(*args).stderr)
+
+        if platform == host.system():
+            owner = dict(env, AGENT_RELAY_URL=f'http://127.0.0.1:{port}', AGENT_RELAY_TOKEN=token)
+
+            def shell(command):
+                return subprocess.run(['sh', '-c', command], env=owner, cwd=root, capture_output=True, text=True, timeout=30)
+
+            revision = 'b' * 40
+            for phase in ('activated', 'rolled_back'):
+                update_transaction._write_journal(state, {
+                    'schema': update_transaction.TRANSACTION_SCHEMA, 'transactionId': '-python', 'phase': phase,
+                    'revision': revision, 'binding': update_transaction.install_fingerprint(state),
+                    'inventory': {'sourceRoot': str(ROOT)}, 'state': [], 'evidence': [],
+                    'drain': {'revision': revision, 'capability': 'c' * 64}})
+                status = shell(f"'{cli}' release status-native")
+                self.assertEqual(status.returncode, 0, status.stderr)
+                named = json.loads(status.stdout)['transaction']['next']
+                refused = shell(f"'{cli}' release recover-native -- -python")
+                self.assertIn(named, refused.stderr)
+                finished = shell(named)
+                self.assertEqual(finished.returncode, 0, finished.stdout + finished.stderr)
+                self.assertFalse((state / 'update/transaction.json').exists())
 
         # Native release transactions must finish before Python takes the state back.
         update = state / 'update'

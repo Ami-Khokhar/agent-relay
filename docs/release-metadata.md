@@ -67,8 +67,8 @@ non-hex or bad lengths, and duplicate `keyId`s are rejected.
 ## Severity is not version distance
 
 `severity` is asserted by the publisher about urgency (see docs/release-updates.md
-in lane B). A major version change is reported separately
-(`VerifiedRelease::is_major_upgrade`) and is never mapped to severity.
+in lane B). A major version change is reported separately, in the
+`majorChange` field of a stored notice, and is never mapped to severity.
 
 ## Fixture generation
 

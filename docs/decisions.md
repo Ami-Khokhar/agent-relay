@@ -738,7 +738,7 @@ Python workflow journals preserve completed steps but omit request IDs and some 
 
 ## Native release discovery uses a fixed metadata endpoint
 
-The native CLI previously selected releases only from metadata provided on standard input. `release check` now fetches the same canonical GitHub release list over TLS without credentials, refuses redirects, and bounds time and response size before passing it to the existing selection logic. The offline `release discover` command and other relay transports remain available; the check does not install releases or replace the scheduled Python checker.
+The native CLI previously selected releases only from metadata provided on standard input. `release check` now fetches the same canonical GitHub release list over TLS without credentials, refuses redirects, and bounds time and response size before passing it to the existing selection logic. Other relay transports remain available; the check does not install releases or replace the scheduled Python checker.
 
 ## Resume interrupted native team edits at recorded checkpoints
 
@@ -1076,4 +1076,4 @@ remain maintainer responsibilities.
 
 **Decision:** Only the package updater stays. The 17 `agent-relay release` commands that inspect, approve, stage, drain, activate or recover a checkout are gone. This supersedes "Native release staging consumes shared consent", "Native drain rehearsal requires independent staged proof" and "Native source activation remains an internal primitive". The Python service keeps its own updater until that service is removed.
 
-**Consequence:** Rust cannot update a checkout. The Rust server still stays closed while a transaction of the Python updater is open. `recover-native` refuses such a transaction and changes nothing, so the Python updater has to finish it.
+**Consequence:** Rust cannot update a checkout. The Rust server still stays closed while a transaction of the Python updater is open. `recover-native` refuses such a transaction, changes nothing and, like `status-native`, names the Python command that finishes it.

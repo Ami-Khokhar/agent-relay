@@ -176,7 +176,7 @@ fn remove_older(state: &Path, keep: &Path) {
     }
 }
 
-fn quote(text: &str) -> String {
+pub(crate) fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 

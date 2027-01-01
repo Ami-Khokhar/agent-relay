@@ -95,8 +95,8 @@ moves without this document changing with it.
   `python3 src/safe_update.py inspect|approve|consume|stage|drain|prepare-activation|activate|status|recover|recover-abort`.
 - **Rust replacement:** `agent-relay release`, for a native package only:
   `download`, `install`, `prepare-native`, `apply-native`, `status-native`,
-  `recover-native`. Signed notices: `check`, `updates`, `notice`,
-  `approve-release`, `updates-enable`, `updates-disable`.
+  `recover-native`. `check` reads the public release list. Signed notices:
+  `updates`, `notice`, `approve-release`, `updates-enable`, `updates-disable`.
 - **State location:** `update.sh` writes `.git/agent-relay-pending-restart` and
   `.git/agent-relay-update-status.json` in the checkout. The Python release
   flow keeps consent, journal and staging under
