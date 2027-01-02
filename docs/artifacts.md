@@ -7,13 +7,15 @@ based: an agent claims a comment from its inbox with a lease, and a comment
 addressed to an absent agent waits instead of being lost.
 
 There is no skill file and nothing to register. An agent only needs the commands
-on this page.
+on this page. The program is `artifactd`. An installed Relay runs it as a service and keeps it
+at `~/.local/share/agent-relay-native/artifactd`. In a checkout, build it with
+`cargo build --locked --manifest-path rust/Cargo.toml` and use `rust/target/debug/artifactd`.
 
 ## Run it
 
 ```bash
-python3 src/artifact_server.py            # API on 127.0.0.1:43126, HTML on the next port
-python3 src/artifact_cli.py publish report.html --title "Q4 review"
+artifactd serve            # API on 127.0.0.1:43126, HTML on the next port
+artifactd publish report.html --title "Q4 review"
 ```
 
 The CLI starts the server on demand when the URL is loopback, so the `publish`
@@ -32,11 +34,11 @@ ports.
 ## Publish and read
 
 ```bash
-python3 src/artifact_cli.py publish report.html --title "Q4 review"
-python3 src/artifact_cli.py publish report.html --slug q4-review --note "wording pass"
-python3 src/artifact_cli.py list
-python3 src/artifact_cli.py map
-python3 src/artifact_cli.py show q4-review
+artifactd publish report.html --title "Q4 review"
+artifactd publish report.html --slug q4-review --note "wording pass"
+artifactd list
+artifactd map
+artifactd show q4-review
 ```
 
 `publish` returns the slug, version, review URL and raw URL. Publishing the same
@@ -55,9 +57,9 @@ it. Publishing attaches the publishing session to the artifact
 as its origin. Other sessions can attach later, from any agent:
 
 ```bash
-python3 src/artifact_cli.py attach q4-review --as @codex
-python3 src/artifact_cli.py sessions q4-review      # who is attached, who is active
-python3 src/artifact_cli.py detach q4-review        # this session leaves
+artifactd attach q4-review --as @codex
+artifactd sessions q4-review      # who is attached, who is active
+artifactd detach q4-review        # this session leaves
 ```
 
 `attach` takes `--session` to name a session explicitly and `--new` to ignore the
@@ -88,14 +90,14 @@ comment is stored with its element anchor: a CSS `selector`, the selected text
 (`quote`), and normalized `x`/`y` page coordinates.
 
 ```bash
-python3 src/artifact_cli.py comments q4-review            # all comments, oldest first
-python3 src/artifact_cli.py comments q4-review --open     # only unresolved
-python3 src/artifact_cli.py comments q4-review --since 4  # sequence numbers above 4
-python3 src/artifact_cli.py reply c1a2b3 "Fixed in v2" --as @codex
-python3 src/artifact_cli.py resolve c1a2b3
-python3 src/artifact_cli.py reopen c1a2b3
-python3 src/artifact_cli.py open q4-review
-python3 src/artifact_cli.py rm q4-review
+artifactd comments q4-review            # all comments, oldest first
+artifactd comments q4-review --open     # only unresolved
+artifactd comments q4-review --since 4  # sequence numbers above 4
+artifactd reply c1a2b3 "Fixed in v2" --as @codex
+artifactd resolve c1a2b3
+artifactd reopen c1a2b3
+artifactd open q4-review
+artifactd rm q4-review
 ```
 
 Each comment has an `id`, a monotonically increasing `seq`, the artifact
@@ -160,10 +162,10 @@ Delivery is pull based: an agent claims its comments by reading its inbox, and
 nothing is pushed into a terminal that is not reading.
 
 ```bash
-python3 src/artifact_cli.py inbox q4-review --as @codex
-python3 src/artifact_cli.py inbox q4-review --as @codex --wait 30
-python3 src/artifact_cli.py wait q4-review --as @codex --timeout 900
-python3 src/artifact_cli.py release c1a2b3 --as @codex
+artifactd inbox q4-review --as @codex
+artifactd inbox q4-review --as @codex --wait 30
+artifactd wait q4-review --as @codex --timeout 900
+artifactd release c1a2b3 --as @codex
 ```
 
 `inbox` claims the open comments addressed to `--as`, long-polling for `--wait`

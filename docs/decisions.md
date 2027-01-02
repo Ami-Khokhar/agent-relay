@@ -12,7 +12,7 @@ Read the matching prose section below before changing the named paths.
 | D003 | accepted | A stopped team edit resumes from its branch tip on a new revision | — |
 | D004 | accepted | Communication capability is declared, recorded, and refused rather than silently degraded | — |
 | D005 | accepted | Ordered roles supersede the single-role worker contract | — |
-| D006 | accepted | A worker's MCP channel is a per-task file, and a read-only team token reaches only the message surface | — |
+| D006 | superseded | A worker's MCP channel is a per-task file, and a read-only team token reaches only the message surface | — |
 | D007 | accepted | Team delivery is a watcher and a non-blocking read, not a resident adapter | — |
 | D008 | accepted | Delegation preferences guide planning and leave approval with the owner | — |
 | D009 | accepted | Named sessions persist grouping labels, not worker conversations (#468) | — |
@@ -22,7 +22,7 @@ Read the matching prose section below before changing the named paths.
 | D013 | superseded | The release-check timer can migrate independently of Relay services | — |
 | D014 | accepted | A failed foreach step keeps its JSON array output | — |
 | D015 | accepted | A resume continues the change feed instead of replaying it | — |
-| D016 | accepted | prepare-activation proves the checkout against the stage receipt's source commit | `scripts/update.sh`, `test/test_safe_update_acceptance.py` |
+| D016 | superseded | prepare-activation proves the checkout against the stage receipt's source commit | — |
 | D017 | accepted | Temperature configuration errors stay visible and tests isolate owner probes | — |
 | D018 | accepted | The example network option declares only its enabling value | — |
 | D019 | accepted | Quota labels require task-error diagnostics and contextual HTTP status codes | — |
@@ -30,38 +30,38 @@ Read the matching prose section below before changing the named paths.
 | D021 | accepted | Pressure admission aliases share validation and cause-neutral refusal advice | — |
 | D022 | accepted | Release discovery is metadata-only | — |
 | D023 | superseded | Scheduled checks only offer release metadata | — |
-| D024 | accepted | The release notice cache serializes whole transactions behind a private sibling lock | — |
-| D025 | accepted | Non-POSIX notice caches retain atomic writes without transaction serialization | — |
+| D024 | superseded | The release notice cache serializes whole transactions behind a private sibling lock | — |
+| D025 | superseded | Non-POSIX notice caches retain atomic writes without transaction serialization | — |
 | D026 | accepted | Truncated release notes say so instead of ending mid-sentence | — |
 | D027 | accepted | A foreach step matches fail patterns per item | — |
-| D028 | superseded | Tests never read or consume the device notice cache | `src/mcp_server.py` |
-| D029 | accepted | The release-check timer's units carry no relay environment | `src/release_discovery.py` |
+| D028 | superseded | Tests never read or consume the device notice cache | — |
+| D029 | superseded | The release-check timer's units carry no relay environment | — |
 | D030 | accepted | A state directory that cannot be made private refuses the update | — |
 | D031 | accepted | Release identity is resolved from canonical tag refs and consent is a private device-local record | — |
-| D032 | accepted | The update drain is a server-held shared lock with an opaque, transaction-bound capability | `src/safe_update.py` |
-| D033 | accepted | The holder's acquire may be repeated, and only its creator releases the drain | `src/safe_update.py` |
-| D034 | accepted | The activation transaction is a durable journal and a restart-surviving admission barrier | `src/update_transaction.py` |
-| D035 | accepted | Failed activation rolls back to the exact journaled revision, automatically, with the barrier until it is proven | `src/safe_update.py` |
+| D032 | accepted | The update drain is a server-held shared lock with an opaque, transaction-bound capability | `rust/relay/src/update_drain.rs` |
+| D033 | accepted | The holder's acquire may be repeated, and only its creator releases the drain | `rust/relay/src/update_drain.rs` |
+| D034 | accepted | The activation transaction is a durable journal and a restart-surviving admission barrier | `rust/relay/src/release_package_operations.rs` |
+| D035 | accepted | Failed activation rolls back to the exact journaled revision, automatically, with the barrier until it is proven | `rust/relay/src/release_package_operations.rs` |
 | D036 | superseded | A worker carries a role, and the role carries its instructions | — |
 | D037 | accepted | Terminal rollback recovery proves the live drain is gone | — |
 | D038 | accepted | Workflow summary previews stay bounded and selectors are checked before waiting | — |
-| D039 | accepted | Service inspection validates the executable the manager launches | — |
+| D039 | superseded | Service inspection validates the executable the manager launches | — |
 | D040 | accepted | No MCP call waits unless the caller asks for a wait | — |
-| D041 | accepted | The update check runs when the session loads, and the last attempt is a record, not a log line | `scripts/update.sh` |
-| D042 | accepted | A running MCP server says when the install changed under it, and never restarts itself | `src/server.py` |
-| D043 | accepted | Systemd environment inspection preserves logical directives | — |
-| D044 | accepted | Fresh instructions keep their original bound and invalid commit metadata stays unknown | — |
-| D045 | accepted | The local commit reader supports full SHA-256 IDs too | — |
+| D041 | superseded | The update check runs when the session loads, and the last attempt is a record, not a log line | — |
+| D042 | superseded | A running MCP server says when the install changed under it, and never restarts itself | — |
+| D043 | superseded | Systemd environment inspection preserves logical directives | — |
+| D044 | superseded | Fresh instructions keep their original bound and invalid commit metadata stays unknown | — |
+| D045 | superseded | The local commit reader supports full SHA-256 IDs too | — |
 | D046 | accepted | needsPolicy changes admission, not the run outcome | — |
-| D047 | superseded | The installer writes one command into the per-user bin directory | `src/cli.py` |
+| D047 | superseded | The installer writes one command into the per-user bin directory | — |
 | D048 | accepted | The installed command reports the port it was installed with, and install never replaces a foreign file | — |
 | D049 | accepted | Malformed task and workflow text is refused before a codec can turn it into a 500 | — |
-| D050 | accepted | Every write to a live task dict holds LOCK | — |
+| D050 | superseded | Every write to a live task dict holds LOCK | — |
 | D051 | accepted | A resume takes the same stored-run slot as a submission | — |
 | D052 | accepted | The trusted git allowlist names each platform's own installation | — |
 | D053 | accepted | A timed-out task's error carries both captured streams | — |
 | D054 | accepted | A timed-out wait is reported, never re-issued | — |
-| D055 | accepted | An evicted workflow run keeps its requestId so a replay never repeats its work | — |
+| D055 | superseded | An evicted workflow run keeps its requestId so a replay never repeats its work | — |
 | D056 | accepted | The terminal journal write is ordered by what held admission closed | — |
 | D057 | accepted | Team collaboration separates lead authority from peer discussion | — |
 | D058 | accepted | Team coordination is durable; Git records selected project milestones | — |
@@ -116,7 +116,7 @@ Read the matching prose section below before changing the named paths.
 | D107 | accepted | One old release does not fail an update check, and a bad signature always does | — |
 | D108 | accepted | Team messages and artifact reviews keep two stores behind one inbox | — |
 | D109 | accepted | The Rust relay runs on macOS and Linux, and retiring Python ends native Windows support | — |
-| D110 | accepted | An MCP session never mentions a release | `src/mcp_server.py` |
+| D110 | accepted | An MCP session never mentions a release | `rust/relay/src/mcp.rs` |
 | D111 | accepted | Local event subscriptions reuse the journal and stay on one machine | — |
 | D112 | accepted | Device trust uses owner-confirmed pairing and peer HMAC, not network location | — |
 | D113 | accepted | Peer delivery stores outbound rows with local events and deduplicates before ack | — |
@@ -137,6 +137,7 @@ Read the matching prose section below before changing the named paths.
 | D145 | accepted | Relay orders only a service that comes from the definition it read | `rust/relay/src/service_manager.rs` |
 | D143 | accepted | A relay that is stopped ends the workers that it started | `rust/relay/src/engine.rs`, `rust/relay/src/service.rs` |
 | D156 | accepted | One list holds every question to the owner, and the first answer counts | `rust/relay/src/decisions.rs` |
+| D158 | accepted | Relay is one program, written in Rust | `rust/`, `src/server.py`, `src/mcp_server.py` |
 ## Team task identity is stable across attempts, and only the current generation commits
 
 **Context:** Work order 02B (#855) needs recovery, checkpoints, snapshots and lead-replacement notices (#879–#882) built on one foundation. Before #878 the native relay had no durable way to say which attempt was authorized after a retry or handoff, outcome was conflated with lifecycle status, and a late result from an old attempt could overwrite a successor because commit paths were bare updates. A lost connection also looked indistinguishable from a confirmed failure.
@@ -1147,3 +1148,13 @@ What happens around an open question:
 - A restart keeps it, and a wait of the owner goes on, while the credential of a worker ends with its task.
 
 **Consequence:** Agents run as the owner's user, so one that reads the owner's token or opens a terminal of its own can still pass for the owner. A wrong answer is corrected with a new question. The same words from the same task are a repeat, also after the answer, so a worker that was cut off gets the answer and the owner is asked once. From anybody else, and from a later task, they are a new question, because an old answer never counts for a new question.
+
+## Relay is one program, written in Rust
+
+**Context:** Relay was written twice, in Python and in Rust. Every change had to be made, tested and explained twice, and an agent had to find out which program a file belongs to (#1067).
+
+**Decision:** The Python service is gone, with its updater, its timer, its page for artifacts, the switch and its tests. Relay is the program in `rust/relay` and the artifact service in `rust`. The version is in `rust/relay/Cargo.toml`. What Python wrote still opens: tasks, teams, settings, artifacts and the history of workflows. A relay that was switched from Python is still taken over by `agent-relay install`. Until 1 March 2027 `src/server.py` and `src/mcp_server.py` stay as messages for people whose service or client still starts them. Someone who still runs Python switches once from commit `3947264c`, which is the last one that has the service. One command, `python3 scripts/verify.py`, runs every check, and CI runs the same one.
+
+This supersedes "A worker's MCP channel is a per-task file, and a read-only team token reaches only the message surface", "prepare-activation proves the checkout against the stage receipt's source commit", "The release notice cache serializes whole transactions behind a private sibling lock", "Non-POSIX notice caches retain atomic writes without transaction serialization", "The release-check timer's units carry no relay environment", "Service inspection validates the executable the manager launches", "The update check runs when the session loads, and the last attempt is a record, not a log line", "A running MCP server says when the install changed under it, and never restarts itself", "Systemd environment inspection preserves logical directives", "Fresh instructions keep their original bound and invalid commit metadata stays unknown", "The local commit reader supports full SHA-256 IDs too", "Every write to a live task dict holds LOCK" and "An evicted workflow run keeps its requestId so a replay never repeats its work". A worker gets its team credential in its environment and uses `agent-relay team` or `agent-relay mcp`. `executions.lock` does what `teams.lock` did.
+
+**Consequence:** There is no way back to Python after the update from main. Native Windows, HTTP adapters on another computer, a period after which finished tasks are deleted, and the settings for the number of steps, items, stored runs and bytes of output are gone.

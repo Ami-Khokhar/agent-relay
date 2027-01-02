@@ -3,7 +3,7 @@
 > **Synthetic loopback lab only.** Use fresh private directories and toy workspaces.
 > The lab uses `lab.sqlite3` and local `lab-profiles.json`. It refuses previous
 > pilot and broker state. Do not copy or rename existing databases or credentials.
-> This experiment has no native worker isolation.
+> This experiment has no worker isolation.
 
 Agent Relay remains a local runtime. This separate, opt-in listener is a narrow
 MCP tool provider. It is not a team participant, inbound message channel,
@@ -15,7 +15,7 @@ queue, then single-use owner approval and configured local Relay worker](cloud-d
 ## Try with a toy checkout
 
 The doorway, runner and owner console require a POSIX host with file ownership
-and advisory locks (such as macOS or Linux); native Windows is not supported.
+and advisory locks, which is macOS or Linux.
 This platform requirement is not a worker sandbox or a claim of isolation.
 
 Run a **separate toy Relay instance**, not the personal Relay that has real
@@ -51,8 +51,8 @@ cat > ~/.agent-relay/doorway/lab-profiles.json <<'JSON'
   }
 }
 JSON
-python3 -m src.cloud_doorway key-add toy-connector toy-check
-env -u AGENT_RELAY_TOKEN -u A2A_RELAY_TOKEN python3 -m src.cloud_doorway serve
+agent-relay doorway key-add toy-connector toy-check
+env -u AGENT_RELAY_TOKEN -u A2A_RELAY_TOKEN agent-relay doorway serve
 ```
 
 The key command prints the connector key once. Store it privately; do not put
@@ -79,17 +79,17 @@ and 4096 total retained request IDs. Pending approvals expire after 15 minutes.
 A replay returns the same job for the same connector/request ID/profile
 snapshot and rejects mismatches. Quotas are scoped and persisted. There is no
 automatic submission, approval, retry or retention cleanup. Revoke with
-`python3 -m src.cloud_doorway key-revoke toy-connector`; issuing the same
+`agent-relay doorway key-revoke toy-connector`; issuing the same
 name again creates a new identity with no access to the prior key's jobs.
 
 ## Local operator review
 
 ```sh
-python3 -m src.cloud_doorway pending
-python3 -m src.cloud_doorway inspect JOB
-python3 -m src.cloud_doorway approve JOB DIGEST_FROM_INSPECT
-# or: python3 -m src.cloud_doorway deny JOB
-python3 -m src.cloud_doorway refresh JOB
+agent-relay doorway pending
+agent-relay doorway inspect JOB
+agent-relay doorway approve JOB DIGEST_FROM_INSPECT
+# or: agent-relay doorway deny JOB
+agent-relay doorway refresh JOB
 ```
 
 Load the toy instance’s file-backed key into `AGENT_RELAY_TOKEN` only for the
@@ -133,7 +133,7 @@ connections and vendor/proxy deployment must be evaluated before public use.
 ## Outbound runner simulation
 
 This is an opt-in, **two-state-directory loopback simulation**, not a hosted
-inbox or a supported Claude Duet connector. `src.doorway_poll` binds only to
+inbox or a supported Claude Duet connector. `serve-inbox` binds only to
 `127.0.0.1` and speaks only numeric IPv4 loopback without redirects or
 proxies. Do not tunnel it, attach a company repo, or reuse either role's key.
 
@@ -144,16 +144,16 @@ proxies. Do not tunnel it, attach a company repo, or reuse either role's key.
    definitions to it. In the second directory, write the existing doorway
    `lab-profiles.json` mapping the exact `toy` alias to the isolated
    credential-free read-only toy worker documented above.
-2. Run `python3 -m src.doorway_poll --state /tmp/example-inbox init-runner-key`.
+2. Run `agent-relay doorway --state /tmp/example-inbox init-runner-key`.
    Copy only its owner-only `runner.key` file **locally** to
    `/tmp/example-local/runner.key`, preserving mode 0600. This key permits
    pull/status-report operations for this single simulated inbox. Obtain a
    different, profile-scoped MCP key via
-   `python3 -m src.doorway_poll --state /tmp/example-inbox key-add demo toy`.
-3. Start `python3 -m src.doorway_poll --state /tmp/example-inbox serve-inbox`.
+   `agent-relay doorway --state /tmp/example-inbox inbox-key-add demo toy`.
+3. Start `agent-relay doorway --state /tmp/example-inbox serve-inbox`.
    Send a `submit_job` MCP tool call to `http://127.0.0.1:43129/mcp` with the
    MCP key, only the profile alias, and an idempotency request ID.
-4. Run `python3 -m src.doorway_poll --state /tmp/example-local sync-once` on
+4. Run `agent-relay doorway --state /tmp/example-local sync-once` on
    the runner side. The authenticated pull sends only configured profile alias
    names, never their definitions; use nonsensitive names even for aliases the
    inbox does not advertise. The inbox only batches requests for aliases
@@ -161,10 +161,10 @@ proxies. Do not tunnel it, attach a company repo, or reuse either role's key.
    pending until expiry, without occupying the runner's pull batch. An empty
    local profile map imports no new jobs. Pulling only imports a pending
    request. To run it,
-   inspect its job ID with the existing `python3 -m src.cloud_doorway
+   inspect its job ID with the existing `agent-relay doorway
    --state /tmp/example-local inspect JOB`, check the exact read-only local
    payload, then explicitly approve it as local owner (or use `deny`):
-   `python3 -m src.cloud_doorway --state /tmp/example-local --relay-port 43124
+   `agent-relay doorway --state /tmp/example-local --relay-port 43124
    --inbox-port 43129 approve JOB DIGEST_FROM_INSPECT`. Use the same inbox
    port and private runner key as `sync-once`. Direct jobs from the earlier
    local doorway still do not require an inbox.

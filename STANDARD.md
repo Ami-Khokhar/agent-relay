@@ -66,8 +66,7 @@ These are bad even when the code is correct.
 - Relay runs locally. It works without a cloud service, and its own features need no model key
   or model calls.
 - It has one owner. Accounts and administration for several people are out of scope.
-- New features go into the Rust service only. The Python service gets serious fixes until the
-  owner's machine runs Rust. Then it is removed.
+- Work on the relay goes into Rust only. The Python service is gone.
 
 ## How to verify
 

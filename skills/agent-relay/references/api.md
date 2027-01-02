@@ -64,36 +64,19 @@ available offline. The owner MCP tools are `get_inbox`, `claim_inbox`, `ack_deli
 ### `GET /healthz`
 
 ```json
-{ "ok": true, "agents": 3, "tasks": 0, "active": 0, "queued": 0,
+{ "ok": true, "schema": 1,
   "limits": { "timeoutMs": 900000, "maxTimeoutMs": null, "maxWaitMs": 600000,
               "maxBodyBytes": 1048576, "maxCommandInputBytes": 65536,
-              "maxOutputBytes": 262144, "maxTasks": 1000, "maxActive": 4,
-              "maxSteps": 64, "maxWorkflows": 200, "maxForEach": 32,
+              "maxOutputBytes": 1048576, "maxTasks": 1000, "maxActive": 4,
+              "maxSteps": 64, "maxWorkflows": 100, "maxForEach": 32,
               "taskRetentionMs": null, "maxDelegationDepth": 2, "maxDelegatedTasks": 20 },
-  "revision": { "commit": "131c0c0a3be70175e4bedaf4ef6074d0527f9cb9", "short": "131c0c0",
-                "date": "2026-10-02T19:10:52Z" },
-  "update": { "at": "2026-11-08T07:11:04Z", "outcome": "restarted",
-              "from": "324c1cda792adca3b824feb382af87b08c397727",
-              "to": "3e16ee197e337baa2b73e28ffa3880a2374f3715",
-              "pendingRestart": false } }
+  "revision": { "commit": "131c0c0a3be70175e4bedaf4ef6074d0527f9cb9", "version": "0.4.0" } }
 ```
 
-`revision` is the git commit and commit date (ISO 8601) of the checkout the relay started
-from, read once at startup. Each of its fields is `"unknown"` when the relay does not run
-from a git checkout or git cannot answer. A relay older than this field omits `revision`.
-`update` is the last `scripts/update.sh` attempt recorded for this checkout, read on every
-request: `outcome` is `up_to_date`, `updated`, `restarted` or `failed`, and `pendingRestart`
-says a restart is still recorded as pending. It is `null` when no attempt is recorded for
-this checkout (the script has never run here, or its record could not be read), and a relay
-older than this field omits `update`. Only a plain regular file is read: a symlink, a FIFO,
-a directory or an oversized record at that path reports as no attempt instead of blocking
-the health check.
-`maxTimeoutMs` is `null` when no hard cap is configured, and `taskRetentionMs` is `null` when
-no retention period is set. `active` counts running tasks
-and `queued` counts waiting tasks (the same distinction as the task statuses;
-`scripts/update.sh` defers the first restart while either is non-zero, and treats a relay
-that does not report them as busy on the first pass — a relay still unreadable on the
-next run is restarted, since an old relay cannot report counts).
+`revision.commit` is the git commit that the program was built from, or `null` when it was
+built from changes that were not committed.
+`maxTimeoutMs` is `null` when no hard cap is configured. Finished tasks have no
+retention period, so `taskRetentionMs` is always `null`.
 
 ### `GET /v1/agents`
 
@@ -293,9 +276,8 @@ A decision has `id`, `project`, `teamId`, `taskId`, `askedBy`, `askedAt`, `quest
 ### `GET /v1/tasks/:id`
 
 Returns the current task. Terminal tasks additionally include `startedAt`, `finishedAt`,
-and usually `output` / `error` / `outputTruncated`. When `AGENT_RELAY_TASK_RETENTION_MS` is
-set, a terminal task is dropped (and its `requestId` released) once that period has passed,
-so its ID then returns `404 unknown_task`.
+and usually `output` / `error` / `outputTruncated`. A terminal task that was evicted to make
+room returns `404 unknown_task`, and its `requestId` is released.
 
 Add `?waitMs=<ms>` to long-poll: the server holds the request until the task is terminal or
 the wait elapses (maximum `A2A_RELAY_MAX_WAIT_MS`). A value that is not an integer from 1 to
@@ -304,8 +286,8 @@ elapses and the task is still `queued` or `running`, the `200` response also car
 `waitExpired: true`, `waitedMs` (the wait that elapsed), and a `hint`: call again with the
 same task ID. A terminal task has none of these fields, and they are never stored on the task.
 
-Add `?includeInput=true` to get the submitted prompt back as `input`; the default is `false`.
-Any other value returns `400 invalid_include_input`. The task always carries `inputChars`.
+Add `?includeInput=true` to get the submitted prompt back as `input`; any other
+value leaves it out. The task always carries `inputChars`.
 
 ### `GET /v1/tasks`
 
@@ -328,18 +310,17 @@ slot until the process exits or the request returns. Terminal tasks are returned
 
 ### Named sessions
 
-Named sessions persist locally generated IDs and their labels. They group task and workflow records but do not resume a worker conversation. Names are stored in `named-sessions.json` under `AGENT_RELAY_STATE_DIR` (default `~/.local/state/agent-relay`). The CLI exposes `agent-relay sessions create NAME`, `list [NAME]`, and `rename ID NAME`. MCP exposes `create_session`, `list_sessions`, and `rename_session`.
+Named sessions persist locally generated IDs and their labels. They group task and workflow records but do not resume a worker conversation. Names are stored in `named-sessions.json` under `AGENT_RELAY_STATE_DIR`. The CLI exposes `agent-relay sessions create NAME`, `list [NAME]`, and `rename ID NAME`. MCP exposes `create_session`, `list_sessions`, and `rename_session`.
 
 `POST /v1/sessions` accepts exactly `{ "name": "..." }` and returns `201` with a record containing a generated `sessionId`, `name`, `activeTasks`, `createdAt`, and `lastActivityAt`. Names are trimmed and must contain 1 to 100 characters. `GET /v1/sessions` returns `{ "sessions": [...] }`. `?name=...` filters case-insensitively. `POST /v1/sessions/:id/rename` accepts the same body and returns the renamed record. Activity times derive from create/rename timestamps and retained task records. Invalid names return `400 invalid_name`. Malformed bodies return `400 invalid_request`. An unknown ID on rename returns `404 unknown_session`.
 
 ### `POST /v1/workflows`
 
-The body **is** the workflow document, not a wrapper, and `content-type: application/json`
-is required (`415 unsupported_media_type` otherwise).
+The body **is** the workflow document, not a wrapper.
 
 | Field | Required | Notes |
 | --- | --- | --- |
-| `steps` | yes | 1 to `A2A_RELAY_MAX_STEPS` (default 64) step objects. |
+| `steps` | yes | 1 to 64 step objects. |
 | `name` | no | ≤128 chars; defaults to `workflow`. |
 | `sessionId` | no | ≤128 chars. Defaults to the run ID and is passed to every child task. |
 | `requestId` | no | ≤128 chars; idempotency key for the submission itself. |
@@ -356,7 +337,7 @@ Step fields:
 | `foreach` | no | 1 to `A2A_RELAY_MAX_FOREACH` (default 32) strings, each ≤1024 chars and UTF-8 text. |
 | `retries` | no | `0` to `5`; extra attempts after a task fails or times out. |
 | `repeat` | no | `{ "max": 1..10, "untilOutputMatches": "<regex>" }`. Not allowed with `foreach`. |
-| `failIfOutputMatches` | no | Python regular expression. A match on the output of a completed task fails the step with `output_matched_fail_pattern` and skips its dependents. The pattern is tested against each task's own output, so on a `foreach` step every item is matched separately and never the JSON array the step aggregates: one item reading `^BLOCKED` fails the whole step, while `^\[` does not fire on the serialization alone. |
+| `failIfOutputMatches` | no | A regular expression in the [syntax of Rust](https://docs.rs/regex/latest/regex/#syntax), without lookaround and backreferences. A match on the output of a completed task fails the step with `output_matched_fail_pattern` and skips its dependents. The pattern is tested against each task's own output, so on a `foreach` step every item is matched separately and never the JSON array the step aggregates: one item reading `^BLOCKED` fails the whole step, while `^\[` does not fire on the serialization alone. |
 | `timeoutMs` | no | Positive integer, same cap as a task. |
 | `cwd` | no | Same `allowedRoots` check as a task. A path carrying a NUL, or one that cannot be expressed as filesystem bytes (an unpaired surrogate from a JSON escape), returns `400 invalid_cwd` naming the step's index and field. |
 | `options` | no | `{"<name>": "<value>"}`, exactly as for a task submission. The agent decides which names and values it allows. |
@@ -371,16 +352,8 @@ placeholder, is `400 invalid_request`.
 Returns `202` with the run. Replaying the same `requestId` with the same document returns
 `200`; with a different document, `409 request_id_conflict`.
 
-The replay answer survives eviction: when the store reaches `A2A_RELAY_MAX_WORKFLOWS`
-and the oldest finished run is dropped, its `requestId`, a digest of its submitted document
-and its final view stay remembered for the most recent `A2A_RELAY_MAX_WORKFLOWS` evictions.
-A replay within that memory returns `200` with that terminal run — never a second run that
-repeats its agent work — and a different document is still `409 request_id_conflict`. A
-`requestId` evicted longer ago than that is forgotten, so its replay starts a new run.
-`GET /v1/workflows/:id` still returns `404` for an evicted run, and
-`POST /v1/workflows/:id/resume` continues it from its journal; that resume
-takes the remembered `requestId` back, so a later replay answers the resumed
-run rather than the evicted terminal view.
+Every run is kept in a file, so a replay answers the same run also after a restart and never
+repeats its work.
 
 A document that breaks a rule above is `400 invalid_request`, and its `message` names the
 problem. A step with an unregistered agent is `400 unknown_agent`, and one with a bad `cwd`,
@@ -420,13 +393,14 @@ the full view whenever an output is long.
 
 `?step=<stepId>` returns that one step alone, with its full `output`, `taskIds`,
 `attemptTimes`, and (for a failed step with a failing task) `errorDetail`, and no `spec`. A step the run does
-not have is `404 not_found`, returned before long-polling. Both selectors combine with `?waitMs=`.
+not have is `404 not_found`. Both selectors combine with `?waitMs=`.
 With both selectors, `view=summary` determines the selected step's shape: `outputChars`
 and bounded `firstLine` replace full `output`, `taskIds` and `errorDetail`.
 
 `?waitMs=<ms>` long-polls until the run is terminal or the wait elapses; a wait that ends
 first adds `waitExpired: true`, `waitedMs` and `hint`, exactly as a task wait does. A
 `waitMs` outside `1..maxWaitMs` returns `400 invalid_wait`. An unknown run is `404 not_found`.
+A `view` other than `summary` is ignored.
 
 ### `GET /v1/workflows`
 
@@ -461,13 +435,11 @@ An already terminal run is returned unchanged.
 
 ### `POST /v1/workflows/:id/resume`
 
-Reads `<state dir>/workflows/<id>.jsonl`, restores the steps that completed with their
-outputs, attempt counts, and time windows, and schedules the rest. Returns `202` with the
-restarted run. `409 workflow_active` when the run is still going, `404 not_found`
-when nothing is journaled under that id, and `503 workflow_capacity_reached` when the store
-is already at `maxWorkflows` with no finished run to evict and the id is not itself stored:
-a finished run that is still stored is resumed in place, while a journal-only id takes a
-slot by the same eviction rule as a submission. The request takes no body and needs no
+Restores the steps that completed with their outputs, attempt counts, and time windows, and
+schedules the rest. Returns `202` with the restarted run, or `200` when every step had
+completed. `409 workflow_active` when the run is still going, `404 not_found` when no run has
+that id, `503 workflow_capacity_reached` when 100 runs are unfinished, and
+`409 python_workflow_read_only` for a run that the earlier Python service recorded. The request takes no body and needs no
 `content-type`.
 
 A resume continues the change feed rather than replaying it: a step restored from the
@@ -554,18 +526,18 @@ Workflows: `queued`, `running`, `completed`, `failed`, `cancelled`. Workflow ste
 
 | Status | `error` | Meaning |
 | --- | --- | --- |
-| 400 | `invalid_json`, `invalid_request`, `input_required`, `invalid_session_id`, `invalid_request_id`, `invalid_timeout`, `invalid_cwd`, `cwd_not_allowed`, `unknown_field`, `invalid_options`, `unknown_option`, `invalid_option_value`, `invalid_read_only`, `read_only_unsupported`, `cwd_required`, `invalid_input`, `invalid_wait`, `invalid_after`, `invalid_include_input`, `invalid_status`, `invalid_limit`, `invalid_parent_task_id`, `unknown_parent_task`, `configuration_error`, and the workflow validation codes listed under `POST /v1/workflows` | Malformed request or registry. |
+| 400 | `invalid_json`, `invalid_request`, `input_required`, `invalid_session_id`, `invalid_request_id`, `invalid_timeout`, `invalid_cwd`, `cwd_not_allowed`, `unknown_field`, `invalid_options`, `unknown_option`, `invalid_option_value`, `invalid_read_only`, `read_only_unsupported`, `cwd_required`, `invalid_input`, `invalid_wait`, `invalid_after`, `invalid_limit`, `configuration_error`, and the workflow validation codes listed under `POST /v1/workflows` | Malformed request or registry. |
 | 401 | `unauthorized` | Missing or wrong `Authorization: Bearer` token on a `/v1/` route. |
-| 403 | `forbidden`, `delegation_not_allowed` | Admin route called from a non-loopback address; request from a browser origin not in `AGENT_RELAY_ALLOWED_ORIGINS`; parent task's agent does not list the target in `delegateTo` (or is no longer registered). |
+| 403 | `forbidden`, `delegation_not_allowed` | A route that the credential may not use, or a `parentTaskId` that is not a live task; request from a browser origin not in `AGENT_RELAY_ALLOWED_ORIGINS`; parent task's agent does not list the target in `delegateTo` (or is no longer registered). |
 | 404 | `unknown_agent`, `unknown_task`, `not_found` | Missing agent; missing task; missing run, step or route. |
 | 405 | `method_not_allowed` | Known route, wrong method. Some routes, such as `/v1/tasks`, answer `404 not_found` instead. |
 | 409 | `request_id_conflict`, `workflow_active`, `delegation_cycle`, `delegation_depth_exceeded` | `requestId` reused with different fields; resume requested while the run is still going; target already in the delegation chain; chain too deep. |
 | 413 | `command_input_too_large`, `role_input_too_large` (and body-too-large) | Input plus a role's instructions, or the body, exceeds a limit. |
-| 415 | `unsupported_media_type` | `POST /v1/tasks` or `POST /v1/workflows` without `content-type: application/json`. |
 | 429 | `delegation_budget_exhausted` | The root task's tree already created `AGENT_RELAY_MAX_DELEGATED_TASKS` tasks. |
 | 500 | `request_failed` | Unexpected server error (includes `message`). |
 | 503 | `agent_not_launchable` | A new direct task targeted the still-current local worker entry with a known blocked command or effective cwd. Includes a blocked `launchability` object. No task is created; an otherwise valid idempotent replay takes precedence. Admission checks run outside the shared lock and may become stale; dispatch repeats the check before actual process startup. |
-| 503 | `task_capacity_reached`, `workflow_capacity_reached`, `device_pressure` | Store full of non-terminal tasks or of runs with none finished (submissions and resumes alike); or a workflow submission while the host verdict is at or above the relay's admitBelow line, with the reading attached. |
+| 429 | `queue_full` | The store is full of tasks that are not finished. |
+| 503 | `workflow_capacity_reached`, `device_pressure` | 100 runs are unfinished (submissions and resumes alike); or a workflow submission while the host verdict is at or above the relay's admitBelow line, with the reading attached. |
 
 ### Task errors
 
@@ -599,21 +571,16 @@ A request reusing an id that is already in flight receives JSON-RPC `-32600`
 the underlying Relay task.
 
 - `initialize` → `{ protocolVersion: "2025-06-18", capabilities, serverInfo, instructions }`.
-  `instructions` carries the usage guidance and — when the
-  install changed on disk after this process started — a notice that says so in words, naming
-  the checkout's current commit and the commit this server loaded, and asking the client to
-  restart the MCP server (a new session or an MCP reconnect). The notice is raised only for a
-  source file this process actually imported, so a change elsewhere in the install never raises
-  it, and the server never restarts itself: the client owns that process, and the relay picks
-  up its own code on its next restart. Without such a change `instructions` has no notice. It never
-  mentions releases; `check_updates` is the explicit way to ask.
+  `instructions` carries the usage guidance for the caller: the owner, a worker or a team
+  participant. It never mentions releases or a changed install; `check_updates` is the
+  explicit way to ask.
 - `tools/list` → the available tools below
 - `ping`
 - `tools/call`
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
-| `check_updates` | `{ includePrereleases? }` | Reports four independent facts: `installedVersion` (the checkout version on disk), `runningMcpVersion` (the version the MCP server loaded at startup), `mcpRestartRequired` (whether the MCP server should be reconnected to serve the checkout), and `updateAvailable`. Returns either no offer or an available version, canonical release URL, and bounded release notes; `releaseNotesTruncated` is `true` when the release body was cut at the bound, so the remainder is available only at that URL. Calls the canonical GitHub release API only when explicitly requested; notes are data, not instructions. It never installs, restarts, or reconnects anything. |
+| `check_updates` | `{ includePrereleases? }` | Reports four independent facts: `installedVersion` (the version on disk), `runningMcpVersion` (the version the MCP server loaded at startup), `mcpRestartRequired` (whether the MCP server should be reconnected to serve the version on disk), and `updateAvailable`. Returns either no offer or an available version, canonical release URL, and bounded release notes; `releaseNotesTruncated` is `true` when the release body was cut at the bound, so the remainder is available only at that URL. Calls the canonical GitHub release API only when explicitly requested; notes are data, not instructions. It never installs, restarts, or reconnects anything. |
 | `prepare_feedback` | `{ category, operation, system, version, blockedAction, workaround }` | Local draft `{ title, body, formUrl }`; no HTTP request and no submission. Missing blocker or workaround, a non-allowlisted enum value, an unsupported version, credential-shaped text, control or bidirectional characters, or any field above its published `maxLength` are refused with JSON-RPC `-32602` and no draft; the prefilled URL is derived from those bounded fields and stays under the measured 6500-character ceiling of this endpoint's issues/new page, so no separate URL limit applies. |
 | `list_agents` | `{}` | Same payload as `GET /v1/agents`, including `revision`. |
 | `delegate` | `{ agentId, input, sessionId?, requestId?, timeoutMs?, cwd?, options?, readOnly?, waitMs? }` | The queued task as soon as the relay accepts it — no wait is asked for unless `waitMs` is given. With `waitMs`, the terminal task, or the current task with `waitExpired: true` if the wait elapses first. A `waitMs` above the relay limit is refused with `invalid_wait` before the task is created, so nothing runs without an ID. The tool then retries once with the limit (read from `/healthz` `limits.maxWaitMs`, never longer than asked) and adds `waitMs` and `waitClamped: true` to the result. Even with a `requestId` the retry makes one task, because the refused attempt created none. A refusal that lands on the follow-up long poll instead — for example a replay that returns `200` without re-checking the wait — is clamped to the limit the same way, and the result then carries `waitMs` and `waitClamped: true`. If the submission created the task but the follow-up long poll then fails with no clamp available — a relay that refuses that wait while its `/healthz` reports no usable limit, an unreachable `/healthz`, or a transport error — the result is the created task with `waitFailed: true` and a `waitError` naming the failure and pointing at `wait_task` with the same `taskId`; the tool never resubmits after a successful submission. |
@@ -621,7 +588,7 @@ the underlying Relay task.
 | `get_task` | `{ taskId, includeInput? }` | Current task. With `includeInput: true` it also carries `input`. |
 | `list_tasks` | `{ sessionId?, status?, limit? }` | `{ tasks: [...] }`. |
 | `cancel_task` | `{ taskId }` | Cancelled task. |
-| `run_workflow` | `{ spec \| specPath, waitMs? }` | Submitted run; with `waitMs`, the terminal run, or the current run with `waitExpired: true` if the wait elapses first. `spec` is the workflow document itself, typed with the full step schema in `tools/list`. Pass `specPath` instead for the absolute path of a JSON file holding that document: the MCP server reads the file and submits its content unchanged, exactly as if it had been passed as `spec`. Exactly one of `spec` and `specPath` is required; both, neither, a missing file, a relative path, invalid JSON or a file that is not UTF-8 text is refused with JSON-RPC `-32602` and no run is submitted. A wait above the relay's `A2A_RELAY_MAX_WAIT_MS` is clamped to that limit, never raised, and the result then carries `waitMs` and `waitClamped: true`. |
+| `run_workflow` | `{ spec, waitMs? }` | Submitted run; with `waitMs`, the terminal run, or the current run with `waitExpired: true` if the wait elapses first. `spec` is the workflow document itself, typed with the full step schema in `tools/list`. A wait above the relay's `A2A_RELAY_MAX_WAIT_MS` is clamped to that limit, never raised, and the result then carries `waitMs` and `waitClamped: true`. |
 | `get_workflow` | `{ workflowId, view?, step?, maxWaitMs? }` | The run with every step and its output; with `maxWaitMs`, the terminal run, or the current run with `waitExpired: true`. A wait above the relay's `A2A_RELAY_MAX_WAIT_MS` is clamped to that limit, never raised, and the result then carries `waitMs` and `waitClamped: true`. `view: "summary"` omits the spec and each step's full output, carrying `outputChars` and `firstLine` instead; `step` returns that one step with its full output and `errorDetail`. Both ride along on the long-poll path. |
 | `wait_workflow_events` | `{ sessionId, after?, maxWaitMs? }` | The session's change feed: `{ events: [ { seq, workflowId, stepId, oldStatus, newStatus } ] }`, oldest first. With `maxWaitMs` it waits up to that long for the next change and returns an empty list when the wait ends; without it, it returns the changes recorded so far at once and waits for nothing. `after` (default 0) is the seq of the last event seen. A `maxWaitMs` above the relay limit is clamped to that limit, never raised, and the result then carries `waitMs` and `waitClamped: true`. |
 | `list_workflows` | `{ sessionId?, status?, limit? }` | `{ workflows: [...] }`. |
@@ -639,18 +606,14 @@ with `structuredContent` such as `{ "error": "unknown_task", "message": "...", "
 Invalid tool arguments raise JSON-RPC error `-32602` before any HTTP call.
 
 When the relay refuses the connection and `A2A_RELAY_URL` is loopback, the MCP process starts
-`src/server.py` detached (log `~/.local/state/agent-relay/relay.log`) and retries the same
+`agent-relay serve` detached (log `~/.local/state/agent-relay-native/relay.log`) and retries the same
 request once, POST included: nothing reached the relay, so the re-issued request is the same
 request. When no autostart happens — a non-loopback URL, `A2A_RELAY_AUTOSTART=0`, or a start
 that never becomes healthy — the refusal surfaces as `{ "error": "relay_unreachable" }` and
-is not retried. A request that gets no response within the transport budget comes back at
-once as `{ "error": "relay_timeout" }` and is never re-issued: a connect timeout and a read
-timeout look the same to the client, so the request may not even have been sent, one call is
-bounded by its `maxWaitMs` plus the larger of the client's request timeout
-(`A2A_RELAY_HTTP_TIMEOUT_MS`, default 10 s) and 5 s rather than twice that, and a POST may
-already have been submitted — a `delegate` whose submission timed out says to check
-`list_tasks` by `sessionId`/`requestId` before resubmitting. Other transport failures keep
-the generic `relay_request_failed` and are not retried either. Set `A2A_RELAY_AUTOSTART=0`
+is not retried. Every other transport
+failure, a timeout included, comes back as `relay_request_failed` and is never sent again: a
+POST may already have been submitted, so check `list_tasks` by `sessionId` before you
+resubmit. One call is bounded by its wait plus 10 s. Set `A2A_RELAY_AUTOSTART=0`
 to disable.
 
 ## Task object fields
@@ -704,19 +667,9 @@ to disable.
 | `steps[].error` | not completed | `dependency_not_completed`, `repeat_limit_reached`, `output_matched_fail_pattern`, `task_evicted_from_the_relay_store`, a rejected submission message, or — when the child task failed — the short cause: the last non-empty lines of the task error and output (coding CLIs print the banner first and the reason last), capped in length, or for a `timed_out` task only `Agent exceeded <n> ms` (its last words are in `errorDetail`), with `agent_quota: ` in front for diagnostic usage/rate-limit reports, quota exceeded/reached, "too many requests" or HTTP 429. Classification reads only the full task error before tail truncation and requires HTTP, status, error or code context for 429; ordinary quota prose and stdout-only limit text do not set the quota label, except on a timed-out task, whose error carries the bounded tail of both captured streams. |
 | `steps[].errorDetail` | failed step, single run view only | The failing child task's `error`: its stderr when it printed some, otherwise the relay's or adapter's message for that failure (for example `Agent exited with N` or `Adapter exited with N`); a `timed_out` task's is `Agent exceeded <n> ms` followed by the bounded tail of both captured streams. Absent when no child task failed (a step that failed before starting one, or that detected the failure itself, such as `output_matched_fail_pattern`). On a `foreach` step it is the first failing item only — `taskIds` lists every child and `GET /v1/tasks/:id` returns each one's full error. The list view never carries it. |
 
-## Workflow journals
+## Stored workflow runs
 
-Each run appends to `<state dir>/workflows/<id>.jsonl`, one JSON object per line:
-
-```jsonl
-{"type":"created","at":"ISO-8601","spec":{...}}
-{"type":"step","at":"ISO-8601","step":"write","status":"completed","output":"...","attempts":1,"startedAt":"ISO-8601","finishedAt":"ISO-8601","attemptTimes":[{"startedAt":"ISO-8601","finishedAt":"ISO-8601"}]}
-{"type":"resumed","at":"ISO-8601"}
-{"type":"finished","at":"ISO-8601","status":"completed"}
-```
-
-Replay takes the `created` document and the **last** `step` record per step id, so a
-resumed run's later result wins. A restart does not continue a run by itself: only
-`resume` does, from this journal. The journal records prompts and outputs, so treat it as
-task content. Journaling is best effort — an unwritable state directory disables resume for
-that run but never fails the run.
+Each run is one JSON file, `<state dir>/workflows-native/<id>.json`, which the relay replaces
+while the run goes on. It holds the submitted document, every step with its output, and the
+time windows, so treat it as task content. A run that the earlier Python service recorded is a
+`<state dir>/workflows/<id>.jsonl` file: it can be read, but not resumed or changed.

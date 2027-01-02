@@ -2,10 +2,9 @@
 
 Local runtime that lets one owner delegate new tasks across coding-agent
 harnesses, keep addressed team and artifact messages, and retain authority over
-assignment, consent, and updates. Every install on Linux and macOS uses the Rust
-relay in `rust/relay/`. Install or update it with `bash scripts/install-service.sh`.
-Python in `src/` remains for existing Python installs only.
-The artifact daemon `artifactd`, built from `rust/Cargo.toml` and `rust/src/`,
+assignment, consent, and updates. It is one Rust program in `rust/relay/`. Install or
+update it with `bash scripts/install-service.sh`. The two files in `src/` only tell
+people who still start the earlier service what to do (D158). The artifact daemon `artifactd`, built from `rust/Cargo.toml` and `rust/src/`,
 is a separate service from the relay.
 
 Non-goals: resume a native harness session by default, public bind without an

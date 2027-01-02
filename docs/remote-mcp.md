@@ -46,16 +46,15 @@ loopback.
 
 | Piece | Where | Status |
 | --- | --- | --- |
-| MCP tool table and dispatch | `src/mcp_server.py` | exists, stdio only |
-| Streamable HTTP transport at `/mcp` | `src/server.py` handler, reusing the tool table | new |
-| Request auth | `_authorized` at `src/server.py:2773` | extend with principals |
-| Task store | `TASKS` dict and `LOCK`, `src/server.py:224-228` | extend with 4 fields |
-| Status set | `STATUSES`, `src/server.py:68` | extend with 3 statuses |
-| Agent invocation | `_run_task` and the adapter paths | unchanged |
+| MCP tool table and dispatch | `rust/relay/src/mcp.rs` | exists, stdio only |
+| Streamable HTTP transport at `/mcp` | `rust/relay/src/service.rs`, reusing the tool table | new |
+| Request auth | `rust/relay/src/service.rs` | extend with principals |
+| Task store and statuses | `rust/relay/src/engine.rs` | extend with 4 fields and 3 statuses |
+| Agent invocation | `rust/relay/src/adapter.rs` | unchanged |
 | Session resume | registry `resume` field, new | new |
 | Approval journal | `STATE_DIR/remote/approvals.jsonl` | new |
-| Approval UI | `src/server.py` `/board/` assets | extend |
-| Client setup docs | `skills/agent-relay/scripts/setup.sh`, `README.md` | extend |
+| Approval UI | `rust/relay/src/web/board/` | extend |
+| Client setup | `rust/relay/src/setup.rs`, `README.md` | extend |
 
 ## Wire contract
 
@@ -104,14 +103,12 @@ Principal record, at `~/.config/agent-relay/principals.json`, mode 0600, hashed 
 ]}
 ```
 
-It follows `TEAM_CREDENTIALS` (`src/server.py:234`, hashed at `src/server.py:2189`), which
-already stores tokens hashed and never in clear text.
+It follows the team credentials (`rust/relay/src/team_auth.rs`), which are already stored
+hashed and never in clear text.
 
 Task fields added: `principal`, `approval` (`pending` or `approved` or `denied`), `question`,
 `replyTo`. Statuses added: `pending_approval`, `needs_input`, `denied`. The task store is
-memory only, so the approval journal is the durable record. `src/mcp_server.py` keeps its own
-`STATUSES` tuple for reply validation and must gain the same three, or a status filter will
-quietly drop them. The approval journal at `STATE_DIR/remote/approvals.jsonl` is append-only
+memory only, so the approval journal is the durable record. The approval journal at `STATE_DIR/remote/approvals.jsonl` is append-only
 JSONL. It is replayed at startup for approvals, not for tasks: a grant approval it records
 survives a restart, while the task records that pointed at it do not.
 
@@ -224,8 +221,7 @@ args, with `{sessionId}` substituted, and otherwise the normal command. An agent
 
 1. Approval surface. Proposed: `/board/` plus `relay approve`. Alternative: a macOS
    notification only.
-2. Retention for cloud submissions. Proposed: 7 days, output kept, input dropped, on top of
-   `AGENT_RELAY_TASK_RETENTION_MS` which defaults to 0 (keep forever).
+2. Retention for cloud submissions. Proposed: 7 days, output kept, input dropped.
 3. Who owns the endpoint. Proposed: a Tailscale Funnel first, then a cloudflared named tunnel
    with a domain when the `ts.net` name becomes inconvenient.
 

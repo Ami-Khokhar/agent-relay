@@ -3,7 +3,7 @@
 > **Synthetic loopback lab only.** Use fresh private directories and toy workspaces.
 > The lab uses `lab.sqlite3` and local `lab-profiles.json`. It refuses previous
 > pilot and broker state. Do not copy or rename existing databases or credentials.
-> This experiment has no native worker isolation.
+> This experiment has no worker isolation.
 
 This is a separately started, loopback-only review lab, not a shipped service.
 Do not run it against office data or personal data during the review. It
@@ -16,7 +16,7 @@ starting the console, and keep the profiles/workers fictional and isolated.
 In a private terminal:
 
 ```sh
-python3 -m src.owner_console \
+agent-relay console \
   --inbox-state /path/to/disposable-inbox \
   --local-state /path/to/disposable-runner \
   --team-db /path/to/disposable-team-state/teams.sqlite3

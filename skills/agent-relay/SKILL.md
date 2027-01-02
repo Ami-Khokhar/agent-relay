@@ -12,7 +12,7 @@ description: >-
 
 # Agent Relay
 
-`agent-relay` is a small local service (Python 3.9+, zero dependencies) that lets one
+`agent-relay` is a small local service, one program without dependencies, that lets one
 agent hand a **new** task to another agent, then wait on, inspect, or cancel it. The relay
 owns task IDs, queueing, status, timeouts, cancellation, idempotency, and a registry of
 adapters. It speaks HTTP as its core transport and exposes the same service as MCP tools
@@ -68,7 +68,7 @@ cancellation, and idempotency that a bare CLI call does not have.
 
 ## Prerequisites
 
-- Python 3.9 or newer (`python3 --version`).
+- Rust (`cargo --version`, from https://rustup.rs) and a C compiler, to build it. macOS or Linux.
 - At least one target agent CLI installed and authenticated (or an HTTP/stdio adapter).
 - Loopback only by default, with a bearer token and no TLS. Do not bind to a public interface.
 
@@ -79,34 +79,18 @@ the MCP host, but no setup or checkout scripts are served as skill resources.
 The server is already launched from an owner-configured checkout. Do not run
 installation or checkout scripts merely to activate this skill.
 
-If setting up a local Relay checkout, run the bundled setup script
-(idempotent). The path is relative to the repository root. From inside this
-skill's directory it is `scripts/setup.sh`:
-
-```bash
-bash skills/agent-relay/scripts/setup.sh                   # clones to ~/.local/share/agent-relay by default
-bash skills/agent-relay/scripts/setup.sh --install-skill   # also link the skill into agent skill dirs
-```
-
-It verifies Python 3.9+, locates an existing checkout or clones the repo to a stable
-per-user path, scaffolds the registry, runs a self-test, and prints copy-paste MCP
-registration for each client. New installations use the Rust relay; an existing Python
-service keeps its Python instructions. `--install-skill` symlinks `skills/agent-relay` into
-`~/.claude/skills/`, `~/.codex/skills/`, and `~/.agents/skills/`.
-
-Override with env vars: `AGENT_RELAY_SOURCE` (use an existing checkout),
-`AGENT_RELAY_DIR` (install dir, default `~/.local/share/agent-relay`),
-`AGENT_RELAY_REPO` (git URL), `AGENT_RELAY_INSTALL_SKILL=1`,
-`AGENT_RELAY_SKIP_SELF_TEST=1` (skip the whole-suite self-test, which takes about five
-minutes, when you only need the printed registration).
-
-To do it manually:
+To set up Relay on a computer that has none:
 
 ```bash
 git clone https://github.com/Ami-Khokhar/agent-relay.git ~/.local/share/agent-relay
-mkdir -p ~/.config/agent-relay
-cp ~/.local/share/agent-relay/config/agents.example.json ~/.config/agent-relay/agents.json
+cd ~/.local/share/agent-relay && bash scripts/install-service.sh
+~/.local/bin/agent-relay setup --install-skill
 ```
+
+The second command builds Relay and installs it as a service, with a private token and a
+registry. The last one prints the MCP registration for each client and copies this skill into
+`~/.claude/skills/`, `~/.codex/skills/` and `~/.agents/skills/`. It asks nothing, never
+replaces a file and can be run again.
 
 ## 2. Write the agent registry
 
@@ -207,8 +191,7 @@ This builds the checkout and installs the relay, the artifact service and
 `~/.local/bin/agent-relay`. The same command updates an installed relay: it shows the
 running and the new commit, asks the owner for a typed `yes` in a terminal, waits until no
 task runs, and puts the earlier program back when the new one does not answer. Only the
-owner can run it, so ask the owner instead of running it as a worker. For a Python relay it
-changes nothing and prints the steps that switch it first. `agent-relay uninstall` removes
+owner can run it, so ask the owner instead of running it as a worker. `agent-relay uninstall` removes
 the services and keeps the data. `agent-relay info` prints the relay URL, artifact release
 page, token path and checkout in use.
 
@@ -216,7 +199,7 @@ MCP sessions are never told about a release on their own; `check_updates` fetche
 newest release and bounded release notes only when explicitly called.
 
 Register the MCP server in the orchestrating client after installing the service.
-The setup script prints these for your checkout:
+`agent-relay setup` prints these for your computer:
 
 ```bash
 claude mcp add --scope user agent-relay \
@@ -246,23 +229,19 @@ bash scripts/smoke.sh <agentId>   # submits "Reply with exactly PONG" and prints
 
 `/v1/agents` lists your entries with `adapter`, effective `timeoutMs`, and `capabilities`, plus
 `model` and `tags` when you declare them; `?tag=<name>` keeps only the agents carrying that tag
-(an unknown tag returns an empty list). `/healthz`, `/v1/agents`, and the `list_agents` tool also report `revision`: the commit
-(`commit`, `short`) and commit `date` of the checkout the relay started from. A `date` weeks
-old means the running relay is stale: run `scripts/update.sh`. `/healthz` also reports
-`update`, the last `scripts/update.sh` attempt for this checkout (`outcome`, `from`, `to`,
-`pendingRestart`), or `null` when no attempt is recorded here. A `revision` field is
-`"unknown"` when the relay does not run from a git checkout or git cannot answer.
+(an unknown tag returns an empty list). `/healthz`, `/v1/agents`, and the `list_agents` tool also report
+`revision`: the `commit` that the program was built from, or `null` when it was built from
+changes that were not committed, and its `version`.
 
 If the list is empty, the registry did not parse — the relay prints a timestamped
 `Configuration error: ...` line and exits on a bad registry, so check the server log.
 
-If `initialize` says the install has already changed on disk since this MCP server started,
-the client is holding a process that serves old code. Say so once, then start a new session
-or reconnect the MCP server to pick it up; the server never restarts itself, and the relay
-takes its own code on its next restart.
+An MCP server that runs since before an update serves the old program. `check_updates` then
+says `mcpRestartRequired`. Say so once, then start a new session or reconnect the MCP server;
+it never restarts itself.
 
 Before delegating to an agent you are unsure about, run diagnostics first:
-`agent-relay diagnose --agent <id> --json` (native binary) or MCP
+`agent-relay diagnose --agent <id> --json` or MCP
 `get_relay_status {"agentId":"<id>","require":"<capability>"}`. It separates caller
 connectivity, daemon health and worker readiness and ends in one `diagnosis` with a
 `nextAction`. Handle safe steps yourself (waiting out `worker_busy`, reconnecting a stale
@@ -303,12 +282,8 @@ curl -sS -H "$AUTH" -X DELETE "http://127.0.0.1:43124/v1/tasks/$ID"        # can
 - `get_task { taskId, includeInput? }` → current task state and result.
 - `list_tasks { sessionId?, status?, limit? }` → stored tasks, most recent first.
 - `cancel_task { taskId }` → cancel a queued or running task.
-- `run_workflow { spec | specPath, waitMs? }` → submit a whole multi-step run; `spec` is the workflow
-  document, and `tools/list` types its steps, so you can author one from the schema. `specPath` is
-  the absolute path of that document as a JSON file on the machine running the MCP server: the
-  server reads it and submits it unchanged, so a workflow kept on disk runs without being retyped.
-  Pass exactly one of the two; both, neither, a missing file, a relative path, invalid JSON or a
-  file that is not UTF-8 text is refused with `-32602` and nothing runs.
+- `run_workflow { spec, waitMs? }` → submit a whole multi-step run; `spec` is the workflow
+  document, and `tools/list` types its steps, so you can author one from the schema.
 - `get_workflow { workflowId, view?, step?, maxWaitMs? }` → the run with every step, its output,
   and its `startedAt` / `finishedAt` window (plus `attemptTimes`, one window per attempt).
   Pass `view: "summary"` to leave out the spec and every full output — each step then carries
@@ -632,17 +607,16 @@ stayed `critical` for `AGENT_RELAY_PRESSURE_HOLD_MS` milliseconds (default 30000
 twice), so a single spike between normal readings does not end a run;
 `AGENT_RELAY_PRESSURE_HOLD_MS=0` stops on the first critical reading. `POST /v1/pressure/kill` is
 the same stop on demand. A stopped run is `cancelled` with `error` starting `device_pressure:`
-and keeps its journal, so `POST /v1/workflows/:id/resume` continues it without repeating the
+and keeps its file, so `POST /v1/workflows/:id/resume` continues it without repeating the
 steps that finished. What the message carries depends on who stopped it: the guard's says how
 long pressure held and which readings decided it (`critical for 30.2s across 3 readings; decided
 by …`), while the kill button's says only what it saw (`stopped on request while the verdict was
 warn (…)`), since no hold elapsed.
 `AGENT_RELAY_PRESSURE_GUARD=0` turns the automatic stop off and leaves the endpoints in place.
 
-Runs journal to `<state dir>/workflows/<id>.jsonl` (`AGENT_RELAY_STATE_DIR`, default
-`~/.local/state/agent-relay`), so `POST /v1/workflows/:id/resume` continues a failed or interrupted run without
+Each run is kept in a file under `<state dir>/workflows-native` (`AGENT_RELAY_STATE_DIR`), so `POST /v1/workflows/:id/resume` continues a failed or interrupted run without
 repeating the steps that already completed.
-The journal holds the prompts and results, so treat it as task content. Full endpoint and
+The file holds the prompts and results, so treat it as task content. Full endpoint and
 object reference: [references/api.md](references/api.md).
 
 ## Designing for the user's use case
@@ -687,12 +661,11 @@ relay rejects malformed envelopes, non-string `output`/`error`, and failures wit
 - Single-user local service. Every `/v1/` route needs the bearer token from
   `~/.config/agent-relay/token` (created `0600` on first start; the MCP tools send it). Anyone
   with the token can run every agent and read every stored task; `sessionId` is not access
-  control. Browser `Origin`s and non-JSON task submissions are rejected.
-- Binds to loopback (`A2A_RELAY_HOST`, default `127.0.0.1`) with no TLS. A non-loopback host
-  is refused unless `AGENT_RELAY_UNSAFE_ALLOW_NON_LOOPBACK=1`; use that only behind an
-  authenticated HTTPS proxy.
-- `http` adapters receive the full prompt. Cleartext `http://` to a non-loopback host needs
-  `"allowInsecureHttp": true`; adapter redirects are never followed.
+  control. Browser `Origin`s are rejected.
+- Binds to loopback (`A2A_RELAY_HOST`, default `127.0.0.1`) with no TLS. Any other
+  address is refused.
+- `http` adapters receive the full prompt and must listen on a loopback address; redirects are
+  never followed.
 - Recursive delegation is supported under a policy. Local command and stdio workers receive
   task-bound `AGENT_RELAY_WORKER_TOKEN` and `AGENT_RELAY_URL` values. Their worker MCP access
   is limited to eligible agent discovery, delegation, direct-child task operations, and policy
@@ -703,21 +676,18 @@ relay rejects malformed envelopes, non-string `output`/`error`, and failures wit
 - Every stored task keeps its full prompt, output, error, and cwd in memory, readable by any
   token holder (including agents the relay started, which can read the token file, except a
   sandboxed read-only task, which cannot read it or call the relay), until
-  restart, eviction, or `AGENT_RELAY_TASK_RETENTION_MS` after it finishes (checked on every
-  `/v1/` request and at least every minute; expiry also releases the task's `requestId`).
+  restart or eviction, which also releases the task's `requestId`.
   Agents run as the relay's OS user and can read that user's files; environment filtering
   is not a sandbox.
-- The task list starts empty after a restart, and old terminal tasks are evicted when the
-  store fills. `GET /v1/tasks?sessionId=...` lists what is still stored, and
-  `GET /v1/history/tasks` also names the earlier ones, without their prompts and outputs.
+- The prompt and the result of a task are in memory and are gone after a restart; its record
+  stays in the history. Old terminal tasks are evicted when the store fills. `GET /v1/tasks?sessionId=...` lists what is still stored.
 - Edit the registry and reload without losing tasks: `POST /v1/admin/reload` (token,
   loopback only) or `kill -HUP <pid>`.
 - Limits (positive integers unless noted; `0` is allowed where shown): `A2A_RELAY_MAX_BODY_BYTES` (1 MiB),
   `A2A_RELAY_MAX_COMMAND_INPUT_BYTES` (64 KiB, command adapter only),
-  `A2A_RELAY_MAX_OUTPUT_BYTES` (256 KiB), `A2A_RELAY_MAX_TASKS` (1000),
+  `A2A_RELAY_MAX_TASKS` (1000),
   `A2A_RELAY_MAX_ACTIVE` (4), `A2A_RELAY_MAX_WAIT_MS` (600000),
   `A2A_RELAY_TIMEOUT_MS` (900000, default only), `A2A_RELAY_MAX_TIMEOUT_MS` (0 = no cap),
-  `AGENT_RELAY_TASK_RETENTION_MS` (0 = keep finished tasks until eviction or restart),
   `AGENT_RELAY_MAX_DELEGATION_DEPTH` (2; 0 = spawned agents may not delegate),
   `AGENT_RELAY_MAX_DELEGATED_TASKS` (20).
   Every variable also accepts an `AGENT_RELAY_*` spelling.
@@ -729,8 +699,7 @@ relay rejects malformed envelopes, non-string `output`/`error`, and failures wit
 | Symptom | Cause / fix |
 | --- | --- |
 | Relay exits with `Configuration error: ...` | Invalid registry; the message names the agent. |
-| Relay exits with `AGENT_RELAY_GIT must be an absolute path to an executable file` | The owner's git override is relative, missing, a directory or not executable. Fix or unset `AGENT_RELAY_GIT` in the relay's environment. |
-| Relay exits with `port ... is in use` | Another relay is running; set `A2A_RELAY_PORT`. |
+| Relay exits with `Address already in use` | Another relay is running; set `A2A_RELAY_PORT`. |
 | `404 unknown_agent` | `agentId` not in the registry, or reload after editing. |
 | `400 cwd_not_allowed` | Per-task `cwd` is outside the agent's `allowedRoots`/`cwd`; add the root. |
 | `400 invalid_wait` | `waitMs` is not an integer from 1 to `A2A_RELAY_MAX_WAIT_MS`; the message names the range. The MCP `wait_task` and `delegate` clamp instead. |
@@ -747,7 +716,7 @@ relay rejects malformed envelopes, non-string `output`/`error`, and failures wit
 | `413 command_input_too_large` | Input exceeds `A2A_RELAY_MAX_COMMAND_INPUT_BYTES`; use a `stdio` adapter for large prompts. |
 | `503 agent_not_launchable` | A new direct task has a blocked local command or effective cwd. Fix the path or registry setting. No task was created; a normal idempotent replay still wins. |
 | Task `failed`, error starts `worker_start_failed:` | The process could not start because of a path or executable error. Check the command, effective cwd, and PATH on the relay host. This task was accepted, and a workflow can retry it; `list_agents` is advisory. |
-| `503 task_capacity_reached` | Store full of non-terminal tasks; raise `A2A_RELAY_MAX_TASKS`/`A2A_RELAY_MAX_ACTIVE` or wait. |
+| `429 queue_full` | Store full of non-terminal tasks; raise `A2A_RELAY_MAX_TASKS`/`A2A_RELAY_MAX_ACTIVE` or wait. |
 | `409 request_id_conflict` | Same `requestId` reused with different fields; use a new ID. |
 | `401 unauthorized` | Send `Authorization: Bearer` with `~/.config/agent-relay/token`, or the same `AGENT_RELAY_TOKEN` the relay uses. |
 | `403 forbidden` | The request sent an `Origin` not in `AGENT_RELAY_ALLOWED_ORIGINS`; CLI and MCP clients should not send one. |
@@ -764,6 +733,4 @@ relay rejects malformed envelopes, non-string `output`/`error`, and failures wit
 - [references/api.md](references/api.md) — full HTTP and MCP surface, fields, and errors.
 - [references/adapters.md](references/adapters.md) — adapter contract, template, env vars.
 - [references/use-cases.md](references/use-cases.md) — single delegation, fan-out, pipelines.
-- `scripts/setup.sh` — idempotent setup in the local checkout only; not served over MCP.
-- `scripts/update.sh` in the checkout (`~/.local/share/agent-relay` by default) —
-  fast-forward the checkout and restart the service when the code changed.
+- `scripts/install-service.sh` in the checkout — install Relay, or update it after `git pull`.

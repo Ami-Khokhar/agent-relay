@@ -47,7 +47,7 @@ preferences and decisions survive. Different `HOME` values stay isolated.
   `release updates` and in console settings state.
 - Ignoring a notice changes nothing.
 - A release is listed and approvable only while it is newer than the
-  installed version, the one in `pyproject.toml` that Python, MCP and the
+  installed version, the one in `rust/relay/Cargo.toml` that MCP and the
   console also report. An approval for a release that was installed some
   other way is marked `superseded` by the next check that finds a newer one.
 - Outcome: `release apply-native` and `release recover-native` mark the

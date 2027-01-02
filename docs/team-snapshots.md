@@ -1,7 +1,7 @@
 # Worktree snapshots (#881, E7)
 
 Opt-in, non-destructive preservation of dedicated Relay worktrees in the
-native relay (`rust/relay/src/team_snapshot.rs`). Builds on the attempt
+relay (`rust/relay/src/team_snapshot.rs`). Builds on the attempt
 identity contract in `docs/team-recovery.md` (#878). Owner recovery policy
 (#879) and periodic checkpoints (#880) hook in through `capture_for_event`;
 this module does not decide when recovery happens.
@@ -9,9 +9,8 @@ this module does not decide when recovery happens.
 ## Opt-in
 
 Snapshots are **off by default**. Capture requires either the owner
-preference `worktreeSnapshots: true` (native-only preference key, default
-`false`, persisted like `notificationMode` in the sibling native file so
-the shared Python prefs file stays valid) or an explicit `optIn` flag from
+preference `worktreeSnapshots: true` (default `false`, kept like
+`notificationMode` in the [sibling file](delegation-preferences.md)) or an explicit `optIn` flag from
 the owning run/checkpoint code. `capture_for_event` returns `Ok(None)`
 when not opted in, so checkpoint/handoff hooks can call it unconditionally.
 

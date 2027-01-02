@@ -82,7 +82,7 @@ Agent Relay native package
 
 Run ./agent-relay --help or ./artifactd --help for available commands
 (./artifactd serve starts the artifact service). This archive does not install
-or start a service. The native executables do not require Python at runtime.
+or start a service.
 Run ./agent-relay install to install or update your relay and artifact services,
 and ./agent-relay uninstall to remove them.
 

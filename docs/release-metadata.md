@@ -29,7 +29,9 @@ Production keys are compiled into the binary (`TrustStore::production`),
 keyed by `keyId`. They are never read from GitHub, the artifact, the metadata
 envelope, or the installation. Multiple keys may overlap during rotation.
 No production public key is provisioned yet: the compiled store is empty and
-fails closed (every envelope rejected) until keys are provisioned. That is
+fails closed (every envelope rejected) until keys are provisioned. The first build
+that trusts a key reaches a computer through `scripts/install-service.sh`, because
+an installed relay with an empty store finds no signed release. That is
 deliberate. Do not ship a release until provisioned keys are in `PRODUCTION_PUBLIC_KEYS`.
 
 The envelope is published as the release asset
@@ -93,8 +95,8 @@ before running the script. Supply `--trust-file PATH` to verify with an
 independently approved public trust store. Without it, the script reports
 `SELF-CHECK ONLY`: it verifies against its generated trust file, and the
 result needs independent verification with approved public trust before
-publishing. The generated public trust output is retained either way. See
-`docs/safe-updater.md` for rotation, revocation, and the first trusted build.
+publishing. The generated public trust output is retained either way. The
+script never takes the signing key as an argument and never writes it into its output.
 
 For the protected manual job that checks archive contents against the native
 manifest inventory before signing, see [protected signing](protected-signing.md).

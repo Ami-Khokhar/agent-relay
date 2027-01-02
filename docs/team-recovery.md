@@ -1,7 +1,7 @@
 # Team attempt identity, supersession and recovery contract (#878, E5)
 
 Foundation for work order 02B (#879–#882). This documents the durable
-attempt-identity contract in the native relay (`rust/relay/`). It does not
+attempt-identity contract in the relay (`rust/relay/`). It does not
 implement the owner recovery policy (#879/E8), periodic checkpoints
 (#880/E6), worktree snapshots (#881/E7) or lead-disappearance notices
 (#882/E9); those build on the contract below.
@@ -162,8 +162,7 @@ file changes; created idempotently on first use, including old DBs):
 Every record carries `replaySafe: false`: a checkpoint is not proof that
 external side effects are safe to repeat.
 
-Interval: preference `checkpointIntervalSeconds` (bounded 10-86400, both
-Rust and Python delegation preferences), default **900 seconds = 15
+Interval: preference `checkpointIntervalSeconds` (bounded 10-86400), default **900 seconds = 15
 minutes**, shown in resolved preferences as `checkpointIntervalMinutes`.
 No 5-minute default exists. Narrower scopes override wider ones. Owner-only
 writes go through the existing preferences `set` path.
