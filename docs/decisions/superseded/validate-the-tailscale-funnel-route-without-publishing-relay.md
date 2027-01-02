@@ -1,6 +1,6 @@
 # Validate the Tailscale Funnel route without publishing Relay
 
-- Status: superseded by "Relay has no public entrance"
+- Status: superseded by "Relay has no public entrance yet"
 
 The cloud client's ability to call a private machine cannot be inferred from a
 loopback integration test, and production job execution and connector

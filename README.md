@@ -122,7 +122,7 @@ find the right tests. `python3 scripts/verify.py` runs every check.
 
 [Cloud Doorway lab](docs/cloud-doorway.md) covers the opt-in loopback MCP
 listener and its local approvals. Relay has no public entrance for cloud
-clients. The offline console below is a design preview.
+clients yet. [#544](https://github.com/Ami-Khokhar/agent-relay/issues/544) keeps that goal. The offline console below is a design preview.
 
 [Agent Relay system explainer](docs/agent-relay-explainer.html) maps how a task
 moves through the local system and separates current behavior from proposals.
