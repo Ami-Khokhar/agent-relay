@@ -26,7 +26,7 @@ import urllib.error
 import urllib.request
 
 from earlier_installers import shown, write_native, write_native_artifacts
-from helper import BINARY, ROOT, TARGET, Relay, free_port
+from helper import BINARY, ROOT, TARGET, free_port, probe_revision
 
 PREVIOUS_BINARY = os.environ.get('RELAY_PREVIOUS_NATIVE_BINARY')
 SERVICE = 'com.agent-relay.native' if sys.platform == 'darwin' else 'agent-relay-native.service'
@@ -45,14 +45,6 @@ def make_package(directory, binary, **more):
     files['SHA256SUMS'] = ''.join(f'{hashlib.sha256(v).hexdigest()}  {k}\n' for k, v in files.items()).encode()
     for name, data in files.items():
         write_private(directory / name, data, 0o755 if name in ('agent-relay', 'artifactd') else 0o644)
-
-
-def probe_revision(binary):
-    relay = Relay({'id': 'echo', 'command': '/bin/echo'}, binary=binary)
-    try:
-        return relay.request('GET', '/healthz')[1]['revision']['commit']
-    finally:
-        relay.close()
 
 
 def two_builds():

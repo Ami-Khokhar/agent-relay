@@ -15,8 +15,8 @@ import urllib.request
 
 from earlier_installers import write_native, write_native_artifacts, write_python, write_switched
 from fake_services import Services, in_terminal, starts
-from helper import BINARY, ROOT, artifactd_binary, free_port
-from native_update import make_package, probe_revision, write_private
+from helper import BINARY, ROOT, artifactd_binary, free_port, probe_revision
+from native_update import make_package, write_private
 
 NEXT, OTHER = 'b' * 40, 'c' * 40
 MAC = sys.platform == 'darwin'

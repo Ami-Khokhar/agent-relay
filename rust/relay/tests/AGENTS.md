@@ -1,17 +1,29 @@
-# Writing a regression test
+# Tests of the relay
 
-Run from the repository root with `python3 scripts/verify.py test/test_FILE.py -k NAME`.
-Use unittest discovery for the full suite. An unrelated installed package can
-shadow `test` when using dotted imports.
+Everything that needs a running relay, and the tests of the scripts and documents in
+this repository, are here. Unit tests are in the Rust module that they test. Tests of
+`artifactd` are in `rust/tests/`, and its commands are tested here in `artifact_cli.py`.
 
-- Start with a valid request. Change one condition and assert the particular
-  refusal and absence of side effects. Make sure earlier guards still pass.
-- Reuse `relay_helpers.Relay` for loopback integration, and `Relay` from
-  `rust/relay/tests/helper.py` for the Rust relay. Register cleanup
-  immediately. Use temporary state, synthetic credentials and fake provider
-  transports. Never use the developer's agent registry or live accounts.
-- Use bounded readiness signals instead of fixed delays for ordering. Keep
-  real deadline tests where elapsed time is the behavior under test.
-- Restore globals and environment changes. Isolate process-wide file masks in
-  child processes.
-- Report skipped cases. A Linux refusal test cannot validate Mac containment.
+Run from the repository root:
+
+```sh
+python3 scripts/ci_tests.py sandbox -k token   # one file, one name
+python3 scripts/ci_tests.py                    # every Python file here
+```
+
+The command builds the relay first. It fails when a file here ran no test. A relay that
+is built from changes that are not committed names no commit, and then the tests of
+updates, drains and the installer fail. Commit before you run them.
+
+- Use `Relay`, `Teams`, `Doorway` and `Artifactd` from `helper.py`. They start the built
+  program in a private home folder and never find the installed relay. Register the
+  cleanup at once.
+- Never register an agent with the bare name of a real program, such as `claude` or
+  `codex`. The test relay would start the program of the person at this computer.
+- Start with a valid request. Change one condition, and assert the refusal and that
+  nothing else happened.
+- Wait for a signal with a limit, not for a fixed time. Keep real time only where the
+  time is the behavior under test.
+- Report skipped cases. A test on Linux says nothing about the sandbox of a Mac.
+- `fixtures/python-state` holds files that the earlier Python service wrote. They prove
+  that old data opens. Do not regenerate them.

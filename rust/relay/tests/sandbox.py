@@ -8,7 +8,7 @@ import tempfile
 import time
 import unittest
 
-from helper import BINARY, PYTHON, TOKEN, Relay, Teams
+from helper import PYTHON, TOKEN, Relay, Teams
 
 SANDBOX = sys.platform == 'darwin' and os.access('/usr/bin/sandbox-exec', os.X_OK)
 GIT = '/usr/bin/git'

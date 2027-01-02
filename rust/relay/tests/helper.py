@@ -222,6 +222,14 @@ class Relay(Service):
         shutil.rmtree(self.folder, ignore_errors=True)
 
 
+def probe_revision(binary):
+    relay = Relay({'id': 'echo', 'command': '/bin/echo'}, binary=binary)
+    try:
+        return relay.request('GET', '/healthz')[1]['revision']['commit']
+    finally:
+        relay.close()
+
+
 def copy_python_state(folder):
     shutil.copytree(FIXTURES / 'python-state', folder, dirs_exist_ok=True)
     for path in Path(folder).rglob('*'):

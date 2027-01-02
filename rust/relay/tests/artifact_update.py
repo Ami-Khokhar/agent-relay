@@ -12,9 +12,9 @@ import urllib.error
 import urllib.request
 
 from earlier_installers import shown
-from helper import BINARY, Artifactd, artifactd_binary
+from helper import BINARY, Artifactd, artifactd_binary, probe_revision
 import native_update
-from native_update import PREVIOUS_BINARY, SERVICE, NativeFixture, probe_revision, write_private
+from native_update import PREVIOUS_BINARY, SERVICE, NativeFixture, write_private
 
 ARTIFACTS = 'com.agent-relay.native.artifacts' if SERVICE == 'com.agent-relay.native' else 'agent-relay-native-artifacts.service'
 

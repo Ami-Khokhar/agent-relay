@@ -5,8 +5,8 @@ description: Judge whether work on Agent Relay is genuinely good, and not only c
 
 # Judge Agent Relay work
 
-Architecture enforces correctness. Tests prove behavior. This skill is for what neither can see:
-whether the change should exist in this form.
+Architecture enforces correctness. Tests prove behavior: `python3 scripts/verify.py` runs every
+check. This skill is for what neither can see: whether the change should exist in this form.
 
 ## What the owner values
 

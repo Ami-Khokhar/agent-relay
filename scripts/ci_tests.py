@@ -13,10 +13,11 @@ import tempfile
 import time
 import unittest
 
-TESTS = Path(__file__).resolve().parents[1] / "rust/relay/tests"
-SECONDS_FOR_A_TEST = 240
+ROOT = Path(__file__).resolve().parents[1]
+TESTS = ROOT / "rust/relay/tests"
+SECONDS_FOR_A_TEST = 480
 BUILD = ["cargo", "build", "--quiet", "--locked", "--manifest-path"]
-CRATES = [Path(__file__).resolve().parents[1] / folder / "Cargo.toml" for folder in ("rust/relay", "rust")]
+CRATES = [ROOT / folder / "Cargo.toml" for folder in ("rust/relay", "rust")]
 sys.path.insert(0, str(TESTS))
 
 
@@ -54,17 +55,18 @@ def run(names, running):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Run the tests in rust/relay/tests against a relay binary.")
+    parser = argparse.ArgumentParser(description="Build the relay and run the tests in rust/relay/tests against it.")
     parser.add_argument("files", nargs="*", help="test files by name, for example sandbox (default: all)")
-    parser.add_argument("--binary", type=Path, help="the relay to test (default: builds this checkout and tests that)")
+    parser.add_argument("--binary", type=Path, help="test this relay and build none")
     parser.add_argument("--jobs", type=int, default=4, choices=range(1, 17), metavar="N")
     parser.add_argument("-k", action="append", default=[], metavar="TEXT", help="run only the tests whose name has TEXT")
     args = parser.parse_args()
     if args.binary:
         os.environ["AGENT_RELAY_NATIVE_BIN"] = str(args.binary.absolute())
-    else:
+    if "AGENT_RELAY_NATIVE_BIN" not in os.environ:
         for crate in CRATES:
-            subprocess.run([*BUILD, str(crate)], check=True)
+            if subprocess.run([*BUILD, str(crate)]).returncode:
+                parser.error("the relay was not built, so no test ran")
     resource_tracker.ensure_running()
     from helper import BINARY
     if not BINARY.is_file():

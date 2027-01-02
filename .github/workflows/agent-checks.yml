@@ -17,8 +17,7 @@ jobs:
     timeout-minutes: 8
     outputs:
       native: ${{ steps.paths.outputs.native }}
-      rust: ${{ steps.paths.outputs.rust }}
-      relay: ${{ steps.paths.outputs.relay }}
+      checks: ${{ steps.paths.outputs.checks }}
       package: ${{ steps.paths.outputs.package }}
       package_swap: ${{ steps.paths.outputs.package_swap }}
     steps:
@@ -31,17 +30,12 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" = "push" ]; then
             echo 'native=true' >> "$GITHUB_OUTPUT"
-            echo 'rust=true' >> "$GITHUB_OUTPUT"
-            echo 'relay=true' >> "$GITHUB_OUTPUT"
+            echo 'checks=artifactd relay' >> "$GITHUB_OUTPUT"
             exit 0
           fi
           git diff --name-only --no-renames HEAD^1 HEAD > "$RUNNER_TEMP/paths"
-          if grep -Eq '^(rust/|skills/agent-relay/|config/agents\.example\.json$|pyproject\.toml$|scripts/((package-native|install-native-service|install-service)\.sh|ci_tests\.py)|\.github/workflows/agent-checks\.yml)' "$RUNNER_TEMP/paths"; then
-            echo 'rust=true' >> "$GITHUB_OUTPUT"
-          fi
-          if grep -Eq '^(rust/relay/|rust/(build_revision|development_build)\.rs$|skills/agent-relay/|config/agents\.example\.json$|pyproject\.toml$|scripts/((package-native|install-native-service|install-service)\.sh|ci_tests\.py)|\.github/workflows/agent-checks\.yml)' "$RUNNER_TEMP/paths"; then
-            echo 'relay=true' >> "$GITHUB_OUTPUT"
-          fi
+          checks=$(tr '\n' '\0' < "$RUNNER_TEMP/paths" | xargs -0 python3 scripts/verify.py --changed)
+          echo "checks=${checks#fast}" >> "$GITHUB_OUTPUT"
           if grep -Eq '^rust/relay/src/release_package_(files|swap|swap_tests)\.rs$' "$RUNNER_TEMP/paths"; then
             echo 'package_swap=true' >> "$GITHUB_OUTPUT"
           fi
@@ -55,10 +49,7 @@ jobs:
         with:
           python-version: '3.9'
       - run: "python -m pip install --only-binary=:all: ruff==0.12.12"
-      - run: python -m ruff check src scripts test
       - run: python scripts/verify.py fast
-      - run: node --test rust/tests/*.test.cjs rust/relay/tests/*.test.cjs
-      - run: python scripts/verify.py test/test_update_staging.py -k never_executes
 
   suite:
     needs: fast
@@ -91,16 +82,16 @@ jobs:
           NO_PROXY: '*'
           TMPDIR: /private/tmp
         run: |
-          python scripts/verify.py test/test_readonly.py &
+          python -m unittest discover -s test -p test_readonly.py &
           readonly_pid=$!
           status=0
-          python scripts/verify.py test/test_queued_reload.py -k queued_sandboxed_task || status=1
+          python -m unittest discover -s test -p test_queued_reload.py -k queued_sandboxed_task || status=1
           wait "$readonly_pid" || status=1
           exit "$status"
 
   rust:
     needs: fast
-    if: needs.fast.outputs.rust == 'true'
+    if: contains(needs.fast.outputs.checks, 'artifactd') || contains(needs.fast.outputs.checks, 'relay')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -117,21 +108,11 @@ jobs:
           key: cargo-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock', 'rust/relay/Cargo.lock') }}
           restore-keys: |
             cargo-${{ runner.os }}-
-      - run: cargo test --locked --manifest-path rust/Cargo.toml
-      - name: Test and build native relay
-        if: needs.fast.outputs.relay == 'true'
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/rust/relay/target
-        run: |
-          mkdir "$RUNNER_TEMP/tests"
-          TMPDIR="$RUNNER_TEMP/tests" cargo test --locked --manifest-path rust/relay/Cargo.toml
-          left=$(ls -A "$RUNNER_TEMP/tests")
-          [ -z "$left" ] || { echo "Rust tests left these behind: $left"; exit 1; }
-          python3 scripts/ci_tests.py --jobs 4
+      - run: python3 scripts/verify.py ${{ needs.fast.outputs.checks }}
 
   rust-macos:
     needs: fast
-    if: needs.fast.outputs.relay == 'true'
+    if: contains(needs.fast.outputs.checks, 'relay')
     runs-on: macos-15
     timeout-minutes: 20
     steps:

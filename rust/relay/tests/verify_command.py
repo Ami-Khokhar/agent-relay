@@ -1,0 +1,202 @@
+import importlib.util
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from helper import ROOT
+
+VERIFY = ROOT / 'scripts/verify.py'
+RUNNER = ROOT / 'scripts/ci_tests.py'
+RECORDING_TOOL = '#!/bin/sh\necho "${0##*/} $*" >> "$RECORD"\n[ "${0##*/}" != "$FAILS" ]\n'
+
+
+def load_verify():
+    spec = importlib.util.spec_from_file_location('verify_under_test', VERIFY)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class Checks(unittest.TestCase):
+    def verify(self, *args, fails='', tools=('cargo', 'node')):
+        with tempfile.TemporaryDirectory() as folder:
+            record = Path(folder) / 'record'
+            record.touch()
+            for tool in tools:
+                (Path(folder) / tool).write_text(RECORDING_TOOL)
+                (Path(folder) / tool).chmod(0o755)
+            env = {**os.environ, 'PATH': f'{folder}:/usr/bin:/bin', 'RECORD': str(record), 'FAILS': fails}
+            done = subprocess.run([sys.executable, str(VERIFY), *args], cwd=folder, env=env, capture_output=True,
+                                  text=True, timeout=60)
+            return done, record.read_text().splitlines()
+
+    def test_fast_checks_documents_and_pages_and_says_what_it_left_out(self):
+        done, ran = self.verify('fast')
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual([line.split()[:2] for line in ran], [['node', '--test']])
+        self.assertIn('rust/tests/overlay.test.cjs', ran[0])
+        self.assertIn('rust/relay/tests/console-trace.test.cjs', ran[0])
+        self.assertIn('Did not run: artifactd, relay.', done.stdout)
+
+    def test_a_failure_is_named_and_the_other_checks_still_run(self):
+        done, ran = self.verify('fast', 'artifactd', 'relay', fails='cargo')
+        self.assertEqual(done.returncode, 1)
+        self.assertEqual([line.split()[0] for line in ran], ['node', 'cargo', 'cargo'])
+        self.assertIn('passed fast', done.stdout)
+        self.assertIn('FAILED cargo test --locked --manifest-path rust/Cargo.toml', done.stdout)
+        self.assertIn('FAILED cargo test --locked --manifest-path rust/relay/Cargo.toml', done.stdout)
+        self.assertNotIn('Did not run', done.stdout)
+
+    def test_a_missing_tool_is_reported_and_never_counted_as_checked(self):
+        done, _ = self.verify('fast', tools=())
+        self.assertIn('not checked: node --test', done.stdout)
+        done, _ = self.verify('artifactd', tools=())
+        self.assertEqual(done.returncode, 1)
+        self.assertIn('cargo is not installed', done.stdout)
+
+    def test_an_unknown_check_is_refused_and_names_the_way_to_one_test(self):
+        for args in (('typo',), ('src/teams.py',), ('fast', '--changed', 'rust/src/main.rs'), ('--changed',)):
+            with self.subTest(args=args):
+                done, ran = self.verify(*args)
+                self.assertEqual((done.returncode, ran), (2, []), done.stdout)
+        self.assertIn('python3 scripts/ci_tests.py FILE -k TEXT', self.verify('typo')[0].stderr)
+
+    def test_changed_paths_name_the_checks_that_they_need(self):
+        both = 'fast artifactd relay'
+        for paths, needed in ((['README.md'], 'fast'), (['docs/decisions.md', '../elsewhere'], 'fast'),
+                              (['rust/relay/src/mcp.rs'], 'fast relay'), (['rust/relay/tests/helper.py'], 'fast relay'),
+                              (['scripts/package-native.sh'], 'fast relay'), (['rust/src/web/view.html'], 'fast artifactd'),
+                              (['rust/Cargo.lock'], 'fast artifactd'), (['rust/build_revision.rs'], both), (['rust/development_build.rs'], both),
+                              (['.github/workflows/agent-checks.yml'], both), (['rust/relay/build.rs', 'rust/src/main.rs'], both)):
+            with self.subTest(paths=paths):
+                done, ran = self.verify('--changed', *paths)
+                self.assertEqual((done.stdout.strip(), ran), (needed, []), done.stderr)
+
+    def test_every_file_compiled_into_the_relay_needs_the_relay_check(self):
+        build = (ROOT / 'rust/relay/build.rs').read_text()
+        compiled = re.findall(r'"(.+)"', build.split('&[')[1])
+        self.assertIn('skills/agent-relay', compiled)
+        for path in compiled:
+            with self.subTest(path=path):
+                self.assertIn('relay', load_verify().checks_for(path + '/file' if (ROOT / path).is_dir() else path))
+
+
+class Documents(unittest.TestCase):
+    def problems(self, **documents):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'rust/relay/src').mkdir(parents=True)
+            (root / 'rust/relay/src/delivery.rs').write_text('pub(crate) fn claim(id: &str) {}\n')
+            for name, text in {'AGENTS': 'ok\n', **documents}.items():
+                path = root / {'AGENTS': 'AGENTS.md', 'skill': '.agents/skills/check-it/SKILL.md'}[name]
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+            return load_verify().check_docs(root)
+
+    def test_a_missing_file_a_missing_link_and_a_missing_function_are_named_with_their_document(self):
+        self.assertEqual(self.problems(skill='Read `rust/relay/src/delivery.rs` and `delivery.rs`.\n'
+                                             '- `rust/relay/src/delivery.rs`: `claim`, `a value`\n'), [])
+        self.assertEqual(self.problems(AGENTS='See [gone](docs/gone.md), [out](../out.md) and `rust/relay/src/gone.rs`.\n'), [
+            'AGENTS.md: missing link target docs/gone.md', 'AGENTS.md: link escapes the repository: ../out.md',
+            'AGENTS.md: missing path rust/relay/src/gone.rs'])
+        for listed in ('- `rust/relay/src/delivery.rs`: `claim`, `renamed`\n', '| `rust/relay/src/delivery.rs` | `renamed` |\n'):
+            self.assertEqual(self.problems(skill=listed), [
+                '.agents/skills/check-it/SKILL.md: no function renamed in rust/relay/src/delivery.rs'])
+
+
+class RelayTests(unittest.TestCase):
+    def run_tests(self, *args, relay='any file', cargo=None, seconds=None, **files):
+        with tempfile.TemporaryDirectory() as folder:
+            script, tests = Path(folder) / 'scripts/ci_tests.py', Path(folder) / 'rust/relay/tests'
+            script.parent.mkdir()
+            tests.mkdir(parents=True)
+            limit = re.search('SECONDS_FOR_A_TEST = .+', RUNNER.read_text())[0]
+            script.write_text(RUNNER.read_text().replace(limit, f'SECONDS_FOR_A_TEST = {seconds}') if seconds else RUNNER.read_text())
+            (tests / 'helper.py').write_text('from pathlib import Path\nBINARY = Path(__file__).parent / "relay"\n')
+            (tests / 'relay').write_text(relay)
+            for name, body in files.items():
+                (tests / f'{name}.py').write_text(
+                    f'import unittest\nclass Check(unittest.TestCase):\n    def test_{name}(self):\n        {body}\n')
+            env = {name: value for name, value in os.environ.items() if name != 'AGENT_RELAY_NATIVE_BIN'}
+            (Path(folder) / 'cargo').write_text(f'#!/bin/sh\n{cargo or "exit 0"}\n')
+            (Path(folder) / 'cargo').chmod(0o755)
+            env['PATH'] = f'{folder}:{env["PATH"]}'
+            done = subprocess.run([sys.executable, str(script), '--jobs', '2', *args], capture_output=True, text=True,
+                                  timeout=60, env={**env, 'RELAY': str(tests / 'relay')})
+            return done.returncode, done.stdout + done.stderr
+
+    def test_every_file_runs_and_a_failure_is_shown_and_fails_the_run(self):
+        code, shown = self.run_tests(first='pass', second='pass')
+        self.assertEqual(code, 0, shown)
+        self.assertIn('2 tests in', shown)
+        code, shown = self.run_tests(first='pass', second="self.fail('intentional')")
+        self.assertEqual(code, 1)
+        self.assertIn('AssertionError: intentional', shown)
+        self.assertIn('FAILED second.Check.test_second', shown)
+
+    def test_a_file_or_a_name_without_a_test_that_runs_fails_the_run(self):
+        for files, args, reason in (({'first': 'pass', 'hidden': 'pass\ndel Check'}, (), 'no test ran for: hidden'),
+                                    ({'first': 'pass'}, ('absent',), 'no such test file: absent'),
+                                    ({'first': 'pass'}, ('-k', 'absent'), 'no test ran for: absent'),
+                                    ({'first': "self.skipTest('not here')"}, (), '0 tests in')):
+            with self.subTest(reason=reason):
+                code, shown = self.run_tests(*args, **files)
+                self.assertNotEqual(code, 0)
+                self.assertIn(reason, shown)
+
+    def test_the_relay_is_built_first_and_no_test_runs_against_an_old_one(self):
+        reads_it = "self.assertEqual(__import__('helper').BINARY.read_text(), 'new\\n')"
+        code, shown = self.run_tests(relay='old', cargo='echo new > "$RELAY"', first=reads_it)
+        self.assertEqual(code, 0, shown)
+        code, shown = self.run_tests(relay='old', cargo='echo "error: broken source"; exit 101', first='pass')
+        self.assertEqual(code, 2)
+        self.assertIn('error: broken source', shown)
+        self.assertIn('no test ran', shown)
+        code, shown = self.run_tests('--binary', __file__, cargo='echo built', first='pass')
+        self.assertEqual((code, 'built' in shown), (0, False), shown)
+
+    def test_a_test_that_ends_its_process_or_hangs_is_named(self):
+        for body, seconds in (("__import__('os')._exit(3)", None), ("__import__('time').sleep(50)", 1)):
+            with self.subTest(body=body):
+                code, shown = self.run_tests(seconds=seconds, first='pass', second=body)
+                self.assertEqual(code, 1)
+                self.assertIn('a test process ended early', shown)
+                self.assertIn('FAILED second.Check.test_second', shown)
+
+
+class DeliveryModel(unittest.TestCase):
+    def run_script(self, *args, jar=True, java_exit=0):
+        script = ROOT / '.agents/skills/verify-message-delivery/scripts/tlc.sh'
+        with tempfile.TemporaryDirectory() as folder:
+            java = Path(folder) / 'bin/java'
+            java.parent.mkdir()
+            java.write_text(f'#!/bin/sh\necho "$@"\nexit {java_exit}\n')
+            java.chmod(0o755)
+            tools = Path(folder) / 'tla2tools.jar'
+            if jar:
+                tools.touch()
+            return subprocess.run(['/bin/sh', str(script), *args], capture_output=True, text=True, timeout=10,
+                                  env={**os.environ, 'JAVA_HOME': folder, 'TLA2TOOLS_JAR': str(tools)})
+
+    def test_an_unknown_flag_is_refused(self):
+        result = self.run_script('--no-such-variant')
+        self.assertEqual((result.returncode, result.stdout), (2, ''))
+        self.assertIn('usage:', result.stderr)
+
+    def test_a_missing_checker_names_the_install_step(self):
+        result = self.run_script(jar=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('install-tools.sh', result.stderr)
+
+    def test_a_violation_keeps_the_checker_exit_code(self):
+        result = self.run_script('--broken-expiry', java_exit=12)
+        self.assertEqual(result.returncode, 12)
+        self.assertIn('MessageDeliveryBrokenExpiry.cfg', result.stdout)
+
+
+if __name__ == '__main__':
+    unittest.main()

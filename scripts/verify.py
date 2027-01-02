@@ -1,84 +1,48 @@
-"""Run quick checks, a subsystem, a source path, the native smoke loop, or the complete Python suite."""
+"""Run every check of this repository, or only the ones you name."""
 import argparse
 import ast
-from fnmatch import fnmatchcase
-import os
+import importlib.util
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
-import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-# Each group maps source stems to the test modules that own the behavior.
-GROUPS = {
-    "doorway": ("doorway_* cloud_doorway owner_console", "*doorway* owner_console"),
-    "core": ("server named_sessions cli pressure relay_status", "relay adapters cli_bin delegation options pressure queued_reload "
-             "security readonly roles task_render retention lifecycle http_wait discovery named_sessions preference_admission "
-             "worker_lineage relay_status"),
-    "mcp": ("mcp_server mcp_skills feedback", "mcp mcp_skills team_mcp e2e feedback preferences_mcp"),
-    "preferences": ("delegation_preferences preferences_cli",
-                    "delegation_preferences preference_admission preferences_cli preferences_mcp preference_compat_719h"),
-    "teams": ("team*", "team*"),
-    "delivery": ("delivery inbox_cli", "delivery_api inbox_clients artifact_delivery team_delivery"),
-    "workflows": ("workflows", "workflows"),
-    "history": ("execution_history conversation_history history_cli", "execution_history conversation_history history_api history_clients"),
-    "updates": ("release_* safe_update update_*", "release_* safe_update* update*"),
-    "artifacts": ("artifact_*", "artifact*"),
-    "fast": ("", "verify preference_compat_719h"),
-    "all": ("", "*"),
+PYTHON_FOLDERS = ("scripts", "examples", "src", "test", "rust/relay/tests")
+PAGE_TESTS = ("rust/tests", "rust/relay/tests")
+CHECKS = {
+    "fast": "documents, Python code and the scripts of the pages, in seconds",
+    "artifactd": "the artifact service",
+    "relay": "the relay: unit tests, a build and every test against that build",
 }
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
 TICK_RE = re.compile(r"`([^`]+)`")
 PATH_TOKEN_RE = re.compile(
-    r"(?:(?:src|docs|scripts|test|rust|skills|\.agents)/[\w./+*-]+|[\w.-]+\.(?:py|md|cjs|js|sh|toml|json|tla|css|html))"
+    r"(?:(?:src|docs|scripts|test|rust|skills|\.agents)/[\w./+*-]+|[\w.-]+\.(?:py|rs|md|cjs|js|sh|toml|json|tla|css|html))"
 )
-SYMBOL_RE = re.compile(r"\b([A-Za-z_][\w]*)\.([A-Za-z_][\w]*)\b")
+FUNCTIONS_RE = re.compile(r"^\s*[-|] `([\w/]+\.rs)`\s*[:|](.*)$", re.M)
 SKIP_LINK_PREFIXES = ("http://", "https://", "mailto:")
-NATIVE_BUILD = "cargo build --locked --manifest-path rust/relay/Cargo.toml"
-NATIVE_SMOKE = ("live_and_offline", "auth_and_public_status", "echo_and_idempotency", "named_sessions", "team_compat_698")
 
 
 def doc_files(root):
-    files = [root / "AGENTS.md", root / "docs" / "development.md"]
-    skills = root / ".agents" / "skills"
-    if skills.is_dir():
-        files.extend(sorted(skills.glob("*/SKILL.md")))
-    return [path for path in files if path.is_file()]
+    files = [root / "AGENTS.md", root / "rust/AGENTS.md", root / "rust/relay/tests/AGENTS.md", root / "docs/development.md"]
+    return [path for path in files if path.is_file()] + sorted((root / ".agents/skills").glob("*/SKILL.md"))
 
 
 def path_exists(root, doc, ref):
     ref = ref.split("#", 1)[0].strip().rstrip(".,);:")
-    if not ref or ref.startswith(SKIP_LINK_PREFIXES) or ref.startswith(("~", "/")):
-        return True
-    if "/target/" in ref or ref.endswith("/target") or ref.endswith("target/debug/agent-relay"):
+    if not ref or ref.startswith((*SKIP_LINK_PREFIXES, "~", "/")) or "/target/" in ref or ref.endswith("/target"):
         return True
     cleaned = ref.rstrip("/")
     if "*" in cleaned:
         return any(root.glob(cleaned))
-    candidates = [root / cleaned, doc.parent / cleaned]
-    name = Path(cleaned).name
+    folders = [root, doc.parent]
     if "/" not in cleaned:
-        candidates.extend([root / "src" / name, root / "test" / name, root / "scripts" / name,
-                           doc.parent / name])
-        if cleaned.startswith("test_") and not cleaned.endswith(".py"):
-            candidates.append(root / "test" / f"{cleaned}.py")
-    return any(candidate.exists() for candidate in candidates)
-
-
-def symbol_exists(root, module, name):
-    files = {
-        "TeamStore": root / "src" / "teams.py",
-        "artifact_store": root / "src" / "artifact_store.py",
-        "teams": root / "src" / "teams.py",
-    }
-    path = files.get(module)
-    if path is None or not path.is_file():
-        return False
-    text = path.read_text(encoding="utf-8")
-    return re.search(rf"^\s*def {re.escape(name)}\(", text, re.M) is not None
+        folders += [root / "scripts", root / "rust/relay/src", root / "rust/relay/tests"]
+    return any((folder / cleaned).exists() for folder in folders)
 
 
 def check_docs(root):
@@ -100,222 +64,113 @@ def check_docs(root):
                 errors.append(f"{relative}: missing link target {href}")
         for raw in TICK_RE.findall(text):
             for token in PATH_TOKEN_RE.findall(raw):
-                if "/" not in token and not token.endswith((".py", ".md", ".cjs", ".sh")):
+                if "/" not in token and not token.endswith((".py", ".rs", ".md", ".cjs", ".sh")):
                     continue
                 if not path_exists(root, doc, token):
                     errors.append(f"{relative}: missing path {token}")
-            if raw.startswith("test_") and "/" not in raw and " " not in raw:
-                if not path_exists(root, doc, raw):
-                    errors.append(f"{relative}: missing path {raw}")
-        if doc.name == "SKILL.md" and doc.parent.name == "verify-message-delivery":
-            for module, name in SYMBOL_RE.findall(text):
-                if name in {"py", "md", "js", "sh", "json", "tla"}:
-                    continue
-                if module in {"TeamStore", "artifact_store", "teams"} and not symbol_exists(root, module, name):
-                    errors.append(f"{relative}: missing symbol {module}.{name}")
-            for line in text.splitlines():
-                if "`src/teams.py`" in line or "`src/artifact_store.py`" in line:
-                    source = root / ("src/teams.py" if "src/teams.py" in line else "src/artifact_store.py")
-                    body = source.read_text(encoding="utf-8") if source.is_file() else ""
-                    for symbol in TICK_RE.findall(line):
-                        if "." in symbol or "/" in symbol or not symbol or symbol[0].isdigit():
-                            continue
-                        if re.fullmatch(r"[A-Za-z_][\w]*", symbol) and f"def {symbol}(" not in body:
-                            errors.append(f"{relative}: missing symbol {symbol} in {source.relative_to(root).as_posix()}")
+        for file, listed in FUNCTIONS_RE.findall(text):
+            source = (root / file).read_text(encoding="utf-8") if (root / file).is_file() else ""
+            for name in TICK_RE.findall(listed):
+                if re.fullmatch(r"[a-z_]\w*", name) and not re.search(rf"\bfn {name}\b", source):
+                    errors.append(f"{relative}: no function {name} in {file}")
     return errors
 
 
-def native_target_dir():
-    target = Path(os.environ.get("CARGO_TARGET_DIR") or ROOT / "rust/relay/target")
-    return target if target.is_absolute() else ROOT / target
+def check_python_syntax(root):
+    errors = []
+    for folder in PYTHON_FOLDERS:
+        for path in sorted((root / folder).rglob("*.py")):
+            try:
+                ast.parse(path.read_bytes(), filename=str(path), feature_version=(3, 9))
+            except SyntaxError as error:
+                errors.append(f"{path.relative_to(root)}:{error.lineno}: {error.msg} (the minimum is Python 3.9)")
+    return errors
 
 
-def prepare_native_binary():
-    override = os.environ.get("AGENT_RELAY_NATIVE_BIN")
-    if override:
-        path = Path(override)
-        if not path.is_file():
-            print(
-                f"native relay binary missing: AGENT_RELAY_NATIVE_BIN={override} is not a file. "
-                f"Fix the path, or unset it to rebuild the checkout-local binary with {NATIVE_BUILD}",
-                file=sys.stderr,
-            )
-            return None
-        print(f"native binary: {path.resolve()} (explicit AGENT_RELAY_NATIVE_BIN; checkout freshness not established)", flush=True)
-        return path
-    target = native_target_dir()
-    binary = target / "debug" / "agent-relay"
-    command = [*NATIVE_BUILD.split(), "--bin", "agent-relay"]
-    try:
-        build = subprocess.run(command, cwd=ROOT, env={**os.environ, "CARGO_TARGET_DIR": str(target)},
-                               capture_output=True, text=True)
-        detail = (build.stderr or build.stdout).strip()
-        failed = build.returncode != 0
-    except OSError as exc:
-        detail, failed = str(exc), True
-    if failed:
-        print(
-            f"native rebuild failed; refusing to smoke-test the existing binary {binary}\n{detail}\n"
-            f"fix the build, then rerun: CARGO_TARGET_DIR={target} {NATIVE_BUILD}",
-            file=sys.stderr,
-        )
-        return None
-    if not binary.is_file():
-        print(
-            f"native rebuild finished but {binary} does not exist; refusing to smoke-test another binary\n"
-            f"rerun: CARGO_TARGET_DIR={target} {NATIVE_BUILD}",
-            file=sys.stderr,
-        )
-        return None
-    print(f"native binary: {binary} (rebuilt from this checkout; freshness established)", flush=True)
-    return binary
+def commands(check):
+    if check == "fast":
+        pages = [str(path.relative_to(ROOT)) for folder in PAGE_TESTS for path in sorted((ROOT / folder).glob("*.test.cjs"))]
+        return [[sys.executable, "-m", "ruff", "check"], ["node", "--test", *pages]]
+    if check == "artifactd":
+        return [["cargo", "test", "--locked", "--manifest-path", "rust/Cargo.toml"]]
+    return [["cargo", "test", "--locked", "--manifest-path", "rust/relay/Cargo.toml"],
+            [sys.executable, "scripts/ci_tests.py"]]
 
 
-def run_native(pattern):
-    binary = prepare_native_binary()
-    if binary is None:
-        return 1
-    command = [sys.executable, str(ROOT / "scripts/ci_tests.py"), "--binary", str(binary)]
-    for name in [pattern] if pattern else NATIVE_SMOKE:
-        command += ["-k", name]
-    return subprocess.run(command, cwd=ROOT, env={**os.environ, "CARGO_TARGET_DIR": str(binary.parents[1])}).returncode
+def missing_tool(command):
+    if command[1:3] == ["-m", "ruff"]:
+        return None if importlib.util.find_spec("ruff") else "ruff"
+    return None if shutil.which(command[0]) else command[0]
 
 
-def modules(target):
-    if target.startswith("src/") and target.endswith(".py") and (ROOT / target).is_file():
-        for group, (sources, _) in GROUPS.items():
-            if any(fnmatchcase(Path(target).stem, name) for name in sources.split()):
-                target = group
-                break
-    if target.startswith("test/test_") and target.endswith(".py") and (ROOT / target).is_file():
-        return {Path(target).stem}
-    if target not in GROUPS:
-        raise ValueError(f"unknown target {target!r}. Choose a group, native, or a Python source/test path")
-    names = set()
-    for pattern in GROUPS[target][1].split():
-        matches = list((ROOT / "test").glob(f"test_{pattern}.py"))
-        if not matches:
-            raise ValueError(f"no files for {pattern}")
-        names.update(path.stem for path in matches)
-    return names
+def run(check):
+    """Run one check and return what failed and what could not run."""
+    if check == "fast":
+        errors = check_python_syntax(ROOT) + check_docs(ROOT)
+        if errors:
+            print("\n".join(errors), file=sys.stderr)
+            return [f"{len(errors)} problems in Python syntax or in the paths that documents name"], []
+    skipped = []
+    for command in commands(check):
+        shown = shlex.join("python3" if part == sys.executable else part for part in command)
+        tool = missing_tool(command)
+        if tool and check == "fast":
+            skipped.append(f"{shown}: {tool} is not installed")
+            continue
+        print(f"$ {shown}", flush=True)
+        if tool or subprocess.run(command, cwd=ROOT).returncode:
+            return [shown + (f": {tool} is not installed" if tool else "")], skipped
+    return [], skipped
 
 
-def changed_checks(raw):
-    """Return recommended commands for one repository-relative changed path."""
-    path = Path(raw)
-    if path.is_absolute():
-        try:
-            raw = path.resolve().relative_to(ROOT).as_posix()
-        except ValueError:
-            return []
-    path = os.path.normpath(raw).replace(os.sep, "/")
-    if path == ".." or path.startswith("../") or not raw:
-        return []
-
-    def under(*prefixes):
-        return any(path == prefix or path.startswith(prefix + "/") for prefix in prefixes)
-
-    relay = [
-        "cargo test --locked --manifest-path rust/relay/Cargo.toml",
-        NATIVE_BUILD,
-        "python3 scripts/verify.py native",
-    ]
-    artifact = ["cargo test --locked --manifest-path rust/Cargo.toml"]
-    pages = ["node --test rust/tests/*.test.cjs rust/relay/tests/*.test.cjs"]
-    if under("rust/relay/src/web"):
-        return relay + pages
-    if under("rust/relay", "skills/agent-relay") or path in ("config/agents.example.json", "pyproject.toml"):
-        return relay
-    if path in ("rust", "rust/build_revision.rs", "rust/development_build.rs"):
-        return relay + artifact
-    if path in ("rust/Cargo.toml", "rust/Cargo.lock", "rust/build.rs"):
-        return artifact
-    if under("rust/src/web"):
-        return artifact + pages
-    if under("rust/src", "rust/tests"):
-        return artifact
-    if (under("src") and path.endswith(".py")) or fnmatchcase(path, "test/test_*.py"):
-        try:
-            modules(path)
-        except ValueError:
-            return []
-        return [f"python3 scripts/verify.py {shlex.quote(path)}"]
-    return []
-
-
-def print_changed_checks(paths):
-    commands = ["python3 scripts/verify.py fast"]
-    unknown = []
-    for path in paths:
-        checks = changed_checks(path)
-        if not checks:
-            unknown.append(path)
-        commands.extend(checks)
-    print("Suggested verification commands (none were run):")
-    for command in dict.fromkeys(commands):
-        print(f"  {command}")
-    for path in unknown:
-        print(f"Unmapped path: {path}. Choose checks from docs/development.md.", file=sys.stderr)
-    return 0
+def checks_for(path):
+    """Name the checks that a repository-relative path needs beside fast."""
+    def under(*places):
+        return any(path == place or path.startswith(place + "/") for place in places)
+    checks = []
+    if path in (".github/workflows/agent-checks.yml", "rust/build_revision.rs", "rust/development_build.rs"):
+        return ["artifactd", "relay"]
+    if under("rust/relay", "skills/agent-relay", "config", "scripts", "src", "examples"):
+        checks.append("relay")
+    elif under("rust"):
+        checks.append("artifactd")
+    return checks
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("targets", nargs="*", default=None, help=", ".join([*GROUPS, "native"]))
-    parser.add_argument("-k", metavar="TEXT", help="filter by test name")
-    parser.add_argument("--changed", nargs="+", metavar="PATH",
-                        help="print suggested checks for changed paths without running them")
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="\n".join(f"  {name:10} {text}" for name, text in CHECKS.items()))
+    parser.add_argument("checks", nargs="*", metavar="CHECK", help="one or more of: " + ", ".join(CHECKS))
+    parser.add_argument("--changed", nargs="+", metavar="PATH", help="only name the checks that these paths need")
     args = parser.parse_args()
-    os.chdir(ROOT)
-    if args.changed is not None:
-        if args.targets or args.k is not None:
-            parser.error("run --changed without targets or -k")
-        return print_changed_checks(args.changed)
-    if not args.targets:
-        args.targets = ["fast"]
-    sys.path[:0] = [str(ROOT / "test"), str(ROOT)]
-    started = time.monotonic()
-    if args.targets == ["native"]:
-        code = run_native(args.k)
-        print(f"native smoke elapsed {time.monotonic()-started:.2f}s")
-        return code
-    if "native" in args.targets:
-        parser.error("run native alone: python3 scripts/verify.py native [-k TEXT]")
-    if "fast" in args.targets:
-        for directory in ("src", "scripts", "test"):
-            for path in sorted(Path(directory).rglob("*.py")):
-                source = path.read_bytes()
-                ast.parse(source, filename=str(path), feature_version=(3, 9))
-                compile(source, str(path), "exec")
-        drift = check_docs(ROOT)
-        if drift:
-            for item in drift:
-                print(item, file=sys.stderr)
-            print("fast is a subset: documentation drift check failed. "
-                  "Python tests, Rust Cargo tests and native smoke tests did not run.",
-                  file=sys.stderr)
-            return 1
-    try:
-        selected = set().union(*(modules(target) for target in args.targets))
-    except ValueError as exc:
-        parser.error(str(exc))
-    loader = unittest.TestLoader()
-    if args.k:
-        loader.testNamePatterns = [f"*{args.k}*"]
-    suite = loader.loadTestsFromNames(sorted(selected))
-    if not suite.countTestCases():
-        parser.error("no tests matched")
-    if "fast" in args.targets:
-        print("fast is a subset. Passed: Python syntax, documentation drift.")
-        filtered = f" filtered by -k {args.k!r}" if args.k else ""
-        print(f"Running Python tests{filtered}: {', '.join(sorted(selected))}.")
-        print("This verification does not run Rust Cargo tests or native smoke tests.", flush=True)
-    result = unittest.TextTestRunner().run(suite)
-    executed = result.testsRun - len(result.skipped)
-    if not executed:
-        parser.error("no tests executed (all skipped)")
-    print(f"Executed {executed}, skipped {len(result.skipped)}, elapsed {time.monotonic()-started:.2f}s")
-    return 0 if result.wasSuccessful() else 1
+    if args.changed:
+        if args.checks:
+            parser.error("name checks or changed paths, not both")
+        needed = {"fast"}.union(*map(checks_for, args.changed))
+        print(" ".join(name for name in CHECKS if name in needed))
+        return 0
+    unknown = [name for name in args.checks if name not in CHECKS]
+    if unknown:
+        parser.error(f"unknown check {unknown[0]}. Choose from {', '.join(CHECKS)}. "
+                     "For one test of the relay: python3 scripts/ci_tests.py FILE -k TEXT")
+    chosen = [name for name in CHECKS if not args.checks or name in args.checks]
+    failed, skipped, lines = [], [], []
+    for check in chosen:
+        started = time.monotonic()
+        problems, unchecked = run(check)
+        failed += problems
+        skipped += unchecked
+        lines.append(f"{'FAILED' if problems else 'passed'} {check} in {time.monotonic() - started:.1f} s")
+    print("\n" + "\n".join(lines))
+    for line in skipped:
+        print(f"not checked: {line}")
+    for line in failed:
+        print(f"FAILED {line}")
+    left = [name for name in CHECKS if name not in chosen]
+    if left:
+        print(f"Did not run: {', '.join(left)}. python3 scripts/verify.py runs everything.")
+    return int(bool(failed))
 
 
 if __name__ == "__main__":
