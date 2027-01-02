@@ -140,12 +140,13 @@ pub(crate) fn recovery_command(journal: &Value, port: u16) -> String {
         return format!("agent-relay release recover-native -- '{id}'");
     }
     let checkout = Path::new(journal["inventory"]["sourceRoot"].as_str().unwrap_or_default());
-    let updater = crate::release_download::quote(&checkout.join("src/safe_update.py").to_string_lossy());
+    let quote = |path: &Path| crate::release_download::quote(&path.to_string_lossy());
+    let (updater, checkout) = (quote(&checkout.join("src/safe_update.py")), quote(checkout));
     let recover = match journal["phase"].as_str() {
         Some("prepared" | "draining") => "recover-abort",
         _ => "recover",
     };
-    format!("python3 {updater} {recover} --base-url http://127.0.0.1:{port} -- '{id}'")
+    format!("git -C {checkout} checkout 3947264c && python3 {updater} {recover} --base-url http://127.0.0.1:{port} -- '{id}'")
 }
 
 pub(crate) fn status_native(state: &Path, port: u16) -> Result<Value, String> {
@@ -358,7 +359,7 @@ mod tests {
             atomic_write(&state.journal(), record.to_string().as_bytes()).unwrap();
             assert_eq!(
                 state.status().unwrap()["next"],
-                format!("python3 '/owner'\\''s relay/src/safe_update.py' {command} --base-url http://127.0.0.1:43125 -- 'txn-test'")
+                format!("git -C '/owner'\\''s relay' checkout 3947264c && python3 '/owner'\\''s relay/src/safe_update.py' {command} --base-url http://127.0.0.1:43125 -- 'txn-test'")
             );
         }
     }

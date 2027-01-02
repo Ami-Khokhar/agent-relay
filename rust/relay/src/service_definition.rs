@@ -383,7 +383,7 @@ fn foreign(path: &Path) -> String {
 
 fn undo_switch(path: &Path, problem: &str) -> String {
     format!(
-        "{}: {problem}; it was left alone. Undo the switch from Python with ./install-native-service.sh switch-back in the folder where it was started",
+        "{}: {problem}; it was left alone. Undo the switch from Python first: run ./install-native-service.sh switch-back in the folder where it was started, with the checkout at 3947264c",
         path.display()
     )
 }

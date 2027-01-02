@@ -218,7 +218,7 @@ fn read_python_journal(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     }
     Ok(bytes)
 }
-// Python journals are evidence, not executable native snapshots. Parse every record
+// A journal of the earlier Python service is evidence, and its run cannot continue. Parse every record
 // before exposing any of it; a partial final write must not look like a completion.
 fn python_history(id: &str) -> Result<Option<Value>, String> {
     if !valid_id(id) {
@@ -515,8 +515,8 @@ pub fn route(
             return (400, err("invalid_request", &e));
         }
         let (_, agents) = engine.route("GET", "/v1/agents", &BTreeMap::new(), Value::Null, None);
-        // As src/workflows.py compares replays: the real directory, no null cwd or options,
-        // and no readOnly when false.
+        // A replay is the same request with the real directory, without a null cwd or options
+        // and without a readOnly that is false.
         let mut body = body.clone();
         for (position, s) in body["steps"].as_array_mut().unwrap().iter_mut().enumerate() {
             let Some(agent) = agents["agents"]
@@ -714,7 +714,7 @@ pub fn route(
             409,
             err(
                 "python_workflow_read_only",
-                "Python workflow history cannot be resumed or changed by the native relay",
+                "This workflow was recorded by the earlier Python service. It can be read, but not resumed or changed",
             ),
         );
     }
