@@ -171,15 +171,15 @@ impl Decision {
         json!({"id": self.id, "askedAt": crate::status::epoch(self.asked), "question": self.question, "choices": self.choices, "references": self.references})
     }
 
-    fn refusal(&self, db: &Connection) -> Refusal {
-        let changed = if self.earlier.is_empty() { "" } else { "This question was changed. " };
+    fn refusal(&self, db: &Connection, given: &str) -> Refusal {
+        let changed = if self.id == given { String::new() } else { format!("This question was changed, and its ID is now {}. ", self.id) };
         let words = in_words(&self.wording());
         let (status, mut refusal) = match &self.answer {
             Some(first) => {
                 let recorded = if first.recorded_by == OWNER { String::new() } else { format!(", as reported by {}", first.recorded_by) };
                 refuse(409, "question_resolved", format!("{changed}There is an answer to {words}{recorded}: \"{}\". The first answer counts. To decide again, ask a new question.", first.words))
             }
-            None => refuse(409, "question_changed", format!("{changed}An answer to the earlier words does not count. It is now: {words}, and waits for the owner with the ID {}.", self.id)),
+            None => refuse(409, "question_changed", format!("{changed}An answer to the earlier words does not count. It is now: {words}, and waits for the owner.")),
         };
         match self.named(db) {
             Ok(named) => refusal["decision"] = named,
@@ -314,7 +314,7 @@ impl Ask {
             return Ok((200, found.named(db)?));
         }
         if found.id != id || found.answer.is_some() {
-            return Err(found.refusal(db));
+            return Err(found.refusal(db, id));
         }
         if found.earlier.len() >= CHANGES {
             return Err(refuse(429, "too_many_changes", format!("This question was already changed {CHANGES} times. Leave it as it is, and go on with work that does not depend on it.")));
@@ -467,7 +467,7 @@ fn settle(state: &Path, id: &str, caller: &Caller, within: &Option<Reach>, repor
         return asked.named(&tx);
     }
     if asked.id != id || asked.answer.is_some() {
-        return Err(asked.refusal(&tx));
+        return Err(asked.refusal(&tx, id));
     }
     let (answer, at) = (projects::new_id(), projects::now()?);
     let lead: Option<String> = match &asked.run {
@@ -596,7 +596,7 @@ fn one(engine: &Engine, who: Who, id: &str, query: &BTreeMap<String, String>) ->
             return Err(not_found());
         }
         if found.id != id {
-            return Err(found.refusal(&db));
+            return Err(found.refusal(&db, id));
         }
         let mut shown = found.named(&db)?;
         if !found.earlier.is_empty() {

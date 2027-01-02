@@ -610,9 +610,11 @@ class DecisionTest(unittest.TestCase):
         for earlier in ('both', 'yes'):
             refused = self.request('POST', path + '/answer', {'answer': earlier, 'by': 'owner'}, 409)
             self.assertEqual(refused['error'], 'question_resolved')
-            self.assertIn('This question was changed. There is an answer to "Drop the table and its backup?", with the choices "both", "none": "both"', refused['message'])
+            self.assertIn('its ID is now ' + second['id'] + '. There is an answer to "Drop the table and its backup?", with the choices "both", "none": "both"', refused['message'])
         again = self.request('POST', '/v1/decisions', {'question': 'Else?', 'revises': second['id'], 'by': 'codex', 'cwd': str(self.root / 'shop')}, 409)
         self.assertEqual((again['error'], again['decision']['answer']), ('question_resolved', 'both'))
+        for refusal in (again['message'], self.from_a_terminal('answer', second['id'], 'none').stderr):
+            self.assertNotIn('was changed', refusal)
         self.assertEqual(self.ask(**new)['answer'], 'both')
         self.assertEqual(len(self.decisions()), 1)
 
@@ -627,9 +629,8 @@ class DecisionTest(unittest.TestCase):
             waiter.join(5)
             second = self.open_question()
             self.assertEqual((heard[0].returncode, heard[0].stdout), (2, ''))
-            self.assertIn('error: This question was changed.', heard[0].stderr)
+            self.assertIn('error: This question was changed, and its ID is now ' + second['id'], heard[0].stderr)
             self.assertIn('It is now: "%s"' % changed[0].replace('\x1b', ' '), heard[0].stderr)
-            self.assertIn(second['id'], heard[0].stderr)
             self.request('POST', '/v1/decisions/%s/answer' % second['id'], {'answer': 'yes', 'by': 'owner'})
 
         reword = 'agent-relay ask "Keep the branch?" --revises $(agent-relay ask "Drop the branch?" | grep -oE "[0-9a-f]{32}") && agent-relay ask "Keep the branch?" --wait'
