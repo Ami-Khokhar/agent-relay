@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 static MCP: AtomicBool = AtomicBool::new(false);
-// Two daemons are kept apart by the port: the second fails to bind and exits.
 static STARTING: Mutex<()> = Mutex::new(());
 const SERVICE_LIMIT: Duration = Duration::from_secs(15);
 
@@ -118,13 +117,13 @@ pub fn maybe_start(base: &Url) -> Result<bool, String> {
     if !wanted() {
         return Ok(false);
     }
-    let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
-    if healthy(base) {
-        return Ok(true);
-    }
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     if let Some(service) = crate::service_definition::defined_relay(&home) {
         return wait_for_service(base, &service.label);
+    }
+    let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+    if healthy(base) {
+        return Ok(true);
     }
     // Without a registry the daemon would only fail in its log.
     crate::service::load_registry()

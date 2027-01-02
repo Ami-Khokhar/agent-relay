@@ -576,10 +576,18 @@ impl Operations for PackageOperations {
             .or_else(|| approved.as_ref().map(|c| c.reads_data_schemas.clone()))
             .unwrap_or_else(|| vec![candidate_schema]);
         let snapshot_required = crate::release_schema::requires_snapshot(candidate_schema, &candidate_reads, current);
-        if snapshot_required { snapshot::check_room(&self.data())?; }
+        let by_rollback = binding::brings_data_back(&self.binding);
+        if snapshot_required {
+            let returning = KeptVersion::previous(&self.state).data();
+            let also: &[&Path] = if by_rollback { &[&self.installation, &returning] } else { &[&self.installation] };
+            snapshot::check_room(&self.data(), also)?;
+        }
         if self.changes_program() {
+            if self.approval == Approval::SignedRelease && KeptVersion::previous(&self.state).own_work()?.is_some() {
+                return Err("the last rollback kept work that only its copy holds, and this update would remove it; run `agent-relay rollback` to bring it back, or `agent-relay install` to go on without it".into());
+            }
             let prior = self.running_revision_report()?;
-            self.kept(id).save_program(&self.installation, &prior, current)?;
+            self.kept(id).save_program(&self.installation, &prior, current, by_rollback)?;
         }
         self.record_snapshot_requirement(id, snapshot_required)?;
         self.confirm_barrier(id)?; Ok(receipt)
@@ -1494,6 +1502,22 @@ mod tests {
         assert_eq!(kept.version().unwrap().unwrap().revision["commit"], PRIOR);
         assert_eq!(fs::read(kept.package().join("agent-relay")).unwrap(), b"prior binary");
         assert!(!kept.has_data(), "the relay still writes");
+    }
+    #[test]
+    fn a_signed_update_never_removes_work_that_only_a_rollback_kept() {
+        use crate::release_coordinator::Operations as _;
+        let f = fixture(); let fake = new_fake();
+        prep(&f, fake.clone()).unwrap();
+        let previous = KeptVersion::previous(&f.state);
+        previous.save_program(f.binary.parent().unwrap(), &json!({"commit": "c".repeat(40)}), 2, true).unwrap();
+        previous.save_data(&Data { state: &data(&f), shared: &f.state, agents: &f.home.join(".config/agent-relay/agents.json") }).unwrap();
+        let mut ops = open_ops(&f, fake.clone(), false).unwrap();
+        let record = ops.read().unwrap().unwrap();
+        let refused = ops.preflight(&record).unwrap_err();
+        assert!(refused.contains("kept work that only its copy holds"), "{refused}");
+        previous.save_program(f.binary.parent().unwrap(), &json!({"commit": "c".repeat(40)}), 2, false).unwrap();
+        previous.save_data(&Data { state: &data(&f), shared: &f.state, agents: &f.home.join(".config/agent-relay/agents.json") }).unwrap();
+        ops.preflight(&record).unwrap();
     }
     #[test]
     fn rollback_leaves_the_databases_of_a_prior_relay_that_never_stopped() {

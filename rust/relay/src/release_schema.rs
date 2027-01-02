@@ -54,6 +54,23 @@ pub(crate) fn check_reads(state: &Path, known: u32) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn check_may_change(state: &Path) -> Result<(), String> {
+    if last_start(state)?.data_schema >= CURRENT_DATA_SCHEMA {
+        return Ok(());
+    }
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from).ok_or("HOME is required")?;
+    let Ok(Some(installed)) = crate::service_definition::installed_relay(&home, crate::service_definition::host_kind()?) else { return Ok(()) };
+    let is_same = |one: &Path, other: &Path| fs::canonicalize(one).is_ok_and(|one| fs::canonicalize(other).is_ok_and(|other| one == other));
+    let program = std::env::current_exe().map_err(|e| format!("cannot find this program: {e}"))?;
+    if is_same(&installed.state, state) && !is_same(&installed.binary, &program) {
+        return Err(format!(
+            "the installed relay keeps its data in {}, and this newer build would change the shape of that data. `agent-relay install` saves a copy first. To try this build beside the installed one, name another folder with AGENT_RELAY_STATE_DIR",
+            state.display()
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn record_start(state: &Path) -> Result<(), String> {
     let path = state.join(stores::DATA_SCHEMA);
     let partial = path.with_extension("partial");

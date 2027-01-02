@@ -58,8 +58,12 @@ fn collect(path: &Path, name: &str, found: &mut Vec<Saved>) -> Result<(), String
     Ok(())
 }
 
+fn size(files: &[Saved]) -> u64 {
+    files.iter().map(|saved| saved.size).sum()
+}
+
 impl Data<'_> {
-    fn files(&self) -> Result<Vec<Saved>, String> {
+    fn stored(&self) -> Result<Vec<Saved>, String> {
         let mut found = Vec::new();
         for store in stores::ALL {
             for side in SIDE_FILES {
@@ -67,6 +71,10 @@ impl Data<'_> {
                 collect(&self.state.join(&name), &name, &mut found)?;
             }
         }
+        Ok(found)
+    }
+    fn files(&self) -> Result<Vec<Saved>, String> {
+        let mut found = self.stored()?;
         if !found.iter().any(|saved| saved.name == stores::TASKS) {
             return Err(format!("{} not found in {}", stores::TASKS, self.state.display()));
         }
@@ -101,8 +109,12 @@ fn check_space(files: u64, free: u64) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn check_room(data: &Data) -> Result<(), String> {
-    check_space(data.files()?.iter().map(|saved| saved.size).sum(), free_space(data.state)?)
+pub(crate) fn check_room(data: &Data, also: &[&Path]) -> Result<(), String> {
+    let mut copies = data.files()?;
+    for path in also.iter().copied().chain([data.shared.join(ARTIFACTS).as_path()]) {
+        collect(path, "", &mut copies)?;
+    }
+    check_space(size(&copies), free_space(data.state)?)
 }
 
 fn digest(path: &Path) -> Result<String, String> {
@@ -193,10 +205,17 @@ fn verify(folder: &Path) -> Result<Vec<String>, String> {
 }
 
 pub(crate) fn restore(folder: &Path, data: &Data) -> Result<(), String> {
+    restore_within(free_space(data.state)?, folder, data)
+}
+
+fn restore_within(free: u64, folder: &Path, data: &Data) -> Result<(), String> {
     let names = verify(folder)?;
     let copies: Vec<_> = names.iter().map(|name| (folder.join(name), data.place(name))).collect();
-    let size = copies.iter().filter_map(|(saved, _)| fs::metadata(saved).ok()).map(|meta| meta.size()).sum();
-    check_space(size, free_space(data.state)?)?;
+    let needed: u64 = copies.iter().filter_map(|(saved, _)| fs::metadata(saved).ok()).map(|meta| meta.size()).sum();
+    let room = free.saturating_add(size(&data.stored().unwrap_or_default()));
+    if room < needed {
+        return Err(format!("insufficient_space_for_restore: need {needed} bytes, have {room}"));
+    }
     for store in stores::ALL {
         for side in SIDE_FILES {
             remove(&data.state.join(format!("{store}{side}")))?;
@@ -300,8 +319,22 @@ mod tests {
         assert!(f.with(create).unwrap_err().contains("neither a file nor a folder"));
         fs::remove_file(link).unwrap();
         fs::remove_file(f.state().join(stores::TASKS)).unwrap();
-        assert!(f.with(|_, data| check_room(data)).unwrap_err().contains("executions.sqlite3 not found"));
+        assert!(f.with(|_, data| check_room(data, &[])).unwrap_err().contains("executions.sqlite3 not found"));
         assert!(!f.saved().exists());
+    }
+
+    #[test]
+    fn a_restore_needs_no_room_for_the_stores_that_it_replaces() {
+        let f = Fixture::new();
+        let before = f.read_all();
+        f.with(create).unwrap();
+        let others: u64 = ["agents.json", "shared/artifacts/plan/artifact.json"].iter().map(|name| fs::metadata(f.0.join(name)).unwrap().len()).sum();
+        let stored = f.with(|_, data| size(&data.stored().unwrap()));
+        fs::write(f.state().join(stores::TEAMS), "").unwrap();
+        let lost = stored - f.with(|_, data| size(&data.stored().unwrap()));
+        assert!(f.with(|folder, data| restore_within(others + lost - 1, folder, data)).unwrap_err().contains("insufficient_space_for_restore"));
+        f.with(|folder, data| restore_within(others + lost, folder, data)).unwrap();
+        assert_eq!(f.read_all(), before);
     }
 
     #[test]

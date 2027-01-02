@@ -126,7 +126,15 @@ pub(crate) fn copy(from: &Path, to: &Path, mode: u32) -> Result<(), String> {
 pub(crate) fn copy_package(from: &Path, to: &Path) -> Result<(), String> {
     let partial = to.with_extension("partial");
     let _ = fs::remove_dir_all(&partial);
-    crate::release_consent::prepare_state(&partial)?;
+    fill_package(from, &partial).inspect_err(|_| {
+        let _ = fs::remove_dir_all(&partial);
+    })?;
+    let _ = fs::remove_dir_all(to);
+    fs::rename(&partial, to).map_err(|e| format!("cannot write {}: {e}", to.display()))
+}
+
+fn fill_package(from: &Path, partial: &Path) -> Result<(), String> {
+    crate::release_consent::prepare_state(partial)?;
     let mut sums = String::new();
     for (name, mode) in PACKAGE_FILES.iter().filter(|(name, _)| *name != SUMS) {
         if *name == ARTIFACTD && !exists(&from.join(name))? {
@@ -137,9 +145,7 @@ pub(crate) fn copy_package(from: &Path, to: &Path) -> Result<(), String> {
         sums += &format!("{}  {name}\n", hash(&mut open_file(&copied, *mode == "100755")?)?);
     }
     put(&partial.join(SUMS), 0o644, |path| fs::write(path, sums))?;
-    sync_dir(&partial)?;
-    let _ = fs::remove_dir_all(to);
-    fs::rename(&partial, to).map_err(|e| format!("cannot write {}: {e}", to.display()))
+    sync_dir(partial)
 }
 
 pub(crate) const RETIRED_INSTALLER: &str = "install-native-service.sh";

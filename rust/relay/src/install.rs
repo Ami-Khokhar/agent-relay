@@ -33,6 +33,7 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 const START_LIMIT: Duration = Duration::from_secs(10);
 const KEEPS_ALL: &str = "Tasks, teams, agents, token and port stay as they are.";
 const STARTING: &str = "starting";
+const RETURNING: &str = "returning";
 const UNFINISHED: &str = "The update is not finished: run this command again. Until then the relay may start no new work.";
 
 fn say(text: impl Display) {
@@ -135,7 +136,7 @@ fn shared(relay: &Config) -> PathBuf {
 }
 
 pub(crate) fn kept(relay: &Config) -> Result<Option<Version>, String> {
-    Ok(KeptVersion::previous(&shared(relay)).version()?.filter(|version| commit(&version.revision).is_some()))
+    Ok(KeptVersion::previous(&shared(relay)).version()?.filter(Version::can_come_back))
 }
 
 struct Machine {
@@ -325,8 +326,19 @@ impl Machine {
             say("Running tasks finish first. A program that does not start is replaced by the one that runs now.");
         }
         say(KEEPS_ALL);
-        if last_start(&relay.state)?.data_schema != build.data_schema {
+        let last = last_start(&relay.state)?;
+        if last.data_schema != build.data_schema {
             say("The stored data changes its shape. `agent-relay rollback` can bring back a copy from before.");
+        }
+        if !is_same_program(&relay.binary, &build.package.join(BIN)) {
+            if commit(running.as_ref().unwrap_or(&last.revision)).is_none() {
+                say("The version that runs now names no commit, so `agent-relay rollback` cannot bring it back.");
+            } else if let Some(version) = KeptVersion::previous(&shared(&relay)).own_work()? {
+                say(format!(
+                    "This removes work: the rollback on {} kept the data of {}, and no other copy has what was recorded with it.\nTo bring that work back, answer no, run `agent-relay rollback`, and then install.",
+                    moment(version.replaced_at), describe(&version.revision)
+                ));
+            }
         }
         confirm()?;
         if replaces {
@@ -363,12 +375,12 @@ impl Machine {
             KEEPS_ALL.into()
         });
         confirm()?;
-        let package = shared.join("update/returning");
-        copy_package(&previous.package(), &package)?;
+        wait_for_work(&relay, running.clone())?;
+        let package = KeptVersion::of(&shared, RETURNING).package();
+        uninterrupted(|| copy_package(&previous.package(), &package))?;
         let build = Build { package, revision: version.revision, data_schema: version.data_schema, source: PREVIOUS };
         let result = self.replace(&build, running, &relay, &relay).and_then(|()| self.complete(&build, &relay, &relay));
-        let _ = fs::remove_dir_all(&build.package);
-        result
+        KeptVersion::of(&shared, RETURNING).remove().and(result)
     }
 
     fn replace(&mut self, build: &Build, running: Option<Value>, relay: &Config, wanted: &Config) -> Result<(), String> {
@@ -476,6 +488,11 @@ impl Machine {
         let mut set_aside = false;
         let result = uninterrupted(|| {
             if let Some((earlier, revision)) = &earlier {
+                if last_start(&relay.state)?.data_schema != build.data_schema {
+                    let returning = KeptVersion::previous(&shared).data();
+                    let also = [build.package.as_path(), &build.package, &returning];
+                    snapshot::check_room(&data, if build.source == PREVIOUS { &also } else { &also[..2] })?;
+                }
                 earlier.definition().job.order(Order::Stop, &mut self.manager)?;
                 let _stopped = update::hold_stopped(earlier)?;
                 self.keep_version(&before, build, earlier, revision, &data)?;
@@ -525,9 +542,8 @@ impl Machine {
             return Ok(());
         }
         let data_schema = last_start(data.state)?.data_schema;
-        before.save_program(folder, revision, data_schema)?;
+        before.save_program(folder, revision, data_schema, build.source == PREVIOUS)?;
         if data_schema != build.data_schema {
-            snapshot::check_room(data)?;
             before.save_data(data)?;
             if build.source == PREVIOUS {
                 KeptVersion::previous(data.shared).restore_data(data)?;
@@ -708,6 +724,11 @@ impl Machine {
         let running = ask(&relay)?;
         say(format!("This stops and removes the relay on port {}, the artifact service, the command, the program and the version kept for a rollback.", relay.port));
         say("Running tasks finish first. Tasks, teams, token and agents are kept.");
+        let shared = shared(&relay);
+        let own_work = KeptVersion::previous(&shared).own_work()?;
+        if let Some(version) = &own_work {
+            say(format!("The data of {}, which the last rollback kept, stays too.", describe(&version.revision)));
+        }
         confirm()?;
         wait_for_work(&relay, running)?;
         let command = self.home.join(COMMAND);
@@ -725,7 +746,12 @@ impl Machine {
             if ours {
                 fs::remove_file(&command).map_err(|e| format!("cannot remove {}: {e}", command.display()))?;
             }
-            KeptVersion::previous(&shared(&relay)).remove()?;
+            for name in [RETURNING, STARTING, "candidate"] {
+                KeptVersion::of(&shared, name).remove()?;
+            }
+            if own_work.is_none() {
+                KeptVersion::previous(&shared).remove()?;
+            }
             self.put_back(&self.package(), false)?;
             relay.definition().withdraw(&mut self.manager)
         })

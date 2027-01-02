@@ -176,7 +176,7 @@ See [Two ways to start it](#two-ways-to-start-it) for the port and state directo
 ~/.local/bin/agent-relay mcp
 ```
 
-Use the `check_updates` tool to check for a newer stable release without downloading or installing it. It reports `installedVersion` (on disk), `runningMcpVersion` (loaded at startup), `mcpRestartRequired` and `updateAvailable` as separate facts. The MCP server can start the loopback relay on first use when a registry is present. Set `A2A_RELAY_AUTOSTART=0` to disable this behavior.
+Use the `check_updates` tool to check for a newer stable release without downloading or installing it. It reports `installedVersion` (on disk), `runningMcpVersion` (loaded at startup), `mcpRestartRequired` and `updateAvailable` as separate facts. Without an installed service, the MCP server starts the relay on first use when a registry is present. With one, it waits for that service and never starts a second relay. Set `A2A_RELAY_AUTOSTART=0` to disable this behavior.
 
 Register the MCP server once with copy-paste commands (use absolute paths; `agent-relay setup` prints these for your computer):
 

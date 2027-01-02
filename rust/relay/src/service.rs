@@ -2211,6 +2211,7 @@ pub fn run() -> Result<(), String> {
         return Err(format!("the Python relay ({}) uses the default state folder; name another one with AGENT_RELAY_STATE_DIR", python.path.display()));
     }
     let state = create_and_resolve(&crate::stores::folder()?)?;
+    crate::release_schema::check_may_change(&state)?;
     std::env::set_var("AGENT_RELAY_STATE_DIR", &state);
     // Clients take `localhost` as 127.0.0.1.
     let address = if host == "localhost" { "127.0.0.1" } else { &host };

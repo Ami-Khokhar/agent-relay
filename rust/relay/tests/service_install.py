@@ -466,6 +466,54 @@ class Installer(unittest.TestCase):
         self.rolled_back(self.commit)
         self.assertEqual(self.history(), old)
 
+    def test_work_that_only_a_rollback_kept_is_never_removed_without_a_word(self):
+        old = self.reshape()
+        new = {**old, self.submit('after'): 'completed'}
+        self.rolled_back(self.commit)
+        warning = ('This removes work', f'commit {RESHAPED[:12]}', 'run `agent-relay rollback`, and then install')
+        self.refused(lambda: self.install('next', answer='no'), 'not confirmed', *warning)
+        self.services.stop(RELAY)
+        self.refused(lambda: self.install('next', answer='no'), 'not confirmed', *warning)
+        self.services.start(RELAY)
+        self.wait(self.running)
+
+        self.assertIn('which the last rollback kept, stays too', self.uninstall().stdout)
+        self.assertEqual(self.install().returncode, 0)
+        self.assertEqual(self.history(), old)
+        self.rolled_back(RESHAPED)
+        self.assertEqual(self.history(), new)
+
+        self.rolled_back(self.commit)
+        shown = self.install('next')
+        self.assertEqual(shown.returncode, 0, shown.stdout)
+        self.assertIn('This removes work', shown.stdout)
+        self.assertNotIn('This removes work', self.install('this', answer='no').stdout)
+        self.assertEqual(self.history(), old)
+
+    def test_a_version_that_names_no_commit_does_not_replace_the_one_that_is_kept(self):
+        self.installed()
+        self.assertEqual(self.install('next').returncode, 0)
+        kept = (self.updates / 'previous/version.json').read_bytes()
+        self.services.stop(RELAY)
+        start = self.state / 'app-schema.json'
+        record = json.loads(start.read_text())
+        write_private(start, json.dumps({**record, 'revision': {**record['revision'], 'commit': None}}))
+        shown = self.install()
+        self.assertEqual(shown.returncode, 0, shown.stdout)
+        self.assertIn('names no commit, so `agent-relay rollback` cannot bring it back', shown.stdout)
+        self.assertEqual((self.updates / 'previous/version.json').read_bytes(), kept)
+
+    def test_a_newer_build_by_hand_does_not_change_the_data_of_the_installed_relay(self):
+        self.installed()
+        task = self.submit('before')
+        self.services.stop(RELAY)
+        refused = self.run_command('serve', program=self.builds / 'reshaped/agent-relay')
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('`agent-relay install` saves a copy first', refused.stderr)
+        self.services.start(RELAY)
+        self.assertEqual(self.wait(self.running), self.commit)
+        self.assertEqual(self.history(), {task: 'completed'})
+
     def test_a_rollback_that_fails_returns_to_the_version_that_ran_with_its_data(self):
         self.reshape()
         self.submit('after')
@@ -523,14 +571,17 @@ class Installer(unittest.TestCase):
         return subprocess.run([str(program or self.command), *args], env=self.env, capture_output=True, text=True,
                               timeout=60, **options)
 
-    def ask_as_an_agent(self):
-        call = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {'name': 'list_sessions', 'arguments': {}}}
+    def ask_as_an_agent(self, calls=1):
+        call = {'jsonrpc': '2.0', 'method': 'tools/call', 'params': {'name': 'list_sessions', 'arguments': {}}}
         with subprocess.Popen([str(self.command), 'mcp'], env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               text=True) as agent:
-            agent.stdin.write(json.dumps(call) + '\n')
+            for number in range(calls):
+                agent.stdin.write(json.dumps({**call, 'id': number}) + '\n')
             agent.stdin.flush()
-            answer = json.loads(agent.stdout.readline())['result']
+            answers = [json.loads(agent.stdout.readline())['result'] for _ in range(calls)]
             agent.stdin.close()
+        answer = answers[0]
+        self.assertEqual({bool(other.get('isError')) for other in answers}, {bool(answer.get('isError'))})
         return bool(answer.get('isError')), answer['content'][0]['text']
 
     def test_an_agent_waits_for_the_installed_relay_and_never_starts_another(self):
@@ -548,8 +599,10 @@ class Installer(unittest.TestCase):
         self.services.start(RELAY)
         with (self.state / 'relay.log').open('a') as log:
             log.write('Error: the disk is full\n')
-        failed, text = self.ask_as_an_agent()
+        begun = time.monotonic()
+        failed, text = self.ask_as_an_agent(calls=4)
         self.assertTrue(failed)
+        self.assertLess(time.monotonic() - begun, 30, 'calls at the same time wait together')
         for part in (RELAY, f'127.0.0.1:{self.port}', '`agent-relay diagnose` shows the reason', 'second history'):
             self.assertIn(part, text)
         with self.assertRaises(OSError):

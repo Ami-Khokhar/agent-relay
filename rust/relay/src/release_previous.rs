@@ -20,6 +20,13 @@ pub(crate) struct Version {
     pub revision: Value,
     pub data_schema: u32,
     pub replaced_at: i64,
+    pub holds_own_work: bool,
+}
+
+impl Version {
+    pub(crate) fn can_come_back(&self) -> bool {
+        self.revision["commit"].is_string()
+    }
 }
 
 pub(crate) struct KeptVersion {
@@ -37,7 +44,7 @@ impl KeptVersion {
     pub(crate) fn package(&self) -> PathBuf {
         self.folder.join("package")
     }
-    fn data(&self) -> PathBuf {
+    pub(crate) fn data(&self) -> PathBuf {
         self.folder.join("snapshot")
     }
     pub(crate) fn exists(&self) -> bool {
@@ -52,9 +59,13 @@ impl KeptVersion {
             revision: record["revision"].clone(),
             data_schema: u32::try_from(number("dataSchema")?).map_err(|_| format!("{} names no data schema", path.display()))?,
             replaced_at: number("replacedAt")?,
+            holds_own_work: record["holdsOwnWork"] == true && self.has_data(),
         }))
     }
-    pub(crate) fn save_program(&self, installed: &Path, revision: &Value, data_schema: u32) -> Result<(), String> {
+    pub(crate) fn own_work(&self) -> Result<Option<Version>, String> {
+        Ok(self.version()?.filter(|version| version.holds_own_work))
+    }
+    pub(crate) fn save_program(&self, installed: &Path, revision: &Value, data_schema: u32, by_rollback: bool) -> Result<(), String> {
         self.remove()?;
         for folder in [&self.shared, &self.shared.join(UPDATES), &self.folder] {
             prepare_state(folder)?;
@@ -63,7 +74,7 @@ impl KeptVersion {
             return Ok(());
         }
         files::copy_package(installed, &self.package())?;
-        let record = json!({"revision": revision, "dataSchema": data_schema, "replacedAt": chrono::Utc::now().timestamp()});
+        let record = json!({"revision": revision, "dataSchema": data_schema, "replacedAt": chrono::Utc::now().timestamp(), "holdsOwnWork": by_rollback});
         atomic_write(&self.folder.join(RECORD), record.to_string().as_bytes())
     }
     pub(crate) fn save_data(&self, data: &Data) -> Result<(), String> {
@@ -79,11 +90,11 @@ impl KeptVersion {
         if !self.exists() {
             return Ok(());
         }
-        let previous = Self::previous(&self.shared);
-        previous.remove()?;
-        if !self.folder.join(RECORD).exists() {
+        if !self.version()?.is_some_and(|version| version.can_come_back()) {
             return self.remove();
         }
+        let previous = Self::previous(&self.shared);
+        previous.remove()?;
         fs::rename(&self.folder, &previous.folder).map_err(|e| format!("cannot keep the version before in {}: {e}", previous.folder.display()))?;
         files::sync_dir(&self.shared.join(UPDATES))
     }
