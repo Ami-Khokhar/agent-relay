@@ -248,6 +248,11 @@ def assert_python_answer(test, name, actual, **places):
     test.assertEqual(json.loads(text), python_answers()[name])
 
 
+def steps_from_python():
+    section = (ROOT / 'README.md').read_text().split('### You still run the Python relay\n')[1]
+    return section.split('```bash\n')[1].split('```')[0].splitlines()
+
+
 def without_none(env):
     return {name: str(value) for name, value in env.items() if value is not None}
 

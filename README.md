@@ -44,16 +44,17 @@ both commits and asks for your `yes`. The earlier commit must have
 Relay was a Python service until January 2027. Move it once, in your checkout:
 
 ```bash
+git fetch origin
 git checkout 3947264c
 scripts/package-native.sh --output-dir /tmp/agent-relay-switch
 (cd /tmp/agent-relay-switch && tar -xzf agent-relay-native-*.tar.gz && agent-relay-native-*/install-native-service.sh switch)
-git checkout main
+git checkout main && git pull
 bash scripts/install-service.sh
 ~/.local/bin/agent-relay setup
 ```
 
 The switch hands over the tasks, teams, token and settings, and the relay must run and be
-idle for it. When it does not run, start it after the first command with
+idle for it. When it does not run, start it after the second command with
 `launchctl kickstart -k gui/$(id -u)/com.agent-relay` on a Mac or
 `systemctl --user restart agent-relay` on Linux. The last command prints how to connect
 your clients to the new program. Their old registration names a Python file, which only

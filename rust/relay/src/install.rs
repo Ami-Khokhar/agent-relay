@@ -186,7 +186,7 @@ impl Machine {
         let python = Service::PythonRelay.job(&self.home, self.kind).path;
         if exists(&python) {
             return Err(format!(
-                "this machine runs the Python relay ({}); nothing was changed. Switch it first, in a checkout of this repository:\n  git checkout 3947264c\n  scripts/package-native.sh --output-dir /tmp/agent-relay-switch\n  cd /tmp/agent-relay-switch && tar -xzf agent-relay-native-*.tar.gz && cd agent-relay-native-*/\n  ./install-native-service.sh switch\nKeep that folder until this installer has run again from the newest commit.",
+                "this machine runs the Python relay ({}); nothing was changed. Move it first, in a checkout of this repository:\n  git fetch origin\n  git checkout 3947264c\n  scripts/package-native.sh --output-dir /tmp/agent-relay-switch\n  (cd /tmp/agent-relay-switch && tar -xzf agent-relay-native-*.tar.gz && agent-relay-native-*/install-native-service.sh switch)\n  git checkout main && git pull\n  bash scripts/install-service.sh\n  ~/.local/bin/agent-relay setup\nKeep /tmp/agent-relay-switch until the last command has run.",
                 python.display()
             ));
         }

@@ -15,7 +15,7 @@ import urllib.request
 
 from earlier_installers import write_native, write_native_artifacts, write_python, write_switched
 from fake_services import Services, in_terminal, starts
-from helper import BINARY, ROOT, artifactd_binary, free_port, probe_revision
+from helper import BINARY, ROOT, artifactd_binary, free_port, probe_revision, steps_from_python
 from native_update import make_package, write_private
 
 NEXT, OTHER = 'b' * 40, 'c' * 40
@@ -424,7 +424,7 @@ class Installer(unittest.TestCase):
         for name in write_python(self.home, self.port):
             self.services.start(name)
         self.wait(lambda: self.request('/v1/agents'))
-        self.refused(self.install, 'git checkout 3947264c', './install-native-service.sh switch')
+        self.refused(self.install, ''.join(f'  {step}\n' for step in steps_from_python()))
         self.refused(lambda: in_terminal([self.builds / 'this/agent-relay', 'uninstall'], self.env), 'Python relay')
 
     def cut_off_uninstall(self, relay, at):

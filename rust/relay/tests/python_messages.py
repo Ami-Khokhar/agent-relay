@@ -1,12 +1,15 @@
 import ast
 import json
+import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
-from helper import ROOT
+from helper import ROOT, steps_from_python
 
 SERVER = ROOT / 'src/server.py'
 MCP = ROOT / 'src/mcp_server.py'
@@ -25,13 +28,31 @@ class PythonMessages(unittest.TestCase):
         self.assertEqual((done.returncode, done.stderr), (0, ''))
         return [json.loads(line) for line in done.stdout.splitlines()]
 
-    def test_the_old_server_says_what_to_do_and_ends_with_an_error(self):
+    def test_the_old_server_says_the_steps_of_the_readme_and_ends_without_an_error_so_that_systemd_leaves_it(self):
         done = self.run_file(SERVER)
-        self.assertEqual((done.returncode, done.stdout), (1, ''))
-        steps = ['no longer runs on Python', 'git checkout 3947264c', 'install-native-service.sh switch',
-                 'git checkout main', 'bash scripts/install-service.sh', 'agent-relay setup']
-        for step in steps:
-            self.assertIn(step, done.stderr)
+        self.assertEqual((done.returncode, done.stdout), (0, ''))
+        self.assertIn('no longer runs on Python', done.stderr)
+        printed = [line.strip() for line in done.stderr.splitlines() if line.startswith('  ')]
+        restart = printed.pop(2)
+        self.assertRegex(restart, r'launchctl kickstart .*com\.agent-relay$|systemctl --user restart agent-relay$')
+        self.assertEqual(printed, steps_from_python())
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'only launchd starts a service again that ended without an error')
+    def test_the_old_server_stays_when_launchd_started_it_so_that_its_log_does_not_grow(self):
+        as_launchd = ('import os, sys, time\npid = os.fork()\nif pid:\n    print(pid, flush=True)\n    os._exit(0)\n'
+                      'while os.getppid() != 1:\n    time.sleep(.01)\nos.execv(sys.executable, [sys.executable, sys.argv[1]])\n')
+        with tempfile.TemporaryFile() as log:
+            started = subprocess.Popen([sys.executable, '-c', as_launchd, str(SERVER)], stdout=subprocess.PIPE, stderr=log)
+            server = int(started.stdout.readline())
+            self.addCleanup(os.kill, server, signal.SIGKILL)
+            started.wait(timeout=10)
+            started.stdout.close()
+            deadline = time.monotonic() + 10
+            while not os.fstat(log.fileno()).st_size:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.02)
+            time.sleep(.5)
+            os.kill(server, 0)
 
     def test_the_old_mcp_server_answers_every_request_of_a_client_with_the_message(self):
         started, listed, called, ping, other = self.ask(
@@ -56,7 +77,7 @@ class PythonMessages(unittest.TestCase):
         for file in (SERVER, MCP):
             tree = ast.parse(file.read_text(), feature_version=(3, 4))
             names = {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
-            self.assertLessEqual(names, {'json', 'sys'})
+            self.assertLessEqual(names, {'json', 'os', 'sys', 'time'})
             self.assertFalse(any(isinstance(node, ast.ImportFrom) for node in ast.walk(tree)))
 
 
