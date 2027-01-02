@@ -1923,6 +1923,20 @@ enum BodyReadError {
     Io,
 }
 
+fn read_body(req: &mut tiny_http::Request, max: u64, deadline: Instant) -> Result<Vec<u8>, (u16, Value)> {
+    read_submission_body(req, max, deadline).map_err(|e| {
+        abandon_unread_body(req);
+        match e {
+            BodyReadError::Timeout => (
+                408,
+                json!({"error":"body_read_timeout",
+                       "message":"Timed out reading the request body; send the complete body within the deadline and retry"}),
+            ),
+            BodyReadError::TooLarge | BodyReadError::Io => (413, json!({"error":"body_too_large"})),
+        }
+    })
+}
+
 // Read a submission body to EOF, the body limit, or the absolute
 // deadline, whichever comes first. The deadline is enforced at the
 // socket boundary: SO_RCVTIMEO is set on a dup of the request socket
@@ -2384,52 +2398,40 @@ pub fn run() -> Result<(), String> {
                         (404, json!({"error":"not_found"}))
                     } else if path.starts_with("/v1/peer/") {
                         let peer_auth = header(&req, "Authorization");
-                        let mut bytes = Vec::new();
-                        let read_ok = req.as_reader().take(max + 1).read_to_end(&mut bytes).is_ok();
-                        if !read_ok || bytes.len() as u64 > max {
-                            (413, json!({"error":"body_too_large"}))
-                        } else {
-                            let raw = String::from_utf8_lossy(&bytes);
-                            let body = if bytes.is_empty() { json!({}) } else { serde_json::from_slice(&bytes).unwrap_or(json!({})) };
-                            crate::devices::peers::route_peer(&method, path, &body, peer_auth.as_deref(), &raw, &engine)
+                        match read_body(&mut req, max, Instant::now() + body_timeout) {
+                            Err(refusal) => refusal,
+                            Ok(bytes) => {
+                                let raw = String::from_utf8_lossy(&bytes);
+                                let body = if bytes.is_empty() { json!({}) } else { serde_json::from_slice(&bytes).unwrap_or(json!({})) };
+                                crate::devices::peers::route_peer(&method, path, &body, peer_auth.as_deref(), &raw, &engine)
+                            }
                         }
                     } else if auth.is_none() && path != crate::page::SESSIONS_PATH {
                         (401, json!({"error":"unauthorized"}))
                     } else if req.body_length().map(|n| n as u64 > max).unwrap_or(false) {
                         (413, json!({"error":"body_too_large"}))
                     } else {
-                        let mut bytes = Vec::new();
-                        let read_ok = if let Some(pre) = pre_body {
-                            bytes = pre;
-                            true
-                        } else {
-                            req.as_reader().take(max + 1).read_to_end(&mut bytes).is_ok()
-                        };
-                        if !read_ok || bytes.len() as u64 > max {
-                            (413, json!({"error":"body_too_large"}))
-                        } else {
-                            let body = if bytes.is_empty() {
-                                Ok(json!({}))
-                            } else {
-                                serde_json::from_slice::<Value>(&bytes)
-                            };
-                            match body {
-                                Err(_) => (400, json!({"error":"invalid_json"})),
-                                Ok(body) => route_api(
-                                    &method,
-                                    path,
-                                    &query,
-                                    body,
-                                    auth.as_deref(),
-                                    is_owner,
-                                    &TeamContext {
-                                        engine: &engine,
-                                        team_registry: &engine.agents(),
-                                        team_state: &team_state,
-                                        team_auth: &team_auth,
-                                    },
-                                ),
-                            }
+                        let read = pre_body.map_or_else(|| read_body(&mut req, max, Instant::now() + body_timeout), Ok);
+                        let body = read.and_then(|bytes| match bytes.as_slice() {
+                            [] => Ok(json!({})),
+                            bytes => serde_json::from_slice::<Value>(bytes).map_err(|_| (400, json!({"error":"invalid_json"}))),
+                        });
+                        match body {
+                            Err(refusal) => refusal,
+                            Ok(body) => route_api(
+                                &method,
+                                path,
+                                &query,
+                                body,
+                                auth.as_deref(),
+                                is_owner,
+                                &TeamContext {
+                                    engine: &engine,
+                                    team_registry: &engine.agents(),
+                                    team_state: &team_state,
+                                    team_auth: &team_auth,
+                                },
+                            ),
                         }
                     };
                 let response = Response::from_string(body.to_string())
@@ -2459,20 +2461,8 @@ pub fn run() -> Result<(), String> {
                 receiver.recv()
             } {
                 let SubmissionJob { mut req, deadline } = job;
-                match read_submission_body(&mut req, max, deadline) {
-                    Err(BodyReadError::Timeout) => {
-                        abandon_unread_body(&req);
-                        respond_json(
-                            req,
-                            408,
-                            json!({"error":"body_read_timeout",
-                                   "message":"Timed out reading the request body; send the complete body within the deadline and retry"}),
-                        )
-                    }
-                    Err(BodyReadError::TooLarge | BodyReadError::Io) => {
-                        abandon_unread_body(&req);
-                        respond_json(req, 413, json!({"error":"body_too_large"}))
-                    }
+                match read_body(&mut req, max, deadline) {
+                    Err((status, refusal)) => respond_json(req, status, refusal),
                     Ok(bytes) => {
                         let blocking = body_wait_is_blocking(&bytes);
                         let job = HttpJob {

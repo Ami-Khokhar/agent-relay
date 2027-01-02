@@ -103,6 +103,20 @@ class Requests(AccessCase):
                 self.assertNotIn(b'"revision"', answers)
 
 
+    def test_requests_that_never_send_their_body_do_not_keep_others_waiting(self):
+        relay = self.start(AGENT_RELAY_BODY_READ_TIMEOUT_MS=500)
+        head = f'POST /v1/page/sessions HTTP/1.1\r\nHost: 127.0.0.1:{relay.port}\r\nContent-Length: 5000\r\n\r\n'
+        silent = []
+        for _ in range(64):
+            silent.append(socket.create_connection(('127.0.0.1', relay.port), timeout=10))
+            self.addCleanup(silent[-1].close)
+            silent[-1].sendall(head.encode())
+        begun = time.monotonic()
+        self.assertEqual(relay.request('GET', '/v1/status')[0], 200)
+        self.assertLess(time.monotonic() - begun, 8)
+        self.assertTrue(silent[0].recv(100).startswith(b'HTTP/1.1 408 '))
+
+
 class Addresses(AccessCase):
     def test_the_relay_listens_on_this_computer_only(self):
         for host in ('0.0.0.0', '::', '192.0.2.1', 'relay.example'):

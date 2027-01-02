@@ -379,11 +379,10 @@ pub fn run_observed<F: FnOnce(u32)>(
             let _ = writeln!(stdin, "{req}");
         });
     }
-    let budget = Arc::new(Mutex::new((0usize, false)));
     // Readers append to a shared buffer: a descendant outside the group can hold a
     // pipe open past the grace below, and what was already read must still be returned.
-    let pump = |mut pipe: Box<dyn Read + Send>, budget: Arc<Mutex<(usize, bool)>>| {
-        let out = Arc::new(Mutex::new((Vec::new(), Vec::new())));
+    let pump = |mut pipe: Box<dyn Read + Send>| {
+        let out = Arc::new(Mutex::new((Vec::new(), Vec::new(), false)));
         let sink = out.clone();
         let reader = thread::spawn(move || {
             let mut buf = [0u8; 8192];
@@ -391,20 +390,18 @@ pub fn run_observed<F: FnOnce(u32)>(
                 if n == 0 {
                     break;
                 }
-                let mut used = budget.lock().unwrap();
-                let take = n.min(LIMIT.saturating_sub(used.0));
-                let (kept, last) = &mut *sink.lock().unwrap();
+                let (kept, last, cut) = &mut *sink.lock().unwrap();
+                let take = n.min(LIMIT.saturating_sub(kept.len()));
                 kept.extend_from_slice(&buf[..take]);
                 last.extend_from_slice(&buf[..n]);
                 last.drain(..last.len().saturating_sub(LAST_WORDS));
-                used.0 += take;
-                used.1 |= take < n;
+                *cut |= take < n;
             }
         });
         (reader, out)
     };
-    let (out_reader, out) = pump(Box::new(child.stdout.take().unwrap()), budget.clone());
-    let (err_reader, err) = pump(Box::new(child.stderr.take().unwrap()), budget.clone());
+    let (out_reader, out) = pump(Box::new(child.stdout.take().unwrap()));
+    let (err_reader, err) = pump(Box::new(child.stderr.take().unwrap()));
     let status = loop {
         if let Ok(Some(s)) = child.try_wait() {
             break Some(s);
@@ -426,15 +423,14 @@ pub fn run_observed<F: FnOnce(u32)>(
         thread::sleep(Duration::from_millis(1));
     }
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
-    let (stdout, last_stdout) = {
+    let (stdout, last_stdout, truncated) = {
         let out = out.lock().unwrap();
-        (text(&out.0), text(&out.1))
+        (text(&out.0), text(&out.1), out.2)
     };
     let (stderr, last_stderr) = {
         let err = err.lock().unwrap();
         (text(&err.0), text(&err.1))
     };
-    let truncated = budget.lock().unwrap().1;
     let Some(status) = status else {
         if cancel.load(Ordering::SeqCst) {
             return json!({"status":"cancelled","output":stdout,"error":"Adapter stopped"});

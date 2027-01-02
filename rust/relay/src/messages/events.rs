@@ -447,6 +447,7 @@ pub fn route(
     let Some(who) = actor(is_owner, auth, engine) else {
         return (401, json!({"error":"unauthorized"}));
     };
+    let sender = auth.filter(|_| !is_owner).and_then(|token| engine.for_worker(token, |task| Some(task.clone())));
     let Ok(guard) = store() else {
         return (500, json!({"error":"events_unavailable"}));
     };
@@ -486,14 +487,7 @@ pub fn route(
                 json!({"error":"reserved_event","message":"runtime events are reserved for Relay; publish custom.* only"}),
             );
         }
-        let snapshot = engine.task_snapshot();
-        let worker_task = (!is_owner)
-            .then(|| {
-                snapshot
-                    .iter()
-                    .find(|task| task["id"].as_str() == Some(who.as_str()))
-            })
-            .flatten();
+        let worker_task = sender.as_ref();
         if !is_owner && worker_task.is_none() {
             return (403, json!({"error":"forbidden"}));
         }

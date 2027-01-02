@@ -65,15 +65,15 @@ impl ProjectFolders {
     }
 
     pub(crate) fn of_run(&self, run: &str, source_repo: Option<&Path>, cwd: Option<&Path>) -> Joined {
-        let Some(folder) = source_repo.or(cwd) else {
-            return Ok(None);
-        };
         let recorded = self.read(|db| run_project(db, run))?;
         if let Some((project, settled)) = &recorded {
             if *settled || source_repo.is_none() {
                 return Ok(Some(project.clone()));
             }
         }
+        let Some(folder) = source_repo.or(cwd) else {
+            return Ok(None);
+        };
         let Some(project) = self.of_folder(folder)? else {
             return Ok(recorded.map(|(project, _)| project));
         };
@@ -360,6 +360,17 @@ pub(crate) mod tests {
         busy.execute_batch("BEGIN IMMEDIATE").unwrap();
         assert_eq!(folders.create(&shop, Instant::now()), made);
         drop(busy);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_team_task_without_a_folder_stays_in_the_project_of_its_team() {
+        let root = scratch("git init -q shop");
+        let folders = ProjectFolders::new(&root.join("state"));
+        assert_eq!(folders.of_run("run", None, None), Ok(None));
+        let made = folders.of_run("run", Some(&root.join("shop")), None);
+        assert!(matches!(made, Ok(Some(_))));
+        assert_eq!(folders.of_run("run", None, None), made);
         std::fs::remove_dir_all(root).unwrap();
     }
 
