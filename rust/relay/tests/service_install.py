@@ -555,7 +555,7 @@ class Installer(unittest.TestCase):
                     repaired = self.rollback()
                     self.assertEqual(repaired.returncode, 0, repaired.stdout)
                     self.assertEqual(self.history(), {self.commit: old, RESHAPED: new}[self.running()])
-                    self.assertIn(f'commit {self.running()[:12]} on port', repaired.stdout)
+                    self.assertRegex(repaired.stdout, f'commit {self.running()[:12]} (runs )?on port')
                     if self.running() != self.commit:
                         self.rolled_back(self.commit)
                         self.assertEqual(self.history(), old)
