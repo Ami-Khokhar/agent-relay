@@ -137,6 +137,8 @@ class Documents(unittest.TestCase):
             'AGENTS.md: missing link target docs/gone.md', 'AGENTS.md: link escapes the repository: ../out.md',
             'AGENTS.md: missing path rust/relay/src/gone.rs'])
         self.assertEqual(self.problems(skill='```sh\ngit log -- rust/relay/src/gone.rs\n```\n'), ['.agents/skills/check-it/SKILL.md: missing path rust/relay/src/gone.rs'])
+        self.assertEqual(self.problems(skill='```sh\ngit status\n```\nThen read `rust/relay/src/gone.rs` and not rust/relay/src/prose.rs.\n'), [
+            '.agents/skills/check-it/SKILL.md: missing path rust/relay/src/gone.rs'])
         for listed in ('- `rust/relay/src/messages/delivery.rs`: `claim`, `renamed`\n', '| `rust/relay/src/messages/delivery.rs` | `renamed` |\n'):
             self.assertEqual(self.problems(skill=listed), [
                 '.agents/skills/check-it/SKILL.md: no function renamed in rust/relay/src/messages/delivery.rs'])

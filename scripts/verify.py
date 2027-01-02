@@ -21,6 +21,7 @@ CHECKS = {
 }
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
 TICK_RE = re.compile(r"`([^`]+)`")
+BLOCK_RE = re.compile(r"^ *```.*?^ *```", re.M | re.S)
 PATH_TOKEN_RE = re.compile(
     r"(?:(?:src|docs|scripts|rust|skills|\.agents)/[\w./+*-]+|[\w.-]+\.(?:py|rs|md|cjs|js|sh|toml|json|tla|css|html))"
 )
@@ -58,6 +59,10 @@ def path_exists(root, doc, ref):
     return any((folder / cleaned).exists() for folder in folders)
 
 
+def code_in(text):
+    return BLOCK_RE.findall(text) + TICK_RE.findall(BLOCK_RE.sub("", text))
+
+
 def rust_code(root):
     return "".join(source.read_text(encoding="utf-8") for folder in ("rust/src", "rust/relay/src")
                    for source in sorted((root / folder).rglob("*.rs")))
@@ -92,7 +97,7 @@ def check_docs(root):
     for doc in guides(root):
         relative = doc.relative_to(root).as_posix()
         text = doc.read_text(encoding="utf-8")
-        for raw in TICK_RE.findall(text):
+        for raw in code_in(text):
             for token in PATH_TOKEN_RE.findall(raw):
                 if "/" not in token and not token.endswith((".py", ".rs", ".md", ".cjs", ".sh")):
                     continue
